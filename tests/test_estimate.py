@@ -110,6 +110,19 @@ class EstimateTests(unittest.TestCase):
         self.assertEqual(text, "# Change description\nFix typo")
         self.assertEqual(fates, [{"name": name, "state": "included"}])
 
+    def test_unknown_model_considers_a_file_large_in_both_encodings(self):
+        patches = ("日本語のテキストです" * 120, " tiktoken" * 360, " hello" * 1000)
+        files = [
+            source.File(f"{name}.py", "@@ -0,0 +1 @@\n+#" + text + "\n", "added")
+            for name, text in zip("abc", patches)
+        ]
+        expected = engine.pack(files, [], frozenset({"c.py"}))[0]
+        limit = engine.tokens(expected)
+        for name in ("a.py", "b.py"):
+            self.assertGreater(engine.tokens(engine.pack(files, [], frozenset({name}))[0]), limit)
+        packed, estimated, _, degraded = cli.fit(files, [], limit)
+        self.assertEqual((packed[0], estimated, degraded), (expected, limit, ["c.py"]))
+
 
 if __name__ == "__main__":
     unittest.main()

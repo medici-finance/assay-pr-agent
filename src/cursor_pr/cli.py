@@ -131,21 +131,29 @@ def fit_patch(files, checks, limit, title, description, *, model=None, **options
     priorities = {path: (path in fits_alone, rank(path)) for path in sizes}
     queues = [deque(sorted(sizes, key=lambda path: (priorities[path], -sizes[path][index], path)))
               for index in range(len(overhead))]
+
+    def after_drop(path, current):
+        return tuple(total - size for total, size in zip(current, sizes[path]))
+
     dropped = []
     skipped = set()
     batch_start = 0
     while estimated > limit and len(skipped) < len(sizes):
         batch_start = len(dropped)
-        # Compare the largest remaining file in each encoding against the current limiting count.
-        # These size changes are approximate, so recount the prompt before removing the last file.
+        # After each recount, check every file for a large reduction across encodings.
+        # During the batch, compare the largest remaining file in each encoding.
+        # The estimates are approximate, so recount before removing the last file.
         while len(dropped) == batch_start or (len(skipped) < len(sizes) - 1 and max(counts) > limit):
             for queue in queues:
                 while queue and queue[0] in skipped:
                     queue.popleft()
-            candidates = {queue[0] for queue in queues if queue}
-            remaining = {path: tuple(total - size for total, size in zip(counts, sizes[path])) for path in candidates}
-            path = min(candidates, key=lambda candidate: (priorities[candidate], max(remaining[candidate]), candidate))
-            counts = remaining[path]
+            if len(queues) > 1 and len(dropped) == batch_start:
+                candidates = (path for path in sizes if path not in skipped)
+            else:
+                candidates = {queue[0] for queue in queues if queue}
+            path = min(candidates, key=lambda candidate: (priorities[candidate],
+                                                          max(after_drop(candidate, counts)), candidate))
+            counts = after_drop(path, counts)
             skipped.add(path)
             dropped.append(path)
         prompt, anchors, unseen, has_text = pack(files, checks, frozenset(skipped), title, description, **options)
