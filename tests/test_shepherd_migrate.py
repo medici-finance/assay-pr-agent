@@ -45,8 +45,9 @@ class MigrationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unattributed"):
             export(self.source, self.dest)
         extra.unlink()
+        self.queue.finish((self.projects[-1], 7, 41), "blocked", reason="drained")
         self.journal.unlink()
         with self.assertRaisesRegex(ValueError, "Missing journal"):
             export(self.source, self.dest)
         self.assertFalse(self.dest.exists())
-        self.assertEqual(2, len(self.queue.active()))
+        self.assertEqual(1, len(self.queue.active()))

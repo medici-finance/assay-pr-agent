@@ -39,7 +39,7 @@ def export(source: Path, destination: Path):
             name = hashlib.sha256(json.dumps([project, number, comment]).encode()).hexdigest() + ".json"
             journal = source / name
             if journal not in remaining:
-                if outstanding or (status == "active" and (attempts or tokens)):
+                if outstanding or attempts or tokens:
                     raise ValueError(f"Missing journal for in-flight or charged adoption {project} {number} {comment}")
                 continue
             remaining.remove(journal)

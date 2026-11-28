@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import socket
 import ssl
 import subprocess
 import tempfile
@@ -43,6 +44,9 @@ class HandoffTLSTests(unittest.TestCase):
                    "SHEPHERD_HANDOFF_CA_FILE": str(cert), "SHEPHERD_HANDOFF_TOKEN_FILE": str(token_file)}
             thread = Thread(target=server.serve_forever, daemon=True)
             thread.start()
+            # Hold one ordinary connection before its TLS handshake. The unrelated
+            # worker below must still authenticate while this slot is occupied.
+            pending = socket.create_connection(server.server_address, timeout=3)
             try:
                 with patch.dict(os.environ, env):
                     client = RemoteQueue.from_env(projects[0].key, worker_dir)
@@ -53,7 +57,11 @@ class HandoffTLSTests(unittest.TestCase):
                     server.identities.write_text("{}")
                     with self.assertRaises(Unavailable):
                         client.requester(job)
+                with ssl.create_default_context(cafile=str(cert)).wrap_socket(
+                        pending, server_hostname="127.0.0.1"):
+                    pass
                 self.assertFalse((worker_dir / "shepherd.sqlite3").exists())
             finally:
+                pending.close()
                 server.shutdown()
                 thread.join()

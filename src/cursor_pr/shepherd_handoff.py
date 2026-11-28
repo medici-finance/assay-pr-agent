@@ -1,7 +1,7 @@
 """Project-scoped HTTPS service for the reviewer's private shepherd ledger."""
 import hashlib
 import hmac
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
 import json
 import logging
 import os
@@ -13,6 +13,7 @@ import ssl
 from .config import DEFAULT_MAX_INPUT_TOKENS, parse_projects
 from .shepherd_queue import ShepherdQueue
 from .shepherd_settings import read_settings
+from .shepherd_tls_server import Server
 from .source import valid_sha
 
 log = logging.getLogger(__name__)
@@ -173,18 +174,6 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         # A caller controls the path and headers.
         pass
-
-
-class Server(HTTPServer):
-    def get_request(self):
-        # Apply the timeout before the handshake as well as before reading headers.
-        raw, addr = super().get_request()
-        raw.settimeout(5)
-        try:
-            return self.context.wrap_socket(raw, server_side=True), addr
-        except OSError:
-            raw.close()
-            raise
 
 
 def main():
