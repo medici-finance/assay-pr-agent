@@ -78,6 +78,13 @@ class IsolationTests(unittest.TestCase):
                 self.assertFalse(role_secrets & other)
 
         reviewer, sync, worker = [self.mounts(*item) for item in role_names]
+        self.assertEqual(reviewer["/repos"][1]["emptyDir"]["sizeLimit"], "20Gi")
+        for name, size in (("reviewer", "2Gi"), ("sync", "22Gi")):
+            container = self.container("reviewer", name)
+            self.assertEqual(container["resources"]["requests"]["ephemeral-storage"], size)
+        for role in ("reviewer", "shepherd"):
+            context = self.pod(role)["securityContext"]
+            self.assertEqual((context["fsGroup"], context["fsGroupChangePolicy"]), (10001, "OnRootMismatch"))
         self.assertTrue(reviewer["/repos"][0]["readOnly"])
         self.assertFalse(sync["/repos"][0].get("readOnly", False))
         self.assertEqual(reviewer["/repos"][1], sync["/repos"][1])
@@ -115,7 +122,12 @@ class IsolationTests(unittest.TestCase):
                     "values": ["pr-agent-reviewer", "pr-agent-shepherd"]}]})
                 self.assertTrue(rule.get("to"))
                 if any("ipBlock" in to for to in rule["to"]):
-                    self.assertTrue(all(to.get("ipBlock", {}).get("except") for to in rule["to"]))
+                    exclusions = {item["ipBlock"]["cidr"]: set(item["ipBlock"]["except"])
+                                  for item in rule["to"]}
+                    self.assertEqual(exclusions, {
+                        "0.0.0.0/0": {"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+                                      "100.64.0.0/10", "169.254.0.0/16"},
+                        "::/0": {"fc00::/7", "fe80::/10"}})
                     self.assertEqual(rule["ports"], [{"protocol": "TCP", "port": 443}])
                     continue
                 self.assertEqual({(p["port"], p["protocol"]) for p in rule["ports"]},
