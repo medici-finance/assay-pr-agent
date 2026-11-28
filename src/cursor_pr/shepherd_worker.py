@@ -76,6 +76,11 @@ class Worker:
                     self.landed(job, record, snap.head)
                 else:
                     raise Handoff("Another writer moved the source branch.")
+            if record.get("candidate") and not self.queue.admitted(job, record["candidate"]):
+                # The worker stopped after saving the candidate but before admission committed,
+                # so no push started. Resume from the journal as it was before the candidate.
+                record = record.get("unprepared") or {k: v for k, v in record.items() if k not in ("candidate", "kind")}
+                self.save(job, record)
             if record.get("candidate"):
                 raise Handoff("A previous push has an uncertain outcome. Inspect the source branch.")
             if time.time() - record["started"] > 86400:
@@ -138,7 +143,7 @@ class Worker:
                     kind = "repair"
                     record["repaired_feedback"] = feedback_keys
                 self.check(job, snap)
-                record.update(candidate=commit, kind=kind)
+                record.update(candidate=commit, kind=kind, unprepared=unprepared)
                 self.save(job, record)
                 try:
                     admitted = self.queue.admit_push(job, snap.head, commit)
@@ -168,6 +173,7 @@ class Worker:
         record.update(expected=commit, undo=undo)
         record["commits"].append(commit)
         record.pop("candidate")
+        record.pop("unprepared", None)
         self.save(job, record)
         self.queue.settle_push(job, commit)
 
@@ -207,7 +213,11 @@ class Worker:
     def finish(self, job, record, state, reason, snap):
         if self.queue.finish(job, state, reason=reason):
             record.update(state=state, reason=reason)
-            self.save(job, record)
+            try:
+                self.save(job, record)
+            except OSError:
+                # The terminal state is already in the ledger; still tell the change.
+                log.warning("Could not record the terminal state in the journal for %s %s", *job[:2])
             self.notify(job, reason + (f" Observed head `{snap.head}`." if snap is not None else ""))
 
     def run_job(self, job):
