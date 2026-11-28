@@ -56,7 +56,9 @@ def export(source: Path, destination: Path):
             copied += 1
         if remaining:
             raise ValueError("Unattributed journal files found. Inspect the source before retrying.")
-        return {"adoptions": len(runs), "journals": copied, "project_directories": projects}
+        return {"adoptions": len(runs), "journals": copied, "project_directories": projects,
+                "active_adoptions": sum(row[3] == "active" for row in runs),
+                "adoptions_with_unconfirmed_pushes": sum(row[-1] for row in runs)}
     except BaseException:
         shutil.rmtree(destination)
         raise

@@ -26,6 +26,7 @@ class MigrationTests(unittest.TestCase):
     def test_split_two_projects_keep_debits_and_journals_and_refuse_overwrite(self):
         report = export(self.source, self.dest)
         self.assertEqual((2, 2), (report["adoptions"], report["journals"]))
+        self.assertEqual((2, 0), (report["active_adoptions"], report["adoptions_with_unconfirmed_pushes"]))
         ledger = ShepherdQueue(self.dest / "reviewer")
         for project in self.projects:
             job = project, 7, 41
