@@ -1,0 +1,179 @@
+"""Read a bounded snapshot of one adopted change, using only the configured forge host."""
+from dataclasses import dataclass
+import json
+from urllib.parse import quote
+
+import httpx
+
+from .source import valid_sha
+
+
+class Handoff(Exception):
+    """A fixed operator-facing reason; never include source or credential text."""
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    head: str
+    base: str
+    branch: str
+    target: str
+    pending: bool
+    evidence: tuple
+    human: bool
+
+
+THREADS = """
+query($owner:String!, $repo:String!, $number:Int!) {
+  repository(owner:$owner,name:$repo) {
+    pullRequest(number:$number) {
+      headRefOid baseRefOid reviewDecision
+      commits(last:1) { nodes { commit { oid statusCheckRollup { state } } } }
+      reviewThreads(first:50) {
+        pageInfo { hasNextPage }
+        nodes { isResolved isOutdated path comments(last:1) { nodes { body } } }
+      }
+    }
+  }
+}
+"""
+
+
+class Forge:
+    def __init__(self, project, token, verify, prefix, checks):
+        self.project = project
+        self.github = project.provider == "github"
+        self.prefix = prefix
+        self.checks = checks
+        if self.github:
+            if project.url != "https://github.com/" + project.slug or not checks:
+                raise ValueError("GitHub needs a github.com project and required app-ID/check names")
+            self.root = "https://api.github.com/repos/" + project.slug
+            headers = {"Authorization": "Bearer " + token}
+        else:
+            self.root = project.url.removesuffix("/" + project.slug) + "/api/v4/projects/" + quote(project.slug, safe="")
+            headers = {"PRIVATE-TOKEN": token}
+        self.client = httpx.Client(headers=headers, verify=verify, trust_env=False, timeout=20)
+
+    def request(self, url, **body):
+        with self.client.stream("POST" if body else "GET", url, json=body or None) as response:
+            response.raise_for_status()
+            if 'rel="next"' in response.headers.get("link", "") or response.headers.get("x-next-page"):
+                raise Handoff("Forge results exceed the supported page size.")
+            raw = bytearray()
+            for chunk in response.iter_bytes(65536):
+                raw.extend(chunk)
+                if len(raw) > 2_000_000:
+                    raise Handoff("Forge response exceeds the supported size.")
+            return json.loads(raw)
+
+    def get(self, path):
+        return self.request(self.root + path)
+
+    def snapshot(self, number):
+        project = self.get("")
+        visibility = {"private": 0, "internal": 1, "public": 2}
+        if visibility[project["visibility"]] > visibility[self.project.visibility]:
+            raise Handoff("Project visibility exceeds the configured scope.")
+        if self.github:
+            snapshot = self.github_snapshot(number)
+        else:
+            snapshot = self.gitlab_snapshot(number, project)
+        if (not valid_sha(snapshot.head) or not valid_sha(snapshot.base)
+                or snapshot.branch in (snapshot.target, project["default_branch"])
+                or not snapshot.branch.startswith(self.prefix)):
+            raise Handoff("The branch is outside the worker's configured scope.")
+        path = ("/branches/" if self.github else "/repository/branches/") + quote(snapshot.branch, safe="")
+        branch = self.get(path)
+        if branch["protected"] is not False:
+            raise Handoff("A maintainer must update this protected source branch.")
+        return snapshot
+
+    def github_snapshot(self, number):
+        pr = self.get(f"/pulls/{number}")
+        if (pr["state"] != "open" or pr["number"] != number or
+                any((pr[side].get("repo") or {}).get("full_name") != self.project.slug for side in ("head", "base"))):
+            raise Handoff("The change is closed or crosses repository boundaries.")
+        head, base = pr["head"]["sha"], pr["base"]["sha"]
+        if not valid_sha(head):
+            raise Handoff("The forge returned an invalid source revision.")
+        owner, repo = self.project.slug.split("/")
+        result = self.request("https://api.github.com/graphql", query=THREADS,
+                              variables=dict(owner=owner, repo=repo, number=number))
+        if result.get("errors"):
+            raise Handoff("Review threads could not be checked.")
+        review = result["data"]["repository"]["pullRequest"]
+        if (review["headRefOid"], review["baseRefOid"]) != (head, base):
+            raise Handoff("The branch moved while reading review feedback.")
+        threads = review["reviewThreads"]
+        if threads["pageInfo"]["hasNextPage"]:
+            raise Handoff("Review threads exceed the supported page size.")
+        evidence = []
+        human = review["reviewDecision"] == "CHANGES_REQUESTED"
+        for thread in threads["nodes"]:
+            if thread["isResolved"] is not True:
+                if thread["isOutdated"]:
+                    human = True
+                else:
+                    evidence.append(str(thread["path"]) + ": " + thread["comments"]["nodes"][0]["body"][:1200])
+        result = self.get(f"/commits/{head}/check-runs?filter=latest&per_page=100")
+        runs = result["check_runs"]
+        if len(runs) != result["total_count"]:
+            raise Handoff("The complete set of CI checks could not be read.")
+        seen = set()
+        pending = False
+        for run in runs:
+            key = f'{run["app"]["id"]}/{run["name"]}'
+            if run["head_sha"] != head or key not in self.checks:
+                continue
+            if key in seen:
+                raise Handoff("The required check has ambiguous results.")
+            seen.add(key)
+            if run["status"] != "completed":
+                pending = True
+            elif run["conclusion"] != "success":
+                evidence.append("Required check " + run["name"] + ": " +
+                                ((run.get("output") or {}).get("summary") or str(run["conclusion"]))[:1600])
+        rollup = review["commits"]["nodes"][0]["commit"]
+        if rollup["oid"] != head:
+            raise Handoff("The combined check status describes a different revision.")
+        combined = (rollup.get("statusCheckRollup") or {}).get("state")
+        if combined in ("FAILURE", "ERROR") and not any(item.startswith("Required check ") for item in evidence):
+            raise Handoff("An additional check failed. Inspect its result on the change.")
+        pending = pending or combined not in ("SUCCESS", "FAILURE", "ERROR")
+        return Snapshot(head, base, pr["head"]["ref"], pr["base"]["ref"],
+                        pending or seen != self.checks, tuple(evidence), human)
+
+    def gitlab_snapshot(self, number, project):
+        path = f"/merge_requests/{number}"
+        mr = self.get(path)
+        if (mr["iid"] != number or mr["state"] != "opened" or
+                mr["source_project_id"] != project["id"] or mr["target_project_id"] != project["id"]):
+            raise Handoff("The change is closed or crosses repository boundaries.")
+        head = mr["sha"]
+        target = self.get("/repository/branches/" + quote(mr["target_branch"], safe=""))
+        pipeline = mr.get("head_pipeline") or {}
+        evidence = []
+        pending = pipeline.get("sha") != head or pipeline.get("status") != "success"
+        if pipeline.get("sha") == head and pipeline.get("status") == "failed":
+            jobs = self.get(f'/pipelines/{int(pipeline["id"])}/jobs?scope%5B%5D=failed&per_page=100')
+            for job in jobs:
+                if job["allow_failure"] is False:
+                    evidence.append("Failed CI job " + job["name"] + ": " + str(job.get("failure_reason")))
+            pending = not evidence
+        human = False
+        for discussion in self.get(path + "/discussions?per_page=100"):
+            for note in discussion["notes"]:
+                if note.get("resolvable") and note.get("resolved") is not True:
+                    if note.get("internal") is not False or note.get("confidential") or note.get("system"):
+                        human = True
+                    else:
+                        evidence.append(note["body"][:1200])
+        return Snapshot(head, target["commit"]["id"], mr["source_branch"], mr["target_branch"],
+                        pending, tuple(evidence), human)
+
+    def notice(self, number, body):
+        if self.github:
+            self.request(self.root + f"/issues/{number}/comments", body=body)
+        else:
+            self.request(self.root + f"/merge_requests/{number}/notes", body=body)

@@ -1,0 +1,169 @@
+import json
+from dataclasses import replace
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from cursor_pr.config import Project
+from cursor_pr.shepherd_forge import Forge, Handoff, Snapshot
+from cursor_pr.shepherd_git import Workspace
+from cursor_pr.shepherd_queue import ShepherdQueue
+from cursor_pr.shepherd_worker import Worker
+
+
+class WorkerTests(unittest.TestCase):
+    def setUp(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.root = Path(root.name)
+        self.queue = ShepherdQueue(self.root)
+        self.project = Project("github", "https://github.com/org/repo", "org/repo", self.root, frozenset({27}))
+        self.forge = Mock(project=self.project)
+        self.repo = Mock()
+        self.job = (self.project.key, 12, 32)
+        self.queue.commands(*self.job[:2], [(32, 27, "/shepherd")])
+        self.snap = Snapshot("a"*40, "b"*40, "work/x", "main", False, (), False)
+        self.forge.snapshot.return_value = self.snap
+        self.repo.fetch.return_value = self.snap.base
+        self.worker = Worker(self.queue, self.forge, self.root, lambda _: self.repo, 6000, 30000, 2)
+
+    def reviewed(self, head, findings=(), state="reviewed"):
+        self.queue.request_review(self.job, head)
+        self.assertTrue(self.queue.start_review(self.job, head, 6000, 30000))
+        self.queue.reviewed(self.job, head, dict(head=head, state=state, findings=list(findings)))
+
+    def record(self):
+        return json.loads(self.worker.path(self.job).read_text())
+
+    def test_ci_wait_then_independent_review_then_ready(self):
+        self.forge.snapshot.return_value = replace(self.snap, pending=True)
+        self.worker.process(self.job)
+        self.assertEqual(self.queue.pending_reviews(), [])
+        self.forge.snapshot.return_value = self.snap
+        self.worker.process(self.job)
+        self.assertTrue(self.queue.pending_reviews())
+        self.reviewed(self.snap.head)
+        self.worker.process(self.job)
+        self.assertEqual(self.record()["state"], "ready")
+        self.repo.push.assert_not_called()
+
+    def test_partial_review_and_outstanding_human_do_not_establish_readiness(self):
+        self.reviewed(self.snap.head, state="partial")
+        self.worker.process(self.job)
+        self.assertEqual(self.record()["state"], "blocked")
+        self.repo.fetch.assert_not_called()
+
+    def test_ready_requires_absence_of_human_block(self):
+        self.reviewed(self.snap.head)
+        self.forge.snapshot.return_value = replace(self.snap, human=True)
+        self.worker.process(self.job)
+        self.assertEqual(self.record()["state"], "blocked")
+
+    @patch("cursor_pr.shepherd_worker.propose")
+    def test_repair_records_one_push_and_requests_independent_candidate_review(self, propose):
+        self.reviewed(self.snap.head, ["wrong result"])
+        self.repo.repair_commit.return_value = new = "c"*40
+        def repair(*args, reserve, **kwargs):
+            self.assertTrue(reserve(340))
+            return Mock(status="proposed", patch=b"patch")
+        propose.side_effect = repair
+        self.worker.process(self.job)
+        self.repo.push.assert_called_once_with(self.snap, new)
+        self.assertEqual(self.queue.usage(self.job), (1, 6340))
+        self.assertTrue(self.queue.pending_reviews())
+        self.assertEqual(self.record()["commits"], [new])
+        self.forge.snapshot.return_value = replace(self.snap, head=new)
+        self.reviewed(new)
+        self.worker.process(self.job)
+        self.assertEqual(self.record()["state"], "ready")
+
+    def test_moved_head_and_uncertain_prior_push(self):
+        self.worker.process(self.job)
+        self.forge.snapshot.return_value = replace(self.snap, head="c"*40)
+        self.worker.process(self.job)
+        self.assertEqual(self.record()["state"], "blocked")
+        self.repo.push.assert_not_called()
+
+    def test_merge_current_rechecks_stop_before_push(self):
+        self.reviewed(self.snap.head)
+        self.repo.fetch.return_value = "d"*40
+        def stop(*args):
+            self.queue.commands(*self.job[:2], [(33, 27, "/shepherd stop")])
+            return "c"*40
+        self.repo.merge_base_tip.side_effect = stop
+        self.worker.process(self.job)
+        self.repo.push.assert_not_called()
+        self.forge.notice.assert_not_called()
+
+
+class ForgeTests(unittest.TestCase):
+    def test_gitlab_verifies_head_pipeline_and_discussion_visibility(self):
+        project = Project("gitlab", "https://gitlab.example/group/repo", "group/repo", Path("/tmp"), frozenset({1}))
+        forge = Forge(project, "dummy", True, "work/", set())
+        self.addCleanup(forge.client.close)
+        head = "a"*40
+        mr = dict(iid=1, state="opened", source_project_id=12, target_project_id=12, sha=head,
+                  source_branch="work/test", target_branch="main", head_pipeline=dict(sha="c"*40, status="success"))
+        rows = {"": dict(id=12, visibility="private", default_branch="main"), "/merge_requests/1": mr,
+                "/repository/branches/main": dict(commit=dict(id="b"*40)),
+                "/repository/branches/work%2Ftest": dict(protected=False),
+                "/merge_requests/1/discussions?per_page=100": [dict(notes=[
+                    dict(resolvable=True, resolved=False, internal=True, body="private note")])]}
+        forge.get = rows.__getitem__
+        snap = forge.snapshot(1)
+        self.assertTrue(snap.pending)
+        self.assertTrue(snap.human)
+        self.assertEqual(snap.evidence, ())
+        mr.update(source_project_id=99)
+        with self.assertRaises(Handoff):
+            forge.snapshot(1)
+
+    def test_github_checks_bind_app_name_and_sha(self):
+        project = Project("github", "https://github.com/org/repo", "org/repo", Path("/tmp"), frozenset({1}))
+        forge = Forge(project, "dummy", True, "work/", {"42/tests"})
+        self.addCleanup(forge.client.close)
+        head, base = "a"*40, "b"*40
+        def ref(sha, branch):
+            return dict(repo=dict(full_name=project.slug), sha=sha, ref=branch)
+        pr = dict(number=1, state="open", head=ref(head, "work/fix"), base=ref(base, "main"))
+        check = dict(app=dict(id=42), name="tests", head_sha=head, status="completed", conclusion="success")
+        rows = {"": dict(visibility="private", default_branch="main"), "/pulls/1": pr, "/branches/work%2Ffix": dict(protected=False),
+                f"/commits/{head}/check-runs?filter=latest&per_page=100": dict(total_count=1, check_runs=[check])}
+        forge.get = rows.__getitem__
+        review = dict(headRefOid=head, baseRefOid=base, reviewDecision=None,
+                      reviewThreads=dict(pageInfo=dict(hasNextPage=False), nodes=[]),
+                      commits=dict(nodes=[dict(commit=dict(oid=head,statusCheckRollup=dict(state="SUCCESS")))]))
+        forge.request = Mock(return_value=dict(data=dict(repository=dict(pullRequest=review))))
+        self.assertFalse(forge.snapshot(1).pending)
+        check["app"]["id"] = 7
+        self.assertTrue(forge.snapshot(1).pending)
+        rows[""]["visibility"] = "public"
+        with self.assertRaises(Handoff):
+            forge.snapshot(1)
+
+
+class GitTests(unittest.TestCase):
+    def test_fast_forward_and_rewind_race_against_real_git_remote(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            remote = root/"remote"
+            repo = root/"objects"
+            repo.mkdir()
+            subprocess.run(["git", "init", "--bare", "-q", str(remote)], check=True)
+            work = Workspace(repo, str(remote), "unused", True)
+            # Hermetic test transport only. Production pins HTTPS and refuses redirects.
+            work.env["GIT_ALLOW_PROTOCOL"] = "file"
+            tree = work.git("mktree", data=b"")
+            base = work.git("commit-tree", tree, "-m", "base")
+            head = work.git("commit-tree", tree, "-p", base, "-m", "head")
+            new = work.git("commit-tree", tree, "-p", head, "-m", "new")
+            snap = Snapshot(head, base, "work/fix", "main", False, (), False)
+            work.git("push", str(remote), f"{base}:refs/heads/main", f"{head}:refs/heads/work/fix")
+            self.assertEqual(work.fetch(snap), base)
+            work.push(snap, new)
+            # A stale CAS must fail even when our proposed commit would fast-forward a rewound branch.
+            subprocess.run(["git", "-C", str(remote), "update-ref", "refs/heads/work/fix", base], check=True)
+            with self.assertRaises(Handoff):
+                work.push(snap, new)
