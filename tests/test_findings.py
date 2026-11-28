@@ -110,6 +110,14 @@ class ParseAnswerTests(unittest.TestCase):
         raw = envelope([dict(issue(end=4), relevant_code="```python\nfirst()\nwrong()\nthird()\n```")])
         self.assertEqual(engine.parse_answer(raw, anchors, explain_dropped=True)["dropped"][0]["unmatched_quote_row"], 3)
 
+    def test_a_fenced_quote_whose_code_repeats_its_language_tag_counts_from_the_fence(self):
+        anchors = {"a.py": {2: "first()"}}
+        for quote, row in (("```python\npython\n```", 2), ("\n```python\npython\n```", 3), ("~~~ py\npy\n~~~", 2),
+                           ("\r\n```python\r\npython\r\n```", 3)):
+            with self.subTest(quote=quote):
+                raw = envelope([dict(issue(), relevant_code=quote)])
+                self.assertEqual(engine.parse_answer(raw, anchors, explain_dropped=True)["dropped"][0]["unmatched_quote_row"], row)
+
     def test_a_hunk_marker_in_the_quote_does_not_count_as_the_unmatched_row(self):
         anchors = {"a.py": {2: "first()", 3: "second()", 4: "third()"}}
         raw = envelope([dict(issue(end=4), relevant_code="__new hunk__\nfirst()\nsecond()\nwrong()")])

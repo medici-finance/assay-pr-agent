@@ -832,8 +832,9 @@ def explain_rejection(issue, anchors, dropped):
         content = fenced_quote(quote, whole=True)
         if content:
             # Number rows as the model wrote them, counting the opening fence and anything above it.
-            at = quote.find(content)
-            offset = len(LINE_ENDING.split(quote[:at])) - 1 if at >= 0 else 0
+            # Searching for the content could land on the info string when the code repeats it.
+            opening = next(token for token in MARKDOWN.parse(quote) if token.type == "fence").map[0]
+            offset = opening + 1
             quote = content
     # Keep the snippet's row numbers even when its elisions and hunk markers are skipped.
     numbered = [(number, part) for number, line in enumerate(LINE_ENDING.split(quote), 1 + offset)
