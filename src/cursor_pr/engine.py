@@ -909,6 +909,9 @@ def aligned_markers(rows, cited, *, from_end=False):
         bare = re.sub(r"^(?:[ \t]*\+| )", "", row, count=1)
         # A blank row has no checkable part but still has to match a blank line.
         forms = [(form, (checkable(form) or [(form, None, form)])[0]) for form in dict.fromkeys((row, bare))]
+        # Without its marker a row such as `+    ...` reads as an elision, as the validator would read it.
+        elision = any(part is ELIDED for _, part in forms)
+        forms = [(form, part) for form, part in forms if part is not ELIDED]
         for index in range(remaining, len(cited)):
             line_no, line = cited[index]
             match = next((form for form, part in forms
@@ -918,7 +921,9 @@ def aligned_markers(rows, cited, *, from_end=False):
                 remaining = index + 1
                 break
         else:
-            return None
+            if not elision:
+                return None
+            kept.append(bare)
     return "\n".join(kept)
 
 

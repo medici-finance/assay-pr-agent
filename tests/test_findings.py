@@ -114,6 +114,16 @@ class ParseAnswerTests(unittest.TestCase):
                 dropped = engine.parse_answer(raw, anchors, explain_dropped=True)["dropped"][0]
                 self.assertEqual((dropped["unmatched_quote_row"], dropped["diff_markers"]), (2, hint))
 
+    def test_a_copied_row_that_reads_as_an_elision_without_its_marker_does_not_fail_the_pass(self):
+        anchors = {"a.py": {2: "class P(Protocol):", 3: "    def f(self):", 4: "        ...", 5: "x = 1"}}
+        for quote, end in (("+class P(Protocol):\n+    def f(self):\n+        ...", 4),
+                           ("+class P(Protocol):\n+    # ...\n+x = 1", 5)):
+            with self.subTest(quote=quote):
+                raw = envelope([dict(issue(end=end), relevant_code=quote), issue()])
+                parsed = engine.parse_answer(raw, anchors, explain_dropped=True)
+                self.assertEqual(len(parsed["findings"]), 1)
+                self.assertEqual(parsed["dropped"][0]["unmatched_quote_row"], 1)
+
     def test_diff_marker_hint_ignores_a_trailing_whitespace_row(self):
         anchors = {"a.py": {2: "+v", 3: "v", 4: "n()"}}
         raw = envelope([dict(issue(end=4), relevant_code="+v\n+v\n+n()\n  ")])
