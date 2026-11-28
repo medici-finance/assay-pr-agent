@@ -300,6 +300,8 @@ class ShepherdIntakeTests(unittest.TestCase):
         self.queue_two_reviews()
         run = self.cycle_with([8], True)
         self.assertEqual(self.queue.review_result(self.job, self.head)["state"], "closed")
+        self.assertEqual(self.queue.active(), [(self.project.key, 8, 95)])
+        self.assertFalse(self.queue.reserve(self.job, 1, token_limit=10, attempt_limit=2))
         self.assertEqual(run.call_args.args[1], 8)
         self.assertEqual(run.call_args.kwargs["private_head"], "c" * 40)
 
@@ -371,3 +373,16 @@ class ShepherdIntakeTests(unittest.TestCase):
              patch("cursor_pr.poll.run_review", return_value="reviewed") as run, self.assertLogs(level="ERROR"):
             self.poll([self.note(90, "/review")])
         run.assert_called_once()
+
+    def test_closed_change_without_queued_review_ends_its_adoption(self):
+        self.jobs.shepherd = self.queue
+        self.poll([self.note(91, "/shepherd")])
+        with patch("cursor_pr.discovery.open_changes", return_value=([], False)), \
+             patch("cursor_pr.discovery.comment_threads", return_value=({}, True)):
+            cycle({self.project.key: self.project}, self.path, self.jobs, {self.project.key: self.now})
+        self.assertEqual(self.queue.active(), [self.job])
+        with patch("cursor_pr.discovery.open_changes", return_value=([], True)), \
+             patch("cursor_pr.discovery.comment_threads", return_value=({}, True)):
+            cycle({self.project.key: self.project}, self.path, self.jobs, {self.project.key: self.now})
+        self.assertEqual(self.queue.active(), [])
+        self.assertFalse(self.queue.reserve(self.job, 1, token_limit=10, attempt_limit=2))
