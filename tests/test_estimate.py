@@ -140,6 +140,24 @@ class EstimateTests(unittest.TestCase):
         self.assertEqual(estimated, limit)
         self.assertEqual(packed[0], expected)
 
+    def test_unknown_model_restores_a_file_removed_early_in_the_batch(self):
+        patches = (
+            "नमस्ते दुनिया" * 94, "abcdefghijklmnop" * 600,
+            " hello" * 960, " hello" * 120, " hello" * 120,
+        )
+        files = [
+            source.File(f"{name}.py", "@@ -0,0 +1 @@\n+#" + text + "\n", "added")
+            for name, text in zip("abcde", patches)
+        ]
+        expected = engine.pack(files, [], frozenset({"a.py", "b.py"}))
+        limit = engine.tokens(expected[0])
+        for name in ("a.py", "b.py"):
+            self.assertGreater(engine.tokens(engine.pack(files, [], frozenset({name, "c.py"}))[0]), limit)
+        packed, estimated, _, degraded = cli.fit(files, [], limit)
+        self.assertEqual(degraded, ["a.py", "b.py"])
+        self.assertEqual(estimated, limit)
+        self.assertEqual(packed, expected)
+
 
 if __name__ == "__main__":
     unittest.main()

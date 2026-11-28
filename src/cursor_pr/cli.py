@@ -172,22 +172,39 @@ def fit_patch(files, checks, limit, title, description, *, model=None, **options
     while estimated <= limit and smallest < largest:
         count = (smallest + largest) // 2
         candidate = pack(files, checks, frozenset(dropped[:count]), title, description, **options)
-        candidate_size = tokens(candidate[0], model)
+        candidate_counts = token_counts(candidate[0], model)
+        candidate_size = max(candidate_counts)
         if candidate_size <= limit:
             prompt, anchors, unseen, has_text = candidate
+            counts = candidate_counts
             estimated = candidate_size
             largest = count
         else:
             smallest = count + 1
-    del dropped[largest:]
+    skipped = set(dropped[:largest])
     fits = has_text and estimated <= limit
-    if (title or description) and (not fits or len(dropped) > 1):
-        fitted, estimate, _, skipped, _ = fit_patch(files, checks, limit, "", "", model=model, **options)
-        if fitted[3] and estimate <= limit and (not fits or len(skipped) < len(dropped)):
-            return fitted, estimate, full, skipped, False
+    if fits and len(overhead) > 1 and len(skipped) > 1:
+        # An earlier greedy choice can become unnecessary after later removals.
+        # Try adding back plausible files in reverse order and recount the whole prompt.
+        for path in reversed(dropped[:largest]):
+            if len(skipped) == 1:
+                break  # The full prompt is already known to be over budget.
+            if path not in fits_alone or any(total + size > limit for total, size in zip(counts, sizes[path])):
+                continue
+            candidate = pack(files, checks, skipped - {path}, title, description, **options)
+            candidate_counts = token_counts(candidate[0], model)
+            if max(candidate_counts) <= limit:
+                prompt, anchors, unseen, has_text = candidate
+                counts = candidate_counts
+                estimated = max(counts)
+                skipped.remove(path)
+    if (title or description) and (not fits or len(skipped) > 1):
+        fitted, estimate, _, without_metadata, _ = fit_patch(files, checks, limit, "", "", model=model, **options)
+        if fitted[3] and estimate <= limit and (not fits or len(without_metadata) < len(skipped)):
+            return fitted, estimate, full, without_metadata, False
     if not fits:
         return full_pack, full, full, [], bool(title or description)
-    return (prompt, anchors, unseen, has_text), estimated, full, sorted(dropped), bool(title or description)
+    return (prompt, anchors, unseen, has_text), estimated, full, sorted(skipped), bool(title or description)
 
 
 def shown_description(kind, fates):
