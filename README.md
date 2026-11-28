@@ -409,10 +409,13 @@ Qualgen uses local CPU, disk and Git history. Its advisories go into the review 
 
 The worker interface `cursor_pr.shepherd_repair.propose` takes a local checkout, its immutable
 change head and merge base, current review or CI evidence, the configured model, the resolved
-regular input-token limit and a durable budget reservation callback. It constructs a prompt from
+regular input-token limit, a durable budget reservation callback and operator-selected exact file paths. It constructs a prompt from
 Git objects, estimates it with the review tokenizer, and calls the selected review provider once
 with the regular 120-second timeout. A caller reserves one attempt and the entire estimated
 input before inference. The result includes that estimate and the usage the provider returned.
+
+An empty allowlist disables model calls. A maintainer chooses individual application source files from
+trusted deployment settings. A pull request cannot extend this list.
 
 A proposal replaces one unique sequence of whole lines shown in a hunk in a changed regular
 source file. The result carries the path, replacement file bytes and a unified patch for the

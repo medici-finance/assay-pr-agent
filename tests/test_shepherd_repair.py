@@ -41,7 +41,7 @@ class RepairTest(unittest.TestCase):
             return parse(raw, anchors)
 
         options = dict(base=self.base, head=self.head, evidence="Expected 42, got 1",
-                       model="fixture", max_input_tokens=6000, reserve=self.reserve)
+                       model="fixture", max_input_tokens=6000, reserve=self.reserve, allowed_paths=["value.py"])
         options.update(kwargs)
         with patch.object(repair.engine, "invoke", side_effect=answer) as self.invoke, \
                 patch.object(repair.providers, "cursor_account"), patch.object(repair.engine, "tokens", return_value=200):
@@ -83,13 +83,13 @@ class RepairTest(unittest.TestCase):
         path.write_text("def g():\n" + repeated)
         self.git("commit", "-qam", "change first line")
         head = self.git("rev-parse", "HEAD").decode().strip()
-        _, patches = repair.capture(self.repo, base, head)
+        _, patches = repair.capture(self.repo, base, head, ["value.py"])
         self.assertLess(len(patches["value.py"]), 512)
 
     def test_reads_bare_worker_checkout(self):
         bare = self.repo / "mirror.git"
         self.git("clone", "--bare", "--quiet", str(self.repo), str(bare))
-        sources, _ = repair.capture(bare, self.base, self.head)
+        sources, _ = repair.capture(bare, self.base, self.head, ["value.py"])
         self.assertIn("value.py", sources)
 
     def test_result_stays_within_capture_limits(self):
@@ -106,7 +106,27 @@ class RepairTest(unittest.TestCase):
         self.git("add", "one.py", "two.py")
         self.git("commit", "-qm", "multi-file change")
         head = self.git("rev-parse", "HEAD").decode().strip()
-        self.assertIsNone(repair.capture(self.repo, self.base, head))
+        self.assertIsNone(repair.capture(self.repo, self.base, head, ["one.py", "two.py", "value.py"]))
+
+    def test_explicit_source_allowlist_is_required(self):
+        for allowed_paths in ([], ["other.py"], ["*.py"], "value.py", None):
+            self.assertEqual("needs-human", self.propose(allowed_paths=allowed_paths).status)
+            self.invoke.assert_not_called()
+            self.reserve.assert_not_called()
+
+    def test_blank_context_cannot_target_an_unshown_occurrence(self):
+        self.git("config", "diff.suppressBlankEmpty", "true")
+        source = self.repo / "value.py"
+        content = "first()\n\nsecond()\nthird()\n" + "more()\n" * 11 + "first()\nsecond()\n"
+        source.write_text(content)
+        self.git("commit", "-qam", "base with blank context")
+        base = self.git("rev-parse", "HEAD").decode().strip()
+        source.write_text(content.replace("third()", "new()"))
+        self.git("commit", "-qam", "change")
+        head = self.git("rev-parse", "HEAD").decode().strip()
+        sources, _ = repair.capture(self.repo, base, head, ["value.py"])
+        edit = dict(path="value.py", before="first()\nsecond()\n", after="elsewhere()\n")
+        self.assertEqual("needs-human", repair.render(edit, sources, 20, None).status)
 
     def test_wrong_head_does_not_spend(self):
         self.assertEqual("needs-human", self.propose(head=self.base).status)
@@ -129,7 +149,8 @@ class RepairTest(unittest.TestCase):
 
     def test_rejected_paths_never_reach_model(self):
         for path in (".github/workflows/job.py", ".git/config", "test_value.py", "value.lock",
-                     "ci/tasks.py", "setup.py", "crate/build.rs", "hatch_build.py", "value\n.py", "-value.py"):
+                     "ci/tasks.py", "setup.py", "crate/build.rs", "hatch_build.py", "vite.config.ts", "gatsby-node.js",
+                     "cypress/e2e/checkout.cy.ts", "value\n.py", "-value.py"):
             self.assertFalse(repair.eligible(path), path)
 
     def test_symlink_and_binary_and_executable_are_excluded(self):

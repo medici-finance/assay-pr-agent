@@ -41,13 +41,15 @@ class Proposal:
 
 
 def eligible(path):
+    parts = path.lower().split("/")
+    name = parts[-1]
     return (len(path) <= 240 and PATH.fullmatch(path)
             and Path(path).suffix in SOURCE_SUFFIXES
-            and not any(part.lower() in {"ci", "scripts", "vendor", "node_modules", "test", "tests",
-                                         "__tests__", "testdata", "fixtures"} for part in path.split("/"))
-            and engine.rank(path) == 3
-            and Path(path).name.lower() not in {"setup.py", "conftest.py", "noxfile.py", "gulpfile.js",
-                                                "gruntfile.js", "build.rs", "hatch_build.py"})
+            and not set(parts[:-1]).intersection({"ci", "scripts", "vendor", "node_modules", "test", "tests",
+                                                  "__tests__", "testdata", "fixtures", "cypress"})
+            and engine.rank(path) == 3 and ".cy." not in name and ".config." not in name
+            and name not in {"setup.py", "conftest.py", "noxfile.py", "gulpfile.js", "gruntfile.js",
+                             "build.rs", "hatch_build.py", "gatsby-node.js", "gatsby-node.ts"})
 
 
 def read_lines(repo, commit, path, deadline):
@@ -66,7 +68,7 @@ def read_lines(repo, commit, path, deadline):
     return [line + "\n" for line in lines[:-1]]
 
 
-def capture(repo, base, head):
+def capture(repo, base, head, allowed_paths):
     deadline = time.monotonic() + 30
     if not valid_sha(base) or not valid_sha(head):
         return None
@@ -85,7 +87,7 @@ def capture(repo, base, head):
     diff_bytes = 0
     for status, raw in zip(fields[::2], fields[1::2]):
         path = raw.decode("utf-8", "replace")
-        if not eligible(path):
+        if path not in allowed_paths or not eligible(path):
             continue
         old = [] if status == b"A" else read_lines(repo, base, path, deadline)
         new = read_lines(repo, head, path, deadline)
@@ -109,13 +111,14 @@ def capture(repo, base, head):
         patches[path] = patch.decode("utf-8", "replace")
         # Only the head rows rendered together in one hunk are eligible preimages.
         hunks = []
-        for row in patches[path].split("\n")[:-1]:
-            line = row + "\n"
-            if line.startswith("@@"):
-                hunks.append([])
-            elif line[0] in " +":
-                hunks[-1].append(line[1:])
-        sources[path] = new, ["".join(hunk) for hunk in hunks]
+        for match in re.finditer(r"^@@ -[0-9]+(?:,[0-9]+)? \+([0-9]+)(?:,([0-9]+))? @@", patches[path], re.M):
+            first = int(match[1])
+            count = int(match[2]) if match[2] is not None else 1
+            if count:
+                if first < 1 or first - 1 + count > len(new):
+                    return None
+                hunks.append("".join(new[first - 1:first - 1 + count]))
+        sources[path] = new, hunks
     return sources, patches
 
 
@@ -177,13 +180,15 @@ def render(edit, sources, cost, usage):
     return Proposal("proposed", cost, usage, path, updated, encoded_patch)
 
 
-def propose(repo, *, base, head, evidence, model, max_input_tokens, reserve):
+def propose(repo, *, base, head, evidence, model, max_input_tokens, reserve, allowed_paths=()):
     """Return one verified preimage replacement. Reserve charges one attempt and its estimated input."""
+    if not isinstance(allowed_paths, (tuple, list, set, frozenset)) or not allowed_paths:
+        return Proposal("needs-human")
     if (type(max_input_tokens) is not int or max_input_tokens < 1 or not isinstance(evidence, str)
             or not evidence.strip() or len(evidence) > 16_384):
         return Proposal("needs-human")
     try:
-        snapshot = capture(repo, base, head)
+        snapshot = capture(repo, base, head, allowed_paths)
     except (ReviewError, OSError, subprocess.SubprocessError):
         snapshot = None
     if not snapshot or not snapshot[0]:
