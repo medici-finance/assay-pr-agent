@@ -398,6 +398,18 @@ class DroppedSummaryTests(unittest.TestCase):
             self.assertEqual("at line 50 — cited line outside the reviewed patch." in body, shown)
             self.assertEqual("No findings failed the citation or quote checks" in body, not shown)
 
+    def test_diagnostic_details_show_a_repeated_rejection_once(self):
+        repeated = {"path": "a.py", "line": 9, "reason": "cited line outside the reviewed patch"}
+        other = {"path": "b.py", "line": 4, "reason": "malformed finding"}
+        report = self.report(explain_dropped=True, state="findings-dropped", dropped=[repeated] * 5 + [other])
+        with patch.object(cli, "post_comment") as post:
+            cli.publish("org/repo#1", "a" * 40, report)
+        body = post.call_args.args[3]
+        self.assertIn("Dropped 5 model findings: cited line outside the reviewed patch.", body)
+        self.assertEqual(body.count("at line 9 —"), 1)
+        self.assertIn("` b.py ` at line 4 — malformed finding.", body)
+        self.assertNotIn("additional rejections omitted", body)
+
     def test_diagnostic_rerun_ignores_a_shared_cache_and_reports_the_fresh_result(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

@@ -378,7 +378,9 @@ def evidence(report):
 
 def rejection_rows(dropped):
     """Locations of the findings the checks rejected. An over-limit finding passed them, so only its count shows."""
-    rejected = [item for item in dropped if item["reason"] != engine.OVER_LIMIT]
+    # A reply can repeat one finding through YAML aliases; one row per distinct rejection.
+    distinct = {json.dumps(item, sort_keys=True): item for item in dropped if item["reason"] != engine.OVER_LIMIT}
+    rejected = list(distinct.values())
     rows = []
     for item in rejected[:engine.REJECTION_DETAILS]:
         where = fence(item["path"], 100) or "Unknown path"
