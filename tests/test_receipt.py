@@ -207,6 +207,44 @@ class ReceiptTests(unittest.TestCase):
         self.assertFalse(updated["AlreadyPosted"])
         self.assertIn("Checks: 2 of 2 complete.", updated["Body"])
 
+    def test_evidence_omitted_for_the_receipt_does_not_republish_the_same_comment(self):
+        project = SimpleNamespace(key="github/org/repo", visibility="private")
+        head = "a" * 40
+        rows = [f"evidence {i:03} " + "x" * 200 for i in range(120)]
+        diff_map = dict(cli.visual.survey([APP]), shown=[APP.path])
+        for mode, extra, evidence_owner, evidence_name in (
+            ("visual", {"map": diff_map}, cli, "evidence"),
+            ("regular", {"qualgen": {}}, cli.history, "summary"),
+        ):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp, \
+                 patch.object(evidence_owner, evidence_name, return_value=rows) as evidence:
+                value = report(head=head, omitted=[], **extra)
+                with patch.object(cli, "post_comment") as post:
+                    cli.publish("org/repo#1", head, value)
+                    baseline = post.call_args.args[3]
+                    value["receipt"] = receipt.build(value)
+                    cli.publish("org/repo#1", head, value)
+                    fitted = post.call_args.args[3]
+                hidden = next(i for i, row in enumerate(rows) if row in baseline and row not in fitted)
+                edited = rows.copy()
+                edited[hidden] = rows[hidden].replace("x", "y")
+                with patch.object(source, "run_forge") as forge:
+                    cli.publish("org/repo#1", head, value, project=project, state=Path(tmp))
+                    value.update(model_invocations=0, cache_hit=True)
+                    value["receipt"] = receipt.build(value)
+                    cli.publish("org/repo#1", head, value, project=project, state=Path(tmp))
+                    evidence.return_value = edited
+                    cli.publish("org/repo#1", head, value, project=project, state=Path(tmp))
+                    edited[0] = rows[0].replace("x", "z")
+                    cli.publish("org/repo#1", head, value, project=project, state=Path(tmp))
+                first, cached, retry, updated = (call.kwargs["publication"] for call in forge.call_args_list)
+                self.assertNotEqual(first["Body"], cached["Body"])
+                self.assertTrue(cached["AlreadyPosted"])
+                self.assertEqual(cached["Body"], retry["Body"])
+                self.assertTrue(retry["AlreadyPosted"])
+                self.assertNotEqual(first["Body"], updated["Body"])
+                self.assertFalse(updated["AlreadyPosted"])
+
     def test_pending_publication_from_an_older_worker_still_deduplicates(self):
         project = SimpleNamespace(key="github/org/repo", visibility="private")
         head = "a" * 40
@@ -219,6 +257,41 @@ class ReceiptTests(unittest.TestCase):
         retry = forge.call_args.kwargs["publication"]
         self.assertTrue(retry["AlreadyPosted"])
         self.assertIn("Coverage: counts unavailable for this saved review.", retry["Body"])
+
+    def test_cached_retry_recognizes_an_existing_receipt_based_key(self):
+        project = SimpleNamespace(key="github/org/repo", visibility="private")
+        head = "a" * 40
+        rows = [f"evidence {i:03} " + "x" * 200 for i in range(120)]
+        value = report(head=head, omitted=[], map=dict(cli.visual.survey([APP]), shown=[APP.path]))
+        value["receipt"] = receipt.build(value)
+        baseline = "\n".join(cli.visual.comment(value, rows)) + "\n"
+        old_body = "\n".join(cli.visual.comment(value, rows, receipt_lines=receipt.render(value["receipt"]))) + "\n"
+        old_key = receipt.dedupe_body(baseline, value)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge") as forge, \
+             patch.object(cli, "evidence", return_value=rows):
+            source.post_comment(project, 1, head, old_body, Path(tmp), dedupe_body=old_key)
+            value.update(model_invocations=0, cache_hit=True)
+            value["receipt"] = receipt.build(value)
+            cli.publish("org/repo#1", head, value, project=project, state=Path(tmp))
+            self.assertEqual(len(list((Path(tmp) / "publications").glob("*.posted"))), 1)
+        first, retried = (call.kwargs["publication"] for call in forge.call_args_list)
+        self.assertNotEqual(first["Body"], retried["Body"])
+        self.assertTrue(retried["AlreadyPosted"])
+
+    def test_legacy_marker_stops_old_retries_but_allows_a_new_fitted_body(self):
+        project = SimpleNamespace(key="github/org/repo", visibility="private")
+        head = "a" * 40
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge") as forge:
+            state = Path(tmp)
+            source.post_comment(project, 1, head, "First fitted review", state, dedupe_body="first",
+                                legacy_dedupe_body="legacy")
+            source.post_comment(project, 1, head, "Older worker retry", state, dedupe_body="legacy")
+            source.post_comment(project, 1, head, "New visible evidence", state, dedupe_body="second",
+                                legacy_dedupe_body="legacy")
+            source.post_comment(project, 1, head, "First fitted retry", state, dedupe_body="first",
+                                legacy_dedupe_body="legacy")
+        self.assertEqual([call.kwargs["publication"]["AlreadyPosted"] for call in forge.call_args_list],
+                         [False, True, False, True])
 
 
 if __name__ == "__main__":

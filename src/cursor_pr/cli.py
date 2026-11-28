@@ -40,6 +40,7 @@ from . import visual
 
 MAX_DEGRADED_ROWS = 50
 FORGE_COMMENT_BYTES = 16 * 1024
+RECEIPT_COST_BYTES = 512
 COMPACT_FINDING_MESSAGE = 140
 # Each tier's whole budget is this multiple of the configured input-token limit.
 TIERS = {"regular": 1, "mid": 2, "max": 10}
@@ -394,6 +395,28 @@ def rejection_rows(dropped):
     return rows
 
 
+def render_publication(format_summary, report, max_bytes):
+    """Fit the posted content and use it for retry identity without the variable costs."""
+    if "receipt" not in report:
+        return format_summary([]), {}
+
+    cost, coverage = receipt.render(report["receipt"])
+    # Different billing text must leave the same room for evidence on a cached retry.
+    fitted_cost = cost + " " * max(0, RECEIPT_COST_BYTES - size_of(cost))
+    text = format_summary([fitted_cost, coverage])
+    if size_of(text) > max_bytes:
+        # A very full comment might only fit with the actual cost line.
+        fitted_cost = cost
+        text = format_summary([cost, coverage])
+
+    fitted_footer = comment_text(receipt.footer([fitted_cost, coverage]))
+    content = text.removesuffix(fitted_footer)
+    text = content + comment_text(receipt.footer([cost, coverage]))
+    legacy_body = receipt.dedupe_body(format_summary([]), report)
+    visible = content + comment_text(receipt.footer([coverage]))
+    return text, {"dedupe_body": visible, "legacy_dedupe_body": legacy_body}
+
+
 def publish(address, head, report, *, project=None, state=None):
     _, number = address.rsplit("#", 1)
     state = state if state is not None else state_dir()
@@ -401,16 +424,15 @@ def publish(address, head, report, *, project=None, state=None):
         # Fixed text from the command table. A repeat at the same head finds it already posted.
         post_comment(project, int(number), head, help_text(), state)
         return
-    receipt_lines = receipt.render(report["receipt"]) if "receipt" in report else []
     if "map" in report:
         # A visual review is a comment of its own shape, laid out and bounded by its module.
         details = evidence(report)
-        baseline = "\n".join(visual.comment(report, details)) + "\n"
-        text = ("\n".join(visual.comment(report, details, receipt_lines=receipt_lines)) + "\n"
-                if receipt_lines else baseline)
+        def format_visual(lines):
+            return "\n".join(visual.comment(report, details, receipt_lines=lines)) + "\n"
+
+        text, options = render_publication(format_visual, report, visual.MAX_COMMENT_BYTES)
         if len(text.encode("utf-8")) > visual.MAX_COMMENT_BYTES:
             raise ReviewError("Visual review exceeded the forge comment limit")
-        options = {"dedupe_body": receipt.dedupe_body(baseline, report)} if receipt_lines else {}
         post_comment(project, int(number), head, text, state, **options)
         return
     label = providers.LABELS[report.get("provider", "cursor")]
@@ -522,7 +544,8 @@ def publish(address, head, report, *, project=None, state=None):
     outside = [f"- Outside review coverage: {fence(path)}" for path in report["omitted"]]
     extra_label = "Not reviewed" if failed_coverage else "Not reviewed (token limit)"
     extra = [f"- {extra_label}: {extra_coverage} more files"] if extra_coverage else []
-    def format_comment(footer):
+    def format_comment(lines):
+        footer = receipt.footer(lines)
         text = comment_text(intro + coverage + extra + header + findings + body + outside + footer)
         # The forge helper refuses a body over 16 KiB: shorten rather than lose the whole comment.
         if tier == "regular" and findings and size_of(text) > FORGE_COMMENT_BYTES:
@@ -536,12 +559,9 @@ def publish(address, head, report, *, project=None, state=None):
                                     coverage_label=coverage_label)
         return text
 
-    footer = ["", providers.ATTRIBUTION]
-    baseline = format_comment(footer)
-    text = format_comment(["", *receipt_lines, *footer]) if receipt_lines else baseline
+    text, options = render_publication(format_comment, report, FORGE_COMMENT_BYTES)
     if size_of(text) > FORGE_COMMENT_BYTES:
         raise ReviewError("Review exceeded the forge comment limit")
-    options = {"dedupe_body": receipt.dedupe_body(baseline, report)} if receipt_lines else {}
     post_comment(project, int(number), head, text, state, **options)
 
 

@@ -8,8 +8,9 @@ import json
 import re
 import unicodedata
 
+from . import receipt
 from .engine import model_text
-from .providers import ATTRIBUTION, LABELS
+from .providers import LABELS
 from .scanners import fence
 from .source import File, ReviewError
 from .source import hunks as parsed
@@ -505,7 +506,7 @@ def comment(report, evidence=(), *, receipt_lines=()):
         body += ["", f"{label} could not complete the review."]
     else:
         body += ["", "No changed file has text the model can read."]
-    footer = ["", *receipt_lines, "", ATTRIBUTION] if receipt_lines else ["", ATTRIBUTION]
+    footer = receipt.footer(receipt_lines)
     diff_map = report.get("map", {})
     # Each list names what was kept from the model or is named nowhere else: a file outside the
     # review, one its own header kept back, one sent without text and not known to be code, a
