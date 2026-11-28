@@ -143,6 +143,21 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.queue.active(), [self.job])
         self.repo.push.assert_called_once()
 
+    def test_candidate_admitted_before_a_crash_is_never_pushed_again(self):
+        self.reviewed(self.snap.head)
+        self.repo.fetch.return_value = "d"*40
+        self.repo.merge_base_tip.return_value = "c"*40
+        class Crash(Exception):
+            pass
+        self.repo.push.side_effect = Crash
+        with self.assertRaises(Crash):
+            self.worker.process(self.job)
+        self.repo.push.side_effect = None
+        self.repo.push.reset_mock()
+        self.worker.run_job(self.job)
+        self.repo.push.assert_not_called()
+        self.assertIn("uncertain", self.record()["reason"])
+
     def test_unwritable_journal_still_publishes_the_terminal_receipt(self):
         with patch.object(self.worker, "save", side_effect=PermissionError("read-only")), \
              self.assertLogs("cursor_pr.shepherd_worker", level="WARNING"):
