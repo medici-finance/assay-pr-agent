@@ -108,6 +108,17 @@ class RepairTest(unittest.TestCase):
         head = self.git("rev-parse", "HEAD").decode().strip()
         self.assertIsNone(repair.capture(self.repo, self.base, head, ["one.py", "two.py", "value.py"]))
 
+    def test_unrelated_changes_cannot_exhaust_capture_limits(self):
+        for index in range(40):
+            (self.repo / f"other{index}.py").write_text(f"VALUE = {index}\n")
+        self.repo.joinpath("value.py").write_text("def value():\n    return 2\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "wide change")
+        head = self.git("rev-parse", "HEAD").decode().strip()
+        sources, patches = repair.capture(self.repo, self.base, head, ["value.py"])
+        self.assertEqual(list(sources), ["value.py"])
+        self.assertEqual(list(patches), ["value.py"])
+
     def test_explicit_source_allowlist_is_required(self):
         for allowed_paths in ([], ["other.py"], ["*.py"], "value.py", None):
             self.assertEqual("needs-human", self.propose(allowed_paths=allowed_paths).status)
