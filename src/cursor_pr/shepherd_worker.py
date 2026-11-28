@@ -8,6 +8,7 @@ import logging
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -110,6 +111,9 @@ class Worker:
                 self.queue.request_review(job, snap.head)
                 if self.queue.review_result(job, snap.head) is None:
                     return
+            if snap.pending:
+                # Neither a merge nor a repair replaces a head whose required CI has not finished.
+                return
             with tempfile.TemporaryDirectory(prefix="shepherd-objects-") as directory:
                 repo = self.workspace(Path(directory))
                 common = repo.fetch(snap)
@@ -143,18 +147,29 @@ class Worker:
                     if set(record.get("repaired_feedback", [])).intersection(feedback_keys):
                         raise Handoff("Remaining feedback matches a previous repair. A maintainer must check the unresolved cause.")
                     def reserve(tokens):
-                        if not self.authorized(job):
-                            return False
                         if isinstance(self.queue, RemoteQueue):
+                            # The handoff server checks the revision inside its own admission lock.
+                            if not self.authorized(job):
+                                return False
                             record["inference_head"] = snap.head
                             self.save(job, record)
-                        try:
+                            try:
+                                return self.queue.reserve(job, tokens, head=snap.head, token_limit=total, attempt_limit=attempts)
+                            except NotGranted:
+                                # The first request was rejected before any debit or provider invocation.
+                                record.pop("inference_head", None)
+                                self.save(job, record)
+                                raise
+                        # Hold the revision lock through the debit, as push admission does, so a
+                        # lower cap accepted meanwhile cannot be bypassed by this reservation.
+                        with locked_settings() as current:
+                            if current != self.settings:
+                                raise SettingsUnavailable("Shepherd settings changed before the reservation")
+                            actor = self.queue.requester(job)
+                            if actor not in self.forge.project.requesters or (
+                                    current is not None and not current.permits(actor)):
+                                return False
                             return self.queue.reserve(job, tokens, head=snap.head, token_limit=total, attempt_limit=attempts)
-                        except NotGranted:
-                            # The first request was rejected before any debit or provider invocation.
-                            record.pop("inference_head", None)
-                            self.save(job, record)
-                            raise
 
                     result = propose(Path(directory), base=common, head=snap.head, evidence=blob,
                                      model=os.getenv("REVIEW_MODEL"), max_input_tokens=budget, allowed_paths=self.paths,
@@ -371,6 +386,10 @@ class Worker:
             self.process(job)
         except SettingsUnavailable as err:
             log.warning("Deferring shepherd job %s %s: %s", *job[:2], err)
+        except sqlite3.Error as err:
+            # The poller can hold the shared handoff past the connection timeout. The job stays
+            # active and its journal says where to resume, so retry it on a later cycle.
+            log.warning("Shepherd handoff for %s %s is busy (%s); will retry", *job[:2], type(err).__name__)
         except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError, OSError, RecursionError, subprocess.TimeoutExpired) as err:
             log.warning("Shepherd handoff for %s %s (%s)", *job[:2], type(err).__name__)
             try:

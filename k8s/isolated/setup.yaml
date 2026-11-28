@@ -25,7 +25,7 @@ spec:
       containers:
         - name: setup
           image: ghcr.io/medici-finance/assay-pr-agent:main
-          command: ["python", "-m", "cursor_pr.shepherd_settings", "serve"]
+          command: ["/opt/reviewer/.venv/bin/python", "-m", "cursor_pr.shepherd_settings", "serve"]
           env:
             - name: POD_NAMESPACE
               valueFrom:

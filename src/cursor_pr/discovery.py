@@ -10,13 +10,36 @@ from urllib.parse import quote
 import httpx
 
 from .gitlab_tls import client_options
+from .providers import ATTRIBUTION
 from .shepherd_settings import SettingsUnavailable, read_settings
 from .source import ReviewError, reviewer_token, run_forge
 
 log = logging.getLogger(__name__)
 # A request is a comment holding exactly one of these commands. The value is the review tier, or
 # "visual" for the comment that explains the change instead of looking for defects in it.
-COMMANDS = {"/review": "regular", "/review-mid": "mid", "/review-max": "max", "/visual-review": "visual"}
+# "help" is the comment that lists these commands, which no model takes part in.
+COMMANDS = {"/review": "regular", "/review-mid": "mid", "/review-max": "max", "/visual-review": "visual",
+            "/help": "help"}
+# What the /help comment says of each kind. The facts are the README's: keep the two in step.
+HELP = {
+    "regular": "Looks for defects in the patch, with the scanner evidence, in one model call within the configured "
+               "token limit. The cheapest of the three reviews for defects.",
+    "mid": "A deeper review at 2 times that limit, in up to 2 model calls. It adds context from outside the patch "
+           "and a second call that verifies the findings.",
+    "max": "The deepest review, at 10 times the limit and in up to 3 model calls. It adds a deep pass over the whole "
+           "changed files, existing tests and earlier comments, then verifies the findings. The most expensive of the three.",
+    "visual": "Explains the change instead of looking for defects: where the diff is, what changed and what to check. "
+              "At most one model call, with a token limit of its own.",
+    "help": "Posts this list. It calls no model.",
+}
+HELP_HEADING = "Assay PR Agent commands"
+
+
+def help_text():
+    """The /help comment. Fixed text: nothing of the change or of what a requester wrote is in it."""
+    rows = [f"- `{command}`: {HELP[kind]}" for command, kind in COMMANDS.items()]
+    return "\n".join([HELP_HEADING, "", "Post a new comment that holds one of these commands and nothing else. "
+                      "Only the accounts configured as requesters are answered.", "", *rows, "", ATTRIBUTION]) + "\n"
 
 
 def open_changes(project):
@@ -165,21 +188,31 @@ def shepherd_commands(queue, project, number, notes, since, complete):
     return bool(verified) or not complete, complete
 
 
-def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, review_number=None):
+def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, review_numbers=(), seen=None):
     """Read new requests; return how many open changes were read and how many were left for a later cycle.
 
     idle is (poll interval, cap). A change whose complete read found nothing new waits twice as long
     before its next read, up to the cap. New comments or a request return it to the poll interval.
+
+    review_numbers are changes with a queued private review. Each one whose commands this read
+    verified is added to seen; only those may have their private review dispatched this cycle.
     """
     numbers, listing_complete = open_changes(project)
     waiting = (jobs.waiting(project.key, numbers, time.time(), idle[1], listing_complete)
                if idle is not None else set())
-    review_seen = review_number is None
-    waiting.discard(review_number)
+    review_numbers = set(review_numbers)
+    waiting.difference_update(review_numbers)
     handoff_failed = False
     if shepherd is not None:
         try:
             shepherd_since = shepherd.activated(project.key)
+            # A change with an active adoption is read every cycle: its stop must not wait for the
+            # idle schedule while the worker can still spend.
+            waiting.difference_update(number for key, number, _ in shepherd.active() if key == project.key)
+            if listing_complete:
+                # A complete listing confirms the change is no longer open: its thread cannot be
+                # read, so its queued reviews are settled rather than left to block the queue.
+                shepherd.closed(project.key, review_numbers.difference(numbers))
         except (sqlite3.Error, OSError):
             log.exception("Shepherd activation unavailable for %s; will retry next cycle", project.key)
             shepherd = None
@@ -198,8 +231,8 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
             if shepherd is not None:
                 try:
                     changed, verified = shepherd_commands(shepherd, project, number, notes, shepherd_since, complete)
-                    if number == review_number and verified:
-                        review_seen = True
+                    if number in review_numbers and verified and seen is not None:
+                        seen.add((project.key, number))
                     if changed:
                         active.add(number)
                 except (sqlite3.Error, OSError):
@@ -236,8 +269,8 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
             jobs.observed(project.key, [(number, *signature(notes), number in active)
                                         for number, notes in threads.items() if complete or number in active],
                           time.time(), *idle)
-    if handoff_failed or not review_seen:
+    if handoff_failed:
         # Public requests from this read have been recorded. A discovered stop may still
-        # be uncommitted, so the caller must defer private inference until the next read.
+        # be uncommitted, so the caller must defer this project's private inference until the next read.
         raise ReviewError("Incomplete shepherd command handoff")
     return read, len(waiting)

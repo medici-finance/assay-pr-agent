@@ -104,6 +104,12 @@ class SettingsTests(unittest.TestCase):
         body["settings"]["revision"] += 1
         self.assertEqual(store.put(body)["settings"]["revision"], 2**63)
 
+    def test_revisions_are_bounded_below_the_decoder_limit(self):
+        self.assertEqual(parse(self.seed | {"revision": 2**64 - 1}).revision, 2**64 - 1)
+        for value in (2**64, 10**4300 - 1):
+            with self.subTest(digits=len(str(value))), self.assertRaises(ValueError):
+                parse(self.seed | {"revision": value})
+
     def test_only_allowlisted_fields_and_positive_caps(self):
         for value in ({"schema": True}, {"revision": 0}, {"enabled": 1}, {"max_attempts": 6},
                       {"max_total_tokens": 2**63}, {"requester_ids": [True]}, {"requester_ids": None},

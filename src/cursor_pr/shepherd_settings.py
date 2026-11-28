@@ -13,6 +13,7 @@ import tempfile
 MAX_BYTES = 16384
 FIELDS = {"schema", "revision", "enabled", "requester_ids", "max_input_tokens", "max_total_tokens", "max_attempts"}
 CHECKPOINT = "shepherd-settings.checkpoint"
+MAX_REVISION = 2**64
 
 
 class SettingsUnavailable(ValueError):
@@ -35,7 +36,9 @@ def document(raw, *, limit=MAX_BYTES):
 
 
 def revision(value):
-    return type(value) is int and value > 0
+    # An explicit ceiling far below the decoder's integer-length limit: any accepted revision
+    # can be saved, reread and checkpointed, and the editor names the limit it refuses.
+    return type(value) is int and 0 < value < MAX_REVISION
 
 
 def positive(value):

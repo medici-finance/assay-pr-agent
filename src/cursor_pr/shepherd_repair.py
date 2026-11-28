@@ -74,10 +74,17 @@ def capture(repo, base, head, allowed_paths):
         return None
     if coverage_git(repo, "rev-parse", "--verify", "HEAD^{commit}", deadline=deadline).decode().strip() != head:
         return None
+    # Only the operator's eligible paths are listed, as literal pathspecs, so unrelated changes
+    # cannot exhaust the name and path limits before an eligible file is examined.
+    selected = sorted({path for path in allowed_paths if isinstance(path, str) and eligible(path)})
+    if not selected or sum(len(path) + 1 for path in selected) > 128 * 1024:
+        return None
     # Compare Git objects only. Avoid checkout filters, textconv drivers and untrusted file contents.
-    names = command_prefix(["git", "--no-replace-objects", "-C", str(repo), "diff-tree", "-r", "-z",
-                            "--no-commit-id", "--name-status", "--no-renames", "--diff-filter=AM",
-                            base, head, "--"], 8193, timeout=max(0, deadline - time.monotonic()))
+    names = command_prefix(["git", "--no-replace-objects", "--literal-pathspecs", "-C", str(repo), "diff-tree",
+                            "-r", "-z", "--no-commit-id", "--name-status", "--no-renames", "--diff-filter=AM",
+                            base, head, "--", *selected], 8193, timeout=max(0, deadline - time.monotonic()))
+    if names == b"":
+        return {}, {}
     if not names or len(names) > 8192 or not names.endswith(b"\0"):
         return None
     fields = names[:-1].split(b"\0")
