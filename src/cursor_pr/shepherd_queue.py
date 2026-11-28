@@ -122,6 +122,9 @@ class ShepherdQueue:
         if not row:
             return False
         kind, = row
+        # Confirm the push and queue its review in the same transaction: a review of the candidate
+        # is accepted only once it is observed on the forge.
+        self.settle_push(job, candidate)
         review_pending = authorized and self.can_request_head(job, candidate)
         if review_pending:
             self.request_review(job, candidate)
@@ -131,7 +134,6 @@ class ShepherdQueue:
         self.connection.execute("""INSERT OR IGNORE INTO handoff_push_receipts
             (project,number,comment,candidate,kind,message) VALUES(?,?,?,?,?,?)""",
                                 (*job, candidate, kind, message))
-        self.settle_push(job, candidate)
         return True
 
     def pending_receipts(self, project, holder):
@@ -182,10 +184,11 @@ class ShepherdQueue:
         # A worker can request the first review and then precisely the next admitted candidate.
         # Replays of previously requested reviews are harmless and cannot enqueue a second run.
         db = self.connection
-        previous = db.execute("""SELECT candidate FROM pushes WHERE project=? AND number=? AND comment=?
+        previous = db.execute("""SELECT candidate, confirmed FROM pushes WHERE project=? AND number=? AND comment=?
             ORDER BY rowid DESC LIMIT 1""", job).fetchone()
         if previous:
-            return previous[0] == head
+            # An admitted candidate the forge has not been seen to carry cannot be reviewed yet.
+            return previous[0] == head and previous[1] == 1
         first = db.execute("""SELECT head FROM reviews WHERE project=? AND number=? AND comment=?
             ORDER BY rowid LIMIT 1""", job).fetchone()
         return first is None or first[0] == head

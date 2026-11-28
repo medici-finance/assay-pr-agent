@@ -85,6 +85,16 @@ class HandoffTests(unittest.TestCase):
             self.worker.active()
         self.assertEqual(self.queue.usage((self.other, 73, 11)), (0, 0))
 
+    def test_token_revoked_while_request_arrives_is_refused_at_admission(self):
+        identities = dict(self.identities)
+        def revoked():
+            identities.clear()
+            return authenticate("Bearer " + self.token, identities)
+        with self.assertRaises(Rejected) as refused:
+            self.service.handle(self.project, "usage", {"holder": "c" * 32, "revision": self.settings.identity,
+                                                        "number": 73, "comment": 11}, credential=revoked)
+        self.assertEqual(refused.exception.status, 401)
+
     def test_durable_claim_does_not_transfer_after_client_or_server_restart(self):
         other = self.client("d" * 32)
         self.assertIsNone(other.requester(self.job))
@@ -184,7 +194,13 @@ class HandoffTests(unittest.TestCase):
         self.verdict()
         self.assertFalse(self.worker.request_review(self.job, self.next))
         self.assertTrue(self.worker.admit_push(self.job, self.head, self.next, kind="merge"))
-        self.assertTrue(self.worker.request_review(self.job, self.next))
+        # Admitted but not yet observed on the forge: no review of the candidate can be queued.
+        self.assertFalse(self.worker.request_review(self.job, self.next))
+        self.assertIsNone(self.queue.review_result(self.job, self.next))
+        self.assertEqual([row[3] for row in self.queue.pending_reviews()], [])
+        self.assertTrue(self.worker.landed(self.job, self.next))
+        self.assertEqual([row[3] for row in self.queue.pending_reviews()], [self.next])
+        self.assertTrue(self.worker.request_review(self.job, self.next) is not None)
         self.assertFalse(self.worker.request_review(self.job, "e" * 40))
         self.assertFalse(self.reserve(self.head))
 

@@ -67,7 +67,9 @@ class Service:
         self.site_limits = base, total, attempts
         self.settings = settings
 
-    def handle(self, project, action, body):
+    def handle(self, project, action, body, *, credential=None):
+        """credential, when given, re-checks the caller's token against the current identities
+        inside the admission transaction, so a token revoked while its request arrived is refused."""
         if action not in VERBS:
             raise Rejected(404)
         listing = action in ("active", "inactive", "receipts")
@@ -101,6 +103,8 @@ class Service:
         with policy as settings, self.queue.transaction() as q:
             if body["revision"] != (settings.identity if settings else STATIC):
                 raise Rejected(409)
+            if credential is not None and credential() != project:
+                raise Rejected(401)
             q.expire_handoffs()
             holder = body["holder"]
             if action == "receipts":
@@ -202,7 +206,9 @@ class Handler(BaseHTTPRequestHandler):
                 body = json.loads(self.rfile.read(int(length)))
             except (ValueError, RecursionError):
                 raise Rejected(400) from None
-            result = self.server.service.handle(project, self.path[4:], body)
+            header = self.headers.get("Authorization", "")
+            result = self.server.service.handle(project, self.path[4:], body,
+                                                credential=lambda: authenticate(header, self.identities()))
             response = json.dumps(result).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
