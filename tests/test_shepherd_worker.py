@@ -129,6 +129,42 @@ class WorkerTests(unittest.TestCase):
         self.worker.run_job(self.job)
         self.repo.push.assert_called_once()
 
+    def test_candidate_saved_before_admission_resumes_after_restart(self):
+        self.reviewed(self.snap.head)
+        self.repo.fetch.return_value = "d"*40
+        self.repo.merge_base_tip.return_value = "c"*40
+        class Crash(Exception):
+            pass
+        with patch.object(self.queue, "admit_push", side_effect=Crash):
+            with self.assertRaises(Crash):
+                self.worker.process(self.job)
+        self.assertEqual(self.record()["candidate"], "c"*40)
+        self.worker.run_job(self.job)
+        self.assertEqual(self.queue.active(), [self.job])
+        self.repo.push.assert_called_once()
+
+    def test_candidate_admitted_before_a_crash_is_never_pushed_again(self):
+        self.reviewed(self.snap.head)
+        self.repo.fetch.return_value = "d"*40
+        self.repo.merge_base_tip.return_value = "c"*40
+        class Crash(Exception):
+            pass
+        self.repo.push.side_effect = Crash
+        with self.assertRaises(Crash):
+            self.worker.process(self.job)
+        self.repo.push.side_effect = None
+        self.repo.push.reset_mock()
+        self.worker.run_job(self.job)
+        self.repo.push.assert_not_called()
+        self.assertIn("uncertain", self.record()["reason"])
+
+    def test_unwritable_journal_still_publishes_the_terminal_receipt(self):
+        with patch.object(self.worker, "save", side_effect=PermissionError("read-only")), \
+             self.assertLogs("cursor_pr.shepherd_worker", level="WARNING"):
+            self.worker.finish(self.job, {}, "blocked", "Stopped.", None)
+        self.forge.notice.assert_called_once()
+        self.assertEqual(self.queue.active(), [])
+
     def test_busy_usage_read_does_not_lose_the_terminal_state(self):
         import sqlite3
         with patch.object(self.queue, "usage", side_effect=sqlite3.OperationalError("locked")), \
@@ -277,25 +313,34 @@ class ForgeTests(unittest.TestCase):
         rows = {"/merge_requests/1": dict(iid=1,state="opened",source_project_id=3,target_project_id=3,
                 sha=head,target_branch="main",source_branch="work/x",head_pipeline=dict(sha=head,id=9,status="failed")),
                 "/repository/branches/main": dict(commit=dict(id="b"*40)), "/merge_requests/1/discussions?per_page=100": [],
-                "/pipelines/9/test_report": dict(test_suites=[dict(name="tests",test_cases=[dict(name="first",status="failed")]),
-                                                              dict(name="lint",test_cases=[dict(name="style",status="failed")])]),
+                "/pipelines/9/test_report": dict(test_suites=[
+                    dict(name="tests", build_ids=[11], test_cases=[dict(name="first",status="failed")]),
+                    dict(name="lint", build_ids=[20], test_cases=[dict(name="style",status="failed")])]),
                 "/pipelines/9/jobs?scope%5B%5D=failed&per_page=100": [dict(name="tests",id=11,allow_failure=False,
                     failure_reason="script_failure")]}
         forge.get = rows.__getitem__
+        suites = rows["/pipelines/9/test_report"]["test_suites"]
+        jobs = rows["/pipelines/9/jobs?scope%5B%5D=failed&per_page=100"]
         initial = forge.gitlab_snapshot(1, {"id":3})
-        rows["/pipelines/9/jobs?scope%5B%5D=failed&per_page=100"][0]["id"] += 1
+        self.assertIn("/first", initial.ci_identities[0])
+        # A rerun has a new job id; GitLab lists it behind the same suite.
+        jobs[0]["id"] = suites[0]["build_ids"][0] = 12
         repeated = forge.gitlab_snapshot(1, {"id":3})
         self.assertNotEqual(initial.evidence, repeated.evidence)
         self.assertEqual(initial.ci_identities, repeated.ci_identities)
         # A failure reported by another job does not change this job's identity.
-        rows["/pipelines/9/test_report"]["test_suites"][1]["test_cases"][0]["name"] = "other"
+        suites[1]["test_cases"][0]["name"] = "other"
         self.assertEqual(initial.ci_identities, forge.gitlab_snapshot(1, {"id":3}).ci_identities)
-        rows["/pipelines/9/test_report"]["test_suites"][0]["test_cases"][0]["name"] = "different"
+        suites[0]["test_cases"][0]["name"] = "different"
         self.assertNotEqual(initial.ci_identities, forge.gitlab_snapshot(1, {"id":3}).ci_identities)
-        # A parallel job's report is named after the job group, without its index.
-        rows["/pipelines/9/jobs?scope%5B%5D=failed&per_page=100"][0]["name"] = "tests 1/3"
+        # Parallel shards share a suite: its results are not attributed to one shard, so a
+        # sibling shard's changing failure cannot give an unchanged shard a new identity.
+        jobs[0]["name"] = "tests 1/2"
+        jobs.append(dict(name="tests 2/2", id=13, allow_failure=False, failure_reason="script_failure"))
+        suites[0]["build_ids"] = [12, 13]
         sharded = forge.gitlab_snapshot(1, {"id":3}).ci_identities
-        self.assertIn("/different", sharded[0])
+        suites[0]["test_cases"][0]["name"] = "changed by shard two"
+        self.assertEqual(sharded, forge.gitlab_snapshot(1, {"id":3}).ci_identities)
         rows["/pipelines/9/jobs?scope%5B%5D=failed&per_page=100"] = []
         with self.assertRaisesRegex(Handoff, "downstream"):
             forge.gitlab_snapshot(1, {"id":3})
