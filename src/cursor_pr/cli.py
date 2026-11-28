@@ -1,5 +1,5 @@
 import argparse
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 import fcntl
 import hashlib
 from contextlib import ExitStack, closing
@@ -127,22 +127,30 @@ def fit_patch(files, checks, limit, title, description, *, model=None, **options
             standalone_counts = token_counts(standalone, model)
             if max(standalone_counts) <= limit:
                 fits_alone.add(file.path)
-            # Estimate the reduction in the full prompt's limiting count, keeping the encodings separate.
-            remaining = max(total - (size - shared) for total, size, shared in zip(counts, standalone_counts, overhead))
-            sizes[file.path] = full - remaining
-    queue = sorted(sizes, key=lambda path: (path in fits_alone, rank(path), -sizes[path], path))
+            sizes[file.path] = tuple(size - shared for size, shared in zip(standalone_counts, overhead))
+    priorities = {path: (path in fits_alone, rank(path)) for path in sizes}
+    queues = [deque(sorted(sizes, key=lambda path: (priorities[path], -sizes[path][index], path)))
+              for index in range(len(overhead))]
     dropped = []
+    skipped = set()
     batch_start = 0
-    while estimated > limit and queue:
-        # Per-file sizes are approximate, so the last file only leaves after a real recount.
+    while estimated > limit and len(skipped) < len(sizes):
         batch_start = len(dropped)
-        dropped.append(queue.pop(0))
-        freed = sizes[dropped[-1]]
-        while len(queue) > 1 and freed < estimated - limit:
-            dropped.append(queue.pop(0))
-            freed += sizes[dropped[-1]]
-        prompt, anchors, unseen, has_text = pack(files, checks, frozenset(dropped), title, description, **options)
-        estimated = tokens(prompt, model) if has_text else 0
+        # Compare the largest remaining file in each encoding against the current limiting count.
+        # These size changes are approximate, so recount the prompt before removing the last file.
+        while len(dropped) == batch_start or (len(skipped) < len(sizes) - 1 and max(counts) > limit):
+            for queue in queues:
+                while queue and queue[0] in skipped:
+                    queue.popleft()
+            candidates = {queue[0] for queue in queues if queue}
+            remaining = {path: tuple(total - size for total, size in zip(counts, sizes[path])) for path in candidates}
+            path = min(candidates, key=lambda candidate: (priorities[candidate], max(remaining[candidate]), candidate))
+            counts = remaining[path]
+            skipped.add(path)
+            dropped.append(path)
+        prompt, anchors, unseen, has_text = pack(files, checks, frozenset(skipped), title, description, **options)
+        counts = token_counts(prompt, model) if has_text else (0,)
+        estimated = max(counts)
     # The final batch may have removed too much because tokenizer boundaries
     # differ between standalone patches and the combined prompt.
     smallest, largest = batch_start + 1, len(dropped)
@@ -851,7 +859,7 @@ def execute_review(args, verification_resources):
         # Share the existing context allowance. The original pass sizes bound
         # history-bearing prompts, preserving the patch scope and verification budget.
         history_name = "history advisories (untrusted data)"
-        for index, (row, _, locations, blocks) in enumerate(plans):
+        for index, (row, original_prompt, locations, blocks) in enumerate(plans):
             is_deep = row["name"] == "deep"
             names, skipped, original_context = ((context.DEEP, deep_dropped, deep_context) if is_deep
                                                  else (context.MID, dropped, first_context))
@@ -859,9 +867,13 @@ def execute_review(args, verification_resources):
             if not original_context or not notices:
                 continue
             history_text = "\n".join(json.dumps(notice, ensure_ascii=False) for notice in notices)
+            allowance = tuple(
+                context_size + row["estimated_input_tokens"] - prompt_size
+                for context_size, prompt_size in zip(token_counts(original_context, args.model),
+                                                     token_counts(original_prompt, args.model))
+            )
             wider, fates_with_history = context.assemble(
-                (*names, history_name), {**raw, history_name: history_text}, token_counts(original_context, args.model),
-                model=args.model)
+                (*names, history_name), {**raw, history_name: history_text}, allowance, model=args.model)
             replacements = fates_with_history[:-1]
             previous_kind = shown_description(description_kind, blocks)
             replacement_kind = shown_description(description_kind, replacements)

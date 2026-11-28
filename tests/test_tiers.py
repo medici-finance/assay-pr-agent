@@ -315,6 +315,23 @@ class TierTests(unittest.TestCase):
         self.assertEqual(plain["degraded"], [])
         self.assertEqual((advised["delivered"], advised["degraded"]), ("max", []))
 
+    def test_history_can_use_spare_capacity_in_the_nonlimiting_encoding(self):
+        target = "src/app.py"
+        self.write(target, (self.root / target).read_text() + "#" + " tiktoken" * 500 + "\n")
+        self.commit("Add token-heavy patch")
+        self.answers(review=answer())
+        raw = {"change description": "Look at return handling.\n" + " hello" * 160}
+        notice = "日本語のテキストです" * 14
+        qualgen = {"state": "complete", "advisories": [
+            {"path": target, "kind": "co-change", "detail": notice},
+        ], "unscreened": []}
+        with patch.object(context, "gather", return_value=raw), patch.object(cli.history, "screen", return_value=qualgen):
+            _, baseline = self.check("--tier", "mid")
+            code, advised = self.check("--tier", "mid", "--qualgen-store", str(self.root / "qualgen"))
+        self.assertEqual((code, advised["state"]), (0, "reviewed"))
+        self.assertIn(notice, self.prompts()[-1][1])
+        self.assertLessEqual(advised["estimated_input_tokens"], baseline["estimated_input_tokens"])
+
     def test_history_leaves_room_to_verify_a_mid_finding(self):
         issue = dict(finding(42, "Check the returned value"), issue_content="behavior " * 1330 + "here")
         self.answers(review=answer(issue), verification=verified_answer(issue))

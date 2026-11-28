@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 from tiktoken import get_encoding
 
-from cursor_pr import cli, engine, source
+from cursor_pr import cli, context, engine, source
 
 
 TEXTS = ["def total(items):", "sum += item  # 🙂", "日本語のテキストです", "x = 1\n" * 50]
@@ -84,6 +84,31 @@ class EstimateTests(unittest.TestCase):
         self.assertEqual(fates, [{"name": name, "state": "included"}])
         self.assertEqual(text, block)
         self.assertLessEqual(estimated, limit)
+
+    def test_file_fitting_reconsiders_which_encoding_limits_the_prompt(self):
+        patches = (
+            "日本語のテキストです" * 220, "日本語のテキストです" * 112,
+            " tiktoken" * 450, " hello" * 550, " hello" * 550,
+        )
+        files = [
+            source.File(f"{name}.py", "@@ -0,0 +1 @@\n+#" + text + "\n", "added")
+            for name, text in zip("abcde", patches)
+        ]
+        full_counts = engine.token_counts(engine.pack(files, [])[0])
+        reduced_counts = engine.token_counts(engine.pack(files, [], frozenset({"a.py"}))[0])
+        self.assertGreater(full_counts[0], full_counts[1])
+        self.assertLess(reduced_counts[0], reduced_counts[1])
+        expected = engine.pack(files, [], frozenset({"a.py", "c.py"}))[0]
+        limit = engine.tokens(expected)
+        packed, estimated, _, degraded = cli.fit(files, [], limit)
+        self.assertEqual((packed[0], estimated, degraded), (expected, limit, ["a.py", "c.py"]))
+
+    def test_short_context_is_measured_against_a_small_positive_allowance(self):
+        name = "change description"
+        raw = {name: "Fix typo"}
+        text, fates = context.assemble((name,), raw, (16, 250))
+        self.assertEqual(text, "# Change description\nFix typo")
+        self.assertEqual(fates, [{"name": name, "state": "included"}])
 
 
 if __name__ == "__main__":

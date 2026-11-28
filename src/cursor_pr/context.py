@@ -374,7 +374,7 @@ def assemble(names, raw, allowance, *, model=None):
         remaining = sum(1 for later in names[position:] if raw.get(later))
         share = tuple(max(0, room) // remaining for room in left)
         kept, cut = (clip(f"# {name.capitalize()}\n{text}", share, headed=name in HEADED_BLOCKS, model=model)
-                     if min(share) > 16 else ("", True))
+                     if min(share) > 0 else ("", True))
         if kept:
             parts.append(kept)
             left = tuple(room - size - 2 for room, size in zip(left, token_counts(kept, model)))
