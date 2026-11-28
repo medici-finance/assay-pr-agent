@@ -38,6 +38,9 @@ spec:
               value: /etc/assay/settings/settings.json
             - name: SHEPHERD_TOKEN_FILE
               value: /run/shepherd/token
+            # The worker's private journal: the 0700 child of the 2770 journal volume root.
+            - name: SHEPHERD_STATE_DIR
+              value: /worker/private
             - name: REVIEW_STATE_DIR
               value: /tmp
           securityContext:

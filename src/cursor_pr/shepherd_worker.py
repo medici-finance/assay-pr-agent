@@ -162,9 +162,10 @@ class Worker:
                         if current != self.settings:
                             raise SettingsUnavailable("Shepherd settings changed before push admission")
                         admitted = self.queue.admit_push(job, snap.head, commit)
-                except SettingsUnavailable:
+                except (SettingsUnavailable, sqlite3.Error):
                     # Nothing has been admitted. Restore the earlier journal so a later
-                    # authorized attempt can proceed. Its inference debit stays in the ledger.
+                    # authorized attempt can proceed, whether the revision changed or the
+                    # handoff was busy. Its inference debit stays in the ledger.
                     self.save(job, record)
                     raise
                 record = prepared
@@ -217,15 +218,15 @@ class Worker:
                     if record["negative_reads"] < 3:
                         continue
                 self.queue.settle_push(job, candidate)
-            except (Handoff, httpx.HTTPError, ValueError, TypeError, KeyError, OSError):
+            except (Handoff, httpx.HTTPError, ValueError, TypeError, KeyError, OSError, sqlite3.Error):
                 log.warning("Could not reconcile inactive shepherd push on %s %s", project, number)
 
     def notify(self, job, message):
-        attempts, tokens = self.queue.usage(job)
         try:
+            attempts, tokens = self.queue.usage(job)
             self.forge.notice(job[1], f"Assay PR Shepherd · request {job[2]}\n\n{message}\n\n"
                               f"Repair attempts: {attempts}. Reserved input tokens: {tokens}.")
-        except (ValueError, KeyError, TypeError, Handoff, httpx.HTTPError):
+        except (ValueError, KeyError, TypeError, Handoff, httpx.HTTPError, sqlite3.Error):
             log.warning("Could not publish shepherd receipt for %s %s", *job[:2])
 
     def finish(self, job, record, state, reason, snap):
@@ -251,7 +252,10 @@ class Worker:
                     record = {}
             except (OSError, ValueError):
                 record = {}
-            self.finish(job, record, "blocked", f"Worker could not verify the operation ({type(err).__name__}).", None)
+            try:
+                self.finish(job, record, "blocked", f"Worker could not verify the operation ({type(err).__name__}).", None)
+            except sqlite3.Error:
+                log.warning("Shepherd handoff for %s %s is busy; the job is retried next cycle", *job[:2])
 
 
 def main():
@@ -302,10 +306,14 @@ def main():
         worker = Worker(queue, forge, directory, lambda path: Workspace(path, url, token, forge.github, ca),
                         budget, total, attempts, frozenset(paths))
         while True:
-            worker.reconcile_inactive()
-            for job in queue.active():
-                if job[0] == project.key:
-                    worker.run_job(job)
+            try:
+                worker.reconcile_inactive()
+                for job in queue.active():
+                    if job[0] == project.key:
+                        worker.run_job(job)
+            except sqlite3.Error:
+                # A busy shared handoff is retried on the next cycle rather than ending the worker.
+                log.warning("Shepherd handoff is busy; will retry")
             if args.once:
                 break
             time.sleep(max(1, int(os.getenv("REVIEW_POLL_SECONDS", "120"))))
