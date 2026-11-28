@@ -39,6 +39,9 @@ spec:
               value: "1"
             - name: SHEPHERD_SETTINGS_FILE
               value: /etc/assay/settings/settings.json
+          resources:
+            requests:
+              ephemeral-storage: 2Gi
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -68,6 +71,9 @@ spec:
           env:
             - name: REVIEW_STATE_DIR
               value: /tmp
+          resources:
+            requests:
+              ephemeral-storage: 22Gi
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -89,7 +95,8 @@ spec:
           persistentVolumeClaim:
             claimName: pr-agent-review-ledger
         - name: checkouts
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: 20Gi
         - name: reviewer-tmp
           emptyDir:
             sizeLimit: 1Gi

@@ -103,7 +103,7 @@ class Worker:
                 if common != snap.base:
                     if record.get("merged"):
                         raise Handoff("The target moved again. A maintainer must reconcile the branches.")
-                    record["merged"] = True
+                    update = {"merged": True}
                     commit = repo.merge_base_tip(snap)
                     kind = "merge"
                 else:
@@ -143,11 +143,18 @@ class Worker:
                         raise Handoff(reason[result.status])
                     commit = repo.repair_commit(snap.head, result.patch)
                     kind = "repair"
-                    record["repaired_feedback"] = feedback_keys
+                    update = {"repaired_feedback": feedback_keys}
                 self.check(job, snap)
-                ensure_current(self.settings)
-                record.update(candidate=commit, kind=kind)
-                self.save(job, record)
+                prepared = dict(record, candidate=commit, kind=kind, **update)
+                self.save(job, prepared)
+                try:
+                    ensure_current(self.settings)
+                except SettingsUnavailable:
+                    # Nothing has been admitted. Restore the earlier journal so a later
+                    # authorized attempt can proceed. Its inference debit stays in the ledger.
+                    self.save(job, record)
+                    raise
+                record = prepared
                 if not self.queue.admit_push(job, snap.head, commit, kind=kind):
                     raise Handoff("The push was canceled or already admitted.")
                 # Admission is the final authorization boundary. Once admitted, finish the push

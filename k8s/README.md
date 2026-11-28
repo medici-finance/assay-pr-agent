@@ -151,13 +151,80 @@ Before starting the isolated reviewer:
    shepherd starts at zero replicas until the handoff API and private ledger
    cutover are available. Check the ledger and journal
    subdirectories remain owned by UID 10001 with mode 0700 across a pod
-   recreation. The pods request OnRootMismatch group handling. Some CSI
-   drivers manage mount groups themselves. Keep the old workloads stopped
+   recreation. Prepare the volume roots as described below. Keep the old workloads stopped
    for the duration of the cutover.
 
+### Storage preparation
+
+The sync checkout has a 20 GiB ephemeral limit. The reviewer and sync containers
+request 24 GiB of node ephemeral storage in total, including temporary files
+and room for logs. Size the checkout limit and both requests in your overlay
+if a project's full history exceeds this capacity. A pod replacement fetches
+the checkouts again.
+
+Prepare each restored volume offline before starting either pod. Use a storage
+administrator or the CSI provisioner's restore controls. Set the *root* of each
+ledger and journal volume to group 10001 with mode 2770. Kubelet checks the
+mount root when the workload requests `OnRootMismatch`. A mismatched group,
+missing group rwx, or missing setgid bit can trigger a recursive ownership and
+mode change that opens the service's private child and prevents it starting.
+On Linux, for a stopped restore mounted at the example paths:
+
+```sh
+for root in /restore/ledger /restore/journal; do
+    chgrp 10001 "$root" && chmod 2770 "$root" || exit 1
+    install -d -o 10001 -g 10001 -m 0700 "$root/private" || exit 1
+    chmod g-s "$root/private" || exit 1
+    stat -c '%n %u:%g %a' "$root" "$root/private" || exit 1
+done
+```
+
+The parent should report group 10001 and mode 2770. The child should report
+10001:10001 and mode 700. Keep restored database, lock and journal files
+readable and writable by UID 10001. Verify both paths after mounting and after
+a pod recreation. CSI drivers that apply mount groups themselves can ignore
+`fsGroupChangePolicy`. Use a compatible storage class for volumes that rely
+on private POSIX modes.
+
+### Site egress rules
+
 The isolated policies deny pod ingress and permit the runtimes to reach the
-public HTTPS endpoints and cluster DNS pods. Configure any private forge,
-nonstandard HTTPS port, or proxy in your site overlay. If your CNI evaluates egress before Service translation,
+public HTTPS endpoints and cluster DNS pods. Before deployment, obtain the
+actual pod, Service, node, control-plane and metadata CIDRs from your cluster
+and network administrators. The runtime's public HTTPS rule excludes the
+default private and link-local ranges for both IP families. For every cluster
+range outside those exclusions, append its prefix to the matching IP family's
+`except` list in your site Kustomization. A separate NetworkPolicy cannot
+subtract an existing allow. Replace the example prefixes in this patch and
+repeat each `add` for the other site-specific prefixes:
+
+```yaml
+patches:
+  - target:
+      group: networking.k8s.io
+      version: v1
+      kind: NetworkPolicy
+      name: pr-agent-runtime-egress
+    patch: |-
+      - op: test
+        path: /spec/egress/1/to/0/ipBlock/cidr
+        value: 0.0.0.0/0
+      - op: add
+        path: /spec/egress/1/to/0/ipBlock/except/-
+        value: 192.0.2.0/24
+      - op: test
+        path: /spec/egress/1/to/1/ipBlock/cidr
+        value: '::/0'
+      - op: add
+        path: /spec/egress/1/to/1/ipBlock/except/-
+        value: '2001:db8::/48'
+```
+
+Apply the rules to an isolated canary before enabling adoption. Standard
+NetworkPolicy cannot block traffic to the pod's own node in all cases. Use
+host-level policy for node services requiring isolation. Configure an explicit
+destination rule for any private forge, nonstandard HTTPS port or proxy. If
+your CNI evaluates egress before Service translation,
 add the exact DNS Service IP on UDP/TCP 53. For NodeLocal DNSCache allow the
 node-local resolver address on those same ports.
 
