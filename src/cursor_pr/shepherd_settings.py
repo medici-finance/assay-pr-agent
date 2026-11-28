@@ -25,9 +25,9 @@ def _unique(pairs):
     return result
 
 
-def document(raw):
-    if len(raw) > MAX_BYTES:
-        raise ValueError("Settings exceed 16 KiB")
+def document(raw, *, limit=MAX_BYTES):
+    if len(raw) > limit:
+        raise ValueError("JSON document exceeds its size limit")
     return json.loads(raw, object_pairs_hook=_unique)
 
 

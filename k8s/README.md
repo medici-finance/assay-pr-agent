@@ -185,7 +185,10 @@ curl --fail-with-body -X PUT -H 'Content-Type: application/json' \
 ```
 
 On HTTP 409, read the latest settings, reconcile the edits and submit the
-next revision. Setup listens on loopback and accepts JSON writes only through
+next revision. If GET returns `"settings": null`, the ConfigMap contains a
+missing or invalid settings document. Supply its returned resourceVersion and
+a complete, valid document whose revision exceeds the last revision accepted
+by either runtime. Setup listens on loopback and accepts JSON writes only through
 the operator port-forward. The namespace Role limits the Kubernetes PATCH to
 the seeded ConfigMap. The revision is a positive increasing integer. Schema
 1 requires `enabled` and accepts optional `max_input_tokens` (per model

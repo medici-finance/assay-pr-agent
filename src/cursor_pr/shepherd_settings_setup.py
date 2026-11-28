@@ -1,6 +1,7 @@
 """Loopback operator endpoint for the single pre-created shepherd settings ConfigMap."""
 import argparse
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ from .shepherd_settings import MAX_BYTES, document, parse
 
 NAME = "pr-agent-shepherd-settings"
 KEY = "settings.json"
+MAX_REQUEST_BYTES = 128 * 1024  # The operator envelope may contain a pretty-printed document.
 SERVICE_ACCOUNT = Path("/var/run/secrets/kubernetes.io/serviceaccount")
 
 
@@ -21,7 +23,12 @@ class Store:
         namespace = os.environ["POD_NAMESPACE"]
         if not re.fullmatch(r"[a-z0-9-]{1,63}", namespace):
             raise ValueError("Invalid Pod namespace")
-        self.url = f"https://kubernetes.default.svc/api/v1/namespaces/{namespace}/configmaps/{NAME}"
+        address = ipaddress.ip_address(os.environ["KUBERNETES_SERVICE_HOST"])
+        host = f"[{address}]" if address.version == 6 else str(address)
+        port = int(os.environ["KUBERNETES_SERVICE_PORT_HTTPS"])
+        if not 1 <= port <= 65535:
+            raise ValueError("Invalid Kubernetes service port")
+        self.url = f"https://{host}:{port}/api/v1/namespaces/{namespace}/configmaps/{NAME}"
 
     def request(self, method, **options):
         # Projected ServiceAccount tokens rotate while the setup process is running.
@@ -35,22 +42,29 @@ class Store:
 
     def get(self):
         resource = self.request("GET")
-        value = document(resource["data"][KEY].encode())
-        parse(value)
+        try:
+            value = document(resource.get("data", {}).get(KEY, "").encode())
+            parse(value)
+        except (ValueError, RecursionError):
+            # Preserve the write precondition even when an operator needs to repair bad data.
+            value = None
         return {"resourceVersion": resource["metadata"]["resourceVersion"], "settings": value}
 
     def put(self, body):
         if not isinstance(body, dict) or set(body) != {"resourceVersion", "settings"}:
             raise ValueError("Expected resourceVersion and settings")
         proposed = parse(body["settings"])
+        encoded = json.dumps(body["settings"], separators=(",", ":"))
+        if len(encoded.encode()) > MAX_BYTES:
+            raise ValueError("Settings exceed 16 KiB")
         current = self.get()
         if body["resourceVersion"] != current["resourceVersion"]:
             raise Conflict
-        if proposed.revision != current["settings"]["revision"] + 1:
+        if current["settings"] is not None and proposed.revision != current["settings"]["revision"] + 1:
             raise ValueError("Increase the settings revision by one")
         # Include the GET precondition in the write. A second operator may have saved since get().
         saved = self.request("PATCH", json={"metadata": {"resourceVersion": current["resourceVersion"]},
-                             "data": {KEY: json.dumps(body["settings"], separators=(",", ":"))}})
+                             "data": {KEY: encoded}})
         return {"resourceVersion": saved["metadata"]["resourceVersion"], "settings": body["settings"]}
 
 
@@ -81,9 +95,9 @@ class Handler(BaseHTTPRequestHandler):
                 if self.headers.get_content_type() != "application/json":
                     return self.respond(415, {"error": "Expected application/json"})
                 size = int(self.headers.get("Content-Length", "-1"))
-                if not 0 < size <= MAX_BYTES:
+                if not 0 < size <= MAX_REQUEST_BYTES:
                     return self.respond(413, {"error": "Missing or oversized settings"})
-                body = self.server.store.put(document(self.rfile.read(size)))
+                body = self.server.store.put(document(self.rfile.read(size), limit=MAX_REQUEST_BYTES))
             else:
                 body = self.server.store.get()
         except Conflict:

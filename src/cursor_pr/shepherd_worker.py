@@ -148,7 +148,8 @@ class Worker:
                 self.save(job, record)
                 if not self.queue.admit_push(job, snap.head, commit):
                     raise Handoff("The push was canceled or already admitted.")
-                ensure_current(self.settings)
+                # Admission is the final authorization boundary. Once admitted, finish the push
+                # so a subsequent revision cannot strand an unattempted candidate in the journal.
                 try:
                     repo.push(snap, commit)
                 except (Handoff, OSError, subprocess.TimeoutExpired):
