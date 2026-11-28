@@ -377,8 +377,10 @@ def evidence(report):
 
 
 def rejection_rows(dropped):
+    """Locations of the findings the checks rejected. An over-limit finding passed them, so only its count shows."""
+    rejected = [item for item in dropped if item["reason"] != engine.OVER_LIMIT]
     rows = []
-    for item in dropped[:engine.REJECTION_DETAILS]:
+    for item in rejected[:engine.REJECTION_DETAILS]:
         where = fence(item["path"], 100) or "Unknown path"
         if (start := item["line"]) is not None:
             where += f" at line {start}"
@@ -390,8 +392,8 @@ def rejection_rows(dropped):
         elif unmatched := item.get("unmatched_quote_row"):
             row += f" The first unmatched code row is line {unmatched} of the quoted snippet."
         rows.append(row)
-    if len(dropped) > len(rows):
-        rows.append(f"{len(dropped) - len(rows)} additional rejections omitted from these details.")
+    if len(rejected) > len(rows):
+        rows.append(f"{len(rejected) - len(rows)} additional rejections omitted from these details.")
     return rows
 
 
@@ -495,8 +497,8 @@ def publish(address, head, report, *, project=None, state=None):
     for reason, count in sorted(dropped_counts.items()):
         header.append(f"Dropped {count} model finding{'s' if count > 1 else ''}: {reason}.")
     if explain_dropped:
-        if dropped_counts:
-            first, *more = rejection_rows(report["dropped"])
+        if rows := rejection_rows(report.get("dropped", [])):
+            first, *more = rows
             header.append(first)  # Keep one actionable detail even when other evidence has to be shortened.
             body.extend(more)
         elif any(row["state"] == "called" for row in report.get("passes", ())):

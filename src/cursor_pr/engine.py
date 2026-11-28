@@ -30,6 +30,7 @@ MAX_FINDINGS = DEFAULT_MAX_FINDINGS
 EVIDENCE_WORK_LIMIT = 250_000
 DROPPED_PATH_CHARS = 32_768
 REJECTION_DETAILS = 5
+OVER_LIMIT = "over the finding limit"
 LINE_ENDING = re.compile(r"\r\n?|\n")
 LF_LINE_ENDING = re.compile(r"\r?\n")
 LOCKS = {"package-lock.json", "pnpm-lock.yaml", "go.sum", "npm-shrinkwrap.json"}
@@ -556,7 +557,7 @@ def parse_answer(raw, anchors, limit=MAX_FINDINGS, *, verification=False, explai
             clean.append(dict(valid))
             continue
         if not why:
-            why = {"path": valid["path"], "line": valid["line"], "reason": "over the finding limit"}
+            why = {"path": valid["path"], "line": valid["line"], "reason": OVER_LIMIT}
             if explain_dropped:
                 why["end_line"] = valid["end_line"]
         path_size = len(why["path"])

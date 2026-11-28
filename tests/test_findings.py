@@ -333,6 +333,23 @@ class DroppedSummaryTests(unittest.TestCase):
         self.assertIn("No findings failed the citation or quote checks", body)
         self.assertIn("No model findings remained after verification", body)
 
+    def test_diagnostic_details_skip_findings_that_only_exceeded_the_limit(self):
+        anchors = {"a.py": set(range(1, 20))}
+        over = [issue(start=n, end=n) for n in range(1, 13)]
+        for issues, shown in ((over + [issue(start=50, end=50)], True), (over, False)):
+            parsed = engine.parse_answer(envelope(issues), anchors, 6, explain_dropped=True)
+            report = self.report(explain_dropped=True, findings=parsed["findings"], dropped=parsed["dropped"],
+                                 passes=[{"state": "called"}])
+            with self.subTest(rejection=shown), patch.object(cli, "post_comment") as post:
+                cli.publish("org/repo#1", "a" * 40, report)
+            body = post.call_args.args[3]
+            # The six over-limit findings fill the details if they are not set aside.
+            self.assertIn("Dropped 6 model findings: over the finding limit.", body)
+            self.assertNotIn("at line 7", body)
+            self.assertNotIn("additional rejections omitted", body)
+            self.assertEqual("at line 50 — cited line outside the reviewed patch." in body, shown)
+            self.assertEqual("No findings failed the citation or quote checks" in body, not shown)
+
     def test_diagnostic_rerun_ignores_a_shared_cache_and_reports_the_fresh_result(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
