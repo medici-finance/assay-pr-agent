@@ -16,8 +16,8 @@ class Unavailable(Exception):
     """A transport failure or config skew. Pause without spending or publishing."""
 
 
-class RevisionChanged(Unavailable):
-    """The API rejected the first admission attempt before mutating the ledger."""
+class NotGranted(Unavailable):
+    """The caller can prove that this operation obtained no grant."""
 
 
 class RemoteQueue:
@@ -55,6 +55,9 @@ class RemoteQueue:
                 raise ValueError("Wrong handoff project")
         try:
             token = validate_token(self.token_file.read_text().strip())
+        except (OSError, ValueError) as error:
+            raise NotGranted("Cannot read the handoff credential before dispatch") from error
+        try:
             headers = {"Authorization": "Bearer " + token,
                        "X-Assay-Project-SHA256": hashlib.sha256(self.project.encode()).hexdigest()}
             response = self.client.post("/v1/" + action, json=body, headers=headers)
@@ -72,8 +75,13 @@ class RemoteQueue:
                 return self.call(action, job, operation=operation, **fields)
             except Unavailable as error:
                 cause = error.__cause__
-                if not attempt and isinstance(cause, httpx.HTTPStatusError) and cause.response.status_code == 409:
-                    raise RevisionChanged("Handoff policy changed before admission") from error
+                if isinstance(error, NotGranted):
+                    if attempt:
+                        raise Unavailable("An earlier grant response may have been lost") from error
+                    raise
+                if (not attempt and isinstance(cause, httpx.HTTPStatusError)
+                        and cause.response.status_code in (401, 403, 409)):
+                    raise NotGranted("Authentication or policy rejected the operation before admission") from error
                 if attempt or not isinstance(cause, httpx.TransportError):
                     raise
 

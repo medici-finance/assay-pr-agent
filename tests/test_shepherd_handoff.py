@@ -386,3 +386,92 @@ class HandoffTests(unittest.TestCase):
         with patch.dict(os.environ, SHEPHERD_SETTINGS_FILE=str(settings_file), SHEPHERD_STATE_DIR=str(ledger)), \
              patch.object(self.queue, "transaction", observed):
             self.assertEqual(self.worker.requester(self.job), 17)
+
+    def test_paid_patch_survives_definitive_policy_change_and_never_runs_provider_twice(self):
+        runtime = self.runtime()
+        self.verdict(["fix"])
+        patch_bytes = b"--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-x\n+y\n"
+        original = self.worker.admit_push
+        def decline(*args, **kwargs):
+            self.settings = parse({"schema": 1, "revision": 2, "enabled": True})
+            return original(*args, **kwargs)
+        def repair(*args, reserve, **kwargs):
+            self.assertTrue(reserve(2))
+            return Mock(status="proposed", patch=patch_bytes)
+        with patch("cursor_pr.shepherd_worker.propose", side_effect=repair) as provider:
+            with patch.object(self.worker, "admit_push", side_effect=decline), self.assertRaises(Unavailable):
+                runtime.process(self.job)
+            self.runtime().process(self.job)
+        provider.assert_called_once()
+        self.repo.push.assert_not_called()
+        self.assertEqual(self.queue.usage(self.job), (1, 7))
+        journal = runtime.path(self.job)
+        record = json.loads(journal.read_text())
+        self.assertEqual(journal.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn("inference_head", record)
+        self.assertEqual(record["proposal"]["patch"].encode(), patch_bytes)
+        self.assertEqual((record["proposal"]["head"], record["proposal"]["base"]), (self.head, self.snap.base))
+        self.assertIn("Repair inference completed", record["reason"])
+        self.assertIn(journal.name, record["reason"])
+
+    def test_receipt_and_failed_job_preserve_corrupt_journal_and_publish_once(self):
+        runtime = self.runtime()
+        journal = runtime.path(self.job)
+        original = b'{"commits":["prior-commit"],"history":"truncated'
+        journal.write_bytes(original)
+        runtime.run_job(self.job)
+        runtime.deliver_receipts()
+        runtime.deliver_receipts()
+        self.assertEqual(journal.read_bytes(), original)
+        self.forge.notice.assert_called_once()
+        self.assertIn("journal is unreadable", self.forge.notice.call_args.args[1])
+
+    def test_receipt_preserves_permission_denied_journal_and_still_signals_maintainer(self):
+        runtime = self.runtime()
+        journal = runtime.path(self.job)
+        original = b'{"history":"keep"}'
+        journal.write_bytes(original)
+        self.worker.finish(self.job, "blocked", reason="inspect", head=None)
+        with patch.object(runtime, "read_journal", side_effect=PermissionError):
+            runtime.deliver_receipts()
+            runtime.deliver_receipts()
+        self.assertEqual(journal.read_bytes(), original)
+        self.forge.notice.assert_called_once()
+
+    def test_first_credential_failure_or_auth_rejection_does_not_consume_repair(self):
+        runtime = self.runtime()
+        self.verdict(["fix"])
+        original = self.worker.reserve
+        def repair(*args, reserve, **kwargs):
+            reserve(2)
+            self.fail("Rejected reservation must not reach the provider")
+        for mode in ("file", "401", "403"):
+            with self.subTest(mode=mode):
+                def decline(*args, **kwargs):
+                    if mode == "file":
+                        self.token_file.unlink()
+                    elif mode == "401":
+                        self.token_file.write_text("x"*32)
+                    else:
+                        self.service.projects = {}
+                    return original(*args, **kwargs)
+                with patch("cursor_pr.shepherd_worker.propose", side_effect=repair), \
+                     patch.object(self.worker, "reserve", side_effect=decline), self.assertRaises(Unavailable):
+                    runtime.process(self.job)
+                self.assertEqual(self.queue.usage(self.job), (0, 5))
+                self.assertNotIn("inference_head", json.loads(runtime.path(self.job).read_text()))
+                self.token_file.write_text(self.token)
+                self.service.projects = self.projects
+
+    def test_token_disappearing_after_committed_debit_preserves_uncertainty(self):
+        runtime = self.runtime()
+        self.verdict(["fix"])
+        self.dropped["reserve"] = 1
+        self.after_drop = lambda _: self.token_file.unlink()
+        def repair(*args, reserve, **kwargs):
+            reserve(2)
+            self.fail("Unacknowledged reservation must not reach the provider")
+        with patch("cursor_pr.shepherd_worker.propose", side_effect=repair), self.assertRaises(Unavailable):
+            runtime.process(self.job)
+        self.assertEqual(self.queue.usage(self.job), (1, 7))
+        self.assertEqual(json.loads(runtime.path(self.job).read_text())["inference_head"], self.head)

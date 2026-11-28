@@ -20,8 +20,8 @@ from .credentials import private_directory, durable_private_file, validate_token
 from .setup import max_input_tokens, state_dir
 from .shepherd_forge import Forge, Handoff
 from .shepherd_git import Workspace
-from .shepherd_client import RemoteQueue, RevisionChanged, Unavailable
-from .shepherd_repair import propose
+from .shepherd_client import NotGranted, RemoteQueue, Unavailable
+from .shepherd_repair import MAX_DIFF, propose
 from .shepherd_settings import SettingsUnavailable, ensure_current, locked_settings, read_settings
 
 
@@ -48,6 +48,12 @@ class Worker:
     def save(self, job, record):
         durable_private_file(self.path(job), json.dumps(record))
 
+    def read_journal(self, job):
+        record = json.loads(self.path(job).read_text())
+        if not isinstance(record, dict) or ("commits" in record and not isinstance(record["commits"], list)):
+            raise ValueError("Invalid shepherd journal")
+        return record
+
     def path(self, job):
         return self.directory / (hashlib.sha256(json.dumps(job).encode()).hexdigest() + ".json")
 
@@ -64,14 +70,19 @@ class Worker:
             self.queue.bind_settings(self.settings)
         limits = self.budget, self.total, self.attempts
         budget, total, attempts = self.settings.limits(*limits) if self.settings else limits
-        path = self.path(job)
-        record = json.loads(path.read_text()) if path.exists() else {"started": time.time(), "commits": []}
-        if not isinstance(record, dict):
-            raise ValueError("Invalid shepherd journal")
+        try:
+            record = self.read_journal(job)
+        except FileNotFoundError:
+            record = {"started": time.time(), "commits": []}
         snap = None
         try:
             if not self.authorized(job):
                 raise Handoff("Adoption has stopped or the requester lost access.")
+            if record.get("proposal") and not record.get("candidate"):
+                proposal = record["proposal"]
+                raise Handoff(f"Repair inference completed for head `{proposal['head']}` before admission. "
+                              f"The validated patch and its base are in the private worker journal "
+                              f"`{self.path(job).name}` under `proposal`. Check the current policy and head before using it.")
             snap = self.forge.snapshot(job[1])
             if "branch" not in record:
                 record.update(branch=snap.branch, target=snap.target, expected=snap.head)
@@ -140,7 +151,7 @@ class Worker:
                             self.save(job, record)
                         try:
                             return self.queue.reserve(job, tokens, head=snap.head, token_limit=total, attempt_limit=attempts)
-                        except RevisionChanged:
+                        except NotGranted:
                             # The first request was rejected before any debit or provider invocation.
                             record.pop("inference_head", None)
                             self.save(job, record)
@@ -154,6 +165,14 @@ class Worker:
                                   "needs-human": "The findings require a maintainer's edit.",
                                   "unavailable": "The configured repair provider is unavailable."}
                         raise Handoff(reason[result.status])
+                    if isinstance(self.queue, RemoteQueue):
+                        if not isinstance(result.patch, bytes) or not 0 < len(result.patch) <= MAX_DIFF:
+                            raise Handoff("The repair provider did not return a bounded patch.")
+                        record["proposal"] = {"head": snap.head, "base": common, "patch": result.patch.decode("utf-8"),
+                                              "policy": self.queue.revision,
+                                              "evidence_sha256": hashlib.sha256(blob.encode()).hexdigest()}
+                        record.pop("inference_head", None)
+                        self.save(job, record)
                     commit = repo.repair_commit(snap.head, result.patch)
                     kind = "repair"
                     update = {"repaired_feedback": feedback_keys}
@@ -168,7 +187,7 @@ class Worker:
                         if current != self.settings:
                             raise SettingsUnavailable("Shepherd settings changed before push admission")
                         admitted = self.queue.admit_push(job, snap.head, commit, kind=kind)
-                except (SettingsUnavailable, RevisionChanged):
+                except (SettingsUnavailable, NotGranted):
                     # Nothing has been admitted. Restore the earlier journal so a later
                     # authorized attempt can proceed. Its inference debit stays in the ledger.
                     self.save(job, record)
@@ -198,6 +217,7 @@ class Worker:
             record.update(expected=commit, undo="git revert " + ("-m 1 " if kind == "merge" else "") + commit)
             record.pop("candidate")
             record.pop("awaiting_admission", None)
+            record.pop("proposal", None)
         self.save(job, record)
 
     def landed(self, job, record, commit):
@@ -223,9 +243,7 @@ class Worker:
             try:
                 if isinstance(self.queue, RemoteQueue) and not self.queue.reserve_probe(job, candidate):
                     continue
-                record = json.loads(self.path(job).read_text())
-                if not isinstance(record, dict):
-                    raise ValueError("Invalid shepherd journal")
+                record = self.read_journal(job)
                 if not isinstance(self.queue, RemoteQueue) and record.get("recheck_after", 0) > time.time():
                     continue
                 tip = self.forge.last_change_head(number)
@@ -262,19 +280,24 @@ class Worker:
         # forge, leave its delivery uncertain for the operator instead of posting a duplicate.
         for number, comment, state, reason, head in self.queue.pending_receipts():
             job = self.forge.project.key, number, comment
+            pushed = state in ("merge", "repair")
+            event = head if pushed else "terminal"
+            message = reason if pushed or not head else f"{reason} Observed head `{head}`."
             try:
-                value = json.loads(self.path(job).read_text())
-                record = value if isinstance(value, dict) else {}
-            except (ValueError, OSError):
-                record = {}
-            if state in ("merge", "repair"):
-                event, message = head, reason
-                self.remember_push(job, record, head, state)
-            else:
-                event = "terminal"
-                message = reason + (f" Observed head `{head}`." if head else "")
-                record.update(state=state, reason=reason)
-                self.save(job, record)
+                try:
+                    record = self.read_journal(job)
+                except FileNotFoundError:
+                    if pushed:
+                        raise
+                    record = {}
+                if pushed:
+                    self.remember_push(job, record, head, state)
+                else:
+                    record.update(state=state, reason=reason)
+                    self.save(job, record)
+            except (ValueError, OSError, RecursionError):
+                # The outbox still owns delivery. An unreadable journal is operator evidence.
+                log.warning("Could not record a handoff receipt in the private journal for %s %s", *job[:2])
             usage = self.queue.usage(job)
             if self.queue.take_receipt(job, event) and self.notify(job, message, usage=usage):
                 self.queue.delivered(job, event)
@@ -296,13 +319,19 @@ class Worker:
             self.process(job)
         except SettingsUnavailable as err:
             log.warning("Deferring shepherd job %s %s: %s", *job[:2], err)
-        except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError, OSError, subprocess.TimeoutExpired) as err:
+        except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError, OSError, RecursionError, subprocess.TimeoutExpired) as err:
             log.warning("Shepherd handoff for %s %s (%s)", *job[:2], type(err).__name__)
             try:
-                record = json.loads(self.path(job).read_text())
-                if not isinstance(record, dict):
-                    record = {}
-            except (OSError, ValueError):
+                record = self.read_journal(job)
+            except FileNotFoundError:
+                record = {}
+            except (OSError, ValueError, RecursionError):
+                if isinstance(self.queue, RemoteQueue):
+                    if self.queue.requester(job) is None:
+                        return
+                    self.queue.finish(job, "blocked", reason="Private journal is unreadable. Preserve it for inspection.", head=None)
+                    self.deliver_receipts()
+                    return
                 record = {}
             self.finish(job, record, "blocked", f"Worker could not verify the operation ({type(err).__name__}).", None)
 
