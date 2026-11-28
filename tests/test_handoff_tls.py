@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import socket
 import ssl
+import stat
 import subprocess
 import tempfile
 from threading import Thread
@@ -18,6 +19,22 @@ from cursor_pr.shepherd_queue import ShepherdQueue
 
 
 class HandoffTLSTests(unittest.TestCase):
+    def test_client_durably_syncs_holder_before_creating_connection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            env = {"SHEPHERD_HANDOFF_URL": "https://localhost", "SHEPHERD_HANDOFF_CA_FILE": "unused"}
+            modes = []
+            def fail_directory(fd):
+                mode = os.fstat(fd).st_mode
+                modes.append(mode)
+                if stat.S_ISDIR(mode):
+                    raise OSError("fixture directory sync failure")
+            with patch.dict(os.environ, env), patch("os.fsync", side_effect=fail_directory), \
+                 patch("httpx.Client") as client, self.assertRaises(OSError):
+                RemoteQueue.from_env("fixture", directory)
+            self.assertEqual([stat.S_ISREG(modes[0]), stat.S_ISDIR(modes[1])], [True, True])
+            client.assert_not_called()
+
     def test_project_scoping_and_revocation_over_verified_https(self):
         with tempfile.TemporaryDirectory() as tmp, Server(("127.0.0.1", 0), Handler) as server:
             root = Path(tmp)
@@ -54,6 +71,12 @@ class HandoffTLSTests(unittest.TestCase):
                     job = [projects[0].key, 11, 31]
                     self.assertEqual(client.active(), [job])
                     self.assertEqual(client.requester(job), 7)
+                    # A stale project-A token/holder installed on project B must not
+                    # read A's receipts or post them to the same PR number on B.
+                    with patch.dict(os.environ, env):
+                        wrong = RemoteQueue.from_env(projects[1].key, worker_dir)
+                    with wrong.client, self.assertRaises(Unavailable):
+                        wrong.pending_receipts()
                     server.identities.write_text("{}")
                     with self.assertRaises(Unavailable):
                         client.requester(job)

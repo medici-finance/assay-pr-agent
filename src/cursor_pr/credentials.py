@@ -78,6 +78,24 @@ def private_file(path, value):
     os.replace(tmp.name, path)
 
 
+def durable_private_file(path, value):
+    """Publish a mode-0600 worker identity or journal only after its bytes reach storage."""
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8") as tmp:
+        temporary = Path(tmp.name)
+        try:
+            tmp.write(value + "\n")
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
 def validate_operator(operator):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*:[1-9][0-9]*", operator):
         raise ValueError("Set REVIEW_OPERATOR to the responsible human's forge login:numeric-id")

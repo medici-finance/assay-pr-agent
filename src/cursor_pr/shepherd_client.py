@@ -1,4 +1,5 @@
 """Shepherd worker transport. No local ledger access or reviewer verbs."""
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -8,7 +9,7 @@ import uuid
 
 import httpx
 
-from .credentials import private_file, validate_token
+from .credentials import durable_private_file, validate_token
 
 
 class Unavailable(Exception):
@@ -34,11 +35,11 @@ class RemoteQueue:
                 or url.path not in ("", "/") or url.fragment or url.query):
             raise ValueError("Expected an HTTPS handoff origin")
         identity = directory / "handoff-holder"
-        if not identity.exists():
-            private_file(identity, uuid.uuid4().hex)
-        holder = identity.read_text().strip()
+        holder = identity.read_text().strip() if identity.exists() else uuid.uuid4().hex
         if not re.fullmatch("[0-9a-f]{32}", holder):
             raise ValueError("Invalid handoff holder in the worker journal")
+        # Also finish a prior startup whose directory sync failed after the rename.
+        durable_private_file(identity, holder)
         ca = ssl.create_default_context(cafile=os.environ["SHEPHERD_HANDOFF_CA_FILE"])
         client = httpx.Client(base_url=url.geturl(), verify=ca, trust_env=False, timeout=10)
         return cls(project, holder, client, Path(os.environ["SHEPHERD_HANDOFF_TOKEN_FILE"]))
@@ -54,7 +55,9 @@ class RemoteQueue:
                 raise ValueError("Wrong handoff project")
         try:
             token = validate_token(self.token_file.read_text().strip())
-            response = self.client.post("/v1/" + action, json=body, headers={"Authorization": "Bearer " + token})
+            headers = {"Authorization": "Bearer " + token,
+                       "X-Assay-Project-SHA256": hashlib.sha256(self.project.encode()).hexdigest()}
+            response = self.client.post("/v1/" + action, json=body, headers=headers)
             response.raise_for_status()
             return response.json()
         except (httpx.HTTPError, OSError, ValueError) as error:

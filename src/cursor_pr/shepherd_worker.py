@@ -16,7 +16,7 @@ import httpx
 
 from . import gitlab_tls
 from .config import load_config
-from .credentials import private_directory, private_file, validate_token
+from .credentials import private_directory, durable_private_file, validate_token
 from .setup import max_input_tokens, state_dir
 from .shepherd_forge import Forge, Handoff
 from .shepherd_git import Workspace
@@ -46,15 +46,7 @@ class Worker:
         return actor in self.forge.project.requesters and (self.settings is None or self.settings.permits(actor))
 
     def save(self, job, record):
-        path = self.path(job)
-        private_file(path, json.dumps(record))
-        with path.open("rb") as journal:
-            os.fsync(journal.fileno())
-        fd = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        durable_private_file(self.path(job), json.dumps(record))
 
     def path(self, job):
         return self.directory / (hashlib.sha256(json.dumps(job).encode()).hexdigest() + ".json")

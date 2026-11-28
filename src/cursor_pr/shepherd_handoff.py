@@ -163,6 +163,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             identities = json.loads(self.server.identities.read_text(encoding="utf-8"))
             project = authenticate(self.headers.get("Authorization", ""), identities)
+            if self.headers.get("X-Assay-Project-SHA256") != hashlib.sha256(project.encode()).hexdigest():
+                raise Rejected(403)
             if self.headers.get("Transfer-Encoding") or not self.path.startswith("/v1/"):
                 raise Rejected(400)
             length = self.headers.get("Content-Length", "")
