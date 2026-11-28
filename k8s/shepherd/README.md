@@ -32,6 +32,16 @@ A second project requires its own worker identity, secret, journal PVC and proje
 4. Start one reviewer with the API, verify its TLS name and readiness, then enable settings and scale the worker to one through the deployment owner. Use a private canary. Confirm exact-head review, one charged reservation across a retry and cancellation before the next admission. A stop racing an already admitted push requires reconciling the existing candidate.
 5. To roll back before any new writes, stop the new installation and restore the consistent stopped snapshot. After a new charge, admission or forge write, keep the updated ledger and journals. Disable further work and reconcile the current candidate and counters before attempting a downgrade. Replaying an older snapshot at that point could renew an allowance or duplicate a push.
 
+The handoff ledger bounds inconclusive reconciliation to three probes. With a read-only copy of the ledger, list candidates that need a maintainer to check the forge:
+
+```sql
+SELECT project, number, comment, candidate, disposition
+FROM handoff_rechecks
+WHERE disposition = 'needs-human';
+```
+
+Pre-API active rows lack a trustworthy server deadline. The new service records a blocked outcome for them and preserves their historical spend. Resolve any old outstanding push against the forge before a human explicitly adopts the change again. If a worker loses its journal or holder ID, preserve the reviewer ledger and restore that project's journal backup before restarting it.
+
 ## Local Compose
 
 Keep the normal setup wizard for the base review installation. For an opt-in handoff, add `-f compose.shepherd.yaml` after `-f compose.yaml`. Point `SHEPHERD_SITE` at an absolute directory with:
