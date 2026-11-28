@@ -127,7 +127,7 @@ class Service:
                 return spent_attempts <= attempts and spent_tokens <= total and q.admit_candidate(
                     job, head, body["candidate"], body["kind"])
             if action == "request-review":
-                return q.request_review(job, head)
+                return q.can_request_head(job, head) and q.request_review(job, head)
             review = q.review_result(job, head) if head else None
             if action == "review":
                 return review
@@ -136,7 +136,7 @@ class Service:
                 if body["status"] == "ready" and (not complete or review.get("findings") != [] or not q.can_finish_head(job, head)):
                     return False
                 return q.finish(job, body["status"], reason=body["reason"])
-            return bool(complete and body["tokens"] <= base and q.reserve_head(
+            return bool(complete and q.can_finish_head(job, head) and body["tokens"] <= base and q.reserve_head(
                 job, head, body["tokens"], token_limit=total, attempt_limit=attempts))
 
     def authorized(self, project, actor, settings):

@@ -108,8 +108,8 @@ class WorkerTests(unittest.TestCase):
         self.repo.fetch.return_value = "d"*40
         self.repo.merge_base_tip.return_value = candidate = "c"*40
         admit = self.queue.admit_push
-        def reload(*args):
-            granted = admit(*args)
+        def reload(*args, **kwargs):
+            granted = admit(*args, **kwargs)
             settings.write_text(json.dumps(original | {"revision": 2, "enabled": False}))
             return granted
         with patch.dict(os.environ, SHEPHERD_SETTINGS_FILE=str(settings)), \

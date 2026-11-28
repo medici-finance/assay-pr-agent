@@ -124,6 +124,18 @@ class ShepherdQueue:
         db.execute("INSERT INTO handoff_pushes VALUES(?,?,?,?,?,?)", (*job, head, candidate, kind))
         return True
 
+    def can_request_head(self, job, head):
+        # A worker can request the first review and then precisely the next admitted candidate.
+        # Replays of previously requested reviews are harmless and cannot enqueue a second run.
+        db = self.connection
+        previous = db.execute("""SELECT candidate FROM pushes WHERE project=? AND number=? AND comment=?
+            ORDER BY rowid DESC LIMIT 1""", job).fetchone()
+        if previous:
+            return previous[0] == head
+        first = db.execute("""SELECT head FROM reviews WHERE project=? AND number=? AND comment=?
+            ORDER BY rowid LIMIT 1""", job).fetchone()
+        return first is None or first[0] == head
+
     def can_finish_head(self, job, head):
         previous = self.connection.execute("""SELECT candidate,confirmed FROM pushes
             WHERE project=? AND number=? AND comment=? ORDER BY rowid DESC LIMIT 1""", job).fetchone()

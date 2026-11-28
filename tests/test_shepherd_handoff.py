@@ -157,3 +157,19 @@ class HandoffTests(unittest.TestCase):
         with sqlite3.connect(self.queue.path) as db:
             self.assertEqual(db.execute("SELECT attempts,disposition FROM handoff_rechecks").fetchone(),
                              (3, "needs-human"))
+
+
+    def test_reviewer_rechecks_deadline_even_without_worker_or_api_call(self):
+        self.assertTrue(self.worker.request_review(self.job, self.head))
+        with sqlite3.connect(self.queue.path) as db:
+            db.execute("UPDATE handoff_runs SET deadline=0")
+        self.assertFalse(self.queue.start_review(self.job, self.head, 5, 12))
+        self.assertEqual(self.queue.usage(self.job), (0, 0))
+
+    def test_worker_can_only_enqueue_one_head_before_the_next_admitted_candidate(self):
+        self.verdict()
+        self.assertFalse(self.worker.request_review(self.job, self.next))
+        self.assertTrue(self.worker.admit_push(self.job, self.head, self.next, kind="merge"))
+        self.assertTrue(self.worker.request_review(self.job, self.next))
+        self.assertFalse(self.worker.request_review(self.job, "e" * 40))
+        self.assertFalse(self.reserve(self.head))
