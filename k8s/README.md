@@ -156,8 +156,8 @@ Before starting the isolated reviewer:
    for the duration of the cutover.
 
 The isolated policies deny pod ingress and permit the runtimes to reach the
-public internet and cluster DNS pods. Configure any private forge or proxy in
-your site overlay. If your CNI evaluates egress before Service translation,
+public HTTPS endpoints and cluster DNS pods. Configure any private forge,
+nonstandard HTTPS port, or proxy in your site overlay. If your CNI evaluates egress before Service translation,
 add the exact DNS Service IP on UDP/TCP 53. For NodeLocal DNSCache allow the
 node-local resolver address on those same ports.
 

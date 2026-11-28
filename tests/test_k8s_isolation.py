@@ -114,8 +114,9 @@ class IsolationTests(unittest.TestCase):
                     "key": "app.kubernetes.io/name", "operator": "In",
                     "values": ["pr-agent-reviewer", "pr-agent-shepherd"]}]})
                 self.assertTrue(rule.get("to"))
-                if not rule.get("ports"):
+                if any("ipBlock" in to for to in rule["to"]):
                     self.assertTrue(all(to.get("ipBlock", {}).get("except") for to in rule["to"]))
+                    self.assertEqual(rule["ports"], [{"protocol": "TCP", "port": 443}])
                     continue
                 self.assertEqual({(p["port"], p["protocol"]) for p in rule["ports"]},
                                  {(53, "TCP"), (53, "UDP")})
