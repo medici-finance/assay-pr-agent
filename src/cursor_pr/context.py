@@ -10,10 +10,10 @@ import re
 import subprocess
 import threading
 
-from .discovery import COMMANDS, HELP_HEADING
+from .discovery import COMMANDS, help_text
 from .drift import git
 from .engine import rank, tokens
-from .providers import ATTRIBUTION, LABELS
+from .providers import LABELS
 from .source import ReviewError, base_line, hunks, child_env, git as git_bytes, valid_sha
 
 MID = ("change description", "overlap with the base", "surrounding code", "call sites")
@@ -302,9 +302,9 @@ def existing_tests(repo, head, files):
 
 def is_review_summary(body):
     first, _, remainder = body.partition("\n")
-    if first == HELP_HEADING and body.rstrip().endswith("\n" + ATTRIBUTION):
-        # The answer to /help is the reviewer's own comment as well: its heading and its closing
-        # line, in any version of the text. A comment that only quotes the heading is discussion.
+    if body.strip() == help_text().strip():
+        # The answer to /help is the reviewer's own comment as well, and it is fixed text. Only the
+        # whole of it matches: a pasted copy with a question added is discussion and is kept.
         return True
     label, _, head = first.partition(" review of ")
     label = label.removesuffix(" visual")  # A visual review opens "<provider> visual review of <head>".
