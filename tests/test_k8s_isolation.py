@@ -39,6 +39,12 @@ class IsolationTests(unittest.TestCase):
                 command = self.container(role, name)["command"]
                 self.assertEqual(command[0], "/opt/reviewer/.venv/bin/python")
 
+    def test_shepherd_state_is_the_private_child_of_its_journal_volume(self):
+        env = {item["name"]: item.get("value") for item in self.container("shepherd", "shepherd")["env"]}
+        mounts = self.mounts("shepherd", "shepherd")
+        self.assertEqual(env["SHEPHERD_STATE_DIR"], "/worker/private")
+        self.assertEqual(mounts["/worker"][1]["persistentVolumeClaim"]["claimName"], "pr-agent-worker-journal")
+
     def test_only_setup_can_update_the_named_configmap(self):
         roles = [v for (kind, _), v in self.objects.items() if kind in ("Role", "ClusterRole")]
         self.assertEqual(len(roles), 1)

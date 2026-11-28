@@ -400,6 +400,8 @@ def shepherd_reviews(queue, projects, state, pending):
         project = projects[key]
         base = setup.max_input_tokens(state)
         limit = int(os.environ.get("SHEPHERD_MAX_INPUT_TOKENS", 5 * base))
+        # The revision lock is held through the debit, as the worker and handoff server do, so a
+        # revision accepted meanwhile cannot be bypassed by this reservation.
         with locked_settings() as settings:
             if settings:
                 if not settings.permits(actor) or actor not in project.requesters:

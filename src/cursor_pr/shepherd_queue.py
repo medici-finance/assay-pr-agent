@@ -353,12 +353,21 @@ class ShepherdQueue:
                 JOIN runs USING(project,number,comment) WHERE runs.status='active' AND reviews.status='queued'
                 ORDER BY reviews.rowid""").fetchall()
 
-    def closed(self, project, numbers):
-        """Settle queued reviews of changes a complete listing no longer shows as open."""
-        with self._db() as db:
-            for number in sorted(numbers):
-                db.execute("""UPDATE reviews SET status='done', result=json_object('state','closed','head',head,
-                    'findings',json_array()) WHERE project=? AND number=? AND status='queued'""", (project, number))
+    def closed(self, project, open_numbers):
+        """End the adoptions of changes a complete listing no longer shows as open. Their threads
+        are no longer read, so no stop could reach them: queued reviews settle as closed and the
+        run is blocked, which ends its budget. A reopened change needs a new /shepherd."""
+        open_numbers = set(open_numbers)
+        with self.transaction() as queue:
+            for number, comment in queue.connection.execute(
+                    "SELECT number,comment FROM runs WHERE project=? AND status='active'", (project,)).fetchall():
+                if number in open_numbers:
+                    continue
+                queue.connection.execute("""UPDATE reviews SET status='done', result=json_object('state','closed',
+                    'head',head,'findings',json_array()) WHERE project=? AND number=? AND comment=? AND status='queued'""",
+                                         (project, number, comment))
+                queue.finish((project, number, comment), "blocked",
+                             reason="The change was closed. A reopened change needs a new /shepherd.")
 
     def start_review(self, job, head, base, limit):
         """Only the locked poller calls this. A failed reservation is a durable answer to the worker."""

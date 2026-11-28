@@ -112,6 +112,31 @@ class ShepherdIntakeTests(unittest.TestCase):
         self.assertEqual(self.queue.active(), [])
         self.assertIsNone(self.queue.requester(self.job))
 
+    def test_private_review_debit_holds_the_settings_revision_lock(self):
+        import fcntl
+        policy = self.path / "settings.json"
+        policy.write_text(json.dumps({"schema": 1, "revision": 1, "enabled": True}))
+        self.jobs.shepherd = self.queue
+        self.poll([self.note(91, "/shepherd")])
+        self.queue.request_review(self.job, self.head)
+        held = []
+        start = self.queue.start_review
+        def debit(*args):
+            descriptor = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held.append(False)
+            except BlockingIOError:
+                held.append(True)
+            finally:
+                os.close(descriptor)
+            return start(*args)
+        with patch.dict(os.environ, SHEPHERD_STATE_DIR=str(self.path), SHEPHERD_SETTINGS_FILE=str(policy)), \
+             patch.object(self.queue, "start_review", side_effect=debit), \
+             patch("cursor_pr.poll.run_review", return_value=dict(head=self.head, state="reviewed", findings=[])):
+            self.poll([self.note(91, "/shepherd")])
+        self.assertEqual(held, [True])
+
     def test_gitlab_visibility_and_failed_lookup_defer_start(self):
         self.project = project_from(dict(provider="gitlab", url="https://gitlab.com/acme/demo",
                                          requester_ids=[42], checkout=str(self.path)))
@@ -346,6 +371,8 @@ class ShepherdIntakeTests(unittest.TestCase):
         self.queue_two_reviews()
         run = self.cycle_with([8], True)
         self.assertEqual(self.queue.review_result(self.job, self.head)["state"], "closed")
+        self.assertEqual(self.queue.active(), [(self.project.key, 8, 95)])
+        self.assertFalse(self.queue.reserve(self.job, 1, token_limit=10, attempt_limit=2))
         self.assertEqual(run.call_args.args[1], 8)
         self.assertEqual(run.call_args.kwargs["private_head"], "c" * 40)
 
@@ -417,3 +444,16 @@ class ShepherdIntakeTests(unittest.TestCase):
              patch("cursor_pr.poll.run_review", return_value="reviewed") as run, self.assertLogs(level="ERROR"):
             self.poll([self.note(90, "/review")])
         run.assert_called_once()
+
+    def test_closed_change_without_queued_review_ends_its_adoption(self):
+        self.jobs.shepherd = self.queue
+        self.poll([self.note(91, "/shepherd")])
+        with patch("cursor_pr.discovery.open_changes", return_value=([], False)), \
+             patch("cursor_pr.discovery.comment_threads", return_value=({}, True)):
+            cycle({self.project.key: self.project}, self.path, self.jobs, {self.project.key: self.now})
+        self.assertEqual(self.queue.active(), [self.job])
+        with patch("cursor_pr.discovery.open_changes", return_value=([], True)), \
+             patch("cursor_pr.discovery.comment_threads", return_value=({}, True)):
+            cycle({self.project.key: self.project}, self.path, self.jobs, {self.project.key: self.now})
+        self.assertEqual(self.queue.active(), [])
+        self.assertFalse(self.queue.reserve(self.job, 1, token_limit=10, attempt_limit=2))
