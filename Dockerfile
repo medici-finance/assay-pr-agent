@@ -68,7 +68,7 @@ COPY --from=uv /uv /usr/local/bin/uv
 WORKDIR /opt/reviewer
 COPY pyproject.toml uv.lock LICENSE ./
 COPY src ./src
-RUN uv sync --frozen --no-dev --no-editable && useradd --create-home --uid 10001 reviewer && install -d -m 700 -o reviewer -g reviewer /state /repos /model-auth
+RUN uv sync --frozen --no-dev --no-editable && useradd --create-home --uid 10001 reviewer && install -d -m 700 -o reviewer -g reviewer /state /repos /model-auth /var/lib/assay-ledger /var/lib/assay-journal
 # The root filesystem is read-only at runtime, so XDG caches default to the
 # /tmp mount rather than $HOME/.cache. The poller passes --cache-dir /state/cache
 # for its own reviews; this covers a hand-run `cursor-review` in the container.
