@@ -178,10 +178,12 @@ class Worker:
         for number, comment, candidate in self.queue.inactive_pushes(project):
             job = project, number, comment
             try:
+                if isinstance(self.queue, RemoteQueue) and not self.queue.reserve_probe(job, candidate):
+                    continue
                 record = json.loads(self.path(job).read_text())
                 if not isinstance(record, dict):
                     raise ValueError("Invalid shepherd journal")
-                if record.get("recheck_after", 0) > time.time():
+                if not isinstance(self.queue, RemoteQueue) and record.get("recheck_after", 0) > time.time():
                     continue
                 tip = self.forge.last_change_head(number)
                 if self.forge.contains_commit(tip, candidate):

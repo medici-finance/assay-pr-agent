@@ -21,7 +21,7 @@ STATIC = "static"
 VERBS = {
     "active": (), "inactive": (), "claim": (), "usage": (), "reserve": ("head", "tokens"),
     "request-review": ("head",), "review": ("head",), "admit": ("head", "candidate", "kind"),
-    "settle": ("candidate",), "finish": ("status", "reason", "head"),
+    "settle": ("candidate",), "probe": ("candidate",), "finish": ("status", "reason", "head"),
 }
 
 
@@ -93,7 +93,7 @@ class Service:
             q.expire_handoffs()
             holder = body["holder"]
             if action == "inactive":
-                return [row for row in q.inactive_pushes(project) if q.owns((project, *row[:2]), holder)]
+                return q.pending_probes(project, holder)
             if action == "active":
                 jobs = []
                 for key, number, comment, actor in q.available(project, holder):
@@ -114,6 +114,8 @@ class Service:
                 raise Rejected(403)
             if action == "usage":
                 return q.usage(job)
+            if action == "probe":
+                return q.reserve_probe(job, body["candidate"])
             if action == "settle":
                 return q.settle_push(job, body["candidate"])
             if not self.authorized(project, actor, settings):
@@ -153,7 +155,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise Rejected(413)
             try:
                 body = json.loads(self.rfile.read(int(length)))
-            except (ValueError, UnicodeError):
+            except (ValueError, RecursionError):
                 raise Rejected(400) from None
             result = self.server.service.handle(project, self.path[4:], body)
             response = json.dumps(result).encode()

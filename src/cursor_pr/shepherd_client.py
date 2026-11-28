@@ -78,6 +78,9 @@ class RemoteQueue:
     def finish(self, job, status, *, reason, head):
         return self.call("finish", job, status=status, reason=reason, head=head)
 
+    def reserve_probe(self, job, candidate):
+        return self.call("probe", job, candidate=candidate)
+
     def settle_push(self, job, candidate):
         return self.call("settle", job, candidate=candidate)
 

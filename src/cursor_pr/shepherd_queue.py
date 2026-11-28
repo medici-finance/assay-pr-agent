@@ -34,6 +34,9 @@ class ShepherdQueue:
                     head TEXT, PRIMARY KEY(project,number,comment,head));
                 CREATE TABLE IF NOT EXISTS handoff_pushes(project TEXT, number INTEGER, comment INTEGER,
                     head TEXT, candidate TEXT, kind TEXT, PRIMARY KEY(project,number,comment,head));
+                CREATE TABLE IF NOT EXISTS handoff_rechecks(project TEXT, number INTEGER, comment INTEGER,
+                    candidate TEXT, attempts INTEGER, next_probe REAL, disposition TEXT,
+                    PRIMARY KEY(project,number,comment,candidate));
                 CREATE UNIQUE INDEX IF NOT EXISTS one_active ON runs(project,number) WHERE status='active';
                 CREATE TABLE IF NOT EXISTS outcomes(project TEXT, number INTEGER, comment INTEGER, reason TEXT,
                     PRIMARY KEY(project,number,comment));
@@ -217,8 +220,34 @@ class ShepherdQueue:
             return db.execute("""SELECT number,comment,candidate FROM pushes JOIN runs USING(project,number,comment)
                        WHERE project=? AND status!='active' AND confirmed=0""", (project,)).fetchall()
 
+    def pending_probes(self, project, holder):
+        now = time.time()
+        self.connection.execute("""UPDATE handoff_rechecks SET disposition='needs-human'
+            WHERE project=? AND attempts>=3 AND next_probe<=? AND disposition='pending'
+            AND EXISTS(SELECT 1 FROM pushes p WHERE p.project=handoff_rechecks.project
+                AND p.number=handoff_rechecks.number AND p.comment=handoff_rechecks.comment
+                AND p.candidate=handoff_rechecks.candidate AND p.confirmed=0)""", (project, now))
+        return self.connection.execute("""SELECT p.number,p.comment,p.candidate FROM pushes p
+            JOIN runs r USING(project,number,comment) JOIN handoff_runs h USING(project,number,comment)
+            LEFT JOIN handoff_rechecks t USING(project,number,comment,candidate)
+            WHERE p.project=? AND h.holder=? AND r.status!='active' AND p.confirmed=0
+            AND (t.attempts IS NULL OR (t.attempts<3 AND t.next_probe<=?))""",
+                                       (project, holder, now)).fetchall()
+
+    def reserve_probe(self, job, candidate):
+        now = time.time()
+        return bool(self.connection.execute("""INSERT INTO handoff_rechecks
+            SELECT p.project,p.number,p.comment,p.candidate,1,?,'pending' FROM pushes p
+            JOIN runs r USING(project,number,comment) WHERE p.project=? AND p.number=? AND p.comment=?
+            AND p.candidate=? AND p.confirmed=0 AND r.status!='active'
+            ON CONFLICT(project,number,comment,candidate) DO UPDATE
+            SET attempts=attempts+1,next_probe=excluded.next_probe
+            WHERE attempts<3 AND next_probe<=?""", (now+60, *job, candidate, now)).rowcount)
+
     def settle_push(self, job, candidate):
         with self._db() as db:
+            db.execute("""UPDATE handoff_rechecks SET disposition='settled' WHERE project=? AND number=?
+                AND comment=? AND candidate=?""", (*job, candidate))
             db.execute("UPDATE pushes SET confirmed=1 WHERE project=? AND number=? AND comment=? AND candidate=?",
                        (*job, candidate))
 

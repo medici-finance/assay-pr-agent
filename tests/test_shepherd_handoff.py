@@ -5,7 +5,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import httpx
 
@@ -44,7 +44,7 @@ class HandoffTests(unittest.TestCase):
                 answer = self.service.handle(project, request.url.path[4:], json.loads(request.content))
             except Rejected as err:
                 return httpx.Response(err.status)
-            return httpx.Response(200, json=answer)
+            return httpx.Response(200, content=json.dumps(answer).encode())
         client = httpx.Client(base_url="https://handoff", transport=httpx.MockTransport(dispatch))
         self.addCleanup(client.close)
         remote = RemoteQueue(self.project, holder, client, self.token_file)
@@ -139,3 +139,21 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(self.queue.usage(self.job), (1, 7))
         with sqlite3.connect(self.queue.path) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM outcomes").fetchone()[0], 2)
+
+
+    def test_unconfirmed_push_has_three_persisted_probes_even_when_forge_or_journal_is_unavailable(self):
+        self.assertTrue(self.worker.admit_push(self.job, self.head, self.next, kind="merge"))
+        self.queue.commands(*self.job[:2], [(12, 17, "/shepherd stop")])
+        for attempt in range(3):
+            with patch("cursor_pr.shepherd_queue.time.time", return_value=1000 + attempt * 60):
+                self.assertEqual(self.worker.inactive_pushes(self.project), [[73, 11, self.next]])
+                self.assertTrue(self.worker.reserve_probe(self.job, self.next))
+                self.assertFalse(self.worker.reserve_probe(self.job, self.next))
+                self.assertEqual(self.worker.inactive_pushes(self.project), [])
+                self.service.queue = ShepherdQueue(self.root / "ledger")
+        self.assertEqual(self.worker.inactive_pushes(self.project), [])
+        self.assertFalse(self.worker.reserve_probe(self.job, self.next))
+        self.assertEqual(self.queue.inactive_pushes(self.project), [(73, 11, self.next)])
+        with sqlite3.connect(self.queue.path) as db:
+            self.assertEqual(db.execute("SELECT attempts,disposition FROM handoff_rechecks").fetchone(),
+                             (3, "needs-human"))
