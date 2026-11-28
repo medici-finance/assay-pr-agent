@@ -169,6 +169,27 @@ class RepairTest(unittest.TestCase):
         sources, _ = repair.capture(self.repo, self.base, head, ["value.py", "value.py/mod.py"])
         self.assertEqual(list(sources), ["value.py/mod.py"])
 
+    def test_nested_allowlist_neither_leaks_siblings_nor_lets_descendants_fill_limits(self):
+        allow = ["value.py", "value.py/mod.py"]
+        self.git("rm", "-q", "value.py")
+        (self.repo / "value.py").mkdir()
+        (self.repo / "value.py" / "mod.py").write_text("MOD = 1\n")
+        for index in range(40):
+            (self.repo / "value.py" / f"secret{index}.py").write_text(f"SECRET = {index}\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "package")
+        package = self.git("rev-parse", "HEAD").decode().strip()
+        sources, _ = repair.capture(self.repo, self.base, package, allow)
+        self.assertEqual(list(sources), ["value.py/mod.py"])
+        self.git("rm", "-rq", "value.py")
+        (self.repo / "value.py").write_text("def value():\n    return 4\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "module again")
+        module = self.git("rev-parse", "HEAD").decode().strip()
+        sources, patches = repair.capture(self.repo, package, module, allow)
+        self.assertEqual(list(sources), ["value.py"])
+        self.assertNotIn("SECRET", patches["value.py"])
+
     def test_explicit_source_allowlist_is_required(self):
         for allowed_paths in ([], ["other.py"], ["*.py"], "value.py", None):
             self.assertEqual("needs-human", self.propose(allowed_paths=allowed_paths).status)
