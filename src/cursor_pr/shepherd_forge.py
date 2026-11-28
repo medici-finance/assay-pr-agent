@@ -7,6 +7,10 @@ import httpx
 
 from .source import valid_sha
 
+# The pipeline-wide test report is repair context only: it names no job, so it never decides
+# whether remaining feedback repeats an earlier repair.
+TEST_REPORT = "Failed test cases: "
+
 
 class Handoff(Exception):
     """A fixed operator-facing reason; never include source or credential text."""
@@ -203,7 +207,7 @@ class Forge:
             if not evidence:
                 raise Handoff("The failed pipeline has no attributable required job. Inspect downstream CI.")
             if failures:
-                evidence.append("Failed test cases: " + ", ".join(failures)[:1600])
+                evidence.append(TEST_REPORT + ", ".join(failures)[:1600])
             pending = False
         human = mr.get("detailed_merge_status") == "requested_changes"
         for discussion in self.get(path + "/discussions?per_page=100"):
