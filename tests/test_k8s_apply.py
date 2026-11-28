@@ -2,7 +2,7 @@
 from importlib.util import module_from_spec, spec_from_file_location
 import json
 from pathlib import Path
-from subprocess import CompletedProcess
+from subprocess import CalledProcessError, CompletedProcess
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -46,7 +46,15 @@ class ManualInstallTests(TestCase):
                 config.update(doc["data"])
             elif doc["kind"] == "List":
                 self.assertTrue(config)
-                self.assertIn(objects[-1], doc["items"])
+                kinds = {item["kind"] for item in doc["items"]}
+                if kinds == {"NetworkPolicy"}:
+                    calls[-1] = "policies"
+                elif kinds == {"Deployment"}:
+                    calls[-1] = "workloads"
+                else:
+                    self.assertIn(objects[-1], doc["items"])
+                    self.assertFalse(kinds & {"NetworkPolicy", "Deployment"})
+                    calls[-1] = "resources"
                 self.assertFalse(any(item["metadata"]["name"] == installer.SEED for item in doc["items"]))
             else:
                 self.assertEqual((doc["kind"], doc["metadata"]["name"]), ("Namespace", "pr-agent-isolated"))
@@ -56,8 +64,19 @@ class ManualInstallTests(TestCase):
             installer.reconcile(stream)
             config["settings.json"] = '{"schema":1,"revision":15,"enabled":true}'
             installer.reconcile(stream)
-        self.assertEqual(calls, ["apply", "get", "create", "apply", "apply", "get", "apply"])
+        batches = ["policies", "resources", "workloads"]
+        self.assertEqual(calls, ["apply", "get", "create", *batches, "apply", "get", *batches])
         self.assertEqual(json.loads(config["settings.json"])["revision"], 15)
+
+    def test_failed_policy_apply_never_submits_workloads(self):
+        objects = self.rendered_objects()
+        with patch.object(installer, "ensure_seed"), patch.object(installer, "apply") as apply:
+            apply.side_effect = [None, CalledProcessError(1, "kubectl")]
+            with self.assertRaises(CalledProcessError):
+                installer.reconcile(yaml.safe_dump_all(objects))
+        staged = [call.args[0] for call in apply.call_args_list]
+        self.assertEqual(staged[0]["kind"], "Namespace")
+        self.assertEqual({item["kind"] for item in staged[1]["items"]}, {"NetworkPolicy"})
 
     def test_concurrent_create_and_failed_create(self):
         seed = {"metadata": {"name": installer.SEED, "namespace": "example"}}
@@ -73,7 +92,8 @@ class ManualInstallTests(TestCase):
     def test_reject_missing_duplicate_or_nested_seed_before_writing(self):
         seed = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {
             "name": installer.SEED, "namespace": "example"}}
-        for docs in ([], [seed, seed], [seed, {"apiVersion": "v1", "kind": "List", "items": [seed]}]):
+        for docs in ([], [seed, seed], [seed, {"apiVersion": "v1", "kind": "List", "items": [seed]}],
+                     [seed, {"apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition"}]):
             with self.subTest(docs=docs), patch.object(installer.subprocess, "run") as kubectl:
                 with self.assertRaises(ValueError):
                     installer.reconcile(yaml.safe_dump_all(docs))
