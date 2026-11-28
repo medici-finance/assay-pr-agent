@@ -38,7 +38,9 @@ spec:
             capabilities:
               drop: ["ALL"]
           readinessProbe:
-            tcpSocket:
+            httpGet:
+              scheme: HTTPS
+              path: /readyz
               port: handoff
           volumeMounts:
             - name: settings

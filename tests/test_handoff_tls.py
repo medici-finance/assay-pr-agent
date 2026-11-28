@@ -68,6 +68,7 @@ class HandoffTLSTests(unittest.TestCase):
                 with patch.dict(os.environ, env):
                     client = RemoteQueue.from_env(projects[0].key, worker_dir)
                 with client.client:
+                    self.assertEqual(client.client.get("/readyz").status_code, 204)
                     job = [projects[0].key, 11, 31]
                     self.assertEqual(client.active(), [job])
                     self.assertEqual(client.requester(job), 7)
@@ -77,7 +78,10 @@ class HandoffTLSTests(unittest.TestCase):
                         wrong = RemoteQueue.from_env(projects[1].key, worker_dir)
                     with wrong.client, self.assertRaises(Unavailable):
                         wrong.pending_receipts()
+                    server.identities.write_text("{")
+                    self.assertEqual(client.client.get("/readyz").status_code, 503)
                     server.identities.write_text("{}")
+                    self.assertEqual(client.client.get("/readyz").status_code, 503)
                     with self.assertRaises(Unavailable):
                         client.requester(job)
                 with ssl.create_default_context(cafile=str(cert)).wrap_socket(

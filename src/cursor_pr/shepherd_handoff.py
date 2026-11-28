@@ -33,6 +33,13 @@ class Rejected(Exception):
         self.status = status
 
 
+def validate_identities(identities):
+    if (not isinstance(identities, dict)
+            or any(not isinstance(d, str) or not re.fullmatch(r"[a-f0-9]{64}", d) for d in identities.values())
+            or len(set(identities.values())) != len(identities)):
+        raise ValueError("Invalid handoff identity mapping")
+
+
 def authenticate(header, identities):
     if not header.startswith("Bearer "):
         raise Rejected(401)
@@ -40,10 +47,7 @@ def authenticate(header, identities):
     if not 32 <= len(token) <= 512 or not token.isascii() or not token.isprintable():
         raise Rejected(401)
     digest = hashlib.sha256(token.encode()).hexdigest()
-    if (not isinstance(identities, dict)
-            or any(not isinstance(d, str) or not re.fullmatch(r"[a-f0-9]{64}", d) for d in identities.values())
-            or len(set(identities.values())) != len(identities)):
-        raise ValueError("Invalid handoff identity mapping")
+    validate_identities(identities)
     for project, expected in identities.items():
         if hmac.compare_digest(digest, expected):
             return project
@@ -164,9 +168,28 @@ class Service:
 
 
 class Handler(BaseHTTPRequestHandler):
+    def identities(self):
+        value = json.loads(self.server.identities.read_text(encoding="utf-8"))
+        validate_identities(value)
+        if not value or value.keys() - self.server.service.projects.keys():
+            raise ValueError("Expected identities for configured projects")
+        return value
+
+    def do_GET(self):
+        if self.path != "/readyz":
+            return self.send_error(404)
+        try:
+            self.identities()
+        except (OSError, ValueError, RecursionError):
+            self.send_response(503)
+        else:
+            self.send_response(204)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def do_POST(self):
         try:
-            identities = json.loads(self.server.identities.read_text(encoding="utf-8"))
+            identities = self.identities()
             project = authenticate(self.headers.get("Authorization", ""), identities)
             if self.headers.get("X-Assay-Project-SHA256") != hashlib.sha256(project.encode()).hexdigest():
                 raise Rejected(403)
