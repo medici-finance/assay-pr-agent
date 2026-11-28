@@ -390,10 +390,12 @@ def render_publication(format_summary, report, max_bytes):
     fitted_footer = comment_text(receipt.footer([fitted_cost, coverage]))
     content = text.removesuffix(fitted_footer)
     text = content + comment_text(receipt.footer([cost, coverage]))
-    # A saved pre-receipt report still has a publication key from the old layout.
-    baseline = (format_summary([]) if report.get("coverage") is None
-                else content + comment_text(receipt.footer()))
-    return text, {"dedupe_body": receipt.dedupe_body(baseline, report)}
+    legacy_body = receipt.dedupe_body(format_summary([]), report)
+    if report.get("coverage") is None:
+        # A saved pre-receipt report still has a key from the old layout.
+        return text, {"dedupe_body": legacy_body}
+    visible = content + comment_text(receipt.footer([coverage]))
+    return text, {"dedupe_body": visible, "legacy_dedupe_body": legacy_body}
 
 
 def publish(address, head, report, *, project=None, state=None):

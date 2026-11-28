@@ -258,6 +258,26 @@ class ReceiptTests(unittest.TestCase):
         self.assertTrue(retry["AlreadyPosted"])
         self.assertIn("Coverage: counts unavailable for this saved review.", retry["Body"])
 
+    def test_cached_retry_recognizes_an_existing_receipt_based_key(self):
+        project = SimpleNamespace(key="github/org/repo", visibility="private")
+        head = "a" * 40
+        rows = [f"evidence {i:03} " + "x" * 200 for i in range(120)]
+        value = report(head=head, omitted=[], map=dict(cli.visual.survey([APP]), shown=[APP.path]))
+        value["receipt"] = receipt.build(value)
+        baseline = "\n".join(cli.visual.comment(value, rows)) + "\n"
+        old_body = "\n".join(cli.visual.comment(value, rows, receipt_lines=receipt.render(value["receipt"]))) + "\n"
+        old_key = receipt.dedupe_body(baseline, value)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge") as forge, \
+             patch.object(cli, "evidence", return_value=rows):
+            source.post_comment(project, 1, head, old_body, Path(tmp), dedupe_body=old_key)
+            value.update(model_invocations=0, cache_hit=True)
+            value["receipt"] = receipt.build(value)
+            cli.publish("org/repo#1", head, value, project=project, state=Path(tmp))
+            self.assertEqual(len(list((Path(tmp) / "publications").glob("*.posted"))), 1)
+        first, retried = (call.kwargs["publication"] for call in forge.call_args_list)
+        self.assertNotEqual(first["Body"], retried["Body"])
+        self.assertTrue(retried["AlreadyPosted"])
+
 
 if __name__ == "__main__":
     unittest.main()
