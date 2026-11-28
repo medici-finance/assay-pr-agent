@@ -27,7 +27,7 @@ spec:
       containers:
         - name: shepherd
           image: ghcr.io/medici-finance/assay-pr-agent:main
-          command: ["python", "-m", "cursor_pr.shepherd_worker"]
+          command: ["/opt/reviewer/.venv/bin/python", "-m", "cursor_pr.shepherd_worker"]
           envFrom:
             - configMapRef:
                 name: pr-agent-site-policy

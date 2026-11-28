@@ -33,6 +33,12 @@ class IsolationTests(unittest.TestCase):
         return {m["mountPath"]: (m, volumes[m["name"]])
                 for m in self.container(role, name).get("volumeMounts", [])}
 
+    def test_python_commands_use_the_image_virtualenv(self):
+        for role, name in (("shepherd", "shepherd"), ("setup", "setup")):
+            with self.subTest(role=role):
+                command = self.container(role, name)["command"]
+                self.assertEqual(command[0], "/opt/reviewer/.venv/bin/python")
+
     def test_only_setup_can_update_the_named_configmap(self):
         roles = [v for (kind, _), v in self.objects.items() if kind in ("Role", "ClusterRole")]
         self.assertEqual(len(roles), 1)

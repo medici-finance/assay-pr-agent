@@ -192,10 +192,13 @@ Keep Kustomize's name suffix hashes enabled for this generator. Render the
 overlay and check that the reviewer, sync, and shepherd `envFrom` references
 carry the new hash. The site owner reconciles it through Flux or the manual
 installer. Changed pod templates trigger replacement of the affected pods.
-For site policy changes involving authorization or budget ceilings, first stop
-the worker and wait for any in-flight operation to settle. Restore its
-configured replica count once the reviewer has the new startup settings.
-Check the applied templates and rollout with:
+For site policy changes involving authorization or budget ceilings, use two
+reconciliations. In the first, set the shepherd Deployment to `replicas: 0` in
+the overlay together with the policy change, so neither Flux nor the manual
+installer can restart the worker from a replica count the overlay still
+declares. Wait for any in-flight operation to settle and for the reviewer
+rollout to finish. Only then restore the shepherd's replica count in a second
+reconciliation. Check the applied templates and rollout with:
 
 ```sh
 kubectl -n pr-agent-isolated rollout status deployment/pr-agent-reviewer
