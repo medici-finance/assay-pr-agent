@@ -278,6 +278,21 @@ class ReceiptTests(unittest.TestCase):
         self.assertNotEqual(first["Body"], retried["Body"])
         self.assertTrue(retried["AlreadyPosted"])
 
+    def test_legacy_marker_stops_old_retries_but_allows_a_new_fitted_body(self):
+        project = SimpleNamespace(key="github/org/repo", visibility="private")
+        head = "a" * 40
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge") as forge:
+            state = Path(tmp)
+            source.post_comment(project, 1, head, "First fitted review", state, dedupe_body="first",
+                                legacy_dedupe_body="legacy")
+            source.post_comment(project, 1, head, "Older worker retry", state, dedupe_body="legacy")
+            source.post_comment(project, 1, head, "New visible evidence", state, dedupe_body="second",
+                                legacy_dedupe_body="legacy")
+            source.post_comment(project, 1, head, "First fitted retry", state, dedupe_body="first",
+                                legacy_dedupe_body="legacy")
+        self.assertEqual([call.kwargs["publication"]["AlreadyPosted"] for call in forge.call_args_list],
+                         [False, True, False, True])
+
 
 if __name__ == "__main__":
     unittest.main()
