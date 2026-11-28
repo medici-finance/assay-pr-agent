@@ -174,6 +174,22 @@ class EstimateTests(unittest.TestCase):
         self.assertEqual(estimated, limit)
         self.assertEqual(packed, expected)
 
+    def test_unknown_model_can_prefer_two_complementary_removals(self):
+        patches = (
+            "नमस्ते दुनिया" * 80, "abcdefghijklmnop" * 515, " hello" * 550,
+            " hello" * 545, " hello" * 520, " hello" * 120,
+        )
+        files = [
+            source.File(f"{name}.py", "@@ -0,0 +1 @@\n+#" + text + "\n", "added")
+            for name, text in zip("abcdef", patches)
+        ]
+        expected = engine.pack(files, [], frozenset({"a.py", "b.py"}))
+        limit = engine.tokens(expected[0])
+        packed, estimated, _, degraded = cli.fit(files, [], limit)
+        self.assertEqual(degraded, ["a.py", "b.py"])
+        self.assertEqual(estimated, limit)
+        self.assertEqual(packed, expected)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -99,10 +99,9 @@ def fit_patch(files, checks, limit, title, description, *, model=None, **options
 
     Returns the prompt, token estimates, skipped paths and whether author context was kept.
     """
-    prompt, anchors, unseen, has_text = full_pack = pack(
-        files, checks, title=title, description=description, **options)
-    counts = token_counts(prompt, model) if has_text else (0,)
-    estimated = full = max(counts)
+    full_pack = pack(files, checks, title=title, description=description, **options)
+    counts = token_counts(full_pack[0], model) if full_pack[3] else (0,)
+    full = max(counts)
     if full <= limit:
         return full_pack, full, full, [], bool(title or description)
     if title or description:
@@ -137,10 +136,27 @@ def fit_patch(files, checks, limit, title, description, *, model=None, **options
     else:
         next_path = engine.EncodingDropOrder(sizes, priorities).pop
 
+    def pack_scope(skipped):
+        return pack(files, checks, frozenset(skipped), title, description, **options)
+
+    def narrow_prefix(order, first, packed, counted):
+        # Check exact counts because standalone and combined token boundaries differ.
+        last = len(order)
+        while max(counted) <= limit and first < last:
+            length = (first + last) // 2
+            candidate = pack_scope(order[:length])
+            candidate_counts = token_counts(candidate[0], model)
+            if max(candidate_counts) <= limit:
+                packed, counted, last = candidate, candidate_counts, length
+            else:
+                first = length + 1
+        return packed, counted, order[:last]
+
+    packed = full_pack
     dropped = []
     skipped = set()
     batch_start = 0
-    while estimated > limit and len(skipped) < len(sizes):
+    while max(counts) > limit and len(skipped) < len(sizes):
         batch_start = len(dropped)
         # The estimates are approximate, so recount before removing the last file.
         while len(dropped) == batch_start or (len(skipped) < len(sizes) - 1 and max(counts) > limit):
@@ -148,48 +164,49 @@ def fit_patch(files, checks, limit, title, description, *, model=None, **options
             counts = tuple(total - size for total, size in zip(counts, sizes[path]))
             skipped.add(path)
             dropped.append(path)
-        prompt, anchors, unseen, has_text = pack(files, checks, frozenset(skipped), title, description, **options)
-        counts = token_counts(prompt, model) if has_text else (0,)
-        estimated = max(counts)
-    # The final batch may have removed too much because tokenizer boundaries
-    # differ between standalone patches and the combined prompt.
-    smallest, largest = batch_start + 1, len(dropped)
-    while estimated <= limit and smallest < largest:
-        count = (smallest + largest) // 2
-        candidate = pack(files, checks, frozenset(dropped[:count]), title, description, **options)
-        candidate_counts = token_counts(candidate[0], model)
-        candidate_size = max(candidate_counts)
-        if candidate_size <= limit:
-            prompt, anchors, unseen, has_text = candidate
-            counts = candidate_counts
-            estimated = candidate_size
-            largest = count
-        else:
-            smallest = count + 1
-    skipped = set(dropped[:largest])
-    fits = has_text and estimated <= limit
+        packed = pack_scope(skipped)
+        counts = token_counts(packed[0], model) if packed[3] else (0,)
+    packed, counts, dropped = narrow_prefix(dropped, batch_start + 1, packed, counts)
+    skipped = set(dropped)
+    fits = packed[3] and max(counts) <= limit
     if fits and len(overhead) > 1 and len(skipped) > 1:
         # An earlier greedy choice can become unnecessary after later removals.
         # Try adding back plausible files in reverse order and recount the whole prompt.
-        for path in reversed(dropped[:largest]):
+        for path in reversed(dropped):
             if len(skipped) == 1:
                 break  # The full prompt is already known to be over budget.
             if path not in fits_alone or any(total + size > limit for total, size in zip(counts, sizes[path])):
                 continue
-            candidate = pack(files, checks, skipped - {path}, title, description, **options)
+            candidate = pack_scope(skipped - {path})
             candidate_counts = token_counts(candidate[0], model)
             if max(candidate_counts) <= limit:
-                prompt, anchors, unseen, has_text = candidate
-                counts = candidate_counts
-                estimated = max(counts)
+                packed, counts = candidate, candidate_counts
                 skipped.remove(path)
+        if len(skipped) > 1:
+            # Large reductions in opposite encodings can work together even when
+            # each looks weak on its own. Try one alternate order within the
+            # number of removals already made at each priority.
+            remaining = Counter(priorities[path] for path in skipped)
+            alternate = []
+            for path in sorted(sizes, key=lambda path: (priorities[path], -max(sizes[path]), path)):
+                priority = priorities[path]
+                if remaining[priority]:
+                    alternate.append(path)
+                    remaining[priority] -= 1
+                    if len(alternate) == len(skipped) - 1:
+                        break
+            candidate = pack_scope(alternate)
+            candidate_counts = token_counts(candidate[0], model)
+            if max(candidate_counts) <= limit:
+                packed, counts, alternate = narrow_prefix(alternate, 1, candidate, candidate_counts)
+                skipped = set(alternate)
     if (title or description) and (not fits or len(skipped) > 1):
         fitted, estimate, _, without_metadata, _ = fit_patch(files, checks, limit, "", "", model=model, **options)
         if fitted[3] and estimate <= limit and (not fits or len(without_metadata) < len(skipped)):
             return fitted, estimate, full, without_metadata, False
     if not fits:
         return full_pack, full, full, [], bool(title or description)
-    return (prompt, anchors, unseen, has_text), estimated, full, sorted(skipped), bool(title or description)
+    return packed, max(counts), full, sorted(skipped), bool(title or description)
 
 
 def shown_description(kind, fates):
