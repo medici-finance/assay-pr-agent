@@ -200,6 +200,20 @@ class WorkerTests(unittest.TestCase):
         self.repo.push.assert_not_called()
         self.forge.notice.assert_not_called()
 
+    def test_pending_ci_blocks_merge_current(self):
+        self.forge.snapshot.return_value = replace(self.snap, pending=True)
+        self.repo.fetch.return_value = "d"*40
+        self.worker.process(self.job)
+        self.repo.merge_base_tip.assert_not_called()
+        self.repo.push.assert_not_called()
+
+    def test_busy_handoff_is_retried_instead_of_ending_the_worker(self):
+        import sqlite3
+        with patch.object(self.queue, "request_review", side_effect=sqlite3.OperationalError("locked")), \
+             self.assertLogs("cursor_pr.shepherd_worker", level="WARNING"):
+            self.worker.run_job(self.job)
+        self.assertEqual(self.queue.active(), [self.job])
+
     def test_human_decision_stops_even_with_actionable_evidence(self):
         self.forge.snapshot.return_value = replace(self.snap, human=True, evidence=("failed CI",))
         self.worker.process(self.job)
@@ -341,7 +355,8 @@ class ForgeTests(unittest.TestCase):
         rows = {"/merge_requests/1": dict(iid=1,state="opened",source_project_id=3,target_project_id=3,
                 sha=head,target_branch="main",source_branch="work/x",head_pipeline=dict(sha=head,id=9,status="failed")),
                 "/repository/branches/main": dict(commit=dict(id="b"*40)), "/merge_requests/1/discussions?per_page=100": [],
-                "/pipelines/9/test_report": dict(test_suites=[dict(test_cases=[dict(name="first",status="failed")])]),
+                "/pipelines/9/test_report": dict(test_suites=[dict(name="tests",test_cases=[dict(name="first",status="failed")]),
+                                                              dict(name="lint",test_cases=[dict(name="style",status="failed")])]),
                 "/pipelines/9/jobs?scope%5B%5D=failed&per_page=100": [dict(name="tests",id=11,allow_failure=False,
                     failure_reason="script_failure")]}
         forge.get = rows.__getitem__
@@ -350,6 +365,9 @@ class ForgeTests(unittest.TestCase):
         repeated = forge.gitlab_snapshot(1, {"id":3})
         self.assertNotEqual(initial.evidence, repeated.evidence)
         self.assertEqual(initial.ci_identities, repeated.ci_identities)
+        # A failure reported by another job does not change this job's identity.
+        rows["/pipelines/9/test_report"]["test_suites"][1]["test_cases"][0]["name"] = "other"
+        self.assertEqual(initial.ci_identities, forge.gitlab_snapshot(1, {"id":3}).ci_identities)
         rows["/pipelines/9/test_report"]["test_suites"][0]["test_cases"][0]["name"] = "different"
         self.assertNotEqual(initial.ci_identities, forge.gitlab_snapshot(1, {"id":3}).ci_identities)
         rows["/pipelines/9/jobs?scope%5B%5D=failed&per_page=100"] = []
@@ -390,6 +408,44 @@ class ForgeTests(unittest.TestCase):
             forge.snapshot(1)
         rows[""]["visibility"] = "public"
         with self.assertRaises(Handoff):
+            forge.snapshot(1)
+
+
+    def test_failed_rollup_needs_a_required_check_run_and_no_other_failure(self):
+        project = Project("github", "https://github.com/org/repo", "org/repo", Path("/tmp"), frozenset({1}))
+        forge = Forge(project, "dummy", True, "work/", {"42/tests"})
+        self.addCleanup(forge.client.close)
+        head, base = "a"*40, "b"*40
+        def ref(sha, branch):
+            return dict(repo=dict(full_name=project.slug), sha=sha, ref=branch)
+        pr = dict(number=1, state="open", head=ref(head, "work/fix"), base=ref(base, "main"))
+        check = dict(app=dict(id=42), name="tests", head_sha=head, status="completed", conclusion="success")
+        statuses = dict(total_count=0, statuses=[])
+        rows = {"": dict(visibility="private", default_branch="main"), "/pulls/1": pr,
+                "/branches/work%2Ffix": dict(protected=False, commit=dict(sha=head)),
+                f"/commits/{head}/check-runs?filter=latest&per_page=100": dict(total_count=1, check_runs=[check]),
+                f"/commits/{head}/status?per_page=100": statuses}
+        forge.get = rows.__getitem__
+        thread = dict(isResolved=False, isOutdated=False, path="Required check spoof",
+                      opening=dict(nodes=[dict(body="x")]), latest=dict(nodes=[dict(body="x")]))
+        review = dict(headRefOid=head, baseRefOid=base, reviewDecision=None,
+                      reviewThreads=dict(pageInfo=dict(hasNextPage=False), nodes=[thread]),
+                      commits=dict(nodes=[dict(commit=dict(oid=head, statusCheckRollup=dict(state="FAILURE")))]))
+        forge.request = Mock(return_value=dict(data=dict(repository=dict(pullRequest=review))))
+        # A thread whose path reads like required-check evidence does not explain the failure.
+        with self.assertRaisesRegex(Handoff, "additional check"):
+            forge.snapshot(1)
+        review["reviewThreads"]["nodes"] = []
+        check["conclusion"] = "failure"
+        self.assertEqual(len(forge.snapshot(1).evidence), 1)
+        # A failing status context beside the required failure is not hidden by it.
+        statuses.update(total_count=1, statuses=[dict(context="deploy", state="failure")])
+        with self.assertRaisesRegex(Handoff, "additional check"):
+            forge.snapshot(1)
+        statuses.update(total_count=0, statuses=[])
+        rows[f"/commits/{head}/check-runs?filter=latest&per_page=100"] = dict(total_count=2, check_runs=[
+            check, dict(check, app=dict(id=7), name="other")])
+        with self.assertRaisesRegex(Handoff, "additional check"):
             forge.snapshot(1)
 
 

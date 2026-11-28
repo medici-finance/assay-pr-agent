@@ -276,15 +276,8 @@ class Jobs:
             return row[0] if row else "regular"
 
 
-def run_review(project, number, state, tier="regular", comment=None, *, private_head=None, private_budget=None):
-    address = f"{project.slug}#{number}"
-    argv = [sys.executable, "-I", "-m", "cursor_pr.cli", "--repo", str(project.checkout),
-            "--change", address, "--expected-change-url", project.change_url(number),
-            "--cache-dir", str(state / "cache")]
-    if private_head is None:
-        argv.append("--post")
-    else:
-        argv.extend(["--expected-head", private_head])
+def review_options(project, state, tier, private_budget=None):
+    argv = []
     if history.interval():
         argv.extend(["--qualgen-store", str(history.store_for(state, project))])
     if project.scanner_ci:
@@ -295,7 +288,7 @@ def run_review(project, number, state, tier="regular", comment=None, *, private_
     # value when the environment is silent.
     visual = tier == "visual"
     budget = "REVIEW_VISUAL_MAX_INPUT_TOKENS" if visual else "REVIEW_MAX_INPUT_TOKENS"
-    if private_head is not None:
+    if private_budget is not None:
         argv.extend(["--max-input-tokens", str(private_budget)])
     elif os.getenv(budget):
         argv.extend(["--max-input-tokens", os.environ[budget]])
@@ -307,6 +300,23 @@ def run_review(project, number, state, tier="regular", comment=None, *, private_
         argv.append("--visual")
     elif tier != "regular":
         argv.extend(["--tier", tier])
+    return argv
+
+
+def run_review(project, number, state, tier="regular", comment=None, *, private_head=None, private_budget=None):
+    address = f"{project.slug}#{number}"
+    argv = [sys.executable, "-I", "-m", "cursor_pr.cli", "--repo", str(project.checkout),
+            "--change", address, "--expected-change-url", project.change_url(number),
+            "--cache-dir", str(state / "cache")]
+    if private_head is None:
+        argv.append("--post")
+    else:
+        argv.extend(["--expected-head", private_head])
+    if tier == "help":
+        # Answered from the command table: no history, scanner, budget, cap or model is its concern.
+        argv.append("--help-comment")
+    else:
+        argv.extend(review_options(project, state, tier, private_budget if private_head is not None else None))
     if comment is not None:
         # The child keeps the request's row itself: the head it resolves, which a repeat of the
         # request is held to, and how it ended, for a poller that stops before it can read the report.
@@ -360,8 +370,12 @@ def private_result(stdout, head):
                     continue
                 findings.append(dict(path=row.get("path") or check["path"], line=row["line"], end_line=row["line"],
                                      title=row["rule"], message=row.get("message", "")))
+        # Incomplete coverage cannot establish readiness, but an outcome other than a completed
+        # review (over-budget, model-unavailable, ...) is kept: it says why the review did not run.
+        def incomplete(state):
+            return "partial" if state in ("reviewed", "empty") else state
         if report.get("dropped") or report.get("not_reviewable") or report.get("omitted") or report.get("omitted_findings"):
-            state = "partial"
+            state = incomplete(state)
         bounded = []
         remaining = 128 * 1024
         for finding in findings:
@@ -374,7 +388,7 @@ def private_result(stdout, head):
             remaining -= size
         omitted = report.get("omitted_findings", 0) + len(findings) - len(bounded)
         if omitted:
-            return dict(head=head, state="partial", findings=bounded, omitted_findings=omitted)
+            return dict(head=head, state=incomplete(state), findings=bounded, omitted_findings=omitted)
         return dict(head=head, state=state, findings=findings)
     except (AttributeError, KeyError, IndexError, TypeError, ValueError):
         return failed
@@ -513,19 +527,25 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
                 # Revocations in the bootstrap configuration still apply; private reviews stay paused.
                 log.warning("Shepherd settings unavailable: %s", err)
                 queue.reconcile(projects)
-    except (sqlite3.Error, OSError):
+    except (sqlite3.Error, OSError, ValueError):
         log.exception("Shepherd handoff unavailable; will retry next cycle")
         queue = None
     polled = [0, 0]
+    seen = set()
     for project in projects.values():
         try:
-            number = pending[0][1] if pending and pending[0][0] == project.key else None
-            counts = poll_project(project, jobs, since[project.key], ack, idle, shepherd=queue, review_number=number)
+            numbers = {row[1] for row in pending if row[0] == project.key}
+            counts = poll_project(project, jobs, since[project.key], ack, idle, shepherd=queue,
+                                  review_numbers=numbers, seen=seen)
             if idle is not None:
                 polled = [total + count for total, count in zip(polled, counts)]
         except Exception:
             log.exception("Poll failed for %s; will retry next cycle", project.key)
-            queue = None  # A stop may have been observed but not committed.
+            # A stop may have been observed but not committed: no private review of this project
+            # runs this cycle. Other projects keep their command intake and their reviews.
+            seen = {change for change in seen if change[0] != project.key}
+            pending = [row for row in pending if row[0] != project.key]
+    pending = [row for row in pending if (row[0], row[1]) in seen][:1]
     if idle is not None:
         log.info("Read the comments of %d open changes; %d quiet ones are due in a later cycle", *polled)
     if ack is not None:
@@ -597,7 +617,7 @@ def container_main():
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Poll GitHub and GitLab for /review and /visual-review comments")
+    parser = argparse.ArgumentParser(description="Poll GitHub and GitLab for /review, /visual-review and /help comments")
     parser.add_argument("--state-dir", type=Path, default=setup.state_dir())
     parser.add_argument("--interval", type=int,
                         help="seconds to wait after each cycle (default 120)")
