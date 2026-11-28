@@ -40,6 +40,16 @@ FROM handoff_rechecks
 WHERE disposition = 'needs-human';
 ```
 
+A terminal decision survives a lost worker response. The reviewer stores a pending receipt and the same worker claims its delivery. Inspect ambiguous or queued notices with:
+
+```sql
+SELECT project, number, comment, delivery
+FROM handoff_receipts
+WHERE delivery <> 'delivered';
+```
+
+For an uncertain delivery, check the PR or MR for the original notice before manually posting it. A repair reservation or push admission whose response is lost can be retried once with the same operation ID and a fresh policy check. A process crash preserves uncertainty for reconciliation and keeps the original debit.
+
 Pre-API active rows lack a trustworthy server deadline. The new service records a blocked outcome for them and preserves their historical spend. Resolve any old outstanding push against the forge before a human explicitly adopts the change again. If a worker loses its journal or holder ID, preserve the reviewer ledger and restore that project's journal backup before restarting it.
 
 ## Local Compose
