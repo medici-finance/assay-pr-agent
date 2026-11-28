@@ -176,6 +176,16 @@ separate Kustomization. These steps preserve the operator's
 revision and enabled state even during simultaneous first installations.
 A direct `kubectl apply -k` of this profile would reapply the seed value.
 
+The helper only creates and updates; it never deletes. NetworkPolicy allows
+add up, so a site policy you remove or rename from the overlay stays in force
+until you delete it. When you drop or rename one, delete the old object
+explicitly, then check that only the intended policies remain:
+
+```sh
+kubectl -n pr-agent-isolated delete networkpolicy <old-name>
+kubectl -n pr-agent-isolated get networkpolicy
+```
+
 ### Rolling out startup policy
 
 The `pr-agent-site-policy` ConfigMap supplies environment variables at pod
