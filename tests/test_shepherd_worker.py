@@ -101,6 +101,32 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.queue.active(), [self.job])
         self.assertEqual(self.queue.usage(self.job), (0, 0))
 
+    @patch("cursor_pr.shepherd_worker.propose")
+    def test_reload_during_journal_save_discards_candidate_without_refunding_inference(self, propose):
+        policy = self.root / "settings.json"
+        value = {"schema": 1, "revision": 1, "enabled": True}
+        policy.write_text(json.dumps(value))
+        self.reviewed(self.snap.head, ["fix it"])
+        self.repo.repair_commit.return_value = "c"*40
+        def repair(*args, reserve, **kwargs):
+            self.assertTrue(reserve(40))
+            return Mock(status="proposed", patch=b"p")
+        propose.side_effect = repair
+        save = self.worker.save
+        def reload(job, record):
+            save(job, record)
+            if "candidate" in record:
+                policy.write_text(json.dumps(value | {"revision": 2}))
+        with patch.dict(os.environ, SHEPHERD_SETTINGS_FILE=str(policy)), \
+             patch.object(self.worker, "save", side_effect=reload), patch.object(self.queue, "admit_push") as admit:
+            self.worker.run_job(self.job)
+            admit.assert_not_called()
+        self.repo.push.assert_not_called()
+        self.assertNotIn("candidate", self.record())
+        self.assertNotIn("repaired_feedback", self.record())
+        self.assertEqual(self.queue.active(), [self.job])
+        self.assertEqual(self.queue.usage(self.job), (1, 6040))
+
     def test_admitted_push_finishes_when_settings_change_after_admission(self):
         settings = self.root / "settings.json"
         original = {"schema": 1, "revision": 1, "enabled": True}

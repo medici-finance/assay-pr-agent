@@ -1,5 +1,6 @@
 """Loopback operator endpoint for the single pre-created shepherd settings ConfigMap."""
 import argparse
+import base64
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import ipaddress
 import json
@@ -43,7 +44,14 @@ class Store:
     def get(self):
         resource = self.request("GET")
         try:
-            value = document(resource.get("data", {}).get(KEY, "").encode())
+            data = resource.get("data") or {}
+            if KEY in data:
+                raw = data[KEY].encode()
+            else:
+                # Both ConfigMap fields project to the same file. Preserve the revision
+                # check on a valid binaryData value when normalizing it back to text.
+                raw = base64.b64decode((resource.get("binaryData") or {}).get(KEY, ""), validate=True)
+            value = document(raw)
             parse(value)
         except (ValueError, RecursionError):
             # Preserve the write precondition even when an operator needs to repair bad data.
@@ -64,7 +72,7 @@ class Store:
             raise ValueError("Increase the settings revision by one")
         # Include the GET precondition in the write. A second operator may have saved since get().
         saved = self.request("PATCH", json={"metadata": {"resourceVersion": current["resourceVersion"]},
-                             "data": {KEY: encoded}})
+                             "data": {KEY: encoded}, "binaryData": {KEY: None}})
         return {"resourceVersion": saved["metadata"]["resourceVersion"], "settings": body["settings"]}
 
 

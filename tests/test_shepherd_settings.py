@@ -1,3 +1,4 @@
+import base64
 import http.client
 from http.server import HTTPServer
 import json
@@ -92,6 +93,24 @@ class SettingsTests(unittest.TestCase):
                 store.put(update)
                 self.assertEqual(store.request.call_args.args, ("PATCH",))
                 self.assertEqual(store.request.call_args.kwargs["json"]["metadata"], {"resourceVersion": "14"})
+
+    def test_binary_settings_revision_is_checked_and_collision_removed_in_the_same_patch(self):
+        with patch.dict(os.environ, self.cluster):
+            store = Store()
+        encoded = base64.b64encode(json.dumps(self.seed).encode()).decode()
+        resource = {"metadata": {"resourceVersion": "8"}, "binaryData": {KEY: encoded, "keep": "YQ=="}}
+        store.request = Mock(return_value=resource)
+        update = {"resourceVersion": "8", "settings": self.seed}
+        self.assertEqual(store.get(), update)
+        with self.assertRaises(ValueError):
+            store.put(update)
+        for value in (encoded, "AA=="):
+            resource["binaryData"][KEY] = value
+            store.put(update | {"settings": self.seed | {"revision": 2}})
+            payload = store.request.call_args.kwargs["json"]
+            self.assertEqual(payload["metadata"], {"resourceVersion": "8"})
+            self.assertEqual(payload["binaryData"], {KEY: None})
+            self.assertEqual(json.loads(payload["data"][KEY])["revision"], 2)
 
     def test_size_limit_is_on_projected_document_and_not_on_operator_envelope(self):
         with patch.dict(os.environ, self.cluster):
