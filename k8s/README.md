@@ -168,9 +168,45 @@ kubectl kustomize path/to/your/site-overlay | uv run --frozen --python 3.12 pyth
 
 The helper checks for exactly one namespaced settings seed in the rendered
 manifests, establishes the namespace, and creates the seed only when absent.
-It applies all other resources on every run. This preserves the operator's
+It applies NetworkPolicies first, then dependencies and then workloads. A
+failed policy apply stops the installation before it submits the workload
+batch. Install any site CRDs, wait for their Established condition, and make
+their controllers available before installing the profile. Render CRDs in a
+separate Kustomization. These steps preserve the operator's
 revision and enabled state even during simultaneous first installations.
 A direct `kubectl apply -k` of this profile would reapply the seed value.
+
+### Rolling out startup policy
+
+The `pr-agent-site-policy` ConfigMap supplies environment variables at pod
+creation. For GitOps, use a content-hashed ConfigMap in the site overlay.
+For example, place the bootstrap settings in `site-policy.env` and add:
+
+```yaml
+configMapGenerator:
+  - name: pr-agent-site-policy
+    envs: [site-policy.env]
+```
+
+Keep Kustomize's name suffix hashes enabled for this generator. Render the
+overlay and check that the reviewer, sync, and shepherd `envFrom` references
+carry the new hash. The site owner reconciles it through Flux or the manual
+installer. Changed pod templates trigger replacement of the affected pods.
+For site policy changes involving authorization or budget ceilings, first stop
+the worker and wait for any in-flight operation to settle. Restore its
+configured replica count once the reviewer has the new startup settings.
+Check the applied templates and rollout with:
+
+```sh
+kubectl -n pr-agent-isolated rollout status deployment/pr-agent-reviewer
+kubectl -n pr-agent-isolated rollout status deployment/pr-agent-shepherd
+```
+
+If your site uses a fixed ConfigMap name, include a new site-owned revision
+annotation in each affected Deployment's `spec.template.metadata.annotations`
+in the same change. The fixed-name `pr-agent-shepherd-settings` document is
+separate. The setup service owns its mutable revisions and the shared reload
+milestone reads these between jobs.
 
 ### Storage preparation
 

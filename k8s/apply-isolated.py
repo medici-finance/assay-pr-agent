@@ -8,6 +8,8 @@ import yaml
 
 
 SEED = "pr-agent-shepherd-settings"
+WORKLOADS = {"Pod", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "ReplicationController",
+             "Job", "CronJob"}
 
 
 def apply(document):
@@ -31,17 +33,23 @@ def ensure_seed(seed):
 
 
 def reconcile(stream):
-    namespaces, seeds, resources = [], [], []
+    namespaces, seeds, policies, resources, workloads = [], [], [], [], []
     for doc in yaml.safe_load_all(stream):
         if doc is None:
             continue
         if not isinstance(doc, dict) or not isinstance(doc.get("kind"), str) or doc["kind"].endswith("List"):
             raise ValueError("Supply individual YAML objects from kubectl kustomize")
+        if doc["kind"] == "CustomResourceDefinition":
+            raise ValueError("Install CRDs separately and wait for Established before running this installer")
         if doc.get("apiVersion") == "v1" and doc["kind"] == "Namespace":
             namespaces.append(doc)
         elif (doc.get("apiVersion") == "v1" and doc["kind"] == "ConfigMap"
               and doc.get("metadata", {}).get("name") == SEED):
             seeds.append(doc)
+        elif doc["kind"] == "NetworkPolicy":
+            policies.append(doc)
+        elif doc["kind"] in WORKLOADS:
+            workloads.append(doc)
         else:
             resources.append(doc)
     if len(seeds) != 1 or not seeds[0]["metadata"].get("namespace"):
@@ -49,8 +57,9 @@ def reconcile(stream):
     for namespace in namespaces:
         apply(namespace)
     ensure_seed(seeds[0])
-    if resources:
-        apply({"apiVersion": "v1", "kind": "List", "items": resources})
+    for batch in (policies, resources, workloads):
+        if batch:
+            apply({"apiVersion": "v1", "kind": "List", "items": batch})
 
 
 if __name__ == "__main__":
