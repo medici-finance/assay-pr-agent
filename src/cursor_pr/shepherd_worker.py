@@ -96,6 +96,12 @@ class Worker:
                     raise Handoff("Another writer moved the source branch.")
             if record.get("awaiting_admission") and record.get("candidate"):
                 raise Handoff("Push admission was interrupted. This worker did not send the candidate. Inspect the ledger before readopting.")
+            if (not isinstance(self.queue, RemoteQueue) and record.get("candidate")
+                    and not self.queue.admitted(job, record["candidate"])):
+                # The worker stopped after saving the candidate but before admission committed,
+                # so no push started. Resume from the journal as it was before the candidate.
+                record = record.get("unprepared") or {k: v for k, v in record.items() if k not in ("candidate", "kind")}
+                self.save(job, record)
             if record.get("candidate"):
                 raise Handoff("A previous push has an uncertain outcome. Inspect the source branch.")
             if record.get("inference_head"):
@@ -191,7 +197,7 @@ class Worker:
                     kind = "repair"
                     update = {"repaired_feedback": feedback_keys}
                 self.check(job, snap)
-                prepared = dict(record, candidate=commit, kind=kind, **update)
+                prepared = dict(record, candidate=commit, kind=kind, unprepared=record, **update)
                 prepared.pop("inference_head", None)
                 if isinstance(self.queue, RemoteQueue):
                     prepared["awaiting_admission"] = True
@@ -231,6 +237,7 @@ class Worker:
         if record.get("candidate") == commit:
             record.update(expected=commit, undo="git revert " + ("-m 1 " if kind == "merge" else "") + commit)
             record.pop("candidate")
+            record.pop("unprepared", None)
             record.pop("awaiting_admission", None)
             record.pop("proposal", None)
         self.save(job, record)
@@ -379,7 +386,11 @@ class Worker:
             return
         if self.queue.finish(job, state, reason=reason, head=snap.head if snap else None):
             record.update(state=state, reason=reason)
-            self.save(job, record)
+            try:
+                self.save(job, record)
+            except OSError:
+                # The terminal state is already in the ledger; still tell the change.
+                log.warning("Could not record the terminal state in the journal for %s %s", *job[:2])
             self.notify(job, reason + (f" Observed head `{snap.head}`." if snap is not None else ""))
 
     def run_job(self, job):

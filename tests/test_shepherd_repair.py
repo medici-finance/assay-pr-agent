@@ -119,6 +119,56 @@ class RepairTest(unittest.TestCase):
         self.assertEqual(list(sources), ["value.py"])
         self.assertEqual(list(patches), ["value.py"])
 
+    def test_file_replaced_by_a_directory_cannot_exhaust_capture_limits(self):
+        (self.repo / "other.py").write_text("OTHER = 0\n")
+        self.git("add", "other.py")
+        self.git("commit", "-qm", "other")
+        base = self.git("rev-parse", "HEAD").decode().strip()
+        self.git("rm", "-q", "value.py")
+        (self.repo / "value.py").mkdir()
+        for index in range(40):
+            (self.repo / "value.py" / f"part{index}.py").write_text(f"PART = {index}\n")
+        (self.repo / "other.py").write_text("OTHER = 1\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "replace with directory")
+        head = self.git("rev-parse", "HEAD").decode().strip()
+        sources, patches = repair.capture(self.repo, base, head, ["value.py", "other.py"])
+        self.assertEqual(list(sources), ["other.py"])
+
+    def test_environment_pathspec_settings_do_not_change_the_capture(self):
+        # The other settings already make ls-tree refuse its pathspec, which fails closed.
+        for name in ("GIT_LITERAL_PATHSPECS", "GIT_NOGLOB_PATHSPECS"):
+            with self.subTest(setting=name), patch.dict("os.environ", {name: "1"}):
+                sources, patches = repair.capture(self.repo, self.base, self.head, ["value.py"])
+                self.assertEqual(list(sources), ["value.py"])
+
+    def test_directory_replaced_by_a_file_keeps_only_that_file_in_its_diff(self):
+        self.git("rm", "-q", "value.py")
+        (self.repo / "value.py").mkdir()
+        for index in range(3):
+            (self.repo / "value.py" / f"part{index}.py").write_text(f"PART = {index}\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "directory")
+        base = self.git("rev-parse", "HEAD").decode().strip()
+        self.git("rm", "-rq", "value.py")
+        (self.repo / "value.py").write_text("def value():\n    return 3\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "file again")
+        head = self.git("rev-parse", "HEAD").decode().strip()
+        sources, patches = repair.capture(self.repo, base, head, ["value.py"])
+        self.assertEqual(list(sources), ["value.py"])
+        self.assertNotIn("part0", patches["value.py"])
+
+    def test_allowlisted_file_inside_an_allowlisted_name_is_not_excluded(self):
+        self.git("rm", "-q", "value.py")
+        (self.repo / "value.py").mkdir()
+        (self.repo / "value.py" / "mod.py").write_text("MOD = 1\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "package")
+        head = self.git("rev-parse", "HEAD").decode().strip()
+        sources, _ = repair.capture(self.repo, self.base, head, ["value.py", "value.py/mod.py"])
+        self.assertEqual(list(sources), ["value.py/mod.py"])
+
     def test_explicit_source_allowlist_is_required(self):
         for allowed_paths in ([], ["other.py"], ["*.py"], "value.py", None):
             self.assertEqual("needs-human", self.propose(allowed_paths=allowed_paths).status)

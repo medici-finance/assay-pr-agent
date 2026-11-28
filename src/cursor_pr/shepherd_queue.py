@@ -287,6 +287,11 @@ class ShepherdQueue:
                        WHERE project=? AND number=? AND comment=? AND status='active'""",
                        (head, candidate, *job)).rowcount)
 
+    def admitted(self, job, candidate):
+        with closing(sqlite3.connect(self.path)) as db:
+            return db.execute("SELECT 1 FROM pushes WHERE project=? AND number=? AND comment=? AND candidate=?",
+                              (*job, candidate)).fetchone() is not None
+
     def inactive_pushes(self, project):
         with self._db() as db:
             return db.execute("""SELECT number,comment,candidate FROM pushes JOIN runs USING(project,number,comment)

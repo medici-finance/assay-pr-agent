@@ -409,13 +409,14 @@ def local_change(root, base, head):
                   patch_base=base)
 
 
-def command_prefix(args, limit, *, timeout=45):
+def command_prefix(args, limit, *, timeout=45, env=None):
     """Read a bounded prefix, requiring success if the command emits fewer bytes."""
     output = bytearray()
     deadline = time.monotonic() + timeout
     try:
         with selectors.DefaultSelector() as ready, \
-             subprocess.Popen(args, env=child_env(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+             subprocess.Popen(args, env=child_env() if env is None else env, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL) as process:
             try:
                 ready.register(process.stdout, selectors.EVENT_READ)
                 while len(output) < limit:

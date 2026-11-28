@@ -176,6 +176,16 @@ separate Kustomization. These steps preserve the operator's
 revision and enabled state even during simultaneous first installations.
 A direct `kubectl apply -k` of this profile would reapply the seed value.
 
+The helper only creates and updates; it never deletes. NetworkPolicy allows
+add up, so a site policy you remove or rename from the overlay stays in force
+until you delete it. When you drop or rename one, delete the old object
+explicitly, then check that only the intended policies remain:
+
+```sh
+kubectl -n pr-agent-isolated delete networkpolicy <old-name>
+kubectl -n pr-agent-isolated get networkpolicy
+```
+
 ### Rolling out startup policy
 
 The `pr-agent-site-policy` ConfigMap supplies environment variables at pod
@@ -340,7 +350,11 @@ returns the settings and the Kubernetes resource version used for the save.
 
 ```sh
 curl -fsS http://127.0.0.1:8765/settings > current.json
-jq '.settings.revision += 1 | .settings.max_total_tokens = 12000' current.json > next.json
+python3 -c 'import json, sys
+body = json.load(sys.stdin)
+body["settings"]["revision"] += 1  # exact integer arithmetic, unlike jq doubles
+body["settings"]["max_total_tokens"] = 12000
+json.dump(body, sys.stdout)' < current.json > next.json
 curl --fail-with-body -X PUT -H 'Content-Type: application/json' \
   --data-binary @next.json http://127.0.0.1:8765/settings
 ```
