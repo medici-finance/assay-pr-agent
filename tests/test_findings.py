@@ -90,6 +90,19 @@ class ParseAnswerTests(unittest.TestCase):
         self.assertEqual(parsed["findings"], [])
         self.assertTrue(parsed["dropped"][0]["diff_markers"])
 
+    def test_diff_marker_hint_compares_rows_in_place_when_a_literal_plus_repeats(self):
+        # The source's own '+value' is kept on its row; the copied marker on the next two rows is not.
+        anchors = {"a.py": {2: "+value", 3: "value", 4: "next()"}}
+        copied = envelope([dict(issue(end=4), relevant_code="+value\n+value\n+next()")])
+        wrong = envelope([dict(issue(end=4), relevant_code="+value\n+value\n+other()")])
+        self.assertTrue(engine.parse_answer(copied, anchors, explain_dropped=True)["dropped"][0]["diff_markers"])
+        self.assertFalse(engine.parse_answer(wrong, anchors, explain_dropped=True)["dropped"][0]["diff_markers"])
+
+    def test_a_hunk_marker_in_the_quote_does_not_count_as_the_unmatched_row(self):
+        anchors = {"a.py": {2: "first()", 3: "second()", 4: "third()"}}
+        raw = envelope([dict(issue(end=4), relevant_code="__new hunk__\nfirst()\nsecond()\nwrong()")])
+        self.assertEqual(engine.parse_answer(raw, anchors, explain_dropped=True)["dropped"][0]["unmatched_quote_row"], 4)
+
     def test_engine_keeps_diagnostics_distinct_when_a_caller_uses_the_same_cache(self):
         raw = envelope([issue(), issue(start=81, end=82)])
 
@@ -278,7 +291,7 @@ class DroppedSummaryTests(unittest.TestCase):
         change = source.Change("a" * 40, [source.File("a.py", "@@ -0,0 +1,2 @@\n+x = 1\n+y = 2\n", "added")], "org/repo#1")
         with patch.object(cli, "forge_change", return_value=change), patch.object(cli, "scan_files", return_value=[]), \
              patch.object(engine, "invoke", return_value=parsed), \
-             patch.object(cli, "post_comment", side_effect=lambda *args: posts.append(args[3])):
+             patch.object(cli, "post_comment", side_effect=lambda *args, **kwargs: posts.append(args[3])):
             report, code = cli.run_request(args)
         self.assertEqual((code, report["state"], report["findings"], report["dropped"]), (2, "findings-dropped", [], parsed["dropped"]))
         self.assertIn("Dropped 1 model finding: cited line outside the reviewed patch.", posts[0])
@@ -308,10 +321,12 @@ class DroppedSummaryTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         argv = ["--repo", tmp.name, "--cache-dir", str(Path(tmp.name) / "cache"),
                 "--change", "org/repo#1", "--post", "--max-input-tokens", "6000"]
-        file = source.File("a.py", "@@ -0,0 +1,2 @@\n+x = 1\n+y = 2\n", "added")
+        file = source.File("a.py", "@@ -0,0 +1,3 @@\n+x = 1\n+y = 2\n+z = 3\n", "added")
         change = source.Change("a" * 40, [file], "org/repo#1")
-        clean = envelope([dict(issue(start=1, end=2), relevant_code="x = 1\ny = 2")])
-        mismatched = envelope([dict(issue(start=1, end=2, body="@team x"), relevant_code="+x = 1\n+y = 2")])
+        clean = envelope([dict(issue(start=1, end=3), relevant_code="x = 1\ny = 2\nz = 3")])
+        # A quote that keeps the diff markers is accepted only when it copies every cited row. This
+        # one elides a row, so it is rejected, and without its markers it would have verified.
+        mismatched = envelope([dict(issue(start=1, end=3, body="@team x"), relevant_code="+x = 1\n...\n+z = 3")])
 
         def invoke(prompt, model, anchors, limit=engine.MAX_FINDINGS, **kwargs):
             explain = kwargs.get("explain_dropped", False)
@@ -333,7 +348,7 @@ class DroppedSummaryTests(unittest.TestCase):
         self.assertEqual(rejected["findings"], [])
         self.assertEqual(next_diagnostic["dropped"], [])
         _, rejection_post, no_drops_post, _ = [call.args[3] for call in post.call_args_list]
-        self.assertIn("at line 1 through 2", rejection_post)
+        self.assertIn("at line 1 through 3", rejection_post)
         self.assertIn("Removing copied diff markers (such as a leading `+` or space)", rejection_post)
         self.assertNotIn("@team", rejection_post)
         self.assertNotIn("+x = 1", rejection_post)
@@ -636,6 +651,45 @@ class QuotedEvidenceTests(unittest.TestCase):
             wrong = engine.parse_answer(envelope([dict(issue(start=line, end=line), relevant_code=quote)]), anchors)
             self.assertEqual(wrong["dropped"][0]["reason"], "quoted code does not match the cited lines")
 
+    def test_unnumbered_diff_quote_keeps_a_finding_on_added_code(self):
+        patch = "@@ -8,2 +8,3 @@\n def deliver(item):\n+    notify(item)\n     return item\n"
+        _, anchors, _, _ = engine.pack([source.File("a.py", patch, "modified")], [])
+        quoted = dict(issue(start=8, end=10),
+                      relevant_code=" def deliver(item):\n+    notify(item)\n     return item")
+        for quote in (quoted["relevant_code"], "```diff\n" + quoted["relevant_code"] + "\n```"):
+            with self.subTest(quote=quote):
+                parsed = engine.parse_answer(envelope([dict(quoted, relevant_code=quote)]), anchors)
+                self.assertEqual(parsed["dropped"], [])
+                self.assertEqual(parsed["findings"][0]["evidence"], "verified")
+
+    def test_unnumbered_diff_quote_must_match_the_actual_markers_and_source(self):
+        patch = "@@ -8,2 +8,3 @@\n +context\n+    notify(item)\n     return item\n"
+        _, anchors, _, _ = engine.pack([source.File("a.py", patch, "modified")], [])
+        quote = " +context\n+    notify(item)\n     return item"
+        raw = dict(issue(start=8, end=10), relevant_code=quote)
+        [kept] = engine.parse_answer(envelope([raw]), anchors)["findings"]
+        self.assertEqual(kept["evidence"], "verified")
+        for wrong in (quote.replace(" +context", " ++context"), quote.replace("notify(item)", "notify(other)"),
+                      quote.replace("     return item", "+    return item"), "+    notify(item)"):
+            with self.subTest(quote=wrong):
+                rejected = engine.parse_answer(envelope([dict(raw, relevant_code=wrong)]), anchors)
+                self.assertEqual(rejected["findings"], [])
+                self.assertEqual(rejected["dropped"][0]["reason"], "quoted code does not match the cited lines")
+
+    def test_fenced_source_quote_gets_its_budget_before_the_diff_fallback(self):
+        _, lines = engine.section(source.File("a.py", "@@ -0,0 +1 @@\n+notify(item)\n", "added"))
+        quote = "```python\nnotify(item)\n```"
+        budget = engine.EvidenceBudget()
+        budget.remaining = 57
+        self.assertEqual(engine.quoted_evidence(quote, "", lines, 1, 1, budget), "verified")
+
+    def test_diff_fallback_checks_the_fence_content_before_the_wrapper(self):
+        _, lines = engine.section(source.File("a.py", "@@ -0,0 +1 @@\n+notify(item)\n", "added"))
+        quote = "```diff\n+notify(item)\n```"
+        budget = engine.EvidenceBudget()
+        budget.remaining = 67
+        self.assertEqual(engine.quoted_evidence(quote, "", lines, 1, 1, budget), "verified")
+
     def test_one_markdown_fence_can_wrap_an_explicit_quote(self):
         anchors = shown("return value * 2")
         exact = dict(issue(start=1, end=1), relevant_code="```python\n1 +return value * 2\n```")
@@ -762,7 +816,8 @@ class QuotedEvidenceTests(unittest.TestCase):
 
     def test_the_prompt_asks_for_the_quote_and_the_summary_counts_the_unchecked(self):
         prompt = engine.pack([source.File("a.py", "@@ -0,0 +1 @@\n+x = 1\n", "added")], [])[0]
-        self.assertIn("Give each finding a `relevant_code` field quoting the lines it cites, exactly as shown.", prompt)
+        self.assertIn("Give every finding a `relevant_code` field with the cited head lines as plain source. "
+                      "Omit line numbers and diff markers.", prompt)
         posts = []
         report = {"provider": "cursor", "state": "reviewed", "checks": [], "omitted": [], "findings": [
             {"path": "a.py", "line": 1, "title": "t", "message": "m", "evidence": "unverified"},
