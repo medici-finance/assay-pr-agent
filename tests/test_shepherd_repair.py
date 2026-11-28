@@ -119,6 +119,22 @@ class RepairTest(unittest.TestCase):
         self.assertEqual(list(sources), ["value.py"])
         self.assertEqual(list(patches), ["value.py"])
 
+    def test_file_replaced_by_a_directory_cannot_exhaust_capture_limits(self):
+        (self.repo / "other.py").write_text("OTHER = 0\n")
+        self.git("add", "other.py")
+        self.git("commit", "-qm", "other")
+        base = self.git("rev-parse", "HEAD").decode().strip()
+        self.git("rm", "-q", "value.py")
+        (self.repo / "value.py").mkdir()
+        for index in range(40):
+            (self.repo / "value.py" / f"part{index}.py").write_text(f"PART = {index}\n")
+        (self.repo / "other.py").write_text("OTHER = 1\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "replace with directory")
+        head = self.git("rev-parse", "HEAD").decode().strip()
+        sources, patches = repair.capture(self.repo, base, head, ["value.py", "other.py"])
+        self.assertEqual(list(sources), ["other.py"])
+
     def test_explicit_source_allowlist_is_required(self):
         for allowed_paths in ([], ["other.py"], ["*.py"], "value.py", None):
             self.assertEqual("needs-human", self.propose(allowed_paths=allowed_paths).status)

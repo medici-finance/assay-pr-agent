@@ -80,9 +80,12 @@ def capture(repo, base, head, allowed_paths):
     if not selected or sum(len(path) + 1 for path in selected) > 128 * 1024:
         return None
     # Compare Git objects only. Avoid checkout filters, textconv drivers and untrusted file contents.
-    names = command_prefix(["git", "--no-replace-objects", "--literal-pathspecs", "-C", str(repo), "diff-tree",
+    # A pathspec also matches a directory of that name: exclude descendants, so a file replaced
+    # by a directory cannot fill the limits either. eligible() admits no glob or magic characters.
+    pathspecs = [f":(literal){path}" for path in selected] + [f":(exclude,glob){path}/**" for path in selected]
+    names = command_prefix(["git", "--no-replace-objects", "-C", str(repo), "diff-tree",
                             "-r", "-z", "--no-commit-id", "--name-status", "--no-renames", "--diff-filter=AM",
-                            base, head, "--", *selected], 8193, timeout=max(0, deadline - time.monotonic()))
+                            base, head, "--", *pathspecs], 8193, timeout=max(0, deadline - time.monotonic()))
     if names == b"":
         return {}, {}
     if not names or len(names) > 8192 or not names.endswith(b"\0"):
