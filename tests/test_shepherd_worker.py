@@ -162,8 +162,13 @@ class WorkerTests(unittest.TestCase):
         self.queue.commands(*self.job[:2], [(33, 27, "/shepherd stop")])
         self.forge.snapshot.return_value = replace(self.snap, head=new)
         self.forge.last_change_head.return_value = "f"*40
-        self.forge.contains_commit.return_value = True
+        self.forge.contains_commit.return_value = False
         self.worker.reconcile_inactive()
+        self.assertTrue(self.queue.inactive_pushes(self.project.key))
+        self.forge.contains_commit.reset_mock()
+        self.forge.contains_commit.return_value = True
+        with patch("cursor_pr.shepherd_worker.time.time",return_value=self.record()["recheck_after"]+1):
+            self.worker.reconcile_inactive()
         self.forge.contains_commit.assert_called_once_with("f"*40, new)
         self.assertIn("Adoption ended", self.forge.notice.call_args.args[-1])
         self.assertIn(new, self.record()["commits"])
@@ -208,6 +213,12 @@ class ForgeTests(unittest.TestCase):
         self.assertTrue(snap.pending)
         self.assertTrue(snap.human)
         self.assertEqual(snap.evidence, ())
+        public = dict(resolvable=True,resolved=False,internal=False,system=False,body="handle nil",id=5,
+                      position=dict(new_path="f.py",new_line=2))
+        rows["/merge_requests/1/discussions?per_page=100"] = [dict(id="thread-A",notes=[public])]
+        first = forge.snapshot(1)
+        public["position"]["new_path"] = "other.py"
+        self.assertNotEqual(first.evidence, forge.snapshot(1).evidence)
         rows["/merge_requests/1/discussions?per_page=100"] = []
         mr["detailed_merge_status"] = "requested_changes"
         self.assertTrue(forge.snapshot(1).human)
@@ -231,12 +242,20 @@ class ForgeTests(unittest.TestCase):
         rows = {"/merge_requests/1": dict(iid=1,state="opened",source_project_id=3,target_project_id=3,
                 sha=head,target_branch="main",source_branch="work/x",head_pipeline=dict(sha=head,id=9,status="failed")),
                 "/repository/branches/main": dict(commit=dict(id="b"*40)), "/merge_requests/1/discussions?per_page=100": [],
+                "/pipelines/9/test_report": dict(test_suites=[dict(test_cases=[dict(name="first",status="failed")])]),
                 "/pipelines/9/jobs?scope%5B%5D=failed&per_page=100": [dict(name="tests",id=11,allow_failure=False,
                     failure_reason="script_failure")]}
         forge.get = rows.__getitem__
         initial = forge.gitlab_snapshot(1, {"id":3})
         rows["/pipelines/9/jobs?scope%5B%5D=failed&per_page=100"][0]["id"] += 1
-        self.assertNotEqual(initial.evidence, forge.gitlab_snapshot(1, {"id":3}).evidence)
+        repeated = forge.gitlab_snapshot(1, {"id":3})
+        self.assertNotEqual(initial.evidence, repeated.evidence)
+        self.assertEqual(initial.ci_identities, repeated.ci_identities)
+        rows["/pipelines/9/test_report"]["test_suites"][0]["test_cases"][0]["name"] = "different"
+        self.assertNotEqual(initial.ci_identities, forge.gitlab_snapshot(1, {"id":3}).ci_identities)
+        rows["/pipelines/9/jobs?scope%5B%5D=failed&per_page=100"] = []
+        with self.assertRaisesRegex(Handoff, "downstream"):
+            forge.gitlab_snapshot(1, {"id":3})
 
     def test_github_checks_bind_app_name_and_sha(self):
         project = Project("github", "https://github.com/org/repo", "org/repo", Path("/tmp"), frozenset({1}))

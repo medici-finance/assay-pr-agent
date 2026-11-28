@@ -117,8 +117,9 @@ class Worker:
                     blob = json.dumps(evidence, ensure_ascii=True)
                     feedback_keys = [hashlib.sha256(json.dumps(item, sort_keys=True).encode()).hexdigest()
                                      for item in evidence]
+                    feedback_keys.extend(hashlib.sha256(key.encode()).hexdigest() for key in snap.ci_identities)
                     if set(record.get("repaired_feedback", [])).intersection(feedback_keys):
-                        raise Handoff("The same feedback remains after a repair. A maintainer must review it.")
+                        raise Handoff("Remaining feedback matches a previous repair. A maintainer must check the unresolved cause.")
                     result = propose(Path(directory), base=common, head=snap.head, evidence=blob,
                                      model=os.getenv("REVIEW_MODEL"), max_input_tokens=self.budget, allowed_paths=self.paths,
                                      reserve=lambda n: self.queue.reserve(job, n, token_limit=self.total,
@@ -166,13 +167,19 @@ class Worker:
                 record = json.loads(self.path(job).read_text())
                 if not isinstance(record, dict):
                     raise ValueError("Invalid shepherd journal")
+                if record.get("recheck_after", 0) > time.time():
+                    continue
                 tip = self.forge.last_change_head(number)
                 if self.forge.contains_commit(tip, candidate):
                     if record.get("candidate") == candidate:
                         self.landed(job, record, candidate)
                 else:
                     record["unconfirmed_push"] = candidate
+                    record["negative_reads"] = record.get("negative_reads", 0) + 1
+                    record["recheck_after"] = time.time() + 60
                     self.save(job, record)
+                    if record["negative_reads"] < 3:
+                        continue
                 self.queue.settle_push(job, candidate)
             except (Handoff, httpx.HTTPError, ValueError, TypeError, KeyError, OSError):
                 log.warning("Could not reconcile inactive shepherd push on %s %s", project, number)

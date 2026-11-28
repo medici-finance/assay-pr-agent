@@ -21,6 +21,7 @@ class Snapshot:
     pending: bool
     evidence: tuple
     human: bool
+    ci_identities: tuple = ()
 
 
 THREADS = """
@@ -165,13 +166,24 @@ class Forge:
         if pipeline.get("sha") != head and (pipeline.get("ref") or "").endswith(("/merge", "/train")):
             raise Handoff("The merged-results pipeline cannot verify the exact source head.")
         pending = pipeline.get("sha") != head or pipeline.get("status") != "success"
+        ci_keys = []
         if pipeline.get("sha") == head and pipeline.get("status") == "failed":
             jobs = self.get(f'/pipelines/{int(pipeline["id"])}/jobs?scope%5B%5D=failed&per_page=100')
+            report = self.get(f'/pipelines/{int(pipeline["id"])}/test_report')
+            failures = sorted({(case.get("classname") or "") + "/" + case["name"]
+                               for suite in report["test_suites"] for case in suite["test_cases"]
+                               if case["status"] in ("failed", "error")})
             for job in jobs:
                 if job["allow_failure"] is False:
+                    ci_keys.append(json.dumps([job["name"], job.get("failure_reason"), failures]))
+
                     evidence.append(f'Failed CI job {job["name"]} (run {int(job["id"])}): '
                                     + str(job.get("failure_reason")))
-            pending = not evidence
+            if not evidence:
+                raise Handoff("The failed pipeline has no attributable required job. Inspect downstream CI.")
+            if failures:
+                evidence.append("Failed test cases: " + ", ".join(failures)[:1600])
+            pending = False
         human = mr.get("detailed_merge_status") == "requested_changes"
         for discussion in self.get(path + "/discussions?per_page=100"):
             for note in discussion["notes"]:
@@ -179,9 +191,12 @@ class Forge:
                     if note.get("internal") is not False or note.get("confidential") or note.get("system"):
                         human = True
                     else:
-                        evidence.append(note["body"][:1200])
+                        pos = note.get("position") or {}
+                        evidence.append(json.dumps({"discussion": discussion["id"], "note": note["id"],
+                                                    "path": pos.get("new_path"), "line": pos.get("new_line"),
+                                                    "body": note["body"][:1200]}, sort_keys=True))
         return Snapshot(head, target["commit"]["id"], mr["source_branch"], mr["target_branch"],
-                        pending, tuple(sorted(evidence)), human)
+                        pending, tuple(sorted(evidence)), human, tuple(sorted(ci_keys)))
 
     def last_change_head(self, number):
         """Reconcile an already-admitted push even if the change has since closed."""
