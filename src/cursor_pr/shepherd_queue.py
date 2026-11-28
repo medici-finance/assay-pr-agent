@@ -37,6 +37,10 @@ class ShepherdQueue:
                 CREATE TABLE IF NOT EXISTS handoff_rechecks(project TEXT, number INTEGER, comment INTEGER,
                     candidate TEXT, attempts INTEGER, next_probe REAL, disposition TEXT,
                     PRIMARY KEY(project,number,comment,candidate));
+                CREATE TABLE IF NOT EXISTS handoff_grants(project TEXT, number INTEGER, comment INTEGER,
+                    verb TEXT, operation TEXT, fingerprint TEXT, PRIMARY KEY(project,number,comment,verb,operation));
+                CREATE TABLE IF NOT EXISTS handoff_receipts(project TEXT, number INTEGER, comment INTEGER,
+                    head TEXT, delivery TEXT DEFAULT 'pending', PRIMARY KEY(project,number,comment));
                 CREATE UNIQUE INDEX IF NOT EXISTS one_active ON runs(project,number) WHERE status='active';
                 CREATE TABLE IF NOT EXISTS outcomes(project TEXT, number INTEGER, comment INTEGER, reason TEXT,
                     PRIMARY KEY(project,number,comment));
@@ -95,6 +99,40 @@ class ShepherdQueue:
     def owns(self, job, holder):
         return self.connection.execute("""SELECT 1 FROM handoff_runs WHERE project=? AND number=?
             AND comment=? AND holder=?""", (*job, holder)).fetchone() is not None
+
+    def grant(self, job, verb, operation, fingerprint, mutation):
+        # A grant can replay only in the same live caller operation after its fresh authorization.
+        # A restarted worker uses a new operation and cannot repeat the model or forge side effect.
+        key = (*job, verb, operation)
+        row = self.connection.execute("""SELECT fingerprint FROM handoff_grants WHERE project=? AND
+            number=? AND comment=? AND verb=? AND operation=?""", key).fetchone()
+        if row is not None:
+            return row[0] == fingerprint
+        if not mutation():
+            return False
+        self.connection.execute("INSERT INTO handoff_grants VALUES(?,?,?,?,?,?)", (*key, fingerprint))
+        return True
+
+    def finish_for_worker(self, job, status, reason, head):
+        if not self.finish(job, status, reason=reason):
+            return False
+        self.connection.execute("INSERT INTO handoff_receipts(project,number,comment,head) VALUES(?,?,?,?)",
+                                (*job, head))
+        return True
+
+    def pending_receipts(self, project, holder):
+        return self.connection.execute("""SELECT number,comment,r.status,o.reason,t.head FROM handoff_receipts t
+            JOIN runs r USING(project,number,comment) JOIN outcomes o USING(project,number,comment)
+            JOIN handoff_runs h USING(project,number,comment) WHERE project=? AND holder=? AND delivery='pending'
+            ORDER BY t.rowid LIMIT 50""", (project, holder)).fetchall()
+
+    def take_receipt(self, job):
+        return bool(self.connection.execute("""UPDATE handoff_receipts SET delivery='uncertain'
+            WHERE project=? AND number=? AND comment=? AND delivery='pending'""", job).rowcount)
+
+    def delivered(self, job):
+        self.connection.execute("""UPDATE handoff_receipts SET delivery='delivered'
+            WHERE project=? AND number=? AND comment=? AND delivery='uncertain'""", job)
 
     def reserve_head(self, job, head, tokens, *, token_limit, attempt_limit):
         if self.connection.execute("SELECT 1 FROM repair_reservations WHERE project=? AND number=? AND comment=? AND head=?",

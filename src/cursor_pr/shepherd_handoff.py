@@ -20,8 +20,9 @@ log = logging.getLogger(__name__)
 MAX_REQUEST = 8192
 STATIC = "static"
 VERBS = {
-    "active": (), "inactive": (), "claim": (), "usage": (), "reserve": ("head", "tokens"),
-    "request-review": ("head",), "review": ("head",), "admit": ("head", "candidate", "kind"),
+    "active": (), "inactive": (), "claim": (), "usage": (), "reserve": ("head", "tokens", "operation"),
+    "request-review": ("head",), "review": ("head",), "admit": ("head", "candidate", "kind", "operation"),
+    "receipts": (), "take-receipt": ("operation",), "delivered": (),
     "settle": ("candidate",), "probe": ("candidate",), "finish": ("status", "reason", "head"),
 }
 
@@ -64,7 +65,7 @@ class Service:
     def handle(self, project, action, body):
         if action not in VERBS:
             raise Rejected(404)
-        listing = action in ("active", "inactive")
+        listing = action in ("active", "inactive", "receipts")
         fields = {"holder", "revision", *VERBS[action]}
         if not listing:
             fields.update(("number", "comment"))
@@ -73,9 +74,11 @@ class Service:
             raise Rejected(400)
         if not listing and not all(positive(body[k]) for k in ("number", "comment")):
             raise Rejected(400)
+        if "operation" in body and (not isinstance(body["operation"], str) or not re.fullmatch("[0-9a-f]{32}", body["operation"])):
+            raise Rejected(400)
         if action == "finish":
             if (body["status"] not in ("ready", "blocked", "failed") or not isinstance(body["reason"], str)
-                    or len(body["reason"]) > 2048 or (body["status"] == "ready" and not valid_sha(body["head"]))):
+                    or len(body["reason"].encode("utf-8", errors="replace")) > 1024 or (body["status"] == "ready" and not valid_sha(body["head"]))):
                 raise Rejected(400)
         for field in ("head", "candidate"):
             if field in body and not (action == "finish" and body[field] is None) and not valid_sha(body[field]):
@@ -93,6 +96,8 @@ class Service:
                 raise Rejected(409)
             q.expire_handoffs()
             holder = body["holder"]
+            if action == "receipts":
+                return q.pending_receipts(project, holder)
             if action == "inactive":
                 return q.pending_probes(project, holder)
             if action == "active":
@@ -113,6 +118,11 @@ class Service:
                 return actor if actor is not None and q.claim(job, holder) else None
             if not q.owns(job, holder):
                 raise Rejected(403)
+            fingerprint = json.dumps(body, sort_keys=True)
+            if action == "take-receipt":
+                return q.grant(job, action, body["operation"], fingerprint, lambda: q.take_receipt(job))
+            if action == "delivered":
+                return q.delivered(job)
             if action == "usage":
                 return q.usage(job)
             if action == "probe":
@@ -125,8 +135,9 @@ class Service:
             base, total, attempts = settings.limits(*self.site_limits) if settings else self.site_limits
             if action == "admit":
                 spent_attempts, spent_tokens = q.usage(job)
-                return spent_attempts <= attempts and spent_tokens <= total and q.admit_candidate(
-                    job, head, body["candidate"], body["kind"])
+                return spent_attempts <= attempts and spent_tokens <= total and q.grant(
+                    job, action, body["operation"], fingerprint,
+                    lambda: q.admit_candidate(job, head, body["candidate"], body["kind"]))
             if action == "request-review":
                 return q.can_request_head(job, head) and q.request_review(job, head)
             review = q.review_result(job, head) if head else None
@@ -136,9 +147,12 @@ class Service:
             if action == "finish":
                 if body["status"] == "ready" and (not complete or review.get("findings") != [] or not q.can_finish_head(job, head)):
                     return False
-                return q.finish(job, body["status"], reason=body["reason"])
-            return bool(complete and q.can_finish_head(job, head) and body["tokens"] <= base and q.reserve_head(
-                job, head, body["tokens"], token_limit=total, attempt_limit=attempts))
+                return q.finish_for_worker(job, body["status"], body["reason"], head)
+            spent_attempts, spent_tokens = q.usage(job)
+            return bool(complete and q.can_finish_head(job, head) and body["tokens"] <= base
+                        and spent_tokens <= total and spent_attempts <= attempts and q.grant(
+                            job, action, body["operation"], fingerprint,
+                            lambda: q.reserve_head(job, head, body["tokens"], token_limit=total, attempt_limit=attempts)))
 
     def authorized(self, project, actor, settings):
         return actor in self.projects[project].requesters and (settings is None or settings.permits(actor))

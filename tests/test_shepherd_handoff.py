@@ -11,6 +11,8 @@ import httpx
 
 from cursor_pr.shepherd_client import RemoteQueue, Unavailable
 from cursor_pr.shepherd_handoff import Rejected, Service, authenticate
+from cursor_pr.shepherd_forge import Handoff, Snapshot
+from cursor_pr.shepherd_worker import Worker
 from cursor_pr.shepherd_queue import ShepherdQueue
 from cursor_pr.shepherd_settings import parse
 
@@ -34,6 +36,8 @@ class HandoffTests(unittest.TestCase):
         self.token_file = self.root / "token"
         self.token_file.write_text(self.token)
         self.identities = {self.project: hashlib.sha256(self.token.encode()).hexdigest()}
+        self.dropped = {}
+        self.after_drop = lambda _: None
         self.worker = self.client("c" * 32)
         self.assertEqual(self.worker.requester(self.job), 17)
 
@@ -44,6 +48,11 @@ class HandoffTests(unittest.TestCase):
                 answer = self.service.handle(project, request.url.path[4:], json.loads(request.content))
             except Rejected as err:
                 return httpx.Response(err.status)
+            action = request.url.path[4:]
+            if self.dropped.get(action, 0):
+                self.dropped[action] -= 1
+                self.after_drop(action)
+                raise httpx.ReadError("response lost after commit", request=request)
             return httpx.Response(200, content=json.dumps(answer).encode())
         client = httpx.Client(base_url="https://handoff", transport=httpx.MockTransport(dispatch))
         self.addCleanup(client.close)
@@ -173,3 +182,102 @@ class HandoffTests(unittest.TestCase):
         self.assertTrue(self.worker.request_review(self.job, self.next))
         self.assertFalse(self.worker.request_review(self.job, "e" * 40))
         self.assertFalse(self.reserve(self.head))
+
+    def runtime(self):
+        self.settings = None
+        self.worker.bind_settings(None)
+        self.forge, self.repo = Mock(), Mock()
+        self.forge.project.key, self.forge.project.requesters = self.project, {17}
+        self.snap = Snapshot(self.head, "e"*40, "work/demo", "main", False, (), False)
+        self.forge.snapshot.return_value = self.snap
+        self.repo.fetch.return_value = self.snap.base
+        self.repo.repair_commit.return_value = self.next
+        return Worker(self.worker, self.forge, self.root, lambda _: self.repo, 10, 100, 2, {"app.py"})
+
+    def test_lost_reservation_and_admission_responses_charge_invoke_and_push_once(self):
+        runtime = self.runtime()
+        self.verdict(["fix"])
+        self.dropped.update(reserve=1, admit=1)
+        provider = Mock()
+        def repair(*args, reserve, **kwargs):
+            self.assertTrue(reserve(2))
+            provider()
+            return Mock(status="proposed", patch=b"diff")
+        with patch("cursor_pr.shepherd_worker.propose", side_effect=repair):
+            runtime.process(self.job)
+        provider.assert_called_once()
+        self.repo.push.assert_called_once_with(self.snap, self.next)
+        self.assertEqual(self.queue.usage(self.job), (1, 7))
+        self.assertEqual(json.loads(runtime.path(self.job).read_text())["commits"], [self.next])
+
+    def test_retried_admission_rechecks_a_stop_before_any_forge_push(self):
+        runtime = self.runtime()
+        self.repo.fetch.return_value = "f"*40
+        self.repo.merge_base_tip.return_value = self.next
+        self.dropped["admit"] = 1
+        self.after_drop = lambda _: self.queue.commands(*self.job[:2], [(12, 17, "/shepherd stop")])
+        runtime.process(self.job)
+        self.repo.push.assert_not_called()
+        self.assertIsNone(self.queue.requester(self.job))
+
+    def test_unacknowledged_reservation_hands_off_on_restart_without_inference(self):
+        runtime = self.runtime()
+        self.verdict(["fix"])
+        self.dropped["reserve"] = 2
+        def repair(*args, reserve, **kwargs):
+            reserve(2)
+            self.fail("Provider must not run with an ambiguous reservation")
+        with patch("cursor_pr.shepherd_worker.propose", side_effect=repair) as proposal:
+            with self.assertRaises(Unavailable):
+                runtime.process(self.job)
+            self.runtime().process(self.job)
+        self.assertEqual(proposal.call_count, 1)
+        self.assertEqual(self.queue.usage(self.job), (1, 7))
+        self.assertIn("interrupted", json.loads(runtime.path(self.job).read_text())["reason"])
+        self.repo.push.assert_not_called()
+
+    def test_lost_finish_response_and_lost_publication_grant_deliver_one_terminal_receipt(self):
+        runtime = self.runtime()
+        diagnosis = "原因\x00" * 2000
+        self.forge.snapshot.side_effect = Handoff(diagnosis)
+        self.dropped.update(finish=1)
+        with self.assertRaises(Unavailable):
+            runtime.process(self.job)
+        self.assertNotIn(list(self.job), self.worker.active())
+        self.dropped.update({"take-receipt": 1, "delivered": 1})
+        with self.assertRaises(Unavailable):
+            runtime.deliver_receipts()
+        runtime.deliver_receipts()
+        self.forge.notice.assert_called_once()
+        record = json.loads(runtime.path(self.job).read_text())
+        self.assertEqual(record["diagnosis"], diagnosis)
+        self.assertLessEqual(len(record["reason"].encode()), 1024)
+        self.assertEqual(record["state"], "blocked")
+        with sqlite3.connect(self.queue.path) as db:
+            self.assertEqual(db.execute("SELECT delivery FROM handoff_receipts").fetchone()[0], "delivered")
+
+    def test_ambiguous_forge_receipt_remains_visible_and_never_posts_twice(self):
+        runtime = self.runtime()
+        self.forge.notice.side_effect = httpx.ReadError("post response lost")
+        self.assertTrue(self.worker.finish(self.job, "blocked", reason="inspect", head=self.head))
+        runtime.deliver_receipts()
+        runtime.deliver_receipts()
+        self.forge.notice.assert_called_once()
+        with sqlite3.connect(self.queue.path) as db:
+            self.assertEqual(db.execute("SELECT delivery FROM handoff_receipts").fetchone()[0], "uncertain")
+
+    def test_explicit_revision_rejection_restores_unadmitted_journal(self):
+        runtime = self.runtime()
+        self.repo.fetch.return_value = "f"*40
+        self.repo.merge_base_tip.return_value = self.next
+        admit = self.worker.admit_push
+        def change_before_admission(*args, **kwargs):
+            self.settings = parse({"schema": 1, "revision": 2, "enabled": False})
+            return admit(*args, **kwargs)
+        with patch.object(self.worker, "admit_push", side_effect=change_before_admission):
+            with self.assertRaises(Unavailable):
+                runtime.process(self.job)
+        self.repo.push.assert_not_called()
+        record = json.loads(runtime.path(self.job).read_text())
+        self.assertNotIn("candidate", record)
+        self.assertNotIn("merged", record)

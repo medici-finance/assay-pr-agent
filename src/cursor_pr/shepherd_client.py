@@ -15,6 +15,10 @@ class Unavailable(Exception):
     """A transport failure or config skew. Pause without spending or publishing."""
 
 
+class RevisionChanged(Unavailable):
+    """The API rejected the first admission attempt before mutating the ledger."""
+
+
 class RemoteQueue:
     def __init__(self, project, holder, client, token_file):
         self.project = project
@@ -56,6 +60,20 @@ class RemoteQueue:
         except (httpx.HTTPError, OSError, ValueError) as error:
             raise Unavailable("Handoff unavailable or revision no longer current") from error
 
+    def grant(self, action, job, **fields):
+        # Retry transport loss once, with the exact same operation and policy revision.
+        # After this stack frame returns, its grant can never authorize another side effect.
+        operation = uuid.uuid4().hex
+        for attempt in range(2):
+            try:
+                return self.call(action, job, operation=operation, **fields)
+            except Unavailable as error:
+                cause = error.__cause__
+                if not attempt and isinstance(cause, httpx.HTTPStatusError) and cause.response.status_code == 409:
+                    raise RevisionChanged("Handoff policy changed before admission") from error
+                if attempt or not isinstance(cause, httpx.TransportError):
+                    raise
+
     def active(self):
         return self.call("active")
 
@@ -64,10 +82,10 @@ class RemoteQueue:
 
     def reserve(self, job, tokens, *, head, token_limit, attempt_limit):
         # The server enforces its own limits. Only expose the estimated cost.
-        return self.call("reserve", job, head=head, tokens=tokens)
+        return self.grant("reserve", job, head=head, tokens=tokens)
 
     def admit_push(self, job, head, candidate, *, kind):
-        return self.call("admit", job, head=head, candidate=candidate, kind=kind)
+        return self.grant("admit", job, head=head, candidate=candidate, kind=kind)
 
     def request_review(self, job, head):
         return self.call("request-review", job, head=head)
@@ -76,7 +94,18 @@ class RemoteQueue:
         return self.call("review", job, head=head)
 
     def finish(self, job, status, *, reason, head):
-        return self.call("finish", job, status=status, reason=reason, head=head)
+        # Leave room for the JSON envelope even when every character needs escaping.
+        wire_reason = reason.encode("utf-8", errors="replace")[:1024].decode("utf-8", errors="ignore")
+        return self.call("finish", job, status=status, reason=wire_reason, head=head)
+
+    def pending_receipts(self):
+        return self.call("receipts")
+
+    def take_receipt(self, job):
+        return self.grant("take-receipt", job)
+
+    def delivered(self, job):
+        return self.call("delivered", job)
 
     def reserve_probe(self, job, candidate):
         return self.call("probe", job, candidate=candidate)

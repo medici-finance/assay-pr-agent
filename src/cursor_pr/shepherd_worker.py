@@ -20,7 +20,7 @@ from .credentials import private_directory, private_file, validate_token
 from .setup import max_input_tokens, state_dir
 from .shepherd_forge import Forge, Handoff
 from .shepherd_git import Workspace
-from .shepherd_client import RemoteQueue, Unavailable
+from .shepherd_client import RemoteQueue, RevisionChanged, Unavailable
 from .shepherd_repair import propose
 from .shepherd_settings import SettingsUnavailable, ensure_current, read_settings
 
@@ -48,6 +48,13 @@ class Worker:
     def save(self, job, record):
         path = self.path(job)
         private_file(path, json.dumps(record))
+        with path.open("rb") as journal:
+            os.fsync(journal.fileno())
+        fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
     def path(self, job):
         return self.directory / (hashlib.sha256(json.dumps(job).encode()).hexdigest() + ".json")
@@ -84,8 +91,12 @@ class Worker:
                     self.landed(job, record, snap.head)
                 else:
                     raise Handoff("Another writer moved the source branch.")
+            if record.get("awaiting_admission") and record.get("candidate"):
+                raise Handoff("Push admission was interrupted. This worker did not send the candidate. Inspect the ledger before readopting.")
             if record.get("candidate"):
                 raise Handoff("A previous push has an uncertain outcome. Inspect the source branch.")
+            if record.get("inference_head"):
+                raise Handoff("Repair reservation or inference was interrupted. Inspect the retained debit before readopting.")
             if time.time() - record["started"] > 86400:
                 raise Handoff("The change has waited 24 hours for complete evidence.")
             if snap.human:
@@ -130,8 +141,12 @@ class Worker:
                     if set(record.get("repaired_feedback", [])).intersection(feedback_keys):
                         raise Handoff("Remaining feedback matches a previous repair. A maintainer must check the unresolved cause.")
                     def reserve(tokens):
-                        return self.authorized(job) and self.queue.reserve(
-                            job, tokens, head=snap.head, token_limit=total, attempt_limit=attempts)
+                        if not self.authorized(job):
+                            return False
+                        if isinstance(self.queue, RemoteQueue):
+                            record["inference_head"] = snap.head
+                            self.save(job, record)
+                        return self.queue.reserve(job, tokens, head=snap.head, token_limit=total, attempt_limit=attempts)
 
                     result = propose(Path(directory), base=common, head=snap.head, evidence=blob,
                                      model=os.getenv("REVIEW_MODEL"), max_input_tokens=budget, allowed_paths=self.paths,
@@ -146,6 +161,9 @@ class Worker:
                     update = {"repaired_feedback": feedback_keys}
                 self.check(job, snap)
                 prepared = dict(record, candidate=commit, kind=kind, **update)
+                prepared.pop("inference_head", None)
+                if isinstance(self.queue, RemoteQueue):
+                    prepared["awaiting_admission"] = True
                 self.save(job, prepared)
                 try:
                     ensure_current(self.settings)
@@ -154,9 +172,16 @@ class Worker:
                     # authorized attempt can proceed. Its inference debit stays in the ledger.
                     self.save(job, record)
                     raise
+                try:
+                    admitted = self.queue.admit_push(job, snap.head, commit, kind=kind)
+                except RevisionChanged:
+                    self.save(job, record)
+                    raise
                 record = prepared
-                if not self.queue.admit_push(job, snap.head, commit, kind=kind):
+                if not admitted:
                     raise Handoff("The push was canceled or already admitted.")
+                if record.pop("awaiting_admission", False):
+                    self.save(job, record)
                 # Admission is the final authorization boundary. Once admitted, finish the push
                 # so a subsequent revision cannot strand an unattempted candidate in the journal.
                 try:
@@ -174,12 +199,13 @@ class Worker:
         undo = "git revert " + ("-m 1 " if kind == "merge" else "") + commit
         self.queue.request_review(job, commit)
         disposition = "Independent review requested." if self.queue.requester(job) is not None else "Adoption ended."
-        self.notify(job, f"Pushed {kind} commit `{commit}`. {disposition} Undo with `{undo}`.")
+        self.queue.settle_push(job, commit)
         record.update(expected=commit, undo=undo)
         record["commits"].append(commit)
         record.pop("candidate")
+        record.pop("awaiting_admission", None)
         self.save(job, record)
-        self.queue.settle_push(job, commit)
+        self.notify(job, f"Pushed {kind} commit `{commit}`. {disposition} Undo with `{undo}`.")
 
     def reconcile_inactive(self):
         project = self.forge.project.key
@@ -208,15 +234,41 @@ class Worker:
             except (Handoff, httpx.HTTPError, ValueError, TypeError, KeyError, OSError):
                 log.warning("Could not reconcile inactive shepherd push on %s %s", project, number)
 
-    def notify(self, job, message):
-        attempts, tokens = self.queue.usage(job)
+    def notify(self, job, message, *, usage=None):
+        attempts, tokens = usage if usage is not None else self.queue.usage(job)
         try:
             self.forge.notice(job[1], f"Assay PR Shepherd · request {job[2]}\n\n{message}\n\n"
                               f"Repair attempts: {attempts}. Reserved input tokens: {tokens}.")
+            return True
         except (ValueError, KeyError, TypeError, Handoff, httpx.HTTPError):
             log.warning("Could not publish shepherd receipt for %s %s", *job[:2])
+            return False
+
+    def deliver_receipts(self):
+        # The ledger outbox survives a lost finish response. Once a post might have reached the
+        # forge, leave its delivery uncertain for the operator instead of posting a duplicate.
+        for number, comment, state, reason, head in self.queue.pending_receipts():
+            job = self.forge.project.key, number, comment
+            try:
+                value = json.loads(self.path(job).read_text())
+                record = value if isinstance(value, dict) else {}
+            except (ValueError, OSError):
+                record = {}
+            record.update(state=state, reason=reason)
+            self.save(job, record)
+            usage = self.queue.usage(job)
+            if self.queue.take_receipt(job):
+                message = reason + (f" Observed head `{head}`." if head else "")
+                if self.notify(job, message, usage=usage):
+                    self.queue.delivered(job)
 
     def finish(self, job, record, state, reason, snap):
+        if isinstance(self.queue, RemoteQueue):
+            record["diagnosis"] = reason
+            self.save(job, record)
+            self.queue.finish(job, state, reason=reason, head=snap.head if snap else None)
+            self.deliver_receipts()
+            return
         if self.queue.finish(job, state, reason=reason, head=snap.head if snap else None):
             record.update(state=state, reason=reason)
             self.save(job, record)
@@ -289,6 +341,7 @@ def main():
         while True:
             try:
                 queue.bind_settings(read_settings())
+                worker.deliver_receipts()
                 worker.reconcile_inactive()
                 for job in queue.active():
                     worker.run_job(job)
