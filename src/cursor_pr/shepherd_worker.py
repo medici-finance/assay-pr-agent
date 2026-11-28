@@ -28,7 +28,7 @@ log = logging.getLogger(__name__)
 
 
 class Worker:
-    def __init__(self, queue, forge, directory, workspace, budget, total, attempts):
+    def __init__(self, queue, forge, directory, workspace, budget, total, attempts, paths):
         self.queue = queue
         self.forge = forge
         self.directory = directory
@@ -36,6 +36,7 @@ class Worker:
         self.budget = budget
         self.total = total
         self.attempts = attempts
+        self.paths = paths
 
     def authorized(self, job):
         return self.queue.requester(job) in self.forge.project.requesters
@@ -113,7 +114,7 @@ class Worker:
                     if set(record.get("repaired_feedback", [])).intersection(feedback_keys):
                         raise Handoff("The same feedback remains after a repair. A maintainer must review it.")
                     result = propose(Path(directory), base=common, head=snap.head, evidence=blob,
-                                     model=os.getenv("REVIEW_MODEL"), max_input_tokens=self.budget,
+                                     model=os.getenv("REVIEW_MODEL"), max_input_tokens=self.budget, allowed_paths=self.paths,
                                      reserve=lambda n: self.queue.reserve(job, n, token_limit=self.total,
                                                                           attempt_limit=self.attempts))
                     if result.status != "proposed":
@@ -196,6 +197,9 @@ def main():
     attempts = int(os.getenv("SHEPHERD_MAX_ATTEMPTS", "2"))
     if not 0 < attempts <= 5 or not 0 < total < 2**63:
         raise ValueError("Use a positive token ceiling and one to five repair attempts")
+    paths = json.loads(os.getenv("SHEPHERD_REPAIR_PATHS", "[]"))
+    if not isinstance(paths, list) or any(not isinstance(path, str) or not path for path in paths):
+        raise ValueError("SHEPHERD_REPAIR_PATHS must be a JSON list of approved source paths")
     token_path = Path(os.environ["SHEPHERD_TOKEN_FILE"])
     token = validate_token(token_path.read_text().strip())
     with ExitStack() as stack:
@@ -220,7 +224,7 @@ def main():
         forge = Forge(project, token, verify, prefix, set(required))
         stack.callback(forge.client.close)
         worker = Worker(queue, forge, directory, lambda path: Workspace(path, url, token, forge.github, ca),
-                        budget, total, attempts)
+                        budget, total, attempts, frozenset(paths))
         while True:
             for job in queue.active():
                 if job[0] == project.key:

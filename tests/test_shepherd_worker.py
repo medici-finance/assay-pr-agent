@@ -27,7 +27,7 @@ class WorkerTests(unittest.TestCase):
         self.snap = Snapshot("a"*40, "b"*40, "work/x", "main", False, (), False)
         self.forge.snapshot.return_value = self.snap
         self.repo.fetch.return_value = self.snap.base
-        self.worker = Worker(self.queue, self.forge, self.root, lambda _: self.repo, 6000, 30000, 2)
+        self.worker = Worker(self.queue, self.forge, self.root, lambda _: self.repo, 6000, 30000, 2, frozenset({"src/service.py"}))
 
     def reviewed(self, head, findings=(), state="reviewed"):
         self.queue.request_review(self.job, head)
@@ -66,6 +66,7 @@ class WorkerTests(unittest.TestCase):
         self.reviewed(self.snap.head, ["wrong result"])
         self.repo.repair_commit.return_value = new = "c"*40
         def repair(*args, reserve, **kwargs):
+            self.assertEqual(kwargs["allowed_paths"], {"src/service.py"})
             self.assertTrue(reserve(340))
             return Mock(status="proposed", patch=b"patch")
         propose.side_effect = repair
