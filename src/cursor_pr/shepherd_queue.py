@@ -132,10 +132,19 @@ class ShepherdQueue:
             return json.loads(row[0]) if row and row[0] else None
 
     def pending_reviews(self):
+        """Queued reviews of active jobs, oldest first. The poller runs at most one per cycle: the
+        first whose change it has just read completely, so one unreadable change blocks no other."""
         with closing(sqlite3.connect(self.path)) as db:
             return db.execute("""SELECT project,number,comment,head,actor FROM reviews
                 JOIN runs USING(project,number,comment) WHERE runs.status='active' AND reviews.status='queued'
-                ORDER BY reviews.rowid LIMIT 1""").fetchall()
+                ORDER BY reviews.rowid""").fetchall()
+
+    def closed(self, project, numbers):
+        """Settle queued reviews of changes a complete listing no longer shows as open."""
+        with closing(sqlite3.connect(self.path)) as db, db:
+            for number in sorted(numbers):
+                db.execute("""UPDATE reviews SET status='done', result=json_object('state','closed','head',head,
+                    'findings',json_array()) WHERE project=? AND number=? AND status='queued'""", (project, number))
 
     def start_review(self, job, head, base, limit):
         """Only the locked poller calls this. A failed reservation is a durable answer to the worker."""
