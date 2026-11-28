@@ -1,4 +1,6 @@
 import unittest
+from collections import Counter
+from itertools import combinations
 from random import Random
 from unittest.mock import patch
 
@@ -29,6 +31,24 @@ class EstimateTests(unittest.TestCase):
             ))
             self.assertEqual(order.pop(counts), expected)
             remaining.remove(expected)
+
+    def test_complementary_pair_matches_brute_force_with_priority_limits(self):
+        trial = Random(36)
+        sizes = {f"{index:02d}.py": (trial.randrange(-2, 10), trial.randrange(-2, 10)) for index in range(25)}
+        priorities = {path: (True, index % 3) for index, path in enumerate(sizes)}
+        for quotas in ({}, {(True, 0): 1}, {(True, 0): 2}, {(True, 1): 1, (True, 2): 2}):
+            for counts in ((16, 8), (8, 16), (12, 12)):
+                with self.subTest(quotas=quotas, counts=counts):
+                    pairs = [
+                        pair for pair in combinations(sizes, 2)
+                        if all(count <= quotas.get(priority, 0)
+                               for priority, count in Counter(priorities[path] for path in pair).items())
+                    ]
+                    expected = min(pairs, key=lambda pair: (
+                        max(total - sum(sizes[path][index] for path in pair) for index, total in enumerate(counts)),
+                        pair,
+                    ), default=())
+                    self.assertEqual(engine.complementary_pair(sizes, priorities, quotas, counts), expected)
 
     def test_the_encoding_follows_the_model(self):
         for model in ("gpt-5-codex", "GPT-4.1-mini", "gpt-4.5-preview", "o3-mini", "o1-preview", "gpt-4o", "o3", "o1"):
@@ -189,6 +209,22 @@ class EstimateTests(unittest.TestCase):
         self.assertEqual(degraded, ["a.py", "b.py"])
         self.assertEqual(estimated, limit)
         self.assertEqual(packed, expected)
+
+    def test_unknown_model_finds_a_complementary_pair_outside_the_largest_two(self):
+        patches = [
+            "नमस्ते दुनिया" * 80, "abcdefghijklmnop" * 515, " hello" * 900, " hello" * 560,
+            " hello" * 550, "বাংলাদেশ" * 110, "বাংলাদেশ" * 109, " hello" * 120,
+        ] + ["abcdefghijklmnop" * 175] * 11
+        files = [
+            source.File(f"{index:02d}.py", "@@ -0,0 +1 @@\n+#" + text + "\n", "added")
+            for index, text in enumerate(patches)
+        ]
+        expected = engine.pack(files, [], frozenset({"00.py", "01.py"}))
+        limit = engine.tokens(expected[0])
+        _, estimated, _, degraded = cli.fit(files, [], limit)
+        self.assertEqual(len(degraded), 2)
+        self.assertLessEqual(estimated, limit)
+        self.assertNotEqual(degraded, ["05.py", "06.py"])
 
 
 if __name__ == "__main__":

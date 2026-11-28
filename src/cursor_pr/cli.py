@@ -101,6 +101,7 @@ def fit_patch(files, checks, limit, title, description, *, model=None, **options
     """
     full_pack = pack(files, checks, title=title, description=description, **options)
     counts = token_counts(full_pack[0], model) if full_pack[3] else (0,)
+    full_counts = counts
     full = max(counts)
     if full <= limit:
         return full_pack, full, full, [], bool(title or description)
@@ -182,6 +183,15 @@ def fit_patch(files, checks, limit, title, description, *, model=None, **options
             if max(candidate_counts) <= limit:
                 packed, counts = candidate, candidate_counts
                 skipped.remove(path)
+        if len(skipped) > 2:
+            quotas = Counter(priorities[path] for path in skipped)
+            pair = engine.complementary_pair(sizes, priorities, quotas, full_counts)
+            if pair:
+                candidate = pack_scope(pair)
+                candidate_counts = token_counts(candidate[0], model)
+                if max(candidate_counts) <= limit:
+                    packed, counts, pair = narrow_prefix(pair, 1, candidate, candidate_counts)
+                    skipped = set(pair)
         if len(skipped) > 1:
             # Large reductions in opposite encodings can work together even when
             # each looks weak on its own. Try one alternate order within the

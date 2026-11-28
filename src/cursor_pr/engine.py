@@ -72,7 +72,9 @@ class EncodingDropOrder:
                 tree[node] = min(tree[2 * node], tree[2 * node + 1])
             self.trees.append(tree)
 
-    def minimum(self, tree, start, end):
+    def minimum(self, tree, start, end, excluded=None):
+        if excluded is not None and start <= excluded < end:
+            return min(self.minimum(tree, start, excluded), self.minimum(tree, excluded + 1, end))
         start += len(self.thresholds)
         end += len(self.thresholds)
         best = self.EMPTY
@@ -87,15 +89,20 @@ class EncodingDropOrder:
             end //= 2
         return best
 
-    def pop(self, counts):
+    def best(self, counts, exclude=None):
         first, second = self.trees
-        priority = first[1][0]
+        excluded = self.positions.get(exclude)
+        priority = (first[1] if excluded is None else self.minimum(first, 0, len(self.thresholds), excluded))[0]
         # Below the split, the first encoding limits the prompt after removal.
         # Above it, the second encoding limits it.
         split = bisect_right(self.thresholds, (priority, counts[0] - counts[1]))
-        left = self.minimum(first, 0, split)
-        right = self.minimum(second, split, len(self.thresholds))
+        left = self.minimum(first, 0, split, excluded)
+        right = self.minimum(second, split, len(self.thresholds), excluded)
         _, _, path = min((row[0], total + row[1], row[2]) for row, total in zip((left, right), counts))
+        return path
+
+    def pop(self, counts):
+        path = self.best(counts)
         leaf = len(self.thresholds) + self.positions.pop(path)
         for tree in self.trees:
             node = leaf
@@ -104,6 +111,34 @@ class EncodingDropOrder:
                 node //= 2
                 tree[node] = min(tree[2 * node], tree[2 * node + 1])
         return path
+
+
+def complementary_pair(sizes, priorities, quotas, counts):
+    """Find the best projected pair within the current removals per priority."""
+    groups = defaultdict(dict)
+    for path, size in sizes.items():
+        priority = priorities[path]
+        if quotas.get(priority, 0):
+            groups[priority][path] = size
+    orders = {priority: EncodingDropOrder(group, priorities) for priority, group in groups.items()}
+
+    winner = None
+    # There are at most eight priorities. For each first file, query its best
+    # partner in each eligible group in logarithmic time.
+    for priority, group in groups.items():
+        for path, (first, second) in group.items():
+            remaining = counts[0] - first, counts[1] - second
+            for partner_priority, order in orders.items():
+                same_group = partner_priority == priority
+                if same_group and (quotas[priority] < 2 or len(group) < 2):
+                    continue
+                partner = order.best(remaining, exclude=path if same_group else None)
+                first_size, second_size = sizes[partner]
+                pair = tuple(sorted((path, partner)))
+                choice = max(remaining[0] - first_size, remaining[1] - second_size), pair
+                if winner is None or choice < winner:
+                    winner = choice
+    return winner[1] if winner else ()
 
 
 # Provider CLI processes this process has started. A caller counts a pass's calls as the difference.
