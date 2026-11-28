@@ -8,6 +8,7 @@ import logging
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -88,6 +89,9 @@ class Worker:
                 self.queue.request_review(job, snap.head)
                 if self.queue.review_result(job, snap.head) is None:
                     return
+            if snap.pending:
+                # Neither a merge nor a repair replaces a head whose required CI has not finished.
+                return
             with tempfile.TemporaryDirectory(prefix="shepherd-objects-") as directory:
                 repo = self.workspace(Path(directory))
                 common = repo.fetch(snap)
@@ -201,6 +205,10 @@ class Worker:
     def run_job(self, job):
         try:
             self.process(job)
+        except sqlite3.Error as err:
+            # The poller can hold the shared handoff past the connection timeout. The job stays
+            # active and its journal says where to resume, so retry it on a later cycle.
+            log.warning("Shepherd handoff for %s %s is busy (%s); will retry", *job[:2], type(err).__name__)
         except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError, OSError, subprocess.TimeoutExpired) as err:
             log.warning("Shepherd handoff for %s %s (%s)", *job[:2], type(err).__name__)
             try:
