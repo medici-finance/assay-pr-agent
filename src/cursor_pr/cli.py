@@ -30,7 +30,7 @@ from .artifacts import forge_go_report
 from .checks import blob, go_report, scan_files
 from .sync import scan_checkout
 from . import forge_status
-from .discovery import COMMANDS, context_comments, help_text
+from .discovery import COMMANDS, DROPPED_COMMANDS, context_comments, help_text
 from .engine import (MAX_FINDINGS, CursorFailure, fit_verification, merge_findings, pack, prompt_advisories, rank,
                      render_sections, review, tokens, visible_advisories)
 from .source import (ReviewError, ci_refs, classify_absent, forge_change, local_change, open_change, post_comment,
@@ -194,6 +194,8 @@ def with_context(files, checks, packed, estimated, dropped, limit, cap, names, r
 def run_pass(row, prompt, anchors, args, source, *, cap, timeout, originals=None, **options):
     """Run one pass and record billing data only for fresh provider calls."""
     before = engine.started
+    if args.explain_dropped and originals is None:
+        options["explain_dropped"] = True
     try:
         answer, cached = review(prompt, args.model, anchors, args.cache_dir, source,
                                 limit=cap, timeout=timeout, originals=originals, **options)
@@ -374,6 +376,33 @@ def evidence(report):
     return body
 
 
+def rejection_rows(dropped):
+    """Locations of the findings the checks rejected. An over-limit finding passed them, so only its count shows."""
+    # A reply can repeat one finding through YAML aliases; one row per distinct rejection.
+    # Rows are kept apart by what they show, the same key the engine spends its detail slots on.
+    distinct = {}
+    for item in dropped:
+        if item["reason"] != engine.OVER_LIMIT:
+            distinct.setdefault(engine.detail_key(item), item)
+    rejected = list(distinct.values())
+    rows = []
+    for item in rejected[:engine.REJECTION_DETAILS]:
+        where = fence(item["path"], 100) or "Unknown path"
+        if (start := item["line"]) is not None:
+            where += f" at line {start}"
+            if (end := item.get("end_line", start)) != start:
+                where += f" through {end}"
+        row = f"- {where} — {item['reason']}."
+        if item.get("diff_markers"):
+            row += " Removing copied diff markers (such as a leading `+` or space) makes the quote match the cited source."
+        elif unmatched := item.get("unmatched_quote_row"):
+            row += f" The first unmatched code row is line {unmatched} of the quoted snippet."
+        rows.append(row)
+    if len(rejected) > len(rows):
+        rows.append(f"{len(rejected) - len(rows)} additional rejections omitted from these details.")
+    return rows
+
+
 def render_publication(format_summary, report, max_bytes):
     """Fit the posted content and use it for retry identity without the variable costs."""
     if "receipt" not in report:
@@ -431,6 +460,10 @@ def publish(address, head, report, *, project=None, state=None):
 
     intro, body = body, []
     tier = report.get("tier", "regular")
+    explain_dropped = report.get("explain_dropped")
+    if explain_dropped:
+        request = report.get("diagnostic_request")
+        intro.append(f"Rejection details for request {request}." if request is not None else "Rejection details.")
     if tier != "regular" and report.get("delivered") is None:
         # Nothing reached the model: the state line below says why, and no tier or context was delivered.
         body.append(f"Tier {tier}: budget {report['max_input_tokens']} tokens ({TIERS[tier]}× the configured "
@@ -469,6 +502,13 @@ def publish(address, head, report, *, project=None, state=None):
     dropped_counts = Counter(item["reason"] for item in report.get("dropped", []))
     for reason, count in sorted(dropped_counts.items()):
         header.append(f"Dropped {count} model finding{'s' if count > 1 else ''}: {reason}.")
+    if explain_dropped:
+        if rows := rejection_rows(report.get("dropped", [])):
+            first, *more = rows
+            header.append(first)  # Keep one actionable detail even when other evidence has to be shortened.
+            body.extend(more)
+        elif any(row["state"] == "called" for row in report.get("passes", ())):
+            body.append("No findings failed the citation or quote checks in this rerun.")
     unchecked = sum(entry.get("evidence") == "unverified" for entry in report["findings"])
     if unchecked:
         header.append(f"Could not verify quoted code for {unchecked} model finding{'s' if unchecked > 1 else ''}.")
@@ -479,6 +519,8 @@ def publish(address, head, report, *, project=None, state=None):
         body.append(f"{label} could not complete the review.")
     elif report["state"] == "findings-dropped":
         body.append("No model finding passed the checks.")
+        if not explain_dropped and report.get("comment_request"):
+            header.append(f"Post `{DROPPED_COMMANDS[tier]}` to rerun this tier and see the rejection details.")
     elif not report["findings"]:
         body.append("No model findings remained after verification."
                     if report.get("verification", {}).get("state") == "filtered"
@@ -630,8 +672,11 @@ def parser():
     p.add_argument("--head", help="Local head revision (default HEAD with --base)")
     p.add_argument("--repo", type=Path, default=Path.cwd(), help="Checkout for local Git and scanners")
     p.add_argument("--path", action="append", default=[], help="Limit review to an exact changed path; repeatable")
-    p.add_argument("--visual", action="store_true",
-                   help="Map where the diff is worth reading and explain the change, instead of hunting for issues")
+    review_mode = p.add_mutually_exclusive_group()
+    review_mode.add_argument("--visual", action="store_true",
+                             help="Map where the diff is worth reading and explain the change, instead of hunting for issues")
+    review_mode.add_argument("--explain-dropped", action="store_true",
+                             help="Run a fresh review and report why findings failed validation")
     p.add_argument("--help-comment", action="store_true",
                    help="Answer --change with the list of comment commands instead of a review, without any model call")
     evidence = p.add_mutually_exclusive_group()
@@ -659,13 +704,22 @@ def parser():
 
 def execute(args):
     with ExitStack() as verification_resources:
-        return execute_review(args, verification_resources)
+        if not args.explain_dropped:
+            return execute_review(args, verification_resources)
+        if args.estimate or args.visual:
+            raise ReviewError("--explain-dropped requires a review that can call the model and return findings")
+        cache_dir = args.cache_dir
+        args.cache_dir = Path(verification_resources.enter_context(tempfile.TemporaryDirectory(prefix="review-dropped-")))
+        try:
+            return execute_review(args, verification_resources)
+        finally:
+            args.cache_dir = cache_dir
 
 
 def help_answer(args):
     """The report of a /help request. Only the head is read from the forge, to bind the comment to it:
     no file, scanner, history, budget or provider takes part, and nothing of the change is reported."""
-    if (not args.change or not args.post or args.visual or args.tier != "regular" or args.max_findings is not None
+    if (not args.change or not args.post or args.visual or args.explain_dropped or args.tier != "regular" or args.max_findings is not None
             or args.sarif or args.estimate or args.path or args.head or args.go_report or args.go_analysis_producer
             or args.qualgen_store or args.max_input_tokens is not None or getattr(args, "forge_status", False)):
         raise ReviewError("--help-comment answers a forge change with fixed text: it takes --change with --post "
@@ -1028,6 +1082,13 @@ def visual_review(args, change, files, all_files, checks, static, qualgen, drift
 
 def run_request(args):
     report, code = execute(args)
+    if args.explain_dropped:
+        report["explain_dropped"] = True
+        if args.request:
+            report["diagnostic_request"] = request_row(args)[2]
+    if args.request:
+        # Only a review asked for by comment can point at another comment command: a poller reads it.
+        report["comment_request"] = True
     if args.request and args.post:
         prepare_publication(args, report, code)
     backend = report["provider"]

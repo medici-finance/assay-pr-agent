@@ -23,14 +23,14 @@ class HelpTextTests(unittest.TestCase):
         # A command added to the table without a description fails here, before it can fail a request.
         self.assertEqual(set(discovery.HELP), set(discovery.COMMANDS.values()))
         rows = [line for line in discovery.help_text().splitlines() if line.startswith("- ")]
-        self.assertEqual([re.match(r"- `(/[\w-]+)`: \S", row).group(1) for row in rows], list(discovery.COMMANDS))
+        self.assertEqual([re.match(r"- `(/[\w-]+(?: \w+)?)`: \S", row).group(1) for row in rows], list(discovery.COMMANDS))
         with patch.dict(discovery.COMMANDS, {"/review-huge": "huge"}), self.assertRaises(KeyError):
             discovery.help_text()
 
     def test_the_text_is_fixed_and_closes_like_a_review(self):
         text = discovery.help_text()
         self.assertEqual((text.splitlines()[0], text.splitlines()[-1]), (discovery.HELP_HEADING, ATTRIBUTION))
-        self.assertEqual(sorted(set(re.findall(r"`(/[\w-]+)`", text))), sorted(discovery.COMMANDS))
+        self.assertEqual(sorted(set(re.findall(r"`(/[\w-]+(?: \w+)?)`", text))), sorted(discovery.COMMANDS))
         self.assertLess(len(text.encode()), cli.FORGE_COMMENT_BYTES)
 
 
@@ -155,7 +155,7 @@ class HelpRequestTests(unittest.TestCase):
     def test_help_takes_no_review_option(self):
         posted = ["--change", "acme/app#3", "--post"]
         # Each case is refused for the one thing named: the others would be accepted without it.
-        cases = ([*posted, "--visual"], [*posted, "--tier", "mid"], [*posted, "--max-findings", "3"],
+        cases = ([*posted, "--visual"], [*posted, "--explain-dropped"], [*posted, "--tier", "mid"], [*posted, "--max-findings", "3"],
                  [*posted, "--sarif", "out.sarif"], [*posted, "--path", "app.py"], [*posted, "--max-input-tokens", "100"],
                  [*posted, "--qualgen-store", "store"], [*posted, "--go-analysis-producer", "lint.yml"], [*posted, "--forge-status"],
                  ["--change", "acme/app#3"], ["--change", "acme/app#3", "--estimate"], ["--base", "HEAD", "--post"], ["--ci", "--post"])
