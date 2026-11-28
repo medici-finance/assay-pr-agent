@@ -128,8 +128,16 @@ class Worker:
                     if set(record.get("repaired_feedback", [])).intersection(feedback_keys):
                         raise Handoff("Remaining feedback matches a previous repair. A maintainer must check the unresolved cause.")
                     def reserve(tokens):
-                        return self.authorized(job) and self.queue.reserve(
-                            job, tokens, token_limit=total, attempt_limit=attempts)
+                        # Hold the revision lock through the debit, as push admission does, so a
+                        # lower cap accepted meanwhile cannot be bypassed by this reservation.
+                        with locked_settings() as current:
+                            if current != self.settings:
+                                raise SettingsUnavailable("Shepherd settings changed before the reservation")
+                            actor = self.queue.requester(job)
+                            if actor not in self.forge.project.requesters or (
+                                    current is not None and not current.permits(actor)):
+                                return False
+                            return self.queue.reserve(job, tokens, token_limit=total, attempt_limit=attempts)
 
                     result = propose(Path(directory), base=common, head=snap.head, evidence=blob,
                                      model=os.getenv("REVIEW_MODEL"), max_input_tokens=budget, allowed_paths=self.paths,

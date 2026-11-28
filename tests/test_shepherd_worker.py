@@ -128,6 +128,33 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.queue.active(), [self.job])
         self.assertEqual(self.queue.usage(self.job), (1, 6040))
 
+    @patch("cursor_pr.shepherd_worker.propose")
+    def test_reservation_holds_the_settings_revision_lock(self, propose):
+        import fcntl
+        policy = self.root / "settings.json"
+        policy.write_text(json.dumps({"schema": 1, "revision": 1, "enabled": True}))
+        self.reviewed(self.snap.head, ["fix it"])
+        held = []
+        reserve_ledger = self.queue.reserve
+        def ledger(*args, **kwargs):
+            descriptor = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held.append(False)
+            except BlockingIOError:
+                held.append(True)
+            finally:
+                os.close(descriptor)
+            return reserve_ledger(*args, **kwargs)
+        def repair(*args, reserve, **kwargs):
+            self.assertTrue(reserve(40))
+            return Mock(status="needs-human")
+        propose.side_effect = repair
+        with patch.dict(os.environ, SHEPHERD_STATE_DIR=str(self.root), SHEPHERD_SETTINGS_FILE=str(policy)), \
+             patch.object(self.queue, "reserve", side_effect=ledger):
+            self.worker.run_job(self.job)
+        self.assertEqual(held, [True])
+
     def test_admitted_push_finishes_when_settings_change_after_admission(self):
         settings = self.root / "settings.json"
         original = {"schema": 1, "revision": 1, "enabled": True}

@@ -510,7 +510,9 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
                 queue.reconcile(allowed)
                 pending = queue.pending_reviews()
             except SettingsUnavailable as err:
+                # Revocations in the bootstrap configuration still apply; private reviews stay paused.
                 log.warning("Shepherd settings unavailable: %s", err)
+                queue.reconcile(projects)
     except (sqlite3.Error, OSError):
         log.exception("Shepherd handoff unavailable; will retry next cycle")
         queue = None

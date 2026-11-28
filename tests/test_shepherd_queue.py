@@ -100,6 +100,18 @@ class ShepherdIntakeTests(unittest.TestCase):
         self.assertEqual(self.queue.active(), [])
         self.assertEqual(self.queue.usage(self.job), (0, 0))
 
+    def test_invalid_projection_still_applies_bootstrap_revocation(self):
+        from dataclasses import replace
+        self.jobs.shepherd = self.queue
+        self.poll([self.note(91, "/shepherd")])
+        self.project = replace(self.project, requesters=frozenset({43}))
+        with patch.dict(os.environ, SHEPHERD_STATE_DIR=str(self.path), SHEPHERD_SETTINGS_FILE=str(self.path / "missing.json")), \
+             patch("cursor_pr.poll.run_review") as runner:
+            self.poll([])
+        runner.assert_not_called()
+        self.assertEqual(self.queue.active(), [])
+        self.assertIsNone(self.queue.requester(self.job))
+
     def test_gitlab_visibility_and_failed_lookup_defer_start(self):
         self.project = project_from(dict(provider="gitlab", url="https://gitlab.com/acme/demo",
                                          requester_ids=[42], checkout=str(self.path)))
