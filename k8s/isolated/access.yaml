@@ -1,0 +1,50 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pr-agent-setup
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pr-agent-reviewer
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pr-agent-shepherd
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pr-agent-shepherd-settings
+  annotations:
+    # Seed on first installation. The setup service subsequently owns data.
+    kustomize.toolkit.fluxcd.io/ssa: IfNotPresent
+data:
+  settings.json: '{"schema":1,"revision":1,"enabled":false}'
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pr-agent-settings-writer
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["pr-agent-shepherd-settings"]
+    verbs: ["get", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pr-agent-settings-writer
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: pr-agent-settings-writer
+subjects:
+  - kind: ServiceAccount
+    name: pr-agent-setup
+    namespace: pr-agent-isolated

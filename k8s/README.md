@@ -94,3 +94,72 @@ kubectl exec -n pr-agent deploy/pr-agent -c setup -- touch /state/.reauth
   Ingress is not restricted, so `kubectl port-forward` works and you can expose
   the setup port with your own Traefik `IngressRoute` (limit it to the Traefik
   namespace).
+
+## Isolated reviewer and shepherd
+
+Use the standalone `k8s/isolated` Kustomization for the separate setup,
+reviewer, and shepherd Deployments. It installs into `pr-agent-isolated`.
+Render the profile with `kubectl kustomize k8s/isolated`. Keep the existing
+Flux path for your running reviewer until you are ready to cut over.
+
+| Identity | Credential and private storage | Access |
+| --- | --- | --- |
+| `pr-agent-setup` | Its own Kubernetes ServiceAccount token | Get, update and patch the named `pr-agent-shepherd-settings` ConfigMap |
+| `pr-agent-reviewer` | `pr-agent-reviewer-credentials`, reviewer state and ledger PVCs | Read change contents, post reviews and configured checks |
+| `pr-agent-shepherd` | `pr-agent-shepherd-branch` (file key `token`), `pr-agent-shepherd-model`, worker journal PVC | Read one project's change and CI, update eligible source branches under forge protection |
+| Sync container in the reviewer pod | `pr-agent-clone-credentials`, a private temporary directory | Refresh checkouts using a separate clone-only identity. The reviewer mounts the checkout directory read-only. |
+
+The runtime pods have no Kubernetes API token. Setup has no Secret references,
+state mounts, or rollout permission. Its settings document is projected into
+both runtimes as a read-only directory. Flux seeds the ConfigMap once via
+`kustomize.toolkit.fluxcd.io/ssa: IfNotPresent`. Other controllers must also
+leave the mutable document under setup's ownership after creation. The isolated
+profile uses API-key provider credentials. Keep each runtime's provider key in
+its own Secret and provision the credentials through your normal secret
+management system.
+
+Before starting the isolated reviewer:
+
+1. Pin the tested image in a site overlay and create the role-specific Secrets
+   named in the table. Use the forge/provider environment variable names in the
+   [project README](../README.md). The clone Secret needs only the configured
+   forge's read-only credentials. Supply the branch token with access to one
+   project, without protection bypass. Scope the reviewer credential to
+   contents-read, PR comments and any configured status/check publishing.
+2. Supply a GitOps-owned `pr-agent-site-policy` ConfigMap in
+   `pr-agent-isolated`. Its data keys are startup environment variables.
+   Include `REVIEW_PROJECTS` with a managed checkout, HTTPS forge address,
+   visibility and numeric requester IDs. Set the worker's `SHEPHERD_PROJECT`
+   to that exact project key and supply `SHEPHERD_BRANCH_PREFIX`,
+   `SHEPHERD_REQUIRED_CHECKS`, `SHEPHERD_REPAIR_PATHS`,
+   `REVIEW_MAX_INPUT_TOKENS`, `SHEPHERD_MAX_INPUT_TOKENS` and
+   `SHEPHERD_MAX_ATTEMPTS` as documented in the project README. Keep tokens,
+   private keys, filesystem paths to private state, and secret references out
+   of shared settings. Update resource limits, network destinations, credentials,
+   and hard ceilings in the site overlay.
+3. When migrating a project, stop the original poller and worker and let
+   in-flight operations settle. Back up the stopped reviewer state, ledger,
+   and outstanding worker journals before switching. Restore review queues and
+   publication receipts to the new review-state PVC. Remove legacy wizard
+   credential bundles from the restored copy and supply new role-specific
+   identities. Keep the ledger and journal backups for the handoff API cutover.
+   Running two independent pollers against one project can duplicate reviews
+   and model spend.
+4. Reconcile the isolated profile through Flux or apply its rendered manifests.
+   Confirm that sync populates the managed checkout and one reviewer polls
+   the expected project. The setup and shepherd Deployments initially have zero
+   replicas. Leave the shepherd off until the handoff API, private ledger
+   cutover and shared settings are available. Check the ledger and journal
+   subdirectories remain owned by UID 10001 with mode 0700 across a pod
+   recreation. The pods request OnRootMismatch group handling. Some CSI
+   drivers manage mount groups themselves. Keep the old workloads stopped
+   for the duration of the cutover.
+
+The default NetworkPolicies close pod ingress and allow public forge/provider
+egress and DNS for the runtimes. For a private forge or proxy, add a
+destination-scoped rule in the site overlay. The setup rule permits TCP
+443/6443 so the client can reach the Kubernetes API before or after Service
+translation. Scope that rule to the API endpoint for your cluster and CNI.
+Operators can inspect the setup binding after applying the profile with
+`kubectl auth can-i patch configmap/pr-agent-shepherd-settings -n pr-agent-isolated --as=system:serviceaccount:pr-agent-isolated:pr-agent-setup`.
+The corresponding Deployment patch and Secret reads should each return `no`.
