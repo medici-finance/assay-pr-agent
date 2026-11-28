@@ -233,3 +233,49 @@ class ShepherdIntakeTests(unittest.TestCase):
             self.poll([])
         run.assert_called_once()
         self.assertEqual(self.queue.review_result(self.job, self.head)["state"], "interrupted")
+
+    def test_handoff_contention_on_startup_retries_while_public_reviews_run(self):
+        self.jobs.shepherd_directory = self.path / "handoff"
+        with patch("cursor_pr.poll.ShepherdQueue", side_effect=sqlite3.OperationalError("busy")), \
+             patch("cursor_pr.poll.run_review", return_value="reviewed") as run, self.assertLogs(level="ERROR"):
+            self.poll([self.note(90, "/review")])
+        run.assert_called_once()
+        self.poll([self.note(91, "/shepherd")])
+        self.assertEqual(self.queue.active(), [self.job])
+
+    def test_failed_stop_write_disallows_private_dispatch_that_cycle(self):
+        self.jobs.shepherd = self.queue
+        self.poll([self.note(91, "/shepherd")])
+        self.queue.request_review(self.job, self.head)
+        notes = [self.note(92, "/shepherd stop")]
+        with patch.object(self.queue, "commands", side_effect=sqlite3.OperationalError("busy")), \
+             patch("cursor_pr.poll.run_review") as run, self.assertLogs(level="ERROR"):
+            self.poll(notes)
+        run.assert_not_called()
+        self.poll(notes)
+        self.assertEqual(self.queue.review_result(self.job, self.head)["state"], "stopped")
+        self.assertEqual(self.queue.usage(self.job), (0, 0))
+
+    def test_repeat_during_active_job_cannot_reset_budget_when_seen_after_finish(self):
+        self.jobs.shepherd = self.queue
+        self.poll([self.note(91, "/shepherd")])
+        with patch("cursor_pr.shepherd_queue.time.time", return_value=self.now.timestamp()+1):
+            self.queue.finish(self.job, "ready")
+        self.poll([self.note(92, "/shepherd")])
+        self.assertEqual(self.queue.active(), [])
+        fresh = (self.now+timedelta(seconds=2)).isoformat()
+        self.poll([self.note(93, "/shepherd", createdAt=fresh, updatedAt=fresh)])
+        self.assertEqual(self.queue.active(), [(self.project.key, 7, 93)])
+
+    def test_private_dispatch_requires_complete_fresh_read_even_when_project_is_quiet(self):
+        self.jobs.shepherd = self.queue
+        self.poll([self.note(91, "/shepherd")])
+        self.queue.request_review(self.job, self.head)
+        with patch.object(self.jobs, "waiting", return_value={7}), \
+             patch("cursor_pr.discovery.open_changes", return_value=([7], True)), \
+             patch("cursor_pr.discovery.comment_threads", return_value=({}, False)) as read, \
+             patch("cursor_pr.poll.run_review") as run, self.assertLogs(level="ERROR"):
+            cycle({self.project.key:self.project}, self.path, self.jobs, {self.project.key:self.now}, idle=(100,200))
+        read.assert_called_once()
+        run.assert_not_called()
+        self.assertEqual(self.queue.usage(self.job), (0, 0))

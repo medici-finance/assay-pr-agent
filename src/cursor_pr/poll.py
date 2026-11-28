@@ -53,6 +53,7 @@ class Jobs:
 
     def __init__(self, state):
         self.shepherd = None
+        self.shepherd_directory = None
         self.path = state / "requests.sqlite3"
         # When this process last read each change, by the steady clock. Not kept across a restart,
         # after which the saved wall-clock times are all there is.
@@ -377,8 +378,8 @@ def private_result(stdout, head):
         return failed
 
 
-def shepherd_reviews(queue, projects, state):
-    for key, number, comment, head, _ in queue.pending_reviews():
+def shepherd_reviews(queue, projects, state, pending):
+    for key, number, comment, head, _ in pending:
         job = key, number, comment
         project = projects[key]
         base = setup.max_input_tokens(state)
@@ -489,20 +490,26 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
     if ack is not None:
         ack.settle(projects)
     queue = jobs.shepherd
-    if queue is not None:
-        try:
+    pending = []
+    try:
+        if queue is None and jobs.shepherd_directory is not None:
+            queue = jobs.shepherd = ShepherdQueue(jobs.shepherd_directory)
+        if queue is not None:
             queue.reconcile(projects)
-        except (sqlite3.Error, OSError):
-            log.exception("Shepherd handoff unavailable; will retry next cycle")
-            queue = None
+            pending = queue.pending_reviews()
+    except (sqlite3.Error, OSError):
+        log.exception("Shepherd handoff unavailable; will retry next cycle")
+        queue = None
     polled = [0, 0]
     for project in projects.values():
         try:
-            counts = poll_project(project, jobs, since[project.key], ack, idle, shepherd=queue)
+            number = pending[0][1] if pending and pending[0][0] == project.key else None
+            counts = poll_project(project, jobs, since[project.key], ack, idle, shepherd=queue, review_number=number)
             if idle is not None:
                 polled = [total + count for total, count in zip(polled, counts)]
         except Exception:
             log.exception("Poll failed for %s; will retry next cycle", project.key)
+            queue = None  # A stop may have been observed but not committed.
     if idle is not None:
         log.info("Read the comments of %d open changes; %d quiet ones are due in a later cycle", *polled)
     if ack is not None:
@@ -529,7 +536,7 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
             # No private review runs between cycles. A temporary database outage may have
             # prevented the last review from saving its result after spending its reservation.
             queue.interrupted()
-            shepherd_reviews(queue, projects, state)
+            shepherd_reviews(queue, projects, state, pending)
         except (sqlite3.Error, OSError):
             log.exception("Shepherd review queue unavailable; will retry next cycle")
 
@@ -611,15 +618,14 @@ def main():
             if idle_max < 1:
                 raise ValueError("REVIEW_POLL_IDLE_MAX_SECONDS must be positive")
             base_tokens = setup.max_input_tokens(state)
-            shepherd = None
+            shepherd_directory = None
             if directory := os.getenv("SHEPHERD_STATE_DIR"):
                 resolved = Path(directory).resolve()
                 if state.is_relative_to(resolved) or resolved.is_relative_to(state):
                     raise ValueError("SHEPHERD_STATE_DIR and reviewer state must be disjoint directories")
                 if not 0 < int(os.environ.get("SHEPHERD_MAX_INPUT_TOKENS", 5 * base_tokens)) < 2**63:
                     raise ValueError("SHEPHERD_MAX_INPUT_TOKENS must be a positive SQLite integer")
-                shepherd = ShepherdQueue(directory)
-                shepherd.interrupted()
+                shepherd_directory = ShepherdQueue.directory(directory)
             setup.visual_max_input_tokens(state)
             setup.max_findings(state)
             mine_seconds = history.interval()
@@ -630,11 +636,7 @@ def main():
             parser.exit(2, f"Polling configuration: {err}\n")
         logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
         jobs = Jobs(state)
-        jobs.shepherd = shepherd
-        if shepherd is not None:
-            shepherd.reconcile(projects)
-            for key in projects:
-                shepherd.activated(key)
+        jobs.shepherd_directory = shepherd_directory
         ack = acknowledge.Acknowledgement(jobs, state)
         since = {key: jobs.activated(key) for key in projects}
         log.info("Polling %s with %d seconds between cycles", ", ".join(projects), args.interval)

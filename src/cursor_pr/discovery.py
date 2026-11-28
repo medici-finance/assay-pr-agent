@@ -133,9 +133,10 @@ SHEPHERD_COMMANDS = {"/shepherd", "/shepherd stop"}
 def shepherd_commands(queue, project, number, notes, since, complete):
     candidates = [note for note in notes if is_request(project, number, note, since, SHEPHERD_COMMANDS)]
     if not candidates:
-        return False
+        return False, complete
     last = queue.watermark(project.key, number)
     verified = []
+    created = {}
     for note in candidates:
         if note["databaseId"] <= last:
             continue
@@ -148,14 +149,15 @@ def shepherd_commands(queue, project, number, notes, since, complete):
                 complete = False
                 continue
         verified.append((note["databaseId"], note["authorId"], note["body"].strip()))
+        created[note["databaseId"]] = datetime.fromisoformat(note["createdAt"]).timestamp()
     if not complete:
         # An unread command could be a stop. Apply known stops, defer starts until a complete read.
         verified = [row for row in verified if row[2] == "/shepherd stop"]
-    queue.commands(project.key, number, verified)
-    return bool(verified) or not complete
+    queue.commands(project.key, number, verified, created=created)
+    return bool(verified) or not complete, complete
 
 
-def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None):
+def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, review_number=None):
     """Read new requests; return how many open changes were read and how many were left for a later cycle.
 
     idle is (poll interval, cap). A change whose complete read found nothing new waits twice as long
@@ -164,12 +166,16 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None):
     numbers, listing_complete = open_changes(project)
     waiting = (jobs.waiting(project.key, numbers, time.time(), idle[1], listing_complete)
                if idle is not None else set())
+    review_seen = review_number is None
+    waiting.discard(review_number)
+    handoff_failed = False
     if shepherd is not None:
         try:
             shepherd_since = shepherd.activated(project.key)
         except (sqlite3.Error, OSError):
             log.exception("Shepherd activation unavailable for %s; will retry next cycle", project.key)
             shepherd = None
+            handoff_failed = True
     due = [number for number in numbers if number not in waiting]
     read = 0
     for numbers in batched(due, 16):
@@ -183,12 +189,16 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None):
         for number, notes in threads.items():
             if shepherd is not None:
                 try:
-                    if shepherd_commands(shepherd, project, number, notes, shepherd_since, complete):
+                    changed, verified = shepherd_commands(shepherd, project, number, notes, shepherd_since, complete)
+                    if number == review_number and verified:
+                        review_seen = True
+                    if changed:
                         active.add(number)
                 except (sqlite3.Error, OSError):
                     log.exception("Shepherd handoff unavailable for %s; will retry next cycle", project.key)
                     active.add(number)
                     shepherd = None
+                    handoff_failed = True
             for note in notes:
                 if not is_request(project, number, note, since):
                     continue
@@ -218,4 +228,8 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None):
             jobs.observed(project.key, [(number, *signature(notes), number in active)
                                         for number, notes in threads.items() if complete or number in active],
                           time.time(), *idle)
+    if handoff_failed or not review_seen:
+        # Public requests from this read have been recorded. A discovered stop may still
+        # be uncommitted, so the caller must defer private inference until the next read.
+        raise ReviewError("Incomplete shepherd command handoff")
     return read, len(waiting)
