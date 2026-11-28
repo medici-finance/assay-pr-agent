@@ -16,11 +16,12 @@ import httpx
 
 from . import gitlab_tls
 from .config import load_config
-from .credentials import private_file, validate_token
+from .credentials import private_directory, private_file, validate_token
 from .setup import max_input_tokens, state_dir
 from .shepherd_forge import Forge, Handoff
 from .shepherd_git import Workspace
-from .shepherd_queue import ShepherdQueue
+from .shepherd_client import RemoteQueue, Unavailable
+from .shepherd_settings import SettingsUnavailable, read_settings
 from .shepherd_repair import propose
 
 
@@ -56,6 +57,8 @@ class Worker:
             raise Handoff("The change or its evidence moved during this operation.")
 
     def process(self, job):
+        if isinstance(self.queue, RemoteQueue):
+            self.queue.bind_settings(read_settings())
         path = self.path(job)
         record = json.loads(path.read_text()) if path.exists() else {"started": time.time(), "commits": []}
         if not isinstance(record, dict):
@@ -122,7 +125,7 @@ class Worker:
                         raise Handoff("Remaining feedback matches a previous repair. A maintainer must check the unresolved cause.")
                     result = propose(Path(directory), base=common, head=snap.head, evidence=blob,
                                      model=os.getenv("REVIEW_MODEL"), max_input_tokens=self.budget, allowed_paths=self.paths,
-                                     reserve=lambda n: self.queue.reserve(job, n, token_limit=self.total,
+                                     reserve=lambda n: self.queue.reserve(job, n, head=snap.head, token_limit=self.total,
                                                                           attempt_limit=self.attempts))
                     if result.status != "proposed":
                         reason = {"over-budget": "The attempt or token budget is exhausted.",
@@ -135,7 +138,7 @@ class Worker:
                 self.check(job, snap)
                 record.update(candidate=commit, kind=kind)
                 self.save(job, record)
-                if not self.queue.admit_push(job, snap.head, commit):
+                if not self.queue.admit_push(job, snap.head, commit, kind=kind):
                     raise Handoff("The push was canceled or already admitted.")
                 try:
                     repo.push(snap, commit)
@@ -193,7 +196,7 @@ class Worker:
             log.warning("Could not publish shepherd receipt for %s %s", *job[:2])
 
     def finish(self, job, record, state, reason, snap):
-        if self.queue.finish(job, state, reason=reason):
+        if self.queue.finish(job, state, reason=reason, head=snap.head if snap else None):
             record.update(state=state, reason=reason)
             self.save(job, record)
             self.notify(job, reason + (f" Observed head `{snap.head}`." if snap is not None else ""))
@@ -216,8 +219,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args()
-    directory = Path(os.environ["SHEPHERD_STATE_DIR"])
-    queue = ShepherdQueue(directory)
+    directory = private_directory(os.environ["SHEPHERD_STATE_DIR"])
     state = state_dir()
     project = load_config(state)[os.environ["SHEPHERD_PROJECT"]]
     prefix = os.environ["SHEPHERD_BRANCH_PREFIX"]
@@ -239,6 +241,8 @@ def main():
     with ExitStack() as stack:
         lock = stack.enter_context((directory / (hashlib.sha256(project.key.encode()).hexdigest()+".worker")).open("a"))
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        queue = RemoteQueue.from_env(project.key, directory)
+        stack.callback(queue.client.close)
         url = project.url + ".git"
         ca = None
         verify = True
@@ -260,10 +264,15 @@ def main():
         worker = Worker(queue, forge, directory, lambda path: Workspace(path, url, token, forge.github, ca),
                         budget, total, attempts, frozenset(paths))
         while True:
-            worker.reconcile_inactive()
-            for job in queue.active():
-                if job[0] == project.key:
+            try:
+                queue.bind_settings(read_settings())
+                worker.reconcile_inactive()
+                for job in queue.active():
                     worker.run_job(job)
+            except (Unavailable, SettingsUnavailable):
+                log.warning("Shepherd handoff paused until the API and settings are available")
+                if args.once:
+                    raise
             if args.once:
                 break
             time.sleep(max(1, int(os.getenv("REVIEW_POLL_SECONDS", "120"))))

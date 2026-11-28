@@ -61,6 +61,17 @@ def validate_token(value):
     return value
 
 
+def private_directory(directory):
+    directory = Path(directory)
+    if not directory.is_absolute():
+        raise ValueError("SHEPHERD_STATE_DIR must be absolute")
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = directory.lstat()
+    if directory.is_symlink() or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise ValueError("Use a private SHEPHERD_STATE_DIR owned by the service account")
+    return directory
+
+
 def private_file(path, value):
     with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8") as tmp:
         tmp.write(value + "\n")

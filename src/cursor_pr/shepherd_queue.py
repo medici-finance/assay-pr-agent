@@ -1,30 +1,22 @@
 """Private, durable handoff between the poller and its separately credentialed shepherd."""
-from contextlib import closing
+from contextlib import closing, contextmanager
+from copy import copy
 from datetime import datetime, timezone
 import json
-import os
-from pathlib import Path
 import sqlite3
 import time
 
+from .credentials import private_directory
 from .source import valid_sha
 
 
 class ShepherdQueue:
-    @staticmethod
-    def directory(directory):
-        directory = Path(directory)
-        if not directory.is_absolute():
-            raise ValueError("SHEPHERD_STATE_DIR must be absolute")
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        info = directory.lstat()
-        if directory.is_symlink() or info.st_uid != os.geteuid() or info.st_mode & 0o077:
-            raise ValueError("Use a private SHEPHERD_STATE_DIR owned by the service account")
-        return directory
+    directory = staticmethod(private_directory)
 
     def __init__(self, directory):
         self.path = self.directory(directory) / "shepherd.sqlite3"
-        with closing(sqlite3.connect(self.path)) as db, db:
+        self.connection = None
+        with self._db() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS activations(project TEXT PRIMARY KEY, since TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS commands(project TEXT, number INTEGER, last INTEGER,
@@ -32,6 +24,16 @@ class ShepherdQueue:
                 CREATE TABLE IF NOT EXISTS runs(project TEXT, number INTEGER, comment INTEGER,
                     actor INTEGER NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
                     tokens INTEGER NOT NULL DEFAULT 0, finished REAL, PRIMARY KEY(project,number,comment));
+                CREATE TABLE IF NOT EXISTS handoff_runs(project TEXT, number INTEGER, comment INTEGER,
+                    deadline REAL NOT NULL, holder TEXT, PRIMARY KEY(project,number,comment));
+                CREATE TRIGGER IF NOT EXISTS handoff_deadline AFTER INSERT ON runs BEGIN
+                    INSERT INTO handoff_runs(project,number,comment,deadline)
+                    VALUES(NEW.project,NEW.number,NEW.comment,unixepoch()+86400);
+                END;
+                CREATE TABLE IF NOT EXISTS repair_reservations(project TEXT, number INTEGER, comment INTEGER,
+                    head TEXT, PRIMARY KEY(project,number,comment,head));
+                CREATE TABLE IF NOT EXISTS handoff_pushes(project TEXT, number INTEGER, comment INTEGER,
+                    head TEXT, candidate TEXT, kind TEXT, PRIMARY KEY(project,number,comment,head));
                 CREATE UNIQUE INDEX IF NOT EXISTS one_active ON runs(project,number) WHERE status='active';
                 CREATE TABLE IF NOT EXISTS outcomes(project TEXT, number INTEGER, comment INTEGER, reason TEXT,
                     PRIMARY KEY(project,number,comment));
@@ -48,19 +50,95 @@ class ShepherdQueue:
                 END;
             """)
 
-    def activated(self, project):
+    @contextmanager
+    def _db(self, *, immediate=False):
+        if self.connection is not None:
+            yield self.connection
+            return
         with closing(sqlite3.connect(self.path)) as db, db:
+            if immediate:
+                db.execute("BEGIN IMMEDIATE")
+            yield db
+
+    @contextmanager
+    def transaction(self):
+        """Bind authorization, ownership, debits and their results to one SQLite transaction."""
+        with self._db(immediate=True) as db:
+            queue = copy(self)
+            queue.connection = db
+            yield queue
+
+    def expire_handoffs(self):
+        # Pre-API adoptions have no trusted start time or worker identity. Preserve
+        # their history and spent budget and require a fresh human adoption at cutover.
+        rows = self.connection.execute("""SELECT project,number,comment FROM runs
+            WHERE status='active' AND NOT EXISTS (SELECT 1 FROM handoff_runs h
+                WHERE h.project=runs.project AND h.number=runs.number AND h.comment=runs.comment
+                AND h.deadline>?)""", (time.time(),)).fetchall()
+        for job in rows:
+            self.finish(job, "blocked", reason="Handoff deadline expired or predates the API. A new adoption is required.")
+
+    def available(self, project, holder):
+        return self.connection.execute("""SELECT project,number,comment,actor FROM runs
+            JOIN handoff_runs USING(project,number,comment) WHERE project=? AND status='active'
+            AND (holder IS NULL OR holder=?) ORDER BY runs.rowid""", (project, holder)).fetchall()
+
+    def claim(self, job, holder):
+        return bool(self.connection.execute("""UPDATE handoff_runs SET holder=?
+            WHERE project=? AND number=? AND comment=? AND (holder IS NULL OR holder=?)
+            AND EXISTS(SELECT 1 FROM runs WHERE project=? AND number=? AND comment=? AND status='active')""",
+                                            (holder, *job, holder, *job)).rowcount)
+
+    def owns(self, job, holder):
+        return self.connection.execute("""SELECT 1 FROM handoff_runs WHERE project=? AND number=?
+            AND comment=? AND holder=?""", (*job, holder)).fetchone() is not None
+
+    def reserve_head(self, job, head, tokens, *, token_limit, attempt_limit):
+        if self.connection.execute("SELECT 1 FROM repair_reservations WHERE project=? AND number=? AND comment=? AND head=?",
+                                   (*job, head)).fetchone():
+            return False
+        if not self.reserve(job, tokens, token_limit=token_limit, attempt_limit=attempt_limit):
+            return False
+        self.connection.execute("INSERT INTO repair_reservations VALUES(?,?,?,?)", (*job, head))
+        return True
+
+    def admit_candidate(self, job, head, candidate, kind):
+        db = self.connection
+        if kind == "repair":
+            eligible = db.execute("""SELECT 1 FROM repair_reservations WHERE project=? AND number=?
+                AND comment=? AND head=?""", (*job, head)).fetchone()
+            if not eligible:
+                return False
+        elif db.execute("SELECT 1 FROM handoff_pushes WHERE project=? AND number=? AND comment=? AND kind='merge'",
+                        job).fetchone():
+            return False
+        previous = db.execute("""SELECT candidate, confirmed FROM pushes
+            WHERE project=? AND number=? AND comment=? ORDER BY rowid DESC LIMIT 1""", job).fetchone()
+        if previous and previous != (head, 1):
+            return False
+        if not self.admit_push(job, head, candidate):
+            return False
+        db.execute("INSERT INTO handoff_pushes VALUES(?,?,?,?,?,?)", (*job, head, candidate, kind))
+        return True
+
+    def can_finish_head(self, job, head):
+        previous = self.connection.execute("""SELECT candidate,confirmed FROM pushes
+            WHERE project=? AND number=? AND comment=? ORDER BY rowid DESC LIMIT 1""", job).fetchone()
+        return previous is None or previous == (head, 1)
+
+    def activated(self, project):
+        with self._db() as db:
             db.execute("INSERT OR IGNORE INTO activations VALUES (?,?)", (project, datetime.now(timezone.utc).isoformat()))
             return datetime.fromisoformat(db.execute("SELECT since FROM activations WHERE project=?", (project,)).fetchone()[0])
 
     def watermark(self, project, number):
-        with closing(sqlite3.connect(self.path)) as db:
+        with self._db() as db:
             row = db.execute("SELECT last FROM commands WHERE project=? AND number=?", (project, number)).fetchone()
             return row[0] if row else 0
 
     def commands(self, project, number, verified, *, created=None):
         """Apply one read atomically. Duplicate starts while active preserve the original run and its spend."""
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with self._db() as db:
             for comment, actor, body in sorted(verified):
                 changed = db.execute("""INSERT INTO commands VALUES (?,?,?) ON CONFLICT(project,number)
                         DO UPDATE SET last=excluded.last WHERE commands.last < excluded.last""", (project, number, comment))
@@ -83,8 +161,7 @@ class ShepherdQueue:
 
     def reconcile(self, projects):
         """Revoke active jobs whose project or authorized requester was removed by setup."""
-        with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute("BEGIN IMMEDIATE")
+        with self._db(immediate=True) as db:
             for key, number, comment, actor in db.execute(
                     "SELECT project,number,comment,actor FROM runs WHERE status='active'").fetchall():
                 if key not in projects or actor not in projects[key].requesters:
@@ -92,20 +169,19 @@ class ShepherdQueue:
                                (time.time(), key, number, comment))
 
     def active(self):
-        with closing(sqlite3.connect(self.path)) as db:
+        with self._db() as db:
             return db.execute("SELECT project,number,comment FROM runs WHERE status='active' ORDER BY rowid").fetchall()
 
     def requester(self, job):
-        with closing(sqlite3.connect(self.path)) as db:
+        with self._db() as db:
             row = db.execute("SELECT actor FROM runs WHERE project=? AND number=? AND comment=? AND status='active'",
                              job).fetchone()
             return row[0] if row else None
 
-    def finish(self, job, status, *, reason=None):
+    def finish(self, job, status, *, reason=None, head=None):
         if status not in ("ready", "blocked", "failed"):
             raise ValueError("Unknown shepherd outcome")
-        with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute("BEGIN IMMEDIATE")
+        with self._db(immediate=True) as db:
             changed = db.execute("""UPDATE runs SET status=?,finished=? WHERE project=? AND number=?
                     AND comment=? AND status='active'""", (status, time.time(), *job)).rowcount
             if changed and reason is not None:
@@ -113,66 +189,68 @@ class ShepherdQueue:
             return bool(changed)
 
     def usage(self, job):
-        with closing(sqlite3.connect(self.path)) as db:
+        with self._db() as db:
             return db.execute("SELECT attempts,tokens FROM runs WHERE project=? AND number=? AND comment=?", job).fetchone()
 
-    def reserve(self, job, tokens, *, token_limit, attempt_limit):
+    def reserve(self, job, tokens, *, token_limit, attempt_limit, head=None):
         if any(type(n) is not int or not 0 < n < 2**63 for n in (tokens, token_limit, attempt_limit)):
             raise ValueError("Expected positive shepherd budget and attempt counts")
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with self._db() as db:
             return bool(db.execute("""UPDATE runs SET attempts=attempts+1,tokens=tokens+?
                 WHERE project=? AND number=? AND comment=? AND status='active' AND attempts<? AND tokens<=?""",
                                    (tokens, *job, attempt_limit, token_limit - tokens)).rowcount)
 
-    def admit_push(self, job, head, candidate):
+    def admit_push(self, job, head, candidate, *, kind=None):
         """Admit an in-flight push atomically with respect to stop and requester revocation."""
         if not valid_sha(head) or not valid_sha(candidate):
             raise ValueError("Expected exact push revisions")
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with self._db() as db:
             return bool(db.execute("""INSERT OR IGNORE INTO pushes(project,number,comment,head,candidate)
                        SELECT project,number,comment,?,? FROM runs
                        WHERE project=? AND number=? AND comment=? AND status='active'""",
                        (head, candidate, *job)).rowcount)
 
     def inactive_pushes(self, project):
-        with closing(sqlite3.connect(self.path)) as db:
+        with self._db() as db:
             return db.execute("""SELECT number,comment,candidate FROM pushes JOIN runs USING(project,number,comment)
                        WHERE project=? AND status!='active' AND confirmed=0""", (project,)).fetchall()
 
     def settle_push(self, job, candidate):
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with self._db() as db:
             db.execute("UPDATE pushes SET confirmed=1 WHERE project=? AND number=? AND comment=? AND candidate=?",
                        (*job, candidate))
 
     def request_review(self, job, head):
         if not valid_sha(head):
             raise ValueError("Expected an exact review head")
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with self._db() as db:
             return bool(db.execute("""INSERT OR IGNORE INTO reviews(project,number,comment,head,status)
                 SELECT project,number,comment,?,'queued' FROM runs
                 WHERE project=? AND number=? AND comment=? AND status='active'""", (head, *job)).rowcount)
 
     def review_result(self, job, head):
-        with closing(sqlite3.connect(self.path)) as db:
+        with self._db() as db:
             row = db.execute("SELECT result FROM reviews WHERE project=? AND number=? AND comment=? AND head=?",
                              (*job, head)).fetchone()
             return json.loads(row[0]) if row and row[0] else None
 
     def pending_reviews(self):
-        with closing(sqlite3.connect(self.path)) as db:
+        with self._db() as db:
             return db.execute("""SELECT project,number,comment,head,actor FROM reviews
                 JOIN runs USING(project,number,comment) WHERE runs.status='active' AND reviews.status='queued'
                 ORDER BY reviews.rowid LIMIT 1""").fetchall()
 
     def start_review(self, job, head, base, limit):
         """Only the locked poller calls this. A failed reservation is a durable answer to the worker."""
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with self._db() as db:
             row = db.execute("""UPDATE reviews SET status='running' WHERE project=? AND number=? AND comment=?
                 AND head=? AND status='queued'""", (*job, head))
             if not row.rowcount:
                 return False
             charged = db.execute("""UPDATE runs SET tokens=tokens+? WHERE project=? AND number=? AND comment=?
-                AND status='active' AND tokens<=?""", (base, *job, limit-base))
+                AND status='active' AND tokens<=? AND EXISTS(SELECT 1 FROM handoff_runs h
+                WHERE h.project=runs.project AND h.number=runs.number AND h.comment=runs.comment
+                AND h.deadline>?)""", (base, *job, limit-base, time.time()))
             if charged.rowcount:
                 return True
             self._result(db, job, head, dict(state="over-budget", head=head, findings=[]))
@@ -184,11 +262,11 @@ class ShepherdQueue:
             AND head=? AND status='running'""", (json.dumps(result), *job, head))
 
     def reviewed(self, job, head, result):
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with self._db() as db:
             self._result(db, job, head, result)
 
     def interrupted(self):
         """The poller owns its instance lock and has ended outstanding reviewer children on restart."""
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with self._db() as db:
             db.execute("""UPDATE reviews SET status='done',
                 result=json_object('state','interrupted','head',head,'findings',json_array()) WHERE status='running'""")

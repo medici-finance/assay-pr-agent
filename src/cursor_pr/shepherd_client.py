@@ -1,0 +1,90 @@
+"""Shepherd worker transport. No local ledger access or reviewer verbs."""
+import os
+from pathlib import Path
+import re
+import ssl
+from urllib.parse import urlsplit
+import uuid
+
+import httpx
+
+from .credentials import private_file, validate_token
+
+
+class Unavailable(Exception):
+    """A transport failure or config skew. Pause without spending or publishing."""
+
+
+class RemoteQueue:
+    def __init__(self, project, holder, client, token_file):
+        self.project = project
+        self.holder = holder
+        self.client = client
+        self.token_file = token_file
+        self.revision = "static"
+
+    @classmethod
+    def from_env(cls, project, directory):
+        url = urlsplit(os.environ["SHEPHERD_HANDOFF_URL"])
+        if (url.scheme != "https" or not url.hostname or url.username is not None or url.password is not None
+                or url.path not in ("", "/") or url.fragment or url.query):
+            raise ValueError("Expected an HTTPS handoff origin")
+        identity = directory / "handoff-holder"
+        if not identity.exists():
+            private_file(identity, uuid.uuid4().hex)
+        holder = identity.read_text().strip()
+        if not re.fullmatch("[0-9a-f]{32}", holder):
+            raise ValueError("Invalid handoff holder in the worker journal")
+        ca = ssl.create_default_context(cafile=os.environ["SHEPHERD_HANDOFF_CA_FILE"])
+        client = httpx.Client(base_url=url.geturl(), verify=ca, trust_env=False, timeout=10)
+        return cls(project, holder, client, Path(os.environ["SHEPHERD_HANDOFF_TOKEN_FILE"]))
+
+    def bind_settings(self, settings):
+        self.revision = settings.identity if settings else "static"
+
+    def call(self, action, job=None, **fields):
+        body = {"holder": self.holder, "revision": self.revision, **fields}
+        if job is not None:
+            project, body["number"], body["comment"] = job
+            if project != self.project:
+                raise ValueError("Wrong handoff project")
+        try:
+            token = validate_token(self.token_file.read_text().strip())
+            response = self.client.post("/v1/" + action, json=body, headers={"Authorization": "Bearer " + token})
+            response.raise_for_status()
+            return response.json()
+        except (httpx.HTTPError, OSError, ValueError) as error:
+            raise Unavailable("Handoff unavailable or revision no longer current") from error
+
+    def active(self):
+        return self.call("active")
+
+    def requester(self, job):
+        return self.call("claim", job)
+
+    def reserve(self, job, tokens, *, head, token_limit, attempt_limit):
+        # The server enforces its own limits. Only expose the estimated cost.
+        return self.call("reserve", job, head=head, tokens=tokens)
+
+    def admit_push(self, job, head, candidate, *, kind):
+        return self.call("admit", job, head=head, candidate=candidate, kind=kind)
+
+    def request_review(self, job, head):
+        return self.call("request-review", job, head=head)
+
+    def review_result(self, job, head):
+        return self.call("review", job, head=head)
+
+    def finish(self, job, status, *, reason, head):
+        return self.call("finish", job, status=status, reason=reason, head=head)
+
+    def settle_push(self, job, candidate):
+        return self.call("settle", job, candidate=candidate)
+
+    def usage(self, job):
+        return self.call("usage", job)
+
+    def inactive_pushes(self, project):
+        if project != self.project:
+            raise ValueError("Wrong handoff project")
+        return self.call("inactive")
