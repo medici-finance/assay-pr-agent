@@ -359,20 +359,25 @@ def private_result(stdout, head):
                                      title=row["rule"], message=row.get("message", "")))
         if report.get("dropped") or report.get("not_reviewable") or report.get("omitted") or report.get("omitted_findings"):
             state = "partial"
-        if len(findings) > 100 or len(json.dumps(findings)) > 128 * 1024:
-            return dict(head=head, state="partial", findings=[])
+        bounded = []
+        remaining = 128 * 1024
+        for finding in findings[:100]:
+            size = len(json.dumps(finding)) + 2
+            if size > remaining:
+                continue
+            bounded.append(finding)
+            remaining -= size
+        if len(bounded) != len(findings):
+            return dict(head=head, state="partial", findings=bounded, omitted_findings=len(findings)-len(bounded))
         return dict(head=head, state=state, findings=findings)
     except (AttributeError, KeyError, IndexError, TypeError, ValueError):
         return failed
 
 
 def shepherd_reviews(queue, projects, state):
-    for key, number, comment, head, actor in queue.pending_reviews():
+    for key, number, comment, head, _ in queue.pending_reviews():
         job = key, number, comment
-        project = projects.get(key)
-        if project is None or actor not in project.requesters:
-            queue.finish(job, "blocked")
-            continue
+        project = projects[key]
         base = setup.max_input_tokens(state)
         limit = int(os.environ.get("SHEPHERD_MAX_INPUT_TOKENS", 5 * base))
         if not queue.start_review(job, head, base, limit):
@@ -492,8 +497,6 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
         log.info("Read the comments of %d open changes; %d quiet ones are due in a later cycle", *polled)
     if ack is not None:
         ack.mark(projects)
-    if jobs.shepherd is not None:
-        shepherd_reviews(jobs.shepherd, projects, state)
     while job := jobs.next():
         key, number, comment = job
         status = "failed"
@@ -511,6 +514,9 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
         status = jobs.finish(job, status)
         if ack is not None and key in projects:
             ack.finished(projects[key], number, comment, status)
+    if jobs.shepherd is not None:
+        jobs.shepherd.reconcile(projects)
+        shepherd_reviews(jobs.shepherd, projects, state)
 
 
 @contextmanager
@@ -610,6 +616,7 @@ def main():
         jobs = Jobs(state)
         jobs.shepherd = shepherd
         if shepherd is not None:
+            shepherd.reconcile(projects)
             for key in projects:
                 shepherd.activated(key)
         ack = acknowledge.Acknowledgement(jobs, state)

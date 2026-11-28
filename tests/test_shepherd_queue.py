@@ -135,3 +135,46 @@ class ShepherdIntakeTests(unittest.TestCase):
         link.symlink_to(self.path / "handoff")
         with self.assertRaises(ValueError):
             ShepherdQueue(link)
+
+    def test_stop_after_review_state_rebuild_and_terminal_review_race(self):
+        self.jobs.shepherd = self.queue
+        self.poll([self.note(91, "/shepherd")])
+        self.queue.request_review(self.job, self.head)
+        self.assertTrue(self.queue.pending_reviews())
+        with patch("cursor_pr.discovery.open_changes", return_value=([7], True)), \
+             patch("cursor_pr.discovery.comment_threads", return_value=({7: [self.note(92, "/shepherd stop")]}, True)):
+            cycle({self.project.key: self.project}, self.path, self.jobs,
+                  {self.project.key: self.now + timedelta(days=1)})
+        self.assertFalse(self.queue.start_review(self.job, self.head, 10, 100))
+        self.assertEqual(self.queue.review_result(self.job, self.head)["state"], "stopped")
+        self.assertEqual(self.queue.usage(self.job), (0, 0))
+
+    def test_revoked_requester_blocks_repairs_without_pending_reviews(self):
+        from dataclasses import replace
+        self.jobs.shepherd = self.queue
+        self.poll([self.note(91, "/shepherd")])
+        self.project = replace(self.project, requesters=frozenset({43}))
+        self.poll([])
+        self.assertIsNone(self.queue.requester(self.job))
+        self.assertFalse(self.queue.reserve(self.job, 10, token_limit=100, attempt_limit=2))
+
+    def test_public_queue_and_only_one_private_head_per_discovery(self):
+        self.jobs.shepherd = self.queue
+        self.poll([self.note(91, "/shepherd")])
+        self.queue.request_review(self.job, self.head)
+        self.queue.request_review(self.job, "c" * 40)
+        self.jobs.enqueue(*self.job)
+        with patch("cursor_pr.poll.run_review", side_effect=["reviewed", dict(head=self.head,state="reviewed",findings=[])]) as run:
+            self.poll([])
+        calls = run.call_args_list
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("private_head", calls[0].kwargs)
+        self.assertEqual(calls[1].kwargs["private_head"], self.head)
+        self.assertIsNone(self.queue.review_result(self.job, "c"*40))
+
+    def test_large_receipt_preserves_bounded_evidence(self):
+        rows = [dict(path="x", line=i,end_line=i,title="issue",message="reason") for i in range(1, 102)]
+        result = private_result(json.dumps(dict(head=self.head, state="reviewed", checks=[], findings=rows)), self.head)
+        self.assertEqual(result["state"], "partial")
+        self.assertEqual(result["findings"], rows[:100])
+        self.assertEqual(result["omitted_findings"], 1)

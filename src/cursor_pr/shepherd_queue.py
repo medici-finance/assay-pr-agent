@@ -30,6 +30,11 @@ class ShepherdQueue:
                 CREATE UNIQUE INDEX IF NOT EXISTS one_active ON runs(project,number) WHERE status='active';
                 CREATE TABLE IF NOT EXISTS reviews(project TEXT, number INTEGER, comment INTEGER, head TEXT,
                     status TEXT NOT NULL, result TEXT, PRIMARY KEY(project,number,comment,head));
+                CREATE TRIGGER IF NOT EXISTS settle_reviews AFTER UPDATE OF status ON runs
+                    WHEN OLD.status='active' AND NEW.status!='active' BEGIN
+                    UPDATE reviews SET status='done', result=json_object('state',NEW.status,'head',head,'findings',json_array())
+                    WHERE project=NEW.project AND number=NEW.number AND comment=NEW.comment AND status!='done';
+                END;
             """)
 
     def activated(self, project):
@@ -58,6 +63,16 @@ class ShepherdQueue:
                                (project, number, comment, actor))
                 else:
                     raise ValueError("Unknown shepherd command")
+
+    def reconcile(self, projects):
+        """Revoke active jobs whose project or authorized requester was removed by setup."""
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            for key, number, comment, actor in db.execute(
+                    "SELECT project,number,comment,actor FROM runs WHERE status='active'").fetchall():
+                if key not in projects or actor not in projects[key].requesters:
+                    db.execute("UPDATE runs SET status='blocked' WHERE project=? AND number=? AND comment=?",
+                               (key, number, comment))
 
     def active(self):
         with closing(sqlite3.connect(self.path)) as db:
@@ -106,7 +121,7 @@ class ShepherdQueue:
         with closing(sqlite3.connect(self.path)) as db:
             return db.execute("""SELECT project,number,comment,head,actor FROM reviews
                 JOIN runs USING(project,number,comment) WHERE runs.status='active' AND reviews.status='queued'
-                ORDER BY reviews.rowid""").fetchall()
+                ORDER BY reviews.rowid LIMIT 1""").fetchall()
 
     def start_review(self, job, head, base, limit):
         """Only the locked poller calls this. A failed reservation is a durable answer to the worker."""

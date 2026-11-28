@@ -165,7 +165,7 @@ def poll_project(project, jobs, since, ack=None, idle=None):
                if idle is not None else set())
     queue = jobs.shepherd
     if queue is not None:
-        shepherd_since = max(since, queue.activated(project.key))
+        shepherd_since = queue.activated(project.key)
     due = [number for number in numbers if number not in waiting]
     read = 0
     for numbers in batched(due, 16):
