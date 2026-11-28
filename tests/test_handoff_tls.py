@@ -1,0 +1,59 @@
+"""Exercise the worker's production HTTPS client against a real loopback handoff server."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import ssl
+import subprocess
+import tempfile
+from threading import Thread
+import unittest
+from unittest.mock import patch
+
+from cursor_pr.config import Project
+from cursor_pr.shepherd_client import RemoteQueue, Unavailable
+from cursor_pr.shepherd_handoff import Handler, Server, Service
+from cursor_pr.shepherd_queue import ShepherdQueue
+
+
+class HandoffTLSTests(unittest.TestCase):
+    def test_project_scoping_and_revocation_over_verified_https(self):
+        with tempfile.TemporaryDirectory() as tmp, Server(("127.0.0.1", 0), Handler) as server:
+            root = Path(tmp)
+            cert, key = root / "tls.crt", root / "tls.key"
+            subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                            "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
+                            "-keyout", str(key), "-out", str(cert)], check=True, capture_output=True)
+            server.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            server.context.load_cert_chain(cert, key)
+            projects = [Project(provider="github", url="https://github.com/org/" + name, slug="org/" + name,
+                                checkout=root, requesters=frozenset({7})) for name in ("one", "two")]
+            queue = ShepherdQueue(root / "ledger")
+            for project in projects:
+                queue.commands(project.key, 11, [(31, 7, "/shepherd")])
+            server.service = Service(queue, {p.key: p for p in projects}, 100, 300, 2, settings=lambda: None)
+            token = "a" * 64
+            server.identities = root / "identities.json"
+            server.identities.write_text(json.dumps({projects[0].key: hashlib.sha256(token.encode()).hexdigest()}))
+            worker_dir = root / "worker"
+            worker_dir.mkdir(mode=0o700)
+            token_file = root / "token"
+            token_file.write_text(token)
+            env = {"SHEPHERD_HANDOFF_URL": f"https://127.0.0.1:{server.server_port}",
+                   "SHEPHERD_HANDOFF_CA_FILE": str(cert), "SHEPHERD_HANDOFF_TOKEN_FILE": str(token_file)}
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with patch.dict(os.environ, env):
+                    client = RemoteQueue.from_env(projects[0].key, worker_dir)
+                with client.client:
+                    job = [projects[0].key, 11, 31]
+                    self.assertEqual(client.active(), [job])
+                    self.assertEqual(client.requester(job), 7)
+                    server.identities.write_text("{}")
+                    with self.assertRaises(Unavailable):
+                        client.requester(job)
+                self.assertFalse((worker_dir / "shepherd.sqlite3").exists())
+            finally:
+                server.shutdown()
+                thread.join()
