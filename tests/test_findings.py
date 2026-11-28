@@ -98,6 +98,18 @@ class ParseAnswerTests(unittest.TestCase):
         self.assertTrue(engine.parse_answer(copied, anchors, explain_dropped=True)["dropped"][0]["diff_markers"])
         self.assertFalse(engine.parse_answer(wrong, anchors, explain_dropped=True)["dropped"][0]["diff_markers"])
 
+    def test_diff_marker_hint_ignores_the_line_break_after_the_last_row_and_a_fence(self):
+        anchors = {"a.py": {2: "+value", 3: "value", 4: "next()"}}
+        for quote in ("+value\n+value\n+next()\n", "```python\n+value\n+value\n+next()\n```"):
+            with self.subTest(quote=quote):
+                raw = envelope([dict(issue(end=4), relevant_code=quote)])
+                self.assertTrue(engine.parse_answer(raw, anchors, explain_dropped=True)["dropped"][0]["diff_markers"])
+
+    def test_a_fenced_quote_counts_its_rows_from_the_opening_fence(self):
+        anchors = {"a.py": {2: "first()", 3: "second()", 4: "third()"}}
+        raw = envelope([dict(issue(end=4), relevant_code="```python\nfirst()\nwrong()\nthird()\n```")])
+        self.assertEqual(engine.parse_answer(raw, anchors, explain_dropped=True)["dropped"][0]["unmatched_quote_row"], 3)
+
     def test_a_hunk_marker_in_the_quote_does_not_count_as_the_unmatched_row(self):
         anchors = {"a.py": {2: "first()", 3: "second()", 4: "third()"}}
         raw = envelope([dict(issue(end=4), relevant_code="__new hunk__\nfirst()\nsecond()\nwrong()")])
@@ -269,8 +281,11 @@ class DroppedSummaryTests(unittest.TestCase):
                    {"path": "b.py", "line": 3, "reason": "cited line outside the reviewed patch"},
                    {"path": "c.py", "line": None, "reason": "malformed finding"}]
         with patch.object(cli, "post_comment", side_effect=lambda *args: posts.append(args[3])):
-            cli.publish("org/repo#1", "a" * 40, self.report(state="findings-dropped", dropped=dropped))
+            cli.publish("org/repo#1", "a" * 40, self.report(state="findings-dropped", dropped=dropped,
+                                                            comment_request=True))
             cli.publish("org/repo#1", "a" * 40, self.report())
+            # Posted by a pipeline or by hand, no poller reads comments: the command is not offered.
+            cli.publish("org/repo#1", "a" * 40, self.report(state="findings-dropped", dropped=dropped))
         self.assertIn("Dropped 2 model findings: cited line outside the reviewed patch.", posts[0])
         self.assertIn("Dropped 1 model finding: malformed finding.", posts[0])
         self.assertIn("No model finding passed the checks.", posts[0])
@@ -278,6 +293,8 @@ class DroppedSummaryTests(unittest.TestCase):
         self.assertNotIn("No model findings in the reviewed scope.", posts[0])
         self.assertNotIn("@all", posts[0])
         self.assertNotIn("Dropped", posts[1])
+        self.assertIn("No model finding passed the checks.", posts[2])
+        self.assertNotIn("review-dropped", posts[2])
         self.assertIn("No model findings in the reviewed scope.", posts[1])
 
     def test_a_review_whose_findings_were_all_dropped_is_not_reported_as_clean(self):
@@ -300,7 +317,7 @@ class DroppedSummaryTests(unittest.TestCase):
 
     def test_findings_dropped_advertises_the_matching_deeper_command(self):
         for tier in ("mid", "max"):
-            report = self.report(state="findings-dropped", tier=tier, delivered=None,
+            report = self.report(state="findings-dropped", tier=tier, delivered=None, comment_request=True,
                                  base_input_tokens=6000, max_input_tokens=6000 * cli.TIERS[tier])
             with self.subTest(tier=tier), patch.object(cli, "post_comment") as posted:
                 cli.publish("org/repo#1", "a" * 40, report)

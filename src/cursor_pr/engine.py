@@ -826,10 +826,16 @@ def explain_rejection(issue, anchors, dropped):
         return dropped
     lines = anchors[dropped["path"]]
     cited = [(line, lines[line].rstrip("\r\n")) for line in range(start, end + 1)]
+    offset = 0
     if "```" in quote or "~~~" in quote:
-        quote = fenced_quote(quote, whole=True) or quote
+        content = fenced_quote(quote, whole=True)
+        if content:
+            # Number rows as the model wrote them, counting the opening fence and anything above it.
+            at = quote.find(content)
+            offset = len(LINE_ENDING.split(quote[:at])) - 1 if at >= 0 else 0
+            quote = content
     # Keep the snippet's row numbers even when its elisions and hunk markers are skipped.
-    numbered = [(number, part) for number, line in enumerate(LINE_ENDING.split(quote), 1)
+    numbered = [(number, part) for number, line in enumerate(LINE_ENDING.split(quote), 1 + offset)
                 for part in checkable(line) if part is not ELIDED]
     parts = [part for _, part in numbered]
     kept = quoted_prefix(parts, cited)
@@ -853,7 +859,8 @@ def explain_rejection(issue, anchors, dropped):
                        quote, flags=re.M)
         # When the quote has a row for each cited line, compare row by row: a row that already is its
         # line keeps a literal '+', and only the others lose a copied marker.
-        rows = LINE_ENDING.split(quote)
+        # A block scalar or a fence leaves a line break after the last row; it is not a row.
+        rows = LINE_ENDING.split(quote.rstrip("\r\n"))
         positional = None
         if len(rows) == len(cited):
             positional = "\n".join(row if row.lstrip(" \t") == line.lstrip(" \t")

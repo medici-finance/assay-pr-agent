@@ -489,7 +489,7 @@ def publish(address, head, report, *, project=None, state=None):
         body.append(f"{label} could not complete the review.")
     elif report["state"] == "findings-dropped":
         body.append("No model finding passed the checks.")
-        if not explain_dropped:
+        if not explain_dropped and report.get("comment_request"):
             header.append(f"Post `{DROPPED_COMMANDS[tier]}` to rerun this tier and see the rejection details.")
     elif not report["findings"]:
         body.append("No model findings remained after verification."
@@ -1058,6 +1058,9 @@ def run_request(args):
         report["explain_dropped"] = True
         if args.request:
             report["diagnostic_request"] = request_row(args)[2]
+    if args.request:
+        # Only a review asked for by comment can point at another comment command: a poller reads it.
+        report["comment_request"] = True
     if args.request and args.post:
         prepare_publication(args, report, code)
     backend = report["provider"]
