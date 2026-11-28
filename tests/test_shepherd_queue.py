@@ -2,6 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 import json
 import os
+import sqlite3
 from pathlib import Path
 import tempfile
 import unittest
@@ -194,7 +195,41 @@ class ShepherdIntakeTests(unittest.TestCase):
         from test_poll_queue import poller
         state = self.path / "reviewer"
         state.mkdir(mode=0o700)
-        with self.assertRaises(SystemExit) as stopped:
-            poller(state, env={"SHEPHERD_STATE_DIR": str(self.path)})
-        self.assertEqual(stopped.exception.code, 2)
-        self.assertFalse((self.path / "shepherd.sqlite3").exists())
+        for directory in (self.path, state, state / "cache"):
+            with self.subTest(directory=directory), self.assertRaises(SystemExit) as stopped:
+                poller(state, env={"SHEPHERD_STATE_DIR": str(directory)})
+            self.assertEqual(stopped.exception.code, 2)
+            self.assertFalse((directory / "shepherd.sqlite3").exists())
+
+    def test_terminal_job_cannot_create_successful_review_receipt(self):
+        self.queue.commands(*self.job[:2], [(91, 42, "/shepherd")])
+        self.queue.request_review(self.job, self.head)
+        self.queue.finish(self.job, "ready")
+        self.assertEqual(self.queue.review_result(self.job, self.head)["state"], "superseded")
+
+    def test_receipt_counts_upstream_and_local_omissions(self):
+        finding = dict(path="x", line=1, end_line=1, title="issue", message="reason")
+        for count in (99, 101):
+            report = dict(head=self.head, state="reviewed", checks=[], omitted_findings=3, findings=[finding] * count)
+            result = private_result(json.dumps(report), self.head)
+            self.assertEqual(result["omitted_findings"], 3 + max(0, count-100))
+            self.assertEqual(result["state"], "partial")
+
+    def test_unavailable_handoff_preserves_public_review(self):
+        self.jobs.shepherd = self.queue
+        for i, method in enumerate(("reconcile", "commands", "pending_reviews")):
+            with self.subTest(method=method), patch.object(self.queue, method, side_effect=sqlite3.OperationalError()), \
+                 patch("cursor_pr.poll.run_review", return_value="reviewed") as run, self.assertLogs(level="ERROR"):
+                self.poll([self.note(87+i, "/review"), self.note(91, "/shepherd")])
+            run.assert_called_once()
+
+    def test_failed_receipt_write_recovers_next_cycle_without_second_review(self):
+        self.jobs.shepherd = self.queue
+        self.poll([self.note(91, "/shepherd")])
+        self.queue.request_review(self.job, self.head)
+        with patch("cursor_pr.poll.run_review", return_value=dict(head=self.head, state="reviewed", findings=[])) as run:
+            with patch.object(self.queue, "reviewed", side_effect=sqlite3.OperationalError()), self.assertLogs(level="ERROR"):
+                self.poll([])
+            self.poll([])
+        run.assert_called_once()
+        self.assertEqual(self.queue.review_result(self.job, self.head)["state"], "interrupted")
