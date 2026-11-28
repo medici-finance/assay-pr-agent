@@ -340,7 +340,11 @@ returns the settings and the Kubernetes resource version used for the save.
 
 ```sh
 curl -fsS http://127.0.0.1:8765/settings > current.json
-jq '.settings.revision += 1 | .settings.max_total_tokens = 12000' current.json > next.json
+python3 -c 'import json, sys
+body = json.load(sys.stdin)
+body["settings"]["revision"] += 1  # exact integer arithmetic, unlike jq doubles
+body["settings"]["max_total_tokens"] = 12000
+json.dump(body, sys.stdout)' < current.json > next.json
 curl --fail-with-body -X PUT -H 'Content-Type: application/json' \
   --data-binary @next.json http://127.0.0.1:8765/settings
 ```
