@@ -198,6 +198,9 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
     if shepherd is not None:
         try:
             shepherd_since = shepherd.activated(project.key)
+            # A change with an active adoption is read every cycle: its stop must not wait for the
+            # idle schedule while the worker can still spend.
+            waiting.difference_update(number for key, number, _ in shepherd.active() if key == project.key)
             if listing_complete:
                 # A complete listing confirms the change is no longer open: its thread cannot be
                 # read, so its queued reviews are settled rather than left to block the queue.

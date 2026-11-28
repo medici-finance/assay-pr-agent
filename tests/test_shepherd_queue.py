@@ -354,3 +354,20 @@ class ShepherdIntakeTests(unittest.TestCase):
         self.assertEqual(private_result(json.dumps(report), self.head)["state"], "model-unavailable")
         report = dict(head=self.head, state="reviewed", checks=[], findings=[], omitted=["big.bin"])
         self.assertEqual(private_result(json.dumps(report), self.head)["state"], "partial")
+
+    def test_stop_on_a_quiet_adopted_change_is_read_without_waiting(self):
+        self.jobs.shepherd = self.queue
+        self.poll([self.note(91, "/shepherd")])
+        with patch.object(self.jobs, "waiting", return_value={7}), \
+             patch("cursor_pr.discovery.open_changes", return_value=([7], True)), \
+             patch("cursor_pr.discovery.comment_threads", return_value=({7: [self.note(92, "/shepherd stop")]}, True)):
+            cycle({self.project.key: self.project}, self.path, self.jobs, {self.project.key: self.now-timedelta(days=1)},
+                  idle=(100, 200))
+        self.assertEqual(self.queue.active(), [])
+
+    def test_unusable_handoff_directory_on_first_cycle_preserves_public_review(self):
+        self.jobs.shepherd_directory = self.path / "handoff"
+        with patch("cursor_pr.poll.ShepherdQueue", side_effect=ValueError("loose permissions")), \
+             patch("cursor_pr.poll.run_review", return_value="reviewed") as run, self.assertLogs(level="ERROR"):
+            self.poll([self.note(90, "/review")])
+        run.assert_called_once()

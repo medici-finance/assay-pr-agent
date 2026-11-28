@@ -511,7 +511,7 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
         if queue is not None:
             queue.reconcile(projects)
             pending = queue.pending_reviews()
-    except (sqlite3.Error, OSError):
+    except (sqlite3.Error, OSError, ValueError):
         log.exception("Shepherd handoff unavailable; will retry next cycle")
         queue = None
     polled = [0, 0]
