@@ -136,7 +136,7 @@ class ShepherdQueue:
             row = db.execute("SELECT last FROM commands WHERE project=? AND number=?", (project, number)).fetchone()
             return row[0] if row else 0
 
-    def commands(self, project, number, verified, *, created=None):
+    def commands(self, project, number, verified, *, created=None, settings=None):
         """Apply one read atomically. Duplicate starts while active preserve the original run and its spend."""
         with self._db() as db:
             for comment, actor, body in sorted(verified):
@@ -148,6 +148,8 @@ class ShepherdQueue:
                     db.execute("UPDATE runs SET status='stopped' WHERE project=? AND number=? AND status='active'",
                                (project, number))
                 elif body == "/shepherd":
+                    if settings is not None and not settings.permits(actor):
+                        continue  # Consume this command so enabling later cannot replay it.
                     # A duplicate can arrive while a worker is active yet first be polled after
                     # it finishes. A forge timestamp rounded to that second is ambiguous: require
                     # a later command before giving the change a fresh budget.

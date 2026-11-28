@@ -2,6 +2,7 @@
 import argparse
 import fcntl
 from contextlib import ExitStack, closing, contextmanager
+from dataclasses import replace
 from datetime import datetime, timezone
 import json
 import logging
@@ -17,6 +18,7 @@ import time
 
 from .config import FINDINGS_SETTINGS, load_config
 from .shepherd_queue import ShepherdQueue
+from .shepherd_settings import SettingsUnavailable, read_settings
 from .credentials import SETUP_INPUTS, forge_credentials
 from .discovery import poll_project
 from .manager import ConfigurationWatch
@@ -379,11 +381,16 @@ def private_result(stdout, head):
 
 
 def shepherd_reviews(queue, projects, state, pending):
-    for key, number, comment, head, _ in pending:
+    for key, number, comment, head, actor in pending:
         job = key, number, comment
         project = projects[key]
         base = setup.max_input_tokens(state)
         limit = int(os.environ.get("SHEPHERD_MAX_INPUT_TOKENS", 5 * base))
+        settings = read_settings()
+        if settings:
+            if not settings.permits(actor) or actor not in project.requesters:
+                continue
+            base, limit, _ = settings.limits(base, limit, 5)
         if not queue.start_review(job, head, base, limit):
             continue
         result = dict(state="failed", head=head, findings=[])
@@ -495,8 +502,15 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
         if queue is None and jobs.shepherd_directory is not None:
             queue = jobs.shepherd = ShepherdQueue(jobs.shepherd_directory)
         if queue is not None:
-            queue.reconcile(projects)
-            pending = queue.pending_reviews()
+            try:
+                settings = read_settings()
+                allowed = projects if settings is None else {
+                    key: replace(p, requesters=frozenset(i for i in p.requesters if settings.permits(i)))
+                    for key, p in projects.items()}
+                queue.reconcile(allowed)
+                pending = queue.pending_reviews()
+            except SettingsUnavailable as err:
+                log.warning("Shepherd settings unavailable: %s", err)
     except (sqlite3.Error, OSError):
         log.exception("Shepherd handoff unavailable; will retry next cycle")
         queue = None
@@ -537,7 +551,7 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
             # prevented the last review from saving its result after spending its reservation.
             queue.interrupted()
             shepherd_reviews(queue, projects, state, pending)
-        except (sqlite3.Error, OSError):
+        except (sqlite3.Error, OSError, SettingsUnavailable):
             log.exception("Shepherd review queue unavailable; will retry next cycle")
 
 
