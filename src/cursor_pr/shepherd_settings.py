@@ -1,15 +1,17 @@
 """Versioned operating limits shared by the reviewer and shepherd."""
 from dataclasses import dataclass
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
-from threading import Lock
+import re
+import stat
+import tempfile
 
 MAX_BYTES = 16384
 FIELDS = {"schema", "revision", "enabled", "requester_ids", "max_input_tokens", "max_total_tokens", "max_attempts"}
-_seen = {}
-_lock = Lock()
+CHECKPOINT = "shepherd-settings.checkpoint"
 
 
 class SettingsUnavailable(ValueError):
@@ -29,6 +31,10 @@ def document(raw, *, limit=MAX_BYTES):
     if len(raw) > limit:
         raise ValueError("JSON document exceeds its size limit")
     return json.loads(raw, object_pairs_hook=_unique)
+
+
+def revision(value):
+    return type(value) is int and value > 0
 
 
 def positive(value):
@@ -56,7 +62,7 @@ class Settings:
 def parse(value):
     if not isinstance(value, dict) or value.keys() - FIELDS:
         raise ValueError("Unknown settings field")
-    if (type(value.get("schema")) is not int or value["schema"] != 1 or not positive(value.get("revision"))
+    if (type(value.get("schema")) is not int or value["schema"] != 1 or not revision(value.get("revision"))
             or type(value.get("enabled")) is not bool):
         raise ValueError("Expected schema 1, a positive revision and a boolean enabled flag")
     ids = value.get("requester_ids")
@@ -77,18 +83,64 @@ def read_settings():
     path = os.environ.get("SHEPHERD_SETTINGS_FILE")
     if path is None:
         return None  # Compose and file-based installations retain their bootstrap configuration.
-    with _lock:
+    try:
+        directory = Path(os.environ["SHEPHERD_STATE_DIR"])
+        if not directory.is_absolute():
+            raise ValueError("Expected an absolute runtime state directory")
+        descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
+            info = os.fstat(descriptor)
+            if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                raise ValueError("Use the private, owned runtime state directory")
+            # The reviewer and its handoff server can observe different projected revisions.
+            # Lock the stable directory inode before reading either projection or checkpoint.
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
             with Path(path).open("rb") as stream:
                 settings = parse(document(stream.read(MAX_BYTES + 1)))
-            seen = _seen.get(path)
-            if seen and (settings.revision < seen.revision or
-                         (settings.revision == seen.revision and settings.identity != seen.identity)):
-                raise ValueError("The projected revision regressed or was reused")
-        except (OSError, ValueError, RecursionError) as err:
-            raise SettingsUnavailable("Cannot authorize shepherd work with the projected settings") from err
-        _seen[path] = settings
-        return settings
+            accept_projection(directory, descriptor, settings)
+            return settings
+        finally:
+            os.close(descriptor)
+    except (KeyError, OSError, ValueError, RecursionError) as err:
+        raise SettingsUnavailable("Cannot authorize shepherd work with the projected settings") from err
+
+
+def accept_projection(directory, descriptor, settings):
+    checkpoint = directory / CHECKPOINT
+    try:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(CHECKPOINT, flags, dir_fd=descriptor), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                raise ValueError("Expected a private settings checkpoint")
+            previous = document(stream.read(MAX_BYTES + 1))
+    except FileNotFoundError:
+        pass  # First projection on this runtime volume.
+    else:
+        if (not isinstance(previous, dict) or not revision(previous.get("revision"))
+                or not isinstance(previous.get("identity"), str)
+                or not re.fullmatch("[a-f0-9]{64}", previous["identity"])):
+            raise ValueError("Invalid shepherd settings checkpoint")
+        if (settings.revision < previous["revision"] or
+                (settings.revision == previous["revision"] and settings.identity != previous["identity"])):
+            raise ValueError("The projected revision regressed or was reused")
+        if settings.revision == previous["revision"]:
+            # Complete a replacement whose previous writer disappeared before the directory sync.
+            os.fsync(descriptor)
+            return
+
+    # A process may disappear between any two operations. Readers see either a complete
+    # prior checkpoint or its complete replacement, and only authorize after it is durable.
+    with tempfile.NamedTemporaryFile("w", dir=directory, prefix=".settings-", delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            json.dump({"revision": settings.revision, "identity": settings.identity}, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.replace(temporary, checkpoint)
+            os.fsync(descriptor)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def ensure_current(expected):

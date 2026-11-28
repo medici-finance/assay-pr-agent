@@ -71,7 +71,7 @@ class ShepherdIntakeTests(unittest.TestCase):
         path = self.path / "settings.json"
         value = {"schema": 1, "revision": 1, "enabled": False}
         path.write_text(json.dumps(value))
-        with patch.dict(os.environ, SHEPHERD_SETTINGS_FILE=str(path)), patch("cursor_pr.poll.run_review", return_value="reviewed") as runner:
+        with patch.dict(os.environ, SHEPHERD_STATE_DIR=str(self.path), SHEPHERD_SETTINGS_FILE=str(path)), patch("cursor_pr.poll.run_review", return_value="reviewed") as runner:
             self.poll([self.note(90, "/review"), self.note(91, "/shepherd")])
             runner.assert_called_once()
             self.assertEqual(self.queue.active(), [])
@@ -92,7 +92,7 @@ class ShepherdIntakeTests(unittest.TestCase):
         self.jobs.shepherd = self.queue
         self.poll([self.note(91, "/shepherd")])
         self.queue.request_review(self.job, self.head)
-        with patch.dict(os.environ, SHEPHERD_SETTINGS_FILE=str(self.path / "missing.json")), \
+        with patch.dict(os.environ, SHEPHERD_STATE_DIR=str(self.path), SHEPHERD_SETTINGS_FILE=str(self.path / "missing.json")), \
              patch("cursor_pr.poll.run_review", return_value="reviewed") as runner:
             self.poll([self.note(92, "/review"), self.note(93, "/shepherd stop")])
         runner.assert_called_once()

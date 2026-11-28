@@ -306,8 +306,11 @@ debits in the adoption ledger.
 Kubernetes delivers projected updates asynchronously. The reviewer reopens
 the file before private review and the worker checks it at job, reservation
 and branch admission boundaries. A malformed, missing, or regressed projection
-pauses new private model work and pushes. The same running process also
-rejects a changed document that reuses a revision. Routine review continues,
+pauses new private model work and pushes. Each role persists the accepted
+revision and digest in its private `SHEPHERD_STATE_DIR`. Keep its
+`shepherd-settings.checkpoint` with the ledger or worker journal when moving
+a volume. A restarted pod rejects an older projection or a changed document
+that reuses the accepted revision. Routine review continues,
 and authorized stop commands still apply. Disabling shepherding or removing
 its requester's access ends active adoptions on the next reviewer cycle.
 An operation already admitted can finish. To drain during a cutover, disable
