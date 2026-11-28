@@ -5,12 +5,14 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import time
 
 from .source import valid_sha
 
 
 class ShepherdQueue:
-    def __init__(self, directory):
+    @staticmethod
+    def directory(directory):
         directory = Path(directory)
         if not directory.is_absolute():
             raise ValueError("SHEPHERD_STATE_DIR must be absolute")
@@ -18,7 +20,10 @@ class ShepherdQueue:
         info = directory.lstat()
         if directory.is_symlink() or info.st_uid != os.geteuid() or info.st_mode & 0o077:
             raise ValueError("Use a private SHEPHERD_STATE_DIR owned by the service account")
-        self.path = directory / "shepherd.sqlite3"
+        return directory
+
+    def __init__(self, directory):
+        self.path = self.directory(directory) / "shepherd.sqlite3"
         with closing(sqlite3.connect(self.path)) as db, db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS activations(project TEXT PRIMARY KEY, since TEXT NOT NULL);
@@ -26,7 +31,7 @@ class ShepherdQueue:
                     PRIMARY KEY(project,number));
                 CREATE TABLE IF NOT EXISTS runs(project TEXT, number INTEGER, comment INTEGER,
                     actor INTEGER NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
-                    tokens INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(project,number,comment));
+                    tokens INTEGER NOT NULL DEFAULT 0, finished REAL, PRIMARY KEY(project,number,comment));
                 CREATE UNIQUE INDEX IF NOT EXISTS one_active ON runs(project,number) WHERE status='active';
                 CREATE TABLE IF NOT EXISTS outcomes(project TEXT, number INTEGER, comment INTEGER, reason TEXT,
                     PRIMARY KEY(project,number,comment));
@@ -53,7 +58,7 @@ class ShepherdQueue:
             row = db.execute("SELECT last FROM commands WHERE project=? AND number=?", (project, number)).fetchone()
             return row[0] if row else 0
 
-    def commands(self, project, number, verified):
+    def commands(self, project, number, verified, *, created=None):
         """Apply one read atomically. Duplicate starts while active preserve the original run and its spend."""
         with closing(sqlite3.connect(self.path)) as db, db:
             for comment, actor, body in sorted(verified):
@@ -65,8 +70,14 @@ class ShepherdQueue:
                     db.execute("UPDATE runs SET status='stopped' WHERE project=? AND number=? AND status='active'",
                                (project, number))
                 elif body == "/shepherd":
-                    db.execute("INSERT OR IGNORE INTO runs(project,number,comment,actor,status) VALUES (?,?,?,?,'active')",
-                               (project, number, comment, actor))
+                    # A duplicate can arrive while a worker is active yet first be polled after
+                    # it finishes. A forge timestamp rounded to that second is ambiguous: require
+                    # a later command before giving the change a fresh budget.
+                    posted = created[comment] if created is not None else time.time()
+                    db.execute("""INSERT OR IGNORE INTO runs(project,number,comment,actor,status)
+                        SELECT ?,?,?,?,'active' WHERE ? > COALESCE((
+                            SELECT finished FROM runs WHERE project=? AND number=? ORDER BY comment DESC LIMIT 1),0)""",
+                               (project, number, comment, actor, posted, project, number))
                 else:
                     raise ValueError("Unknown shepherd command")
 
@@ -77,8 +88,8 @@ class ShepherdQueue:
             for key, number, comment, actor in db.execute(
                     "SELECT project,number,comment,actor FROM runs WHERE status='active'").fetchall():
                 if key not in projects or actor not in projects[key].requesters:
-                    db.execute("UPDATE runs SET status='blocked' WHERE project=? AND number=? AND comment=?",
-                               (key, number, comment))
+                    db.execute("UPDATE runs SET status='blocked',finished=? WHERE project=? AND number=? AND comment=?",
+                               (time.time(), key, number, comment))
 
     def active(self):
         with closing(sqlite3.connect(self.path)) as db:
@@ -94,8 +105,9 @@ class ShepherdQueue:
         if status not in ("ready", "blocked", "failed"):
             raise ValueError("Unknown shepherd outcome")
         with closing(sqlite3.connect(self.path)) as db, db:
-            changed = db.execute("UPDATE runs SET status=? WHERE project=? AND number=? AND comment=? AND status='active'",
-                                 (status, *job)).rowcount
+            db.execute("BEGIN IMMEDIATE")
+            changed = db.execute("""UPDATE runs SET status=?,finished=? WHERE project=? AND number=?
+                    AND comment=? AND status='active'""", (status, time.time(), *job)).rowcount
             if changed and reason is not None:
                 db.execute("INSERT INTO outcomes VALUES(?,?,?,?)", (*job, reason))
             return bool(changed)
