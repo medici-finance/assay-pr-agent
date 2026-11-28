@@ -129,11 +129,13 @@ def fit_patch(files, checks, limit, title, description, *, model=None, **options
                 fits_alone.add(file.path)
             sizes[file.path] = tuple(size - shared for size, shared in zip(standalone_counts, overhead))
     priorities = {path: (path in fits_alone, rank(path)) for path in sizes}
-    queues = [deque(sorted(sizes, key=lambda path: (priorities[path], -sizes[path][index], path)))
-              for index in range(len(overhead))]
+    if len(overhead) == 1:
+        queue = deque(sorted(sizes, key=lambda path: (priorities[path], -sizes[path][0], path)))
 
-    def after_drop(path, current):
-        return tuple(total - size for total, size in zip(current, sizes[path]))
+        def next_path(_counts):
+            return queue.popleft()
+    else:
+        next_path = engine.EncodingDropOrder(sizes, priorities).pop
 
     dropped = []
     skipped = set()
@@ -142,25 +144,8 @@ def fit_patch(files, checks, limit, title, description, *, model=None, **options
         batch_start = len(dropped)
         # The estimates are approximate, so recount before removing the last file.
         while len(dropped) == batch_start or (len(skipped) < len(sizes) - 1 and max(counts) > limit):
-            for queue in queues:
-                while queue and queue[0] in skipped:
-                    queue.popleft()
-            leaders = [queue[0] for queue in queues]
-            path = min(leaders, key=lambda candidate: (priorities[candidate],
-                                                       max(after_drop(candidate, counts)), candidate))
-            if len(queues) > 1:
-                # Either encoding is a lower bound on the worst remaining count.
-                # Search the tightest one first and stop once later files cannot improve it.
-                best = max(after_drop(path, counts))
-                tightest = max(range(len(queues)), key=lambda index: counts[index] - sizes[leaders[index]][index])
-                for candidate in queues[tightest]:
-                    if priorities[candidate] != priorities[path] or counts[tightest] - sizes[candidate][tightest] >= best:
-                        break
-                    if candidate not in skipped:
-                        remaining = max(after_drop(candidate, counts))
-                        if remaining < best:
-                            path, best = candidate, remaining
-            counts = after_drop(path, counts)
+            path = next_path(counts)
+            counts = tuple(total - size for total, size in zip(counts, sizes[path]))
             skipped.add(path)
             dropped.append(path)
         prompt, anchors, unseen, has_text = pack(files, checks, frozenset(skipped), title, description, **options)

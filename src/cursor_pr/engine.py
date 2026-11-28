@@ -1,5 +1,5 @@
 """One bounded Cursor request using the published PR-Agent review rubric."""
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import defaultdict, deque
 import fcntl
 import hashlib
@@ -47,6 +47,63 @@ def rank(path):
     if "docs" in parts[:-1] or name.endswith((".md", ".rst", ".txt", ".adoc")):
         return 2
     return 3
+
+
+class EncodingDropOrder:
+    """Choose the best remaining removal for two encodings in logarithmic time."""
+
+    # Real priorities are (fits alone, file rank). An empty node sorts last.
+    EMPTY = ((True, float("inf")), 0, "")
+
+    def __init__(self, sizes, priorities):
+        def threshold(path):
+            first, second = sizes[path]
+            return priorities[path], first - second
+
+        paths = sorted(sizes, key=threshold)
+        self.thresholds = [threshold(path) for path in paths]
+        self.positions = {path: index for index, path in enumerate(paths)}
+        self.trees = []
+        for encoding in range(2):
+            # Each segment tree stores the best ranked reduction for its encoding.
+            tree = [self.EMPTY] * len(paths)
+            tree.extend((priorities[path], -sizes[path][encoding], path) for path in paths)
+            for node in range(len(paths) - 1, 0, -1):
+                tree[node] = min(tree[2 * node], tree[2 * node + 1])
+            self.trees.append(tree)
+
+    def minimum(self, tree, start, end):
+        start += len(self.thresholds)
+        end += len(self.thresholds)
+        best = self.EMPTY
+        while start < end:
+            if start % 2:
+                best = min(best, tree[start])
+                start += 1
+            if end % 2:
+                end -= 1
+                best = min(best, tree[end])
+            start //= 2
+            end //= 2
+        return best
+
+    def pop(self, counts):
+        first, second = self.trees
+        priority = first[1][0]
+        # Below the split, the first encoding limits the prompt after removal.
+        # Above it, the second encoding limits it.
+        split = bisect_right(self.thresholds, (priority, counts[0] - counts[1]))
+        left = self.minimum(first, 0, split)
+        right = self.minimum(second, split, len(self.thresholds))
+        _, _, path = min((row[0], total + row[1], row[2]) for row, total in zip((left, right), counts))
+        leaf = len(self.thresholds) + self.positions.pop(path)
+        for tree in self.trees:
+            node = leaf
+            tree[node] = self.EMPTY
+            while node > 1:
+                node //= 2
+                tree[node] = min(tree[2 * node], tree[2 * node + 1])
+        return path
 
 
 # Provider CLI processes this process has started. A caller counts a pass's calls as the difference.

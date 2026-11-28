@@ -1,4 +1,5 @@
 import unittest
+from random import Random
 from unittest.mock import patch
 
 from tiktoken import get_encoding
@@ -14,6 +15,21 @@ def count(name, text):
 
 
 class EstimateTests(unittest.TestCase):
+    def test_indexed_removals_match_brute_force_as_counts_and_priorities_change(self):
+        trial = Random(35)
+        # Opposing counts, ties, an odd number of leaves, and exhausted priority groups.
+        sizes = {f"{index:03}.py": (trial.randrange(1, 10), trial.randrange(1, 10)) for index in range(101)}
+        priorities = {path: (bool(trial.randrange(2)), trial.randrange(4)) for path in sizes}
+        order = engine.EncodingDropOrder(sizes, priorities)
+        remaining = set(sizes)
+        while remaining:
+            counts = tuple(trial.randrange(25, 45) for _ in range(2))
+            expected = min(remaining, key=lambda path: (
+                priorities[path], max(total - size for total, size in zip(counts, sizes[path])), path,
+            ))
+            self.assertEqual(order.pop(counts), expected)
+            remaining.remove(expected)
+
     def test_the_encoding_follows_the_model(self):
         for model in ("gpt-5-codex", "GPT-4.1-mini", "gpt-4.5-preview", "o3-mini", "o1-preview", "gpt-4o", "o3", "o1"):
             with self.subTest(model=model):
