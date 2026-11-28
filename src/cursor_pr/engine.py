@@ -498,11 +498,10 @@ def answer_findings(answer, anchors, *, explain_dropped=False):
             raise ReviewError("Invalid Cursor finding list")
         entries, scalars = {}, {}
         evidence_budget = EvidenceBudget()
-        remaining = REJECTION_DETAILS if explain_dropped else 0
-        # A finding the model repeats as separate entries is one rejection: it is explained once,
-        # and its copies spend none of the detail budget a different rejection may need. The budget
-        # counts distinct details, as the comment shows them; the work of explaining has its own bound.
-        explained, shown = {}, set()
+        # Every rejection is explained, up to a bound on the work: the comment then shows the first
+        # REJECTION_DETAILS distinct details and counts the rest exactly. A finding the model repeats
+        # as separate entries is explained once.
+        explained = {}
         attempts = EXPLAIN_ATTEMPTS if explain_dropped else 0
         for node in issues.value:
             if node not in entries:
@@ -517,13 +516,9 @@ def answer_findings(answer, anchors, *, explain_dropped=False):
                     key = rejection_key(item, dropped)
                     if key in explained:
                         dropped = explained[key]
-                    elif remaining and attempts:
+                    elif attempts:
                         attempts -= 1
                         dropped = explained[key] = explain_rejection(item, anchors, dropped)
-                        detail = detail_key(dropped)
-                        if detail not in shown:
-                            shown.add(detail)
-                            remaining -= 1
                 entries[node] = valid, dropped
             yield entries[node]
     except RecursionError:

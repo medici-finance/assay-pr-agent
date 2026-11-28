@@ -186,6 +186,19 @@ class ParseAnswerTests(unittest.TestCase):
         self.assertEqual(len(rows), 2)
         self.assertEqual(sum("Removing copied diff markers" in row for row in rows), 1)
 
+    def test_a_later_rejection_with_a_shown_detail_is_not_counted_as_omitted(self):
+        # Five distinct details fill the comment; a sixth that fails on the same row at the same
+        # citation as the first, with other wrong text, shows nothing new and is not "omitted".
+        anchors = {"a.py": {line: f"line{line}()" for line in range(2, 20)}}
+        firsts = [dict(issue(start=start, end=start + 1), relevant_code=f"line{start}()\nwrong()")
+                  for start in range(2, 12, 2)]
+        again = dict(issue(start=2, end=3), relevant_code="line2()\nother()")
+        dropped = engine.parse_answer(envelope([*firsts, again]), anchors, explain_dropped=True)["dropped"]
+        self.assertEqual(engine.detail_key(dropped[5]), engine.detail_key(dropped[0]))
+        rows = cli.rejection_rows(dropped)
+        self.assertEqual(len(rows), 5)
+        self.assertNotIn("additional rejections omitted", "\n".join(rows))
+
     def test_explaining_rejections_has_a_bound_of_its_own(self):
         anchors = {"a.py": {2: "first()", 3: "second()", 4: "third()"}}
         variants = [dict(issue(end=4), relevant_code=f"first()\nwrong{n}()\nthird()") for n in range(80)]
