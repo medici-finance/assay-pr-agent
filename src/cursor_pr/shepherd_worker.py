@@ -164,8 +164,10 @@ class Worker:
             job = project, number, comment
             try:
                 record = json.loads(self.path(job).read_text())
-                snap = self.forge.snapshot(number)
-                if snap.head == candidate:
+                if not isinstance(record, dict):
+                    raise ValueError("Invalid shepherd journal")
+                tip = self.forge.last_change_head(number)
+                if self.forge.contains_commit(tip, candidate):
                     if record.get("candidate") == candidate:
                         self.landed(job, record, candidate)
                 else:

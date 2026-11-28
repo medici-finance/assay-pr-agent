@@ -161,11 +161,24 @@ class WorkerTests(unittest.TestCase):
         self.worker.process(self.job)
         self.queue.commands(*self.job[:2], [(33, 27, "/shepherd stop")])
         self.forge.snapshot.return_value = replace(self.snap, head=new)
+        self.forge.last_change_head.return_value = "f"*40
+        self.forge.contains_commit.return_value = True
         self.worker.reconcile_inactive()
+        self.forge.contains_commit.assert_called_once_with("f"*40, new)
         self.assertIn("Adoption ended", self.forge.notice.call_args.args[-1])
         self.assertIn(new, self.record()["commits"])
         self.assertEqual(self.queue.pending_reviews(), [])
         self.assertEqual(self.queue.inactive_pushes(self.project.key), [])
+
+    def test_invalid_inactive_journal_does_not_stop_the_worker(self):
+        self.repo.fetch.return_value = "d"*40
+        self.repo.merge_base_tip.return_value = "c"*40
+        self.repo.push.side_effect = Handoff("connection lost")
+        self.worker.process(self.job)
+        self.queue.commands(*self.job[:2], [(90, 27, "/shepherd stop")])
+        self.worker.path(self.job).write_text("[]")
+        self.worker.reconcile_inactive()
+        self.repo.push.assert_called_once()
 
     def test_invalid_json_type_and_atomic_terminal_reason(self):
         import sqlite3
@@ -201,9 +214,29 @@ class ForgeTests(unittest.TestCase):
         mr["head_pipeline"]["ref"] = "refs/merge-requests/1/merge"
         with self.assertRaisesRegex(Handoff, "merged-results"):
             forge.snapshot(1)
+        mr["state"] = "closed"
+        self.assertEqual(forge.last_change_head(1), head)
+        old = "e"*40
+        rows[f"/repository/merge_base?refs%5B%5D={old}&refs%5B%5D={head}"] = dict(id=old)
+        self.assertTrue(forge.contains_commit(head, old))
         mr.update(source_project_id=99)
         with self.assertRaises(Handoff):
             forge.snapshot(1)
+
+    def test_distinct_failed_pipeline_jobs_keep_their_run_identity(self):
+        project = Project("gitlab", "https://gitlab.example/g/r", "g/r", Path("/tmp"), frozenset({1}))
+        forge = Forge(project, "unused", True, "work/", set())
+        self.addCleanup(forge.client.close)
+        head = "a"*40
+        rows = {"/merge_requests/1": dict(iid=1,state="opened",source_project_id=3,target_project_id=3,
+                sha=head,target_branch="main",source_branch="work/x",head_pipeline=dict(sha=head,id=9,status="failed")),
+                "/repository/branches/main": dict(commit=dict(id="b"*40)), "/merge_requests/1/discussions?per_page=100": [],
+                "/pipelines/9/jobs?scope%5B%5D=failed&per_page=100": [dict(name="tests",id=11,allow_failure=False,
+                    failure_reason="script_failure")]}
+        forge.get = rows.__getitem__
+        initial = forge.gitlab_snapshot(1, {"id":3})
+        rows["/pipelines/9/jobs?scope%5B%5D=failed&per_page=100"][0]["id"] += 1
+        self.assertNotEqual(initial.evidence, forge.gitlab_snapshot(1, {"id":3}).evidence)
 
     def test_github_checks_bind_app_name_and_sha(self):
         project = Project("github", "https://github.com/org/repo", "org/repo", Path("/tmp"), frozenset({1}))

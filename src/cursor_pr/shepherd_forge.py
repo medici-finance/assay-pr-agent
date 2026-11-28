@@ -169,7 +169,8 @@ class Forge:
             jobs = self.get(f'/pipelines/{int(pipeline["id"])}/jobs?scope%5B%5D=failed&per_page=100')
             for job in jobs:
                 if job["allow_failure"] is False:
-                    evidence.append("Failed CI job " + job["name"] + ": " + str(job.get("failure_reason")))
+                    evidence.append(f'Failed CI job {job["name"]} (run {int(job["id"])}): '
+                                    + str(job.get("failure_reason")))
             pending = not evidence
         human = mr.get("detailed_merge_status") == "requested_changes"
         for discussion in self.get(path + "/discussions?per_page=100"):
@@ -181,6 +182,39 @@ class Forge:
                         evidence.append(note["body"][:1200])
         return Snapshot(head, target["commit"]["id"], mr["source_branch"], mr["target_branch"],
                         pending, tuple(sorted(evidence)), human)
+
+    def last_change_head(self, number):
+        """Reconcile an already-admitted push even if the change has since closed."""
+        project = self.visible_project()
+        if self.github:
+            pr = self.get(f"/pulls/{number}")
+            if pr["number"] != number or (pr["base"]["repo"] or {})["full_name"] != self.project.slug:
+                raise Handoff("The change identity could not be verified.")
+            head = pr["head"]["sha"]
+        else:
+            mr = self.get(f"/merge_requests/{number}")
+            if mr["iid"] != number or mr["target_project_id"] != project["id"]:
+                raise Handoff("The change identity could not be verified.")
+            head = mr["sha"]
+        if not valid_sha(head):
+            raise Handoff("The forge returned an invalid source revision.")
+        return head
+
+    def contains_commit(self, head, candidate):
+        if not valid_sha(head) or not valid_sha(candidate):
+            raise Handoff("Cannot compare invalid revisions.")
+        if head == candidate:
+            return True
+        try:
+            if self.github:
+                comparison = self.get(f"/compare/{candidate}...{head}")
+                return comparison["merge_base_commit"]["sha"] == candidate
+            common = self.get(f"/repository/merge_base?refs%5B%5D={candidate}&refs%5B%5D={head}")
+            return common["id"] == candidate
+        except httpx.HTTPStatusError as err:
+            if err.response.status_code == 404:
+                return False
+            raise
 
     def notice(self, number, body):
         # Even a handoff during snapshot reads may be publishable. Recheck the
