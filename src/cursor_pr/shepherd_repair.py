@@ -1,4 +1,4 @@
-"""Propose a small repair against immutable Git blobs; the worker owns publication."""
+"""Propose a small repair against immutable Git blobs for independent worker publication."""
 from dataclasses import dataclass
 from difflib import unified_diff
 import json
@@ -47,7 +47,7 @@ def eligible(path):
                                          "__tests__", "testdata", "fixtures"} for part in path.split("/"))
             and engine.rank(path) == 3
             and Path(path).name.lower() not in {"setup.py", "conftest.py", "noxfile.py", "gulpfile.js",
-                                                "gruntfile.js"})
+                                                "gruntfile.js", "build.rs"})
 
 
 def read_lines(repo, commit, path, deadline):
@@ -141,9 +141,26 @@ def render(edit, sources, cost, usage):
         updated = changed.encode()
     except UnicodeEncodeError:
         return refusal
-    new_lines = [line + "\n" for line in changed.split("\n")[:-1]]
-    patch = "".join(unified_diff(lines, new_lines, fromfile="a/" + path, tofile="b/" + path))
-    return Proposal("proposed", cost, usage, path, updated, patch.encode())
+    # We know the exact replacement position. Re-diffing a file of repeated lines can
+    # turn a one-line correction into thousands of deletions and insertions.
+    first = content.count("\n", 0, start)
+    last = first + before.count("\n")
+    context_start = max(0, first - 3)
+    prefix = lines[context_start:first]
+    suffix = lines[last:last + 3]
+    removed = lines[first:last]
+    inserted = [line + "\n" for line in after.split("\n")[:-1]]
+    context_count = len(prefix) + len(suffix)
+    header = (f"--- a/{path}\n+++ b/{path}\n"
+              f"@@ -{context_start + 1},{len(removed) + context_count} "
+              f"+{context_start + 1},{len(inserted) + context_count} @@\n")
+    patch = header + "".join(sign + line for sign, group in
+                             ((" ", prefix), ("-", removed), ("+", inserted), (" ", suffix))
+                             for line in group)
+    encoded_patch = patch.encode()
+    if len(encoded_patch) > MAX_DIFF:
+        return refusal
+    return Proposal("proposed", cost, usage, path, updated, encoded_patch)
 
 
 def propose(repo, *, base, head, evidence, model, max_input_tokens, reserve):

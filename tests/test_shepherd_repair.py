@@ -65,6 +65,21 @@ class RepairTest(unittest.TestCase):
         self.reserve.assert_called_once_with(200)
         self.invoke.assert_not_called()
 
+    def test_repetitive_source_produces_one_small_hunk(self):
+        lines = ["def f():\n"] + ['    print("long repeating line for test")\n'] * 1080
+        edit = dict(path="value.py", before=lines[0], after="def g():\n")
+        result = repair.render(edit, {"value.py": (lines, [lines[0]])}, 200, None)
+        self.assertEqual("proposed", result.status)
+        self.assertLess(len(result.patch), 512)
+        self.repo.joinpath("value.py").write_text("".join(lines))
+        self.git("apply", "--check", "-", data=result.patch)
+
+    def test_reads_bare_worker_checkout(self):
+        bare = self.repo / "mirror.git"
+        self.git("clone", "--bare", "--quiet", str(self.repo), str(bare))
+        sources, _ = repair.capture(bare, self.base, self.head)
+        self.assertIn("value.py", sources)
+
     def test_wrong_head_does_not_spend(self):
         self.assertEqual("needs-human", self.propose(head=self.base).status)
         self.reserve.assert_not_called()
@@ -86,7 +101,7 @@ class RepairTest(unittest.TestCase):
 
     def test_rejected_paths_never_reach_model(self):
         for path in (".github/workflows/job.py", ".git/config", "test_value.py", "value.lock",
-                     "ci/tasks.py", "setup.py", "value\n.py", "-value.py"):
+                     "ci/tasks.py", "setup.py", "crate/build.rs", "value\n.py", "-value.py"):
             self.assertFalse(repair.eligible(path), path)
 
     def test_symlink_and_binary_and_executable_are_excluded(self):
