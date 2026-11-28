@@ -1,6 +1,8 @@
 import unittest
 from unittest.mock import patch
 
+from tiktoken import get_encoding
+
 from cursor_pr import cli, engine, source
 
 
@@ -8,26 +10,27 @@ TEXTS = ["def total(items):", "sum += item  # 🙂", "日本語のテキスト�
 
 
 def count(name, text):
-    from pr_agent.algo.token_handler import TokenEncoder
-    return len(TokenEncoder.get_token_encoder(name).encode(text, disallowed_special=()))
+    return len(get_encoding(name).encode(text, disallowed_special=()))
 
 
 class EstimateTests(unittest.TestCase):
     def test_the_encoding_follows_the_model(self):
         for model in ("gpt-5-codex", "GPT-4.1-mini", "gpt-4.5-preview", "o3-mini", "o1-preview", "gpt-4o", "o3", "o1"):
             with self.subTest(model=model):
-                self.assertEqual(engine.encodings(model), ("gpt-4o",))
+                self.assertEqual(engine.estimate_models(model), ("gpt-4o",))
         for model in ("gpt-4-turbo", "gpt-3.5-turbo", "gpt-35-turbo"):
             with self.subTest(model=model):
-                self.assertEqual(engine.encodings(model), ("gpt-4",))
-        for model in ("claude-sonnet-4-5", "opus", "cursor-default", "gemini-2.5-pro", "pro4-x", "", None):
+                self.assertEqual(engine.estimate_models(model), ("gpt-4",))
+        for model in ("claude-sonnet-4-5", "opus", "cursor-default", "gemini-2.5-pro", "gpt2",
+                      "not-gpt-4-turbo", "", None):
             with self.subTest(model=model):
-                self.assertEqual(engine.encodings(model), ("gpt-4", "gpt-4o"))
+                self.assertEqual(engine.estimate_models(model), ("gpt-4", "gpt-4o"))
 
     def test_the_count_is_the_larger_where_no_encoding_is_known(self):
-        self.assertTrue(any(count("gpt-4", text) != count("gpt-4o", text) for text in TEXTS))
+        self.assertGreater(engine.tokens("Initialize both encoders through PR-Agent"), 0)
+        self.assertTrue(any(count("cl100k_base", text) != count("o200k_base", text) for text in TEXTS))
         for text in TEXTS:
-            gpt4, gpt4o = count("gpt-4", text), count("gpt-4o", text)
+            gpt4, gpt4o = count("cl100k_base", text), count("o200k_base", text)
             self.assertEqual((engine.tokens(text, None), engine.tokens(text, "claude-sonnet-4-5")), (max(gpt4, gpt4o),) * 2)
             self.assertEqual((engine.tokens(text, "gpt-4-turbo"), engine.tokens(text, "gpt-5")), (gpt4, gpt4o))
 
