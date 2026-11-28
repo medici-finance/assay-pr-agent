@@ -343,7 +343,8 @@ curl --fail-with-body -X PUT -H 'Content-Type: application/json' \
 ```
 
 On HTTP 409, read the latest settings, reconcile the edits and submit the
-next revision. If GET returns `"settings": null`, the ConfigMap contains a
+next revision. After restoring an older ConfigMap, use the current resourceVersion
+and jump directly to a revision above both runtime checkpoints. If GET returns `"settings": null`, the ConfigMap contains a
 missing or invalid settings document. Supply its returned resourceVersion and
 a complete, valid document whose revision exceeds the last revision accepted
 by either runtime. Setup listens on loopback and accepts JSON writes only through

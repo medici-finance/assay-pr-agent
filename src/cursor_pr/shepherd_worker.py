@@ -22,7 +22,7 @@ from .shepherd_forge import Forge, Handoff
 from .shepherd_git import Workspace
 from .shepherd_queue import ShepherdQueue
 from .shepherd_repair import propose
-from .shepherd_settings import SettingsUnavailable, ensure_current, read_settings
+from .shepherd_settings import SettingsUnavailable, ensure_current, locked_settings, read_settings
 
 
 log = logging.getLogger(__name__)
@@ -146,14 +146,17 @@ class Worker:
                 prepared = dict(record, candidate=commit, kind=kind, **update)
                 self.save(job, prepared)
                 try:
-                    ensure_current(self.settings)
+                    with locked_settings() as current:
+                        if current != self.settings:
+                            raise SettingsUnavailable("Shepherd settings changed before push admission")
+                        admitted = self.queue.admit_push(job, snap.head, commit)
                 except SettingsUnavailable:
                     # Nothing has been admitted. Restore the earlier journal so a later
                     # authorized attempt can proceed. Its inference debit stays in the ledger.
                     self.save(job, record)
                     raise
                 record = prepared
-                if not self.queue.admit_push(job, snap.head, commit):
+                if not admitted:
                     raise Handoff("The push was canceled or already admitted.")
                 # Admission is the final authorization boundary. Once admitted, finish the push
                 # so a subsequent revision cannot strand an unattempted candidate in the journal.
@@ -171,7 +174,8 @@ class Worker:
         kind = record["kind"]
         undo = "git revert " + ("-m 1 " if kind == "merge" else "") + commit
         self.queue.request_review(job, commit)
-        disposition = "Independent review requested." if self.queue.requester(job) is not None else "Adoption ended."
+        disposition = ("Readiness requires an independent review of this commit."
+                       if self.queue.requester(job) is not None else "Adoption ended.")
         self.notify(job, f"Pushed {kind} commit `{commit}`. {disposition} Undo with `{undo}`.")
         record.update(expected=commit, undo=undo)
         record["commits"].append(commit)

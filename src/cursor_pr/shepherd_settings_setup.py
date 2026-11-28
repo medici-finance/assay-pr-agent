@@ -68,8 +68,8 @@ class Store:
         current = self.get()
         if body["resourceVersion"] != current["resourceVersion"]:
             raise Conflict
-        if current["settings"] is not None and proposed.revision != current["settings"]["revision"] + 1:
-            raise ValueError("Increase the settings revision by one")
+        if current["settings"] is not None and proposed.revision <= current["settings"]["revision"]:
+            raise ValueError("Supply a strictly higher settings revision")
         # Include the GET precondition in the write. A second operator may have saved since get().
         saved = self.request("PATCH", json={"metadata": {"resourceVersion": current["resourceVersion"]},
                              "data": {KEY: encoded}, "binaryData": {KEY: None}})

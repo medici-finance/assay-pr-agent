@@ -1,3 +1,4 @@
+import fcntl
 import json
 import os
 from dataclasses import replace
@@ -135,6 +136,13 @@ class WorkerTests(unittest.TestCase):
         self.repo.merge_base_tip.return_value = candidate = "c"*40
         admit = self.queue.admit_push
         def reload(*args):
+            # A second process cannot accept a different revision during this admission.
+            directory = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(directory)
             granted = admit(*args)
             settings.write_text(json.dumps(original | {"revision": 2, "enabled": False}))
             return granted
@@ -142,6 +150,8 @@ class WorkerTests(unittest.TestCase):
              patch.object(self.queue, "admit_push", side_effect=reload):
             self.worker.run_job(self.job)
         self.repo.push.assert_called_once_with(self.snap, candidate)
+        self.assertIn("Readiness requires an independent review", self.forge.notice.call_args.args[-1])
+        self.assertNotIn("Independent review requested", self.forge.notice.call_args.args[-1])
         self.assertNotIn("candidate", self.record())
         self.assertEqual(self.record()["commits"], [candidate])
 

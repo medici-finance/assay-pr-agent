@@ -136,6 +136,27 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(payload["metadata"], {"resourceVersion": "7"})
         self.assertEqual(list(payload["data"]), [KEY])
 
+    def test_resource_version_guarded_forward_jump_recovers_a_restored_configmap(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, self.cluster):
+            projection = Path(tmp) / "settings.json"
+            store = Store()
+            resource = {"metadata": {"resourceVersion": "27"}, "data": {KEY: json.dumps(self.seed)}}
+            store.request = Mock(return_value=resource)
+            with patch.dict(os.environ, SHEPHERD_STATE_DIR=tmp, SHEPHERD_SETTINGS_FILE=str(projection)):
+                projection.write_text(json.dumps(self.seed | {"revision": 81}))
+                self.assertEqual(read_settings().revision, 81)
+                projection.write_text(resource["data"][KEY])
+                with self.assertRaises(SettingsUnavailable):
+                    read_settings()
+                forward = {"resourceVersion": "27", "settings": self.seed | {"revision": 82}}
+                with self.assertRaises(Conflict):
+                    store.put(forward | {"resourceVersion": "26"})
+                store.put(forward)
+                saved = store.request.call_args.kwargs["json"]
+                self.assertEqual(saved["metadata"], {"resourceVersion": "27"})
+                projection.write_text(saved["data"][KEY])
+                self.assertEqual(read_settings().revision, 82)
+
     def test_setup_uses_injected_ipv4_or_ipv6_api_endpoint_without_dns(self):
         for address, expected in [("10.96.0.1", "10.96.0.1"), ("fd00::1", "[fd00::1]")]:
             with patch.dict(os.environ, self.cluster | {"KUBERNETES_SERVICE_HOST": address,
