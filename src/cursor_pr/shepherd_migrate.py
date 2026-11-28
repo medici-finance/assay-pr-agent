@@ -7,6 +7,8 @@ from pathlib import Path
 import shutil
 import sqlite3
 
+from .shepherd_journal import journal_name, parse_journal
+
 
 def export(source: Path, destination: Path):
     source = source.resolve(strict=True)
@@ -36,7 +38,7 @@ def export(source: Path, destination: Path):
         projects = {}
         copied = 0
         for project, number, comment, status, attempts, tokens, outstanding in runs:
-            name = hashlib.sha256(json.dumps([project, number, comment]).encode()).hexdigest() + ".json"
+            name = journal_name((project, number, comment))
             journal = source / name
             if journal not in remaining:
                 if outstanding or attempts or tokens:
@@ -46,8 +48,7 @@ def export(source: Path, destination: Path):
             if journal.is_symlink() or not journal.is_file():
                 raise ValueError(f"Expected a regular journal {name}")
             raw = journal.read_bytes()
-            if not isinstance(json.loads(raw), dict):
-                raise ValueError(f"Invalid journal {name}")
+            parse_journal(raw)
             project_dir = hashlib.sha256(project.encode()).hexdigest()
             directory = workers / project_dir
             directory.mkdir(mode=0o700, exist_ok=True)

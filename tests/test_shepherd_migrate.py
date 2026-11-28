@@ -39,6 +39,14 @@ class MigrationTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             export(self.source, self.dest)
 
+    def test_reject_journal_that_the_runtime_cannot_resume(self):
+        for invalid in ("abc123", {"head": "abc123"}):
+            with self.subTest(invalid=invalid):
+                self.journal.write_text(json.dumps({"commits": invalid}))
+                with self.assertRaisesRegex(ValueError, "Invalid shepherd journal"):
+                    export(self.source, self.dest)
+                self.assertFalse(self.dest.exists())
+
     def test_missing_charged_journal_and_unattributed_file_abort_without_editing_source(self):
         extra = self.source / "unowned.json"
         extra.write_text("{}")

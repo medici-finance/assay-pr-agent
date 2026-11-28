@@ -20,6 +20,7 @@ from .credentials import private_directory, durable_private_file, validate_token
 from .setup import max_input_tokens, state_dir
 from .shepherd_forge import Forge, Handoff
 from .shepherd_git import Workspace
+from .shepherd_journal import journal_name, parse_journal
 from .shepherd_client import NotGranted, RemoteQueue, Unavailable
 from .shepherd_repair import MAX_DIFF, propose
 from .shepherd_settings import SettingsUnavailable, ensure_current, locked_settings, read_settings
@@ -49,13 +50,10 @@ class Worker:
         durable_private_file(self.path(job), json.dumps(record))
 
     def read_journal(self, job):
-        record = json.loads(self.path(job).read_text())
-        if not isinstance(record, dict) or ("commits" in record and not isinstance(record["commits"], list)):
-            raise ValueError("Invalid shepherd journal")
-        return record
+        return parse_journal(self.path(job).read_bytes())
 
     def path(self, job):
-        return self.directory / (hashlib.sha256(json.dumps(job).encode()).hexdigest() + ".json")
+        return self.directory / journal_name(job)
 
     def check(self, job, snapshot):
         if not self.authorized(job):
