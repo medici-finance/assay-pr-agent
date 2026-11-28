@@ -30,6 +30,8 @@ MAX_FINDINGS = DEFAULT_MAX_FINDINGS
 EVIDENCE_WORK_LIMIT = 250_000
 DROPPED_PATH_CHARS = 32_768
 REJECTION_DETAILS = 5
+# Rejections a diagnostic may try to explain, so that many near-copies cannot make the work unbounded.
+EXPLAIN_ATTEMPTS = 50
 OVER_LIMIT = "over the finding limit"
 LINE_ENDING = re.compile(r"\r\n?|\n")
 LF_LINE_ENDING = re.compile(r"\r?\n")
@@ -498,8 +500,10 @@ def answer_findings(answer, anchors, *, explain_dropped=False):
         evidence_budget = EvidenceBudget()
         remaining = REJECTION_DETAILS if explain_dropped else 0
         # A finding the model repeats as separate entries is one rejection: it is explained once,
-        # and its copies spend none of the detail budget a different rejection may need.
-        explained = {}
+        # and its copies spend none of the detail budget a different rejection may need. The budget
+        # counts distinct details, as the comment shows them; the work of explaining has its own bound.
+        explained, shown = {}, set()
+        attempts = EXPLAIN_ATTEMPTS if explain_dropped else 0
         for node in issues.value:
             if node not in entries:
                 try:
@@ -513,9 +517,13 @@ def answer_findings(answer, anchors, *, explain_dropped=False):
                     key = rejection_key(item, dropped)
                     if key in explained:
                         dropped = explained[key]
-                    elif remaining:
+                    elif remaining and attempts:
+                        attempts -= 1
                         dropped = explained[key] = explain_rejection(item, anchors, dropped)
-                        remaining -= 1
+                        detail = json.dumps(dropped, sort_keys=True)
+                        if detail not in shown:
+                            shown.add(detail)
+                            remaining -= 1
                 entries[node] = valid, dropped
             yield entries[node]
     except RecursionError:

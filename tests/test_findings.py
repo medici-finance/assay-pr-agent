@@ -159,6 +159,23 @@ class ParseAnswerTests(unittest.TestCase):
         self.assertTrue(all(record["unmatched_quote_row"] == 2 for record in dropped[:5]))
         self.assertEqual((dropped[5]["line"], dropped[5]["unmatched_quote_row"]), (3, 2))
 
+    def test_rejections_with_the_same_detail_spend_one_slot(self):
+        # Five quotes wrong in different text on the same row give one shown detail; the sixth
+        # rejection elsewhere still gets its own.
+        anchors = {"a.py": {2: "first()", 3: "second()", 4: "third()"}}
+        variants = [dict(issue(end=4), relevant_code=f"first()\nwrong{n}()\nthird()") for n in range(5)]
+        other = dict(issue(start=3, end=4), relevant_code="second()\nother()")
+        dropped = engine.parse_answer(envelope([*variants, other]), anchors, explain_dropped=True)["dropped"]
+        self.assertEqual((dropped[5]["line"], dropped[5]["unmatched_quote_row"]), (3, 2))
+        self.assertEqual(len(cli.rejection_rows(dropped)), 2)
+
+    def test_explaining_rejections_has_a_bound_of_its_own(self):
+        anchors = {"a.py": {2: "first()", 3: "second()", 4: "third()"}}
+        variants = [dict(issue(end=4), relevant_code=f"first()\nwrong{n}()\nthird()") for n in range(80)]
+        with patch.object(engine, "explain_rejection", wraps=engine.explain_rejection) as explain:
+            engine.parse_answer(envelope(variants), anchors, explain_dropped=True)
+        self.assertEqual(explain.call_count, engine.EXPLAIN_ATTEMPTS)
+
     def test_the_repeat_key_holds_only_what_the_explanation_reads(self):
         big = "x" * 9_000
         located = {"path": "", "line": 2, "reason": "cited line outside the reviewed patch"}
