@@ -118,6 +118,15 @@ class ParseAnswerTests(unittest.TestCase):
                 raw = envelope([dict(issue(), relevant_code=quote)])
                 self.assertEqual(engine.parse_answer(raw, anchors, explain_dropped=True)["dropped"][0]["unmatched_quote_row"], row)
 
+    def test_a_blank_row_inside_the_quote_is_reported_as_the_unmatched_row(self):
+        anchors = {"a.py": {2: "a()", 3: "b()"}}
+        for quote, row in (("a()\n\nb()", 2), ("\na()\n \nb()\n\n", 3), ("a()\n\t\n...\nb()", 2)):
+            with self.subTest(quote=quote):
+                raw = envelope([dict(issue(end=3), relevant_code=quote)])
+                dropped = engine.parse_answer(raw, anchors, explain_dropped=True)["dropped"][0]
+                self.assertEqual((dropped["reason"], dropped.get("unmatched_quote_row")),
+                                 ("quoted code does not match the cited lines", row))
+
     def test_a_hunk_marker_in_the_quote_does_not_count_as_the_unmatched_row(self):
         anchors = {"a.py": {2: "first()", 3: "second()", 4: "third()"}}
         raw = envelope([dict(issue(end=4), relevant_code="__new hunk__\nfirst()\nsecond()\nwrong()")])

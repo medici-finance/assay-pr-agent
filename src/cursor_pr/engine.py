@@ -837,8 +837,16 @@ def explain_rejection(issue, anchors, dropped):
             offset = opening + 1
             quote = content
     # Keep the snippet's row numbers even when its elisions and hunk markers are skipped.
-    numbered = [(number, part) for number, line in enumerate(LINE_ENDING.split(quote), 1 + offset)
-                for part in checkable(line) if part is not ELIDED]
+    numbered = []
+    for number, line in enumerate(LINE_ENDING.split(quote), 1 + offset):
+        row = checkable(line)
+        if not row and numbered and not line.strip(" \t"):
+            # The validator keeps a blank row once the quote has started, so it must match a cited line.
+            row = [(line, None, line)]
+        numbered.extend((number, part) for part in row)
+    while numbered and numbered[-1][1] is not ELIDED and not numbered[-1][1][0].strip(" \t"):
+        numbered.pop()
+    numbered = [(number, part) for number, part in numbered if part is not ELIDED]
     parts = [part for _, part in numbered]
     kept = quoted_prefix(parts, cited)
     if kept == len(parts):
