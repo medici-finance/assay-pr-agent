@@ -66,6 +66,40 @@ class ShepherdIntakeTests(unittest.TestCase):
         self.assertFalse(self.queue.finish(self.job, "ready"))
         self.assertIsNone(self.jobs.next())
 
+    def test_projection_consumes_disabled_requests_and_preserves_public_review(self):
+        self.jobs.shepherd = self.queue
+        path = self.path / "settings.json"
+        value = {"schema": 1, "revision": 1, "enabled": False}
+        path.write_text(json.dumps(value))
+        with patch.dict(os.environ, SHEPHERD_SETTINGS_FILE=str(path)), patch("cursor_pr.poll.run_review", return_value="reviewed") as runner:
+            self.poll([self.note(90, "/review"), self.note(91, "/shepherd")])
+            runner.assert_called_once()
+            self.assertEqual(self.queue.active(), [])
+            path.write_text(json.dumps(value | {"revision": 2, "enabled": True, "max_input_tokens": 17}))
+            self.poll([self.note(91, "/shepherd"), self.note(92, "/shepherd")])
+            job = (self.project.key, 7, 92)
+            self.assertEqual(self.queue.active(), [job])
+            self.queue.request_review(job, self.head)
+            runner.return_value = {"state": "reviewed", "head": self.head, "findings": []}
+            self.poll([])
+            self.assertEqual(runner.call_args.kwargs["private_budget"], 17)
+            path.write_text(json.dumps(value | {"revision": 3, "enabled": True, "requester_ids": []}))
+            self.poll([])
+            self.assertEqual(self.queue.active(), [])
+            self.assertEqual(self.queue.usage(job), (0, 17))
+
+    def test_invalid_projection_preserves_public_review_and_honors_stop(self):
+        self.jobs.shepherd = self.queue
+        self.poll([self.note(91, "/shepherd")])
+        self.queue.request_review(self.job, self.head)
+        with patch.dict(os.environ, SHEPHERD_SETTINGS_FILE=str(self.path / "missing.json")), \
+             patch("cursor_pr.poll.run_review", return_value="reviewed") as runner:
+            self.poll([self.note(92, "/review"), self.note(93, "/shepherd stop")])
+        runner.assert_called_once()
+        self.assertNotIn("private_head", runner.call_args.kwargs)
+        self.assertEqual(self.queue.active(), [])
+        self.assertEqual(self.queue.usage(self.job), (0, 0))
+
     def test_gitlab_visibility_and_failed_lookup_defer_start(self):
         self.project = project_from(dict(provider="gitlab", url="https://gitlab.com/acme/demo",
                                          requester_ids=[42], checkout=str(self.path)))

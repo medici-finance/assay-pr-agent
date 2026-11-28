@@ -1,4 +1,5 @@
 import json
+import os
 from dataclasses import replace
 from pathlib import Path
 import subprocess
@@ -82,6 +83,23 @@ class WorkerTests(unittest.TestCase):
         self.reviewed(new)
         self.worker.process(self.job)
         self.assertEqual(self.record()["state"], "ready")
+
+    def test_projection_change_while_checking_head_defers_push_and_preserves_budget(self):
+        policy = self.root / "settings.json"
+        original = {"schema": 1, "revision": 1, "enabled": True}
+        policy.write_text(json.dumps(original))
+        self.repo.fetch.return_value = "d"*40
+        self.repo.merge_base_tip.return_value = "c"*40
+        def snapshot(*args):
+            if self.forge.snapshot.call_count == 2:
+                policy.write_text(json.dumps(original | {"revision": 2, "enabled": False}))
+            return self.snap
+        self.forge.snapshot.side_effect = snapshot
+        with patch.dict(os.environ, SHEPHERD_SETTINGS_FILE=str(policy)):
+            self.worker.run_job(self.job)
+        self.repo.push.assert_not_called()
+        self.assertEqual(self.queue.active(), [self.job])
+        self.assertEqual(self.queue.usage(self.job), (0, 0))
 
     def test_moved_head_and_uncertain_prior_push(self):
         self.worker.process(self.job)

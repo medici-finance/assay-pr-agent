@@ -59,6 +59,7 @@ class IsolationTests(unittest.TestCase):
             for container in pod["containers"]:
                 self.assertTrue(container["securityContext"]["readOnlyRootFilesystem"])
                 self.assertFalse(container["securityContext"]["allowPrivilegeEscalation"])
+        self.assertEqual(self.objects["Deployment", "pr-agent-setup"]["spec"]["replicas"], 1)
         setup = self.pod("setup")
         self.assertFalse(setup.get("volumes"))
         self.assertFalse(self.container("setup", "setup").get("envFrom"))

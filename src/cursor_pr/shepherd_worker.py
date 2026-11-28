@@ -22,6 +22,7 @@ from .shepherd_forge import Forge, Handoff
 from .shepherd_git import Workspace
 from .shepherd_queue import ShepherdQueue
 from .shepherd_repair import propose
+from .shepherd_settings import SettingsUnavailable, ensure_current, read_settings
 
 
 log = logging.getLogger(__name__)
@@ -37,9 +38,12 @@ class Worker:
         self.total = total
         self.attempts = attempts
         self.paths = paths
+        self.settings = None
 
     def authorized(self, job):
-        return self.queue.requester(job) in self.forge.project.requesters
+        actor = self.queue.requester(job)
+        ensure_current(self.settings)
+        return actor in self.forge.project.requesters and (self.settings is None or self.settings.permits(actor))
 
     def save(self, job, record):
         path = self.path(job)
@@ -56,6 +60,9 @@ class Worker:
             raise Handoff("The change or its evidence moved during this operation.")
 
     def process(self, job):
+        self.settings = read_settings()
+        limits = self.budget, self.total, self.attempts
+        budget, total, attempts = self.settings.limits(*limits) if self.settings else limits
         path = self.path(job)
         record = json.loads(path.read_text()) if path.exists() else {"started": time.time(), "commits": []}
         if not isinstance(record, dict):
@@ -120,10 +127,13 @@ class Worker:
                     feedback_keys.extend(hashlib.sha256(key.encode()).hexdigest() for key in snap.ci_identities)
                     if set(record.get("repaired_feedback", [])).intersection(feedback_keys):
                         raise Handoff("Remaining feedback matches a previous repair. A maintainer must check the unresolved cause.")
+                    def reserve(tokens):
+                        return self.authorized(job) and self.queue.reserve(
+                            job, tokens, token_limit=total, attempt_limit=attempts)
+
                     result = propose(Path(directory), base=common, head=snap.head, evidence=blob,
-                                     model=os.getenv("REVIEW_MODEL"), max_input_tokens=self.budget, allowed_paths=self.paths,
-                                     reserve=lambda n: self.queue.reserve(job, n, token_limit=self.total,
-                                                                          attempt_limit=self.attempts))
+                                     model=os.getenv("REVIEW_MODEL"), max_input_tokens=budget, allowed_paths=self.paths,
+                                     reserve=reserve)
                     if result.status != "proposed":
                         reason = {"over-budget": "The attempt or token budget is exhausted.",
                                   "needs-human": "The findings require a maintainer's edit.",
@@ -133,10 +143,12 @@ class Worker:
                     kind = "repair"
                     record["repaired_feedback"] = feedback_keys
                 self.check(job, snap)
+                ensure_current(self.settings)
                 record.update(candidate=commit, kind=kind)
                 self.save(job, record)
                 if not self.queue.admit_push(job, snap.head, commit):
                     raise Handoff("The push was canceled or already admitted.")
+                ensure_current(self.settings)
                 try:
                     repo.push(snap, commit)
                 except (Handoff, OSError, subprocess.TimeoutExpired):
@@ -151,7 +163,7 @@ class Worker:
         kind = record["kind"]
         undo = "git revert " + ("-m 1 " if kind == "merge" else "") + commit
         self.queue.request_review(job, commit)
-        disposition = "Independent review requested." if self.authorized(job) else "Adoption ended."
+        disposition = "Independent review requested." if self.queue.requester(job) is not None else "Adoption ended."
         self.notify(job, f"Pushed {kind} commit `{commit}`. {disposition} Undo with `{undo}`.")
         record.update(expected=commit, undo=undo)
         record["commits"].append(commit)
@@ -201,6 +213,8 @@ class Worker:
     def run_job(self, job):
         try:
             self.process(job)
+        except SettingsUnavailable as err:
+            log.warning("Deferring shepherd job %s %s: %s", *job[:2], err)
         except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError, OSError, subprocess.TimeoutExpired) as err:
             log.warning("Shepherd handoff for %s %s (%s)", *job[:2], type(err).__name__)
             try:

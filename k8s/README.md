@@ -147,9 +147,9 @@ Before starting the isolated reviewer:
    and model spend.
 4. Reconcile the isolated profile through Flux or apply its rendered manifests.
    Confirm that sync populates the managed checkout and one reviewer polls
-   the expected project. The setup and shepherd Deployments initially have zero
-   replicas. Leave the shepherd off until the handoff API, private ledger
-   cutover and shared settings are available. Check the ledger and journal
+   the expected project. The setup Deployment serves the projected settings. The
+   shepherd starts at zero replicas until the handoff API and private ledger
+   cutover are available. Check the ledger and journal
    subdirectories remain owned by UID 10001 with mode 0700 across a pod
    recreation. The pods request OnRootMismatch group handling. Some CSI
    drivers manage mount groups themselves. Keep the old workloads stopped
@@ -163,3 +163,47 @@ translation. Scope that rule to the API endpoint for your cluster and CNI.
 Operators can inspect the setup binding after applying the profile with
 `kubectl auth can-i patch configmap/pr-agent-shepherd-settings -n pr-agent-isolated --as=system:serviceaccount:pr-agent-isolated:pr-agent-setup`.
 The corresponding Deployment patch and Secret reads should each return `no`.
+
+
+### Change the operating limits
+
+An operator with port-forward access to the setup Pod can read and replace its
+settings. Run the following tunnel in a separate terminal.
+
+```sh
+kubectl -n pr-agent-isolated port-forward deployment/pr-agent-setup 8765:8765
+```
+
+For example, lower the cumulative input budget to 12,000 tokens. The read
+returns the settings and the Kubernetes resource version used for the save.
+
+```sh
+curl -fsS http://127.0.0.1:8765/settings > current.json
+jq '.settings.revision += 1 | .settings.max_total_tokens = 12000' current.json > next.json
+curl --fail-with-body -X PUT -H 'Content-Type: application/json' \
+  --data-binary @next.json http://127.0.0.1:8765/settings
+```
+
+On HTTP 409, read the latest settings, reconcile the edits and submit the
+next revision. Setup listens on loopback and accepts JSON writes only through
+the operator port-forward. The namespace Role limits the Kubernetes PATCH to
+the seeded ConfigMap. The revision is a positive increasing integer. Schema
+1 requires `enabled` and accepts optional `max_input_tokens` (per model
+invocation), `max_total_tokens` (per adoption), `max_attempts` (one to five)
+and `requester_ids` (numeric IDs allowed to start a shepherd job). The
+requester list intersects each project's bootstrap list. Each effective cap
+is the smaller of the bootstrap and projected value. Removing an optional
+field restores its bootstrap value. Changing the limits preserves existing
+debits in the adoption ledger.
+
+Kubernetes delivers projected updates asynchronously. The reviewer reopens
+the file before private review and the worker checks it at job, reservation
+and branch admission boundaries. A malformed, missing, or regressed projection
+pauses new private model work and pushes. The same running process also
+rejects a changed document that reuses a revision. Routine review continues,
+and authorized stop commands still apply. Disabling shepherding or removing
+its requester's access ends active adoptions on the next reviewer cycle.
+An operation already admitted can finish. To drain during a cutover, disable
+shepherding, wait for both projected files to show the new revision and check
+for outstanding admissions before stopping processes. File-based installations
+without `SHEPHERD_SETTINGS_FILE` retain their existing setup flow.
