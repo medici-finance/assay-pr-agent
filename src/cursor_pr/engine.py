@@ -510,7 +510,7 @@ def answer_findings(answer, anchors, *, explain_dropped=False):
                     item = answer_finding(fields, loader, scalars)
                 valid, dropped = finding(item, anchors, normalized=True, evidence_budget=evidence_budget)
                 if dropped and explain_dropped:
-                    key = json.dumps([dropped, item], sort_keys=True, default=repr)
+                    key = rejection_key(item, dropped)
                     if key in explained:
                         dropped = explained[key]
                     elif remaining:
@@ -818,6 +818,19 @@ def quoted_prefix(parts, cited):
         if not any(numbered_match(part, line_no, line) or text == line.lstrip(" \t") for line_no, line in remaining):
             return index
     return len(parts)
+
+
+def rejection_key(issue, dropped):
+    """What explain_rejection reads, and nothing else: copies that differ only in prose share a key.
+
+    Nothing is serialized, and a quote the explanation would not read is left out of the key.
+    """
+    fields = issue if isinstance(issue, dict) else {}
+    end = fields.get("end_line")
+    quote = fields.get("relevant_code")
+    if dropped["reason"] != "quoted code does not match the cited lines" or not isinstance(quote, str) or len(quote) > 8_000:
+        quote = None
+    return (dropped["path"], dropped["line"], dropped["reason"], end if type(end) is int else None, quote)
 
 
 def explain_rejection(issue, anchors, dropped):

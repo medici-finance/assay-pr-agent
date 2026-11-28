@@ -150,6 +150,27 @@ class ParseAnswerTests(unittest.TestCase):
         self.assertEqual(len(rows), 2)
         self.assertNotIn("additional rejections omitted", "\n".join(rows))
 
+    def test_copies_that_differ_only_in_prose_share_one_explanation(self):
+        anchors = {"a.py": {2: "first()", 3: "second()", 4: "third()"}}
+        copies = [dict(issue(end=4, header=f"Title {n}", body=f"Body {n}"), relevant_code="first()\nwrong()\nthird()")
+                  for n in range(5)]
+        other = dict(issue(start=3, end=4), relevant_code="second()\nother()")
+        dropped = engine.parse_answer(envelope([*copies, other]), anchors, explain_dropped=True)["dropped"]
+        self.assertTrue(all(record["unmatched_quote_row"] == 2 for record in dropped[:5]))
+        self.assertEqual((dropped[5]["line"], dropped[5]["unmatched_quote_row"]), (3, 2))
+
+    def test_the_repeat_key_holds_only_what_the_explanation_reads(self):
+        big = "x" * 9_000
+        located = {"path": "", "line": 2, "reason": "cited line outside the reviewed patch"}
+        quoted = {"path": "a.py", "line": 2, "reason": "quoted code does not match the cited lines"}
+        finding = dict(issue(end=4, header="any", body="any prose"), relevant_code=big)
+        # A location rejection never reads the quote, and an oversized quote is never read either.
+        self.assertEqual(engine.rejection_key(finding, located), ("", 2, located["reason"], 4, None))
+        self.assertEqual(engine.rejection_key(finding, quoted), ("a.py", 2, quoted["reason"], 4, None))
+        small = dict(finding, relevant_code="first()")
+        self.assertEqual(engine.rejection_key(small, quoted)[-1], "first()")
+        self.assertEqual(engine.rejection_key(None, located), ("", 2, located["reason"], None, None))
+
     def test_a_fenced_quote_counts_its_rows_from_the_opening_fence(self):
         anchors = {"a.py": {2: "first()", 3: "second()", 4: "third()"}}
         raw = envelope([dict(issue(end=4), relevant_code="```python\nfirst()\nwrong()\nthird()\n```")])
