@@ -169,6 +169,23 @@ class ParseAnswerTests(unittest.TestCase):
         self.assertEqual((dropped[5]["line"], dropped[5]["unmatched_quote_row"]), (3, 2))
         self.assertEqual(len(cli.rejection_rows(dropped)), 2)
 
+    def test_marker_hints_on_different_rows_are_one_shown_detail(self):
+        # Each quote has a copied marker on a different row, so each has its own unmatched row; the
+        # hint replaces that number in the comment, so they are one detail and spend one slot.
+        lines = ["one()", "two()", "three()", "four()", "five()"]
+        anchors = {"a.py": dict(enumerate(lines, 2)), "b.py": {7: "alpha()", 8: "beta()"}}
+        variants = [dict(issue(end=6), relevant_code="\n".join(("+" + line) if row == n else line
+                                                               for row, line in enumerate(lines)))
+                    for n in range(5)]
+        other = dict(issue(path="b.py", start=7, end=8), relevant_code="alpha()\ngamma()")
+        dropped = engine.parse_answer(envelope([*variants, other]), anchors, explain_dropped=True)["dropped"]
+        self.assertTrue(all(record["diff_markers"] for record in dropped[:5]))
+        self.assertEqual(len({record["unmatched_quote_row"] for record in dropped[:5]}), 5)
+        self.assertEqual((dropped[5]["path"], dropped[5]["unmatched_quote_row"]), ("b.py", 2))
+        rows = cli.rejection_rows(dropped)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(sum("Removing copied diff markers" in row for row in rows), 1)
+
     def test_explaining_rejections_has_a_bound_of_its_own(self):
         anchors = {"a.py": {2: "first()", 3: "second()", 4: "third()"}}
         variants = [dict(issue(end=4), relevant_code=f"first()\nwrong{n}()\nthird()") for n in range(80)]

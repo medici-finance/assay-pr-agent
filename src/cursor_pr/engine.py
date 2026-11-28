@@ -520,7 +520,7 @@ def answer_findings(answer, anchors, *, explain_dropped=False):
                     elif remaining and attempts:
                         attempts -= 1
                         dropped = explained[key] = explain_rejection(item, anchors, dropped)
-                        detail = json.dumps(dropped, sort_keys=True)
+                        detail = detail_key(dropped)
                         if detail not in shown:
                             shown.add(detail)
                             remaining -= 1
@@ -826,6 +826,13 @@ def quoted_prefix(parts, cited):
         if not any(numbered_match(part, line_no, line) or text == line.lstrip(" \t") for line_no, line in remaining):
             return index
     return len(parts)
+
+
+def detail_key(record):
+    """What a rejection's row in the diagnostic shows. The hint replaces the row number when both are known."""
+    hint = bool(record.get("diff_markers"))
+    return (record["path"], record["line"], record.get("end_line", record["line"]), record["reason"], hint,
+            None if hint else record.get("unmatched_quote_row"))
 
 
 def rejection_key(issue, dropped):
