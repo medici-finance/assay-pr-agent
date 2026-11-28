@@ -1,6 +1,5 @@
 """Propose a small repair against immutable Git blobs for independent worker publication."""
 from dataclasses import dataclass
-from difflib import unified_diff
 import json
 from pathlib import Path
 import re
@@ -92,16 +91,26 @@ def capture(repo, base, head):
         new = read_lines(repo, head, path, deadline)
         if old is None or not new:
             continue
-        patch = list(unified_diff(old, new, fromfile="a/" + path, tofile="b/" + path))
-        if not patch:
+        # Diff the bounded Git objects with Git's line matcher. Python's unified_diff
+        # can emit an entire run of identical unchanged lines as replacements.
+        raw_patch = command_prefix(["git", "--no-replace-objects", "--literal-pathspecs", "-C", str(repo),
+                                    "diff", "--no-ext-diff", "--no-textconv", "--text", "--no-color",
+                                    "--no-renames", "--unified=3", base, head, "--", path],
+                                   MAX_DIFF + 1, timeout=max(0, deadline - time.monotonic()))
+        if raw_patch is None or len(raw_patch) > MAX_DIFF:
+            return None
+        marker = raw_patch.find(b"\n@@ ")
+        if marker == -1:
             continue
-        patches[path] = "".join(patch)
-        diff_bytes += len(patches[path].encode())
+        patch = raw_patch[marker + 1:]
+        diff_bytes += len(patch)
         if diff_bytes > MAX_DIFF:
             return None
+        patches[path] = patch.decode("utf-8", "replace")
         # Only the head rows rendered together in one hunk are eligible preimages.
         hunks = []
-        for line in patch[2:]:
+        for row in patches[path].split("\n")[:-1]:
+            line = row + "\n"
             if line.startswith("@@"):
                 hunks.append([])
             elif line[0] in " +":

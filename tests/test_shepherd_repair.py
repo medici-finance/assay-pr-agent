@@ -74,6 +74,18 @@ class RepairTest(unittest.TestCase):
         self.repo.joinpath("value.py").write_text("".join(lines))
         self.git("apply", "--check", "-", data=result.patch)
 
+    def test_repetitive_source_fits_the_input_diff_limit(self):
+        path = self.repo / "value.py"
+        repeated = '    print("long repeating line for test")\n' * 1080
+        path.write_text("def f():\n" + repeated)
+        self.git("commit", "-qam", "long base")
+        base = self.git("rev-parse", "HEAD").decode().strip()
+        path.write_text("def g():\n" + repeated)
+        self.git("commit", "-qam", "change first line")
+        head = self.git("rev-parse", "HEAD").decode().strip()
+        _, patches = repair.capture(self.repo, base, head)
+        self.assertLess(len(patches["value.py"]), 512)
+
     def test_reads_bare_worker_checkout(self):
         bare = self.repo / "mirror.git"
         self.git("clone", "--bare", "--quiet", str(self.repo), str(bare))
