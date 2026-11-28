@@ -105,6 +105,15 @@ class ParseAnswerTests(unittest.TestCase):
                 raw = envelope([dict(issue(end=4), relevant_code=quote)])
                 self.assertTrue(engine.parse_answer(raw, anchors, explain_dropped=True)["dropped"][0]["diff_markers"])
 
+    def test_diff_marker_hint_drops_only_the_copied_markers_around_an_elision(self):
+        anchors = {"a.py": {2: "+value", 3: "value", 4: "skip1()", 5: "skip2()", 6: "next()"}}
+        for quote, hint in (("+value\n+value\n...\n+next()", True), ("+value\n+other\n...\n+next()", False),
+                            ("2 ++value\n+value\n...\n+next()", True)):
+            with self.subTest(quote=quote):
+                raw = envelope([dict(issue(end=6), relevant_code=quote)])
+                dropped = engine.parse_answer(raw, anchors, explain_dropped=True)["dropped"][0]
+                self.assertEqual((dropped["unmatched_quote_row"], dropped["diff_markers"]), (2, hint))
+
     def test_a_fenced_quote_counts_its_rows_from_the_opening_fence(self):
         anchors = {"a.py": {2: "first()", 3: "second()", 4: "third()"}}
         raw = envelope([dict(issue(end=4), relevant_code="```python\nfirst()\nwrong()\nthird()\n```")])

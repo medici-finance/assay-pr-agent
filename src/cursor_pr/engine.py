@@ -876,10 +876,39 @@ def explain_rejection(issue, anchors, dropped):
             positional = "\n".join(row if row.lstrip(" \t") == line.lstrip(" \t")
                                    else re.sub(r"^(?:[ \t]*\+| )", "", row, count=1)
                                    for row, (_, line) in zip(rows, cited))
-        candidates = (first_column, stripped, with_context_stripped, mixed, positional)
+        candidates = (first_column, stripped, with_context_stripped, mixed, positional, aligned_markers(rows, cited))
         diff_markers = any(quoted_evidence(candidate, "", lines, start, end, EvidenceBudget()) == "verified"
                            for candidate in dict.fromkeys(candidates) if candidate is not None)
     return dict(dropped, unmatched_quote_row=numbered[kept][0], diff_markers=diff_markers)
+
+
+def aligned_markers(rows, cited):
+    """Keep or drop each row's copied diff marker so the rows match the cited lines in order.
+
+    Each row takes the earliest remaining line it matches with or without the marker, which
+    finds an in-order match whenever one exists. Elisions and hunk markers consume no line.
+    """
+    remaining, kept = 0, []
+    for row in rows:
+        standalone = row.strip(" \t")
+        if ELISION.fullmatch(standalone) or MARKER.fullmatch(standalone) or not (standalone or kept):
+            # The validator also skips blank rows before the quote starts.
+            kept.append(row)
+            continue
+        bare = re.sub(r"^(?:[ \t]*\+| )", "", row, count=1)
+        # A blank row has no checkable part but still has to match a blank line.
+        forms = [(form, (checkable(form) or [(form, None, form)])[0]) for form in dict.fromkeys((row, bare))]
+        for index in range(remaining, len(cited)):
+            line_no, line = cited[index]
+            match = next((form for form, part in forms
+                          if numbered_match(part, line_no, line) or part[0].lstrip(" \t") == line.lstrip(" \t")), None)
+            if match is not None:
+                kept.append(match)
+                remaining = index + 1
+                break
+        else:
+            return None
+    return "\n".join(kept)
 
 
 def candidate_margins(parts, cited, budget):
