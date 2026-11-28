@@ -180,21 +180,28 @@ def shepherd_commands(queue, project, number, notes, since, complete):
     return bool(verified) or not complete, complete
 
 
-def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, review_number=None):
+def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, review_numbers=(), seen=None):
     """Read new requests; return how many open changes were read and how many were left for a later cycle.
 
     idle is (poll interval, cap). A change whose complete read found nothing new waits twice as long
     before its next read, up to the cap. New comments or a request return it to the poll interval.
+
+    review_numbers are changes with a queued private review. Each one whose commands this read
+    verified is added to seen; only those may have their private review dispatched this cycle.
     """
     numbers, listing_complete = open_changes(project)
     waiting = (jobs.waiting(project.key, numbers, time.time(), idle[1], listing_complete)
                if idle is not None else set())
-    review_seen = review_number is None
-    waiting.discard(review_number)
+    review_numbers = set(review_numbers)
+    waiting.difference_update(review_numbers)
     handoff_failed = False
     if shepherd is not None:
         try:
             shepherd_since = shepherd.activated(project.key)
+            if listing_complete:
+                # A complete listing confirms the change is no longer open: its thread cannot be
+                # read, so its queued reviews are settled rather than left to block the queue.
+                shepherd.closed(project.key, review_numbers.difference(numbers))
         except (sqlite3.Error, OSError):
             log.exception("Shepherd activation unavailable for %s; will retry next cycle", project.key)
             shepherd = None
@@ -213,8 +220,8 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
             if shepherd is not None:
                 try:
                     changed, verified = shepherd_commands(shepherd, project, number, notes, shepherd_since, complete)
-                    if number == review_number and verified:
-                        review_seen = True
+                    if number in review_numbers and verified and seen is not None:
+                        seen.add((project.key, number))
                     if changed:
                         active.add(number)
                 except (sqlite3.Error, OSError):
@@ -251,8 +258,8 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
             jobs.observed(project.key, [(number, *signature(notes), number in active)
                                         for number, notes in threads.items() if complete or number in active],
                           time.time(), *idle)
-    if handoff_failed or not review_seen:
+    if handoff_failed:
         # Public requests from this read have been recorded. A discovered stop may still
-        # be uncommitted, so the caller must defer private inference until the next read.
+        # be uncommitted, so the caller must defer this project's private inference until the next read.
         raise ReviewError("Incomplete shepherd command handoff")
     return read, len(waiting)

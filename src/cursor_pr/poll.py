@@ -368,8 +368,12 @@ def private_result(stdout, head):
                     continue
                 findings.append(dict(path=row.get("path") or check["path"], line=row["line"], end_line=row["line"],
                                      title=row["rule"], message=row.get("message", "")))
+        # Incomplete coverage cannot establish readiness, but an outcome other than a completed
+        # review (over-budget, model-unavailable, ...) is kept: it says why the review did not run.
+        def incomplete(state):
+            return "partial" if state in ("reviewed", "empty") else state
         if report.get("dropped") or report.get("not_reviewable") or report.get("omitted") or report.get("omitted_findings"):
-            state = "partial"
+            state = incomplete(state)
         bounded = []
         remaining = 128 * 1024
         for finding in findings:
@@ -382,7 +386,7 @@ def private_result(stdout, head):
             remaining -= size
         omitted = report.get("omitted_findings", 0) + len(findings) - len(bounded)
         if omitted:
-            return dict(head=head, state="partial", findings=bounded, omitted_findings=omitted)
+            return dict(head=head, state=incomplete(state), findings=bounded, omitted_findings=omitted)
         return dict(head=head, state=state, findings=findings)
     except (AttributeError, KeyError, IndexError, TypeError, ValueError):
         return failed
@@ -511,15 +515,21 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
         log.exception("Shepherd handoff unavailable; will retry next cycle")
         queue = None
     polled = [0, 0]
+    seen = set()
     for project in projects.values():
         try:
-            number = pending[0][1] if pending and pending[0][0] == project.key else None
-            counts = poll_project(project, jobs, since[project.key], ack, idle, shepherd=queue, review_number=number)
+            numbers = {row[1] for row in pending if row[0] == project.key}
+            counts = poll_project(project, jobs, since[project.key], ack, idle, shepherd=queue,
+                                  review_numbers=numbers, seen=seen)
             if idle is not None:
                 polled = [total + count for total, count in zip(polled, counts)]
         except Exception:
             log.exception("Poll failed for %s; will retry next cycle", project.key)
-            queue = None  # A stop may have been observed but not committed.
+            # A stop may have been observed but not committed: no private review of this project
+            # runs this cycle. Other projects keep their command intake and their reviews.
+            seen = {change for change in seen if change[0] != project.key}
+            pending = [row for row in pending if row[0] != project.key]
+    pending = [row for row in pending if (row[0], row[1]) in seen][:1]
     if idle is not None:
         log.info("Read the comments of %d open changes; %d quiet ones are due in a later cycle", *polled)
     if ack is not None:

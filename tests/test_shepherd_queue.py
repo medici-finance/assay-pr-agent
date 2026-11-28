@@ -274,8 +274,83 @@ class ShepherdIntakeTests(unittest.TestCase):
         with patch.object(self.jobs, "waiting", return_value={7}), \
              patch("cursor_pr.discovery.open_changes", return_value=([7], True)), \
              patch("cursor_pr.discovery.comment_threads", return_value=({}, False)) as read, \
-             patch("cursor_pr.poll.run_review") as run, self.assertLogs(level="ERROR"):
+             patch("cursor_pr.poll.run_review") as run:
             cycle({self.project.key:self.project}, self.path, self.jobs, {self.project.key:self.now}, idle=(100,200))
         read.assert_called_once()
         run.assert_not_called()
         self.assertEqual(self.queue.usage(self.job), (0, 0))
+
+    def queue_two_reviews(self):
+        self.jobs.shepherd = self.queue
+        self.queue.commands(self.project.key, 7, [(91, 42, "/shepherd")])
+        self.queue.commands(self.project.key, 8, [(95, 42, "/shepherd")])
+        self.queue.request_review(self.job, self.head)
+        self.queue.request_review((self.project.key, 8, 95), "c" * 40)
+
+    def cycle_with(self, numbers, listing_complete):
+        threads = {number: [self.note(91 if number == 7 else 95, "/shepherd",
+                                      url=f"{self.project.change_url(number)}#issuecomment-1")] for number in numbers}
+        with patch("cursor_pr.discovery.open_changes", return_value=(numbers, listing_complete)), \
+             patch("cursor_pr.discovery.comment_threads", return_value=(threads, True)), \
+             patch("cursor_pr.poll.run_review", return_value=dict(head="c"*40, state="reviewed", findings=[])) as run:
+            cycle({self.project.key: self.project}, self.path, self.jobs, {self.project.key: self.now-timedelta(days=1)})
+        return run
+
+    def test_closed_change_settles_its_review_and_later_reviews_run(self):
+        self.queue_two_reviews()
+        run = self.cycle_with([8], True)
+        self.assertEqual(self.queue.review_result(self.job, self.head)["state"], "closed")
+        self.assertEqual(run.call_args.args[1], 8)
+        self.assertEqual(run.call_args.kwargs["private_head"], "c" * 40)
+
+    def test_incomplete_listing_keeps_missing_review_queued_without_blocking_others(self):
+        self.queue_two_reviews()
+        run = self.cycle_with([8], False)
+        self.assertIsNone(self.queue.review_result(self.job, self.head))
+        self.assertEqual(self.queue.pending_reviews()[0][:2], (self.project.key, 7))
+        self.assertEqual(run.call_args.args[1], 8)
+
+    def test_failing_project_keeps_intake_and_reviews_of_later_projects(self):
+        other = project_from(dict(provider="github", url="https://github.com/acme/other",
+                                  requester_ids=[42], checkout=str(self.path)))
+        projects = {other.key: other, self.project.key: self.project}
+        self.jobs.shepherd = self.queue
+        self.queue.activated(other.key)
+        self.queue.commands(self.project.key, 7, [(91, 42, "/shepherd")])
+        self.queue.commands(self.project.key, 8, [(95, 42, "/shepherd")])
+        self.queue.request_review(self.job, self.head)
+
+        def listing(project):
+            if project.key == other.key:
+                raise OSError("credentials expired")
+            return [7, 8], True
+        threads = {7: [self.note(91, "/shepherd")], 8: [self.note(96, "/shepherd stop", url=f"{self.project.change_url(8)}#issuecomment-96")]}
+        since = {key: self.now - timedelta(days=1) for key in projects}
+        with patch("cursor_pr.discovery.open_changes", side_effect=listing), \
+             patch("cursor_pr.discovery.comment_threads", return_value=(threads, True)), \
+             patch("cursor_pr.poll.run_review", return_value=dict(head=self.head, state="reviewed", findings=[])) as run, \
+             self.assertLogs(level="ERROR"):
+            cycle(projects, self.path, self.jobs, since)
+        self.assertEqual(self.queue.active(), [self.job])
+        self.assertEqual(run.call_args.kwargs["private_head"], self.head)
+        self.assertEqual(self.queue.review_result(self.job, self.head)["state"], "reviewed")
+
+    def test_failing_project_defers_only_its_own_private_review(self):
+        self.jobs.shepherd = self.queue
+        self.poll([self.note(91, "/shepherd")])
+        self.queue.request_review(self.job, self.head)
+        with patch("cursor_pr.discovery.open_changes", return_value=([7], True)), \
+             patch("cursor_pr.discovery.comment_threads", return_value=({7: [self.note(91, "/shepherd")]}, True)), \
+             patch.object(self.queue, "activated", side_effect=sqlite3.OperationalError("busy")), \
+             patch("cursor_pr.poll.run_review") as run, self.assertLogs(level="ERROR"):
+            cycle({self.project.key: self.project}, self.path, self.jobs, {self.project.key: self.now-timedelta(days=1)})
+        run.assert_not_called()
+
+    def test_receipt_keeps_terminal_outcome_when_coverage_is_incomplete(self):
+        report = dict(head=self.head, state="over-budget", checks=[], findings=[], omitted=["big.bin"])
+        self.assertEqual(private_result(json.dumps(report), self.head)["state"], "over-budget")
+        rows = [dict(path="x", line=i, end_line=i, title="issue", message="reason") for i in range(1, 102)]
+        report = dict(head=self.head, state="model-unavailable", checks=[], findings=rows)
+        self.assertEqual(private_result(json.dumps(report), self.head)["state"], "model-unavailable")
+        report = dict(head=self.head, state="reviewed", checks=[], findings=[], omitted=["big.bin"])
+        self.assertEqual(private_result(json.dumps(report), self.head)["state"], "partial")
