@@ -6,24 +6,6 @@ spec:
   podSelector: {}
   policyTypes: [Ingress, Egress]
 ---
-# Setup speaks to the HTTPS API server. Some clusters evaluate this rule
-# against the service port (443), others against the endpoint (usually 6443).
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: pr-agent-setup-api
-spec:
-  podSelector:
-    matchLabels:
-      app.kubernetes.io/name: pr-agent-setup
-  policyTypes: [Egress]
-  egress:
-    - ports:
-        - protocol: TCP
-          port: 443
-        - protocol: TCP
-          port: 6443
----
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -43,16 +25,6 @@ spec:
           podSelector:
             matchLabels:
               k8s-app: kube-dns
-      ports:
-        - protocol: UDP
-          port: 53
-        - protocol: TCP
-          port: 53
-    - to:
-        - ipBlock:
-            cidr: 0.0.0.0/0
-        - ipBlock:
-            cidr: "::/0"
       ports:
         - protocol: UDP
           port: 53
