@@ -1,0 +1,115 @@
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from cursor_pr import shepherd_repair as repair
+
+
+class RepairTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.repo = Path(temp.name)
+        self.git("init", "-q")
+        self.git("config", "user.email", "test@example.com")
+        self.git("config", "user.name", "test")
+        self.repo.joinpath("value.py").write_text("def value():\n    return 0\n")
+        self.git("add", "value.py")
+        self.git("commit", "-qm", "base")
+        self.base = self.git("rev-parse", "HEAD").decode().strip()
+        self.repo.joinpath("value.py").write_text("def value():\n    return 1\n")
+        self.git("commit", "-qam", "change")
+        self.head = self.git("rev-parse", "HEAD").decode().strip()
+        self.edit = dict(path="value.py", before="    return 1\n", after="    return 42\n")
+        self.reserve = Mock(return_value=True)
+
+    def git(self, *args, data=None):
+        return subprocess.run(["git", "-C", str(self.repo), *args], check=True,
+                              input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
+
+    def propose(self, edit=None, **kwargs):
+        raw = json.dumps(dict(type="result", subtype="success", is_error=False,
+                              result=json.dumps(self.edit if edit is None else edit), usage={"input_tokens": 99}))
+
+        def answer(prompt, model, anchors, *, timeout, parse):
+            self.assertIn("return 1", prompt)
+            self.assertEqual(timeout, 120)
+            self.reserve.assert_called_once()
+            return parse(raw, anchors)
+
+        options = dict(base=self.base, head=self.head, evidence="Expected 42, got 1",
+                       model="fixture", max_input_tokens=6000, reserve=self.reserve)
+        options.update(kwargs)
+        with patch.object(repair.engine, "invoke", side_effect=answer) as self.invoke, \
+                patch.object(repair.providers, "cursor_account"), patch.object(repair.engine, "tokens", return_value=200):
+            return repair.propose(self.repo, **options)
+
+    def test_proposal_applies_to_head_without_checkout_write(self):
+        result = self.propose()
+        self.assertEqual(("proposed", "value.py", 200, {"input_tokens": 99}),
+                         (result.status, result.path, result.input_tokens, result.usage))
+        self.assertIn(b"return 42\n", result.content)
+        self.git("apply", "--check", "-", data=result.patch)
+        self.assertEqual(b"", self.git("status", "--porcelain"))
+        self.reserve.assert_called_once_with(200)
+
+    def test_over_limit_and_exhausted_cumulative_budget(self):
+        self.assertEqual("over-budget", self.propose(max_input_tokens=199).status)
+        self.reserve.assert_not_called()
+        self.invoke.assert_not_called()
+        self.reserve.return_value = False
+        self.assertEqual("over-budget", self.propose().status)
+        self.reserve.assert_called_once_with(200)
+        self.invoke.assert_not_called()
+
+    def test_wrong_head_does_not_spend(self):
+        self.assertEqual("needs-human", self.propose(head=self.base).status)
+        self.reserve.assert_not_called()
+        self.invoke.assert_not_called()
+
+    def test_can_only_replace_unique_visible_whole_lines(self):
+        for update in (dict(before="return 1\n"), dict(path="../value.py"),
+                       dict(before="    return 0\n"), dict(after="oops\0\n"), dict(after="oops")):
+            with self.subTest(update=update):
+                self.reserve.reset_mock()
+                result = self.propose(self.edit | update)
+                self.assertEqual(("needs-human", b""), (result.status, result.patch))
+        edit = self.edit | dict(before="    return 1\n")
+        before = "    return 1\n" * 2
+        outside = repair.render(edit, {"value.py": (before.splitlines(True), [before])}, 10, None)
+        self.assertEqual("needs-human", outside.status)
+        outside = repair.render(edit, {"value.py": ([edit["before"]], ["elsewhere\n"])}, 10, None)
+        self.assertEqual("needs-human", outside.status)
+
+    def test_rejected_paths_never_reach_model(self):
+        for path in (".github/workflows/job.py", ".git/config", "test_value.py", "value.lock",
+                     "ci/tasks.py", "setup.py", "value\n.py", "-value.py"):
+            self.assertFalse(repair.eligible(path), path)
+
+    def test_symlink_and_binary_and_executable_are_excluded(self):
+        for kind in ("link", "executable", "binary"):
+            with self.subTest(kind=kind):
+                path = self.repo / "value.py"
+                self.git("checkout", "-qf", self.head)
+                if kind == "link":
+                    path.unlink()
+                    path.symlink_to("/some/private/path")
+                elif kind == "executable":
+                    path.chmod(0o755)
+                else:
+                    path.write_bytes(b"a\0b\n")
+                self.git("add", "value.py")
+                self.git("commit", "-qm", kind)
+                head = self.git("rev-parse", "HEAD").decode().strip()
+                self.assertEqual("needs-human", self.propose(head=head).status)
+                self.invoke.assert_not_called()
+                self.reserve.assert_not_called()
+
+    def test_worktree_changes_are_never_model_input(self):
+        self.repo.joinpath("value.py").write_text("private work in progress\n")
+        result = self.propose()
+        self.assertEqual(b"def value():\n    return 42\n", result.content)
+        self.assertEqual("private work in progress\n", self.repo.joinpath("value.py").read_text())
