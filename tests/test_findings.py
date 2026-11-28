@@ -114,6 +114,18 @@ class ParseAnswerTests(unittest.TestCase):
                 dropped = engine.parse_answer(raw, anchors, explain_dropped=True)["dropped"][0]
                 self.assertEqual((dropped["unmatched_quote_row"], dropped["diff_markers"]), (2, hint))
 
+    def test_diff_marker_hint_ignores_a_trailing_whitespace_row(self):
+        anchors = {"a.py": {2: "+v", 3: "v", 4: "n()"}}
+        raw = envelope([dict(issue(end=4), relevant_code="+v\n+v\n+n()\n  ")])
+        self.assertTrue(engine.parse_answer(raw, anchors, explain_dropped=True)["dropped"][0]["diff_markers"])
+
+    def test_diff_marker_hint_ends_the_quote_on_the_last_cited_line_after_an_elision(self):
+        # The last row matches the bare `total` first, so only aligning from the end keeps its literal plus.
+        anchors = {"a.py": {2: "+value", 3: "value", 4: "skip()", 5: "total", 6: "+total"}}
+        raw = envelope([dict(issue(end=6), relevant_code="+value\n+value\n...\n+total")])
+        dropped = engine.parse_answer(raw, anchors, explain_dropped=True)["dropped"][0]
+        self.assertEqual((dropped["unmatched_quote_row"], dropped["diff_markers"]), (2, True))
+
     def test_a_fenced_quote_counts_its_rows_from_the_opening_fence(self):
         anchors = {"a.py": {2: "first()", 3: "second()", 4: "third()"}}
         raw = envelope([dict(issue(end=4), relevant_code="```python\nfirst()\nwrong()\nthird()\n```")])

@@ -869,30 +869,41 @@ def explain_rejection(issue, anchors, dropped):
                        quote, flags=re.M)
         # When the quote has a row for each cited line, compare row by row: a row that already is its
         # line keeps a literal '+', and only the others lose a copied marker.
-        # A block scalar or a fence leaves a line break after the last row; it is not a row.
-        rows = LINE_ENDING.split(quote.rstrip("\r\n"))
+        # A block scalar or a fence leaves a line break after the last row, and the validator
+        # skips blank rows at either end, so they are not rows.
+        rows = LINE_ENDING.split(quote)
+        while rows and not rows[-1].strip(" \t"):
+            rows.pop()
+        while rows and not rows[0].strip(" \t"):
+            rows.pop(0)
         positional = None
         if len(rows) == len(cited):
             positional = "\n".join(row if row.lstrip(" \t") == line.lstrip(" \t")
                                    else re.sub(r"^(?:[ \t]*\+| )", "", row, count=1)
                                    for row, (_, line) in zip(rows, cited))
-        candidates = (first_column, stripped, with_context_stripped, mixed, positional, aligned_markers(rows, cited))
+        # The hint is best effort: these candidates cover the usual copies, and missing one only
+        # leaves out the suggestion, never changes the verdict.
+        candidates = (first_column, stripped, with_context_stripped, mixed, positional,
+                      aligned_markers(rows, cited), aligned_markers(rows, cited, from_end=True))
         diff_markers = any(quoted_evidence(candidate, "", lines, start, end, EvidenceBudget()) == "verified"
                            for candidate in dict.fromkeys(candidates) if candidate is not None)
     return dict(dropped, unmatched_quote_row=numbered[kept][0], diff_markers=diff_markers)
 
 
-def aligned_markers(rows, cited):
+def aligned_markers(rows, cited, *, from_end=False):
     """Keep or drop each row's copied diff marker so the rows match the cited lines in order.
 
-    Each row takes the earliest remaining line it matches with or without the marker, which
-    finds an in-order match whenever one exists. Elisions and hunk markers consume no line.
+    Each row takes the nearest remaining line it matches with or without the marker, from the
+    first row, or from the last so that the quote ends on the last cited line after an elision.
+    Elisions and hunk markers consume no line.
     """
+    if from_end:
+        aligned = aligned_markers(rows[::-1], cited[::-1])
+        return None if aligned is None else "\n".join(aligned.split("\n")[::-1])
     remaining, kept = 0, []
     for row in rows:
         standalone = row.strip(" \t")
-        if ELISION.fullmatch(standalone) or MARKER.fullmatch(standalone) or not (standalone or kept):
-            # The validator also skips blank rows before the quote starts.
+        if ELISION.fullmatch(standalone) or MARKER.fullmatch(standalone):
             kept.append(row)
             continue
         bare = re.sub(r"^(?:[ \t]*\+| )", "", row, count=1)
