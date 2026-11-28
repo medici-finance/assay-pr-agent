@@ -43,9 +43,11 @@ WHERE disposition = 'needs-human';
 A terminal decision survives a lost worker response. The reviewer stores a pending receipt and the same worker claims its delivery. Inspect ambiguous or queued notices with:
 
 ```sql
-SELECT project, number, comment, delivery
-FROM handoff_receipts
-WHERE delivery <> 'delivered';
+SELECT project, number, comment, 'terminal' AS event, delivery
+FROM handoff_receipts WHERE delivery <> 'delivered'
+UNION ALL
+SELECT project, number, comment, candidate AS event, delivery
+FROM handoff_push_receipts WHERE delivery <> 'delivered';
 ```
 
 For an uncertain delivery, check the PR or MR for the original notice before manually posting it. A repair reservation or push admission whose response is lost can be retried once with the same operation ID and a fresh policy check. A process crash preserves uncertainty for reconciliation and keeps the original debit.
