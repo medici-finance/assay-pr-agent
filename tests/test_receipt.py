@@ -207,6 +207,44 @@ class ReceiptTests(unittest.TestCase):
         self.assertFalse(updated["AlreadyPosted"])
         self.assertIn("Checks: 2 of 2 complete.", updated["Body"])
 
+    def test_evidence_omitted_for_the_receipt_does_not_republish_the_same_comment(self):
+        project = SimpleNamespace(key="github/org/repo", visibility="private")
+        head = "a" * 40
+        rows = [f"evidence {i:03} " + "x" * 200 for i in range(120)]
+        diff_map = dict(cli.visual.survey([APP]), shown=[APP.path])
+        for mode, extra, evidence_owner, evidence_name in (
+            ("visual", {"map": diff_map}, cli, "evidence"),
+            ("regular", {"qualgen": {}}, cli.history, "summary"),
+        ):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp, \
+                 patch.object(evidence_owner, evidence_name, return_value=rows) as evidence:
+                value = report(head=head, omitted=[], **extra)
+                with patch.object(cli, "post_comment") as post:
+                    cli.publish("org/repo#1", head, value)
+                    baseline = post.call_args.args[3]
+                    value["receipt"] = receipt.build(value)
+                    cli.publish("org/repo#1", head, value)
+                    fitted = post.call_args.args[3]
+                hidden = next(i for i, row in enumerate(rows) if row in baseline and row not in fitted)
+                edited = rows.copy()
+                edited[hidden] = rows[hidden].replace("x", "y")
+                with patch.object(source, "run_forge") as forge:
+                    cli.publish("org/repo#1", head, value, project=project, state=Path(tmp))
+                    value.update(model_invocations=0, cache_hit=True)
+                    value["receipt"] = receipt.build(value)
+                    cli.publish("org/repo#1", head, value, project=project, state=Path(tmp))
+                    evidence.return_value = edited
+                    cli.publish("org/repo#1", head, value, project=project, state=Path(tmp))
+                    edited[0] = rows[0].replace("x", "z")
+                    cli.publish("org/repo#1", head, value, project=project, state=Path(tmp))
+                first, cached, retry, updated = (call.kwargs["publication"] for call in forge.call_args_list)
+                self.assertNotEqual(first["Body"], cached["Body"])
+                self.assertTrue(cached["AlreadyPosted"])
+                self.assertEqual(cached["Body"], retry["Body"])
+                self.assertTrue(retry["AlreadyPosted"])
+                self.assertNotEqual(first["Body"], updated["Body"])
+                self.assertFalse(updated["AlreadyPosted"])
+
     def test_pending_publication_from_an_older_worker_still_deduplicates(self):
         project = SimpleNamespace(key="github/org/repo", visibility="private")
         head = "a" * 40
