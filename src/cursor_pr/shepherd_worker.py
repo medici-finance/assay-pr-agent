@@ -81,7 +81,10 @@ class Worker:
                     return
                 else:
                     raise Handoff("Another writer moved the source branch.")
-            elif record.pop("stale_reads", None) is not None:
+            elif "previous" in record or "stale_reads" in record:
+                # The forge has confirmed the push: a later return to the old head is a human's.
+                record.pop("previous", None)
+                record.pop("stale_reads", None)
                 self.save(job, record)
             if record.get("candidate") and not self.queue.admitted(job, record["candidate"]):
                 # The worker stopped after saving the candidate but before admission committed,

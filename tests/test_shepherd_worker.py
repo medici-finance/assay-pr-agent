@@ -227,6 +227,19 @@ class WorkerTests(unittest.TestCase):
         self.reviewed(new)
         self.worker.process(self.job)
         self.assertEqual(self.record()["state"], "ready")
+        self.assertNotIn("previous", self.record())
+
+    @patch("cursor_pr.shepherd_worker.propose")
+    def test_reset_to_the_replaced_head_after_confirmation_is_another_writer(self, propose):
+        self.reviewed(self.snap.head, ["wrong result"])
+        new = self.repo.repair_commit.return_value = "c"*40
+        propose.return_value = Mock(status="proposed", patch=b"patch")
+        self.worker.process(self.job)
+        self.forge.snapshot.return_value = replace(self.snap, head=new)
+        self.worker.process(self.job)
+        self.forge.snapshot.return_value = self.snap
+        self.worker.process(self.job)
+        self.assertEqual(self.record()["state"], "blocked")
 
     @patch("cursor_pr.shepherd_worker.propose")
     def test_unchanged_pipeline_report_does_not_mark_new_job_failure_as_repeat(self, propose):
