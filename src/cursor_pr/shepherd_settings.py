@@ -1,4 +1,5 @@
 """Versioned operating limits shared by the reviewer and shepherd."""
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import fcntl
 import hashlib
@@ -80,15 +81,24 @@ def parse(value):
 
 
 def read_settings():
+    with locked_settings() as settings:
+        return settings
+
+
+@contextmanager
+def locked_settings():
+    """Hold this runtime's revision lock through admission. Acquire the ledger lock second."""
     path = os.environ.get("SHEPHERD_SETTINGS_FILE")
     if path is None:
-        return None  # Compose and file-based installations retain their bootstrap configuration.
-    try:
-        directory = Path(os.environ["SHEPHERD_STATE_DIR"])
-        if not directory.is_absolute():
-            raise ValueError("Expected an absolute runtime state directory")
-        descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        yield None  # Compose and file-based installations retain their bootstrap configuration.
+        return
+    with ExitStack() as stack:
         try:
+            directory = Path(os.environ["SHEPHERD_STATE_DIR"])
+            if not directory.is_absolute():
+                raise ValueError("Expected an absolute runtime state directory")
+            descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            stack.callback(os.close, descriptor)
             info = os.fstat(descriptor)
             if info.st_uid != os.geteuid() or info.st_mode & 0o077:
                 raise ValueError("Use the private, owned runtime state directory")
@@ -98,11 +108,9 @@ def read_settings():
             with Path(path).open("rb") as stream:
                 settings = parse(document(stream.read(MAX_BYTES + 1)))
             accept_projection(directory, descriptor, settings)
-            return settings
-        finally:
-            os.close(descriptor)
-    except (KeyError, OSError, ValueError, RecursionError) as err:
-        raise SettingsUnavailable("Cannot authorize shepherd work with the projected settings") from err
+        except (KeyError, OSError, ValueError, RecursionError) as err:
+            raise SettingsUnavailable("Cannot authorize shepherd work with the projected settings") from err
+        yield settings
 
 
 def accept_projection(directory, descriptor, settings):

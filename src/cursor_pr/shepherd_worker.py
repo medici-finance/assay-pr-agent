@@ -22,7 +22,7 @@ from .shepherd_forge import Forge, Handoff
 from .shepherd_git import Workspace
 from .shepherd_client import RemoteQueue, RevisionChanged, Unavailable
 from .shepherd_repair import propose
-from .shepherd_settings import SettingsUnavailable, ensure_current, read_settings
+from .shepherd_settings import SettingsUnavailable, ensure_current, locked_settings, read_settings
 
 
 log = logging.getLogger(__name__)
@@ -158,15 +158,13 @@ class Worker:
                     prepared["awaiting_admission"] = True
                 self.save(job, prepared)
                 try:
-                    ensure_current(self.settings)
-                except SettingsUnavailable:
+                    with locked_settings() as current:
+                        if current != self.settings:
+                            raise SettingsUnavailable("Shepherd settings changed before push admission")
+                        admitted = self.queue.admit_push(job, snap.head, commit, kind=kind)
+                except (SettingsUnavailable, RevisionChanged):
                     # Nothing has been admitted. Restore the earlier journal so a later
                     # authorized attempt can proceed. Its inference debit stays in the ledger.
-                    self.save(job, record)
-                    raise
-                try:
-                    admitted = self.queue.admit_push(job, snap.head, commit, kind=kind)
-                except RevisionChanged:
                     self.save(job, record)
                     raise
                 record = prepared
@@ -190,7 +188,8 @@ class Worker:
         kind = record["kind"]
         undo = "git revert " + ("-m 1 " if kind == "merge" else "") + commit
         self.queue.request_review(job, commit)
-        disposition = "Independent review requested." if self.queue.requester(job) is not None else "Adoption ended."
+        disposition = ("Readiness requires an independent review of this commit."
+                       if self.queue.requester(job) is not None else "Adoption ended.")
         self.queue.settle_push(job, commit)
         record.update(expected=commit, undo=undo)
         record["commits"].append(commit)
