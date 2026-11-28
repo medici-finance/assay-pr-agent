@@ -1,6 +1,5 @@
 """Propose a small repair against immutable Git blobs for independent worker publication."""
 from dataclasses import dataclass
-from difflib import unified_diff
 import json
 from pathlib import Path
 import re
@@ -18,6 +17,7 @@ SOURCE_SUFFIXES = {".c", ".cc", ".cpp", ".cs", ".go", ".h", ".hpp", ".java", ".j
 PATH = re.compile(r"(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*")
 MAX_BLOB = 48 * 1024
 MAX_DIFF = 48 * 1024
+MAX_LINES = 2048
 MAX_EDIT = 4096
 
 INSTRUCTION = """Propose one small edit to address the supplied review or CI evidence.
@@ -47,7 +47,7 @@ def eligible(path):
                                          "__tests__", "testdata", "fixtures"} for part in path.split("/"))
             and engine.rank(path) == 3
             and Path(path).name.lower() not in {"setup.py", "conftest.py", "noxfile.py", "gulpfile.js",
-                                                "gruntfile.js", "build.rs"})
+                                                "gruntfile.js", "build.rs", "hatch_build.py"})
 
 
 def read_lines(repo, commit, path, deadline):
@@ -61,7 +61,7 @@ def read_lines(repo, commit, path, deadline):
         text = raw.decode()
     except UnicodeDecodeError:
         return None
-    if any(ord(c) < 32 and c not in "\t\n" for c in text) or len(lines := text.split("\n")) > 2049:
+    if any(ord(c) < 32 and c not in "\t\n" for c in text) or len(lines := text.split("\n")) > MAX_LINES + 1:
         return None
     return [line + "\n" for line in lines[:-1]]
 
@@ -82,6 +82,7 @@ def capture(repo, base, head):
     if len(fields) > 64 or len(fields) % 2:
         return None
     sources, patches = {}, {}
+    diff_bytes = 0
     for status, raw in zip(fields[::2], fields[1::2]):
         path = raw.decode("utf-8", "replace")
         if not eligible(path):
@@ -90,15 +91,26 @@ def capture(repo, base, head):
         new = read_lines(repo, head, path, deadline)
         if old is None or not new:
             continue
-        patch = list(unified_diff(old, new, fromfile="a/" + path, tofile="b/" + path))
-        if not patch:
-            continue
-        patches[path] = "".join(patch)
-        if sum(map(len, patches.values())) > MAX_DIFF:
+        # Diff the bounded Git objects with Git's line matcher. Python's unified_diff
+        # can emit an entire run of identical unchanged lines as replacements.
+        raw_patch = command_prefix(["git", "--no-replace-objects", "--literal-pathspecs", "-C", str(repo),
+                                    "diff", "--no-ext-diff", "--no-textconv", "--text", "--no-color",
+                                    "--no-renames", "--unified=3", base, head, "--", path],
+                                   MAX_DIFF + 1, timeout=max(0, deadline - time.monotonic()))
+        if raw_patch is None or len(raw_patch) > MAX_DIFF:
             return None
+        marker = raw_patch.find(b"\n@@ ")
+        if marker == -1:
+            continue
+        patch = raw_patch[marker + 1:]
+        diff_bytes += len(patch)
+        if diff_bytes > MAX_DIFF:
+            return None
+        patches[path] = patch.decode("utf-8", "replace")
         # Only the head rows rendered together in one hunk are eligible preimages.
         hunks = []
-        for line in patch[2:]:
+        for row in patches[path].split("\n")[:-1]:
+            line = row + "\n"
             if line.startswith("@@"):
                 hunks.append([])
             elif line[0] in " +":
@@ -140,6 +152,8 @@ def render(edit, sources, cost, usage):
     try:
         updated = changed.encode()
     except UnicodeEncodeError:
+        return refusal
+    if len(updated) > MAX_BLOB or changed.count("\n") > MAX_LINES:
         return refusal
     # We know the exact replacement position. Re-diffing a file of repeated lines can
     # turn a one-line correction into thousands of deletions and insertions.

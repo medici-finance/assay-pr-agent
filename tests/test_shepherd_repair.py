@@ -74,11 +74,39 @@ class RepairTest(unittest.TestCase):
         self.repo.joinpath("value.py").write_text("".join(lines))
         self.git("apply", "--check", "-", data=result.patch)
 
+    def test_repetitive_source_fits_the_input_diff_limit(self):
+        path = self.repo / "value.py"
+        repeated = '    print("long repeating line for test")\n' * 1080
+        path.write_text("def f():\n" + repeated)
+        self.git("commit", "-qam", "long base")
+        base = self.git("rev-parse", "HEAD").decode().strip()
+        path.write_text("def g():\n" + repeated)
+        self.git("commit", "-qam", "change first line")
+        head = self.git("rev-parse", "HEAD").decode().strip()
+        _, patches = repair.capture(self.repo, base, head)
+        self.assertLess(len(patches["value.py"]), 512)
+
     def test_reads_bare_worker_checkout(self):
         bare = self.repo / "mirror.git"
         self.git("clone", "--bare", "--quiet", str(self.repo), str(bare))
         sources, _ = repair.capture(bare, self.base, self.head)
         self.assertIn("value.py", sources)
+
+    def test_result_stays_within_capture_limits(self):
+        for lines in (["a\n"] + ["b\n"] * (repair.MAX_LINES - 1),
+                      ["a\n", "b" * (repair.MAX_BLOB - 3) + "\n"]):
+            with self.subTest(length=len(lines)):
+                edit = dict(path="value.py", before="a\n", after="a\nc\n")
+                result = repair.render(edit, {"value.py": (lines, [lines[0]])}, 20, None)
+                self.assertEqual("needs-human", result.status)
+
+    def test_capture_limits_multibyte_diff_by_bytes(self):
+        for name in ("one.py", "two.py"):
+            (self.repo / name).write_text("# " + "猫" * 9000 + "\n")
+        self.git("add", "one.py", "two.py")
+        self.git("commit", "-qm", "multi-file change")
+        head = self.git("rev-parse", "HEAD").decode().strip()
+        self.assertIsNone(repair.capture(self.repo, self.base, head))
 
     def test_wrong_head_does_not_spend(self):
         self.assertEqual("needs-human", self.propose(head=self.base).status)
@@ -101,7 +129,7 @@ class RepairTest(unittest.TestCase):
 
     def test_rejected_paths_never_reach_model(self):
         for path in (".github/workflows/job.py", ".git/config", "test_value.py", "value.lock",
-                     "ci/tasks.py", "setup.py", "crate/build.rs", "value\n.py", "-value.py"):
+                     "ci/tasks.py", "setup.py", "crate/build.rs", "hatch_build.py", "value\n.py", "-value.py"):
             self.assertFalse(repair.eligible(path), path)
 
     def test_symlink_and_binary_and_executable_are_excluded(self):
