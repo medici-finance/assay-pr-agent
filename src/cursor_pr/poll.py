@@ -343,7 +343,7 @@ def private_result(stdout, head):
     """Keep only actionable evidence for the worker. Incomplete evidence cannot establish readiness."""
     failed = dict(head=head, state="failed", findings=[])
     if stdout is None:
-        return failed
+        return dict(head=head, state="interrupted", findings=[])
     try:
         report = json.loads(stdout)
         if report["head"] != head:
@@ -361,7 +361,9 @@ def private_result(stdout, head):
             state = "partial"
         bounded = []
         remaining = 128 * 1024
-        for finding in findings[:100]:
+        for finding in findings:
+            if len(bounded) == 100:
+                break
             size = len(json.dumps(finding)) + 2
             if size > remaining:
                 continue
@@ -485,6 +487,8 @@ def read_all(descriptor, seconds):
 def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
     if ack is not None:
         ack.settle(projects)
+    if jobs.shepherd is not None:
+        jobs.shepherd.reconcile(projects)
     polled = [0, 0]
     for project in projects.values():
         try:
@@ -515,7 +519,6 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
         if ack is not None and key in projects:
             ack.finished(projects[key], number, comment, status)
     if jobs.shepherd is not None:
-        jobs.shepherd.reconcile(projects)
         shepherd_reviews(jobs.shepherd, projects, state)
 
 
@@ -598,8 +601,8 @@ def main():
             base_tokens = setup.max_input_tokens(state)
             shepherd = None
             if directory := os.getenv("SHEPHERD_STATE_DIR"):
-                if Path(directory).resolve() == state:
-                    raise ValueError("SHEPHERD_STATE_DIR must be separate from reviewer state")
+                if state.is_relative_to(Path(directory).resolve()):
+                    raise ValueError("SHEPHERD_STATE_DIR must not contain reviewer state")
                 if not 0 < int(os.environ.get("SHEPHERD_MAX_INPUT_TOKENS", 5 * base_tokens)) < 2**63:
                     raise ValueError("SHEPHERD_MAX_INPUT_TOKENS must be a positive SQLite integer")
                 shepherd = ShepherdQueue(directory)

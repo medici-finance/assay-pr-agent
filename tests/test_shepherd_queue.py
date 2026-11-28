@@ -154,9 +154,10 @@ class ShepherdIntakeTests(unittest.TestCase):
         self.jobs.shepherd = self.queue
         self.poll([self.note(91, "/shepherd")])
         self.project = replace(self.project, requesters=frozenset({43}))
-        self.poll([])
+        self.poll([self.note(92, "/shepherd", authorId=43)])
         self.assertIsNone(self.queue.requester(self.job))
         self.assertFalse(self.queue.reserve(self.job, 10, token_limit=100, attempt_limit=2))
+        self.assertEqual(self.queue.requester((self.project.key, 7, 92)), 43)
 
     def test_public_queue_and_only_one_private_head_per_discovery(self):
         self.jobs.shepherd = self.queue
@@ -178,3 +179,22 @@ class ShepherdIntakeTests(unittest.TestCase):
         self.assertEqual(result["state"], "partial")
         self.assertEqual(result["findings"], rows[:100])
         self.assertEqual(result["omitted_findings"], 1)
+
+    def test_timeout_keeps_interrupted_receipt(self):
+        self.assertEqual(private_result(None, self.head), dict(state="interrupted", head=self.head, findings=[]))
+
+    def test_skip_oversized_finding_before_counting_kept_findings(self):
+        rows = [dict(path="x", line=1,end_line=1,title="issue",message="x" * 140000)]
+        rows.extend(dict(path="x", line=i,end_line=i,title="issue", message="reason") for i in range(2, 102))
+        result = private_result(json.dumps(dict(head=self.head, state="reviewed", checks=[], findings=rows)), self.head)
+        self.assertEqual(result["findings"], rows[1:])
+        self.assertEqual(result["omitted_findings"], 1)
+
+    def test_handoff_cannot_expose_reviewer_state_by_mounting_its_parent(self):
+        from test_poll_queue import poller
+        state = self.path / "reviewer"
+        state.mkdir(mode=0o700)
+        with self.assertRaises(SystemExit) as stopped:
+            poller(state, env={"SHEPHERD_STATE_DIR": str(self.path)})
+        self.assertEqual(stopped.exception.code, 2)
+        self.assertFalse((self.path / "shepherd.sqlite3").exists())
