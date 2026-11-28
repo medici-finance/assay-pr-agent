@@ -3,6 +3,7 @@ from datetime import datetime
 from itertools import batched
 import logging
 import os
+import sqlite3
 import time
 from urllib.parse import quote
 
@@ -154,7 +155,7 @@ def shepherd_commands(queue, project, number, notes, since, complete):
     return bool(verified) or not complete
 
 
-def poll_project(project, jobs, since, ack=None, idle=None):
+def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None):
     """Read new requests; return how many open changes were read and how many were left for a later cycle.
 
     idle is (poll interval, cap). A change whose complete read found nothing new waits twice as long
@@ -163,9 +164,12 @@ def poll_project(project, jobs, since, ack=None, idle=None):
     numbers, listing_complete = open_changes(project)
     waiting = (jobs.waiting(project.key, numbers, time.time(), idle[1], listing_complete)
                if idle is not None else set())
-    queue = jobs.shepherd
-    if queue is not None:
-        shepherd_since = queue.activated(project.key)
+    if shepherd is not None:
+        try:
+            shepherd_since = shepherd.activated(project.key)
+        except (sqlite3.Error, OSError):
+            log.exception("Shepherd activation unavailable for %s; will retry next cycle", project.key)
+            shepherd = None
     due = [number for number in numbers if number not in waiting]
     read = 0
     for numbers in batched(due, 16):
@@ -177,8 +181,14 @@ def poll_project(project, jobs, since, ack=None, idle=None):
         read += len(threads)
         active = set()
         for number, notes in threads.items():
-            if queue is not None and shepherd_commands(queue, project, number, notes, shepherd_since, complete):
-                active.add(number)
+            if shepherd is not None:
+                try:
+                    if shepherd_commands(shepherd, project, number, notes, shepherd_since, complete):
+                        active.add(number)
+                except (sqlite3.Error, OSError):
+                    log.exception("Shepherd handoff unavailable for %s; will retry next cycle", project.key)
+                    active.add(number)
+                    shepherd = None
             for note in notes:
                 if not is_request(project, number, note, since):
                     continue
