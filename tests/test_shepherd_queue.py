@@ -1,0 +1,200 @@
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from cursor_pr.config import project_from
+from cursor_pr.poll import Jobs, cycle, private_result
+from cursor_pr.shepherd_queue import ShepherdQueue
+
+
+class ShepherdIntakeTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name)
+        self.queue = ShepherdQueue(self.path / "handoff")
+        self.jobs = Jobs(self.path)
+        self.project = project_from(dict(provider="github", url="https://github.com/acme/demo",
+                                         requester_ids=[42], checkout=temp.name))
+        self.now = self.queue.activated(self.project.key) + timedelta(seconds=5)
+        self.job = (self.project.key, 7, 91)
+        self.head = "b" * 40
+
+    def note(self, comment, body, **kwargs):
+        now = self.now.isoformat()
+        return dict(dict(databaseId=comment, authorId=42, authorType="User", body=body, createdAt=now, updatedAt=now,
+                         url=f"{self.project.change_url(7)}#issuecomment-{comment}"), **kwargs)
+
+    def poll(self, notes):
+        if self.jobs.shepherd:
+            self.jobs.shepherd.activated(self.project.key)
+        with patch("cursor_pr.discovery.open_changes", return_value=([7], True)), \
+             patch("cursor_pr.discovery.comment_threads", return_value=({7: notes}, True)):
+            cycle({self.project.key: self.project}, self.path, self.jobs,
+                  {self.project.key: self.now-timedelta(days=1)})
+
+    def test_default_off_exact_actor_activation_and_stop_order(self):
+        start = self.note(91, "/shepherd")
+        self.poll([start])
+        self.assertEqual(self.queue.active(), [])
+        self.jobs.shepherd = self.queue
+        old = (self.now-timedelta(days=1)).isoformat()
+        self.poll([self.note(50, "/shepherd", createdAt=old, updatedAt=old), self.note(51, "/shepherd", authorId=41),
+                   self.note(52, "/shepherd please"), self.note(53, "/shepherd", authorType="Bot"),
+                   self.note(54, "/shepherd", updatedAt="edited")])
+        self.assertEqual(self.queue.active(), [])
+        self.poll([start])
+        self.assertEqual(self.queue.active(), [self.job])
+        self.assertEqual(self.queue.requester(self.job), 42)
+        self.assertTrue(self.queue.reserve(self.job, 12, token_limit=20, attempt_limit=2))
+        self.poll([self.note(92, "/shepherd"), start])
+        self.assertEqual(self.queue.active(), [self.job])
+        self.assertEqual(self.queue.usage(self.job), (1, 12))
+        self.poll([self.note(93, "/shepherd stop"), start])
+        self.jobs.shepherd = ShepherdQueue(self.path / "handoff")
+        self.poll([start, self.note(92, "/shepherd")])
+        self.assertIsNone(self.queue.requester(self.job))
+        self.assertFalse(self.queue.reserve(self.job, 1, token_limit=20, attempt_limit=2))
+        self.poll([self.note(94, "/shepherd")])
+        self.assertEqual(self.queue.active(), [(self.project.key, 7, 94)])
+        self.assertFalse(self.queue.finish(self.job, "ready"))
+        self.assertIsNone(self.jobs.next())
+
+    def test_gitlab_visibility_and_failed_lookup_defer_start(self):
+        self.project = project_from(dict(provider="gitlab", url="https://gitlab.com/acme/demo",
+                                         requester_ids=[42], checkout=str(self.path)))
+        self.jobs.shepherd = self.queue
+        self.queue.activated(self.project.key)
+        with patch("cursor_pr.discovery.public_gitlab_request", side_effect=[False, True, OSError()]):
+            with self.assertLogs("cursor_pr.discovery", level="ERROR"):
+                self.poll([self.note(90, "/shepherd"), self.note(91, "/shepherd"), self.note(92, "/shepherd stop")])
+        self.assertEqual(self.queue.active(), [])
+        with patch("cursor_pr.discovery.public_gitlab_request", return_value=True):
+            self.poll([self.note(91, "/shepherd")])
+        self.assertEqual(self.queue.active(), [(self.project.key, 7, 91)])
+
+    def test_concurrent_reservations_and_restarted_review_never_repeat_spend(self):
+        self.queue.commands(*self.job[:2], [(91, 42, "/shepherd")])
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            result = list(workers.map(lambda _: self.queue.reserve(self.job, 4, token_limit=12, attempt_limit=2),
+                                      range(8)))
+        self.assertEqual(result.count(True), 2)
+        self.assertTrue(self.queue.request_review(self.job, self.head))
+        self.assertTrue(self.queue.start_review(self.job, self.head, 3, 12))
+        self.assertFalse(self.queue.request_review(self.job, self.head))
+        self.assertEqual(self.queue.usage(self.job), (2, 11))
+        self.queue.interrupted()
+        self.assertEqual(self.queue.review_result(self.job, self.head)["state"], "interrupted")
+        self.assertFalse(self.queue.start_review(self.job, self.head, 3, 12))
+        new = "c" * 40
+        self.queue.request_review(self.job, new)
+        self.assertFalse(self.queue.start_review(self.job, new, 3, 12))
+        self.assertEqual(self.queue.review_result(self.job, new)["state"], "over-budget")
+        self.assertEqual(self.queue.usage(self.job), (2, 11))
+
+    def test_internal_review_uses_existing_command_and_pinned_budget(self):
+        self.jobs.shepherd = self.queue
+        self.poll([self.note(91, "/shepherd")])
+        self.queue.request_review(self.job, self.head)
+        report = dict(head=self.head, state="reviewed", checks=[], findings=[])
+        with patch.dict(os.environ, {"REVIEW_MAX_INPUT_TOKENS": "123", "REVIEW_FORGE_STATUS": "1"}), \
+             patch("cursor_pr.poll.supervised", return_value=json.dumps(report).encode()) as command:
+            self.poll([])
+            self.poll([])
+        command.assert_called_once()
+        argv = command.call_args.args[0]
+        self.assertNotIn("--post", argv)
+        self.assertEqual(argv[argv.index("--expected-head") + 1], self.head)
+        self.assertEqual(argv[argv.index("--max-input-tokens") + 1], "123")
+        self.assertEqual(command.call_args.kwargs["env"]["REVIEW_FORGE_STATUS"], "0")
+        self.assertEqual(self.queue.usage(self.job), (0, 123))
+        self.assertEqual(self.queue.review_result(self.job, self.head), dict(head=self.head, state="reviewed", findings=[]))
+
+    def test_receipt_retains_scanner_evidence_and_partial_coverage(self):
+        evidence = dict(line=8, rule="lint", message="diagnostic")
+        result = dict(head=self.head, state="reviewed", findings=[], checks=[], static_checks=[
+            dict(path="demo", findings=[evidence])])
+        def receipt(**overrides):
+            return private_result(json.dumps(result | overrides), self.head)
+        self.assertEqual(receipt()["findings"][0]["title"], "lint")
+        self.assertEqual(receipt(dropped=[{"reason": "unverified"}])["state"], "partial")
+        self.assertEqual(receipt(head="c"*40)["state"], "failed")
+
+    def test_refuses_world_accessible_or_symlinked_queue(self):
+        loose = self.path / "loose"
+        loose.mkdir()
+        loose.chmod(0o755)
+        with self.assertRaises(ValueError):
+            ShepherdQueue(loose)
+        link = self.path / "linked"
+        link.symlink_to(self.path / "handoff")
+        with self.assertRaises(ValueError):
+            ShepherdQueue(link)
+
+    def test_stop_after_review_state_rebuild_and_terminal_review_race(self):
+        self.jobs.shepherd = self.queue
+        self.poll([self.note(91, "/shepherd")])
+        self.queue.request_review(self.job, self.head)
+        self.assertTrue(self.queue.pending_reviews())
+        with patch("cursor_pr.discovery.open_changes", return_value=([7], True)), \
+             patch("cursor_pr.discovery.comment_threads", return_value=({7: [self.note(92, "/shepherd stop")]}, True)):
+            cycle({self.project.key: self.project}, self.path, self.jobs,
+                  {self.project.key: self.now + timedelta(days=1)})
+        self.assertFalse(self.queue.start_review(self.job, self.head, 10, 100))
+        self.assertEqual(self.queue.review_result(self.job, self.head)["state"], "stopped")
+        self.assertEqual(self.queue.usage(self.job), (0, 0))
+
+    def test_revoked_requester_blocks_repairs_without_pending_reviews(self):
+        from dataclasses import replace
+        self.jobs.shepherd = self.queue
+        self.poll([self.note(91, "/shepherd")])
+        self.project = replace(self.project, requesters=frozenset({43}))
+        self.poll([self.note(92, "/shepherd", authorId=43)])
+        self.assertIsNone(self.queue.requester(self.job))
+        self.assertFalse(self.queue.reserve(self.job, 10, token_limit=100, attempt_limit=2))
+        self.assertEqual(self.queue.requester((self.project.key, 7, 92)), 43)
+
+    def test_public_queue_and_only_one_private_head_per_discovery(self):
+        self.jobs.shepherd = self.queue
+        self.poll([self.note(91, "/shepherd")])
+        self.queue.request_review(self.job, self.head)
+        self.queue.request_review(self.job, "c" * 40)
+        self.jobs.enqueue(*self.job)
+        with patch("cursor_pr.poll.run_review", side_effect=["reviewed", dict(head=self.head,state="reviewed",findings=[])]) as run:
+            self.poll([])
+        calls = run.call_args_list
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("private_head", calls[0].kwargs)
+        self.assertEqual(calls[1].kwargs["private_head"], self.head)
+        self.assertIsNone(self.queue.review_result(self.job, "c"*40))
+
+    def test_large_receipt_preserves_bounded_evidence(self):
+        rows = [dict(path="x", line=i,end_line=i,title="issue",message="reason") for i in range(1, 102)]
+        result = private_result(json.dumps(dict(head=self.head, state="reviewed", checks=[], findings=rows)), self.head)
+        self.assertEqual(result["state"], "partial")
+        self.assertEqual(result["findings"], rows[:100])
+        self.assertEqual(result["omitted_findings"], 1)
+
+    def test_timeout_keeps_interrupted_receipt(self):
+        self.assertEqual(private_result(None, self.head), dict(state="interrupted", head=self.head, findings=[]))
+
+    def test_skip_oversized_finding_before_counting_kept_findings(self):
+        rows = [dict(path="x", line=1,end_line=1,title="issue",message="x" * 140000)]
+        rows.extend(dict(path="x", line=i,end_line=i,title="issue", message="reason") for i in range(2, 102))
+        result = private_result(json.dumps(dict(head=self.head, state="reviewed", checks=[], findings=rows)), self.head)
+        self.assertEqual(result["findings"], rows[1:])
+        self.assertEqual(result["omitted_findings"], 1)
+
+    def test_handoff_cannot_expose_reviewer_state_by_mounting_its_parent(self):
+        from test_poll_queue import poller
+        state = self.path / "reviewer"
+        state.mkdir(mode=0o700)
+        with self.assertRaises(SystemExit) as stopped:
+            poller(state, env={"SHEPHERD_STATE_DIR": str(self.path)})
+        self.assertEqual(stopped.exception.code, 2)
+        self.assertFalse((self.path / "shepherd.sqlite3").exists())

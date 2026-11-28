@@ -52,11 +52,11 @@ def signature(notes):
                              if isinstance(note.get("createdAt"), str) and len(note["createdAt"]) <= 64), default=""))
 
 
-def is_request(project, number, note, since):
+def is_request(project, number, note, since, commands=COMMANDS):
     author, comment = note.get("authorId"), note.get("databaseId")
     if (type(author) is not int or author not in project.requesters
             or type(comment) is not int or comment < 1 or not isinstance(note.get("body"), str)
-            or note["body"].strip() not in COMMANDS or not note.get("createdAt")
+            or note["body"].strip() not in commands or not note.get("createdAt")
             or note["createdAt"] != note.get("updatedAt")):
         return False
     try:
@@ -126,6 +126,34 @@ def public_gitlab_request(project, number, note):
             and bool(latest.get("created_at")) and latest["created_at"] == latest.get("updated_at"))
 
 
+SHEPHERD_COMMANDS = {"/shepherd", "/shepherd stop"}
+
+
+def shepherd_commands(queue, project, number, notes, since, complete):
+    candidates = [note for note in notes if is_request(project, number, note, since, SHEPHERD_COMMANDS)]
+    if not candidates:
+        return False
+    last = queue.watermark(project.key, number)
+    verified = []
+    for note in candidates:
+        if note["databaseId"] <= last:
+            continue
+        if project.provider == "gitlab":
+            try:
+                if not public_gitlab_request(project, number, note):
+                    continue
+            except (OSError, ValueError, ReviewError, httpx.HTTPError):
+                log.exception("Could not verify GitLab shepherd command %s!%d/%d", project.slug, number, note["databaseId"])
+                complete = False
+                continue
+        verified.append((note["databaseId"], note["authorId"], note["body"].strip()))
+    if not complete:
+        # An unread command could be a stop. Apply known stops, defer starts until a complete read.
+        verified = [row for row in verified if row[2] == "/shepherd stop"]
+    queue.commands(project.key, number, verified)
+    return bool(verified) or not complete
+
+
 def poll_project(project, jobs, since, ack=None, idle=None):
     """Read new requests; return how many open changes were read and how many were left for a later cycle.
 
@@ -135,6 +163,9 @@ def poll_project(project, jobs, since, ack=None, idle=None):
     numbers, listing_complete = open_changes(project)
     waiting = (jobs.waiting(project.key, numbers, time.time(), idle[1], listing_complete)
                if idle is not None else set())
+    queue = jobs.shepherd
+    if queue is not None:
+        shepherd_since = queue.activated(project.key)
     due = [number for number in numbers if number not in waiting]
     read = 0
     for numbers in batched(due, 16):
@@ -146,6 +177,8 @@ def poll_project(project, jobs, since, ack=None, idle=None):
         read += len(threads)
         active = set()
         for number, notes in threads.items():
+            if queue is not None and shepherd_commands(queue, project, number, notes, shepherd_since, complete):
+                active.add(number)
             for note in notes:
                 if not is_request(project, number, note, since):
                     continue

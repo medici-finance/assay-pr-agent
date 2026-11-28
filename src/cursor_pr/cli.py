@@ -581,6 +581,7 @@ def parser():
     mode.add_argument("--change", help="Configured GitHub PR or GitLab MR, e.g. 'org/repo#42'")
     mode.add_argument("--base", help="Local base revision to compare against")
     mode.add_argument("--ci", action="store_true", help="Use provider CI event SHAs in the checkout")
+    p.add_argument("--expected-head", help="Require this exact forge change head before running checks or inference")
     p.add_argument("--expected-change-url", help="Require this exact open forge change before reviewing")
     p.add_argument("--queue", type=Path, help="The poller's request queue, with --request")
     p.add_argument("--request", nargs=3, metavar=("PROJECT", "NUMBER", "COMMENT"),
@@ -628,6 +629,9 @@ def execute_review(args, verification_resources):
     if args.visual and args.sarif:
         raise ReviewError("--visual reports no findings, so there is nothing to write with --sarif")
     root = args.repo.resolve()
+    expected_head = getattr(args, "expected_head", None)
+    if expected_head is not None and (not args.change or not valid_sha(expected_head)):
+        raise ReviewError("--expected-head requires --change and a full commit SHA")
     if args.expected_change_url and not args.change:
         raise ReviewError("--expected-change-url requires --change")
     if args.go_analysis_producer and not args.expected_change_url:
@@ -635,6 +639,8 @@ def execute_review(args, verification_resources):
     if args.change:
         change = forge_change(args.change, args.expected_change_url, project=getattr(args, "forge_project", None),
                               with_description=True)
+        if expected_head is not None and change.head != expected_head:
+            raise ReviewError("Forge change moved from the requested head")
     else:
         base, head = ci_refs() if args.ci else (args.base, args.head or "HEAD")
         change = local_change(root, base, head)
