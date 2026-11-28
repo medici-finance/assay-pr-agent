@@ -18,7 +18,7 @@ import time
 
 from .config import FINDINGS_SETTINGS, load_config
 from .shepherd_queue import ShepherdQueue
-from .shepherd_settings import SettingsUnavailable, read_settings
+from .shepherd_settings import SettingsUnavailable, locked_settings, read_settings
 from .credentials import SETUP_INPUTS, forge_credentials
 from .discovery import poll_project
 from .manager import ConfigurationWatch
@@ -386,13 +386,13 @@ def shepherd_reviews(queue, projects, state, pending):
         project = projects[key]
         base = setup.max_input_tokens(state)
         limit = int(os.environ.get("SHEPHERD_MAX_INPUT_TOKENS", 5 * base))
-        settings = read_settings()
-        if settings:
-            if not settings.permits(actor) or actor not in project.requesters:
+        with locked_settings() as settings:
+            if settings:
+                if not settings.permits(actor) or actor not in project.requesters:
+                    continue
+                base, limit, _ = settings.limits(base, limit, 5)
+            if not queue.start_review(job, head, base, limit):
                 continue
-            base, limit, _ = settings.limits(base, limit, 5)
-        if not queue.start_review(job, head, base, limit):
-            continue
         result = dict(state="failed", head=head, findings=[])
         try:
             result = run_review(project, number, state, private_head=head, private_budget=base)

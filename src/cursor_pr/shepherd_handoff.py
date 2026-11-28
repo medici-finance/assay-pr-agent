@@ -1,4 +1,5 @@
 """Project-scoped HTTPS service for the reviewer's private shepherd ledger."""
+from contextlib import nullcontext
 import hashlib
 import hmac
 from http.server import BaseHTTPRequestHandler
@@ -12,7 +13,7 @@ import ssl
 
 from .config import DEFAULT_MAX_INPUT_TOKENS, parse_projects
 from .shepherd_queue import ShepherdQueue
-from .shepherd_settings import read_settings
+from .shepherd_settings import locked_settings
 from .shepherd_tls_server import Server
 from .source import valid_sha
 
@@ -22,7 +23,7 @@ STATIC = "static"
 VERBS = {
     "active": (), "inactive": (), "claim": (), "usage": (), "reserve": ("head", "tokens", "operation"),
     "request-review": ("head",), "review": ("head",), "admit": ("head", "candidate", "kind", "operation"),
-    "receipts": (), "take-receipt": ("operation",), "delivered": (),
+    "receipts": (), "take-receipt": ("operation", "event"), "delivered": ("event",), "landed": ("candidate",),
     "settle": ("candidate",), "probe": ("candidate",), "finish": ("status", "reason", "head"),
 }
 
@@ -54,7 +55,7 @@ def positive(value):
 
 
 class Service:
-    def __init__(self, queue, projects, base, total, attempts, settings=read_settings):
+    def __init__(self, queue, projects, base, total, attempts, settings=None):
         if not all(positive(n) for n in (base, total, attempts)) or attempts > 5:
             raise ValueError("Invalid handoff budget")
         self.queue = queue
@@ -76,6 +77,8 @@ class Service:
             raise Rejected(400)
         if "operation" in body and (not isinstance(body["operation"], str) or not re.fullmatch("[0-9a-f]{32}", body["operation"])):
             raise Rejected(400)
+        if "event" in body and body["event"] != "terminal" and not valid_sha(body["event"]):
+            raise Rejected(400)
         if action == "finish":
             if (body["status"] not in ("ready", "blocked", "failed") or not isinstance(body["reason"], str)
                     or len(body["reason"].encode("utf-8", errors="replace")) > 1024 or (body["status"] == "ready" and not valid_sha(body["head"]))):
@@ -90,8 +93,8 @@ class Service:
         if project not in self.projects:
             raise Rejected(403)
         # Validate the entire projected revision at the point where we serialize admissions.
-        with self.queue.transaction() as q:
-            settings = self.settings()
+        policy = locked_settings() if self.settings is None else nullcontext(self.settings())
+        with policy as settings, self.queue.transaction() as q:
             if body["revision"] != (settings.identity if settings else STATIC):
                 raise Rejected(409)
             q.expire_handoffs()
@@ -120,15 +123,17 @@ class Service:
                 raise Rejected(403)
             fingerprint = json.dumps(body, sort_keys=True)
             if action == "take-receipt":
-                return q.grant(job, action, body["operation"], fingerprint, lambda: q.take_receipt(job))
+                return q.grant(job, action, body["operation"], fingerprint, lambda: q.set_delivery(job, body["event"], "pending", "uncertain"))
             if action == "delivered":
-                return q.delivered(job)
+                return q.set_delivery(job, body["event"], "uncertain", "delivered")
             if action == "usage":
                 return q.usage(job)
             if action == "probe":
                 return q.reserve_probe(job, body["candidate"])
+            if action == "landed":
+                return q.landed(job, body["candidate"], self.authorized(project, actor, settings))
             if action == "settle":
-                return q.settle_push(job, body["candidate"])
+                return q.settle_absent(job, body["candidate"])
             if not self.authorized(project, actor, settings):
                 return None if action == "review" else False
             head = body["head"]
@@ -147,7 +152,7 @@ class Service:
             if action == "finish":
                 if body["status"] == "ready" and (not complete or review.get("findings") != [] or not q.can_finish_head(job, head)):
                     return False
-                return q.finish_for_worker(job, body["status"], body["reason"], head)
+                return q.finish(job, body["status"], reason=body["reason"], head=head)
             spent_attempts, spent_tokens = q.usage(job)
             return bool(complete and q.can_finish_head(job, head) and body["tokens"] <= base
                         and spent_tokens <= total and spent_attempts <= attempts and q.grant(

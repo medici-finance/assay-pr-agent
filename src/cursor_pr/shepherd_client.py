@@ -104,11 +104,14 @@ class RemoteQueue:
     def pending_receipts(self):
         return self.call("receipts")
 
-    def take_receipt(self, job):
-        return self.grant("take-receipt", job)
+    def take_receipt(self, job, event):
+        return self.grant("take-receipt", job, event=event)
 
-    def delivered(self, job):
-        return self.call("delivered", job)
+    def delivered(self, job, event):
+        return self.call("delivered", job, event=event)
+
+    def landed(self, job, candidate):
+        return self.call("landed", job, candidate=candidate)
 
     def reserve_probe(self, job, candidate):
         return self.call("probe", job, candidate=candidate)

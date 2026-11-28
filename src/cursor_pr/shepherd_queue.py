@@ -39,6 +39,9 @@ class ShepherdQueue:
                     PRIMARY KEY(project,number,comment,candidate));
                 CREATE TABLE IF NOT EXISTS handoff_grants(project TEXT, number INTEGER, comment INTEGER,
                     verb TEXT, operation TEXT, fingerprint TEXT, PRIMARY KEY(project,number,comment,verb,operation));
+                CREATE TABLE IF NOT EXISTS handoff_push_receipts(project TEXT, number INTEGER, comment INTEGER,
+                    candidate TEXT, kind TEXT, message TEXT, delivery TEXT DEFAULT 'pending',
+                    PRIMARY KEY(project,number,comment,candidate));
                 CREATE TABLE IF NOT EXISTS handoff_receipts(project TEXT, number INTEGER, comment INTEGER,
                     head TEXT, delivery TEXT DEFAULT 'pending', PRIMARY KEY(project,number,comment));
                 CREATE UNIQUE INDEX IF NOT EXISTS one_active ON runs(project,number) WHERE status='active';
@@ -113,26 +116,39 @@ class ShepherdQueue:
         self.connection.execute("INSERT INTO handoff_grants VALUES(?,?,?,?,?,?)", (*key, fingerprint))
         return True
 
-    def finish_for_worker(self, job, status, reason, head):
-        if not self.finish(job, status, reason=reason):
+    def landed(self, job, candidate, authorized):
+        row = self.connection.execute("""SELECT kind FROM handoff_pushes WHERE project=? AND number=?
+            AND comment=? AND candidate=?""", (*job, candidate)).fetchone()
+        if not row:
             return False
-        self.connection.execute("INSERT INTO handoff_receipts(project,number,comment,head) VALUES(?,?,?,?)",
-                                (*job, head))
+        kind, = row
+        review_pending = authorized and self.can_request_head(job, candidate)
+        if review_pending:
+            self.request_review(job, candidate)
+        disposition = "Independent review requested." if review_pending else "Adoption ended."
+        undo = "git revert " + ("-m 1 " if kind == "merge" else "") + candidate
+        message = f"Pushed {kind} commit `{candidate}`. {disposition} Undo with `{undo}`."
+        self.connection.execute("""INSERT OR IGNORE INTO handoff_push_receipts
+            (project,number,comment,candidate,kind,message) VALUES(?,?,?,?,?,?)""",
+                                (*job, candidate, kind, message))
+        self.settle_push(job, candidate)
         return True
 
     def pending_receipts(self, project, holder):
-        return self.connection.execute("""SELECT number,comment,r.status,o.reason,t.head FROM handoff_receipts t
+        return self.connection.execute("""SELECT number,comment,t.kind,t.message,t.candidate FROM handoff_push_receipts t
+            JOIN handoff_runs h USING(project,number,comment) WHERE project=? AND holder=? AND delivery='pending'
+            UNION ALL SELECT number,comment,r.status,o.reason,t.head FROM handoff_receipts t
             JOIN runs r USING(project,number,comment) JOIN outcomes o USING(project,number,comment)
             JOIN handoff_runs h USING(project,number,comment) WHERE project=? AND holder=? AND delivery='pending'
-            ORDER BY t.rowid LIMIT 50""", (project, holder)).fetchall()
+            LIMIT 50""", (project, holder, project, holder)).fetchall()
 
-    def take_receipt(self, job):
-        return bool(self.connection.execute("""UPDATE handoff_receipts SET delivery='uncertain'
-            WHERE project=? AND number=? AND comment=? AND delivery='pending'""", job).rowcount)
-
-    def delivered(self, job):
-        self.connection.execute("""UPDATE handoff_receipts SET delivery='delivered'
-            WHERE project=? AND number=? AND comment=? AND delivery='uncertain'""", job)
+    def set_delivery(self, job, event, old, new):
+        if event == "terminal":
+            return bool(self.connection.execute("""UPDATE handoff_receipts SET delivery=?
+                WHERE project=? AND number=? AND comment=? AND delivery=?""", (new, *job, old)).rowcount)
+        return bool(self.connection.execute("""UPDATE handoff_push_receipts SET delivery=?
+            WHERE project=? AND number=? AND comment=? AND candidate=? AND delivery=?""",
+                                            (new, *job, event, old)).rowcount)
 
     def reserve_head(self, job, head, tokens, *, token_limit, attempt_limit):
         if self.connection.execute("SELECT 1 FROM repair_reservations WHERE project=? AND number=? AND comment=? AND head=?",
@@ -216,12 +232,12 @@ class ShepherdQueue:
 
     def reconcile(self, projects):
         """Revoke active jobs whose project or authorized requester was removed by setup."""
-        with self._db(immediate=True) as db:
-            for key, number, comment, actor in db.execute(
+        with self.transaction() as queue:
+            queue.expire_handoffs()
+            for key, number, comment, actor in queue.connection.execute(
                     "SELECT project,number,comment,actor FROM runs WHERE status='active'").fetchall():
                 if key not in projects or actor not in projects[key].requesters:
-                    db.execute("UPDATE runs SET status='blocked',finished=? WHERE project=? AND number=? AND comment=?",
-                               (time.time(), key, number, comment))
+                    queue.finish((key, number, comment), "blocked", reason="The adoption was disabled or its requester was revoked.")
 
     def active(self):
         with self._db() as db:
@@ -241,6 +257,9 @@ class ShepherdQueue:
                     AND comment=? AND status='active'""", (status, time.time(), *job)).rowcount
             if changed and reason is not None:
                 db.execute("INSERT INTO outcomes VALUES(?,?,?,?)", (*job, reason))
+                db.execute("""INSERT INTO handoff_receipts(project,number,comment,head)
+                    SELECT project,number,comment,? FROM handoff_runs WHERE project=? AND number=? AND comment=?
+                    AND holder IS NOT NULL""", (head, *job))
             return bool(changed)
 
     def usage(self, job):
@@ -293,6 +312,14 @@ class ShepherdQueue:
             ON CONFLICT(project,number,comment,candidate) DO UPDATE
             SET attempts=attempts+1,next_probe=excluded.next_probe
             WHERE attempts<3 AND next_probe<=?""", (now+60, *job, candidate, now)).rowcount)
+
+    def settle_absent(self, job, candidate):
+        probes = self.connection.execute("""SELECT attempts FROM handoff_rechecks
+            WHERE project=? AND number=? AND comment=? AND candidate=?""", (*job, candidate)).fetchone()
+        if probes != (3,) or self.requester(job) is not None:
+            return False
+        self.settle_push(job, candidate)
+        return True
 
     def settle_push(self, job, candidate):
         with self._db() as db:

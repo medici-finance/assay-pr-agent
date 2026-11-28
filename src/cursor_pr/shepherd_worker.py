@@ -138,7 +138,13 @@ class Worker:
                         if isinstance(self.queue, RemoteQueue):
                             record["inference_head"] = snap.head
                             self.save(job, record)
-                        return self.queue.reserve(job, tokens, head=snap.head, token_limit=total, attempt_limit=attempts)
+                        try:
+                            return self.queue.reserve(job, tokens, head=snap.head, token_limit=total, attempt_limit=attempts)
+                        except RevisionChanged:
+                            # The first request was rejected before any debit or provider invocation.
+                            record.pop("inference_head", None)
+                            self.save(job, record)
+                            raise
 
                     result = propose(Path(directory), base=common, head=snap.head, evidence=blob,
                                      model=os.getenv("REVIEW_MODEL"), max_input_tokens=budget, allowed_paths=self.paths,
@@ -184,18 +190,30 @@ class Worker:
         except Handoff as error:
             self.finish(job, record, "blocked", str(error), snap)
 
+    def remember_push(self, job, record, commit, kind):
+        commits = record.setdefault("commits", [])
+        if commit not in commits:
+            commits.append(commit)
+        if record.get("candidate") == commit:
+            record.update(expected=commit, undo="git revert " + ("-m 1 " if kind == "merge" else "") + commit)
+            record.pop("candidate")
+            record.pop("awaiting_admission", None)
+        self.save(job, record)
+
     def landed(self, job, record, commit):
         kind = record["kind"]
+        if isinstance(self.queue, RemoteQueue):
+            if not self.queue.landed(job, commit):
+                raise Handoff("The landed commit has no matching admission in the ledger.")
+            self.remember_push(job, record, commit, kind)
+            self.deliver_receipts()
+            return
         undo = "git revert " + ("-m 1 " if kind == "merge" else "") + commit
         self.queue.request_review(job, commit)
         disposition = ("Readiness requires an independent review of this commit."
                        if self.queue.requester(job) is not None else "Adoption ended.")
         self.queue.settle_push(job, commit)
-        record.update(expected=commit, undo=undo)
-        record["commits"].append(commit)
-        record.pop("candidate")
-        record.pop("awaiting_admission", None)
-        self.save(job, record)
+        self.remember_push(job, record, commit, kind)
         self.notify(job, f"Pushed {kind} commit `{commit}`. {disposition} Undo with `{undo}`.")
 
     def reconcile_inactive(self):
@@ -214,14 +232,18 @@ class Worker:
                 if self.forge.contains_commit(tip, candidate):
                     if record.get("candidate") == candidate:
                         self.landed(job, record, candidate)
-                else:
-                    record["unconfirmed_push"] = candidate
-                    record["negative_reads"] = record.get("negative_reads", 0) + 1
-                    record["recheck_after"] = time.time() + 60
-                    self.save(job, record)
-                    if record["negative_reads"] < 3:
-                        continue
-                self.queue.settle_push(job, candidate)
+                    elif isinstance(self.queue, RemoteQueue):
+                        self.queue.landed(job, candidate)
+                        self.deliver_receipts()
+                    if not isinstance(self.queue, RemoteQueue):
+                        self.queue.settle_push(job, candidate)
+                    continue
+                record["unconfirmed_push"] = candidate
+                record["negative_reads"] = record.get("negative_reads", 0) + 1
+                record["recheck_after"] = time.time() + 60
+                self.save(job, record)
+                if record["negative_reads"] >= 3:
+                    self.queue.settle_push(job, candidate)
             except (Handoff, httpx.HTTPError, ValueError, TypeError, KeyError, OSError):
                 log.warning("Could not reconcile inactive shepherd push on %s %s", project, number)
 
@@ -245,13 +267,17 @@ class Worker:
                 record = value if isinstance(value, dict) else {}
             except (ValueError, OSError):
                 record = {}
-            record.update(state=state, reason=reason)
-            self.save(job, record)
-            usage = self.queue.usage(job)
-            if self.queue.take_receipt(job):
+            if state in ("merge", "repair"):
+                event, message = head, reason
+                self.remember_push(job, record, head, state)
+            else:
+                event = "terminal"
                 message = reason + (f" Observed head `{head}`." if head else "")
-                if self.notify(job, message, usage=usage):
-                    self.queue.delivered(job)
+                record.update(state=state, reason=reason)
+                self.save(job, record)
+            usage = self.queue.usage(job)
+            if self.queue.take_receipt(job, event) and self.notify(job, message, usage=usage):
+                self.queue.delivered(job, event)
 
     def finish(self, job, record, state, reason, snap):
         if isinstance(self.queue, RemoteQueue):

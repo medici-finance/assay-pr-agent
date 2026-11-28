@@ -1,6 +1,9 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -99,7 +102,8 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(self.queue.usage(self.job), (1, 7))
         self.assertTrue(self.worker.admit_push(self.job, self.head, self.next, kind="repair"))
         self.assertFalse(self.worker.admit_push(self.job, self.head, self.next, kind="repair"))
-        self.worker.settle_push(self.job, self.next)
+        self.assertFalse(self.worker.settle_push(self.job, self.next))
+        self.assertTrue(self.worker.landed(self.job, self.next))
         self.assertFalse(self.reserve(self.next))  # No independent review of the candidate.
         self.assertFalse(self.worker.finish(self.job, "ready", reason="ready", head=self.head))
 
@@ -125,7 +129,8 @@ class HandoffTests(unittest.TestCase):
 
     def test_stop_and_revocation_refuse_final_admission_and_one_merge_per_adoption(self):
         self.assertTrue(self.worker.admit_push(self.job, self.head, self.next, kind="merge"))
-        self.worker.settle_push(self.job, self.next)
+        self.assertFalse(self.worker.settle_push(self.job, self.next))
+        self.assertTrue(self.worker.landed(self.job, self.next))
         self.assertFalse(self.worker.admit_push(self.job, self.next, "c"*40, kind="merge"))
         self.queue.commands(*self.job[:2], [(12, 17, "/shepherd stop")])
         self.assertFalse(self.worker.admit_push(self.job, self.head, self.next, kind="repair"))
@@ -281,3 +286,103 @@ class HandoffTests(unittest.TestCase):
         record = json.loads(runtime.path(self.job).read_text())
         self.assertNotIn("candidate", record)
         self.assertNotIn("merged", record)
+
+    def test_first_reservation_revision_rejection_clears_only_the_uncharged_marker(self):
+        runtime = self.runtime()
+        self.verdict(["fix"])
+        original = self.worker.reserve
+        def change_revision(*args, **kwargs):
+            self.settings = parse({"schema": 1, "revision": 2, "enabled": True})
+            return original(*args, **kwargs)
+        def repair(*args, reserve, **kwargs):
+            self.assertTrue(reserve(2))
+            return Mock(status="proposed", patch=b"diff")
+        with patch("cursor_pr.shepherd_worker.propose", side_effect=repair):
+            with patch.object(self.worker, "reserve", side_effect=change_revision), self.assertRaises(Unavailable):
+                runtime.process(self.job)
+            self.assertEqual(self.queue.usage(self.job), (0, 5))
+            self.assertNotIn("inference_head", json.loads(runtime.path(self.job).read_text()))
+            self.runtime().process(self.job)
+        self.repo.push.assert_called_once()
+
+    def test_reservation_response_lost_before_policy_rejection_retains_uncertainty(self):
+        runtime = self.runtime()
+        self.verdict(["fix"])
+        self.dropped["reserve"] = 1
+        def change(_):
+            self.settings = parse({"schema": 1, "revision": 2, "enabled": False})
+        self.after_drop = change
+        def repair(*args, reserve, **kwargs):
+            reserve(2)
+            self.fail("Uncertain debit must not reach provider")
+        with patch("cursor_pr.shepherd_worker.propose", side_effect=repair), self.assertRaises(Unavailable):
+            runtime.process(self.job)
+        self.assertEqual(self.queue.usage(self.job), (1, 7))
+        self.assertEqual(json.loads(runtime.path(self.job).read_text())["inference_head"], self.head)
+
+    def test_reviewer_reconciliation_queues_a_receipt_for_revoked_claimed_jobs(self):
+        runtime = self.runtime()
+        self.queue.reconcile({})
+        self.queue.reconcile({})
+        runtime.deliver_receipts()
+        self.forge.notice.assert_called_once()
+        self.assertIn("revoked", self.forge.notice.call_args.args[1])
+        with sqlite3.connect(self.queue.path) as db:
+            # Other project has an unclaimed adoption so no worker can receive its outbox entry.
+            self.assertEqual(db.execute("SELECT project,delivery FROM handoff_receipts").fetchall(),
+                             [(self.project, "delivered")])
+
+    def test_offline_worker_gets_deadline_receipt_after_independent_reviewer_cycle(self):
+        runtime = self.runtime()
+        with sqlite3.connect(self.queue.path) as db:
+            db.execute("UPDATE handoff_runs SET deadline=0")
+        self.queue.reconcile(self.projects)
+        self.assertNotIn(list(self.job), self.worker.active())
+        runtime.deliver_receipts()
+        self.assertIn("deadline", self.forge.notice.call_args.args[1])
+
+    def test_lost_push_settlement_reply_delivers_undo_after_stop_and_restart(self):
+        runtime = self.runtime()
+        self.repo.fetch.return_value = "f"*40
+        self.repo.merge_base_tip.return_value = self.next
+        self.dropped["landed"] = 1
+        self.after_drop = lambda _: self.queue.commands(*self.job[:2], [(12, 17, "/shepherd stop")])
+        with self.assertRaises(Unavailable):
+            runtime.process(self.job)
+        self.repo.push.assert_called_once()
+        self.forge.notice.assert_not_called()
+        self.assertEqual(self.worker.active(), [])
+        self.assertEqual(self.worker.inactive_pushes(self.project), [])
+        restarted = self.runtime()
+        restarted.deliver_receipts()
+        restarted.deliver_receipts()
+        self.forge.notice.assert_called_once()
+        self.assertIn("git revert -m 1 " + self.next, self.forge.notice.call_args.args[1])
+        record = json.loads(restarted.path(self.job).read_text())
+        self.assertEqual(record["expected"], self.next)
+        self.assertEqual(record["commits"], [self.next])
+        self.assertNotIn("candidate", record)
+        self.repo.push.assert_not_called()
+
+    def test_reviewer_holds_revision_lock_through_ledger_commit(self):
+        self.service.settings = None
+        settings_file = self.root / "settings.json"
+        settings_file.write_text(json.dumps({"schema": 1, "revision": 1, "enabled": True, "max_total_tokens": 12}))
+        ledger = self.root / "ledger"
+        transaction = self.queue.transaction
+        def check_lock():
+            fd = os.open(ledger, os.O_RDONLY)
+            try:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(fd)
+        @contextmanager
+        def observed():
+            check_lock()
+            with transaction() as queue:
+                yield queue
+            check_lock()
+        with patch.dict(os.environ, SHEPHERD_SETTINGS_FILE=str(settings_file), SHEPHERD_STATE_DIR=str(ledger)), \
+             patch.object(self.queue, "transaction", observed):
+            self.assertEqual(self.worker.requester(self.job), 17)
