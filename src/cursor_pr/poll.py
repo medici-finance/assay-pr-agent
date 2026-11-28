@@ -369,8 +369,9 @@ def private_result(stdout, head):
                 continue
             bounded.append(finding)
             remaining -= size
-        if len(bounded) != len(findings):
-            return dict(head=head, state="partial", findings=bounded, omitted_findings=len(findings)-len(bounded))
+        omitted = report.get("omitted_findings", 0) + len(findings) - len(bounded)
+        if omitted:
+            return dict(head=head, state="partial", findings=bounded, omitted_findings=omitted)
         return dict(head=head, state=state, findings=findings)
     except (AttributeError, KeyError, IndexError, TypeError, ValueError):
         return failed
@@ -487,12 +488,17 @@ def read_all(descriptor, seconds):
 def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
     if ack is not None:
         ack.settle(projects)
-    if jobs.shepherd is not None:
-        jobs.shepherd.reconcile(projects)
+    queue = jobs.shepherd
+    if queue is not None:
+        try:
+            queue.reconcile(projects)
+        except (sqlite3.Error, OSError):
+            log.exception("Shepherd handoff unavailable; will retry next cycle")
+            queue = None
     polled = [0, 0]
     for project in projects.values():
         try:
-            counts = poll_project(project, jobs, since[project.key], ack, idle)
+            counts = poll_project(project, jobs, since[project.key], ack, idle, shepherd=queue)
             if idle is not None:
                 polled = [total + count for total, count in zip(polled, counts)]
         except Exception:
@@ -518,8 +524,14 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
         status = jobs.finish(job, status)
         if ack is not None and key in projects:
             ack.finished(projects[key], number, comment, status)
-    if jobs.shepherd is not None:
-        shepherd_reviews(jobs.shepherd, projects, state)
+    if queue is not None:
+        try:
+            # No private review runs between cycles. A temporary database outage may have
+            # prevented the last review from saving its result after spending its reservation.
+            queue.interrupted()
+            shepherd_reviews(queue, projects, state)
+        except (sqlite3.Error, OSError):
+            log.exception("Shepherd review queue unavailable; will retry next cycle")
 
 
 @contextmanager
@@ -601,8 +613,9 @@ def main():
             base_tokens = setup.max_input_tokens(state)
             shepherd = None
             if directory := os.getenv("SHEPHERD_STATE_DIR"):
-                if state.is_relative_to(Path(directory).resolve()):
-                    raise ValueError("SHEPHERD_STATE_DIR must not contain reviewer state")
+                resolved = Path(directory).resolve()
+                if state.is_relative_to(resolved) or resolved.is_relative_to(state):
+                    raise ValueError("SHEPHERD_STATE_DIR and reviewer state must be disjoint directories")
                 if not 0 < int(os.environ.get("SHEPHERD_MAX_INPUT_TOKENS", 5 * base_tokens)) < 2**63:
                     raise ValueError("SHEPHERD_MAX_INPUT_TOKENS must be a positive SQLite integer")
                 shepherd = ShepherdQueue(directory)

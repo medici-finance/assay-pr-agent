@@ -32,7 +32,9 @@ class ShepherdQueue:
                     status TEXT NOT NULL, result TEXT, PRIMARY KEY(project,number,comment,head));
                 CREATE TRIGGER IF NOT EXISTS settle_reviews AFTER UPDATE OF status ON runs
                     WHEN OLD.status='active' AND NEW.status!='active' BEGIN
-                    UPDATE reviews SET status='done', result=json_object('state',NEW.status,'head',head,'findings',json_array())
+                    UPDATE reviews SET status='done', result=json_object(
+                        'state',CASE NEW.status WHEN 'ready' THEN 'superseded' ELSE NEW.status END,
+                        'head',head,'findings',json_array())
                     WHERE project=NEW.project AND number=NEW.number AND comment=NEW.comment AND status!='done';
                 END;
             """)
