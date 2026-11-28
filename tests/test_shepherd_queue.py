@@ -112,6 +112,31 @@ class ShepherdIntakeTests(unittest.TestCase):
         self.assertEqual(self.queue.active(), [])
         self.assertIsNone(self.queue.requester(self.job))
 
+    def test_private_review_debit_holds_the_settings_revision_lock(self):
+        import fcntl
+        policy = self.path / "settings.json"
+        policy.write_text(json.dumps({"schema": 1, "revision": 1, "enabled": True}))
+        self.jobs.shepherd = self.queue
+        self.poll([self.note(91, "/shepherd")])
+        self.queue.request_review(self.job, self.head)
+        held = []
+        start = self.queue.start_review
+        def debit(*args):
+            descriptor = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held.append(False)
+            except BlockingIOError:
+                held.append(True)
+            finally:
+                os.close(descriptor)
+            return start(*args)
+        with patch.dict(os.environ, SHEPHERD_STATE_DIR=str(self.path), SHEPHERD_SETTINGS_FILE=str(policy)), \
+             patch.object(self.queue, "start_review", side_effect=debit), \
+             patch("cursor_pr.poll.run_review", return_value=dict(head=self.head, state="reviewed", findings=[])):
+            self.poll([self.note(91, "/shepherd")])
+        self.assertEqual(held, [True])
+
     def test_gitlab_visibility_and_failed_lookup_defer_start(self):
         self.project = project_from(dict(provider="gitlab", url="https://gitlab.com/acme/demo",
                                          requester_ids=[42], checkout=str(self.path)))
