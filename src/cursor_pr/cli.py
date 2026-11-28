@@ -140,12 +140,12 @@ def fit_patch(files, checks, limit, title, description, *, model=None, **options
     def pack_scope(skipped):
         return pack(files, checks, frozenset(skipped), title, description, **options)
 
-    def narrow_prefix(order, first, packed, counted):
+    def narrow_prefix(order, first, packed, counted, fixed=frozenset()):
         # Check exact counts because standalone and combined token boundaries differ.
         last = len(order)
         while max(counted) <= limit and first < last:
             length = (first + last) // 2
-            candidate = pack_scope(order[:length])
+            candidate = pack_scope(fixed.union(order[:length]))
             candidate_counts = token_counts(candidate[0], model)
             if max(candidate_counts) <= limit:
                 packed, counted, last = candidate, candidate_counts, length
@@ -172,17 +172,26 @@ def fit_patch(files, checks, limit, title, description, *, model=None, **options
     fits = packed[3] and max(counts) <= limit
     if fits and len(overhead) > 1 and len(skipped) > 1:
         # An earlier greedy choice can become unnecessary after later removals.
-        # Try adding back plausible files in reverse order and recount the whole prompt.
+        # Plan restorations together and recount once, then trim the batch if needed.
+        restored = []
+        projected = counts
         for path in reversed(dropped):
-            if len(skipped) == 1:
+            if len(restored) == len(skipped) - 1:
                 break  # The full prompt is already known to be over budget.
-            if path not in fits_alone or any(total + size > limit for total, size in zip(counts, sizes[path])):
-                continue
-            candidate = pack_scope(skipped - {path})
+            added = tuple(total + size for total, size in zip(projected, sizes[path]))
+            if path in fits_alone and max(added) <= limit:
+                restored.append(path)
+                projected = added
+        if restored:
+            fixed = skipped.difference(restored)
+            candidate = pack_scope(fixed)
             candidate_counts = token_counts(candidate[0], model)
             if max(candidate_counts) <= limit:
                 packed, counts = candidate, candidate_counts
-                skipped.remove(path)
+                skipped = fixed
+            else:
+                packed, counts, omitted = narrow_prefix(restored[::-1], 1, packed, counts, fixed)
+                skipped = fixed.union(omitted)
         if len(skipped) > 2:
             quotas = Counter(priorities[path] for path in skipped)
             pair = engine.complementary_pair(sizes, priorities, quotas, full_counts)

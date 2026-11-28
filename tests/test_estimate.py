@@ -226,6 +226,22 @@ class EstimateTests(unittest.TestCase):
         self.assertLessEqual(estimated, limit)
         self.assertNotEqual(degraded, ["05.py", "06.py"])
 
+    def test_unknown_model_recounts_bulk_restorations_in_batches(self):
+        def change(path, words):
+            return source.File(path, "@@ -0,0 +1 @@\n+#" + " hello" * words + "\n", "added")
+
+        large = change("large.py", 3000)
+        tests = [change(f"tests/test_{index:03}.py", 30) for index in range(80)]
+        files = [large, change("small.py", 1500), *tests]
+        limit = engine.tokens(engine.pack([large], [])[0]) + 10
+        with patch.object(cli, "pack", wraps=engine.pack) as pack:
+            _, estimated, _, degraded = cli.fit(files, [], limit)
+        self.assertIn("large.py", degraded)
+        self.assertGreater(sum(file.path not in degraded for file in tests), 20)
+        self.assertLessEqual(estimated, limit)
+        full_packs = sum(len(call.args[0]) == len(files) for call in pack.call_args_list)
+        self.assertLess(full_packs, 20)
+
 
 if __name__ == "__main__":
     unittest.main()
