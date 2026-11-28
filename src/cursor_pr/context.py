@@ -12,7 +12,7 @@ import threading
 
 from .discovery import COMMANDS, help_text
 from .drift import git
-from .engine import rank, tokens
+from .engine import estimate_models, rank, token_counts
 from .providers import LABELS
 from .source import ReviewError, base_line, hunks, child_env, git as git_bytes, valid_sha
 
@@ -343,11 +343,14 @@ def gather(tier, root, checkout, change, files, drifted, notes):
 
 def clip(text, allowance, *, headed=False, model=None):
     """Clip a block to complete lines, keeping content beyond its generated headings."""
+    def exceeds(candidate, reserve=0):
+        return any(size > room - reserve for size, room in zip(token_counts(candidate, model), allowance))
+
     lines = file_lines(text)
     keep = len(lines)
-    cut = tokens(text, model) > allowance
+    cut = exceeds(text)
     if cut:
-        while keep and tokens("\n".join(lines[:keep]), model) > allowance - 8:
+        while keep and exceeds("\n".join(lines[:keep]), reserve=8):
             keep = int(keep * 0.8)
     if not any(line.strip() and (not headed or not line.startswith("## ")) for line in lines[1:keep]):
         return "", True
@@ -357,8 +360,9 @@ def clip(text, allowance, *, headed=False, model=None):
 
 
 def assemble(names, raw, allowance, *, model=None):
-    """Fit the named blocks into an allowance, in order. Returns the text and each block's fate."""
-    parts, fates, left = [], [], allowance
+    """Fit blocks to a shared allowance or to separate allowances in tokenizer order."""
+    parts, fates = [], []
+    left = (allowance,) * len(estimate_models(model)) if isinstance(allowance, int) else allowance
     for position, name in enumerate(names):
         text = raw.get(name)
         if text is None:
@@ -367,11 +371,12 @@ def assemble(names, raw, allowance, *, model=None):
         if not text.strip():
             fates.append({"name": name, "state": "empty"})
             continue
-        share = max(0, left) // sum(1 for later in names[position:] if raw.get(later))
+        remaining = sum(1 for later in names[position:] if raw.get(later))
+        share = tuple(max(0, room) // remaining for room in left)
         kept, cut = (clip(f"# {name.capitalize()}\n{text}", share, headed=name in HEADED_BLOCKS, model=model)
-                     if share > 16 else ("", True))
+                     if min(share) > 16 else ("", True))
         if kept:
             parts.append(kept)
-            left -= tokens(kept, model) + 2
+            left = tuple(room - size - 2 for room, size in zip(left, token_counts(kept, model)))
         fates.append({"name": name, "state": "dropped" if not kept else ("truncated" if cut else "included")})
     return "\n\n".join(parts), fates

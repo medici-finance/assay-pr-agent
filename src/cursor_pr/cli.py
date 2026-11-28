@@ -32,7 +32,7 @@ from .sync import scan_checkout
 from . import forge_status
 from .discovery import COMMANDS, context_comments, help_text
 from .engine import (MAX_FINDINGS, CursorFailure, fit_verification, merge_findings, pack, prompt_advisories, rank,
-                     render_sections, review, tokens, visible_advisories)
+                     render_sections, review, token_counts, tokens, visible_advisories)
 from .source import (ReviewError, ci_refs, classify_absent, forge_change, local_change, open_change, post_comment,
                      valid_sha)
 from . import visual
@@ -101,7 +101,8 @@ def fit_patch(files, checks, limit, title, description, *, model=None, **options
     """
     prompt, anchors, unseen, has_text = full_pack = pack(
         files, checks, title=title, description=description, **options)
-    estimated = full = tokens(prompt, model) if has_text else 0
+    counts = token_counts(prompt, model) if has_text else (0,)
+    estimated = full = max(counts)
     if full <= limit:
         return full_pack, full, full, [], bool(title or description)
     if title or description:
@@ -116,14 +117,20 @@ def fit_patch(files, checks, limit, title, description, *, model=None, **options
         for finding in check["findings"]:
             findings_by_path[finding["path"]].append(finding)
     singleton = dict(options, scoped=options["scoped"] or len(files) > 1)
-    overhead = tokens(pack([], [], title=title, description=description, **singleton)[0], model)
+    overhead = token_counts(pack([], [], title=title, description=description, **singleton)[0], model)
     sizes = {}
+    fits_alone = set()
     for file in files:
         if options["rendered"][file.path][0] is not None:
             file_checks = [{"findings": findings_by_path.get(file.path, ())}]
             standalone, _, _, _ = pack([file], file_checks, title=title, description=description, **singleton)
-            sizes[file.path] = tokens(standalone, model) - overhead
-    queue = sorted(sizes, key=lambda path: (overhead + sizes[path] <= limit, rank(path), -sizes[path], path))
+            standalone_counts = token_counts(standalone, model)
+            if max(standalone_counts) <= limit:
+                fits_alone.add(file.path)
+            # Estimate the reduction in the full prompt's limiting count, keeping the encodings separate.
+            remaining = max(total - (size - shared) for total, size, shared in zip(counts, standalone_counts, overhead))
+            sizes[file.path] = full - remaining
+    queue = sorted(sizes, key=lambda path: (path in fits_alone, rank(path), -sizes[path], path))
     dropped = []
     batch_start = 0
     while estimated > limit and queue:
@@ -170,7 +177,9 @@ def shown_description(kind, fates):
 def with_context(files, checks, packed, estimated, dropped, limit, cap, names, raw, *, rendered, focus="",
                  scoped=False, description_kind="", model=None):
     """Fit tier-specific context to an already selected scope."""
-    text, fates = context.assemble(names, raw, limit - estimated - (120 if focus else 80), model=model)
+    room = limit - (120 if focus else 80)
+    allowance = tuple(room - count for count in token_counts(packed[0], model))
+    text, fates = context.assemble(names, raw, allowance, model=model)
     options = dict(max_findings=cap, focus=focus, rendered=rendered, scoped=scoped)
     baseline = estimated
     if text:
@@ -851,7 +860,7 @@ def execute_review(args, verification_resources):
                 continue
             history_text = "\n".join(json.dumps(notice, ensure_ascii=False) for notice in notices)
             wider, fates_with_history = context.assemble(
-                (*names, history_name), {**raw, history_name: history_text}, tokens(original_context, args.model),
+                (*names, history_name), {**raw, history_name: history_text}, token_counts(original_context, args.model),
                 model=args.model)
             replacements = fates_with_history[:-1]
             previous_kind = shown_description(description_kind, blocks)

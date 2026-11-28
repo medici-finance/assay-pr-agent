@@ -364,11 +364,16 @@ def estimate_models(model):
     return (ESTIMATE_MODELS[name],) if name in ESTIMATE_MODELS else tuple(ESTIMATE_MODELS.values())
 
 
-def tokens(prompt, model=None):
+def token_counts(prompt, model=None):
+    """Return each applicable encoding's count in the order selected by estimate_models."""
     from pr_agent.algo.token_handler import TokenEncoder
 
-    return max(len(TokenEncoder.get_token_encoder(name).encode(prompt, disallowed_special=()))
-               for name in estimate_models(model))
+    return tuple(len(TokenEncoder.get_token_encoder(name).encode(prompt, disallowed_special=()))
+                 for name in estimate_models(model))
+
+
+def tokens(prompt, model=None):
+    return max(token_counts(prompt, model))
 
 
 YAML_TAG = "tag:yaml.org,2002:"

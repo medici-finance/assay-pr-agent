@@ -37,13 +37,13 @@ class EstimateTests(unittest.TestCase):
     def test_the_budget_uses_the_selected_model(self):
         files = [source.File("a.py", "@@ -0,0 +1 @@\n+x = 1\n", "added"),
                  source.File("big.py", "@@ -0,0 +1,400 @@\n" + "".join(f"+value_{n} = compute({n})\n" for n in range(400)), "added")]
-        with patch.object(cli, "tokens", wraps=engine.tokens) as counter:
+        with patch.object(engine, "estimate_models", wraps=engine.estimate_models) as counter:
             cli.fit(files[:1], [], 6000, model="gpt-4-turbo")
             # Over the limit, so the per-file sizes, the overhead and the recount are all counted too.
             degraded = cli.fit(files, [], 2500, model="gpt-4-turbo")[3]
         self.assertEqual(degraded, ["big.py"])
         self.assertGreater(len(counter.call_args_list), 4)
-        self.assertEqual({call.args[1] if len(call.args) > 1 else None for call in counter.call_args_list}, {"gpt-4-turbo"})
+        self.assertEqual({call.args[0] for call in counter.call_args_list}, {"gpt-4-turbo"})
 
     def test_fallback_budget_uses_the_same_encoding_for_overhead_and_each_file(self):
         description = "日本語のテキストです" * 150
@@ -54,6 +54,36 @@ class EstimateTests(unittest.TestCase):
         limit = engine.tokens(prompt)
         _, estimated, _, degraded = cli.fit(files, [], limit, description=description)
         self.assertEqual((estimated, degraded), (limit, [large.path]))
+
+    def test_unknown_model_ranks_files_by_reduction_in_the_limiting_count(self):
+        files = [
+            source.File("a.py", "@@ -0,0 +1 @@\n+#" + "日本語のテキストです" * 220 + "\n", "added"),
+            source.File("b.py", "@@ -0,0 +1 @@\n+#" + " tiktoken" * 610 + "\n", "added"),
+            source.File("c.py", "@@ -0,0 +1 @@\n+#" + " tiktoken" * 600 + "\n", "added"),
+        ]
+        expected = engine.pack(files, [], frozenset({"b.py"}))[0]
+        limit = engine.tokens(expected)
+        self.assertGreater(engine.tokens(engine.pack(files, [], frozenset({"a.py"}))[0]), limit)
+        packed, estimated, _, degraded = cli.fit(files, [], limit)
+        self.assertEqual((packed[0], estimated, degraded), (expected, limit, ["b.py"]))
+
+    def test_unknown_model_keeps_context_that_fits_both_encodings(self):
+        files = [source.File("a.py", "@@ -0,0 +1 @@\n+#" + " tiktoken" * 500 + "\n", "added")]
+        rendered = engine.render_sections(files)
+        packed = engine.pack(files, [], rendered=rendered)
+        name = "change description"
+        raw = {name: "日本語のテキストです" * 20}
+        block = "# Change description\n" + raw[name]
+        patch_counts = engine.token_counts(packed[0])
+        context_counts = engine.token_counts(block)
+        limit = max(patch_size + context_size for patch_size, context_size in zip(patch_counts, context_counts)) + 82
+        self.assertGreater(max(patch_counts) + max(context_counts) + 80, limit)
+        _, estimated, fates, text, _ = cli.with_context(
+            files, [], packed, max(patch_counts), [], limit, engine.MAX_FINDINGS, (name,), raw, rendered=rendered,
+        )
+        self.assertEqual(fates, [{"name": name, "state": "included"}])
+        self.assertEqual(text, block)
+        self.assertLessEqual(estimated, limit)
 
 
 if __name__ == "__main__":
