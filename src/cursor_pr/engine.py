@@ -497,6 +497,9 @@ def answer_findings(answer, anchors, *, explain_dropped=False):
         entries, scalars = {}, {}
         evidence_budget = EvidenceBudget()
         remaining = REJECTION_DETAILS if explain_dropped else 0
+        # A finding the model repeats as separate entries is one rejection: it is explained once,
+        # and its copies spend none of the detail budget a different rejection may need.
+        explained = {}
         for node in issues.value:
             if node not in entries:
                 try:
@@ -506,9 +509,13 @@ def answer_findings(answer, anchors, *, explain_dropped=False):
                 else:
                     item = answer_finding(fields, loader, scalars)
                 valid, dropped = finding(item, anchors, normalized=True, evidence_budget=evidence_budget)
-                if dropped and remaining:
-                    dropped = explain_rejection(item, anchors, dropped)
-                    remaining -= 1
+                if dropped and explain_dropped:
+                    key = json.dumps([dropped, item], sort_keys=True, default=repr)
+                    if key in explained:
+                        dropped = explained[key]
+                    elif remaining:
+                        dropped = explained[key] = explain_rejection(item, anchors, dropped)
+                        remaining -= 1
                 entries[node] = valid, dropped
             yield entries[node]
     except RecursionError:

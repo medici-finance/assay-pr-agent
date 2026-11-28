@@ -136,6 +136,20 @@ class ParseAnswerTests(unittest.TestCase):
         dropped = engine.parse_answer(raw, anchors, explain_dropped=True)["dropped"][0]
         self.assertEqual((dropped["unmatched_quote_row"], dropped["diff_markers"]), (2, True))
 
+    def test_a_finding_repeated_as_separate_entries_is_explained_once(self):
+        # Six copies of one rejection, not aliases: each is decoded on its own. They share one explanation
+        # and leave the detail budget for the different rejection after them.
+        anchors = {"a.py": {2: "first()", 3: "second()", 4: "third()"}}
+        copy = dict(issue(end=4), relevant_code="first()\nwrong()\nthird()")
+        other = dict(issue(start=3, end=4), relevant_code="second()\nother()")
+        dropped = engine.parse_answer(envelope([copy] * 6 + [other]), anchors, explain_dropped=True)["dropped"]
+        self.assertEqual(len(dropped), 7)
+        self.assertTrue(all(record == dropped[0] and record["unmatched_quote_row"] == 2 for record in dropped[:6]))
+        self.assertEqual((dropped[6]["line"], dropped[6]["unmatched_quote_row"]), (3, 2))
+        rows = cli.rejection_rows(dropped)
+        self.assertEqual(len(rows), 2)
+        self.assertNotIn("additional rejections omitted", "\n".join(rows))
+
     def test_a_fenced_quote_counts_its_rows_from_the_opening_fence(self):
         anchors = {"a.py": {2: "first()", 3: "second()", 4: "third()"}}
         raw = envelope([dict(issue(end=4), relevant_code="```python\nfirst()\nwrong()\nthird()\n```")])
