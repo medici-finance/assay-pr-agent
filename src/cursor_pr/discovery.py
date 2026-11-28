@@ -11,7 +11,7 @@ import httpx
 
 from .gitlab_tls import client_options
 from .providers import ATTRIBUTION
-from .shepherd_settings import SettingsUnavailable, read_settings
+from .shepherd_settings import SettingsUnavailable, locked_settings
 from .source import ReviewError, reviewer_token, run_forge
 
 log = logging.getLogger(__name__)
@@ -178,13 +178,15 @@ def shepherd_commands(queue, project, number, notes, since, complete):
         # An unread command could be a stop. Apply known stops, defer starts until a complete read.
         verified = [row for row in verified if row[2] == "/shepherd stop"]
     try:
-        settings = read_settings()
+        # The revision lock is held through the command transaction, so a revision accepted
+        # meanwhile cannot make a superseded one consume a start for good.
+        with locked_settings() as settings:
+            queue.commands(project.key, number, verified, created=created, settings=settings)
     except SettingsUnavailable:
         # Honor stops while private inference and new admissions wait for a valid projection.
         verified = [row for row in verified if row[2] == "/shepherd stop"]
         complete = False
-        settings = None
-    queue.commands(project.key, number, verified, created=created, settings=settings)
+        queue.commands(project.key, number, verified, created=created, settings=None)
     return bool(verified) or not complete, complete
 
 

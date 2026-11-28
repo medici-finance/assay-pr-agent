@@ -137,6 +137,29 @@ class ShepherdIntakeTests(unittest.TestCase):
             self.poll([self.note(91, "/shepherd")])
         self.assertEqual(held, [True])
 
+    def test_command_intake_holds_the_settings_revision_lock(self):
+        import fcntl
+        policy = self.path / "settings.json"
+        policy.write_text(json.dumps({"schema": 1, "revision": 1, "enabled": True}))
+        self.jobs.shepherd = self.queue
+        held = []
+        apply = self.queue.commands
+        def commands(*args, **kwargs):
+            descriptor = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held.append(False)
+            except BlockingIOError:
+                held.append(True)
+            finally:
+                os.close(descriptor)
+            return apply(*args, **kwargs)
+        with patch.dict(os.environ, SHEPHERD_STATE_DIR=str(self.path), SHEPHERD_SETTINGS_FILE=str(policy)), \
+             patch.object(self.queue, "commands", side_effect=commands):
+            self.poll([self.note(91, "/shepherd")])
+        self.assertEqual(held, [True])
+        self.assertEqual(self.queue.active(), [self.job])
+
     def test_gitlab_visibility_and_failed_lookup_defer_start(self):
         self.project = project_from(dict(provider="gitlab", url="https://gitlab.com/acme/demo",
                                          requester_ids=[42], checkout=str(self.path)))
