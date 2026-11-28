@@ -44,6 +44,9 @@ class WorkerTests(unittest.TestCase):
         self.forge.snapshot.return_value = self.snap
         self.worker.process(self.job)
         self.assertTrue(self.queue.pending_reviews())
+        fetched = self.repo.fetch.call_count
+        self.worker.process(self.job)
+        self.assertEqual(self.repo.fetch.call_count, fetched)
         self.reviewed(self.snap.head)
         self.worker.process(self.job)
         self.assertEqual(self.record()["state"], "ready")
@@ -151,6 +154,28 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.record()["state"], "blocked")
         propose.assert_called_once()
 
+    def test_stopped_uncertain_push_reconciles_without_another_review(self):
+        self.repo.fetch.return_value = "d"*40
+        new = self.repo.merge_base_tip.return_value = "e"*40
+        self.repo.push.side_effect = Handoff("Connection lost.")
+        self.worker.process(self.job)
+        self.queue.commands(*self.job[:2], [(33, 27, "/shepherd stop")])
+        self.forge.snapshot.return_value = replace(self.snap, head=new)
+        self.worker.reconcile_inactive()
+        self.assertIn("Adoption ended", self.forge.notice.call_args.args[-1])
+        self.assertIn(new, self.record()["commits"])
+        self.assertEqual(self.queue.pending_reviews(), [])
+        self.assertEqual(self.queue.inactive_pushes(self.project.key), [])
+
+    def test_invalid_json_type_and_atomic_terminal_reason(self):
+        import sqlite3
+        self.worker.path(self.job).write_text("[]")
+        self.worker.run_job(self.job)
+        with sqlite3.connect(self.queue.path) as db:
+            reason, status = db.execute("SELECT reason,status FROM outcomes JOIN runs USING(project,number,comment)").fetchone()
+        self.assertEqual(status, "blocked")
+        self.assertIn("ValueError", reason)
+
 
 class ForgeTests(unittest.TestCase):
     def test_gitlab_verifies_head_pipeline_and_discussion_visibility(self):
@@ -162,7 +187,7 @@ class ForgeTests(unittest.TestCase):
                   source_branch="work/test", target_branch="main", head_pipeline=dict(sha="c"*40, status="success"))
         rows = {"": dict(id=12, visibility="private", default_branch="main"), "/merge_requests/1": mr,
                 "/repository/branches/main": dict(commit=dict(id="b"*40)),
-                "/repository/branches/work%2Ftest": dict(protected=False),
+                "/repository/branches/work%2Ftest": dict(protected=False, commit=dict(id=head)),
                 "/merge_requests/1/discussions?per_page=100": [dict(notes=[
                     dict(resolvable=True, resolved=False, internal=True, body="private note")])]}
         forge.get = rows.__getitem__
@@ -189,7 +214,7 @@ class ForgeTests(unittest.TestCase):
             return dict(repo=dict(full_name=project.slug), sha=sha, ref=branch)
         pr = dict(number=1, state="open", head=ref(head, "work/fix"), base=ref(base, "main"))
         check = dict(app=dict(id=42), name="tests", head_sha=head, status="completed", conclusion="success")
-        rows = {"": dict(visibility="private", default_branch="main"), "/pulls/1": pr, "/branches/work%2Ffix": dict(protected=False),
+        rows = {"": dict(visibility="private", default_branch="main"), "/pulls/1": pr, "/branches/work%2Ffix": dict(protected=False, commit=dict(sha=head)),
                 f"/commits/{head}/check-runs?filter=latest&per_page=100": dict(total_count=1, check_runs=[check])}
         forge.get = rows.__getitem__
         review = dict(headRefOid=head, baseRefOid=base, reviewDecision=None,
@@ -202,8 +227,16 @@ class ForgeTests(unittest.TestCase):
         review["reviewThreads"]["nodes"] = [dict(isResolved=False, isOutdated=False, path="f.py",
             opening=dict(nodes=[dict(body="wrong value")]), latest=dict(nodes=[dict(body="looking")]))]
         self.assertEqual(forge.snapshot(1).evidence, ("f.py: wrong value\nlooking",))
+        thread = review["reviewThreads"]["nodes"][0]
+        review["reviewThreads"]["nodes"].append(dict(thread, path="a.py"))
+        first = forge.snapshot(1)
+        review["reviewThreads"]["nodes"].reverse()
+        self.assertEqual(forge.snapshot(1), first)
         check["app"]["id"] = 7
         self.assertTrue(forge.snapshot(1).pending)
+        rows["/branches/work%2Ffix"]["commit"] = {"sha": "e"*40}
+        with self.assertRaisesRegex(Handoff, "moved"):
+            forge.snapshot(1)
         rows[""]["visibility"] = "public"
         with self.assertRaises(Handoff):
             forge.snapshot(1)

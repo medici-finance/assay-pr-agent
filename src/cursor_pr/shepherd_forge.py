@@ -89,6 +89,9 @@ class Forge:
             raise Handoff("The branch is outside the worker's configured scope.")
         path = ("/branches/" if self.github else "/repository/branches/") + quote(snapshot.branch, safe="")
         branch = self.get(path)
+        tip = branch["commit"]["sha" if self.github else "id"]
+        if tip != snapshot.head:
+            raise Handoff("The live source branch moved during the forge read.")
         if branch["protected"] is not False:
             raise Handoff("A maintainer must update this protected source branch.")
         return snapshot
@@ -147,7 +150,7 @@ class Forge:
             raise Handoff("An additional check failed. Inspect its result on the change.")
         pending = pending or combined not in ("SUCCESS", "FAILURE", "ERROR")
         return Snapshot(head, base, pr["head"]["ref"], pr["base"]["ref"],
-                        pending or seen != self.checks, tuple(evidence), human)
+                        pending or seen != self.checks, tuple(sorted(evidence)), human)
 
     def gitlab_snapshot(self, number, project):
         path = f"/merge_requests/{number}"
@@ -177,7 +180,7 @@ class Forge:
                     else:
                         evidence.append(note["body"][:1200])
         return Snapshot(head, target["commit"]["id"], mr["source_branch"], mr["target_branch"],
-                        pending, tuple(evidence), human)
+                        pending, tuple(sorted(evidence)), human)
 
     def notice(self, number, body):
         # Even a handoff during snapshot reads may be publishable. Recheck the

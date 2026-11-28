@@ -58,6 +58,8 @@ class Worker:
     def process(self, job):
         path = self.path(job)
         record = json.loads(path.read_text()) if path.exists() else {"started": time.time(), "commits": []}
+        if not isinstance(record, dict):
+            raise ValueError("Invalid shepherd journal")
         snap = None
         try:
             if not self.authorized(job):
@@ -80,8 +82,12 @@ class Worker:
             if snap.human:
                 raise Handoff("A human reviewer has an outstanding decision.")
             same_base = record.get("current") == [snap.head, snap.base]
-            if same_base and snap.pending:
-                return
+            if same_base:
+                if snap.pending:
+                    return
+                self.queue.request_review(job, snap.head)
+                if self.queue.review_result(job, snap.head) is None:
+                    return
             with tempfile.TemporaryDirectory(prefix="shepherd-objects-") as directory:
                 repo = self.workspace(Path(directory))
                 common = repo.fetch(snap)
@@ -144,11 +150,30 @@ class Worker:
         kind = record["kind"]
         undo = "git revert " + ("-m 1 " if kind == "merge" else "") + commit
         self.queue.request_review(job, commit)
-        self.notify(job, f"Pushed {kind} commit `{commit}`. Independent review requested. Undo with `{undo}`.")
+        disposition = "Independent review requested." if self.authorized(job) else "Adoption ended."
+        self.notify(job, f"Pushed {kind} commit `{commit}`. {disposition} Undo with `{undo}`.")
         record.update(expected=commit, undo=undo)
         record["commits"].append(commit)
         record.pop("candidate")
         self.save(job, record)
+        self.queue.settle_push(job, commit)
+
+    def reconcile_inactive(self):
+        project = self.forge.project.key
+        for number, comment, candidate in self.queue.inactive_pushes(project):
+            job = project, number, comment
+            try:
+                record = json.loads(self.path(job).read_text())
+                snap = self.forge.snapshot(number)
+                if snap.head == candidate:
+                    if record.get("candidate") == candidate:
+                        self.landed(job, record, candidate)
+                else:
+                    record["unconfirmed_push"] = candidate
+                    self.save(job, record)
+                self.queue.settle_push(job, candidate)
+            except (Handoff, httpx.HTTPError, ValueError, TypeError, KeyError, OSError):
+                log.warning("Could not reconcile inactive shepherd push on %s %s", project, number)
 
     def notify(self, job, message):
         attempts, tokens = self.queue.usage(job)
@@ -159,7 +184,7 @@ class Worker:
             log.warning("Could not publish shepherd receipt for %s %s", *job[:2])
 
     def finish(self, job, record, state, reason, snap):
-        if self.queue.finish(job, state):
+        if self.queue.finish(job, state, reason=reason):
             record.update(state=state, reason=reason)
             self.save(job, record)
             self.notify(job, reason + (f" Observed head `{snap.head}`." if snap is not None else ""))
@@ -226,6 +251,7 @@ def main():
         worker = Worker(queue, forge, directory, lambda path: Workspace(path, url, token, forge.github, ca),
                         budget, total, attempts, frozenset(paths))
         while True:
+            worker.reconcile_inactive()
             for job in queue.active():
                 if job[0] == project.key:
                     worker.run_job(job)
