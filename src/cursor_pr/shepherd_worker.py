@@ -23,6 +23,7 @@ from .shepherd_git import Workspace
 from .shepherd_journal import journal_name, parse_journal
 from .shepherd_client import NotGranted, RemoteQueue, Unavailable
 from .shepherd_repair import MAX_DIFF, propose
+from .source import valid_sha
 from .shepherd_settings import SettingsUnavailable, ensure_current, locked_settings, read_settings
 
 
@@ -234,31 +235,79 @@ class Worker:
         self.remember_push(job, record, commit, kind)
         self.notify(job, f"Pushed {kind} commit `{commit}`. {disposition} Undo with `{undo}`.")
 
+    def observation_path(self, job, candidate):
+        project = hashlib.sha256(job[0].encode()).hexdigest()
+        return self.directory / f"probe-{project}-{job[1]}-{job[2]}-{candidate}.pending"
+
+    def report_observation(self, path):
+        # This retries only the ledger acknowledgement. The observed tip and ancestry
+        # result were synced before the first request; replay never reads the forge.
+        try:
+            observation = json.loads(path.read_text())
+            job = self.forge.project.key, observation["number"], observation["comment"]
+            candidate = observation["candidate"]
+            if (path != self.observation_path(job, candidate) or not valid_sha(candidate) or not valid_sha(observation["tip"])
+                    or not all(type(n) is int and n > 0 for n in job[1:]) or type(observation["present"]) is not bool
+                    or type(observation["reports"]) is not int or not 0 <= observation["reports"] <= 3):
+                raise ValueError("Invalid private probe observation")
+            if observation["reports"] < 3:
+                observation["reports"] += 1
+                durable_private_file(path, json.dumps(observation))
+                try:
+                    accepted = (self.queue.landed(job, candidate) if observation["present"]
+                                else self.queue.settle_push(job, candidate))
+                except Unavailable:
+                    accepted = False
+                if accepted:
+                    path.replace(path.with_suffix(".reported"))
+                    return
+            if observation["reports"] >= 3:
+                path.replace(path.with_suffix(".needs-human"))
+                log.warning("Handoff probe acknowledgement needs inspection for %s %s", *job[:2])
+        except (ValueError, TypeError, KeyError, RecursionError):
+            log.warning("Malformed probe observation needs inspection: %s", path.name)
+            try:
+                path.replace(path.with_suffix(".needs-human"))
+            except OSError:
+                log.warning("Could not mark the private observation for inspection")
+        except OSError:
+            log.warning("Cannot update private probe observation %s", path.name)
+
     def reconcile_inactive(self):
         project = self.forge.project.key
+        remote = isinstance(self.queue, RemoteQueue)
+        if remote:
+            prefix = hashlib.sha256(project.encode()).hexdigest()
+            for path in self.directory.glob(f"probe-{prefix}-*.pending"):
+                self.report_observation(path)
         for number, comment, candidate in self.queue.inactive_pushes(project):
             job = project, number, comment
             try:
-                if isinstance(self.queue, RemoteQueue) and not self.queue.reserve_probe(job, candidate):
-                    continue
+                if remote:
+                    path = self.observation_path(job, candidate)
+                    if path.exists() or path.with_suffix(".needs-human").exists() or not self.queue.reserve_probe(job, candidate):
+                        continue
                 record = self.read_journal(job)
                 if not isinstance(self.queue, RemoteQueue) and record.get("recheck_after", 0) > time.time():
                     continue
                 tip = self.forge.last_change_head(number)
-                if self.forge.contains_commit(tip, candidate):
-                    if record.get("candidate") == candidate:
+                present = self.forge.contains_commit(tip, candidate)
+                if not present:
+                    record["unconfirmed_push"] = candidate
+                    record["negative_reads"] = record.get("negative_reads", 0) + 1
+                    record["recheck_after"] = time.time() + 60
+                    record["observed_tip"] = tip
+                    if not remote or record["negative_reads"] < 3:
+                        self.save(job, record)
+                    if record["negative_reads"] < 3:
+                        continue
+                if remote:
+                    durable_private_file(path, json.dumps({"number": number, "comment": comment, "candidate": candidate,
+                                                           "tip": tip, "present": present, "reports": 0}))
+                    self.report_observation(path)
+                else:
+                    if present and record.get("candidate") == candidate:
                         self.landed(job, record, candidate)
-                    elif isinstance(self.queue, RemoteQueue):
-                        self.queue.landed(job, candidate)
-                        self.deliver_receipts()
-                    if not isinstance(self.queue, RemoteQueue):
-                        self.queue.settle_push(job, candidate)
-                    continue
-                record["unconfirmed_push"] = candidate
-                record["negative_reads"] = record.get("negative_reads", 0) + 1
-                record["recheck_after"] = time.time() + 60
-                self.save(job, record)
-                if record["negative_reads"] >= 3:
                     self.queue.settle_push(job, candidate)
             except (Handoff, httpx.HTTPError, ValueError, TypeError, KeyError, OSError):
                 log.warning("Could not reconcile inactive shepherd push on %s %s", project, number)
@@ -303,7 +352,12 @@ class Worker:
     def finish(self, job, record, state, reason, snap):
         if isinstance(self.queue, RemoteQueue):
             record["diagnosis"] = reason
-            self.save(job, record)
+            try:
+                self.save(job, record)
+            except OSError as error:
+                state = "blocked"
+                reason = f"Private worker journal could not be written (errno {error.errno}). Inspect the existing evidence. {reason}"
+                log.warning("Could not save terminal diagnosis for %s %s", *job[:2])
             self.queue.finish(job, state, reason=reason, head=snap.head if snap else None)
             self.deliver_receipts()
             return
@@ -385,8 +439,8 @@ def main():
         while True:
             try:
                 queue.bind_settings(read_settings())
-                worker.deliver_receipts()
                 worker.reconcile_inactive()
+                worker.deliver_receipts()
                 for job in queue.active():
                     worker.run_job(job)
             except (Unavailable, SettingsUnavailable):

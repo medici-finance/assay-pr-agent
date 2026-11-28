@@ -70,19 +70,25 @@ class RemoteQueue:
         # Retry transport loss once, with the exact same operation and policy revision.
         # After this stack frame returns, its grant can never authorize another side effect.
         operation = uuid.uuid4().hex
+        uncertain = False
         for attempt in range(2):
             try:
                 return self.call(action, job, operation=operation, **fields)
             except Unavailable as error:
                 cause = error.__cause__
-                if isinstance(error, NotGranted):
-                    if attempt:
+                rejected = isinstance(error, NotGranted) or (
+                    isinstance(cause, httpx.HTTPStatusError) and cause.response.status_code in (401, 403, 409))
+                if rejected:
+                    if uncertain:
                         raise Unavailable("An earlier grant response may have been lost") from error
+                    raise NotGranted("The request was rejected before admission") from error
+                if not isinstance(cause, httpx.TransportError):
                     raise
-                if (not attempt and isinstance(cause, httpx.HTTPStatusError)
-                        and cause.response.status_code in (401, 403, 409)):
-                    raise NotGranted("Authentication or policy rejected the operation before admission") from error
-                if attempt or not isinstance(cause, httpx.TransportError):
+                if not isinstance(cause, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
+                    uncertain = True
+                if attempt:
+                    if not uncertain:
+                        raise NotGranted("Neither connection attempt dispatched the grant request") from error
                     raise
 
     def active(self):

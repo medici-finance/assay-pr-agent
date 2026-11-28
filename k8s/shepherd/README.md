@@ -40,6 +40,8 @@ FROM handoff_rechecks
 WHERE disposition = 'needs-human';
 ```
 
+The private worker journal also keeps the final observed tip, candidate and ancestry result in a `probe-*.pending` file. The worker can report that observation up to three times across restarts without reading the forge again. A `.reported` suffix records an acknowledged handoff. After three unacknowledged attempts the worker preserves the observation as `.needs-human`. Compare it with the reviewer ledger and forge before intervening.
+
 A terminal decision survives a lost worker response. The reviewer stores a pending receipt and the same worker claims its delivery. Inspect ambiguous or queued notices with:
 
 ```sql

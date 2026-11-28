@@ -475,3 +475,114 @@ class HandoffTests(unittest.TestCase):
             runtime.process(self.job)
         self.assertEqual(self.queue.usage(self.job), (1, 7))
         self.assertEqual(json.loads(runtime.path(self.job).read_text())["inference_head"], self.head)
+
+    def test_retry_classifies_all_connection_failures_and_keeps_any_dispatched_attempt_uncertain(self):
+        from cursor_pr.shepherd_client import NotGranted
+        runtime = self.runtime()
+        self.verdict(["fix"])
+        original = self.worker.reserve
+        def repair(*args, reserve, **kwargs):
+            reserve(2)
+            self.fail("Unavailable reservation must not reach inference")
+        for errors, certain in (((httpx.ConnectError, httpx.ConnectTimeout), True),
+                                ((httpx.PoolTimeout, httpx.PoolTimeout), True),
+                                ((httpx.ReadTimeout, httpx.ConnectError), False),
+                                ((httpx.ConnectTimeout, httpx.WriteTimeout), False)):
+            with self.subTest(errors=errors):
+                def unreachable(*args, **kwargs):
+                    with patch.object(self.worker.client, "post", side_effect=[err("interrupted") for err in errors]):
+                        return original(*args, **kwargs)
+                with patch("cursor_pr.shepherd_worker.propose", side_effect=repair), \
+                     patch.object(self.worker, "reserve", side_effect=unreachable), self.assertRaises(Unavailable) as raised:
+                    runtime.process(self.job)
+                self.assertEqual(isinstance(raised.exception, NotGranted), certain)
+                record = json.loads(runtime.path(self.job).read_text())
+                self.assertEqual("inference_head" not in record, certain)
+                # Reset the local test fixture between independent transport cases.
+                record.pop("inference_head", None)
+                runtime.save(self.job, record)
+
+    def final_probe(self, present):
+        runtime = self.runtime()
+        self.assertTrue(self.worker.admit_push(self.job, self.head, self.next, kind="merge"))
+        self.queue.commands(*self.job[:2], [(12, 17, "/shepherd stop")])
+        runtime.save(self.job, {"commits": [], "candidate": self.next, "kind": "merge", "negative_reads": 2})
+        self.forge.last_change_head.return_value = "d"*40
+        self.forge.contains_commit.return_value = present
+        for seen in (1000, 1060):
+            with patch("cursor_pr.shepherd_queue.time.time", return_value=seen):
+                self.assertTrue(self.worker.reserve_probe(self.job, self.next))
+        return runtime, runtime.observation_path(self.job, self.next)
+
+    def test_final_positive_observation_replays_after_restart_and_reports_undo_without_forge_probe(self):
+        runtime, path = self.final_probe(True)
+        with patch.object(self.worker, "landed", side_effect=Unavailable), \
+             patch("cursor_pr.shepherd_queue.time.time", return_value=1120):
+            runtime.reconcile_inactive()
+        observation = json.loads(path.read_text())
+        self.assertEqual((observation["tip"], observation["present"], observation["reports"]), ("d"*40, True, 1))
+        self.forge.last_change_head.assert_called_once()
+        restarted = self.runtime()
+        self.assertEqual(self.worker.inactive_pushes(self.project), [])
+        restarted.reconcile_inactive()
+        restarted.deliver_receipts()
+        restarted.reconcile_inactive()
+        self.forge.last_change_head.assert_not_called()
+        self.forge.notice.assert_called_once()
+        self.assertIn("git revert -m 1 " + self.next, self.forge.notice.call_args.args[1])
+        self.assertTrue(path.with_suffix(".reported").is_file())
+
+    def test_final_negative_observation_replays_lost_settlement_ack_after_server_finished(self):
+        runtime, path = self.final_probe(False)
+        self.dropped["settle"] = 1
+        with patch("cursor_pr.shepherd_queue.time.time", return_value=1120):
+            runtime.reconcile_inactive()
+        self.assertEqual(self.queue.inactive_pushes(self.project), [])
+        self.assertFalse(json.loads(path.read_text())["present"])
+        restarted = self.runtime()
+        restarted.reconcile_inactive()
+        self.forge.last_change_head.assert_not_called()
+        self.assertTrue(path.with_suffix(".reported").is_file())
+        self.assertFalse(path.exists())
+
+    def test_final_observation_acknowledgement_budget_preserves_manual_evidence(self):
+        runtime, path = self.final_probe(True)
+        with patch.object(self.worker, "landed", side_effect=Unavailable) as report:
+            for step in range(6):
+                with patch("cursor_pr.shepherd_queue.time.time", return_value=1120+120*step):
+                    runtime.reconcile_inactive()
+        self.assertEqual(report.call_count, 3)
+        self.forge.last_change_head.assert_called_once()
+        observation = json.loads(path.with_suffix(".needs-human").read_text())
+        self.assertEqual((observation["reports"], observation["candidate"], observation["present"]), (3, self.next, True))
+        self.assertEqual(self.queue.inactive_pushes(self.project), [(73, 11, self.next)])
+
+    def test_terminal_journal_write_failure_blocks_in_ledger_and_other_jobs_still_run(self):
+        import errno
+        runtime = self.runtime()
+        jobs = [self.job]
+        for number in (74, 75):
+            self.queue.commands(self.project, number, [(11, 17, "/shepherd")])
+            jobs.append((self.project, number, 11))
+        errors = {jobs[0]: errno.ENOSPC, jobs[1]: errno.EROFS}
+        for job in jobs:
+            runtime.save(job, {"history": "preserve", "commits": []})
+        existing = {job: runtime.path(job).read_bytes() for job in errors}
+        save = runtime.save
+        def write(job, record):
+            if tuple(job) in errors:
+                raise OSError(errors[tuple(job)], "storage unavailable")
+            save(job, record)
+        self.forge.snapshot.side_effect = Handoff("Maintainer action required")
+        with patch.object(runtime, "save", side_effect=write):
+            for job in self.worker.active():
+                runtime.run_job(job)
+        self.assertEqual(self.worker.active(), [])
+        for job in errors:
+            self.assertEqual(runtime.path(job).read_bytes(), existing[job])
+        with sqlite3.connect(self.queue.path) as db:
+            rows = db.execute("SELECT number,reason FROM outcomes WHERE project=? ORDER BY number", (self.project,)).fetchall()
+        self.assertIn("errno " + str(errno.ENOSPC), rows[0][1])
+        self.assertIn("errno " + str(errno.EROFS), rows[1][1])
+        self.assertEqual(rows[2][1], "Maintainer action required")
+        self.assertEqual(self.forge.notice.call_count, 3)
