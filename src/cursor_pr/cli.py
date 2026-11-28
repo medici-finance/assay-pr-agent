@@ -140,19 +140,26 @@ def fit_patch(files, checks, limit, title, description, *, model=None, **options
     batch_start = 0
     while estimated > limit and len(skipped) < len(sizes):
         batch_start = len(dropped)
-        # After each recount, check every file for a large reduction across encodings.
-        # During the batch, compare the largest remaining file in each encoding.
         # The estimates are approximate, so recount before removing the last file.
         while len(dropped) == batch_start or (len(skipped) < len(sizes) - 1 and max(counts) > limit):
             for queue in queues:
                 while queue and queue[0] in skipped:
                     queue.popleft()
-            if len(queues) > 1 and len(dropped) == batch_start:
-                candidates = (path for path in sizes if path not in skipped)
-            else:
-                candidates = {queue[0] for queue in queues if queue}
-            path = min(candidates, key=lambda candidate: (priorities[candidate],
-                                                          max(after_drop(candidate, counts)), candidate))
+            leaders = [queue[0] for queue in queues]
+            path = min(leaders, key=lambda candidate: (priorities[candidate],
+                                                       max(after_drop(candidate, counts)), candidate))
+            if len(queues) > 1:
+                # Either encoding is a lower bound on the worst remaining count.
+                # Search the tightest one first and stop once later files cannot improve it.
+                best = max(after_drop(path, counts))
+                tightest = max(range(len(queues)), key=lambda index: counts[index] - sizes[leaders[index]][index])
+                for candidate in queues[tightest]:
+                    if priorities[candidate] != priorities[path] or counts[tightest] - sizes[candidate][tightest] >= best:
+                        break
+                    if candidate not in skipped:
+                        remaining = max(after_drop(candidate, counts))
+                        if remaining < best:
+                            path, best = candidate, remaining
             counts = after_drop(path, counts)
             skipped.add(path)
             dropped.append(path)

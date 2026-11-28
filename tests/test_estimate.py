@@ -123,6 +123,23 @@ class EstimateTests(unittest.TestCase):
         packed, estimated, _, degraded = cli.fit(files, [], limit)
         self.assertEqual((packed[0], estimated, degraded), (expected, limit, ["c.py"]))
 
+    def test_unknown_model_can_finish_a_batch_with_one_balanced_file(self):
+        patches = (
+            "日本語のテキストです" * 134, " tiktoken" * 400, " hello" * 1100, " hello" * 1400, " hello" * 200,
+        )
+        files = [
+            source.File(f"{name}.py", "@@ -0,0 +1 @@\n+#" + text + "\n", "added")
+            for name, text in zip("abcde", patches)
+        ]
+        expected = engine.pack(files, [], frozenset({"c.py", "d.py"}))[0]
+        limit = engine.tokens(expected)
+        for name in ("a.py", "b.py"):
+            self.assertGreater(engine.tokens(engine.pack(files, [], frozenset({name, "d.py"}))[0]), limit)
+        packed, estimated, _, degraded = cli.fit(files, [], limit)
+        self.assertEqual(degraded, ["c.py", "d.py"])
+        self.assertEqual(estimated, limit)
+        self.assertEqual(packed[0], expected)
+
 
 if __name__ == "__main__":
     unittest.main()
