@@ -69,24 +69,18 @@ class Worker:
                 raise Handoff("The change was retargeted.")
             if snap.head != record["expected"]:
                 if snap.head == record.get("candidate"):
-                    record["expected"] = snap.head
-                    record["commits"].append(snap.head)
-                    record.pop("candidate")
-                    self.save(job, record)
+                    self.landed(job, record, snap.head)
                 else:
                     raise Handoff("Another writer moved the source branch.")
             if record.get("candidate"):
                 raise Handoff("A previous push has an uncertain outcome. Inspect the source branch.")
             if time.time() - record["started"] > 86400:
                 raise Handoff("The change has waited 24 hours for complete evidence.")
-            if snap.pending:
+            if snap.human:
+                raise Handoff("A human reviewer has an outstanding decision.")
+            same_base = record.get("current") == [snap.head, snap.base]
+            if same_base and snap.pending:
                 return
-            self.queue.request_review(job, snap.head)
-            review = self.queue.review_result(job, snap.head)
-            if review is None:
-                return
-            if review["head"] != snap.head or review["state"] not in ("reviewed", "empty"):
-                raise Handoff("Independent review is incomplete. Inspect its state and remaining budget.")
             with tempfile.TemporaryDirectory(prefix="shepherd-objects-") as directory:
                 repo = self.workspace(Path(directory))
                 common = repo.fetch(snap)
@@ -97,16 +91,26 @@ class Worker:
                     commit = repo.merge_base_tip(snap)
                     kind = "merge"
                 else:
+                    if not same_base:
+                        record["current"] = [snap.head, snap.base]
+                        self.save(job, record)
+                    if snap.pending:
+                        return
+                    self.queue.request_review(job, snap.head)
+                    review = self.queue.review_result(job, snap.head)
+                    if review is None:
+                        return
+                    if review["head"] != snap.head or review["state"] not in ("reviewed", "empty"):
+                        raise Handoff("Independent review is incomplete. Inspect its state and remaining budget.")
                     evidence = list(snap.evidence) + review["findings"]
                     if not evidence:
-                        if snap.human:
-                            raise Handoff("A human reviewer has an outstanding decision.")
                         self.check(job, snap)
                         self.finish(job, record, "ready", "Ready for maintainer review.", snap)
                         return
                     blob = json.dumps(evidence, ensure_ascii=True)
-                    feedback_key = hashlib.sha256(blob.encode()).hexdigest()
-                    if record.get("repaired_feedback") == feedback_key:
+                    feedback_keys = [hashlib.sha256(json.dumps(item, sort_keys=True).encode()).hexdigest()
+                                     for item in evidence]
+                    if set(record.get("repaired_feedback", [])).intersection(feedback_keys):
                         raise Handoff("The same feedback remains after a repair. A maintainer must review it.")
                     result = propose(Path(directory), base=common, head=snap.head, evidence=blob,
                                      model=os.getenv("REVIEW_MODEL"), max_input_tokens=self.budget,
@@ -119,34 +123,58 @@ class Worker:
                         raise Handoff(reason[result.status])
                     commit = repo.repair_commit(snap.head, result.patch)
                     kind = "repair"
-                    record["repaired_feedback"] = feedback_key
+                    record["repaired_feedback"] = feedback_keys
                 self.check(job, snap)
                 record.update(candidate=commit, kind=kind)
                 self.save(job, record)
-                repo.push(snap, commit)
-                record["expected"] = commit
-                record["commits"].append(commit)
-                record.pop("candidate")
-                self.save(job, record)
-                self.queue.request_review(job, commit)
-                undo = "git revert " + ("-m 1 " if kind == "merge" else "") + commit
-                self.notify(job, f"Pushed {kind} commit `{commit}`. Independent review requested. Undo with `{undo}`.")
+                if not self.queue.admit_push(job, snap.head, commit):
+                    raise Handoff("The push was canceled or already admitted.")
+                try:
+                    repo.push(snap, commit)
+                except (Handoff, OSError, subprocess.TimeoutExpired):
+                    # A lost acknowledgement is indistinguishable from a successful write.
+                    # Keep the job active so the next poll can reconcile its durable candidate.
+                    return
+                self.landed(job, record, commit)
         except Handoff as error:
             self.finish(job, record, "blocked", str(error), snap)
+
+    def landed(self, job, record, commit):
+        kind = record["kind"]
+        undo = "git revert " + ("-m 1 " if kind == "merge" else "") + commit
+        self.queue.request_review(job, commit)
+        self.notify(job, f"Pushed {kind} commit `{commit}`. Independent review requested. Undo with `{undo}`.")
+        record.update(expected=commit, undo=undo)
+        record["commits"].append(commit)
+        record.pop("candidate")
+        self.save(job, record)
 
     def notify(self, job, message):
         attempts, tokens = self.queue.usage(job)
         try:
             self.forge.notice(job[1], f"Assay PR Shepherd · request {job[2]}\n\n{message}\n\n"
                               f"Repair attempts: {attempts}. Reserved input tokens: {tokens}.")
-        except (ValueError, Handoff, httpx.HTTPError):
+        except (ValueError, KeyError, TypeError, Handoff, httpx.HTTPError):
             log.warning("Could not publish shepherd receipt for %s %s", *job[:2])
 
     def finish(self, job, record, state, reason, snap):
-        record.update(state=state, reason=reason)
-        self.save(job, record)
-        if self.queue.finish(job, state) and snap is not None:
-            self.notify(job, reason + f" Observed head `{snap.head}`.")
+        if self.queue.finish(job, state):
+            record.update(state=state, reason=reason)
+            self.save(job, record)
+            self.notify(job, reason + (f" Observed head `{snap.head}`." if snap is not None else ""))
+
+    def run_job(self, job):
+        try:
+            self.process(job)
+        except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError, OSError, subprocess.TimeoutExpired) as err:
+            log.warning("Shepherd handoff for %s %s (%s)", *job[:2], type(err).__name__)
+            try:
+                record = json.loads(self.path(job).read_text())
+                if not isinstance(record, dict):
+                    record = {}
+            except (OSError, ValueError):
+                record = {}
+            self.finish(job, record, "blocked", f"Worker could not verify the operation ({type(err).__name__}).", None)
 
 
 def main():
@@ -196,13 +224,7 @@ def main():
         while True:
             for job in queue.active():
                 if job[0] == project.key:
-                    try:
-                        worker.process(job)
-                    except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError, OSError, subprocess.TimeoutExpired) as err:
-                        # The API's diagnostics may carry private evidence. Store only the failure class.
-                        record_path = worker.path(job)
-                        record = json.loads(record_path.read_text()) if record_path.exists() else {}
-                        worker.finish(job, record, "blocked", f"Worker could not verify the operation ({type(err).__name__}).", None)
+                    worker.run_job(job)
             if args.once:
                 break
             time.sleep(max(1, int(os.getenv("REVIEW_POLL_SECONDS", "120"))))

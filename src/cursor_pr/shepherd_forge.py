@@ -31,7 +31,7 @@ query($owner:String!, $repo:String!, $number:Int!) {
       commits(last:1) { nodes { commit { oid statusCheckRollup { state } } } }
       reviewThreads(first:50) {
         pageInfo { hasNextPage }
-        nodes { isResolved isOutdated path comments(last:1) { nodes { body } } }
+        nodes { isResolved isOutdated path opening:comments(first:1) { nodes { body } } latest:comments(last:1) { nodes { body } } }
       }
     }
   }
@@ -70,11 +70,15 @@ class Forge:
     def get(self, path):
         return self.request(self.root + path)
 
-    def snapshot(self, number):
+    def visible_project(self):
         project = self.get("")
         visibility = {"private": 0, "internal": 1, "public": 2}
         if visibility[project["visibility"]] > visibility[self.project.visibility]:
             raise Handoff("Project visibility exceeds the configured scope.")
+        return project
+
+    def snapshot(self, number):
+        project = self.visible_project()
         if self.github:
             snapshot = self.github_snapshot(number)
         else:
@@ -115,7 +119,8 @@ class Forge:
                 if thread["isOutdated"]:
                     human = True
                 else:
-                    evidence.append(str(thread["path"]) + ": " + thread["comments"]["nodes"][0]["body"][:1200])
+                    context = [thread[key]["nodes"][0]["body"][:1000] for key in ("opening", "latest")]
+                    evidence.append(str(thread["path"]) + ": " + "\n".join(dict.fromkeys(context)))
         result = self.get(f"/commits/{head}/check-runs?filter=latest&per_page=100")
         runs = result["check_runs"]
         if len(runs) != result["total_count"]:
@@ -131,7 +136,7 @@ class Forge:
             seen.add(key)
             if run["status"] != "completed":
                 pending = True
-            elif run["conclusion"] != "success":
+            elif run["conclusion"] not in ("success", "skipped", "neutral"):
                 evidence.append("Required check " + run["name"] + ": " +
                                 ((run.get("output") or {}).get("summary") or str(run["conclusion"]))[:1600])
         rollup = review["commits"]["nodes"][0]["commit"]
@@ -154,6 +159,8 @@ class Forge:
         target = self.get("/repository/branches/" + quote(mr["target_branch"], safe=""))
         pipeline = mr.get("head_pipeline") or {}
         evidence = []
+        if pipeline.get("sha") != head and (pipeline.get("ref") or "").endswith(("/merge", "/train")):
+            raise Handoff("The merged-results pipeline cannot verify the exact source head.")
         pending = pipeline.get("sha") != head or pipeline.get("status") != "success"
         if pipeline.get("sha") == head and pipeline.get("status") == "failed":
             jobs = self.get(f'/pipelines/{int(pipeline["id"])}/jobs?scope%5B%5D=failed&per_page=100')
@@ -161,7 +168,7 @@ class Forge:
                 if job["allow_failure"] is False:
                     evidence.append("Failed CI job " + job["name"] + ": " + str(job.get("failure_reason")))
             pending = not evidence
-        human = False
+        human = mr.get("detailed_merge_status") == "requested_changes"
         for discussion in self.get(path + "/discussions?per_page=100"):
             for note in discussion["notes"]:
                 if note.get("resolvable") and note.get("resolved") is not True:
@@ -173,6 +180,9 @@ class Forge:
                         pending, tuple(evidence), human)
 
     def notice(self, number, body):
+        # Even a handoff during snapshot reads may be publishable. Recheck the
+        # live project's visibility before emitting fixed text on its known change.
+        self.visible_project()
         if self.github:
             self.request(self.root + f"/issues/{number}/comments", body=body)
         else:

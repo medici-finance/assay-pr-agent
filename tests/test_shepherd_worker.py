@@ -53,7 +53,7 @@ class WorkerTests(unittest.TestCase):
         self.reviewed(self.snap.head, state="partial")
         self.worker.process(self.job)
         self.assertEqual(self.record()["state"], "blocked")
-        self.repo.fetch.assert_not_called()
+        self.repo.push.assert_not_called()
 
     def test_ready_requires_absence_of_human_block(self):
         self.reviewed(self.snap.head)
@@ -97,6 +97,59 @@ class WorkerTests(unittest.TestCase):
         self.repo.push.assert_not_called()
         self.forge.notice.assert_not_called()
 
+    def test_human_decision_stops_even_with_actionable_evidence(self):
+        self.forge.snapshot.return_value = replace(self.snap, human=True, evidence=("failed CI",))
+        self.worker.process(self.job)
+        self.repo.fetch.assert_not_called()
+        self.assertEqual(self.record()["state"], "blocked")
+
+    def test_recorded_stop_during_final_network_read_refuses_admission(self):
+        self.repo.fetch.return_value = "d"*40
+        self.repo.merge_base_tip.return_value = "c"*40
+        def snapshots(*unused):
+            if self.forge.snapshot.call_count == 2:
+                self.queue.commands(*self.job[:2], [(33, 27, "/shepherd stop")])
+            return self.snap
+        self.forge.snapshot.side_effect = snapshots
+        self.worker.process(self.job)
+        self.repo.push.assert_not_called()
+
+    def test_unconfirmed_push_is_reconciled_before_fresh_review(self):
+        self.repo.fetch.return_value = "d"*40
+        new = self.repo.merge_base_tip.return_value = "c"*40
+        self.repo.push.side_effect = Handoff("Connection lost.")
+        self.worker.process(self.job)
+        self.assertEqual(self.record()["candidate"], new)
+        self.forge.snapshot.return_value = replace(self.snap, head=new, pending=True)
+        self.repo.fetch.return_value = self.snap.base
+        self.worker.process(self.job)
+        self.assertEqual(self.record()["expected"], new)
+        self.assertIn("git revert -m 1", self.record()["undo"])
+        self.assertTrue(self.queue.pending_reviews())
+        self.repo.push.assert_called_once()
+
+    def test_protected_branch_and_bad_journal_produce_terminal_receipt(self):
+        self.forge.snapshot.side_effect = Handoff("A maintainer must update this protected source branch.")
+        self.worker.process(self.job)
+        self.assertIn("protected", self.forge.notice.call_args.args[-1])
+        other = self.job[:2] + (100,)
+        self.queue.commands(*self.job[:2], [(100, 27, "/shepherd")])
+        self.worker.path(other).write_text("bad json")
+        self.worker.run_job(other)
+        self.assertEqual(json.loads(self.worker.path(other).read_text())["state"], "blocked")
+
+    @patch("cursor_pr.shepherd_worker.propose")
+    def test_persistent_subset_is_a_handoff(self, propose):
+        new = self.repo.repair_commit.return_value = "c"*40
+        propose.return_value = Mock(status="proposed", patch=b"patch")
+        self.reviewed(self.snap.head, ["one", "two"])
+        self.worker.process(self.job)
+        self.forge.snapshot.return_value = replace(self.snap, head=new)
+        self.reviewed(new, ["two"])
+        self.worker.process(self.job)
+        self.assertEqual(self.record()["state"], "blocked")
+        propose.assert_called_once()
+
 
 class ForgeTests(unittest.TestCase):
     def test_gitlab_verifies_head_pipeline_and_discussion_visibility(self):
@@ -116,6 +169,12 @@ class ForgeTests(unittest.TestCase):
         self.assertTrue(snap.pending)
         self.assertTrue(snap.human)
         self.assertEqual(snap.evidence, ())
+        rows["/merge_requests/1/discussions?per_page=100"] = []
+        mr["detailed_merge_status"] = "requested_changes"
+        self.assertTrue(forge.snapshot(1).human)
+        mr["head_pipeline"]["ref"] = "refs/merge-requests/1/merge"
+        with self.assertRaisesRegex(Handoff, "merged-results"):
+            forge.snapshot(1)
         mr.update(source_project_id=99)
         with self.assertRaises(Handoff):
             forge.snapshot(1)
@@ -137,6 +196,11 @@ class ForgeTests(unittest.TestCase):
                       commits=dict(nodes=[dict(commit=dict(oid=head,statusCheckRollup=dict(state="SUCCESS")))]))
         forge.request = Mock(return_value=dict(data=dict(repository=dict(pullRequest=review))))
         self.assertFalse(forge.snapshot(1).pending)
+        check["conclusion"] = "skipped"
+        self.assertEqual(forge.snapshot(1).evidence, ())
+        review["reviewThreads"]["nodes"] = [dict(isResolved=False, isOutdated=False, path="f.py",
+            opening=dict(nodes=[dict(body="wrong value")]), latest=dict(nodes=[dict(body="looking")]))]
+        self.assertEqual(forge.snapshot(1).evidence, ("f.py: wrong value\nlooking",))
         check["app"]["id"] = 7
         self.assertTrue(forge.snapshot(1).pending)
         rows[""]["visibility"] = "public"

@@ -103,6 +103,18 @@ class ShepherdQueue:
                 WHERE project=? AND number=? AND comment=? AND status='active' AND attempts<? AND tokens<=?""",
                                    (tokens, *job, attempt_limit, token_limit - tokens)).rowcount)
 
+    def admit_push(self, job, head, candidate):
+        """Admit an in-flight push atomically with respect to stop and requester revocation."""
+        if not valid_sha(head) or not valid_sha(candidate):
+            raise ValueError("Expected exact push revisions")
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("""CREATE TABLE IF NOT EXISTS pushes(project TEXT, number INTEGER, comment INTEGER,
+                       head TEXT, candidate TEXT, PRIMARY KEY(project,number,comment,head))""")
+            return bool(db.execute("""INSERT OR IGNORE INTO pushes
+                       SELECT project,number,comment,?,? FROM runs
+                       WHERE project=? AND number=? AND comment=? AND status='active'""",
+                       (head, candidate, *job)).rowcount)
+
     def request_review(self, job, head):
         if not valid_sha(head):
             raise ValueError("Expected an exact review head")
