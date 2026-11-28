@@ -11,6 +11,9 @@ import httpx
 
 from .credentials import durable_private_file, validate_token
 
+# The handoff's definite answer that a request committed nothing, for example a busy ledger.
+NOT_COMMITTED = 429
+
 
 class Unavailable(Exception):
     """A transport failure or config skew. Pause without spending or publishing."""
@@ -77,7 +80,7 @@ class RemoteQueue:
             except Unavailable as error:
                 cause = error.__cause__
                 rejected = isinstance(error, NotGranted) or (
-                    isinstance(cause, httpx.HTTPStatusError) and cause.response.status_code in (401, 403, 409))
+                    isinstance(cause, httpx.HTTPStatusError) and cause.response.status_code in (401, 403, 409, NOT_COMMITTED))
                 if rejected:
                     if uncertain:
                         raise Unavailable("An earlier grant response may have been lost") from error

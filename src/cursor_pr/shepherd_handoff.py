@@ -12,6 +12,7 @@ import sqlite3
 import ssl
 
 from .config import DEFAULT_MAX_INPUT_TOKENS, parse_projects
+from .shepherd_client import NOT_COMMITTED
 from .shepherd_queue import ShepherdQueue
 from .shepherd_settings import locked_settings
 from .shepherd_tls_server import Server
@@ -192,6 +193,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_POST(self):
+        committed = False
         try:
             identities = self.identities()
             project = authenticate(self.headers.get("Authorization", ""), identities)
@@ -209,6 +211,7 @@ class Handler(BaseHTTPRequestHandler):
             header = self.headers.get("Authorization", "")
             result = self.server.service.handle(project, self.path[4:], body,
                                                 credential=lambda: authenticate(header, self.identities()))
+            committed = True
             response = json.dumps(result).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -219,7 +222,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(err.status)
         except (OSError, ValueError, sqlite3.Error):
             log.warning("Shepherd handoff could not complete request")
-            self.send_error(503)
+            # A failure before handle() returned rolled its transaction back: nothing was
+            # granted, so tell the worker it may clear its markers and retry (NOT_COMMITTED).
+            self.send_error(503 if committed else NOT_COMMITTED)
 
     def log_message(self, format, *args):
         # A caller controls the path and headers.

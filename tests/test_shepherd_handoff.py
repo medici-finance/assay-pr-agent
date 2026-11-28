@@ -40,12 +40,17 @@ class HandoffTests(unittest.TestCase):
         self.token_file.write_text(self.token)
         self.identities = {self.project: hashlib.sha256(self.token.encode()).hexdigest()}
         self.dropped = {}
+        self.busy = {}
         self.after_drop = lambda _: None
         self.worker = self.client("c" * 32)
         self.assertEqual(self.worker.requester(self.job), 17)
 
     def client(self, holder):
         def dispatch(request):
+            # A busy ledger refuses before any transaction begins.
+            if self.busy.get(request.url.path[4:], 0):
+                self.busy[request.url.path[4:]] -= 1
+                return httpx.Response(429)
             try:
                 project = authenticate(request.headers["Authorization"], self.identities)
                 answer = self.service.handle(project, request.url.path[4:], json.loads(request.content))
@@ -320,6 +325,39 @@ class HandoffTests(unittest.TestCase):
             self.assertNotIn("inference_head", json.loads(runtime.path(self.job).read_text()))
             self.runtime().process(self.job)
         self.repo.push.assert_called_once()
+
+    def test_busy_ledger_before_reservation_clears_the_marker_and_retries(self):
+        runtime = self.runtime()
+        self.verdict(["fix"])
+        def repair(*args, reserve, **kwargs):
+            self.assertTrue(reserve(2))
+            return Mock(status="proposed", patch=b"diff")
+        self.busy["reserve"] = 1
+        with patch("cursor_pr.shepherd_worker.propose", side_effect=repair):
+            with self.assertRaises(Unavailable):
+                runtime.process(self.job)
+            self.assertNotIn("inference_head", json.loads(runtime.path(self.job).read_text()))
+            self.runtime().process(self.job)
+        self.repo.push.assert_called_once()
+
+    def test_handler_reports_an_uncommitted_failure_distinctly(self):
+        from http.server import HTTPServer
+        from threading import Thread
+        from cursor_pr.shepherd_handoff import Handler
+        identities = self.root / "identities.json"
+        identities.write_text(json.dumps(self.identities))
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        server.identities = identities
+        server.service = Mock(projects=self.projects)
+        server.service.handle.side_effect = sqlite3.OperationalError("database is locked")
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        response = httpx.post(f"http://127.0.0.1:{server.server_port}/v1/usage", json={"x": 1},
+                              headers={"Authorization": "Bearer " + self.token,
+                                       "X-Assay-Project-SHA256": hashlib.sha256(self.project.encode()).hexdigest()})
+        self.assertEqual(response.status_code, 429)
 
     def test_reservation_response_lost_before_policy_rejection_retains_uncertainty(self):
         runtime = self.runtime()
