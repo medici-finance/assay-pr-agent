@@ -131,6 +131,7 @@ class HelpRequestTests(unittest.TestCase):
         self.assertEqual((code, report["state"], report["publication"], report["forge_status"], report["model_invocations"]),
                          (0, "reviewed", "posted-or-already-present", "skipped", 0))
         self.assertNotIn("hostile", json.dumps(report))
+        self.assertNotIn("receipt", report)  # It reviews nothing, so there is no cost or coverage to state.
         self.assertEqual(self.row(), ("reviewed", HEAD))
         # A second /help at the same head goes through the helper as already posted.
         code, report, calls = self.answer(argv[:argv.index("--queue")], forge)
