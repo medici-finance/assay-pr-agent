@@ -115,6 +115,27 @@ class WorkerTests(unittest.TestCase):
             self.worker.run_job(self.job)
         self.assertEqual(self.queue.active(), [self.job])
 
+    def test_busy_admission_restores_the_journal_and_retries_the_push(self):
+        import sqlite3
+        self.reviewed(self.snap.head)
+        self.repo.fetch.return_value = "d"*40
+        self.repo.merge_base_tip.return_value = "c"*40
+        with patch.object(self.queue, "admit_push", side_effect=sqlite3.OperationalError("locked")), \
+             self.assertLogs("cursor_pr.shepherd_worker", level="WARNING"):
+            self.worker.run_job(self.job)
+        self.assertNotIn("candidate", self.record())
+        self.assertNotIn("merged", self.record())
+        self.repo.push.assert_not_called()
+        self.worker.run_job(self.job)
+        self.repo.push.assert_called_once()
+
+    def test_busy_usage_read_does_not_lose_the_terminal_state(self):
+        import sqlite3
+        with patch.object(self.queue, "usage", side_effect=sqlite3.OperationalError("locked")), \
+             self.assertLogs("cursor_pr.shepherd_worker", level="WARNING"):
+            self.worker.finish(self.job, {}, "blocked", "Stopped.", None)
+        self.assertEqual(self.queue.active(), [])
+
     def test_human_decision_stops_even_with_actionable_evidence(self):
         self.forge.snapshot.return_value = replace(self.snap, human=True, evidence=("failed CI",))
         self.worker.process(self.job)
@@ -271,6 +292,10 @@ class ForgeTests(unittest.TestCase):
         self.assertEqual(initial.ci_identities, forge.gitlab_snapshot(1, {"id":3}).ci_identities)
         rows["/pipelines/9/test_report"]["test_suites"][0]["test_cases"][0]["name"] = "different"
         self.assertNotEqual(initial.ci_identities, forge.gitlab_snapshot(1, {"id":3}).ci_identities)
+        # A parallel job's report is named after the job group, without its index.
+        rows["/pipelines/9/jobs?scope%5B%5D=failed&per_page=100"][0]["name"] = "tests 1/3"
+        sharded = forge.gitlab_snapshot(1, {"id":3}).ci_identities
+        self.assertIn("/different", sharded[0])
         rows["/pipelines/9/jobs?scope%5B%5D=failed&per_page=100"] = []
         with self.assertRaisesRegex(Handoff, "downstream"):
             forge.gitlab_snapshot(1, {"id":3})
