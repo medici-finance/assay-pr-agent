@@ -131,24 +131,37 @@ class Forge:
             raise Handoff("The complete set of CI checks could not be read.")
         seen = set()
         pending = False
+        required_failed = other_failed = False
         for run in runs:
             key = f'{run["app"]["id"]}/{run["name"]}'
-            if run["head_sha"] != head or key not in self.checks:
+            failed = run["status"] == "completed" and run["conclusion"] not in ("success", "skipped", "neutral")
+            if run["head_sha"] != head:
+                continue
+            if key not in self.checks:
+                other_failed = other_failed or failed
                 continue
             if key in seen:
                 raise Handoff("The required check has ambiguous results.")
             seen.add(key)
             if run["status"] != "completed":
                 pending = True
-            elif run["conclusion"] not in ("success", "skipped", "neutral"):
+            elif failed:
+                required_failed = True
                 evidence.append("Required check " + run["name"] + ": " +
                                 ((run.get("output") or {}).get("summary") or str(run["conclusion"]))[:1600])
         rollup = review["commits"]["nodes"][0]["commit"]
         if rollup["oid"] != head:
             raise Handoff("The combined check status describes a different revision.")
         combined = (rollup.get("statusCheckRollup") or {}).get("state")
-        if combined in ("FAILURE", "ERROR") and not any(item.startswith("Required check ") for item in evidence):
-            raise Handoff("An additional check failed. Inspect its result on the change.")
+        if combined in ("FAILURE", "ERROR"):
+            # The rollup also counts status contexts. Each failure must be a required check run:
+            # another failure is not repair evidence, and must not hide behind a required one.
+            statuses = self.get(f"/commits/{head}/status?per_page=100")
+            if len(statuses["statuses"]) != statuses["total_count"]:
+                raise Handoff("The complete set of commit statuses could not be read.")
+            other_failed = other_failed or any(item["state"] in ("failure", "error") for item in statuses["statuses"])
+            if other_failed or not required_failed:
+                raise Handoff("An additional check failed. Inspect its result on the change.")
         pending = pending or combined not in ("SUCCESS", "FAILURE", "ERROR")
         return Snapshot(head, base, pr["head"]["ref"], pr["base"]["ref"],
                         pending or seen != self.checks, tuple(sorted(evidence)), human)
@@ -175,7 +188,12 @@ class Forge:
                                if case["status"] in ("failed", "error")})
             for job in jobs:
                 if job["allow_failure"] is False:
-                    ci_keys.append(json.dumps([job["name"], job.get("failure_reason"), failures]))
+                    # Only the job's own test suite is part of its identity: a test failing in
+                    # another job must not make an unchanged failure look new.
+                    own = sorted({(case.get("classname") or "") + "/" + case["name"]
+                                  for suite in report["test_suites"] if suite.get("name") == job["name"]
+                                  for case in suite["test_cases"] if case["status"] in ("failed", "error")})
+                    ci_keys.append(json.dumps([job["name"], job.get("failure_reason"), own]))
 
                     evidence.append(f'Failed CI job {job["name"]} (run {int(job["id"])}): '
                                     + str(job.get("failure_reason")))
