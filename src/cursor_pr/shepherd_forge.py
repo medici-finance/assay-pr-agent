@@ -1,6 +1,7 @@
 """Read a bounded snapshot of one adopted change, using only the configured forge host."""
 from dataclasses import dataclass
 import json
+import re
 from urllib.parse import quote
 
 import httpx
@@ -191,7 +192,8 @@ class Forge:
                     # Only the job's own test suite is part of its identity: a test failing in
                     # another job must not make an unchanged failure look new.
                     own = sorted({(case.get("classname") or "") + "/" + case["name"]
-                                  for suite in report["test_suites"] if suite.get("name") == job["name"]
+                                  for suite in report["test_suites"]
+                                  if suite.get("name") in (job["name"], re.sub(r" [0-9]+/[0-9]+$", "", job["name"]))
                                   for case in suite["test_cases"] if case["status"] in ("failed", "error")})
                     ci_keys.append(json.dumps([job["name"], job.get("failure_reason"), own]))
 

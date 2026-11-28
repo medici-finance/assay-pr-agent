@@ -166,12 +166,22 @@ class ShepherdQueue:
                 JOIN runs USING(project,number,comment) WHERE runs.status='active' AND reviews.status='queued'
                 ORDER BY reviews.rowid""").fetchall()
 
-    def closed(self, project, numbers):
-        """Settle queued reviews of changes a complete listing no longer shows as open."""
+    def closed(self, project, open_numbers):
+        """End the adoptions of changes a complete listing no longer shows as open. Their threads
+        are no longer read, so no stop could reach them: queued reviews settle as closed and the
+        run is blocked, which ends its budget. A reopened change needs a new /shepherd."""
+        open_numbers = set(open_numbers)
         with closing(sqlite3.connect(self.path)) as db, db:
-            for number in sorted(numbers):
+            db.execute("BEGIN IMMEDIATE")
+            for number, comment in db.execute("SELECT number,comment FROM runs WHERE project=? AND status='active'",
+                                              (project,)).fetchall():
+                if number in open_numbers:
+                    continue
                 db.execute("""UPDATE reviews SET status='done', result=json_object('state','closed','head',head,
-                    'findings',json_array()) WHERE project=? AND number=? AND status='queued'""", (project, number))
+                    'findings',json_array()) WHERE project=? AND number=? AND comment=? AND status='queued'""",
+                           (project, number, comment))
+                db.execute("""UPDATE runs SET status='blocked',finished=? WHERE project=? AND number=? AND comment=?
+                    AND status='active'""", (time.time(), project, number, comment))
 
     def start_review(self, job, head, base, limit):
         """Only the locked poller calls this. A failed reservation is a durable answer to the worker."""

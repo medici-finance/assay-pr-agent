@@ -202,9 +202,8 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
             # idle schedule while the worker can still spend.
             waiting.difference_update(number for key, number, _ in shepherd.active() if key == project.key)
             if listing_complete:
-                # A complete listing confirms the change is no longer open: its thread cannot be
-                # read, so its queued reviews are settled rather than left to block the queue.
-                shepherd.closed(project.key, review_numbers.difference(numbers))
+                # A complete listing confirms which adopted changes are no longer open.
+                shepherd.closed(project.key, numbers)
         except (sqlite3.Error, OSError):
             log.exception("Shepherd activation unavailable for %s; will retry next cycle", project.key)
             shepherd = None
