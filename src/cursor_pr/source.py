@@ -1,4 +1,5 @@
 """Read a forge snapshot with Assay, or compare two immutable local Git revisions."""
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import fcntl
@@ -119,20 +120,32 @@ def check_publication(project, number, head, body):
     run_forge("check-publication", project, publication=publication(project, number, head, body))
 
 
-def post_comment(project, number, head, body, state, *, dedupe_body=None):
+def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy_dedupe_body=None):
     if project is None:
         raise ReviewError("Use a --change address from the configured review projects")
     directory = state / "publications"
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    key_body = body if dedupe_body is None else dedupe_body
-    key = hashlib.sha256(json.dumps([project.key, number, head, key_body]).encode()).hexdigest()
-    receipt = directory / (key + ".posted")
-    with (directory / (key + ".lock")).open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        posted = receipt.is_file()
+    key_bodies = [body if dedupe_body is None else dedupe_body]
+    if legacy_dedupe_body is not None:
+        key_bodies.append(legacy_dedupe_body)
+    keys = [hashlib.sha256(json.dumps([project.key, number, head, key_body]).encode()).hexdigest()
+            for key_body in key_bodies]
+    primary = directory / (keys[0] + ".posted")
+    legacy = directory / (keys[1] + ".posted") if len(keys) == 2 and keys[0] != keys[1] else None
+    with ExitStack() as locks:
+        for key in sorted(set(keys)):
+            lock = locks.enter_context((directory / (key + ".lock")).open("a"))
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        fitted_posted = primary.is_file()
+        posted = fitted_posted
+        if not posted and legacy is not None and legacy.is_file():
+            posted = legacy.read_text() in ("posted\n", keys[0] + "\n")
         run_forge("comment", project, publication=publication(project, number, head, body, posted))
         if not posted:
-            private_file(receipt, "posted")
+            private_file(primary, "posted")
+        if legacy is not None and (not posted or (fitted_posted and not legacy.is_file())):
+            # Older workers check for the file. New workers also verify which fitted body it records.
+            private_file(legacy, keys[0])
 
 
 def valid_sha(value):

@@ -3,6 +3,7 @@ import json
 
 from unidiff.errors import UnidiffParseError
 
+from .providers import ATTRIBUTION
 from .source import ReviewError, hunks
 
 
@@ -44,6 +45,10 @@ def dedupe_body(body, report):
         return body
     value = report["receipt"]
     return json.dumps([body, counts, value["findings"], value["checks"]], sort_keys=True)
+
+
+def footer(lines=()):
+    return ["", *lines, "", ATTRIBUTION] if lines else ["", ATTRIBUTION]
 
 
 def usage_totals(usage):
