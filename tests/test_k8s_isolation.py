@@ -100,3 +100,27 @@ class IsolationTests(unittest.TestCase):
             self.assertNotIn("subPath", mount)
             self.assertEqual(volume["configMap"]["name"], cm["metadata"]["name"])
         self.assertEqual(self.objects["Deployment", "pr-agent-shepherd"]["spec"]["replicas"], 0)
+
+    def test_cluster_api_and_dns_egress_require_specific_destinations(self):
+        policies = [v["spec"] for (kind, _), v in self.objects.items() if kind == "NetworkPolicy"]
+        deny = self.objects["NetworkPolicy", "pr-agent-default-deny"]["spec"]
+        self.assertIn("Egress", deny["policyTypes"])
+        self.assertEqual(deny["podSelector"], {})
+        self.assertFalse(deny.get("egress"))
+
+        for policy in policies:
+            for rule in policy.get("egress", []):
+                # Setup starts with zero egress until the site supplies its API address.
+                self.assertEqual(policy["podSelector"], {"matchExpressions": [{
+                    "key": "app.kubernetes.io/name", "operator": "In",
+                    "values": ["pr-agent-reviewer", "pr-agent-shepherd"]}]})
+                self.assertTrue(rule.get("to"))
+                if any("ipBlock" in to for to in rule["to"]):
+                    self.assertTrue(all(to.get("ipBlock", {}).get("except") for to in rule["to"]))
+                    self.assertEqual(rule["ports"], [{"protocol": "TCP", "port": 443}])
+                    continue
+                self.assertEqual({(p["port"], p["protocol"]) for p in rule["ports"]},
+                                 {(53, "TCP"), (53, "UDP")})
+                self.assertEqual(rule["to"], [{
+                    "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
+                    "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}}])

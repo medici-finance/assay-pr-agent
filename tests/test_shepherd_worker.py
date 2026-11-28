@@ -101,6 +101,24 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.queue.active(), [self.job])
         self.assertEqual(self.queue.usage(self.job), (0, 0))
 
+    def test_admitted_push_finishes_when_settings_change_after_admission(self):
+        settings = self.root / "settings.json"
+        original = {"schema": 1, "revision": 1, "enabled": True}
+        settings.write_text(json.dumps(original))
+        self.repo.fetch.return_value = "d"*40
+        self.repo.merge_base_tip.return_value = candidate = "c"*40
+        admit = self.queue.admit_push
+        def reload(*args):
+            granted = admit(*args)
+            settings.write_text(json.dumps(original | {"revision": 2, "enabled": False}))
+            return granted
+        with patch.dict(os.environ, SHEPHERD_SETTINGS_FILE=str(settings)), \
+             patch.object(self.queue, "admit_push", side_effect=reload):
+            self.worker.run_job(self.job)
+        self.repo.push.assert_called_once_with(self.snap, candidate)
+        self.assertNotIn("candidate", self.record())
+        self.assertEqual(self.record()["commits"], [candidate])
+
     def test_moved_head_and_uncertain_prior_push(self):
         self.worker.process(self.job)
         self.forge.snapshot.return_value = replace(self.snap, head="c"*40)

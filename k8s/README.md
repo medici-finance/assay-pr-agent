@@ -155,11 +155,48 @@ Before starting the isolated reviewer:
    drivers manage mount groups themselves. Keep the old workloads stopped
    for the duration of the cutover.
 
-The default NetworkPolicies close pod ingress and allow public forge/provider
-egress and DNS for the runtimes. For a private forge or proxy, add a
-destination-scoped rule in the site overlay. The setup rule permits TCP
-443/6443 so the client can reach the Kubernetes API before or after Service
-translation. Scope that rule to the API endpoint for your cluster and CNI.
+The isolated policies deny pod ingress and permit the runtimes to reach the
+public HTTPS endpoints and cluster DNS pods. Configure any private forge,
+nonstandard HTTPS port, or proxy in your site overlay. If your CNI evaluates egress before Service translation,
+add the exact DNS Service IP on UDP/TCP 53. For NodeLocal DNSCache allow the
+node-local resolver address on those same ports.
+
+Before enabling the setup Deployment, include an egress rule for your cluster's
+API server. Read its Service IP and the backend addresses and ports:
+
+```sh
+kubectl -n default get svc kubernetes -o wide
+kubectl -n default get endpointslice -l kubernetes.io/service-name=kubernetes -o wide
+```
+
+Replace the two example addresses below with those addresses, include each
+actual control-plane backend, and use the advertised backend port. Use /128
+for individual IPv6 addresses. Add this policy to the site Kustomization. On
+an identity-based CNI, use its API-server identity rule if the endpoint IP
+rules cannot select the control plane.
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: setup-to-apiserver
+  namespace: pr-agent-isolated
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: pr-agent-setup
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock: {cidr: 192.0.2.1/32}   # Kubernetes Service IP
+      ports:
+        - {protocol: TCP, port: 443}
+    - to:
+        - ipBlock: {cidr: 198.51.100.2/32}   # API endpoint address
+      ports:
+        - {protocol: TCP, port: 6443}
+```
+
 Operators can inspect the setup binding after applying the profile with
 `kubectl auth can-i patch configmap/pr-agent-shepherd-settings -n pr-agent-isolated --as=system:serviceaccount:pr-agent-isolated:pr-agent-setup`.
 The corresponding Deployment patch and Secret reads should each return `no`.
@@ -185,7 +222,10 @@ curl --fail-with-body -X PUT -H 'Content-Type: application/json' \
 ```
 
 On HTTP 409, read the latest settings, reconcile the edits and submit the
-next revision. Setup listens on loopback and accepts JSON writes only through
+next revision. If GET returns `"settings": null`, the ConfigMap contains a
+missing or invalid settings document. Supply its returned resourceVersion and
+a complete, valid document whose revision exceeds the last revision accepted
+by either runtime. Setup listens on loopback and accepts JSON writes only through
 the operator port-forward. The namespace Role limits the Kubernetes PATCH to
 the seeded ConfigMap. The revision is a positive increasing integer. Schema
 1 requires `enabled` and accepts optional `max_input_tokens` (per model

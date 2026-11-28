@@ -8,12 +8,14 @@ from threading import Thread
 import unittest
 from unittest.mock import Mock, patch
 
-from cursor_pr.shepherd_settings import SettingsUnavailable, document, parse, read_settings
+from cursor_pr.shepherd_settings import MAX_BYTES, SettingsUnavailable, document, parse, read_settings
 from cursor_pr.shepherd_settings_setup import Conflict, Handler, KEY, Store
 
 
 class SettingsTests(unittest.TestCase):
     seed = {"schema": 1, "revision": 1, "enabled": True}
+    cluster = dict(POD_NAMESPACE="pr-agent-isolated", KUBERNETES_SERVICE_HOST="10.96.0.1",
+                   KUBERNETES_SERVICE_PORT_HTTPS="443")
 
     def test_projection_reopens_file_and_refuses_reused_or_older_revisions(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -53,7 +55,7 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(settings.limits(100, 1000, 3), (100, 20, 1))
 
     def test_store_uses_resource_version_in_patch_and_enforces_monotonic_revision(self):
-        with patch.dict(os.environ, POD_NAMESPACE="pr-agent-isolated"):
+        with patch.dict(os.environ, self.cluster):
             store = Store()
         self.assertTrue(store.url.endswith("/pr-agent-isolated/configmaps/pr-agent-shepherd-settings"))
         resource = {"metadata": {"resourceVersion": "7"}, "data": {KEY: json.dumps(self.seed)}}
@@ -69,6 +71,55 @@ class SettingsTests(unittest.TestCase):
         payload = store.request.call_args.kwargs["json"]
         self.assertEqual(payload["metadata"], {"resourceVersion": "7"})
         self.assertEqual(list(payload["data"]), [KEY])
+
+    def test_setup_uses_injected_ipv4_or_ipv6_api_endpoint_without_dns(self):
+        for address, expected in [("10.96.0.1", "10.96.0.1"), ("fd00::1", "[fd00::1]")]:
+            with patch.dict(os.environ, self.cluster | {"KUBERNETES_SERVICE_HOST": address,
+                                                        "KUBERNETES_SERVICE_PORT_HTTPS": "6443"}):
+                self.assertEqual(Store().url, f"https://{expected}:6443/api/v1/namespaces/"
+                                 "pr-agent-isolated/configmaps/pr-agent-shepherd-settings")
+
+    def test_cas_can_repair_a_missing_or_malformed_settings_document(self):
+        with patch.dict(os.environ, self.cluster):
+            store = Store()
+        update = {"resourceVersion": "14", "settings": self.seed | {"revision": 17}}
+        for data in ({}, {KEY: "{"}, {KEY: '{"token":"sensitive"}'}):
+            with self.subTest(data=data):
+                store.request = Mock(return_value={"metadata": {"resourceVersion": "14"}, "data": data})
+                self.assertEqual(store.get(), {"resourceVersion": "14", "settings": None})
+                with self.assertRaises(Conflict):
+                    store.put(update | {"resourceVersion": "13"})
+                store.put(update)
+                self.assertEqual(store.request.call_args.args, ("PATCH",))
+                self.assertEqual(store.request.call_args.kwargs["json"]["metadata"], {"resourceVersion": "14"})
+
+    def test_size_limit_is_on_projected_document_and_not_on_operator_envelope(self):
+        with patch.dict(os.environ, self.cluster):
+            store = Store()
+        store.request = Mock(return_value={"metadata": {"resourceVersion": "3"}, "data": {KEY: json.dumps(self.seed)}})
+        settings = self.seed | {"revision": 2, "requester_ids": []}
+        space = MAX_BYTES - len(json.dumps(settings, separators=(",", ":")))
+        settings["requester_ids"] = [1] * (space // 2)
+        body = {"resourceVersion": "3", "settings": settings}
+        with HTTPServer(("127.0.0.1", 0), Handler) as server:
+            server.store = store
+            thread = Thread(target=server.handle_request)
+            thread.start()
+            conn = http.client.HTTPConnection(*server.server_address, timeout=3)
+            try:
+                raw = json.dumps(body, indent=2)
+                self.assertGreater(len(raw), MAX_BYTES)
+                with patch.object(Handler, "log_message"):
+                    conn.request("PUT", "/settings", raw, {"Content-Type":"application/json"})
+                    response = conn.getresponse()
+                    response.read()
+                    self.assertEqual(response.status, 200)
+            finally:
+                conn.close()
+                thread.join(3)
+        settings["requester_ids"] += [2, 3, 4]
+        with self.assertRaises(ValueError):
+            store.put(body)
 
     def test_port_forward_http_refuses_browser_origins_and_handles_save_conflicts(self):
         with HTTPServer(("127.0.0.1", 0), Handler) as server:
