@@ -16,6 +16,7 @@ from .artifacts import LIMIT, fetch_report
 from .source import ReviewError, git
 
 TOOLS = ("hadolint", "zizmor", "osv-scanner")
+ADVISORY_SUMMARY_LIMIT = 300
 LOCKFILES = set("""conan.lock package_config.json pubspec.lock cabal.project.freeze mix.lock go.mod gradle.lockfile buildscript-gradle.lockfile
 package-lock.json pnpm-lock.yaml yarn.lock bun.lock packages.lock.json packages.config pom.xml composer.lock Pipfile.lock
 poetry.lock requirements.txt pdm.lock pylock.toml uv.lock Gemfile.lock gems.locked Cargo.lock
@@ -80,12 +81,15 @@ def native_report(tool, value):
     """Map actual source paths to findings. An absent path has no implied coverage."""
     result = defaultdict(list)
 
-    def add(path, rule, message, line=None):
+    def add(path, rule, message, line=None, *, advisory_summary=""):
         if not all(isinstance(v, str) and v.strip() for v in (path, rule, message)):
             raise ValueError("Invalid scanner finding")
         if line is not None and (type(line) is not int or line < 1):
             raise ValueError("Invalid scanner finding line")
-        result[path].append({"rule": rule, "message": message, "line": line})
+        row = {"rule": rule, "message": message, "line": line}
+        if advisory_summary:
+            row["advisory_summary"] = advisory_summary
+        result[path].append(row)
 
     if tool == "hadolint":
         for r in array(value):
@@ -109,7 +113,14 @@ def native_report(tool, value):
             for item in array(entry["packages"]):
                 package = item["package"]
                 for vuln in array(item.get("vulnerabilities", [])):
-                    add(path, vuln["id"], f"{package['name']} {package['version']}")
+                    text = ""
+                    for field in ("summary", "details"):
+                        value = vuln.get(field)
+                        if isinstance(value, str) and (text := " ".join(value.split(maxsplit=ADVISORY_SUMMARY_LIMIT))):
+                            if len(text) > ADVISORY_SUMMARY_LIMIT:
+                                text = text[:ADVISORY_SUMMARY_LIMIT - 1].rstrip() + "…"
+                            break
+                    add(path, vuln["id"], f"{package['name']} {package['version']}", advisory_summary=text)
     return result
 
 
@@ -229,14 +240,19 @@ def fence(value, limit=None):
 
 def summary(checks):
     lines = ["Static checks"]
-    findings = []
+    unavailable, advisories, findings = [], [], []
     for check in checks:
         label = f"{check['tool']} ({check['source']})"
         if check["state"] != "complete":
-            findings.append(f"{label} {check['path']} — could not check: {check['reason']}")
+            unavailable.append(f"{label} {check['path']} — could not check: {check['reason']}")
         for row in check["findings"]:
             location = check["path"] + (f":{row['line']}" if row["line"] else "")
-            findings.append(f"{label} {location} — {row['rule']} {row['message']}")
+            finding = f"{label} {location} — {row['rule']} {row['message']}"
+            if check["tool"] == "osv-scanner":
+                text = row.get("advisory_summary")
+                advisories.append(f"{finding} — {text}" if text else finding)
+            else:
+                findings.append(finding)
     for tool in TOOLS:
         group = [c for c in checks if c["tool"] == tool]
         if group:
@@ -244,8 +260,9 @@ def summary(checks):
             count = sum(len(c["findings"]) for c in group)
             incomplete = sum(c["state"] != "complete" for c in group)
             lines.append(f"- {tool}: {ci} CI, {len(group)-ci} local, {count} findings, {incomplete} incomplete.")
-    for finding in findings[:30]:
+    entries = unavailable + advisories + findings
+    for finding in entries[:30]:
         lines.append(f"- {fence(finding, 450)}")
-    if len(findings) > 30:
-        lines.append(f"{len(findings)-30} additional entries omitted.")
+    if len(entries) > 30:
+        lines.append(f"{len(entries)-30} additional entries omitted.")
     return lines
