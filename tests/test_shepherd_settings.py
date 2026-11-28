@@ -3,13 +3,15 @@ import http.client
 from http.server import HTTPServer
 import json
 import os
+import subprocess
+import sys
 from pathlib import Path
 import tempfile
 from threading import Thread
 import unittest
 from unittest.mock import Mock, patch
 
-from cursor_pr.shepherd_settings import MAX_BYTES, SettingsUnavailable, document, parse, read_settings
+from cursor_pr.shepherd_settings import CHECKPOINT, MAX_BYTES, SettingsUnavailable, document, parse, read_settings
 from cursor_pr.shepherd_settings_setup import Conflict, Handler, KEY, Store
 
 
@@ -24,7 +26,7 @@ class SettingsTests(unittest.TestCase):
             first, second = Path(tmp) / "a", Path(tmp) / "b"
             first.write_text(json.dumps(self.seed))
             path.symlink_to(first)
-            with patch.dict(os.environ, SHEPHERD_SETTINGS_FILE=str(path)):
+            with patch.dict(os.environ, SHEPHERD_STATE_DIR=str(tmp), SHEPHERD_SETTINGS_FILE=str(path)):
                 self.assertTrue(read_settings().permits(27))
                 second.write_text(json.dumps(self.seed | {"revision": 2, "requester_ids": [28]}))
                 path.unlink()
@@ -40,6 +42,67 @@ class SettingsTests(unittest.TestCase):
                 path.unlink()
                 with self.assertRaises(SettingsUnavailable):
                     read_settings()
+
+    def test_private_checkpoint_serializes_conflicting_processes_and_survives_restart(self):
+        probe = ("from cursor_pr.shepherd_settings import read_settings, SettingsUnavailable\n"
+                 "input()\ntry: read_settings()\nexcept SettingsUnavailable: raise SystemExit(1)")
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            settings = [directory / "first", directory / "second"]
+            for path, enabled in zip(settings, [True, False]):
+                path.write_text(json.dumps(self.seed | {"enabled": enabled, "revision": 9}))
+            env = os.environ | {"SHEPHERD_STATE_DIR": tmp}
+            def reader(path):
+                return subprocess.Popen([sys.executable, "-c", probe], stdin=subprocess.PIPE,
+                                        env=env | {"SHEPHERD_SETTINGS_FILE": str(path)})
+            processes = [reader(path) for path in settings]
+            try:
+                for process in processes:
+                    process.stdin.write(b"\n")
+                    process.stdin.close()
+                results = [process.wait(timeout=10) for process in processes]
+            finally:
+                for process in processes:
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait()
+            self.assertEqual(sorted(results), [0, 1])
+            winner = settings[results.index(0)]
+            with patch.dict(os.environ, env | {"SHEPHERD_SETTINGS_FILE": str(winner)}):
+                self.assertEqual(read_settings().revision, 9)
+                winner.write_text(json.dumps(self.seed | {"revision": 8}))
+                with self.assertRaises(SettingsUnavailable):
+                    read_settings()
+                (directory / CHECKPOINT).write_text("null")
+                with self.assertRaises(SettingsUnavailable):
+                    read_settings()
+                (directory / CHECKPOINT).unlink()
+                (directory / CHECKPOINT).symlink_to(directory / "missing")
+                with self.assertRaises(SettingsUnavailable):
+                    read_settings()
+            self.assertFalse((directory / "shepherd.sqlite3").exists())
+
+    def test_missing_private_state_fails_closed_and_disabled_site_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "projection"
+            path.write_text(json.dumps(self.seed))
+            with patch.dict(os.environ, {"SHEPHERD_SETTINGS_FILE": str(path)}, clear=True):
+                with self.assertRaises(SettingsUnavailable):
+                    read_settings()
+            with patch.dict(os.environ, {"SHEPHERD_STATE_DIR": tmp}, clear=True):
+                self.assertIsNone(read_settings())
+                self.assertFalse((Path(tmp) / CHECKPOINT).exists())
+
+    def test_repaired_maximum_integer_revision_can_advance_again(self):
+        with patch.dict(os.environ, self.cluster):
+            store = Store()
+        resource = {"metadata": {"resourceVersion": "3"}, "data": {KEY: "broken"}}
+        store.request = Mock(return_value=resource)
+        body = {"resourceVersion": "3", "settings": self.seed | {"revision": 2**63 - 1}}
+        store.put(body)
+        resource["data"] = store.request.call_args.kwargs["json"]["data"]
+        body["settings"]["revision"] += 1
+        self.assertEqual(store.put(body)["settings"]["revision"], 2**63)
 
     def test_only_allowlisted_fields_and_positive_caps(self):
         for value in ({"schema": True}, {"revision": 0}, {"enabled": 1}, {"max_attempts": 6},

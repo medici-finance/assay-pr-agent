@@ -145,7 +145,7 @@ Before starting the isolated reviewer:
    identities. Keep the ledger and journal backups for the handoff API cutover.
    Running two independent pollers against one project can duplicate reviews
    and model spend.
-4. Reconcile the isolated profile through Flux or apply its rendered manifests.
+4. Reconcile the isolated profile through Flux or use the manual installer below.
    Confirm that sync populates the managed checkout and one reviewer polls
    the expected project. The setup Deployment serves the projected settings. The
    shepherd starts at zero replicas until the handoff API and private ledger
@@ -153,6 +153,24 @@ Before starting the isolated reviewer:
    subdirectories remain owned by UID 10001 with mode 0700 across a pod
    recreation. Prepare the volume roots as described below. Keep the old workloads stopped
    for the duration of the cutover.
+
+### Manual reconciliation
+
+The settings ConfigMap contains live data once setup has saved a revision.
+Flux honors the seed annotation in this profile. For manual installation
+and every subsequent update, use the helper from the repository root. Point
+`kubectl kustomize` at your complete site overlay, including the site policy,
+network rules, and, when enabled, the handoff API resources:
+
+```sh
+kubectl kustomize path/to/your/site-overlay | uv run --frozen --python 3.12 python k8s/apply-isolated.py
+```
+
+The helper checks for exactly one namespaced settings seed in the rendered
+manifests, establishes the namespace, and creates the seed only when absent.
+It applies all other resources on every run. This preserves the operator's
+revision and enabled state even during simultaneous first installations.
+A direct `kubectl apply -k` of this profile would reapply the seed value.
 
 ### Storage preparation
 
@@ -306,8 +324,11 @@ debits in the adoption ledger.
 Kubernetes delivers projected updates asynchronously. The reviewer reopens
 the file before private review and the worker checks it at job, reservation
 and branch admission boundaries. A malformed, missing, or regressed projection
-pauses new private model work and pushes. The same running process also
-rejects a changed document that reuses a revision. Routine review continues,
+pauses new private model work and pushes. Each role persists the accepted
+revision and digest in its private `SHEPHERD_STATE_DIR`. Keep its
+`shepherd-settings.checkpoint` with the ledger or worker journal when moving
+a volume. A restarted pod rejects an older projection or a changed document
+that reuses the accepted revision. Routine review continues,
 and authorized stop commands still apply. Disabling shepherding or removing
 its requester's access ends active adoptions on the next reviewer cycle.
 An operation already admitted can finish. To drain during a cutover, disable

@@ -95,7 +95,7 @@ class WorkerTests(unittest.TestCase):
                 policy.write_text(json.dumps(original | {"revision": 2, "enabled": False}))
             return self.snap
         self.forge.snapshot.side_effect = snapshot
-        with patch.dict(os.environ, SHEPHERD_SETTINGS_FILE=str(policy)):
+        with patch.dict(os.environ, SHEPHERD_STATE_DIR=str(self.root), SHEPHERD_SETTINGS_FILE=str(policy)):
             self.worker.run_job(self.job)
         self.repo.push.assert_not_called()
         self.assertEqual(self.queue.active(), [self.job])
@@ -117,7 +117,7 @@ class WorkerTests(unittest.TestCase):
             save(job, record)
             if "candidate" in record:
                 policy.write_text(json.dumps(value | {"revision": 2}))
-        with patch.dict(os.environ, SHEPHERD_SETTINGS_FILE=str(policy)), \
+        with patch.dict(os.environ, SHEPHERD_STATE_DIR=str(self.root), SHEPHERD_SETTINGS_FILE=str(policy)), \
              patch.object(self.worker, "save", side_effect=reload), patch.object(self.queue, "admit_push") as admit:
             self.worker.run_job(self.job)
             admit.assert_not_called()
@@ -138,7 +138,7 @@ class WorkerTests(unittest.TestCase):
             granted = admit(*args, **kwargs)
             settings.write_text(json.dumps(original | {"revision": 2, "enabled": False}))
             return granted
-        with patch.dict(os.environ, SHEPHERD_SETTINGS_FILE=str(settings)), \
+        with patch.dict(os.environ, SHEPHERD_STATE_DIR=str(self.root), SHEPHERD_SETTINGS_FILE=str(settings)), \
              patch.object(self.queue, "admit_push", side_effect=reload):
             self.worker.run_job(self.job)
         self.repo.push.assert_called_once_with(self.snap, candidate)
