@@ -98,7 +98,7 @@ class ArtifactTests(unittest.TestCase):
             "--cache-dir", str(self.root / "cache"), "--max-input-tokens", str(budget)])
         posts = []
         with patch.object(cli, "forge_change", return_value=change), \
-             patch.object(cli, "post_comment", side_effect=lambda project, number, head, body, state: posts.append(body)):
+             patch.object(cli, "post_comment", side_effect=lambda *args, **kwargs: posts.append(args[3])):
             report, status = cli.run_request(args)
         self.assertEqual(len(posts), 1)
         self.lookup.assert_called_with(provider, SLUG, self.root)
@@ -106,8 +106,12 @@ class ArtifactTests(unittest.TestCase):
 
     def test_both_forges_import_and_publish_with_one_model_call(self):
         answer = {"findings": [], "cursor_usage": None}
+
+        def call(*args, **kwargs):  # Stands in for one started provider CLI.
+            engine.started += 1
+            return answer
         for forge in ("github", "gitlab"):
-            with self.subTest(forge=forge), patch.object(engine, "invoke", return_value=answer) as model:
+            with self.subTest(forge=forge), patch.object(engine, "invoke", side_effect=call) as model:
                 report, status, post = self.exercise(forge)
                 self.assertEqual((status, report["cursor_invocations"]), (0, 1))
                 self.assertIn("` logic.go `:1 — ` SA4006 `", post)
