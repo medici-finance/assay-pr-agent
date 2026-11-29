@@ -682,20 +682,44 @@ class RequestRowTests(unittest.TestCase):
         args.max_input_tokens = 6000
         args.own_row = True  # As the entry point marks a row it has checked against the change.
         with patch("cursor_pr.cli.forge_change", return_value=Change(head, [], url)), \
-                patch("cursor_pr.cli.publish") as publish:
-            first, code = cli.run_request(args)
-            self.assertEqual(code, 0)
-            # The forge accepted the report, but the review never settled its request row.
+             patch("cursor_pr.cli.post_comment", side_effect=[cli.Stopped("before forge acknowledgement"), None]) as publish:
+            # A saved report without a known publication can be replayed after interruption.
+            with self.assertRaises(cli.Stopped):
+                cli.run_request(args)
             with self.assertLogs("cursor_pr.poll", level="WARNING"):
                 jobs = Jobs(self.state)
-            jobs.next()
+            self.assertEqual(jobs.next(), (self.KEY, 3, 81))
             with patch("cursor_pr.cli.pack", side_effect=AssertionError("review repeated")), \
                  patch.dict(os.environ, {"REVIEW_MAX_FINDINGS": "invalid"}):
-                self.assertEqual(cli.run_request(args), (first, code))
+                report, code = cli.run_request(args)
+            self.assertEqual((report["head"], report["publication"], code), (head, "posted-or-already-present", 0))
             self.assertEqual(publish.call_args_list[0], publish.call_args_list[1])
         cli.settle(args, "reviewed")
         with closing(sqlite3.connect(self.queue)) as db:
             self.assertEqual(db.execute("SELECT status, prepared FROM requests").fetchone(), ("reviewed", None))
+
+    def test_a_stopped_finding_ledger_write_leaves_the_prepared_summary_replayable(self):
+        head = "b" * 40
+        address = "acme/api#3"
+        url = "https://github.com/acme/api/pull/3"
+        args = cli.parser().parse_args(["--change", address, "--expected-change-url", url, "--post", *self.options])
+        args.max_input_tokens = 6000
+        args.own_row = True
+        write_outcomes = cli.outcomes.commit
+        with patch.dict(os.environ, {"REVIEW_STATE_DIR": str(self.state)}), \
+             patch.object(cli, "forge_change", return_value=Change(head, [], url)), patch.object(cli, "post_comment") as post:
+            with patch.object(cli.outcomes, "commit", side_effect=cli.Stopped("before saving finding outcomes")), \
+                 self.assertRaises(cli.Stopped):
+                cli.run_request(args)
+            with self.assertLogs("cursor_pr.poll", level="WARNING"):
+                jobs = Jobs(self.state)
+            self.assertEqual(jobs.next(), (self.KEY, 3, 81))
+            with patch.object(cli.outcomes, "commit", wraps=write_outcomes) as recorded, \
+                 patch.dict(os.environ, {"REVIEW_MAX_FINDINGS": "invalid"}):
+                report, code = cli.run_request(args)
+            recorded.assert_called_once()
+            self.assertEqual((report["head"], report["publication"], code), (head, "posted-or-already-present", 0))
+            self.assertEqual(post.call_args_list[0], post.call_args_list[1])
 
     def test_repeat_at_another_head_is_refused_and_leaves_the_row_as_it_was(self):
         cli.claim_head(child_of(self.state, (self.KEY, 3, 81)), "a" * 40)
