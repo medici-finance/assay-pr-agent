@@ -8,11 +8,22 @@ import yaml
 
 
 SEED = "pr-agent-shepherd-settings"
-# Built-in kinds that only prepare for workloads. Everything else, including workload custom
-# resources such as an Argo Rollout, is applied last, after its prerequisites succeeded.
-DEPENDENCIES = {"ConfigMap", "Secret", "ServiceAccount", "Service", "PersistentVolumeClaim", "Role", "RoleBinding",
-                "ClusterRole", "ClusterRoleBinding", "ResourceQuota", "LimitRange", "PodDisruptionBudget",
-                "PriorityClass", "StorageClass", "Endpoints", "EndpointSlice"}
+WORKLOADS = {"Pod", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "ReplicationController",
+             "Job", "CronJob"}
+# Workload custom resources a site overlay may use instead of a Deployment, keyed by API group,
+# so they also wait for their prerequisites. Other custom resources (policies, secrets,
+# certificates) stay with the prerequisites, where a failed apply stops the installation.
+WORKLOAD_RESOURCES = {("argoproj.io", "Rollout"), ("serving.knative.dev", "Service"),
+                      ("apps.kruise.io", "CloneSet"), ("apps.kruise.io", "StatefulSet"),
+                      ("apps.kruise.io", "DaemonSet")}
+
+
+def workload(doc):
+    group = str(doc.get("apiVersion", "")).rpartition("/")[0]
+    if (group, doc["kind"]) in WORKLOAD_RESOURCES:
+        return True
+    # Built-in workload kinds live in the core and apps/batch groups.
+    return doc["kind"] in WORKLOADS and group in ("", "apps", "batch")
 
 
 def apply(document):
@@ -51,10 +62,10 @@ def reconcile(stream):
             seeds.append(doc)
         elif doc["kind"] == "NetworkPolicy":
             policies.append(doc)
-        elif doc["kind"] in DEPENDENCIES:
-            resources.append(doc)
-        else:
+        elif workload(doc):
             workloads.append(doc)
+        else:
+            resources.append(doc)
     if len(seeds) != 1 or not seeds[0]["metadata"].get("namespace"):
         raise ValueError("Expected one namespaced pr-agent-shepherd-settings ConfigMap")
     for namespace in namespaces:
