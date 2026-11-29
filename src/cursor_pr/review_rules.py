@@ -28,10 +28,15 @@ class Rule:
 
 
 def candidate_paths(paths):
-    """Search only exact ancestor paths, with bounded Git arguments and no recursive tree scan."""
+    """Search only exact ancestor paths, with bounded Git arguments and no recursive tree scan.
+
+    Shallow ancestors come first across all paths, so a few deep paths cannot use up the argument
+    budget before a short ancestor of another path is named.
+    """
     candidates = {RULE_FILE}
     remaining = MAX_PATH_ARGUMENT_BYTES - len(RULE_FILE) - 1
     unknown = False
+    ancestors = {}
     for path in sorted(paths):
         parts = path.split("/")
         if "\x00" in path or any(part in ("", ".", "..") for part in parts):
@@ -43,16 +48,21 @@ def candidate_paths(paths):
             unknown = True
             continue
         prefix = ""
-        for part in parts[:-1]:
+        for depth, part in enumerate(parts[:-1], 1):
             prefix += part + "/"
             name = prefix + RULE_FILE
-            if name not in candidates:
-                size = len(name.encode("utf-8")) + 1
-                # The argument budget bounds every ancestor, however long the reviewed path is.
-                if size > remaining:
-                    return candidates, True
-                candidates.add(name)
-                remaining -= size
+            size = len(name.encode("utf-8")) + 1
+            if size > remaining:
+                # Deeper ancestors of this path are longer still and cannot fit either.
+                unknown = True
+                break
+            ancestors.setdefault(name, (depth, size))
+    for name, (_, size) in sorted(ancestors.items(), key=lambda item: (item[1][0], item[0])):
+        if size > remaining:
+            unknown = True
+            continue
+        candidates.add(name)
+        remaining -= size
     return candidates, unknown
 
 
@@ -82,7 +92,7 @@ def candidate_entries(repo, base, candidates, deadline):
 def load(root, checkout, base, paths):
     """Resolve the trusted commit before any rule lookup. There is no ref or worktree fallback."""
     report = {"base": base or None, "state": "base-unavailable", "files": [], "omitted": [],
-              "unread_matching_rules": 0, "tree_capped": False, "passes": {}}
+              "unread_matching_rules": 0, "tree_capped": False, "timed_out": False, "passes": {}}
     if not paths:
         report["state"] = "no-review-scope"
         return [], report
@@ -133,6 +143,9 @@ def load(root, checkout, base, paths):
                 total += len(data)
             else:
                 report["omitted"].append({"path": path, "reason": "empty"})
+    if time.monotonic() >= deadline and (searched < len(entries) or any(
+            item["reason"] == "could not read" for item in report["omitted"])):
+        report["timed_out"] = True
     report["files"] = [rule.path for rule in found]
     report["unread_matching_rules"] = len(entries) - searched
     return found, report

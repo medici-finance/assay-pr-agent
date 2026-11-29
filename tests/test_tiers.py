@@ -177,6 +177,9 @@ class TierTests(unittest.TestCase):
             self.assertIn(reason, rows[0])
         self.assertEqual(cli.guidance_rows({"state": "no-review-scope", "passes": {}, "tree_capped": False,
                                             "omitted": [], "unread_matching_rules": 0}), [])
+        rows = cli.guidance_rows({"state": "available", "passes": {}, "tree_capped": False, "timed_out": True,
+                                  "omitted": [], "unread_matching_rules": 1})
+        self.assertIn("Repository guidance lookup ran out of time. Later rule files were not read.", rows)
 
     def test_regular_transient_retry_charges_both_attempts_and_caches_success(self):
         invoke = subprocess.run

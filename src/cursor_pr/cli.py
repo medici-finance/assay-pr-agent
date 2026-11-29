@@ -513,6 +513,8 @@ def guidance_rows(rule_report):
                         f"{len(details['omitted'])} omitted for token budget.")
     if rule_report["state"] in GUIDANCE_UNAVAILABLE:
         body.append(f"Repository guidance was not read: {GUIDANCE_UNAVAILABLE[rule_report['state']]}.")
+    if rule_report.get("timed_out"):
+        body.append("Repository guidance lookup ran out of time. Later rule files were not read.")
     if rule_report["tree_capped"]:
         body.append("Repository guidance discovery could not cover every reviewed path. Remaining paths are unknown.")
     if rule_report["omitted"] or rule_report["unread_matching_rules"]:

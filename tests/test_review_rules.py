@@ -1,4 +1,5 @@
 import subprocess
+from types import SimpleNamespace
 import tempfile
 import unittest
 from pathlib import Path
@@ -183,3 +184,31 @@ class ReviewRulesTests(unittest.TestCase):
             self.assertLessEqual(used, limit)
             self.assertEqual(used, engine.tokens(guided))
             self.assertEqual(len(report["applied"]) + len(report["omitted"]), 10)
+
+    def test_deep_paths_do_not_crowd_out_a_shallow_ancestor_of_a_later_path(self):
+        self.write("zsrc/.assay-review.md", "keep")
+        base = self.commit()
+        deep = {"a/" + "/".join(["d" * 50] * 30) + f"/{n}.py" for n in range(3)}
+        with patch.object(review_rules, "MAX_PATH_ARGUMENT_BYTES", 4096):
+            rules, report = review_rules.load(self.root, self.root, base, {*deep, "zsrc/app.py"})
+        self.assertEqual([rule.path for rule in rules], ["zsrc/.assay-review.md"])
+        self.assertTrue(report["tree_capped"])
+
+    def test_a_deadline_during_blob_reads_is_reported(self):
+        self.write("src/.assay-review.md", "nested")
+        self.write(".assay-review.md", "root")
+        base = self.commit()
+        now = [0]
+
+        def slow(*args):
+            now[0] = review_rules.READ_SECONDS + 1
+            return None
+
+        with patch.object(review_rules, "time", SimpleNamespace(monotonic=lambda: now[0])), \
+             patch.object(review_rules, "blob_prefix", side_effect=slow):
+            rules, report = review_rules.load(self.root, self.root, base, {"src/app.py"})
+        self.assertEqual(rules, [])
+        self.assertEqual(report["state"], "available")
+        self.assertTrue(report["timed_out"])
+        rules, report = review_rules.load(self.root, self.root, base, {"src/app.py"})
+        self.assertFalse(report["timed_out"])
