@@ -88,6 +88,8 @@ class Jobs:
                 db.execute("ALTER TABLE requests ADD COLUMN prepared TEXT")
             if "requester" not in columns:
                 db.execute("ALTER TABLE requests ADD COLUMN requester INTEGER")
+            if "writer_recheck_deferred" not in columns:
+                db.execute("ALTER TABLE requests ADD COLUMN writer_recheck_deferred INTEGER NOT NULL DEFAULT 0")
             db.execute("""CREATE TABLE IF NOT EXISTS activations (
                 project TEXT PRIMARY KEY, since TEXT NOT NULL)""")
             db.execute("""CREATE TABLE IF NOT EXISTS schedule (
@@ -572,8 +574,9 @@ def dispatch_review(project, state, jobs, job, runner, ack, *, allowed):
         status = jobs.finish(job, status)
     else:
         return
-    if ack is not None and project is not None:
+    if status != "queued" and ack is not None and project is not None:
         ack.finished(project, number, comment, status)
+    return status
 
 
 def dispatch_writer_reviews(projects, state, jobs, waiting, runner, ack):
@@ -595,7 +598,8 @@ def dispatch_writer_reviews(projects, state, jobs, waiting, runner, ack):
         if decision is False:
             dispatch_review(project, state, jobs, job, runner, ack, allowed=False)
         elif decision is True and time.monotonic() < deadline:
-            dispatch_review(project, state, jobs, job, runner, ack, allowed=True)
+            if dispatch_review(project, state, jobs, job, runner, ack, allowed=True) == "queued":
+                retry.append(job)
         else:
             retry.append(job)
     pending.update(dict.fromkeys(retry))

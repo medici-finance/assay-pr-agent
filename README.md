@@ -196,7 +196,7 @@ The default requester policy uses the configured numeric account IDs. Choose **C
 
 Role-based requests require same-repository source and target. Fork reviews can still use the existing numeric-account policy. A missing identity or ambiguous permission response leaves the request unqueued. Intake retries temporary lookup failures on a later poll. Each cycle shares a five-second role-intake budget across projects, with up to 16 distinct change-and-author checks per project. Large GitLab merge request and note bodies have a separate size limit to cover the forge's documented description limit.
 
-Queued writer requests share a separate five-second authorization window after numeric-account and Shepherd reviews. Deferred requests keep their review attempt counts. Temporary lookup failures rotate behind pending checks, and a confirmed denial ends the request before it starts. This setting applies to review commands. Shepherding and earlier conversation context continue to use the explicit numeric identities.
+Queued writer requests share a separate five-second authorization window after numeric-account and Shepherd reviews. Work deferred at dispatch keeps its attempt count and rotates behind pending checks. If the first child permission check is temporarily unavailable, the same pinned request can be queued once before any model pass has been authorized. A confirmed denial ends the request. This setting applies to review commands. Shepherding and earlier conversation context continue to use the explicit numeric identities.
 
 ### Diagnose dropped findings
 

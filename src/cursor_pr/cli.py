@@ -672,6 +672,10 @@ class Stopped(SystemExit):
     pass
 
 
+class WriterRecheckDeferred(ReviewError):
+    """The first unpaid writer permission check was inconclusive and the request is back in the queue."""
+
+
 # Set once the supervisor has asked this review to stop.
 stopping = False
 
@@ -724,8 +728,23 @@ def confirm_queued_writer(args):
     with open_queue(args) as db:
         row = db.execute("""SELECT requester FROM requests WHERE project=? AND number=? AND comment=?
             AND status='started'""", job).fetchone()
-    if not row or requester_access.allowed(project, job[1], row[0]) is not True:
-        raise ReviewError("The requester could not be authorized before inference")
+    decision = requester_access.allowed(project, job[1], row[0]) if row is not None else False
+    if decision is True:
+        # Once a pass has been authorized, it may have reserved tokens even if it produced no result.
+        args.writer_pass_authorized = True
+        return
+    if (decision is None and job[2] > 0 and getattr(args, "own_row", False)
+            and not getattr(args, "writer_pass_authorized", False)):
+        with open_queue(args) as db, db:
+            # A prior interrupted start can also have spent. Restore the attempt counter only on
+            # this process's first definitely unpaid start, and record the deferral across restarts.
+            deferred = db.execute("""UPDATE requests SET status='queued', attempts=attempts-1,
+                writer_recheck_deferred=1 WHERE project=? AND number=? AND comment=? AND status='started'
+                AND requester=? AND attempts=1 AND head!='' AND prepared IS NULL AND writer_recheck_deferred=0""",
+                                  (*job, row[0])).rowcount
+        if deferred:
+            raise WriterRecheckDeferred("The requester's permission check was unavailable. The request was queued again.")
+    raise ReviewError("The requester could not be authorized before inference")
 
 
 def prepare_publication(args, report, code):
@@ -1333,6 +1352,9 @@ def main():
                 return status
         print(json.dumps(report, ensure_ascii=True, indent=2), flush=True)
         return status
+    except WriterRecheckDeferred as err:
+        print(f"cursor-review: {err}", file=sys.stderr)
+        return 2
     except (ReviewError, OSError, ValueError, TypeError, KeyError, AttributeError,
             UnidiffParseError, yaml.YAMLError, subprocess.TimeoutExpired) as err:
         if stopping:

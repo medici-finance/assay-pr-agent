@@ -1,5 +1,7 @@
 import asyncio
+import contextlib
 from datetime import datetime, timezone
+import io
 import json
 import os
 from pathlib import Path
@@ -142,10 +144,101 @@ class RequesterAccessTests(unittest.TestCase):
         args = cli.parser().parse_args(["--change", "acme/app#3", "--queue", str(jobs.path),
                                         "--request", project.key, "3", "81"])
         args.forge_project = project
+        args.own_row = True
+        cli.claim_head(args, "a" * 40)
         with patch.object(requester_access, "allowed", return_value=False) as check:
-            with self.assertRaisesRegex(cli.ReviewError, "before inference"):
+            with self.assertRaisesRegex(cli.ReviewError, "before inference") as refused:
                 cli.confirm_queued_writer(args)
+        self.assertNotIsInstance(refused.exception, cli.WriterRecheckDeferred)
+        self.assertEqual(jobs.queued(), [])
         check.assert_called_once_with(project, 3, 42)
+
+    def test_first_unavailable_child_gate_queues_once_and_leaves_the_marker(self):
+        project = project_from(dict(provider="github", url=self.github.url, checkout=str(self.state),
+                                    requester_ids=[], requester_policy="forge-write", monthly_input_tokens=10))
+        jobs = Jobs(self.state)
+        jobs.enqueue(project.key, 3, 81, author=42, acknowledge=True)
+        head = "a" * 40
+        ack = Mock()
+        errors = []
+
+        def execute(args, _resources):
+            cli.claim_head(args, head)
+            cli.run_pass({"estimated_input_tokens": 1}, "fixture prompt", {}, args,
+                         project.url, cap=3, timeout=5)
+            self.fail("No pass should be authorized")
+
+        def supervise(argv, **kwargs):
+            with patch("sys.argv", argv[argv.index("cursor_pr.cli"):]), patch.dict(os.environ, kwargs["env"], clear=True), \
+                 contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(cli.main(), 2)
+            errors.append(err.getvalue())
+            return out.getvalue().encode()
+
+        def request_state():
+            with sqlite3.connect(jobs.path) as db:
+                return db.execute("SELECT status, attempts, writer_recheck_deferred, head, prepared FROM requests").fetchone()
+
+        with patch.object(discovery, "open_changes", return_value=([], True)), \
+             patch.object(cli, "execute_review", side_effect=execute), patch("cursor_pr.poll.supervised", side_effect=supervise) as child, \
+             patch.object(requester_access, "allowed", side_effect=[True, None, True, None]), \
+             patch.object(cli.engine, "invoke") as inference:
+            since = {project.key: datetime(2026, 1, 1, tzinfo=timezone.utc)}
+            cycle({project.key: project}, self.state, jobs, since, ack=ack)
+            self.assertEqual(request_state(), ("queued", 0, 1, head, None))
+            self.assertEqual(child.call_count, 1)
+            ack.finished.assert_not_called()
+            cycle({project.key: project}, self.state, Jobs(self.state), since, ack=ack)
+        self.assertEqual(request_state(), ("failed", 1, 1, head, None))
+        self.assertIn("queued again", errors[0])
+        self.assertIn("before inference", errors[1])
+        self.assertEqual(child.call_count, 2)
+        self.assertFalse((self.state / cli.monthly_budget.NAME).exists())
+        ack.finished.assert_called_once_with(project, 3, 81, "failed")
+        inference.assert_not_called()
+
+    def test_later_unavailable_child_gate_cannot_defer_after_a_reservation(self):
+        project = project_from(dict(provider="github", url=self.github.url, checkout=str(self.state),
+                                    requester_ids=[], requester_policy="forge-write", monthly_input_tokens=10))
+        jobs = Jobs(self.state)
+        jobs.enqueue(project.key, 3, 81, author=42)
+        self.assertEqual(jobs.next(), (project.key, 3, 81))
+        args = cli.parser().parse_args(["--change", "acme/app#3", "--queue", str(jobs.path),
+                                        "--request", project.key, "3", "81", "--cache-dir", str(self.state / "cache")])
+        args.forge_project, args.forge_state, args.own_row = project, self.state, True
+        cli.claim_head(args, "a" * 40)
+        with patch.object(requester_access, "allowed", side_effect=[True, None]), \
+             patch.object(cli.engine, "invoke", return_value={"findings": []}) as inference:
+            answer, _ = cli.run_pass({"estimated_input_tokens": 3}, "fixture prompt", {}, args,
+                                     project.url, cap=3, timeout=5)
+            self.assertEqual(answer, {"findings": []})
+            with self.assertRaisesRegex(cli.ReviewError, "before inference") as refused:
+                cli.run_pass({"estimated_input_tokens": 3}, "later prompt", {}, args,
+                             project.url, cap=3, timeout=5)
+        self.assertNotIsInstance(refused.exception, cli.WriterRecheckDeferred)
+        self.assertEqual(jobs.queued(), [])
+        with sqlite3.connect(self.state / cli.monthly_budget.NAME) as db:
+            self.assertEqual(db.execute("SELECT reserved FROM allowances").fetchall(), [(3,)])
+        inference.assert_called_once()
+
+    def test_interrupted_start_cannot_be_claimed_as_an_unpaid_first_start(self):
+        project = self.github
+        jobs = Jobs(self.state)
+        job = project.key, 3, 81
+        jobs.enqueue(*job, author=42)
+        self.assertEqual(jobs.next(), job)
+        args = cli.parser().parse_args(["--change", "acme/app#3", "--queue", str(jobs.path),
+                                        "--request", project.key, "3", "81"])
+        args.forge_project, args.own_row = project, True
+        cli.claim_head(args, "a" * 40)
+        with self.assertLogs("cursor_pr.poll", level="WARNING"):
+            jobs = Jobs(self.state)
+        self.assertEqual(jobs.next(), job)
+        with patch.object(requester_access, "allowed", return_value=None), \
+             self.assertRaisesRegex(cli.ReviewError, "before inference") as refused:
+            cli.confirm_queued_writer(args)
+        self.assertNotIsInstance(refused.exception, cli.WriterRecheckDeferred)
+        self.assertEqual(jobs.queued(), [])
 
     def test_child_preserves_writer_authorization_and_the_monthly_allowance(self):
         project = project_from(dict(provider="github", url=self.github.url, checkout=str(self.state),
