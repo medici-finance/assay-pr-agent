@@ -5,6 +5,7 @@ from itertools import batched
 import logging
 import os
 import sqlite3
+import subprocess
 import time
 from urllib.parse import quote
 
@@ -269,7 +270,8 @@ def record_review(project, jobs, number, note, acknowledge, *, bounded=False):
                 public = public_gitlab_request(project, number, note)
             else:
                 public = verified_gitlab_note(project, number, note, seconds=NOTE_SECONDS) is not None
-        except (OSError, ValueError, ReviewError, httpx.HTTPError, RecursionError):
+        except (OSError, ValueError, ReviewError, httpx.HTTPError, RecursionError, subprocess.SubprocessError, KeyError):
+            # A slow or malformed token mint is as unknown as a failed note read.
             log.exception("Could not verify GitLab note %s!%d/%d", project.slug, number, comment)
             return None
         if not public:

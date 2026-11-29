@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -665,6 +666,43 @@ class RequesterAccessTests(unittest.TestCase):
                                             "/api/v4/users/42": (200, {"id": 42, "state": "active", "locked": False,
                                                                        "bot": False}),
                                             f"{root}/members/all/42": (200, member)}), True)
+
+    def test_gitlab_web_url_from_another_external_host_names_the_same_merge_request(self):
+        root = "/api/v4/projects/acme%2Fapp"
+        user = {"id": 42, "state": "active", "locked": False, "bot": False}
+        member = {"id": 42, "state": "active", "access_level": 30, "expires_at": None}
+        mr = {"state": "opened", "iid": 3, "source_project_id": 17, "target_project_id": 17}
+        paths = {"/api/v4/users/42": (200, user), f"{root}/members/all/42": (200, member)}
+        for url in ("https://gitlab.example/acme/app/-/merge_requests/3",
+                    "https://git.internal:8443/gitlab/Acme/App/-/merge_requests/3"):
+            with self.subTest(url=url):
+                self.assertIs(self.allowed(self.gitlab, {**paths, f"{root}/merge_requests/3": (200, dict(mr, web_url=url))}),
+                              True)
+        for url in ("https://gitlab.example/acme/app/-/merge_requests/4", "https://gitlab.example/evilacme/app/-/merge_requests/3",
+                    "https://gitlab.example/acme/app-2/-/merge_requests/3", None):
+            with self.subTest(url=url):
+                self.assertIs(self.allowed(self.gitlab, {**paths, f"{root}/merge_requests/3": (200, dict(mr, web_url=url))}),
+                              False)
+
+    def test_a_failed_token_mint_for_a_note_read_leaves_the_other_requests_to_be_checked(self):
+        project = self.gitlab
+        since = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        jobs = Jobs(self.state)
+        notes = [self.review_note(project, 3, 41, 81), self.review_note(project, 3, 42, 82)]
+
+        def note_read(project, number, note, *, seconds):
+            if note["authorId"] == 41:
+                raise subprocess.TimeoutExpired("pr-agent-forge", seconds)
+            return dict(id=note["databaseId"])
+
+        with patch.object(discovery, "open_changes", return_value=([3], True)), \
+             patch.object(discovery, "comment_threads", return_value=({3: notes}, True)), \
+             patch.object(discovery, "verified_gitlab_note", side_effect=note_read), \
+             patch.object(requester_access, "allowed", return_value=True), \
+             self.assertLogs("cursor_pr.discovery", level="ERROR"):
+            discovery.poll_project(project, jobs, since)
+        self.assertFalse(jobs.recorded(project.key, 3, 81))
+        self.assertTrue(jobs.recorded(project.key, 3, 82))
 
     def test_a_deleted_change_settles_its_queued_writer_request(self):
         since = {self.github.key: datetime(2026, 1, 1, tzinfo=timezone.utc)}

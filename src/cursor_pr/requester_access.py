@@ -6,7 +6,7 @@ import os
 import re
 import subprocess
 import time
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx
 
@@ -66,6 +66,16 @@ def same_url(actual, expected):
     return bool(sep) and last == expected_last and head.casefold() == expected_head.casefold()
 
 
+def same_gitlab_change(web_url, project, number):
+    """Whether GitLab's own URL names this project's merge request. GitLab builds it from its external
+    URL, which may name another host, port or path prefix than the API the service reaches, so only the
+    project path and the merge request number are compared, the path without case as GitLab routes it."""
+    if not isinstance(web_url, str):
+        return False
+    head, _, last = urlsplit(web_url).path.rpartition("/")
+    return last == str(number) and head.casefold().endswith(f"/{project.slug}/-/merge_requests".casefold())
+
+
 async def read_change(client, path, project_path, *, limit=MAX_METADATA_BYTES):
     """The change, or False when it is gone: a missing change counts as gone only while the same token
     can still read its project. Anything else raises, which leaves the check unknown."""
@@ -113,7 +123,7 @@ async def gitlab_writer(client, project, number, author):
     if mr is False:
         return False
     target, source, iid = mr.get("target_project_id"), mr.get("source_project_id"), mr.get("iid")
-    if (mr.get("state") != "opened" or not same_url(mr.get("web_url"), project.change_url(number))
+    if (mr.get("state") != "opened" or not same_gitlab_change(mr.get("web_url"), project, number)
             or type(iid) is not int or iid != number or type(target) is not int or target < 1
             or type(source) is not int or source != target):
         return False
