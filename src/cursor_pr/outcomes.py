@@ -6,6 +6,7 @@ from collections import Counter, defaultdict
 from contextlib import closing, contextmanager
 import fcntl
 import os
+import re
 import sqlite3
 import stat
 import sys
@@ -21,11 +22,19 @@ LOCK_WAIT_SECONDS = 10
 DEFAULT_PORTS = {"https": 443, "http": 80}
 
 
-def canonical(address):
-    """One spelling for an address: lower-case scheme, host and path, no default port, no trailing slash.
+# A change address: an optional installation path, the forge's owner/project (configured projects
+# have exactly two segments), the route, and optionally the number.
+CHANGE_PATH = re.compile(r"(?P<prefix>.*?)(?P<project>/[^/]+/[^/]+)(?P<route>/(?:pull|-/merge_requests))(?P<rest>/[0-9]+)?",
+                         re.IGNORECASE)
 
-    GitHub owners and repositories and GitLab project paths are case-insensitive. An address that
-    cannot be read this way is returned unchanged.
+
+def canonical(address):
+    """One spelling for an address: lower-case scheme and host, no default port, no trailing slash.
+
+    GitHub owners and repositories, GitLab project paths and the route are compared without case,
+    so they are lower-cased. A GitLab installation path before the project keeps its case: two
+    installations on one host can differ only in it. An address that cannot be read this way is
+    returned unchanged.
     """
     try:
         url = urlsplit(address)
@@ -37,7 +46,10 @@ def canonical(address):
     scheme = url.scheme.lower()
     host = f"[{url.hostname}]" if ":" in url.hostname else url.hostname  # An IPv6 literal keeps its brackets.
     netloc = host if port in (None, DEFAULT_PORTS.get(scheme)) else f"{host}:{port}"
-    return f"{scheme}://{netloc}{url.path.rstrip('/').lower()}"
+    path = url.path.rstrip("/")
+    if parts := CHANGE_PATH.fullmatch(path):
+        path = parts["prefix"] + (parts["project"] + parts["route"]).lower() + (parts["rest"] or "")
+    return f"{scheme}://{netloc}{path}"
 
 
 def scope(address):
@@ -45,17 +57,28 @@ def scope(address):
     return project, int(number)
 
 
-def resolve(db, project, number):
-    """The project key the ledger already uses for this change, else the canonical one.
+def spellings(db, project, number):
+    """Every project key the ledger holds for this change, or the canonical one when it holds none.
 
     Rows written before addresses were made canonical keep the spelling they were recorded under,
-    so a change keeps one history whichever spelling names it.
+    and one change can have rows under several. Readers read them together, so no history is hidden.
     """
     wanted = canonical(project)
-    recorded = sorted(name for name, in db.execute(
+    recorded = sorted({name for name, in db.execute(
         "SELECT project FROM reviewed_heads WHERE number=? UNION SELECT project FROM findings WHERE number=?",
-        (number, number)) if canonical(name) == wanted)
-    return wanted if not recorded or wanted in recorded else recorded[0]
+        (number, number)) if canonical(name) == wanted})
+    return recorded or [wanted]
+
+
+def resolve(db, project, number):
+    """The project key a new row of this change is written under: the canonical one if the ledger
+    already uses it or holds none, else the first recorded spelling."""
+    wanted, recorded = canonical(project), spellings(db, project, number)
+    return wanted if wanted in recorded else recorded[0]
+
+
+def matching(column, keys):
+    return f"{column} IN ({','.join('?' * len(keys))})"
 
 
 def digest(finding):
@@ -301,11 +324,16 @@ def derive(db, project, number):
     links always follow the recorded order, whenever each fact arrived. The open sightings stay
     indexed by path, wording and quote across the replay, so each sighting is read once.
     """
-    heads, recorded = defaultdict(list), {}
-    for head, path, start, end, key, raw, order in db.execute("""
+    heads, recorded, keys = defaultdict(list), {}, spellings(db, project, number)
+    for head, path, start, end, key, raw, order in db.execute(f"""
             SELECT f.head, f.path, f.start, f."end", f.digest, f.cited, f.rowid FROM findings f
             LEFT JOIN reviewed_heads h ON h.project=f.project AND h.number=f.number AND h.head=f.head
-            WHERE f.project=? AND f.number=? ORDER BY COALESCE(h.seen, 0), h.rowid, f.rowid""", (project, number)):
+            WHERE {matching("f.project", keys)} AND f.number=? ORDER BY COALESCE(h.seen, 0), h.rowid, f.rowid""",
+            (*keys, number)):
+        if (head, path, start, end, key) in recorded:
+            # The same sighting recorded under two spellings of the change is one sighting.
+            recorded[head, path, start, end, key] = min(recorded[head, path, start, end, key], order)
+            continue
         heads[head].append((path, start, end, key, raw))
         recorded[head, path, start, end, key] = order
     states, open_by_quote, quote_of, chain_of = {}, defaultdict(dict), {}, {}
@@ -378,10 +406,10 @@ def dispositions(db, project, number):
     """
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='finding_dispositions'").fetchone():
         return {}
-    latest = {}
-    for head, path, start, end, key, disposition, by, at in db.execute("""
+    latest, keys = {}, spellings(db, project, number)
+    for head, path, start, end, key, disposition, by, at in db.execute(f"""
             SELECT head, path, start, "end", digest, disposition, recorded_by, recorded FROM finding_dispositions
-            WHERE project=? AND number=? ORDER BY rowid""", (project, number)):
+            WHERE {matching("project", keys)} AND number=? ORDER BY rowid""", (*keys, number)):
         latest[(head, path, start, end, key)] = (disposition, by, at)
     return latest
 
@@ -408,8 +436,11 @@ def finding_report(db, project, number):
     """The open sighting of each thread with its disposition, for an operator to confirm."""
     derived = derive(db, project, number)
     current = confirmed(derived, dispositions(db, project, number))
-    cited = {tuple(row[:5]): loaded(row[5]) for row in db.execute(
-        'SELECT head, path, start, "end", digest, cited FROM findings WHERE project=? AND number=?', (project, number))}
+    keys = spellings(db, project, number)
+    cited = {}
+    for row in db.execute(f'SELECT head, path, start, "end", digest, cited FROM findings '
+                          f'WHERE {matching("project", keys)} AND number=? ORDER BY rowid', (*keys, number)):
+        cited.setdefault(tuple(row[:5]), loaded(row[5]))
     findings = []
     for identity in sorted(current, key=lambda identity: (identity[1:4], thread_id(*identity))):
         head, path, start, end, _ = identity
