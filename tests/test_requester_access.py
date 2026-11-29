@@ -689,20 +689,26 @@ class RequesterAccessTests(unittest.TestCase):
     def test_comment_author_reads_the_request_comment_on_the_same_change(self):
         comment = {"id": 81, "issue_url": "https://api.github.com/repos/acme/app/issues/3",
                    "user": {"id": 42, "type": "User"}}
+        change = {"/repos/acme/app/pulls/3": (200, {"state": "open"})}
         path = "/repos/acme/app/issues/comments/81"
-        self.assertEqual(self.author(self.github, {path: (200, comment)}), 42)
+        self.assertEqual(self.author(self.github, {**change, path: (200, comment)}), 42)
         for result in ((404, {}), (200, dict(comment, issue_url="https://api.github.com/repos/acme/app/issues/4")),
                        (200, dict(comment, user={"id": 42, "type": "Bot"}))):
             with self.subTest(result=result):
-                self.assertIs(self.author(self.github, {path: result}), False)
-        self.assertIsNone(self.author(self.github, {path: (500, {})}))
+                self.assertIs(self.author(self.github, {**change, path: result}), False)
+        self.assertIsNone(self.author(self.github, {**change, path: (500, {})}))
+        # Without a visible change, a missing comment proves nothing: the token may not see the target.
+        self.assertIsNone(self.author(self.github, {"/repos/acme/app/pulls/3": (404, {}), path: (404, {})}))
         note = {"id": 81, "noteable_iid": 3, "system": False, "author": {"id": 42, "bot": False}}
-        path = "/api/v4/projects/acme%2Fapp/merge_requests/3/notes/81"
-        self.assertEqual(self.author(self.gitlab, {path: (200, note)}), 42)
+        root = "/api/v4/projects/acme%2Fapp/merge_requests/3"
+        change = {root: (200, {"iid": 3})}
+        path = root + "/notes/81"
+        self.assertEqual(self.author(self.gitlab, {**change, path: (200, note)}), 42)
         for result in ((404, {}), (200, dict(note, system=True)), (200, dict(note, author={"id": 42, "bot": True}))):
             with self.subTest(result=result):
-                self.assertIs(self.author(self.gitlab, {path: result}), False)
-        self.assertIsNone(self.author(self.gitlab, {path: (503, {})}))
+                self.assertIs(self.author(self.gitlab, {**change, path: result}), False)
+        self.assertIsNone(self.author(self.gitlab, {**change, path: (503, {})}))
+        self.assertIsNone(self.author(self.gitlab, {root: (404, {}), path: (404, {})}))
 
     @staticmethod
     def review_note(project, number, author, comment):

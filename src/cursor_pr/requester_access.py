@@ -131,6 +131,8 @@ async def gitlab_note(url, token, deadline):
 
 
 async def github_comment_author(client, project, number, comment):
+    # Reading the change first shows the token can see the target, so a missing comment is gone.
+    await get(client, f"/repos/{project.slug}/pulls/{number}")
     note = await get(client, f"/repos/{project.slug}/issues/comments/{comment}", missing_ok=True)
     if note is None:
         return False
@@ -143,6 +145,7 @@ async def github_comment_author(client, project, number, comment):
 
 async def gitlab_comment_author(client, project, number, comment):
     repo = f"/projects/{quote(project.slug, safe='')}"
+    await get(client, f"{repo}/merge_requests/{number}", limit=MAX_GITLAB_MR_BYTES)
     note = await get(client, f"{repo}/merge_requests/{number}/notes/{comment}", limit=MAX_GITLAB_MR_BYTES,
                      missing_ok=True)
     if note is None:
