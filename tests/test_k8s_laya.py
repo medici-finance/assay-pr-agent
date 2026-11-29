@@ -167,12 +167,13 @@ class LayaManifestTests(unittest.TestCase):
 
     def test_the_readme_rollout_uses_kustomize_not_text_edits(self):
         readme = (LAYA.parent / "README.md").read_text()
-        block = re.search(r"```sh\n(  cd k8s/laya\n.*?)  ```", readme, re.S)
+        block = re.search(r"```sh\n(  \(cd k8s/laya && kustomize edit .*?)  ```", readme, re.S)
         self.assertIsNotNone(block, "rollout block not found in k8s/README.md")
         lines = textwrap.dedent(block.group(1)).splitlines()
-        self.assertEqual(lines[0], "cd k8s/laya")
-        self.assertRegex(lines[1], r"^kustomize edit set image %s:sha-[0-9a-f]{40}$" % re.escape(IMAGE))
-        self.assertEqual(lines[2:], ["kubectl apply -k ."])
+        # Run from the repository root and stay there, like every other block in the section.
+        self.assertRegex(lines[0], r"^\(cd k8s/laya && kustomize edit set image %s:sha-[0-9a-f]{40}\)$"
+                         % re.escape(IMAGE))
+        self.assertEqual(lines[1:], ["kubectl apply -k k8s/laya"])
         section = laya_section(readme)
         for block in re.findall(r"```sh\n(.*?)```", section, re.S):
             self.assertNotRegex(block, r"\bsed\b|\.bak\b", "text edits of the manifests in a pasted block")
@@ -180,7 +181,7 @@ class LayaManifestTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("kustomize"), "the standalone kustomize binary edits the pin")
     def test_the_readme_kustomize_edit_moves_the_pin(self):
         readme = (LAYA.parent / "README.md").read_text()
-        match = re.search(r"^  (kustomize edit set image \S+)$", readme, re.M)
+        match = re.search(r"^  \(cd k8s/laya && (kustomize edit set image [^)\s]+)\)$", readme, re.M)
         self.assertIsNotNone(match, "the documented kustomize edit line is missing from k8s/README.md")
         edit = match.group(1).split()
         target = "sha-0123456789abcdef0123456789abcdef01234567"

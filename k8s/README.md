@@ -129,13 +129,13 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
   to a newer build, take the full sha of its commit (every publish pushes
   `sha-<full commit>` next to `main` and `latest`) and set it in the
   `images:` entry with kustomize, then apply. kustomize edits that one
-  structured field, so there is nothing to keep in step by hand. Replace the
-  sha below with the build you want:
+  structured field, so there is nothing to keep in step by hand. Run it from
+  the repository root, like the other commands here, and replace the sha with
+  the build you want:
 
   ```sh
-  cd k8s/laya
-  kustomize edit set image ghcr.io/medici-finance/assay-pr-agent-laya:sha-8b707b896fc7076b7a67dab6454f27906b0d386d
-  kubectl apply -k .
+  (cd k8s/laya && kustomize edit set image ghcr.io/medici-finance/assay-pr-agent-laya:sha-8b707b896fc7076b7a67dab6454f27906b0d386d)
+  kubectl apply -k k8s/laya
   ```
 
   `kustomize edit` needs the standalone `kustomize` binary. Without it, change
