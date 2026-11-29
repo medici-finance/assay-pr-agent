@@ -293,6 +293,28 @@ class DispositionTests(unittest.TestCase):
         current, = self.run_cli()["findings"]
         self.assertEqual(current["head"], FIRST)
 
+    def test_rows_of_the_build_that_lower_cased_the_whole_path_are_read_with_the_actual_url(self):
+        change = "https://gitlab.example/GitLab/team/app/-/merge_requests/3"
+        outcomes.commit(self.state, outcomes.publication_plan(change, FIRST, [FINDING], SOURCE, {"app.py"}))
+        # The build merged in #91 stored the whole path lower-cased.
+        self.respell("https://gitlab.example/gitlab/team/app/-/merge_requests")
+        listed, = self.run_cli(change=change)["findings"]
+        self.assertEqual(listed["title"], "First")
+        tracked = outcomes.commit(self.state, outcomes.publication_plan(change, NEXT, [FINDING], SOURCE, {"app.py"}))
+        self.assertEqual(tracked, {"open": 1, "repeated": 1})
+
+    def test_one_sighting_with_different_citations_under_two_spellings_does_not_link(self):
+        self.post()
+        with closing(sqlite3.connect(self.state / outcomes.NAME)) as db, db:
+            (raw,), = db.execute("SELECT cited FROM findings").fetchall()
+            other = dict(json.loads(raw), source=["other()"])
+            db.execute("""INSERT INTO findings SELECT 'https://github.com/Acme/App/pull', number, head, path,
+                          start, "end", digest, ? FROM findings""", (json.dumps(other),))
+            db.execute("""INSERT INTO reviewed_heads SELECT 'https://github.com/Acme/App/pull', number, head, seen
+                          FROM reviewed_heads""")
+        # The two citations of one sighting disagree, so neither can identify a repeat.
+        self.assertEqual(self.post(NEXT), {"open": 2, "repeated": 0})
+
     def test_one_sighting_recorded_under_two_spellings_counts_once(self):
         self.post()
         with closing(sqlite3.connect(self.state / outcomes.NAME)) as db, db:

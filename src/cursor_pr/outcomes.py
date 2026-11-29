@@ -28,13 +28,14 @@ CHANGE_PATH = re.compile(r"(?P<prefix>.*?)(?P<project>/[^/]+/[^/]+)(?P<route>/(?
                          re.IGNORECASE)
 
 
-def canonical(address):
+def canonical(address, *, whole_path=False):
     """One spelling for an address: lower-case scheme and host, no default port, no trailing slash.
 
     GitHub owners and repositories, GitLab project paths and the route are compared without case,
     so they are lower-cased. A GitLab installation path before the project keeps its case: two
     installations on one host can differ only in it. An address that cannot be read this way is
-    returned unchanged.
+    returned unchanged. With `whole_path`, the whole path is lower-cased, as the build merged in
+    #91 stored it.
     """
     try:
         url = urlsplit(address)
@@ -47,7 +48,9 @@ def canonical(address):
     host = f"[{url.hostname}]" if ":" in url.hostname else url.hostname  # An IPv6 literal keeps its brackets.
     netloc = host if port in (None, DEFAULT_PORTS.get(scheme)) else f"{host}:{port}"
     path = url.path.rstrip("/")
-    if parts := CHANGE_PATH.fullmatch(path):
+    if whole_path:
+        path = path.lower()
+    elif parts := CHANGE_PATH.fullmatch(path):
         path = parts["prefix"] + (parts["project"] + parts["route"]).lower() + (parts["rest"] or "")
     return f"{scheme}://{netloc}{path}"
 
@@ -62,11 +65,13 @@ def spellings(db, project, number):
 
     Rows written before addresses were made canonical keep the spelling they were recorded under,
     and one change can have rows under several. Readers read them together, so no history is hidden.
+    The build merged in #91 lower-cased the whole path, an installation path included; the key it
+    would have written for this address is read too.
     """
-    wanted = canonical(project)
+    wanted, legacy = canonical(project), canonical(project, whole_path=True)
     recorded = sorted({name for name, in db.execute(
         "SELECT project FROM reviewed_heads WHERE number=? UNION SELECT project FROM findings WHERE number=?",
-        (number, number)) if canonical(name) == wanted})
+        (number, number)) if canonical(name) == wanted or name == legacy})
     return recorded or [wanted]
 
 
@@ -324,7 +329,7 @@ def derive(db, project, number):
     links always follow the recorded order, whenever each fact arrived. The open sightings stay
     indexed by path, wording and quote across the replay, so each sighting is read once.
     """
-    heads, recorded, keys = defaultdict(list), {}, spellings(db, project, number)
+    heads, recorded, citations, keys = defaultdict(list), {}, {}, spellings(db, project, number)
     # A head is placed by its first review under any spelling of the change, ties by that row's age.
     for head, path, start, end, key, raw, order in db.execute(f"""
             WITH ranked AS (SELECT head, seen, rowid AS placed,
@@ -335,17 +340,23 @@ def derive(db, project, number):
             LEFT JOIN h ON h.head=f.head
             WHERE {matching("f.project", keys)} AND f.number=? ORDER BY COALESCE(h.seen, 0), h.placed, f.rowid""",
             (*keys, number, *keys, number)):
-        if (head, path, start, end, key) in recorded:
-            # The same sighting recorded under two spellings of the change is one sighting.
-            recorded[head, path, start, end, key] = min(recorded[head, path, start, end, key], order)
+        identity = (head, path, start, end, key)
+        if identity in recorded:
+            # The same sighting recorded under two spellings of the change is one sighting. Its
+            # citations are folded by the same rules as a same-head rerun, so disagreeing ones conflict.
+            recorded[identity] = min(recorded[identity], order)
+            merged = merge(loaded(citations[identity]), loaded(raw))
+            if merged is not None:
+                citations[identity] = merged
             continue
-        heads[head].append((path, start, end, key, raw))
-        recorded[head, path, start, end, key] = order
+        heads[head].append(identity)
+        recorded[identity], citations[identity] = order, raw
     states, open_by_quote, quote_of, chain_of = {}, defaultdict(dict), {}, {}
-    for head, rows in heads.items():
+    for head, identities in heads.items():
         pairs, cited = [], []
-        for path, start, end, key, raw in rows:
-            identity = (head, path, start, end, key)
+        for identity in identities:
+            _, path, start, end, key = identity
+            raw = citations[identity]
             states[identity] = ["open", None]
             chain_of[identity] = [identity]
             current = linkable(raw)
