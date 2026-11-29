@@ -879,8 +879,9 @@ def parser():
     p.add_argument("--max-findings", type=findings_option,
                    help=f"Findings cap of the requested tier, 1 to {MAX_FINDINGS_LIMIT} (default {DEFAULT_MAX_FINDINGS}, or the "
                         "saved " + ", ".join(FINDINGS_SETTINGS.values()) + " setting for that tier)")
-    p.add_argument("--tier", choices=list(TIERS), default="regular",
-                   help="Review depth: mid and max add context beyond the patch at 2 and 10 times the token limit")
+    p.add_argument("--tier", choices=list(TIERS),
+                   help="Review depth: mid and max add context beyond the patch at 2 and 10 times the token limit "
+                        "(defaults to the configured project depth, or regular)")
     p.add_argument("--retry-interrupted", action="store_true",
                    help="Permit one transient standalone retry when both regular attempts fit the original input budget")
     p.add_argument("--pre-existing-advisories", action="store_true",
@@ -913,7 +914,8 @@ def execute(args):
 def help_answer(args):
     """The report of a /help request. Only the head is read from the forge, to bind the comment to it:
     no file, scanner, history, budget or provider takes part, and nothing of the change is reported."""
-    if (not args.change or not args.post or args.visual or args.explain_dropped or args.tier != "regular" or args.max_findings is not None
+    if (not args.change or not args.post or args.visual or args.explain_dropped or args.tier not in (None, "regular")
+            or args.max_findings is not None
             or args.sarif or args.estimate or args.path or args.head or args.go_report or args.go_analysis_producer
             or args.qualgen_store or args.max_input_tokens is not None or getattr(args, "forge_status", False)
             or getattr(args, "expected_head", None) is not None or args.pre_existing_advisories):
@@ -938,12 +940,15 @@ def execute_review(args, verification_resources):
         raise ReviewError("Invalid budget or incompatible --head/--post options")
     if bool(args.queue) != bool(args.request) or (args.request and not args.change):
         raise ReviewError("--queue and --request go together and require --change")
-    if args.visual and (args.tier != "regular" or args.max_findings is not None):
+    if args.visual and (args.tier not in (None, "regular") or args.max_findings is not None):
         raise ReviewError("--visual has no tiers and reports no findings: it takes neither --tier nor --max-findings")
     if args.visual and args.sarif:
         raise ReviewError("--visual reports no findings, so there is nothing to write with --sarif")
     if args.visual and args.pre_existing_advisories:
         raise ReviewError("--visual reports no findings, so it shows no --pre-existing-advisories")
+    if args.tier is None:
+        project = getattr(args, "forge_project", None)
+        args.tier = project.default_tier if args.change and project and not args.visual else "regular"
     root = args.repo.resolve()
     expected_head = getattr(args, "expected_head", None)
     if expected_head is not None and (not args.change or not valid_sha(expected_head)):
@@ -1187,6 +1192,10 @@ def execute_review(args, verification_resources):
     if args.estimate:
         incomplete_estimate = degraded or unavailable or (has_text and planned_tier != tier)
         return dict(report, state="estimate"), 2 if incomplete_estimate else 0
+
+    # Nothing is written to standard error here: a reader that does not drain it could hold the
+    # review back before inference. The planned depth and estimate are in the report, and
+    # --estimate shows them without a model call.
 
     completed, coverage, findings, deep_findings, last_error = [], {}, [], [], None
     dropped_findings = []

@@ -1,4 +1,6 @@
 import contextlib
+from contextlib import nullcontext
+from dataclasses import replace
 from datetime import datetime, timezone
 import io
 import json
@@ -180,6 +182,96 @@ class TierTests(unittest.TestCase):
         rows = cli.guidance_rows({"state": "available", "passes": {}, "tree_capped": False, "timed_out": True,
                                   "omitted": [], "unread_matching_rules": 1})
         self.assertIn("Repository guidance lookup ran out of time. Later rule files were not read.", rows)
+
+    def test_forge_estimate_uses_effective_project_depth_before_inference(self):
+        def project(name, **fields):
+            return dict(provider="github", url=f"https://github.com/acme/{name}", checkout=str(self.root),
+                        requester_ids=[7], **fields)
+
+        projects = [project("legacy"), project("usual", default_tier="mid"), project("careful", default_tier="max")]
+        local = source.local_change(self.root, "main", "HEAD")
+        with patch.dict(os.environ, {"REVIEW_PROJECTS": json.dumps(projects)}), \
+             patch.object(cli, "forge_credentials", return_value=nullcontext()), \
+             patch.object(cli, "forge_change", return_value=local):
+            for name, tier, multiplier, selection in (
+                    ("legacy", "regular", 1, ()),
+                    ("usual", "mid", 2, ()),
+                    ("careful", "max", 10, ()),
+                    ("careful", "regular", 1, ("--tier", "regular"))):
+                with self.subTest(project=name, selection=selection):
+                    argv = ["cursor-review", "--repo", str(self.root), "--change", f"acme/{name}#3",
+                            "--estimate", "--max-input-tokens", "6000", *selection]
+                    out = io.StringIO()
+                    with patch("sys.argv", argv), contextlib.redirect_stdout(out):
+                        self.assertEqual(cli.main(), 0)
+                    report = json.loads(out.getvalue())
+                    self.assertEqual((report["tier"], report["max_input_tokens"]), (tier, 6000 * multiplier))
+                    self.assertGreater(report["estimated_input_tokens"], 0)
+        self.assertEqual(self.prompts(), [])
+
+    def test_forge_review_writes_nothing_to_stderr_before_inference(self):
+        # A reader that never drains standard error must not be able to hold the review back.
+        project = dict(provider="github", url="https://github.com/acme/app", checkout=str(self.root),
+                       requester_ids=[7], default_tier="mid")
+        self.answers(review=answer(), verification=json.dumps(dict(findings=[], dropped=[])))
+        local = source.local_change(self.root, "main", "HEAD")
+        argv = ["cursor-review", "--repo", str(self.root), "--change", "acme/app#3",
+                "--cache-dir", str(self.root.parent / "cache"), "--max-input-tokens", "6000"]
+        read_end, write_end = os.pipe()
+        self.addCleanup(os.close, read_end)
+        os.set_blocking(read_end, False)
+        prompts = self.prompts
+        calls = []
+
+        class Recorder(io.TextIOWrapper):
+            # Each call is recorded with whether a model had been called yet. The pipe beneath is
+            # unbuffered and checked too, for a write that goes straight to the descriptor.
+            def write(self, text):
+                calls.append(("write", text, bool(prompts())))
+                return super().write(text)
+
+            def flush(self):
+                calls.append(("flush", None, bool(prompts())))
+                return super().flush()
+
+        recorder = Recorder(io.FileIO(write_end, "w"), write_through=True)
+        self.addCleanup(recorder.close)
+        out = io.StringIO()
+        with patch.dict(os.environ, {"REVIEW_PROJECTS": json.dumps([project])}), \
+             patch.object(cli, "forge_credentials", return_value=nullcontext()), \
+             patch.object(cli, "forge_change", return_value=local), \
+             patch("sys.argv", argv), patch("sys.stderr", recorder), contextlib.redirect_stdout(out):
+            cli.main()
+        report = json.loads(out.getvalue())
+        self.assertEqual((report["tier"], report["max_input_tokens"]), ("mid", 12000))
+        self.assertGreater(report["estimated_input_tokens"], 0)
+        self.assertTrue(prompts())
+        self.assertEqual([call for call in calls if not call[2]], [])
+        with self.assertRaises(BlockingIOError):
+            os.read(read_end, 4096)
+
+    def test_closed_stderr_keeps_forge_review_stdout_valid_json(self):
+        project = dict(provider="github", url="https://github.com/acme/app", checkout=str(self.root),
+                       requester_ids=[7], default_tier="regular")
+        self.answers(review=answer())
+        local = source.local_change(self.root, "main", "HEAD")
+        argv = ["cursor-review", "--repo", str(self.root), "--change", "acme/app#3",
+                "--cache-dir", str(self.root.parent / "cache"), "--max-input-tokens", "6000"]
+        closed = io.StringIO()
+        closed.close()
+        read_end, write_end = os.pipe()
+        os.close(read_end)
+        broken = os.fdopen(write_end, "w")
+        self.addCleanup(broken.close)
+        for stderr in (None, closed, broken):
+            out = io.StringIO()
+            with self.subTest(stderr=stderr), patch.dict(os.environ, {"REVIEW_PROJECTS": json.dumps([project])}), \
+                 patch.object(cli, "forge_credentials", return_value=nullcontext()), \
+                 patch.object(cli, "forge_change", return_value=local), \
+                 patch("sys.argv", argv), patch("sys.stderr", stderr), contextlib.redirect_stdout(out):
+                self.assertEqual(cli.main(), 0)
+            self.assertEqual(json.loads(out.getvalue())["state"], "reviewed")
+        self.assertEqual(len(self.prompts()), 1)
 
     def test_regular_transient_retry_charges_both_attempts_and_caches_success(self):
         invoke = subprocess.run
@@ -1347,16 +1439,30 @@ class TierRequestTests(unittest.TestCase):
         self.assertEqual(ran, [(), ("mid",), ("max",)])
         self.assertEqual(Jobs(self.state).tier((self.gh.key, 3, 83)), "max")  # Survives a restart.
 
+    def test_enqueue_saves_project_default_and_explicit_commands_beside_the_request(self):
+        self.gh = replace(self.gh, default_tier="max")
+        notes = [self.note(81, "/review"), self.note(82, "/review-regular"),
+                 self.note(83, "/review-mid"), self.note(84, "/review-dropped"),
+                 self.note(85, "/visual-review"), self.note(86, "/help")]
+        jobs = Jobs(self.state)
+        with patch.object(discovery, "open_changes", return_value=([3], True)), \
+             patch.object(discovery, "comment_threads", return_value=({3: notes}, True)):
+            discovery.poll_project(self.gh, jobs, self.since)
+        jobs = Jobs(self.state)
+        for note, expected in zip(notes, ("max", "regular", "mid", "dropped-regular", "visual", "help"), strict=True):
+            request = (self.gh.key, 3, note["databaseId"])
+            jobs.enqueue(*request, tier="mid")
+            self.assertEqual(jobs.next(), request)
+            self.assertEqual(jobs.tier(request), expected)
+
     def test_poller_passes_the_tier_to_the_review_command(self):
         done = json.dumps({"state": "reviewed", "publication": "posted-or-already-present"}).encode()
-        for tier, expected in (("regular", False), ("mid", True), ("max", True)):
+        for tier in ("regular", "mid", "max"):
             with patch("cursor_pr.poll.supervised", return_value=done) as run, \
                  patch("cursor_pr.poll.history.interval", return_value=0):
                 self.assertEqual(run_review(self.gh, 3, self.state, tier), "reviewed")
             argv = run.call_args.args[0]
-            self.assertEqual("--tier" in argv, expected)
-            if expected:
-                self.assertEqual(argv[argv.index("--tier") + 1], tier)
+            self.assertEqual(argv[argv.index("--tier") + 1], tier)
 
     def test_poller_passes_the_cap_of_the_requested_tier(self):
         done = json.dumps({"state": "reviewed", "publication": "posted-or-already-present"}).encode()
