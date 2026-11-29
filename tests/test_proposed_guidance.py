@@ -19,7 +19,10 @@ here = pathlib.Path(__file__).parent
 prompt = sys.stdin.read()
 kind = ("verification" if prompt.startswith("You are checking the findings")
         else "proposed" if "Proposed repository review guidance from the head" in prompt
-        else "deep" if "Look for what only this wider view shows" in prompt else "review")
+        else "deep" if "Look for what only this wider view shows" in prompt
+        # A fixture routes a prompt that carries no guidance block at all on its own, when it asks to.
+        else "unguided" if "review guidance from" not in prompt and (here / "unguided.answer").exists()
+        else "review")
 with open(here / "prompts", "a") as log:
     log.write(json.dumps([kind, prompt]) + "\\n")
 answer = (here / (kind + ".answer")).read_text()
@@ -241,7 +244,7 @@ class ProposedGuidanceTests(unittest.TestCase):
         self.assertIsNone(plain["receipt"]["advisory"])
         self.assertEqual(cli.receipt.advisory_line(report["receipt"]),
                          f"Advisory receipt: 1 call, {row['estimated_input_tokens']:,} estimated input tokens, "
-                         "included in the model calls and CLI totals of the receipt below.")
+                         "in addition to the receipt below; the JSON totals include both.")
         self.assertEqual((report["state"], report["severity_counts"]), (plain["state"], plain["severity_counts"]))
 
     def test_no_trusted_guidance_on_the_target_skips_the_proposed_rules(self):
@@ -336,14 +339,17 @@ class ProposedGuidanceTests(unittest.TestCase):
     def test_removing_the_only_rule_file_is_compared_with_no_rules(self):
         self.git("rm", "-q", ".assay-review.md")
         self.commit("Remove the root rules")
+        # With no proposed rule left, the advisory prompt carries no guidance block at all: route it apart.
+        self.answers(unguided=answer())
         _, report = self.check("--proposed-guidance-pass")
         result = report["proposed_guidance"]
         self.assertEqual((result["state"], result["applied"]), ("completed", []))
-        # With no proposed rule left, the advisory prompt carries no guidance block at all.
+        self.assertEqual([kind for kind, _ in self.prompts()], ["review", "unguided"])
         decisive, advisory = [prompt for _, prompt in self.prompts()]
         self.assertIn("Repository review guidance from the trusted target commit.", decisive)
         self.assertNotIn("review guidance from", advisory)
-        self.assertEqual(result["only_with_current"], [])
+        # Removing the rules lost the decisive finding: that is the suppression signal.
+        self.assertEqual([item["title"] for item in result["only_with_current"]], ["Real"])
 
     def test_a_decisive_pass_that_could_not_apply_every_current_rule_is_not_a_baseline(self):
         change = source.Change("a" * 40, [source.File(".assay-review.md", "", "modified")], "local")
@@ -466,6 +472,16 @@ class ProposedGuidanceTests(unittest.TestCase):
         self.assertEqual(result["reason"], "tier budget: the advisory pass's estimated 900 input tokens do not fit in "
                                            "the 500 of the mid tier's 12000 input tokens left after the decisive "
                                            "passes and verification")
+
+    def test_the_decisive_receipt_counts_only_decisive_spend(self):
+        self.propose()
+        _, plain = self.check(cache="plain")
+        _, report = self.check("--proposed-guidance-pass")
+        # The JSON totals include the advisory call; the receipt the decisive comment is fitted with does not.
+        self.assertEqual(report["model_invocations"], plain["model_invocations"] + 1)
+        self.assertEqual((report["receipt"]["model_calls"], report["receipt"]["usage"]),
+                         (plain["receipt"]["model_calls"], plain["receipt"]["usage"]))
+        self.assertEqual(cli.receipt.render(report["receipt"]), cli.receipt.render(plain["receipt"]))
 
     def test_the_comment_has_a_separate_collapsed_advisory_section(self):
         self.propose()

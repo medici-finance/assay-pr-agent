@@ -1709,6 +1709,11 @@ def execute_review(args, verification_resources):
     report.update(findings=findings, dropped=dropped_findings, model_usage=total_usage(spent),
                   cache_hit=bool(passes) and all(row["state"] == "cached" for row in passes),
                   model_invocations=sum(row["model_invocations"] for row in spent))
+    if len(spent) > len(passes):
+        # The decisive comment is fitted with a receipt of decisive spend alone; the advisory spend is
+        # posted only in the advisory section, from the bytes that comment leaves.
+        report["proposed_guidance"]["decisive_totals"] = {
+            "model_invocations": sum(row["model_invocations"] for row in passes), "model_usage": total_usage(passes)}
     counts["reviewed"] = len(coverage)
     degraded = sorted(reviewable - coverage.keys())
     failed_coverage = sorted(planned_paths - coverage.keys())
