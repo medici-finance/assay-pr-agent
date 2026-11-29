@@ -16,13 +16,14 @@ import time
 import httpx
 
 from . import gitlab_tls
+from .setting_references import repeated_notice, resolved_groups
 from .config import load_config
 from .credentials import private_directory, durable_private_file, validate_token
 from .setup import max_input_tokens, state_dir
 from .shepherd_forge import TEST_REPORT, Forge, Handoff
 from .shepherd_git import Workspace
 from .shepherd_journal import journal_name, parse_journal
-from .shepherd_client import NotGranted, RemoteQueue, Unavailable
+from .shepherd_client import NotGranted, RECOVERY_RECEIPTS, RemoteQueue, Unavailable
 from .shepherd_repair import MAX_DIFF, propose
 from .source import valid_sha
 from .shepherd_settings import SettingsUnavailable, ensure_current, locked_settings, read_settings
@@ -151,6 +152,12 @@ class Worker:
                         return
                     if review["head"] != snap.head or review["state"] not in ("reviewed", "empty"):
                         raise Handoff("Independent review is incomplete. Inspect its state and remaining budget.")
+                    groups = review.get("setting_groups", ())
+                    known_groups = set(record.get("repaired_setting_groups", ()))
+                    if repeated := [group for group in groups if group["id"] in known_groups]:
+                        self.check(job, snap)
+                        record["remaining_setting_groups"] = repeated
+                        raise Handoff(repeated_notice(repeated))
                     evidence = list(snap.evidence) + review["findings"]
                     if not evidence:
                         self.check(job, snap)
@@ -206,7 +213,9 @@ class Worker:
                         self.save(job, record)
                     commit = repo.repair_commit(snap.head, result.patch)
                     kind = "repair"
-                    update = {"repaired_feedback": feedback_keys}
+                    resolved = resolved_groups(groups, repo.repo, snap.head, commit, result.path)
+                    update = {"repaired_feedback": feedback_keys,
+                              "repaired_setting_groups": sorted(known_groups | resolved)}
                 self.check(job, snap)
                 prepared = dict(record, candidate=commit, kind=kind, unprepared=record, **update)
                 prepared.pop("inference_head", None)
@@ -364,7 +373,7 @@ class Worker:
                     if present and record.get("candidate") == candidate:
                         self.landed(job, record, candidate)
                     self.queue.settle_push(job, candidate)
-            except (Handoff, httpx.HTTPError, ValueError, TypeError, KeyError, OSError, sqlite3.Error):
+            except (Handoff, httpx.HTTPError, ValueError, TypeError, KeyError, OSError, RecursionError, sqlite3.Error):
                 log.warning("Could not reconcile inactive shepherd push on %s %s", project, number)
 
     def notify(self, job, message, *, usage=None):
@@ -382,26 +391,35 @@ class Worker:
         # forge, leave its delivery uncertain for the operator instead of posting a duplicate.
         for number, comment, state, reason, head in self.queue.pending_receipts():
             job = self.forge.project.key, number, comment
-            pushed = state in ("merge", "repair")
-            event = head if pushed else "terminal"
-            message = reason if pushed or not head else f"{reason} Observed head `{head}`."
-            try:
+            recovery = state in RECOVERY_RECEIPTS
+            if recovery:
+                event, message = f"{state}:{head}", reason
+            else:
+                pushed = state in ("merge", "repair")
+                event = head if pushed else "terminal"
+                message = reason if pushed or not head else f"{reason} Observed head `{head}`."
                 try:
-                    record = self.read_journal(job)
-                except FileNotFoundError:
+                    try:
+                        record = self.read_journal(job)
+                    except FileNotFoundError:
+                        if pushed:
+                            raise
+                        record = {}
                     if pushed:
-                        raise
-                    record = {}
-                if pushed:
-                    self.remember_push(job, record, head, state)
-                else:
-                    record.update(state=state, reason=reason)
-                    self.save(job, record)
-            except (ValueError, OSError, RecursionError):
-                # The outbox still owns delivery. An unreadable journal is operator evidence.
-                log.warning("Could not record a handoff receipt in the private journal for %s %s", *job[:2])
+                        self.remember_push(job, record, head, state)
+                    else:
+                        record.update(state=state, reason=reason)
+                        self.save(job, record)
+                except (ValueError, OSError, RecursionError):
+                    # The outbox still owns delivery. An unreadable journal is operator evidence.
+                    log.warning("Could not record a handoff receipt in the private journal for %s %s", *job[:2])
             usage = self.queue.usage(job)
-            if self.queue.take_receipt(job, event) and self.notify(job, message, usage=usage):
+            if not self.queue.take_receipt(job, event):
+                continue
+            if recovery and not self.queue.receipt_current(job, event):
+                continue
+            # Handoff state can still change after the fence while the forge accepts the post.
+            if self.notify(job, message, usage=usage):
                 self.queue.delivered(job, event)
 
     def finish(self, job, record, state, reason, snap):

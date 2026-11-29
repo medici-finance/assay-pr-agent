@@ -123,7 +123,7 @@ def child_of(state, job):
 
 class QueueRestartTests(unittest.TestCase):
     REVIEWED = b'{"state":"reviewed","publication":"posted-or-already-present"}'
-    UNRECORDED = "marked failed, the head it started at was not recorded, a new /review retries it"
+    UNRECORDED = "marked failed, the head it started at was not recorded, a new /review-regular retries it"
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -186,7 +186,7 @@ class QueueRestartTests(unittest.TestCase):
         self.assertEqual(jobs.next(), self.job)  # So does the retry.
         jobs, logged = self.restart()
         self.assertEqual(logged, [f"Review of {self.gh.key} #3 comment 81 was interrupted by a restart; "
-                                  "marked failed, a new /review retries it"])
+                                  "marked failed, a new /review-regular retries it"])
         self.assertEqual(self.sql("SELECT number, status, attempts FROM requests ORDER BY rowid"),
                          [(3, "failed", 2), (4, "queued", 0)])
         self.assertEqual(jobs.next(), (self.gl.key, 4, 82))  # A failed row is never requeued.
@@ -217,9 +217,10 @@ class QueueRestartTests(unittest.TestCase):
         jobs, logged = self.restart()
         self.assertEqual(logged, [f"Review of {self.gl.key} #4 comment 82 was interrupted by a restart; {self.UNRECORDED}"])
         self.assertEqual([row[1] for row in self.sql("PRAGMA table_info(requests)")],
-                         ["project", "number", "comment", "status", "attempts", "head", "prepared"])
-        self.assertEqual(self.sql("SELECT number, status, attempts, head FROM requests"),
-                         [(3, "queued", 0, ""), (4, "failed", 0, "")])
+                         ["project", "number", "comment", "status", "attempts", "head", "prepared", "requester",
+                          "writer_recheck_deferred"])
+        self.assertEqual(self.sql("SELECT number, status, attempts, head, writer_recheck_deferred FROM requests"),
+                         [(3, "queued", 0, "", 0), (4, "failed", 0, "", 0)])
         jobs.enqueue(self.gh.key, 5, 83)
         self.assertEqual(jobs.next(), self.job)  # A failed row is never started again.
         jobs, logged = self.restart()  # The poller stopped before this review resolved a head.
@@ -318,7 +319,7 @@ class QueueRestartTests(unittest.TestCase):
             self.run_cycle(jobs, head="b" * 40)  # The change has moved on: the child refuses.
         self.assertEqual([line.split("cursor_pr.poll:", 1)[1] for line in logged.output],
                          [f"Review of {self.gh.key} #3 comment 81 was not completed by its retry; "
-                          "a new /review retries it"])
+                          "a new /review-regular retries it"])
         self.assertEqual(self.sql("SELECT status, attempts, head FROM requests"), [("failed", 2, "a" * 40)])
         self.assertIsNone(jobs.next())
 
@@ -382,6 +383,21 @@ class QueueRestartTests(unittest.TestCase):
             with self.subTest(report=report), patch("cursor_pr.poll.supervised") as run:
                 run.return_value = json.dumps(report).encode()
                 self.assertEqual(run_review(self.gh, 3, self.state), cli.review_outcome(report))
+
+
+class OrphanedTierTests(unittest.TestCase):
+    def test_a_new_request_replaces_a_tier_row_left_without_its_request(self):
+        # An earlier version saved the tier and the request in two writes and could stop between them.
+        with tempfile.TemporaryDirectory() as tmp:
+            jobs = Jobs(Path(tmp))
+            key = "github/github.com/acme/api"
+            with closing(sqlite3.connect(Path(tmp) / "requests.sqlite3")) as db, db:
+                db.executemany("INSERT INTO tiers VALUES (?,?,?,?)", [(key, 3, 81, "mid"), (key, 3, 82, "mid")])
+            jobs.enqueue(key, 3, 81, tier="regular")
+            jobs.enqueue(key, 3, 82, tier="max")
+            self.assertEqual([jobs.tier((key, 3, 81)), jobs.tier((key, 3, 82))], ["regular", "max"])
+            jobs.enqueue(key, 3, 82, tier="regular")  # A request already recorded keeps the depth it was given.
+            self.assertEqual(jobs.tier((key, 3, 82)), "max")
 
 
 class RequestRowTests(unittest.TestCase):

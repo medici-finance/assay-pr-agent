@@ -1,14 +1,20 @@
 """Record posted finding sightings. Link only unambiguous repeats."""
 import hashlib
 import json
+import math
 from collections import Counter, defaultdict
 from contextlib import closing, contextmanager
 import fcntl
 import os
 import sqlite3
 import stat
+import sys
+import time
 
 NAME = "outcomes.sqlite3"
+VERSION = 3
+# A stalled run must not hold up the commits of others.
+LOCK_WAIT_SECONDS = 10
 
 
 def scope(address):
@@ -26,8 +32,7 @@ def thread_id(head, path, start, end, key):
 
 def citation(finding, anchors, complete):
     start, end = finding["line"], finding["end_line"]
-    result = {"title": finding["title"], "message": finding["message"],
-              "source": [], "unique": False, "context": [], "anchored": False}
+    result = {"title": finding["title"], "source": [], "unique": False, "context": [], "anchored": False}
     if end - start >= len(anchors) or any(n not in anchors for n in range(start, end + 1)):
         return result
     source = [anchors[n].removesuffix("\n") for n in range(start, end + 1)]
@@ -54,33 +59,75 @@ def citation(finding, anchors, complete):
     return result
 
 
-def matches(earlier, sightings):
-    """Link two sightings when each is the other's only candidate."""
-    by_source = defaultdict(list)
-    for previous, path, start, end, key, raw in earlier:
-        prior = json.loads(raw)
-        if isinstance(prior, dict) and prior.get("unique"):
-            by_source[path, key, tuple(prior["source"])].append(((previous, path, start, end, key), prior))
+def loaded(raw):
+    """A stored citation, or None for one that cannot be read."""
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        return None
 
-    pairs = []
-    for path, start, end, key, raw in sightings:
-        current = json.loads(raw)
-        if isinstance(current, dict) and current.get("unique"):
-            for identity, prior in by_source[path, key, tuple(current["source"])]:
-                if prior["context"] == current["context"] and (
-                        start == identity[2] or (prior["anchored"] and current["anchored"])):
-                    pairs.append((identity, (path, start, end, key)))
-    old_counts = Counter(old for old, _ in pairs)
-    new_counts = Counter(new for _, new in pairs)
-    return [(old, new) for old, new in pairs if old_counts[old] == new_counts[new] == 1]
+
+def linkable(raw):
+    """The citation if it can identify a repeat; a stored row that cannot be read stays unlinked."""
+    cited = loaded(raw)
+    try:
+        if isinstance(cited, dict) and cited.get("unique"):
+            source = tuple(cited["source"])
+            hash(source)
+            return dict(cited, source=source, context=list(cited["context"]), anchored=bool(cited["anchored"]))
+    except (TypeError, ValueError, KeyError):
+        pass
+    return None
+
+
+def set_aside_unsupported(database):
+    """Move a ledger written by a pre-release build, or a file that is not a database, out of the way.
+
+    Nothing is migrated. A ledger from a newer build is left alone and refused when it is opened.
+    Runs that set a ledger aside take turns, so none can move a ledger another has just started.
+    """
+    lock = os.open(database.with_name(f"{database.name}.lock"), os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(lock).st_mode):
+            raise OSError("The finding ledger lock must be a regular file")
+        deadline = time.monotonic() + LOCK_WAIT_SECONDS
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Another run is setting the finding ledger aside") from None
+                time.sleep(0.05)
+        if not database.exists():
+            return
+        with closing(sqlite3.connect(database)) as db:
+            try:
+                version = db.execute("PRAGMA user_version").fetchone()[0]
+                unsupported = version < VERSION and db.execute(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table'").fetchone()[0]
+            except sqlite3.DatabaseError as err:
+                if type(err) is not sqlite3.DatabaseError:  # A busy or locked ledger is not set aside.
+                    raise
+                unsupported = True
+        if not unsupported:
+            return
+        aside = database.with_name(f"{database.name}.unsupported-{time.time_ns()}")
+        os.rename(database, aside)
+    finally:
+        os.close(lock)
+    print(f"cursor-review: set aside an unsupported finding ledger as {aside.name}", file=sys.stderr)
 
 
 @contextmanager
 def ledger(state, *, persist):
+    """Open the ledger of facts: each posted sighting and when each head was first reviewed."""
     database = state / NAME
     if database.is_symlink() or (database.exists() and not database.is_file()):
         raise OSError("The finding ledger must be a regular database file, not a symlink")
     if persist:
+        if database.exists():
+            set_aside_unsupported(database)
         fd = os.open(database, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -88,187 +135,115 @@ def ledger(state, *, persist):
             os.fchmod(fd, 0o600)
         finally:
             os.close(fd)
-    # A preview for the first post does not create a database file.
+    # A read without persist does not create a database file.
     with closing(sqlite3.connect(database if persist or database.exists() else ":memory:")) as db:
         db.execute("BEGIN IMMEDIATE")
         version = db.execute("PRAGMA user_version").fetchone()[0]
-        legacy = version < 2 and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='findings'").fetchone()
-        if legacy:
-            db.execute("ALTER TABLE findings RENAME TO original_findings")
-        db.execute("""CREATE TABLE IF NOT EXISTS findings (
-            project TEXT NOT NULL, number INTEGER NOT NULL, head TEXT NOT NULL, path TEXT NOT NULL,
-            start INTEGER NOT NULL, "end" INTEGER NOT NULL, digest TEXT NOT NULL, cited TEXT NOT NULL,
-            status TEXT NOT NULL, thread TEXT NOT NULL,
-            PRIMARY KEY(project, number, head, path, start, "end", digest))""")
-        if legacy:
-            # Keep the earlier sightings and reopen classifications inferred without a reliable successor.
-            db.executemany("INSERT INTO findings VALUES (?,?,?,?,?,?,?,?,'open',?)", (
-                (project, number, head, path, start, end, key, raw, thread_id(head, path, start, end, key))
-                for project, number, head, path, start, end, key, raw in db.execute(
-                    'SELECT project, number, head, path, start, "end", digest, cited FROM original_findings')
-            ))
-            db.execute("DROP TABLE original_findings")
-        if version < 2:
-            db.execute("PRAGMA user_version=2")
-        db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS one_open_sighting
-                      ON findings(project, number, thread) WHERE status='open'""")
-        db.execute("""CREATE TABLE IF NOT EXISTS finding_dispositions (
-            project TEXT NOT NULL, number INTEGER NOT NULL, thread TEXT NOT NULL, head TEXT NOT NULL,
-            disposition TEXT NOT NULL CHECK(disposition IN ('fixed','dismissed')),
-            PRIMARY KEY(project, number, thread))""")
+        if version != VERSION:
+            if db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table'").fetchone()[0]:
+                raise OSError("The finding ledger was written by an unsupported build")
+            db.execute("""CREATE TABLE findings (
+                project TEXT NOT NULL, number INTEGER NOT NULL, head TEXT NOT NULL, path TEXT NOT NULL,
+                start INTEGER NOT NULL, "end" INTEGER NOT NULL, digest TEXT NOT NULL, cited TEXT NOT NULL,
+                PRIMARY KEY(project, number, head, path, start, "end", digest))""")
+            db.execute("""CREATE TABLE reviewed_heads (project TEXT NOT NULL, number INTEGER NOT NULL,
+                head TEXT NOT NULL, seen REAL NOT NULL, PRIMARY KEY(project, number, head))""")
+            db.execute(f"PRAGMA user_version={VERSION}")
         yield db
         if persist:
             db.commit()
 
 
-def publication_plan(address, head, findings, anchors, complete_paths):
+def publication_plan(address, head, findings, anchors, complete_paths, *, seen=None):
     """Capture the reviewed sightings without opening the ledger."""
     project, number = scope(address)
     rows = [(f["path"], f["line"], f["end_line"], digest(f),
              json.dumps(citation(f, anchors.get(f["path"], {}), f["path"] in complete_paths))) for f in findings]
-    return dict(project=project, number=number, head=head, rows=rows)
-
-
-def prepare(state, address, head, findings, anchors, complete_paths):
-    """Prepare a plan and preview its counts without writing to the ledger."""
-    plan = publication_plan(address, head, findings, anchors, complete_paths)
-    return preview(state, plan), plan
+    # When the review started, so reviews that finish or commit out of order keep their order.
+    return dict(project=project, number=number, head=head, rows=rows, seen=time.time() if seen is None else seen)
 
 
 def apply(db, plan):
-    if isinstance(plan, (tuple, list)):
-        # Preserve sightings from an older queued comment and discard its inferred outcomes.
-        project, number, head, _, rows = plan
-    else:
-        project, number, head, rows = (plan[key] for key in ("project", "number", "head", "rows"))
+    """Record the plan's facts. Nothing derived from other sightings is stored."""
+    project, number, head, rows = (plan[key] for key in ("project", "number", "head", "rows"))
+    seen = plan.get("seen")
+    if not isinstance(seen, float) or not math.isfinite(seen):
+        seen = time.time()
 
+    # The first review of a head places it in the change's history, even when it found nothing.
+    db.execute("""INSERT INTO reviewed_heads VALUES (?,?,?,?)
+        ON CONFLICT(project, number, head) DO UPDATE SET seen=MIN(seen, excluded.seen)""", (project, number, head, seen))
     recorded = {tuple(row[:4]): row[4] for row in db.execute(
         'SELECT path, start, "end", digest, cited FROM findings WHERE project=? AND number=? AND head=?',
         (project, number, head))}
-    earlier = db.execute("""SELECT head, path, start, "end", digest, cited FROM findings
-                         WHERE project=? AND number=? AND head<>? AND status='open'""",
-                         (project, number, head))
-    new = [row for row in rows if tuple(row[:4]) not in recorded]
-    # Recompute from the ledger on a queued retry. The stored plan contains the original sightings.
-    links = matches(earlier, new)
-
     for path, start, end, key, raw in rows:
         identity = (path, start, end, key)
         if identity not in recorded:
+            db.execute("INSERT INTO findings VALUES (?,?,?,?,?,?,?,?)", (project, number, head, *identity, raw))
+            recorded[identity] = raw
             continue
-        prior, current = json.loads(recorded[identity]), json.loads(raw)
-        if not (isinstance(prior, dict) and isinstance(current, dict)):
-            continue
-        if (current.get("unique") and not prior.get("unique")
+        prior, current = loaded(recorded[identity]), loaded(raw)
+        if (isinstance(prior, dict) and isinstance(current, dict) and current.get("unique")
+                and not prior.get("unique")
                 and (not prior.get("source") or prior["source"] == current["source"])):
-            cited = raw
-        elif "message" not in prior and "message" in current:
-            # A sighting recorded before messages were kept. The digest covers the
-            # title and message, so the same identity carries the same message.
-            cited = json.dumps(dict(prior, message=current["message"]))
-        else:
-            continue
-        db.execute("""UPDATE findings SET cited=?
-            WHERE project=? AND number=? AND head=? AND path=? AND start=? AND "end"=? AND digest=?""",
-            (cited, project, number, head, *identity))
-
-    added = set()
-    for path, start, end, key, raw in new:
-        inserted = db.execute("""INSERT OR IGNORE INTO findings
-            (project, number, head, path, start, "end", digest, cited, status, thread)
-            VALUES (?,?,?,?,?,?,?,?,'open',?)""",
-            (project, number, head, path, start, end, key, raw, thread_id(head, path, start, end, key)))
-        if inserted.rowcount:
-            added.add((path, start, end, key))
-
-    for previous, target in links:
-        if target not in added:
-            continue
-        prior_key = (project, number, *previous)
-        predecessor = db.execute("""SELECT thread FROM findings
-            WHERE project=? AND number=? AND head=? AND path=? AND start=? AND "end"=? AND digest=? AND status='open'""",
-            prior_key).fetchone()
-        if predecessor is not None:
-            db.execute("""UPDATE findings SET status='repeated'
-                WHERE project=? AND number=? AND head=? AND path=? AND start=? AND "end"=? AND digest=?""", prior_key)
-            db.execute("""UPDATE findings SET thread=?
+            # A complete rerun of the same head keeps the stronger evidence for the same sighting.
+            db.execute("""UPDATE findings SET cited=?
                 WHERE project=? AND number=? AND head=? AND path=? AND start=? AND "end"=? AND digest=?""",
-                (predecessor[0], project, number, head, *target))
-            added.remove(target)
+                (raw, project, number, head, *identity))
+            recorded[identity] = raw
+    return project, number
 
-    return summary(db, project, number)
+
+def derive(db, project, number):
+    """Replay the change's sightings in the order their heads were first reviewed.
+
+    Returns {(head, path, start, end, digest): (status, thread)}. Only facts are stored, so the
+    links always follow the recorded order, whenever each fact arrived. The open sightings stay
+    indexed by path, wording and quote across the replay, so each sighting is read once.
+    """
+    heads = defaultdict(list)
+    for head, path, start, end, key, raw in db.execute("""
+            SELECT f.head, f.path, f.start, f."end", f.digest, f.cited FROM findings f
+            LEFT JOIN reviewed_heads h ON h.project=f.project AND h.number=f.number AND h.head=f.head
+            WHERE f.project=? AND f.number=? ORDER BY COALESCE(h.seen, 0), h.rowid, f.rowid""", (project, number)):
+        heads[head].append((path, start, end, key, raw))
+    states, open_by_quote, quote_of = {}, defaultdict(dict), {}
+    for head, rows in heads.items():
+        pairs, cited = [], []
+        for path, start, end, key, raw in rows:
+            identity = (head, path, start, end, key)
+            states[identity] = ["open", thread_id(*identity)]
+            current = linkable(raw)
+            if current:
+                quote = (path, key, current["source"])
+                cited.append((identity, quote, current))
+                # Link two sightings only when each is the other's only candidate.
+                for previous, prior in open_by_quote.get(quote, {}).items():
+                    if prior["context"] == current["context"] and (
+                            start == previous[2] or (prior["anchored"] and current["anchored"])):
+                        pairs.append((previous, identity))
+        earlier_counts = Counter(previous for previous, _ in pairs)
+        later_counts = Counter(target for _, target in pairs)
+        for previous, target in pairs:
+            if earlier_counts[previous] == later_counts[target] == 1:
+                states[previous][0] = "repeated"
+                states[target][1] = states[previous][1]
+                del open_by_quote[quote_of.pop(previous)][previous]
+        for identity, quote, current in cited:
+            open_by_quote[quote][identity] = current
+            quote_of[identity] = quote
+    return {identity: tuple(state) for identity, state in states.items()}
 
 
 def summary(db, project, number):
-    counts = {"open": 0, "repeated": 0, "fixed": 0, "dismissed": 0}
-    counts.update(db.execute("SELECT status, COUNT(*) FROM findings WHERE project=? AND number=? GROUP BY status",
-                             (project, number)))
-    counts.update(db.execute("""SELECT d.disposition, COUNT(*) FROM findings f JOIN finding_dispositions d
-        ON d.project=f.project AND d.number=f.number AND d.thread=f.thread AND d.head=f.head
-        WHERE f.project=? AND f.number=? AND f.status='open'
-        GROUP BY d.disposition""", (project, number)))
-    confirmed = counts["fixed"] + counts["dismissed"]
-    counts["open"] -= confirmed
-    return dict(counts, accept_rate=100 * counts["fixed"] / confirmed if confirmed else None)
-
-
-def disposition_report(state, address):
-    project, number = scope(address)
-    with ledger(state, persist=False) as db:
-        findings = []
-        rows = db.execute("""SELECT f.thread, f.head, f.path, f.start, f."end", f.cited, COALESCE(d.disposition,'pending')
-            FROM findings f LEFT JOIN finding_dispositions d
-            ON d.project=f.project AND d.number=f.number AND d.thread=f.thread AND d.head=f.head
-            WHERE f.project=? AND f.number=? AND f.status='open' ORDER BY f.path, f.start, f."end", f.thread""",
-            (project, number))
-        for thread, head, path, start, end, raw, disposition in rows:
-            citation = json.loads(raw)
-            details = citation if isinstance(citation, dict) else {}
-            findings.append(dict(id=thread, head=head, path=path, line=start, end_line=end,
-                                 title=details.get("title"), message=details.get("message"), disposition=disposition))
-        return {"outcomes": summary(db, project, number), "findings": findings}
-
-
-def record_disposition(state, address, thread, head, disposition):
-    project, number = scope(address)
-    with publication_lock(state, f"{project}/{number}"), ledger(state, persist=True) as db:
-        sighting = db.execute("""SELECT head FROM findings
-            WHERE project=? AND number=? AND thread=? AND status='open'""", (project, number, thread)).fetchone()
-        if sighting is None:
-            raise ValueError("Unknown finding for this change")
-        if sighting[0] != head:
-            raise ValueError("The latest recorded sighting has a different head. List the findings again.")
-        if disposition == "pending":
-            db.execute("DELETE FROM finding_dispositions WHERE project=? AND number=? AND thread=?",
-                       (project, number, thread))
-        else:
-            db.execute("""INSERT INTO finding_dispositions VALUES (?,?,?,?,?)
-                ON CONFLICT(project,number,thread) DO UPDATE SET head=excluded.head, disposition=excluded.disposition""",
-                (project, number, thread, head, disposition))
-        return summary(db, project, number)
-
-
-def preview(state, plan):
-    with ledger(state, persist=False) as db:
-        return apply(db, plan)
+    counts = Counter(status for status, _ in derive(db, project, number).values())
+    return {"open": counts["open"], "repeated": counts["repeated"]}
 
 
 def commit(state, plan):
+    """Record the plan's facts, then derive the counts. A derivation error never loses the facts."""
     with ledger(state, persist=True) as db:
-        return apply(db, plan)
-
-
-@contextmanager
-def publication_lock(state, address):
-    """Serialize outcome previews with publication for a single forge change."""
-    locks = state / "outcome-locks"
-    locks.mkdir(mode=0o700, exist_ok=True)
-    key = hashlib.sha256(address.encode()).hexdigest()
-    lock = os.open(locks / key, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-    try:
-        if not stat.S_ISREG(os.fstat(lock).st_mode):
-            raise OSError("The finding ledger lock must be a regular file")
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
-    finally:
-        os.close(lock)
+        project, number = apply(db, plan)
+        db.commit()
+        # Read after the commit, in the same connection, without taking the write lock again.
+        return summary(db, project, number)
