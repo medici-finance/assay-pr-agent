@@ -151,9 +151,10 @@ started = 0
 
 
 class CursorFailure(ReviewError):
-    def __init__(self, message, usage=None):
+    def __init__(self, message, usage=None, *, interrupted=False):
         super().__init__(message)
         self.usage = usage
+        self.interrupted = interrupted
 
 
 class DiffAnchors(dict):
@@ -1244,6 +1245,16 @@ def substantive(content):
     return len(visible) >= 3 and any(char.isalnum() for char in visible)
 
 
+def failure_usage(output):
+    if not output:
+        return None
+    try:
+        usage = json.loads(output).get("usage")
+    except (ValueError, AttributeError, RecursionError):
+        return None
+    return usage if isinstance(usage, dict) else None
+
+
 def invoke(prompt, model, anchors, limit=MAX_FINDINGS, timeout=120, *, verification=False, parse=None,
            explain_dropped=False, first_pass_keys=()):
     """One call of the provider CLI. `parse` reads an answer that is not a list of findings."""
@@ -1317,7 +1328,8 @@ def invoke(prompt, model, anchors, limit=MAX_FINDINGS, timeout=120, *, verificat
                 except (AttributeError, ValueError, OSError):
                     raise CursorFailure("Codex did not return one completed review turn") from None
         except subprocess.TimeoutExpired as err:
-            raise CursorFailure(f"{label} exceeded the {timeout}-second limit") from err
+            raise CursorFailure(f"{label} exceeded the {timeout}-second limit", failure_usage(err.output),
+                                interrupted=True) from err
     if response.returncode:
         diagnostic = (response.stderr + response.stdout).lower()
         reason = "check the CLI credentials and account access"
@@ -1339,12 +1351,8 @@ def invoke(prompt, model, anchors, limit=MAX_FINDINGS, timeout=120, *, verificat
         return parse_answer(response.stdout, anchors, limit, verification=verification, explain_dropped=explain_dropped,
                             first_pass_keys=first_pass_keys)
     except (ReviewError, ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError) as err:
-        try:
-            usage = json.loads(response.stdout).get("usage")
-        except (ValueError, AttributeError):
-            usage = None
         raise CursorFailure(f"{label} returned an invalid review: " + type(err).__name__,
-                            usage if isinstance(usage, dict) else None) from err
+                            failure_usage(response.stdout)) from err
 
 
 def review(prompt, model, anchors, cache, source, *, limit=MAX_FINDINGS, timeout=120, originals=None,
