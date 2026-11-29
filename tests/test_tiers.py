@@ -356,6 +356,42 @@ class TierTests(unittest.TestCase):
         self.assertEqual((report["review_rules"]["unread_matching_rules"], report["review_rules"]["timed_out"]),
                          (0, False))
 
+    def test_verification_takes_back_guidance_tokens_when_the_floor_undercounts(self):
+        self.git("switch", "-q", "main")
+        self.write("src/.assay-review.md", "BASE SRC: check every multiplier and its callers.")
+        self.commit("Set trusted rules")
+        self.default_branch()
+        self.git("switch", "-q", "feature")
+        self.git("merge", "-q", "main")
+        unguided = ([], {"passes": {}, "state": "available", "files": [], "omitted": [], "unread_matching_rules": 0,
+                         "tree_capped": False, "timed_out": False})
+        with patch.object(cli.review_rules, "load", return_value=unguided):
+            _, plain = self.check("--tier", "mid", "--max-input-tokens", "6000",
+                                  "--cache-dir", str(self.root.parent / "plain"))
+        self.assertEqual(plain["verification"]["state"], "filtered")
+        fit, limits = cli.fit_verification, []
+
+        def undercounted(findings, files, limit, comparison, **options):
+            # The findings need more than the guided remainder, as when they cite more than the estimate.
+            limits.append(limit)
+            return (None, 0, False) if len(limits) == 1 else fit(findings, files, limit, comparison, **options)
+
+        with patch.object(cli, "fit_verification", side_effect=undercounted):
+            _, guided = self.check("--tier", "mid", "--max-input-tokens", "6000",
+                                   "--cache-dir", str(self.root.parent / "guided"))
+        self.assertEqual(guided["review_rules"]["passes"]["review"]["applied"], ["src/.assay-review.md"])
+        self.assertEqual(guided["verification"]["state"], "filtered")
+        self.assertEqual([f["verification_status"] for f in guided["findings"]],
+                         [f["verification_status"] for f in plain["findings"]])
+        self.assertEqual(len(limits), 2)
+        added = guided["passes"][0]["estimated_input_tokens"] - plain["passes"][0]["estimated_input_tokens"]
+        self.assertEqual(limits[1] - limits[0], added)
+        row = next(row for row in guided["passes"] if row["name"] == "verification")
+        self.assertLessEqual(row["reclaimed_guidance_tokens"], added)
+        self.assertEqual(guided["review_rules"]["passes"]["verification"]["state"], "reclaimed")
+        self.assertLessEqual(guided["estimated_input_tokens"],
+                             guided["max_input_tokens"] + row["reclaimed_guidance_tokens"])
+
     def test_the_verification_floor_counts_text_at_a_prose_like_density(self):
         local = source.local_change(self.root, "main", "HEAD")
         locations = {"src/app.py": {42: 0}}

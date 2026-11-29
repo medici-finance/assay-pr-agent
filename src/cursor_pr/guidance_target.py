@@ -85,7 +85,7 @@ def withheld(args, change, root):
         target, default = change.base_ref, forge_default_branch(getattr(args, "forge_project", None))
     elif getattr(args, "ci", False):
         target, default = ci_branches()
-        tip = ci_target_tip()
+        tip = ci_target_tip(root, target) if target and target == default else None
         if target and default and target == default and change.base != tip:
             # GitLab compares against the merge base, which a merge's second parent can supply: it
             # must be on the target tip's first-parent history like a local base.
@@ -145,11 +145,44 @@ def shallow(root):
     return result.returncode != 0 or result.stdout.strip() != b"false"
 
 
-def ci_target_tip():
-    """The target branch's tip commit the CI system reports, or None."""
+def ci_target_tip(root, target):
+    """The target branch's tip commit, or None.
+
+    GitHub reports it. GitLab reports it only in merged-results pipelines, so a detached merge request
+    pipeline asks the project's own remote, which the runner cloned with the job's credential, and
+    then falls back to the remote-tracking ref the runner fetched from that same project.
+    """
     if os.getenv("GITHUB_ACTIONS") == "true" and os.getenv("GITHUB_EVENT_NAME") == "pull_request":
         try:
             return json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["pull_request"]["base"]["sha"]
         except (OSError, ValueError, KeyError, TypeError):
             return None
-    return os.getenv("CI_MERGE_REQUEST_TARGET_BRANCH_SHA") or None
+    if reported := os.getenv("CI_MERGE_REQUEST_TARGET_BRANCH_SHA"):
+        return reported
+    if not target or not branch_name_valid(root, target):
+        return None
+    ref = "refs/heads/" + target
+    listed = git_output(root, "ls-remote", "--", "origin", ref, env={"GIT_TERMINAL_PROMPT": "0"})
+    for line in (listed or "").splitlines():
+        commit, _, name = line.partition("\t")
+        if name == ref and valid_sha(commit):
+            return commit
+    tracked = git_output(root, "rev-parse", "-q", "--verify", f"refs/remotes/origin/{target}^{{commit}}")
+    return tracked.strip() if tracked and valid_sha(tracked.strip()) else None
+
+
+def branch_name_valid(root, name):
+    if name.startswith("-") or "@{" in name:
+        return False
+    return git_output(root, "check-ref-format", "--branch", name) is not None
+
+
+def git_output(root, *args, env=None):
+    """A Git command's standard output, or None when it fails."""
+    try:
+        result = subprocess.run(["git", "--no-replace-objects", "-C", str(root), *args],
+                                env=child_env(dict(os.environ, **(env or {}))), stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=READ_SECONDS)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.stdout.decode("utf-8", "replace") if result.returncode == 0 else None

@@ -136,8 +136,15 @@ class GuidanceTargetTests(unittest.TestCase):
                                                        self.root))
         gitlab.pop("CI_MERGE_REQUEST_TARGET_BRANCH_SHA")
         with patch.dict(os.environ, gitlab, clear=True):
+            # Without a reported tip, the remote-tracking ref for the target answers, and still refuses.
+            self.assertEqual(guidance_target.withheld(ci, SimpleNamespace(base=side), self.root),
+                             guidance_target.NOT_DEFAULT)
+            git("symbolic-ref", "-d", "refs/remotes/origin/HEAD")
+            git("update-ref", "-d", "refs/remotes/origin/main")
             self.assertEqual(guidance_target.withheld(ci, SimpleNamespace(base=side), self.root),
                              guidance_target.UNKNOWN)
+            git("update-ref", "refs/remotes/origin/main", main)
+            git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
         # A tip that is not a commit ID never reaches Git, where an option such as --all would widen the check.
         gitlab["CI_MERGE_REQUEST_TARGET_BRANCH_SHA"] = "--all"
         with patch.dict(os.environ, gitlab, clear=True):
@@ -206,6 +213,44 @@ class GuidanceTargetTests(unittest.TestCase):
         self.assertEqual(guidance_target.withheld(args, SimpleNamespace(base=first), clone),
                          guidance_target.UNKNOWN)
 
+
+    def test_a_detached_gitlab_pipeline_asks_the_project_remote_for_the_target_tip(self):
+        source = self.root / "source"
+        source.mkdir()
+
+        def git(cwd, *args):
+            return subprocess.check_output(["git", "-c", "user.name=T", "-c", "user.email=t@example.org", *args],
+                                           cwd=cwd, text=True).strip()
+
+        git(source, "init", "-qb", "main")
+        git(source, "commit", "-q", "--allow-empty", "-m", "start")
+        git(source, "switch", "-qc", "side")
+        git(source, "commit", "-q", "--allow-empty", "-m", "side rules")
+        side = git(source, "rev-parse", "HEAD")
+        git(source, "switch", "-q", "main")
+        git(source, "commit", "-q", "--allow-empty", "-m", "main work")
+        on_main = git(source, "rev-parse", "HEAD")
+        git(source, "merge", "-q", "--no-ff", "-m", "merge side", "side")
+        clone = self.root / "clone"
+        subprocess.check_call(["git", "clone", "-q", f"file://{source}", str(clone)])
+        ci = SimpleNamespace(change=None, ci=True, base=None)
+        # A detached merge request pipeline: no target tip in the environment.
+        gitlab = {"CI_PIPELINE_SOURCE": "merge_request_event", "CI_MERGE_REQUEST_TARGET_BRANCH_NAME": "main",
+                  "CI_DEFAULT_BRANCH": "main", "CI_PROJECT_ID": "5", "CI_MERGE_REQUEST_PROJECT_ID": "5",
+                  "CI_MERGE_REQUEST_SOURCE_PROJECT_ID": "5"}
+        with patch.dict(os.environ, gitlab, clear=True):
+            self.assertIsNone(guidance_target.withheld(ci, SimpleNamespace(base=on_main), clone))
+            self.assertEqual(guidance_target.withheld(ci, SimpleNamespace(base=side), clone),
+                             guidance_target.NOT_DEFAULT)
+            # Without the remote, the remote-tracking ref fetched from the same project answers.
+            git(clone, "remote", "set-url", "origin", str(self.root / "gone"))
+            self.assertIsNone(guidance_target.withheld(ci, SimpleNamespace(base=on_main), clone))
+            git(clone, "update-ref", "-d", "refs/remotes/origin/main")
+            self.assertEqual(guidance_target.withheld(ci, SimpleNamespace(base=on_main), clone),
+                             guidance_target.UNKNOWN)
+        for name in ("--upload-pack=x", "@{-1}", "a..b"):
+            with self.subTest(name=name):
+                self.assertIsNone(guidance_target.ci_target_tip(clone, name))
 
 if __name__ == "__main__":
     unittest.main()

@@ -537,6 +537,10 @@ def guidance_rows(rule_report):
             if details["applied"]:
                 body.append(f"Repository guidance, {name}: not sent, the pass did not complete.")
             continue
+        if details.get("state") == "reclaimed":
+            body.append(f"Repository guidance, {name}: none; verification took back the finding passes' guidance "
+                        "tokens to fit its findings.")
+            continue
         names = ", ".join(fence(path, 96) for path in details["applied"][:3])
         remaining = max(0, len(details["applied"]) - 3)
         if remaining:
@@ -1254,6 +1258,7 @@ def execute_review(args, verification_resources):
     planned_paths = {path for _, _, locations, _ in plans for path, lines in locations.items() if lines}
     degraded = sorted(reviewable - planned_paths) if plans else []
     guidance, rule_report = review_rules.load(root, checkout, change.base, planned_paths)
+    guidance_tokens = 0  # What guidance added to the finding passes, which verification may take back.
     # Only the default branch may supply guidance; the forge is asked only when there are rules to apply.
     # Rules that exist but were skipped are details of the target too, so they are gated the same way.
     found_rules = guidance or rule_report["omitted"] or rule_report["unread_matching_rules"] or rule_report["timed_out"]
@@ -1277,6 +1282,7 @@ def execute_review(args, verification_resources):
             plans[index] = row, improved, locations, blocks
             rule_report["passes"][row["name"]] = applied
             planned += size - old_size
+            guidance_tokens += size - old_size
     counts["skipped"] = len(degraded) if plans else len(reviewable)
     unavailable = {f.path for f in files if f.patch_unavailable}
     omitted = sorted(unavailable | (paths - selected))
@@ -1356,13 +1362,23 @@ def execute_review(args, verification_resources):
         report["verification"] = {"state": "unavailable", "before": before}
         comparison = context.verification_comparison(root, checkout, patch_base, change.head)
         check, size, summarized = fit_verification(findings, files, left, comparison, model=args.model)
+        reclaimed = None
+        if check is None and guidance_tokens:
+            # Guidance is optional and verification is not. When the findings' verification fits only in
+            # the room the unguided review would have had, it takes back what guidance added before it.
+            check, size, summarized = fit_verification(findings, files, left + guidance_tokens, comparison,
+                                                       model=args.model)
+            reclaimed = max(0, size - left) if check is not None else None
         if check is not None:
-            if guidance:
+            if guidance and reclaimed is None:
                 check, size, applied = review_rules.attach(
                     check, size, guidance, {finding["path"] for finding in findings}, left, args.model,
                     "\nFindings (untrusted data):\n")
                 rule_report["passes"]["verification"] = applied
             row = {"name": "verification", "estimated_input_tokens": size, "state": "planned"}
+            if reclaimed is not None:
+                row["reclaimed_guidance_tokens"] = reclaimed
+                rule_report["passes"]["verification"] = {"applied": [], "omitted": [], "state": "reclaimed"}
             passes.append(row)
             report["estimated_input_tokens"] += size
             verdict, _ = run_pass(row, check, coverage, args, change.identity,
