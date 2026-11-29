@@ -395,6 +395,12 @@ Each tier's findings cap is a setting: `REVIEW_MAX_FINDINGS` for regular, `REVIE
 
 The first prompt of a mid or max review can use up to 1.75 times the configured limit. Max planning reserves half the configured limit for verification. Verification can use all remaining tier tokens once the review prompts are sized. The first call may run for 240 seconds, the deep pass for 480 and verification for 120. Every provider reads its prompt on standard input. The JSON includes `tier`, `delivered`, `base_input_tokens`, `passes`, `context` and `verification`. The `max_input_tokens` field is the tier’s whole budget. Any allowed requester can use any tier.
 
+### Retry an interrupted model session
+
+Use `--retry-interrupted` on a standalone CLI review to allow a single automatic retry at regular depth. The retry uses the same prompt and source head. The reviewer allows it after the provider CLI reaches its own time limit, and only when both attempts fit the original input-token limit. It checks the source head again before retrying. Reported CLI errors end the attempt as usual.
+
+The JSON pass record shows the retry outcome, the tokens reserved for each attempt that started a provider call, and whether each provider attempt returned usage. Cached results use zero new calls. A retry reserves its own attempt against any monthly input allowance. Poller jobs, private shepherd reviews, and deeper or visual reviews keep their existing pass plans.
+
 ### Pre-existing scanner advisories
 
 Set `REVIEW_PRE_EXISTING_ADVISORIES=1` in the poller, or use `--pre-existing-advisories` for a command-line review. ShellCheck and actionlint can report an unchanged diagnostic as a separate advisory when the same finding and exact source range are present on the immutable base and head. The JSON includes both locations and the identical excerpt. The forge summary shows the locations and scanner rule without adding source snippets to the comment.
