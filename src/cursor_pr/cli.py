@@ -272,17 +272,24 @@ def run_pass(row, prompt, anchors, args, source, *, cap, timeout, originals=None
     monthly = project is not None and (project.monthly_input_tokens is not None or monthly_budget.ENV in os.environ)
     if monthly or automatic is not None:
         def reserve_input():
+            reserved = False
             if automatic is not None:
                 if getattr(args, "automatic_review_denied", False):
                     raise ReviewError("Automatic review eligibility changed")
                 args.automatic_review_denied = True
                 confirm_automatic_snapshot(args, automatic)
                 args.automatic_review_denied = False
+                reserved = reserve_automatic_attempt(args, args.expected_head)
             if monthly:
                 state = getattr(args, "forge_state", None) or state_dir().resolve()
-                monthly_budget.reserve_project(state, project, row["estimated_input_tokens"])
-            if automatic is not None:
-                reserve_automatic_attempt(args, args.expected_head)
+                try:
+                    monthly_budget.reserve_project(state, project, row["estimated_input_tokens"])
+                except monthly_budget.Exhausted:
+                    # No debit or provider call was possible. A later eligible summary
+                    # can take its own reservation, while an earlier effect stays recorded.
+                    if reserved:
+                        release_unspent_automatic_attempt(args)
+                    raise
 
         options["reserve_input"] = reserve_input
     try:
@@ -731,7 +738,7 @@ def reserve_automatic_attempt(args, head):
     project, number, comment = request_row(args)
     attempt = project, number, head
     if getattr(args, "automatic_attempt_reserved", None) == attempt:
-        return
+        return False
     mode = args.forge_project.auto_review.mode
     if comment != 0 or not getattr(args, "own_row", False) or mode == "manual":
         raise ReviewError("Automatic review was disabled or did not own its queued request")
@@ -750,6 +757,23 @@ def reserve_automatic_attempt(args, head):
     except sqlite3.Error as err:
         raise ReviewError(f"Review queue: {err}") from err
     args.automatic_attempt_reserved = attempt
+    return True
+
+
+def release_unspent_automatic_attempt(args):
+    attempt = args.automatic_attempt_reserved
+    try:
+        with open_queue(args) as db, db:
+            deleted = db.execute("""DELETE FROM automatic_review_attempts
+                WHERE project=?1 AND number=?2 AND head=?3
+                AND EXISTS (SELECT 1 FROM requests WHERE project=?1 AND number=?2 AND comment=0
+                    AND head=?3 AND status='started')""", attempt)
+        if deleted.rowcount:
+            args.automatic_attempt_reserved = None
+    except sqlite3.Error:
+        # Keep the attempt if release cannot be confirmed. The original allowance
+        # finding must still reach the report.
+        pass
 
 
 def prepare_publication(args, report, code):

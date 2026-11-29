@@ -361,6 +361,28 @@ class AutomaticReviewTests(unittest.TestCase):
             provider.assert_called_once()
             self.assertTrue(self.jobs.automatic_spent(project.key, 3))
 
+    def test_refused_automatic_reservation_never_debits_the_monthly_allowance(self):
+        context = self.detail()
+        project = replace(self.project, monthly_input_tokens=5000)
+        self.discover(project=project)
+        job = self.jobs.next()
+        args = SimpleNamespace(automatic_review_snapshot=(context, NEXT), explain_dropped=False,
+                               model=None, cache_dir=self.state / "cache", change="acme/api#3",
+                               expected_change_url=context["url"], forge_project=project, expected_head=HEAD,
+                               forge_state=self.state, own_row=True, queue=self.jobs.path, request=job)
+        cli.claim_head(args, HEAD)
+        self.jobs.finish(job, "failed")
+        row = {"estimated_input_tokens": 100}
+        with patch.object(cli, "automatic_snapshot", return_value=(context, NEXT)), \
+             patch.object(cli.monthly_budget, "reserve_project") as monthly, \
+             patch.object(engine, "invoke") as provider:
+            result, error = cli.run_pass(row, "review", {}, args, context["url"], cap=3, timeout=120)
+        self.assertIsNone(result)
+        self.assertIn("no longer running", error)
+        self.assertFalse(self.jobs.automatic_spent(project.key, 3))
+        monthly.assert_not_called()
+        provider.assert_not_called()
+
     def test_discovery_rotates_and_manual_jobs_have_priority(self):
         with patch("cursor_pr.discovery.automatic_head", return_value=HEAD) as eligible:
             discover_automatic(self.project, list(range(1, 21)), self.jobs)
@@ -557,6 +579,33 @@ class AutomaticReviewTests(unittest.TestCase):
         provider.assert_called_once()
         self.discover(head)
         self.assertIsNone(self.jobs.next())
+
+    def test_monthly_limit_without_a_summary_leaves_the_head_eligible_to_retry(self):
+        base, _, _ = self.history()
+        (self.state / "code.py").write_text("changed = 1\n")
+        self.git("add", "code.py")
+        self.git("commit", "-qm", "add code")
+        head = self.git("rev-parse", "HEAD")
+        project = replace(self.project, monthly_input_tokens=1,
+                          auto_review=replace(self.project.auto_review, mode="once-when-ready"))
+        detail = self.detail(project, headSha=head, baseSha=base)
+        self.discover(head, project=project)
+        with patch.object(engine, "invoke") as provider:
+            output, _ = self.cli_dispatch(detail, detail, project, inference=detail,
+                                          publication=detail | {"draft": True})
+            blocked = json.loads(output)
+            self.assertEqual(blocked["passes"][0]["state"], "monthly-budget-skipped")
+            self.assertEqual(blocked["publication"], "failed")
+            self.assertFalse(self.jobs.automatic_spent(project.key, 3))
+            self.assertEqual(self.publication_calls, (0, 0, 0))
+            self.discover(head, project=project)
+            output, failure = self.cli_dispatch(detail, detail, project, inference=detail)
+            summary = json.loads(output)
+            self.assertEqual(summary["passes"][0]["state"], "monthly-budget-skipped")
+            self.assertEqual(summary["publication"], "posted-or-already-present", failure)
+            self.assertTrue(self.jobs.automatic_spent(project.key, 3))
+            self.assertEqual(self.publication_calls, (1, 1, 1))
+            provider.assert_not_called()
 
     def test_uncertain_summary_write_preserves_a_no_model_attempt(self):
         base, _, head = self.history()
