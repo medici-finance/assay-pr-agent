@@ -1,10 +1,13 @@
+import asyncio
 from contextlib import closing, nullcontext
 from dataclasses import replace
 from datetime import timedelta
+import json
 from pathlib import Path
 import sqlite3
 import subprocess
 from tempfile import TemporaryDirectory
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -13,7 +16,7 @@ import httpx
 
 from cursor_pr import auto_preferences, cli, context
 from cursor_pr.config import AutoReview, project_from
-from cursor_pr.discovery import poll_project, refresh_auto_preferences
+from cursor_pr.discovery import auto_preference_commands, poll_project, refresh_auto_preferences
 from cursor_pr.poll import Jobs, cycle, verify_deferred_preferences
 from cursor_pr.source import ReviewError
 
@@ -453,10 +456,11 @@ class AutomaticPreferenceTests(unittest.TestCase):
             dispatch.append(project.key)
             return "reviewed"
 
-        def verify(project, number, note, since, *, timeout):
+        def verify(project, number, note, since, *, deadline):
             self.assertEqual([gitlab.key, self.project.key], dispatch)
-            self.assertGreater(timeout, 0)
-            self.assertLessEqual(timeout, 5)
+            remaining = deadline - time.monotonic()
+            self.assertGreater(remaining, 0)
+            self.assertLessEqual(remaining, 5)
             return since.timestamp() + 1
 
         with patch("cursor_pr.discovery.open_changes", return_value=([3], True)), \
@@ -505,22 +509,24 @@ class AutomaticPreferenceTests(unittest.TestCase):
         notes = [stop, subscribe]
         visited, now = [], 0
 
-        def detail(url, *, timeout, **_):
+        async def detail(request):
             nonlocal now
-            comment = int(url.rpartition("/")[2])
+            comment = int(request.url.path.rpartition("/")[2])
             visited.append(comment)
-            request = httpx.Request("GET", url)
             if comment == 1:
-                now += timeout
+                now += 5
                 raise httpx.ReadTimeout("The first note used the verification window", request=request)
-            return httpx.Response(200, request=request, json=dict(
+            body = json.dumps(dict(
                 id=comment, author={"id": 9}, body=subscribe["body"],
                 created_at=subscribe["createdAt"], updated_at=subscribe["updatedAt"],
-                internal=False, confidential=False, system=False, noteable_type="MergeRequest", noteable_iid=3))
+                internal=False, confidential=False, system=False, noteable_type="MergeRequest", noteable_iid=3)).encode()
+            return httpx.Response(200, stream=httpx.ByteStream(body))
 
+        client = httpx.AsyncClient
         with patch.dict("os.environ", GITLAB_API_BASE="https://gitlab.com/api/v4"), \
                 patch("cursor_pr.discovery.reviewer_token", return_value="test"), \
-                patch("cursor_pr.discovery.httpx.get", side_effect=detail), \
+                patch("cursor_pr.discovery.httpx.AsyncClient",
+                      side_effect=lambda **options: client(transport=httpx.MockTransport(detail), **options)), \
                 patch("cursor_pr.discovery.comment_threads", return_value=({3: notes}, True)), \
                 patch("cursor_pr.poll.time.monotonic", side_effect=lambda: now), \
                 self.assertLogs("cursor_pr.discovery", level="ERROR"):
@@ -536,6 +542,50 @@ class AutomaticPreferenceTests(unittest.TestCase):
             self.assertEqual("auto-subscribe", self.jobs.tier(receipt))
             with closing(sqlite3.connect(self.jobs.path)) as db:
                 self.assertFalse(refresh_auto_preferences(project, 3, db, since))
+
+    def test_gitlab_preference_timeout_limits_a_dripping_response(self):
+        project = project_from(dict(provider="gitlab", url="https://gitlab.com/acme/api", checkout=str(self.state),
+            requester_ids=[9], auto_review=dict(mode="manual", contributors=[7], target_branches=["main"])))
+        since = self.since[project.key] = self.jobs.activated(project.key)
+        stop = self.note("/review unsubscribe", 1, project=project)
+        body = json.dumps(dict(
+            id=1, author={"id": 9}, body=stop["body"], created_at=stop["createdAt"], updated_at=stop["updatedAt"],
+            internal=False, confidential=False, system=False, noteable_type="MergeRequest", noteable_iid=3)).encode()
+
+        class Drip(httpx.AsyncByteStream):
+            chunks = 0
+            closed = False
+
+            async def __aiter__(self):
+                for _ in range(20):
+                    await asyncio.sleep(0.02)
+                    self.chunks += 1
+                    yield b" "
+                yield body
+
+            async def aclose(self):
+                self.closed = True
+
+        stream = Drip()
+
+        async def detail(request):
+            self.assertEqual(request.headers["private-token"], "test")
+            self.assertEqual(request.headers["accept-encoding"], "identity")
+            return httpx.Response(200, stream=stream)
+
+        client = httpx.AsyncClient
+        with patch.dict("os.environ", GITLAB_API_BASE="https://gitlab.com/api/v4"), \
+                patch("cursor_pr.discovery.reviewer_token", return_value="test"), \
+                patch("cursor_pr.discovery.httpx.AsyncClient",
+                      side_effect=lambda **options: client(transport=httpx.MockTransport(detail), **options)), \
+                self.assertLogs("cursor_pr.discovery", level="ERROR"), \
+                closing(sqlite3.connect(self.jobs.path)) as db:
+            self.assertEqual((False, False), auto_preference_commands(
+                project, 3, [stop], db, since, deadline=time.monotonic() + 0.15))
+        self.assertTrue(stream.closed)
+        self.assertLess(stream.chunks, 20)
+        self.assertIsNone(self.jobs.auto_preference(project, 3))
+        self.assertIsNone(self.jobs.next(automatic=False))
 
     def test_earlier_comments_keep_discussion_that_uses_a_receipt_heading(self):
         receipt = auto_preferences.receipt(12, "subscribed", "on-push", True)

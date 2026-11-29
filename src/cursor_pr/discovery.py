@@ -1,8 +1,10 @@
 """Discover review requests in the current open forge conversations."""
+import asyncio
 from bisect import bisect_right
 from contextlib import closing
 from datetime import datetime
 from itertools import batched
+import json
 import logging
 from operator import itemgetter
 import os
@@ -19,6 +21,7 @@ from .shepherd_settings import SettingsUnavailable, locked_settings
 from .source import ReviewError, eligible_automatic_context, reviewer_token, run_forge
 
 log = logging.getLogger(__name__)
+PREFERENCE_NOTE_BYTES = 128 * 1024
 # A request is a comment holding exactly one of these commands. The value is the review tier, or
 # "visual" for the comment that explains the change instead of looking for defects in it.
 # "help" is the comment that lists these commands, which no model takes part in.
@@ -194,17 +197,49 @@ def context_comments(project, number):
             and author["id"] in project.requesters and not author.get("bot")]
 
 
-def verified_gitlab_note(project, number, note, *, timeout=15):
+async def bounded_gitlab_note(url, token, deadline):
+    options = client_options()
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("GitLab preference verification deadline expired")
+    headers = {"PRIVATE-TOKEN": token, "Accept-Encoding": "identity"}
+    async with asyncio.timeout(remaining):
+        async with httpx.AsyncClient(headers=headers, follow_redirects=False, **options) as client:
+            async with client.stream("GET", url) as response:
+                if response.status_code == 404:
+                    return None
+                response.raise_for_status()
+                if response.headers.get("content-encoding", "identity").lower() != "identity":
+                    raise ReviewError("Unsupported encoding for GitLab preference note")
+                body = bytearray()
+                async for chunk in response.aiter_raw():
+                    if len(body) + len(chunk) > PREFERENCE_NOTE_BYTES:
+                        raise ReviewError("GitLab preference note response exceeds its size limit")
+                    body.extend(chunk)
+                latest = json.loads(body)
+                if not isinstance(latest, dict):
+                    raise ReviewError("Invalid GitLab preference note response")
+                return latest
+
+
+def verified_gitlab_note(project, number, note, *, deadline=None):
     """GitLab's own copy of a listed command note, or None unless it is a public, unedited note by the same human."""
     # The list adapter omits note visibility and rounds GitLab timestamps to
     # seconds. Check both on this single candidate before a public response.
     notes_url, token = gitlab_notes(project, number)
     url = f"{notes_url}/{note['databaseId']}"
-    response = httpx.get(url, headers={"PRIVATE-TOKEN": token}, follow_redirects=False, timeout=timeout, **client_options())
-    if response.status_code == 404:
-        return None
-    response.raise_for_status()
-    latest = response.json()
+    if deadline is None:
+        response = httpx.get(url, headers={"PRIVATE-TOKEN": token}, follow_redirects=False, timeout=15, **client_options())
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        latest = response.json()
+    else:
+        latest = asyncio.run(bounded_gitlab_note(url, token, deadline))
+        if time.monotonic() >= deadline:
+            raise TimeoutError("GitLab preference verification deadline expired")
+        if latest is None:
+            return None
     if (visible_gitlab_note(latest, number) and latest.get("id") == note["databaseId"]
             and latest.get("author", {}).get("id") == note["authorId"]
             and not latest["author"].get("bot") and latest.get("body", "").strip() == note["body"].strip()
@@ -217,9 +252,9 @@ def public_gitlab_request(project, number, note):
     return verified_gitlab_note(project, number, note) is not None
 
 
-def exact_gitlab_time(project, number, note, since, *, timeout=15):
+def exact_gitlab_time(project, number, note, since, *, deadline=None):
     """The verified note's full-precision creation time, or None if it is not public or predates since."""
-    latest = verified_gitlab_note(project, number, note, timeout=timeout)
+    latest = verified_gitlab_note(project, number, note, deadline=deadline)
     if latest is None:
         return None
     try:
@@ -257,13 +292,11 @@ def auto_preference_commands(project, number, notes, db, since, *, acknowledge=F
         if auto_preferences.recorded(db, project, number, comment):
             continue
         if project.provider == "gitlab":
-            timeout = 15 if deadline is None else min(15, deadline - time.monotonic())
-            if timeout <= 0:
-                return changed, False
             if note_cursors is not None:
                 note_cursors[thread] = comment
             try:
-                created = exact_gitlab_time(project, number, note, since, timeout=timeout)
+                note_deadline = time.monotonic() + 15 if deadline is None else deadline
+                created = exact_gitlab_time(project, number, note, since, deadline=note_deadline)
             except (OSError, ValueError, ReviewError, httpx.HTTPError):
                 log.exception("Could not verify automatic review command for %s #%d", project.key, number)
                 auto_preferences.unverified(db, (project.key, number, comment))
