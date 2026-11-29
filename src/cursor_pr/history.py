@@ -5,7 +5,6 @@ import json
 import logging
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import time
@@ -17,6 +16,13 @@ from .source import valid_sha
 log = logging.getLogger(__name__)
 HEADER = Path("docs/quality/mine.json")
 DEFAULT_INTERVAL = 86400
+# `qualgen check --json` answers in a versioned format (Assay's schemas/qualgen-check-v1.json). The
+# core named here is the one this reviewer reads. An answer under another version, or a Qualgen
+# too old to take the option, leaves the screen unavailable: nothing is guessed from it.
+SCHEMA = "qualgen-check-v1"
+UNSUPPORTED = "unsupported-format"
+# How a Qualgen without the options refuses them (cobra's message, as v1.0.95 prints it).
+REFUSALS = ("qualgen: unknown flag: --json", "qualgen: unknown flag: --literal-paths")
 
 
 def interval():
@@ -47,6 +53,50 @@ def qualgen(mode, repo, tracking, *args, timeout):
     return subprocess.run(["qualgen", mode, "--repo", str(repo.resolve()), "--out", str(tracking), *args],
                           cwd=tracking, env={"PATH": os.environ["PATH"]}, check=True, text=True,
                           encoding="utf-8", capture_output=True, timeout=timeout).stdout
+
+
+class Unsupported(ValueError):
+    """Qualgen did not answer in the format this reviewer reads."""
+
+
+def _unique(pairs):
+    # json keeps the last of two equal keys. An answer that says two things about one member is
+    # not one this reviewer can read, so it is refused rather than resolved either way.
+    answer = dict(pairs)
+    if len(answer) != len(pairs):
+        raise ValueError("repeated member")
+    return answer
+
+
+def screened(output):
+    """(checkout commit, {path: entry}) from one `check --json` answer, or Unsupported.
+
+    The whole core is checked before any of it is used. Extensions and keys this reviewer does not
+    know are left alone, as the format allows.
+    """
+    try:
+        answer = json.loads(output, object_pairs_hook=_unique)
+    except (ValueError, RecursionError):
+        # Nesting too deep for the decoder is no more readable than text that is not JSON.
+        raise Unsupported("not JSON") from None
+    if not isinstance(answer, dict) or answer.get("schema_version") != SCHEMA:
+        raise Unsupported("another schema version")
+    head, files = answer.get("repo_head"), answer.get("files")
+    if (not isinstance(head, str) or not valid_sha(head) or not isinstance(files, list)
+            or not isinstance(answer.get("extensions"), dict)):
+        raise Unsupported("invalid core")
+    entries = {}
+    for entry in files:
+        if not (isinstance(entry, dict) and isinstance(entry.get("path"), str)
+                and type(entry.get("could_not_screen")) is bool and isinstance(entry.get("advisories"), list)
+                and all(isinstance(a, dict) and isinstance(a.get("kind"), str) and a["kind"]
+                        and isinstance(a.get("detail"), str) for a in entry["advisories"])):
+            raise Unsupported("invalid file entry")
+        # Qualgen answers once per path. A second entry would make one of them win unseen.
+        if entry["path"] in entries:
+            raise Unsupported("repeated file entry")
+        entries[entry["path"]] = entry
+    return head, entries
 
 
 def mined_tip(snapshot):
@@ -105,36 +155,42 @@ def screen(repo, store, paths, head):
         with locked(store, fcntl.LOCK_SH):
             snapshot = store / "current"
             result["history_head"] = mined_tip(snapshot)
-            # check also consults checkout HEAD for live reference-rot notices.
+            # Only what cannot be a filename in a diff is held back. --literal-paths takes the rest
+            # as written: glob characters, and paths the checkout no longer has.
+            sent = sorted(path for path in paths
+                          if path.isprintable() and not Path(path).is_absolute() and ".." not in Path(path).parts)
+            # check also reads the checkout for live reference-rot notices. They are this review's
+            # only if the checkout stayed at its head for the whole check.
             same_head = tip(repo) == head
-            literals = []
-            for path in sorted(paths):
-                if (not path.isprintable() or Path(path).is_absolute() or ".." in Path(path).parts):
-                    result["unscreened"].append(path)
-                    continue
-                # Qualgen treats wildcard characters as globs. Escape literal metacharacters
-                # for Go's filepath.Match, and keep missing glob paths visible as unscreened.
-                if any(c in path for c in "*?["):
-                    if not (repo / path).exists():
-                        result["unscreened"].append(path)
-                        continue
-                    path = re.sub(r"([\\*?\[])", r"\\\1", path)
-                literals.append(path)
-            output = qualgen("check", repo, snapshot, "--", *literals, timeout=60) if literals else ""
+            try:
+                output = qualgen("check", repo, snapshot, "--json", "--literal-paths", "--", *sent, timeout=60) if sent else None
+            except subprocess.CalledProcessError as err:
+                # A Qualgen from before the option refuses it by name. Any other failure is a screen
+                # that could not be made, as it was before. Nothing else of what it printed is read.
+                if any(line.startswith(REFUSALS) for line in (err.stderr or "").splitlines()):
+                    raise Unsupported("it does not take --json") from None
+                raise
             same_head = same_head and tip(repo) == head
+        commit, entries = screened(output) if sent else (head, {})
         seen = set()
-        for line in output.splitlines():
-            match = re.fullmatch(r"(.+?): (NOTICE ([\w-]+) — (.+)|could-not-screen — .+|no advisory signal in this screen)", line)
-            if not match or match[1] not in paths:
+        for path in sent:
+            # An entry is this path's by exact equality. One Qualgen had to rewrite is not.
+            entry = entries.get(path)
+            if entry is None:
                 continue
-            path, status, kind, detail = match.groups()
-            seen.add(path)
-            if status.startswith("could-not-screen"):
-                result["unscreened"].append(path)
-            elif kind and (kind != "reference-rot" or same_head):
-                result["advisories"].append({"path": path, "kind": kind, "detail": detail})
-        result["unscreened"] = sorted(set(result["unscreened"]) | (set(paths) - seen))
+            if not entry["could_not_screen"]:
+                seen.add(path)
+            # A path without mined history can still carry what was read from the checkout.
+            for advisory in entry["advisories"]:
+                # reference-rot is read from the checkout, which is this review's only at its head.
+                if advisory["kind"] != "reference-rot" or (same_head and commit == head):
+                    result["advisories"].append({"path": path, "kind": advisory["kind"], "detail": advisory["detail"]})
+        result["unscreened"] = sorted(set(paths) - seen)
         result["state"] = "partial" if result["unscreened"] else "complete"
+    except Unsupported as err:
+        # The reason is one of this module's own: what Qualgen printed may carry repository text.
+        log.warning("Qualgen check did not answer in the %s format (%s); history screening is unavailable", SCHEMA, err)
+        return dict(result, reason=UNSUPPORTED)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         pass
     return result
@@ -142,7 +198,9 @@ def screen(repo, store, paths, head):
 
 def summary(result):
     if result["state"] == "unavailable":
-        return ["Qualgen history unavailable for this review."]
+        return ["Qualgen history unavailable for this review." +
+                (" The installed Qualgen does not answer in the format this reviewer reads."
+                 if result.get("reason") == UNSUPPORTED else "")]
     rows = [f"- {a['path']} — {a['kind']}: {a['detail']}" for a in result["advisories"]]
     rows.extend(f"- {p} — insufficient history or unable to screen" for p in result["unscreened"])
     head = result.get("history_head", "")[:12]

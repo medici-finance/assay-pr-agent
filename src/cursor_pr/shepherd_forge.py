@@ -33,10 +33,11 @@ query($owner:String!, $repo:String!, $number:Int!) {
   repository(owner:$owner,name:$repo) {
     pullRequest(number:$number) {
       headRefOid baseRefOid reviewDecision
+      latestOpinionatedReviews(first:100) { totalCount nodes { state } }
       commits(last:1) { nodes { commit { oid statusCheckRollup { state } } } }
       reviewThreads(first:50) {
         pageInfo { hasNextPage }
-        nodes { isResolved isOutdated path opening:comments(first:1) { nodes { body } } latest:comments(last:1) { nodes { body } } }
+        nodes { isResolved isOutdated path comments(first:50) { totalCount nodes { body } } }
       }
     }
   }
@@ -121,14 +122,24 @@ class Forge:
         if threads["pageInfo"]["hasNextPage"]:
             raise Handoff("Review threads exceed the supported page size.")
         evidence = []
-        human = review["reviewDecision"] == "CHANGES_REQUESTED"
+        # reviewDecision stays null unless the repository requires reviews, so read each
+        # reviewer's latest opinion as well.
+        opinions = review["latestOpinionatedReviews"]
+        if opinions["totalCount"] != len(opinions["nodes"]):
+            raise Handoff("The complete set of reviews could not be read.")
+        human = (review["reviewDecision"] == "CHANGES_REQUESTED"
+                 or any(node["state"] == "CHANGES_REQUESTED" for node in opinions["nodes"]))
         for thread in threads["nodes"]:
             if thread["isResolved"] is not True:
                 if thread["isOutdated"]:
                     human = True
                 else:
-                    context = [thread[key]["nodes"][0]["body"][:1000] for key in ("opening", "latest")]
-                    evidence.append(str(thread["path"]) + ": " + "\n".join(dict.fromkeys(context)))
+                    # Every reply counts: a reviewer can withdraw or change a request mid-thread.
+                    comments = thread["comments"]
+                    if comments["totalCount"] != len(comments["nodes"]):
+                        raise Handoff("A review thread exceeds the supported page size.")
+                    context = [node["body"][:1000] for node in comments["nodes"]]
+                    evidence.append(str(thread["path"]) + ": " + "\n".join(context))
         result = self.get(f"/commits/{head}/check-runs?filter=latest&per_page=100")
         runs = result["check_runs"]
         if len(runs) != result["total_count"]:
@@ -186,6 +197,13 @@ class Forge:
         ci_keys = []
         if pipeline.get("sha") == head and pipeline.get("status") == "failed":
             jobs = self.get(f'/pipelines/{int(pipeline["id"])}/jobs?scope%5B%5D=failed&per_page=100')
+            # The jobs endpoint omits trigger (bridge) jobs. A failed downstream pipeline is not
+            # visible here, so an ordinary failure beside it would be incomplete repair evidence.
+            bridges = self.get(f'/pipelines/{int(pipeline["id"])}/bridges?scope%5B%5D=failed&per_page=100')
+            if len(jobs) >= 100 or len(bridges) >= 100:
+                raise Handoff("The complete set of failed CI jobs could not be read.")
+            if any(bridge.get("allow_failure") is not True for bridge in bridges):
+                raise Handoff("A downstream pipeline failed. Inspect downstream CI.")
             report = self.get(f'/pipelines/{int(pipeline["id"])}/test_report')
             failures = sorted({(case.get("classname") or "") + "/" + case["name"]
                                for suite in report["test_suites"] for case in suite["test_cases"]
@@ -209,7 +227,13 @@ class Forge:
             if failures:
                 evidence.append(TEST_REPORT + ", ".join(failures)[:1600])
             pending = False
-        human = mr.get("detailed_merge_status") == "requested_changes"
+        # detailed_merge_status names only the first failing check, so a failed pipeline or an
+        # open discussion hides a requested change. Read each reviewer's state as well.
+        reviewers = self.get(path + "/reviewers?per_page=100")
+        if len(reviewers) >= 100:
+            raise Handoff("The complete set of reviewers could not be read.")
+        human = (mr.get("detailed_merge_status") == "requested_changes"
+                 or any(reviewer.get("state") == "requested_changes" for reviewer in reviewers))
         for discussion in self.get(path + "/discussions?per_page=100"):
             for note in discussion["notes"]:
                 if note.get("resolvable") and note.get("resolved") is not True:

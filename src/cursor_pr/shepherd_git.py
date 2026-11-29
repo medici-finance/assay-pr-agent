@@ -25,13 +25,38 @@ class Workspace:
             self.auth["GIT_SSL_CAINFO"] = str(ca)
         self.git("init", "--bare", "--template=", ".")
 
-    def git(self, *args, data=None, auth=False, extra=None):
+    def git(self, *args, data=None, auth=False, extra=None, raw=False):
         env = self.env | (self.auth if auth else {}) | (extra or {})
         result = subprocess.run(["git", "-c", "http.followRedirects=false", "-c", "gc.auto=0", *args],
                                 cwd=self.repo, env=env, input=data, capture_output=True, timeout=120)
         if result.returncode:
             raise Handoff("Git could not perform the requested operation against the pinned revisions.")
-        return result.stdout.decode().strip()
+        return result.stdout if raw else result.stdout.decode().strip()
+
+    def merge_attributes(self, source, paths):
+        """Return the paths whose merge attribute at source is set to anything."""
+        listing = self.git("check-attr", "--source", source, "-z", "--stdin", "merge",
+                           data=b"".join(path + b"\0" for path in paths), raw=True)
+        fields = listing.split(b"\0")
+        if fields[-1] != b"" or (len(fields) - 1) % 3:
+            raise Handoff("Git could not read the merge attributes of the changed paths.")
+        return [path for path, _, value in zip(fields[0:-1:3], fields[1:-1:3], fields[2:-1:3])
+                if value != b"unspecified"]
+
+    def changed_names(self, common, side):
+        """The names of each entry changed from common to side; a rename lists both."""
+        fields = self.git("diff-tree", "-r", "-z", "--name-status", "-M", common, side, raw=True).split(b"\0")
+        if fields[-1] != b"":
+            raise Handoff("Git could not list the changed paths.")
+        entries, index = [], 0
+        while index < len(fields) - 1:
+            count = 2 if fields[index][:1] in (b"R", b"C") else 1
+            names = fields[index + 1:index + 1 + count]
+            if len(names) != count or not all(names):
+                raise Handoff("Git could not list the changed paths.")
+            entries.append(tuple(names))
+            index += 1 + count
+        return entries
 
     def fetch(self, snapshot):
         for branch in (snapshot.branch, snapshot.target):
@@ -47,6 +72,19 @@ class Workspace:
 
     def merge_base_tip(self, snapshot):
         # No checkout, hook, custom merge driver or conflict-resolution script runs here.
+        # A merge attribute (union, binary, -merge, a named driver) changes how merge-tree
+        # resolves a path, and union in particular reports a clean merge of conflicting
+        # lines. Only a path both sides changed is content-merged, so leave a merge that touches
+        # such a path, under either name of a rename, to a maintainer.
+        changed = set()
+        for common in self.git("merge-base", "--all", snapshot.head, snapshot.base).split():
+            sides = [self.changed_names(common, side) for side in (snapshot.head, snapshot.base)]
+            for mine, theirs in (sides, sides[::-1]):
+                touched = set().union(*theirs)
+                changed.update(name for names in mine if touched.intersection(names) for name in names)
+        for source in (snapshot.head, snapshot.base):
+            if changed and self.merge_attributes(source, sorted(changed)):
+                raise Handoff("A merge attribute governs a changed path. A maintainer must merge the target.")
         tree = self.git("merge-tree", "--write-tree", snapshot.head, snapshot.base)
         if not valid_sha(tree):
             raise Handoff("A maintainer must resolve the base conflict.")
