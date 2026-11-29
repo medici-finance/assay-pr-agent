@@ -12,7 +12,7 @@ from unidiff.errors import UnidiffParseError
 from .scanners import fence, withheld
 from .source import ReviewError, blob_entry, blob_prefix, command_prefix, hunks, valid_sha
 
-DECLARATION = re.compile(r"^\s*os\.environ\.setdefault\(\s*['\"]([A-Z_][A-Z0-9_]{0,79})['\"]")
+DECLARATION = re.compile(r"^\s*os\.environ\.setdefault\(\s*['\"]([A-Za-z_][A-Za-z0-9_]{0,79})['\"]")
 MODES = (b"100644", b"100755")
 MAX_BYTES = 128 * 1024
 MAX_FILES = 512
@@ -39,12 +39,12 @@ def replacements(file):
                     before.append((match[1], row.source_line_no))
                 elif row.is_added:
                     after.append((match[1], row.target_line_no))
-        if not before or not after:
+        if not before:
             continue
         if len(before) == len(after) == 1 and before[0][0] != after[0][0]:
             pairs.append((before[0], after[0]))
         elif Counter(key for key, _ in before) != Counter(key for key, _ in after):
-            unpaired.append(hunk.target_start)
+            unpaired.append((hunk.target_start, {key for key, _ in before}))
     return pairs, unpaired
 
 
@@ -152,6 +152,7 @@ def scan(root, head, files, *, base_root, base):
     deadline = time.monotonic() + SCAN_SECONDS
     discovery = dict(groups=[], unpaired_hunks=0, unpaired_locations=[])
     candidates = []
+    ambiguous_keys = set()
     changed_files = 0
     remaining_patch = MAX_REQUEST_PATCH_BYTES
     for file in files:
@@ -172,7 +173,9 @@ def scan(root, head, files, *, base_root, base):
         pairs, unpaired = replacements(file)
         discovery["unpaired_hunks"] += len(unpaired)
         left = 10 - len(discovery["unpaired_locations"])
-        discovery["unpaired_locations"].extend(dict(path=file.path, line=line) for line in unpaired[:left])
+        discovery["unpaired_locations"].extend(dict(path=file.path, line=line) for line, _ in unpaired[:left])
+        for _, keys in unpaired:
+            ambiguous_keys.update(keys)
         if len(candidates) + len(pairs) > MAX_GROUPS:
             return dict(discovery, reason="too many possible declaration renames")
         candidates.extend((file.path, before, after) for before, after in pairs)
@@ -181,6 +184,7 @@ def scan(root, head, files, *, base_root, base):
     if not (valid_sha(base) and valid_sha(head)):
         return dict(discovery, reason="comparison commits unavailable")
     groups = []
+    seen = set()
     for path, (old, old_line), (new, line) in candidates:
         before = declaration_blob(base_root, base, path, deadline)
         if before is None and base_root != root:
@@ -190,8 +194,10 @@ def scan(root, head, files, *, base_root, base):
             return dict(discovery, reason="could not inspect possible declaration rename")
         default = default_at(before, old, old_line)
         if default is not None and default == default_at(after, new, line):
-            group_id = hashlib.sha256(json.dumps([path, old, new]).encode()).hexdigest()
-            if all(group["id"] != group_id for group in groups):
+            candidate = path, old, new
+            if candidate not in seen:
+                seen.add(candidate)
+                group_id = hashlib.sha256(json.dumps([path, old]).encode()).hexdigest()
                 groups.append(dict(id=group_id, declaration=path, line=line, old=old, new=new,
                                    references=[], reference_count=0))
     if not groups:
@@ -237,11 +243,54 @@ def scan(root, head, files, *, base_root, base):
     claims = Counter(group["old"] for group in groups)
     for group in groups:
         old = group["old"]
-        if old in existing_keys or claims[old] > 1:
+        if old in existing_keys or claims[old] > 1 or old in ambiguous_keys:
             reason = ("another default for the old key remains" if old in existing_keys else
                       "the old key has multiple rename candidates")
             group.update(references=[], reference_count=0, ambiguous=reason)
     return result
+
+
+def continuity(result):
+    """Retain bounded current locations without turning a scope advisory into repair authority."""
+    groups = []
+    remaining = 24 * 1024
+    for group in result.get("groups", []):
+        count = group["reference_count"]
+        if not count or group.get("ambiguous"):
+            continue
+        locations = []
+        for ref in group["references"]:
+            size = len(json.dumps(ref))
+            if size <= remaining:
+                remaining -= size
+                locations.append(ref)
+        groups.append(dict(id=group["id"], old=group["old"], new=group["new"], references=locations,
+                           reference_count=count, incomplete=bool(result.get("skipped") or result.get("reason")
+                                                                  or result.get("unpaired_hunks"))))
+    return groups
+
+
+def repeated_notice(groups):
+    # The full bounded locations remain in the worker journal and in the review's JSON.
+    count = sum(group["reference_count"] for group in groups)
+    locations = []
+    room = 750
+    for group in groups:
+        for ref in group["references"]:
+            if len(locations) == 5:
+                break
+            location = f"{shown_path(group['old'], 60)} at {shown_path(ref['path'], 65)}:{ref['line']}"
+            size = len(location.encode("utf-8")) + 2
+            if size <= room:
+                room -= size
+                locations.append(location)
+    label = f"Environment setting references survived the previous repair. {count} searched read(s) remain"
+    if locations:
+        label += ". " + ", ".join(locations)
+    label += ". See the private journal for the retained locations and coverage."
+    if any(group["incomplete"] for group in groups):
+        label += " Search coverage was incomplete."
+    return label
 
 
 def summary(result):
@@ -272,6 +321,6 @@ def summary(result):
     return rows
 
 
-def shown_path(value):
+def shown_path(value, limit=200):
     normalized = " ".join(value.splitlines())
-    return "a withheld identifier" if withheld(normalized) else fence(normalized, 200)
+    return "a withheld identifier" if withheld(normalized) else fence(normalized, limit)

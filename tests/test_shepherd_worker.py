@@ -31,10 +31,10 @@ class WorkerTests(unittest.TestCase):
         self.repo.fetch.return_value = self.snap.base
         self.worker = Worker(self.queue, self.forge, self.root, lambda _: self.repo, 6000, 30000, 2, frozenset({"src/service.py"}))
 
-    def reviewed(self, head, findings=(), state="reviewed"):
+    def reviewed(self, head, findings=(), state="reviewed", **receipt):
         self.queue.request_review(self.job, head)
         self.assertTrue(self.queue.start_review(self.job, head, 6000, 30000))
-        self.queue.reviewed(self.job, head, dict(head=head, state=state, findings=list(findings)))
+        self.queue.reviewed(self.job, head, dict(head=head, state=state, findings=list(findings), **receipt))
 
     def record(self):
         return json.loads(self.worker.path(self.job).read_text())
@@ -84,6 +84,32 @@ class WorkerTests(unittest.TestCase):
         self.reviewed(new)
         self.worker.process(self.job)
         self.assertEqual(self.record()["state"], "ready")
+
+    @patch("cursor_pr.shepherd_worker.propose")
+    def test_repeat_setting_group_keeps_shifted_locations_and_hands_off_without_another_edit(self, propose):
+        group = dict(id="c" * 64, old="OLD_SETTING", new="NEW_SETTING", incomplete=False,
+                     reference_count=3, references=[dict(path="src/service.py", line=line) for line in (3, 4, 5)])
+        self.reviewed(self.snap.head, ["wrong result"], setting_groups=[group])
+        self.repo.repair_commit.return_value = new = "d" * 40
+
+        def repair(*args, reserve, **kwargs):
+            self.assertTrue(reserve(340))
+            return Mock(status="proposed", patch=b"patch")
+
+        propose.side_effect = repair
+        self.worker.process(self.job)
+        self.repo.push.assert_called_once()
+        shifted = dict(group, new="new_setting", incomplete=True,
+                       references=[dict(path="src/service.py", line=line) for line in (12, 13, 14)])
+        self.forge.snapshot.return_value = replace(self.snap, head=new)
+        self.reviewed(new, ["remaining issue"], setting_groups=[shifted])
+        self.worker.process(self.job)
+        record = self.record()
+        self.assertEqual(("blocked", [shifted]), (record["state"], record["remaining_setting_groups"]))
+        self.assertIn("src/service.py `:12", record["reason"])
+        self.assertIn("coverage was incomplete", record["reason"])
+        self.assertEqual((1, 12340), self.queue.usage(self.job))
+        propose.assert_called_once()
 
     def test_projection_change_while_checking_head_defers_push_and_preserves_budget(self):
         policy = self.root / "settings.json"

@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from cursor_pr import cli, setting_references
+from cursor_pr import cli, poll, setting_references
 from cursor_pr.source import File, local_change
 
 
@@ -53,9 +53,10 @@ class SettingReferenceTests(unittest.TestCase):
         self.assertEqual([("adapter.py", 2), ("app.py", 2), ("app.py", 3)],
                          [(row["path"], row["line"]) for row in group["references"]])
         self.write("adapter.py", '# Inserted after the first review\nimport os\nc = os.environ.get("OLD_SETTING")\n')
-        self.write("settings.py", '# Heading\nimport os\nos.environ.setdefault("NEW_SETTING", "off")\n')
+        self.write("settings.py", '# Heading\nimport os\nos.environ.setdefault("new_setting", "off")\n')
         shifted, = self.scan(self.commit("shift lines"))["groups"]
         self.assertEqual(group["id"], shifted["id"])
+        self.assertEqual(shifted["new"], "new_setting")
         self.assertEqual((3, 3), (shifted["line"], shifted["references"][0]["line"]))
 
     def test_reports_bounded_or_ambiguous_files(self):
@@ -143,6 +144,28 @@ class SettingReferenceTests(unittest.TestCase):
         self.assertEqual([{"path": "settings.py", "line": 1}], report["unpaired_locations"])
         self.assertEqual([], report["groups"])
         self.assertIn("Could not pair changed declarations", "\n".join(setting_references.summary(report)))
+
+    def test_an_unpaired_declaration_hunk_blocks_grouping_otherwise_matching_old_key(self):
+        self.write("settings.py", 'import os\nos.environ.setdefault("OLD_SETTING", "off")\n')
+        self.write("other.py", 'import os\nos.environ.setdefault("OLD_SETTING", "on")\n'
+                   'os.environ.setdefault("OLD_SECOND", "off")\n')
+        self.base = self.commit("same old key in separate modules")
+        self.write("settings.py", 'import os\nos.environ.setdefault("new_setting", "off")\n')
+        self.write("other.py", 'import os\nos.environ.setdefault("WORKER_SETTING", "on")\n'
+                   'os.environ.setdefault("NEW_SECOND", "off")\n')
+        report = self.scan(self.commit("change one setting and a competing pair"))
+        self.assertEqual(1, report["unpaired_hunks"])
+        group, = report["groups"]
+        self.assertIn("multiple rename candidates", group["ambiguous"])
+        self.assertEqual([], setting_references.continuity(report))
+
+    def test_private_receipt_keeps_bounded_group_locations_without_turning_them_into_findings(self):
+        result = self.scan()
+        payload = dict(head=self.head, state="reviewed", findings=[], checks=[], setting_references=result)
+        private = poll.private_result(json.dumps(payload), self.head)
+        self.assertEqual([], private["findings"])
+        group, = private["setting_groups"]
+        self.assertEqual((3, 3), (group["reference_count"], len(group["references"])))
 
     def test_comment_location_is_self_contained_and_normalizes_withheld_text(self):
         self.write("private\npath.py", 'import os\nvalue = os.getenv("OLD_SETTING")\n')
