@@ -152,9 +152,15 @@ def receipt_state(path):
     try:
         for candidate in chain((path,), alternatives):
             try:
-                if outcome := candidate.read_text(encoding="utf-8").strip():
-                    return outcome
-            except (OSError, ValueError):
+                content = candidate.read_text(encoding="utf-8").strip()
+                if candidate == path and path.is_symlink():
+                    # The target is a shared deduplication marker. Recover only this request's confirmation.
+                    record = json.loads(content)
+                    if isinstance(record, dict) and record.get("request") == path.stem:
+                        return record["state"]
+                elif content:
+                    return content
+            except (OSError, ValueError, KeyError):
                 continue
     except OSError:
         # A broken receipt directory leaves the queue's other confirmation paths available.
@@ -182,39 +188,56 @@ def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy
         fitted_posted = primary.is_file()
         posted = fitted_posted or any(path.is_file() for path in confirmed_records(confirmed, f"{keys[0]}.*.replacement"))
         if not posted and legacy is not None and legacy.is_file():
-            posted = legacy.read_text() in ("posted\n", keys[0] + "\n")
-        record = None
-        if recovery is not None:
-            path, outcome = recovery
-            request = path.stem if path is not None else "standalone"
-            record = confirmed / f"{keys[0]}.{request}.replacement"
-            if path is not None and path.parent != directory:
-                # Register the queue's lookup before posting when it lives outside the publication state.
-                path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            saved = legacy.read_text()
+            posted = saved in ("posted\n", keys[0] + "\n")
+            if not posted and saved.startswith("{"):
                 try:
-                    path.symlink_to(record.resolve())
+                    previous = json.loads(saved)
+                    posted = isinstance(previous.get("state"), str) and "request" in previous
+                except (AttributeError, ValueError):
+                    pass
+        marker = None
+        if recovery is not None and not posted:
+            path, outcome = recovery
+            marker = json.dumps({"request": path.stem if path is not None else None, "state": outcome})
+            if path is not None:
+                # Link the queue to the exact deduplication marker before the only possible new post.
+                path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                target = primary.resolve()
+                try:
+                    path.symlink_to(target)
                 except FileExistsError:
-                    if not path.is_symlink() or path.readlink() != record.resolve():
+                    if not path.is_symlink() or path.readlink() != target:
                         raise
 
         run_forge("comment", project, publication=publication(project, number, head, body, posted))
-        if record is not None:
+        if marker is not None:
             try:
-                confirmed.mkdir(exist_ok=True, mode=0o700)
-                # This sole commit makes both deduplication and queue recovery possible.
-                durable_private_file(record, outcome)
+                # One atomic marker both confirms this request and deduplicates the exact summary.
+                durable_private_file(primary, marker)
+            except OSError:
+                try:
+                    private_file(primary, marker)
+                except OSError as err:
+                    log.warning("Could not record the confirmed replacement summary (%s)", type(err).__name__)
+                    return
+        elif recovery is not None and recovery[0] is not None:
+            # The forge only checked a previously posted summary. Keep that shared marker intact.
+            path, outcome = recovery
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                durable_private_file(path, outcome)
             except OSError as err:
-                log.warning("Could not record the confirmed replacement summary (%s)", type(err).__name__)
-                return
+                log.warning("Could not record the checked replacement summary (%s)", type(err).__name__)
 
         try:
-            if not posted:
+            if not posted and marker is None:
                 private_file(primary, "posted")
             if legacy is not None and (not posted or (fitted_posted and not legacy.is_file())):
                 # Older workers check for the file. New workers also verify which fitted body it records.
                 private_file(legacy, keys[0])
         except OSError as err:
-            if record is None:
+            if recovery is None:
                 raise
             log.warning("Replacement summary is confirmed, but its legacy marker could not be saved (%s)",
                         type(err).__name__)

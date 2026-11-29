@@ -376,7 +376,8 @@ class ReviewTest(unittest.TestCase):
         revised = self.git("rev-parse", "HEAD")
         self.assertEqual(self.git("merge-base", self.head, revised), self.base)
 
-        for when in ("model", "inline", "inline-timeout", "twice", "pinned", "retry-post-failed", "retry-read-failed"):
+        for when in ("model", "inline", "inline-timeout", "twice", "pinned",
+                     "retry-post-failed", "retry-read-failed", "retry-queue-failed"):
             with self.subTest(when=when):
                 self.git("push", "-q", "--force", str(remote), f"{self.head}:{ref}")
                 state = self.root / when
@@ -400,6 +401,7 @@ class ReviewTest(unittest.TestCase):
                 retry_failure = {
                     "retry-post-failed": "forge refused replacement summary",
                     "retry-read-failed": "forge refused replacement diff",
+                    "retry-queue-failed": "queue unavailable before replacement publication",
                 }.get(when)
                 push_at_inline = when in ("inline", "inline-timeout") or retry_failure is not None
 
@@ -453,7 +455,15 @@ class ReviewTest(unittest.TestCase):
                     self.assertIn(verb, ("change", "change-with-description"))
                     return dict(url=url, state="open", headSha=current, changedFiles=1, baseRef="main")
 
+                prepare = cli.prepare_publication
+
+                def prepare_reports(review_args, report, result):
+                    if when == "retry-queue-failed" and report["head"] == revised:
+                        raise source.ReviewError(retry_failure)
+                    return prepare(review_args, report, result)
+
                 with patch.object(source, "run_forge", side_effect=forge), \
+                     patch.object(cli, "prepare_publication", side_effect=prepare_reports), \
                      patch.object(inline, "run_forge", side_effect=forge), \
                      patch.object(inline, "reviewer", return_value=17), \
                      patch.object(cli, "scan_files", return_value=[]), \

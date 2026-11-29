@@ -287,11 +287,12 @@ class ReceiptTests(unittest.TestCase):
             path = source.replacement_receipt(state, job, head)
             with patch.object(source, "private_file", side_effect=OSError("marker write failed")), \
                  self.assertLogs("cursor_pr.source", level="WARNING"):
-                source.post_comment(project, 1, head, "Replacement summary", state, recovery=(path, "reviewed"))
+                source.post_comment(project, 1, head, "Replacement summary", state, legacy_dedupe_body="legacy",
+                                    recovery=(path, "reviewed"))
             self.assertEqual(source.receipt_state(path), "reviewed")
             self.assertIsNone(source.receipt_state(source.replacement_receipt(state, job, "b" * 40)))
-            self.assertEqual(list((state / "publications").glob("*.posted")), [])
-            path.unlink(missing_ok=True)  # Queue settlement removes the ordinary per-request receipt.
+            self.assertEqual(len(list((state / "publications").glob("*.posted"))), 1)
+            path.unlink(missing_ok=True)  # Queue settlement removes the link and keeps the exact summary marker.
             source.post_comment(project, 1, head, "Replacement summary", state)
             source.post_comment(project, 1, head, "Different summary", state)
         self.assertEqual([call.kwargs["publication"]["AlreadyPosted"] for call in forge.call_args_list],
@@ -314,7 +315,41 @@ class ReceiptTests(unittest.TestCase):
                 source.post_comment(project, 1, head, "Replacement summary", state, recovery=(path, "reviewed"))
             self.assertEqual(source.receipt_state(path), "reviewed")
             self.assertTrue(path.is_symlink())
+            other = source.replacement_receipt(Path(tmp) / "queue", (project.key, 1, 82), head)
+            other.symlink_to(path.readlink())
+            self.assertIsNone(source.receipt_state(other))
             path.unlink()
+            source.post_comment(project, 1, head, "Replacement summary", state)
+        self.assertEqual([call.kwargs["publication"]["AlreadyPosted"] for call in forge.call_args_list], [False, True])
+
+    def test_replacement_deduplicates_when_the_old_confirmation_directory_is_unwritable(self):
+        project = SimpleNamespace(key="github/org/repo", visibility="private")
+        head = "a" * 40
+        write_marker = source.durable_private_file
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge") as forge:
+            state = Path(tmp)
+            path = source.replacement_receipt(state, (project.key, 1, 81), head)
+
+            def restricted_write(marker, value):
+                if marker.parent.name == "confirmed":
+                    raise PermissionError("old confirmation directory is read-only")
+                write_marker(marker, value)
+
+            with patch.object(source, "durable_private_file", side_effect=restricted_write):
+                source.post_comment(project, 1, head, "Replacement summary", state, recovery=(path, "reviewed"))
+            self.assertEqual(source.receipt_state(path), "reviewed")
+            source.post_comment(project, 1, head, "Replacement summary", state)
+        self.assertEqual([call.kwargs["publication"]["AlreadyPosted"] for call in forge.call_args_list], [False, True])
+
+    def test_replacement_records_confirmation_when_the_durable_write_fails(self):
+        project = SimpleNamespace(key="github/org/repo", visibility="private")
+        head = "a" * 40
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge") as forge:
+            state = Path(tmp)
+            path = source.replacement_receipt(state, (project.key, 1, 81), head)
+            with patch.object(source, "durable_private_file", side_effect=OSError("fsync failed")):
+                source.post_comment(project, 1, head, "Replacement summary", state, recovery=(path, "reviewed"))
+            self.assertEqual(source.receipt_state(path), "reviewed")
             source.post_comment(project, 1, head, "Replacement summary", state)
         self.assertEqual([call.kwargs["publication"]["AlreadyPosted"] for call in forge.call_args_list], [False, True])
 

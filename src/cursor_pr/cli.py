@@ -1401,8 +1401,12 @@ def review_and_publish(args, *, replacement=False):
     if args.request:
         # Only a review asked for by comment can point at another comment command: a poller reads it.
         report["comment_request"] = True
+    preparation_error = None
     if args.request and args.post:
-        prepare_publication(args, report, code)
+        try:
+            prepare_publication(args, report, code)
+        except ReviewError as err:
+            preparation_error = err
     backend = report["provider"]
     if backend != "cursor":
         report["model_invocations"] = report["cursor_invocations"]
@@ -1413,6 +1417,9 @@ def review_and_publish(args, *, replacement=False):
     if "help" not in report:
         # The answer to /help reviews nothing, so it has no cost or coverage to account for.
         report["receipt"] = receipt.build(report)
+    if preparation_error is not None:
+        # The model has already run. Preserve its accounting even when preparing the post failed.
+        return dict(report, publication="failed", publication_error=str(preparation_error)), 2
     if args.post:
         options = {}
         if replacement:

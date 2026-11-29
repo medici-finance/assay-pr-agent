@@ -440,7 +440,8 @@ class QueueRestartTests(unittest.TestCase):
                                                "--queue", str(jobs.path), "--request", self.gh.key, "3", str(comment)])
                 args.own_row = True
                 replacement_body = f"Replacement summary for request {comment}"
-                marker_key = hashlib.sha256(json.dumps([self.gh.key, 3, replacement, replacement_body]).encode())
+                legacy_body = "Legacy " + replacement_body
+                marker_key = hashlib.sha256(json.dumps([self.gh.key, 3, replacement, legacy_body]).encode())
                 marker = self.state / "publications" / (marker_key.hexdigest() + ".posted")
 
                 def execute(review_args):
@@ -453,7 +454,8 @@ class QueueRestartTests(unittest.TestCase):
                     if head == original and not original_posted:
                         raise ReviewError("head moved before the first summary")
                     body = replacement_body if head == replacement else f"Summary at {head}"
-                    source.post_comment(self.gh, 3, head, body, self.state, recovery=options.get("recovery"))
+                    source.post_comment(self.gh, 3, head, body, self.state, recovery=options.get("recovery"),
+                                        legacy_dedupe_body=legacy_body if head == replacement else None)
 
                 def confirm(path, value):
                     write_receipt(path, value)
@@ -463,7 +465,7 @@ class QueueRestartTests(unittest.TestCase):
                 def save_marker(path, value):
                     write_marker(path, value)
                     if interrupted_at == "marker" and path == marker:
-                        raise cli.Stopped("interrupted after the ordinary deduplication marker")
+                        raise cli.Stopped("interrupted after the legacy deduplication marker")
 
                 def inline_outcome(review_args, report):
                     if report["head"] == replacement:
@@ -511,7 +513,7 @@ class QueueRestartTests(unittest.TestCase):
              patch.object(source, "private_file", side_effect=OSError("marker write failed")), \
              self.assertLogs("cursor_pr.source", level="WARNING"):
             source.post_comment(self.gh, 3, replacement, "Replacement summary", self.state,
-                                recovery=(path, "partial"))
+                                recovery=(path, "partial"), legacy_dedupe_body="Legacy replacement summary")
             jobs, logged = self.restart()
             self.assertIn(f"kept its published summary at {replacement}", logged[0])
             self.assertEqual(self.sql("SELECT status, head FROM requests"), [("partial", replacement)])
