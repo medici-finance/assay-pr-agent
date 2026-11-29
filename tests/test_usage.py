@@ -59,7 +59,7 @@ class ReviewUsageTests(unittest.TestCase):
         self.observe(1, first, "cursor")
         self.observe(2, first, "codex")
         self.observe(2, first, "codex", completed)
-        self.observe(3, first, "codex", completed)
+        self.observe(3, first, "codex", completed)  # The same attempt again, as a replay: it records nothing more.
         self.observe(3, (self.project, 3, 82), "codex")
         self.observe(3, (self.project, 3, 82), "codex", cached)
         self.observe(5, (self.project, 4, 89), "cursor")
@@ -232,8 +232,45 @@ class ReviewUsageTests(unittest.TestCase):
         def full():
             raise sqlite3.OperationalError("database or disk is full")
 
-        with self.assertRaisesRegex(sqlite3.OperationalError, "disk is full"):
+        with self.assertRaisesRegex(usage.TransactionEnded, "disk is full") as raised:
             usage.isolated(Ended(), full, "unused")
+        self.assertIsInstance(raised.exception.__cause__, sqlite3.OperationalError)
+
+    def full_usage_table(self, event):
+        # SQLITE_FULL can end the whole transaction; RAISE(ROLLBACK) makes SQLite do exactly that.
+        with closing(sqlite3.connect(self.queue)) as db, db:
+            usage.create(db)
+            db.execute(f"""CREATE TRIGGER full BEFORE {event} ON review_attempts
+                BEGIN SELECT RAISE(ROLLBACK, 'database or disk is full'); END""")
+
+    def test_a_usage_write_that_ends_the_claim_transaction_is_retried_without_usage(self):
+        args = self.started()
+        self.full_usage_table("INSERT")
+        with patch("sys.stderr"):
+            self.assertIsNone(cli.claim_head(args, "a" * 40, provider=lambda: "codex"))
+        self.assertFalse(hasattr(args, "usage_attempt"))
+        with closing(sqlite3.connect(self.queue)) as db:
+            self.assertEqual(db.execute("SELECT head FROM requests").fetchone()[0], "a" * 40)
+
+    def test_a_usage_write_that_ends_the_publication_transaction_is_retried_without_usage(self):
+        args = self.started()
+        cli.claim_head(args, "a" * 40, provider=lambda: "codex")
+        self.full_usage_table("UPDATE")
+        with patch.object(cli, "execute", return_value=(raw(1, {"input_tokens": 81}), 0)), \
+             patch.object(cli, "publish") as publish, patch.object(cli.forge_status, "outcome"), patch("sys.stderr"):
+            cli.run_request(args)
+        publish.assert_called_once()
+        self.assertIsNotNone(self.prepared())
+
+    def test_a_non_posting_review_survives_an_unopenable_queue_path(self):
+        args = self.started()
+        args.post = False
+        cli.claim_head(args, "a" * 40, provider=lambda: "codex")
+        with patch.object(cli, "execute", return_value=(raw(1, {"input_tokens": 81}), 0)), \
+             patch.object(cli, "open_queue", side_effect=RuntimeError("Symlink loop")), \
+             patch.object(cli.forge_status, "outcome"), patch("sys.stderr"):
+            report, _ = cli.run_request(args)
+        self.assertEqual(report["model_invocations"], 1)
 
     def test_help_answer_is_not_an_execution(self):
         args = self.started()
