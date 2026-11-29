@@ -1198,9 +1198,10 @@ def run_request(args):
                     report["outcomes"], report["_outcome_plan"] = outcomes.prepare(state, *args.outcome_evidence)
                 else:
                     report["outcomes"] = outcomes.preview(state, report["_outcome_plan"])
-            except (OSError, ValueError, KeyError, sqlite3.Error):
+            except (OSError, ValueError, KeyError, sqlite3.Error) as err:
                 report.pop("_outcome_plan", None)  # A lock or ledger failure must not prevent publication.
                 report.pop("outcomes", None)
+                print(f"cursor-review: finding ledger preview failed: {type(err).__name__}", file=sys.stderr)
         return finish_request(args, report, code)
 
 
