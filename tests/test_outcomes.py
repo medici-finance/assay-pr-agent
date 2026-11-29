@@ -145,14 +145,14 @@ class OutcomeTests(unittest.TestCase):
         shown = anchors({"a.py": ["suspect()"]})
         issue = finding("a.py", 1)
         self.record("a", [issue], shown, complete=set())
-        self.assertEqual(self.record("a", [issue], shown), {"open": 1, "repeated": 0})
-        self.assertEqual(self.record("b", [issue], shown), {"open": 1, "repeated": 1})
+        self.assertEqual(self.record("a", [issue], shown), counts(1, 0))
+        self.assertEqual(self.record("b", [issue], shown), counts(1, 1))
 
     def test_missing_context_does_not_bridge_conflicting_context_across_heads(self):
         self.record("a", [finding("a.py", 2)], anchors({"a.py": ["before()", "suspect()", "old()"]}))
         self.record("b", [finding("a.py", 2)], anchors({"a.py": ["before()", "suspect()"]}))
         tracked = self.record("c", [finding("a.py", 2)], anchors({"a.py": ["before()", "suspect()", "new()"]}))
-        self.assertEqual(tracked, {"open": 3, "repeated": 0})
+        self.assertEqual(tracked, counts(3, 0))
 
     def test_duplicate_source_in_the_review_never_identifies_a_repeat(self):
         shown = anchors({"a.py": ["suspect()", "separator()", "suspect()"]})
