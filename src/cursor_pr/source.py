@@ -169,6 +169,25 @@ def receipt_state(path):
         return None
 
 
+def link_replacement_receipt(path, primary):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    marker_path = primary.resolve()
+    target = Path(os.path.relpath(marker_path, path.parent.resolve()))
+    try:
+        path.symlink_to(target)
+    except FileExistsError:
+        if not path.is_symlink() or path.readlink() not in (target, marker_path):
+            raise ReviewError("The replacement receipt already points to a different publication") from None
+    # The queue and marker may live on different volumes. Persist the link and its directory
+    # before the forge can acknowledge the post.
+    for directory in (path.parent, path.parent.parent):
+        descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+
+
 def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy_dedupe_body=None, recovery=None):
     if project is None:
         raise ReviewError("Use a --change address from the configured review projects")
@@ -202,14 +221,10 @@ def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy
             marker = json.dumps({"request": path.stem if path is not None else None, "state": outcome})
             if path is not None:
                 # Link the queue to the exact deduplication marker before the only possible new post.
-                path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                marker_path = primary.resolve()
-                target = Path(os.path.relpath(marker_path, path.parent.resolve()))
                 try:
-                    path.symlink_to(target)
-                except FileExistsError:
-                    if not path.is_symlink() or path.readlink() not in (target, marker_path):
-                        raise
+                    link_replacement_receipt(path, primary)
+                except (OSError, RuntimeError) as err:
+                    log.warning("Could not link the replacement receipt (%s)", type(err).__name__)
 
         run_forge("comment", project, publication=publication(project, number, head, body, posted))
         if marker is not None:

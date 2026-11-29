@@ -522,6 +522,29 @@ class QueueRestartTests(unittest.TestCase):
             source.post_comment(self.gh, 3, replacement, "Replacement summary", self.state)
         self.assertEqual([call.kwargs["publication"]["AlreadyPosted"] for call in forge.call_args_list], [False, True])
 
+    def test_failed_replacement_removes_the_unconfirmed_receipt_link(self):
+        original, replacement = "a" * 40, "b" * 40
+        jobs = Jobs(self.state)
+        for comment, restarted in ((81, False), (82, True)):
+            with self.subTest(restarted=restarted):
+                job = (*self.job[:2], comment)
+                jobs.enqueue(*job)
+                self.assertEqual(jobs.next(), job)
+                args = child_of(self.state, job)
+                cli.claim_head(args, original)
+                self.assertTrue(cli.retarget_request(args, original, replacement))
+                path = source.replacement_receipt(self.state, job, replacement)
+                path.parent.mkdir(exist_ok=True)
+                path.symlink_to("unconfirmed.posted")
+                self.assertIsNone(source.receipt_state(path))
+                if restarted:
+                    jobs, _ = self.restart()
+                else:
+                    with self.assertLogs("cursor_pr.poll", level="WARNING"):
+                        self.assertEqual(jobs.finish(job, "failed"), "failed")
+                self.assertFalse(path.is_symlink())
+                self.assertEqual(self.sql("SELECT status FROM requests WHERE comment=?", comment), [("failed",)])
+
     def test_poller_keeps_the_confirmed_replacement_report_when_child_cannot_save_it(self):
         original, replacement = "a" * 40, "b" * 40
         jobs = Jobs(self.state)

@@ -1,3 +1,4 @@
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -337,6 +338,42 @@ class ReceiptTests(unittest.TestCase):
             self.assertEqual(source.receipt_state(path), "reviewed")
             source.post_comment(project, 1, head, "Replacement summary", state)
         self.assertEqual([call.kwargs["publication"]["AlreadyPosted"] for call in forge.call_args_list], [False, True])
+
+    def test_replacement_can_publish_when_the_receipt_link_is_unavailable(self):
+        project = SimpleNamespace(key="github/org/repo", visibility="private")
+        head = "a" * 40
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge") as forge:
+            state = Path(tmp) / "forge"
+            path = source.replacement_receipt(Path(tmp) / "queue", (project.key, 1, 81), head)
+            with patch.object(Path, "symlink_to", side_effect=PermissionError("links are unavailable")), \
+                 self.assertLogs("cursor_pr.source", level="WARNING"):
+                source.post_comment(project, 1, head, "Replacement summary", state, recovery=(path, "reviewed"))
+            self.assertIsNone(source.receipt_state(path))
+            source.post_comment(project, 1, head, "Replacement summary", state)
+        self.assertEqual([call.kwargs["publication"]["AlreadyPosted"] for call in forge.call_args_list], [False, True])
+
+    def test_replacement_syncs_the_queue_receipt_before_posting(self):
+        project = SimpleNamespace(key="github/org/repo", visibility="private")
+        head = "a" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "forge"
+            path = source.replacement_receipt(Path(tmp) / "queue", (project.key, 1, 81), head)
+            synced = []
+            sync = os.fsync
+
+            def track_sync(descriptor):
+                info = os.fstat(descriptor)
+                synced.append((info.st_dev, info.st_ino))
+                sync(descriptor)
+
+            def forge(*args, **options):
+                for directory in (path.parent, path.parent.parent):
+                    info = directory.stat()
+                    self.assertIn((info.st_dev, info.st_ino), synced)
+
+            with patch.object(os, "fsync", side_effect=track_sync), patch.object(source, "run_forge", side_effect=forge):
+                source.post_comment(project, 1, head, "Replacement summary", state, recovery=(path, "reviewed"))
+            self.assertEqual(source.receipt_state(path), "reviewed")
 
     def test_obsolete_confirmation_directory_does_not_block_publication(self):
         project = SimpleNamespace(key="github/org/repo", visibility="private")

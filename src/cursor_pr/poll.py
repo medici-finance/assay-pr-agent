@@ -122,14 +122,16 @@ class Jobs:
             # that lock until it exits and settles its own row before it does. So a row still started
             # belongs to a review that was cut off. It runs once more, held to the head in its row if
             # it had resolved one. A request that keeps killing the poller must not loop.
-            for *job, attempts in db.execute(
-                    "SELECT project, number, comment, attempts FROM requests WHERE status='started'").fetchall():
+            for *job, attempts, attempted_head in db.execute(
+                    "SELECT project, number, comment, attempts, head FROM requests WHERE status='started'").fetchall():
                 if recovered := self.recover_published(db, job):
                     status, head, receipt = recovered
                     receipts.append(receipt)
                     settled.append((job, status, f"kept its published summary at {head}"))
                     continue
                 settled.append((job, "failed", GIVEN_UP) if attempts >= 2 else (job, "queued", "queued again"))
+                if attempts >= 2:
+                    receipts.append(replacement_receipt(self.path.parent, job, attempted_head))
                 db.execute("""UPDATE requests SET status=?, prepared=CASE WHEN ?='failed' THEN NULL ELSE prepared END
                     WHERE project=? AND number=? AND comment=?""", (settled[-1][1], settled[-1][1], *job))
             db.executemany("INSERT OR IGNORE INTO acknowledgements (project, number, comment) VALUES (?,?,?)",
@@ -340,7 +342,7 @@ class Jobs:
             db.execute("""UPDATE requests SET status=?, prepared=NULL, fallback_head=NULL, fallback_status=NULL
                 WHERE project=? AND number=? AND comment=? AND status=?""",
                        (status, *job, "queued" if queued else "started"))
-            row = db.execute("SELECT status, attempts FROM requests WHERE project=? AND number=? AND comment=?",
+            row = db.execute("SELECT status, attempts, head FROM requests WHERE project=? AND number=? AND comment=?",
                              job).fetchone()
         if recovered:
             self.clear_receipt(recovered[2])
@@ -348,6 +350,7 @@ class Jobs:
                 log.warning("Review of %s #%d comment %d was interrupted during replacement; kept its published summary at %s",
                             *job, recovered[1])
         elif row and row[0] == "failed" and row[1] > 1:
+            self.clear_receipt(replacement_receipt(self.path.parent, job, row[2]))
             # The head may have moved on since the first start, or the retry failed like the first did.
             log.warning("Review of %s #%d comment %d was not completed by its retry; a new %s retries it",
                         *job, retry_command(self.tier(job)))
