@@ -10,6 +10,7 @@ from pathlib import Path
 import sqlite3
 import uuid
 
+from .receipt import usage_totals
 from .setup import state_dir
 
 NAME = "review-usage.sqlite3"
@@ -44,8 +45,7 @@ def start(state, request, provider):
             db.execute("INSERT INTO review_attempts VALUES (?,?,?,?,?,?,NULL)", (attempt, *request, provider, now))
     except (OSError, sqlite3.Error):
         log.warning("Review usage admission could not be recorded")
-        return None
-    return attempt
+    return {"id": attempt, "admitted": now}
 
 
 def finish(state, request, provider, attempt, report):
@@ -63,15 +63,18 @@ def finish(state, request, provider, attempt, report):
         severity = row.get("severity")
         findings[severity if severity in SEVERITIES else "unknown"] += 1
     billed = report["receipt"]["usage"]
-    missing_usage = calls is None or (bool(calls) and not billed) or any(
-        row.get("model_invocations") and not row.get("model_usage") for row in passes or ())
+    measured = [usage_totals(row.get("model_usage")) for row in passes or () if row.get("model_invocations")]
+    missing_usage = calls is None or any(
+        not {"input", "output"} <= sample.keys() for sample in measured or ([billed] if calls else []))
     result = json.dumps(dict(calls=calls, estimate=estimated, tokens=billed, severity=findings,
                              cache_hit=report.get("cache_hit", False), missing_usage=missing_usage))
     try:
         with ledger(state) as db:
+            db.execute("INSERT OR IGNORE INTO review_attempts VALUES (?,?,?,?,?,?,NULL)",
+                       (attempt["id"], *request, provider, attempt["admitted"]))
             db.execute("""UPDATE review_attempts SET result=?
                 WHERE attempt=? AND project=? AND number=? AND request=? AND provider=? AND result IS NULL""",
-                       (result, attempt, *request, provider))
+                       (result, attempt["id"], *request, provider))
     except (OSError, sqlite3.Error):
         # A local reporting failure must not block inference or publication.
         log.warning("Review usage result could not be recorded")

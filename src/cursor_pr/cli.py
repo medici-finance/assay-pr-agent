@@ -1175,8 +1175,8 @@ def run_request(args):
         report["comment_request"] = True
     if args.request and (attempt := getattr(args, "usage_attempt", None)):
         report["usage_attempt"] = attempt
-    if args.request and args.post:
-        prepare_publication(args, report, code)
+    # Preserve the raw provider result for replay. Usage settles before publication preparation.
+    prepared = report.copy() if args.request and args.post else None
     backend = report["provider"]
     if backend != "cursor":
         report["model_invocations"] = report["cursor_invocations"]
@@ -1189,6 +1189,8 @@ def run_request(args):
         report["receipt"] = receipt.build(report)
         if args.request and (attempt := report.get("usage_attempt")):
             usage.finish(args.queue.parent, request_row(args), backend, attempt, report)
+    if prepared is not None:
+        prepare_publication(args, prepared, code)
     if args.post:
         try:
             publish(args.change, report["head"], report, project=getattr(args, "forge_project", None),

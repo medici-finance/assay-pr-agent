@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from cursor_pr import usage
+from cursor_pr import cli, usage
 
 
 class ReviewUsageTests(unittest.TestCase):
@@ -23,7 +23,7 @@ class ReviewUsageTests(unittest.TestCase):
             if value is None:
                 self.attempts[request, provider] = usage.start(self.state, request, provider)
             else:
-                usage.finish(self.state, request, provider, self.attempts.get((request, provider), "untracked"), value)
+                usage.finish(self.state, request, provider, self.attempts[request, provider], value)
 
     def report(self):
         return usage.report(self.state, date(2026, 11, 1), date(2026, 11, 5))
@@ -80,10 +80,47 @@ class ReviewUsageTests(unittest.TestCase):
         self.assertEqual(self.report()["repositories"][0]["confirmed_dispositions"], {"fixed": 1, "dismissed": 1})
 
     def test_pre_install_publication_retry_is_not_backdated_to_the_replay_day(self):
-        completed = {"receipt": {"model_calls": 1, "usage": {"input": 88}},
-                     "estimated_input_tokens": 70, "findings": []}
-        self.observe(4, (self.project, 24, 81), "cursor", completed)
+        args = cli.parser().parse_args(["--change", "acme/app#24", "--post", "--queue", str(self.state / "requests.sqlite3"),
+                                        "--request", self.project, "24", "81"])
+        completed = dict(provider="cursor", state="reviewed", head="a"*40, cursor_invocations=1,
+                         cursor_usage={"input_tokens": 88}, estimated_input_tokens=70, max_input_tokens=100,
+                         cache_hit=False, checks=[], findings=[])
+        with patch.object(cli, "execute", return_value=(completed, 0)), \
+             patch.object(cli, "prepare_publication"), patch.object(cli, "publish"), \
+             patch.object(cli.forge_status, "outcome"):
+            cli.run_request(args)
         self.assertEqual(self.report()["repositories"], [])
+
+    def test_accounting_can_finish_after_a_transient_lock_at_admission(self):
+        request = (self.project, 3, 81)
+        with patch.object(usage, "ledger", side_effect=sqlite3.OperationalError("busy")):
+            self.observe(2, request, "cursor")
+        self.observe(3, request, "cursor", {"receipt": {"model_calls": 1, "usage": {"input": 88}},
+                                           "estimated_input_tokens": 70, "findings": []})
+        row = usage.report(self.state, date(2026, 11, 2), date(2026, 11, 3))["repositories"][0]["providers"][0]
+        self.assertEqual((row["model_calls"], row["provider_usage_missing"]), (1, 1))
+
+    def test_completed_execution_is_accounted_even_if_preparing_publication_fails(self):
+        request = (self.project, 3, 81)
+        self.observe(2, request, "codex")
+        args = cli.parser().parse_args(["--change", "acme/app#3", "--post", "--queue", str(self.state / "requests.sqlite3"),
+                                        "--request", self.project, "3", "81"])
+        args.usage_attempt = self.attempts[request, "codex"]
+        raw = dict(provider="codex", state="reviewed", head="a"*40, cursor_invocations=1,
+                   cursor_usage={"input_tokens": 81, "output_tokens": 4}, estimated_input_tokens=70,
+                   max_input_tokens=100, cache_hit=False, checks=[], findings=[])
+
+        def fail_preparation(_, prepared, status):
+            self.assertEqual((prepared["cursor_invocations"], status), (1, 0))
+            self.assertNotIn("model_invocations", prepared)
+            raise cli.ReviewError("busy")
+
+        with patch.object(cli, "execute", return_value=(raw, 0)), \
+             patch.object(cli, "prepare_publication", side_effect=fail_preparation):
+            with self.assertRaisesRegex(cli.ReviewError, "busy"):
+                cli.run_request(args)
+        scope = self.report()["repositories"][0]["providers"][0]
+        self.assertEqual((scope["model_calls"], scope["provider_tokens"]["input"]), (1, 81))
 
     def test_queue_restart_keeps_each_attempt_in_its_own_date_range(self):
         request = (self.project, 3, 81)
