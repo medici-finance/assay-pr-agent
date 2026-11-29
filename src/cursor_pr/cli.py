@@ -1416,10 +1416,15 @@ def finish_request(args, report, code):
             return dict(report, publication="failed", publication_error=str(err) or type(err).__name__), 2
         report["publication"] = "posted-or-already-present"
         if outcome_plan is not None:
+            # Read after the post, so the comment never shows the counts or the accept rate.
+            accepted = {}
             try:
-                report["outcomes"] = outcomes.commit(state_dir(), outcome_plan)
+                report["outcomes"] = outcomes.commit(state_dir(), outcome_plan, accepted=accepted)
             except Exception as err:  # The comment is already posted.
                 print(f"cursor-review: finding ledger update failed: {type(err).__name__}", file=sys.stderr)
+            else:
+                if accepted:
+                    report["dispositions"] = accepted
     # The check says how a review for defects ended, and a visual review is none: posted under the
     # same name it would replace that review's findings, or pass for one that never ran.
     # The answer to /help is no review at all.

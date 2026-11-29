@@ -1,11 +1,14 @@
 import io
 import json
+import os
+import sqlite3
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
-from cursor_pr import cli, outcome_cli, outcomes
+from cursor_pr import cli, outcome_cli, outcomes, usage
 
 
 CHANGE = "https://github.com/acme/app/pull/7"
@@ -20,9 +23,11 @@ class DispositionTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.state = Path(tmp.name)
 
+    def plan(self, head=FIRST, findings=(FINDING,), **options):
+        return dict(outcomes.publication_plan(CHANGE, head, list(findings), SOURCE, {"app.py"}), **options)
+
     def post(self, head=FIRST, findings=(FINDING,)):
-        _, plan = outcomes.prepare(self.state, CHANGE, head, findings, SOURCE, {"app.py"})
-        return outcomes.commit(self.state, plan)
+        return outcomes.commit(self.state, self.plan(head, findings))
 
     def run_cli(self, *args, change=CHANGE):
         stdout = io.StringIO()
@@ -30,39 +35,101 @@ class DispositionTests(unittest.TestCase):
             self.assertEqual(outcome_cli.main(["--state-dir", str(self.state), "--change", change, *args]), 0)
         return json.loads(stdout.getvalue())
 
-    def mark(self, finding, disposition, **options):
+    def refused(self, *args, change=CHANGE):
+        with redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit) as failure:
+            outcome_cli.main(["--state-dir", str(self.state), "--change", change, *args])
+        self.assertEqual(failure.exception.code, 2)
+        return stderr.getvalue()
+
+    def mark(self, finding, disposition, *options, change=CHANGE):
         return self.run_cli("--finding", finding["id"], "--head", finding["head"],
-                            "--disposition", disposition, **options)["outcomes"]
+                            "--disposition", disposition, *options, change=change)["dispositions"]
+
+    def tables(self):
+        with closing(sqlite3.connect(self.state / outcomes.NAME)) as db:
+            return {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
 
     def test_reports_only_confirmed_dispositions_in_the_rate(self):
         other = dict(FINDING, line=4, end_line=4, title="Second")
         pending = dict(FINDING, title="Third")
         self.post(findings=(FINDING, other, pending))
-        listed = {row["title"]: row for row in self.run_cli()["findings"]}
+        report = self.run_cli()
+        self.assertEqual(report["outcomes"], {"open": 3, "repeated": 0})
+        self.assertEqual(report["dispositions"], {"fixed": 0, "dismissed": 0, "pending": 3, "accept_rate": None})
+        listed = {row["title"]: row for row in report["findings"]}
         first, second = listed["First"], listed["Second"]
         self.assertEqual(first["disposition"], "pending")
         self.assertNotIn("source", first)
-        fixed = self.mark(first, "fixed")
-        self.assertEqual((fixed["fixed"], fixed["dismissed"], fixed["open"], fixed["accept_rate"]), (1, 0, 2, 100))
-        both = self.mark(second, "dismissed")
-        self.assertEqual((both["fixed"], both["dismissed"], both["open"], both["accept_rate"]), (1, 1, 1, 50))
-        self.assertIn("Accept rate 50%", " ".join(cli.tracked_summary(both)))
-        self.assertEqual(listed["Third"]["disposition"], "pending")
-        cleared = self.mark(first, "pending")
-        self.assertEqual((cleared["fixed"], cleared["dismissed"], cleared["open"], cleared["accept_rate"]), (0, 1, 2, 0))
+        self.assertEqual(self.mark(first, "fixed"), {"fixed": 1, "dismissed": 0, "pending": 2, "accept_rate": 100.0})
+        self.assertEqual(self.mark(second, "dismissed"), {"fixed": 1, "dismissed": 1, "pending": 1, "accept_rate": 50.0})
+        self.assertEqual(self.mark(first, "pending"), {"fixed": 0, "dismissed": 1, "pending": 2, "accept_rate": 0.0})
+        # The open-finding counts stay the ledger's own; a disposition is not a sighting.
+        self.assertEqual(self.run_cli()["outcomes"], {"open": 3, "repeated": 0})
 
     def test_a_later_repeat_needs_a_fresh_confirmation(self):
         self.post()
         finding, = self.run_cli()["findings"]
-        self.assertEqual(self.mark(finding, "fixed")["accept_rate"], 100)
-        next_report = self.post(NEXT)
-        self.assertEqual((next_report["repeated"], next_report["open"], next_report["accept_rate"]), (1, 1, None))
-        current, = self.run_cli()["findings"]
-        self.assertEqual((current["id"], current["head"], current["disposition"]), (finding["id"], NEXT, "pending"))
-        with redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit):
+        self.assertEqual(self.mark(finding, "fixed")["accept_rate"], 100.0)
+        self.assertEqual(self.post(NEXT), {"open": 1, "repeated": 1})
+        report = self.run_cli()
+        current, = report["findings"]
+        self.assertEqual((current["head"], current["thread"], current["disposition"]), (NEXT, finding["thread"], "pending"))
+        self.assertNotEqual(current["id"], finding["id"])
+        self.assertIsNone(report["dispositions"]["accept_rate"])
+        self.assertIn("later review repeated", self.refused("--finding", finding["id"], "--head", FIRST,
+                                                             "--disposition", "dismissed"))
+        self.assertEqual(self.mark(current, "dismissed")["accept_rate"], 0.0)
+
+    def test_a_confirmation_stays_with_its_sighting_when_thread_ids_are_derived_again(self):
+        first = self.plan(FIRST)
+        later = self.plan(NEXT, seen=first["seen"] + 1)
+        outcomes.commit(self.state, later)
+        confirmed, = self.run_cli()["findings"]
+        self.assertEqual(confirmed["thread"], confirmed["id"])
+        self.mark(confirmed, "fixed")
+        # The earlier head's review arrives late. It is placed first, so the later sighting stays
+        # open but now carries the earlier sighting's thread id.
+        self.assertEqual(outcomes.commit(self.state, first), {"open": 1, "repeated": 1})
+        report = self.run_cli()
+        current, = report["findings"]
+        self.assertEqual((current["id"], current["disposition"]), (confirmed["id"], "fixed"))
+        self.assertNotEqual(current["thread"], confirmed["thread"])
+        self.assertEqual(report["dispositions"]["accept_rate"], 100.0)
+
+    def test_a_late_review_of_a_later_head_drops_the_confirmation_of_the_superseded_sighting(self):
+        first = self.plan(FIRST)
+        later = self.plan(NEXT, seen=first["seen"] + 1)
+        outcomes.commit(self.state, first)
+        finding, = self.run_cli()["findings"]
+        self.mark(finding, "fixed")
+        outcomes.commit(self.state, later)
+        report = self.run_cli()
+        self.assertEqual([row["disposition"] for row in report["findings"]], ["pending"])
+        self.assertIsNone(report["dispositions"]["accept_rate"])
+
+    def test_who_and_when_are_recorded_with_each_disposition(self):
+        self.post()
+        finding, = self.run_cli()["findings"]
+        with patch.object(outcome_cli.time, "time", return_value=1_700_000_000.5):
+            self.mark(finding, "fixed", "--by", "alice")
+        listed, = self.run_cli()["findings"]
+        self.assertEqual((listed["disposition"], listed["recorded_by"], listed["recorded_at"]),
+                         ("fixed", "alice", "2023-11-14T22:13:20.500000+00:00"))
+        with patch.object(outcome_cli.getpass, "getuser", return_value="operator"):
+            self.mark(finding, "pending")
+        listed, = self.run_cli()["findings"]
+        self.assertEqual((listed["disposition"], listed["recorded_by"]), ("pending", "operator"))
+        with closing(sqlite3.connect(self.state / outcomes.NAME)) as db:
+            history = db.execute("SELECT disposition, recorded_by FROM finding_dispositions ORDER BY rowid").fetchall()
+        self.assertEqual(history, [("fixed", "alice"), ("pending", "operator")])
+
+    def test_an_account_name_that_cannot_be_read_falls_back_to_the_uid(self):
+        self.post()
+        finding, = self.run_cli()["findings"]
+        with patch.object(outcome_cli.getpass, "getuser", side_effect=OSError("no account")):
             self.mark(finding, "fixed")
-        self.assertIn("different head", stderr.getvalue())
-        self.assertEqual(self.mark(current, "dismissed")["accept_rate"], 0)
+        listed, = self.run_cli()["findings"]
+        self.assertEqual(listed["recorded_by"], f"uid {os.getuid()}")
 
     def test_listing_identifies_findings_at_the_same_start(self):
         self.post(findings=(FINDING, dict(FINDING, end_line=3), dict(FINDING, message="Another problem")))
@@ -71,70 +138,119 @@ class DispositionTests(unittest.TestCase):
                          {(2, 2, "Why it matters"), (2, 3, "Why it matters"), (2, 2, "Another problem")})
         self.assertEqual(len({row["id"] for row in listed}), 3)
 
-    def test_nearly_unanimous_dispositions_are_not_displayed_as_unanimous(self):
-        self.post(findings=tuple(dict(FINDING, title=f"Finding {index}") for index in range(200)))
-        with outcomes.ledger(self.state, persist=True) as db:
-            db.execute("""INSERT INTO finding_dispositions
-                SELECT project, number, thread, head, CASE rowid WHEN 1 THEN 'dismissed' ELSE 'fixed' END
-                FROM findings""")
-        summary = self.run_cli()["outcomes"]
-        self.assertEqual((summary["fixed"], summary["dismissed"], summary["accept_rate"]), (199, 1, 99.5))
-        self.assertIn("Accept rate 99.5%", " ".join(cli.tracked_summary(summary)))
-
-    def test_display_does_not_round_very_small_or_large_non_unanimous_rates_to_endpoints(self):
-        for rate, expected in ((0.001, "<0.01%"), (99.999, ">99.99%")):
-            with self.subTest(rate=rate):
-                counts = dict(open=0, repeated=0, fixed=1, dismissed=1, accept_rate=rate)
-                self.assertIn(f"Accept rate {expected}", " ".join(cli.tracked_summary(counts)))
-
-    def test_confirmations_are_scoped_to_the_change(self):
+    def test_a_sighting_recorded_without_its_message_lists_a_null_message(self):
         self.post()
-        finding, = self.run_cli()["findings"]
-        with redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit):
-            self.mark(finding, "fixed", change=CHANGE + "0")
-        self.assertIn("Unknown finding", stderr.getvalue())
-        self.assertIsNone(self.run_cli()["outcomes"]["accept_rate"])
-
-    def test_listing_an_empty_gitlab_change_does_not_create_a_database(self):
-        report = self.run_cli(change="https://gitlab.example/team/subgroup/app/-/merge_requests/19")
-        self.assertEqual(report["findings"], [])
-        self.assertIsNone(report["outcomes"]["accept_rate"])
-        self.assertFalse((self.state / outcomes.NAME).exists())
-
-    def test_confirmation_requires_a_valid_id_and_head(self):
-        with redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit):
-            self.run_cli("--disposition", "fixed")
-        self.assertIn("requires a finding ID", stderr.getvalue())
-        self.assertFalse((self.state / outcomes.NAME).exists())
-
-    def test_an_explicitly_empty_finding_or_head_without_a_disposition_is_rejected(self):
-        for flag in ("--finding", "--head"):
-            with self.subTest(flag=flag), redirect_stderr(io.StringIO()) as stderr, \
-                    self.assertRaises(SystemExit) as failure:
-                self.run_cli(flag, "")
-            self.assertEqual(failure.exception.code, 2)
-            self.assertIn("used with --disposition", stderr.getvalue())
-
-    def test_a_same_head_review_backfills_the_message_of_an_older_sighting(self):
-        first, second = FINDING, dict(FINDING, message="Another problem")
-        self.post(findings=(first, second))
-        with outcomes.ledger(self.state, persist=True) as db:
+        with closing(sqlite3.connect(self.state / outcomes.NAME)) as db, db:
             for rowid, raw in db.execute("SELECT rowid, cited FROM findings").fetchall():
                 cited = json.loads(raw)
                 del cited["message"]
                 db.execute("UPDATE findings SET cited=? WHERE rowid=?", (json.dumps(cited), rowid))
-        self.assertEqual({row["message"] for row in self.run_cli()["findings"]}, {None})
-        ids = {row["id"] for row in self.run_cli()["findings"]}
-        self.post(findings=(first, second))
-        listed = self.run_cli()["findings"]
-        self.assertEqual({row["message"] for row in listed}, {"Why it matters", "Another problem"})
-        self.assertEqual({row["id"] for row in listed}, ids)
+        listed, = self.run_cli()["findings"]
+        self.assertEqual((listed["title"], listed["message"]), ("First", None))
+
+    def test_listing_does_not_add_the_disposition_table(self):
+        self.post()
+        self.run_cli()
+        self.assertNotIn("finding_dispositions", self.tables())
+
+    def test_a_ledger_with_dispositions_is_still_read_by_the_usage_report(self):
+        self.post()
+        finding, = self.run_cli()["findings"]
+        self.mark(finding, "fixed")
+        self.assertIn("finding_dispositions", self.tables())
+        self.assertEqual(usage.outcome_counts(self.state, [outcomes.scope(CHANGE)]), {"open": 1, "repeated": 0})
+        self.assertEqual(self.post(NEXT), {"open": 1, "repeated": 1})
+
+    def test_confirmations_are_scoped_to_the_change(self):
+        self.post()
+        finding, = self.run_cli()["findings"]
+        self.assertIn("Unknown finding", self.refused("--finding", finding["id"], "--head", finding["head"],
+                                                      "--disposition", "fixed", change=CHANGE + "0"))
+        self.assertIsNone(self.run_cli()["dispositions"]["accept_rate"])
+
+    def test_a_confirmation_names_the_head_of_its_sighting(self):
+        self.post()
+        finding, = self.run_cli()["findings"]
+        self.assertIn("different head", self.refused("--finding", finding["id"], "--head", NEXT,
+                                                     "--disposition", "fixed"))
+
+    def test_listing_an_empty_gitlab_change_does_not_create_a_database(self):
+        report = self.run_cli(change="https://gitlab.example/team/subgroup/app/-/merge_requests/19")
+        self.assertEqual(report["findings"], [])
+        self.assertIsNone(report["dispositions"]["accept_rate"])
+        self.assertFalse((self.state / outcomes.NAME).exists())
+
+    def test_a_confirmation_without_a_ledger_does_not_create_one(self):
+        self.assertIn("Unknown finding", self.refused("--finding", "0" * 24, "--head", FIRST, "--disposition", "fixed"))
+        self.assertFalse((self.state / outcomes.NAME).exists())
+
+    def test_confirmation_requires_a_valid_id_and_head(self):
+        for args in (("--disposition", "fixed"), ("--finding", "0" * 24, "--disposition", "fixed"),
+                     ("--finding", "xyz", "--head", FIRST, "--disposition", "fixed"),
+                     ("--finding", "0" * 24, "--head", "main", "--disposition", "fixed")):
+            with self.subTest(args=args):
+                self.assertIn("requires a finding ID", self.refused(*args))
+        self.assertFalse((self.state / outcomes.NAME).exists())
+
+    def test_an_explicitly_empty_flag_without_a_disposition_is_rejected(self):
+        for flag in ("--finding", "--head", "--by"):
+            with self.subTest(flag=flag):
+                self.assertIn("used with --disposition", self.refused(flag, ""))
+
+    def test_an_empty_or_oversized_name_is_rejected(self):
+        for name in ("", " ", "x" * 201, "a\nb"):
+            with self.subTest(name=name):
+                self.assertIn("--by", self.refused("--finding", "0" * 24, "--head", FIRST,
+                                                   "--disposition", "fixed", "--by", name))
 
     def test_change_numbers_must_fit_the_ledger_integer_type(self):
-        with redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit) as failure:
-            self.run_cli(change="https://github.com/acme/app/pull/9223372036854775808")
-        self.assertEqual(failure.exception.code, 2)
-        self.assertIn("canonical GitHub pull request or GitLab merge request URL", stderr.getvalue())
+        self.assertIn("canonical GitHub pull request or GitLab merge request URL",
+                      self.refused(change="https://github.com/acme/app/pull/9223372036854775808"))
+
+    def test_an_unsupported_ledger_is_refused_without_being_changed(self):
+        with closing(sqlite3.connect(self.state / outcomes.NAME)) as db:
+            db.execute("CREATE TABLE findings (thread TEXT)")
+            db.execute("PRAGMA user_version=2")
+        self.assertIn("unsupported build", self.refused())
+        self.assertEqual(self.tables(), {"findings"})
+
+
+class ReviewReportTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state = Path(tmp.name).resolve()
+        environment = patch.dict(os.environ, {"REVIEW_STATE_DIR": str(self.state)})
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def run_review(self, head):
+        plan = outcomes.publication_plan(CHANGE, head, [FINDING], SOURCE, {"app.py"})
+        report = {"provider": "cursor", "source": CHANGE, "state": "reviewed", "head": head,
+                  "cursor_invocations": 1, "cursor_usage": None, "_outcome_plan": plan}
+        args = cli.parser().parse_args(["--change", "acme/app#7", "--post"])
+        published = []
+        with patch.object(cli, "execute", return_value=(report, 0)), \
+             patch.object(cli.receipt, "build", return_value={}), \
+             patch.object(cli, "publish", side_effect=lambda *args, **kwargs: published.append(dict(args[2]))):
+            posted, code = cli.run_request(args)
+        self.assertEqual(code, 0)
+        return posted, published[0]
+
+    def test_the_json_report_shows_the_accept_rate_after_the_ledger_commit(self):
+        first, _ = self.run_review(FIRST)
+        self.assertEqual(first["outcomes"], {"open": 1, "repeated": 0})
+        self.assertEqual(first["dispositions"], {"fixed": 0, "dismissed": 0, "pending": 1, "accept_rate": None})
+        with redirect_stdout(io.StringIO()) as stdout:
+            outcome_cli.main(["--state-dir", str(self.state), "--change", CHANGE])
+        finding, = json.loads(stdout.getvalue())["findings"]
+        with redirect_stdout(io.StringIO()):
+            outcome_cli.main(["--state-dir", str(self.state), "--change", CHANGE, "--finding", finding["id"],
+                              "--head", FIRST, "--disposition", "fixed"])
+        again, posted = self.run_review(FIRST)
+        self.assertEqual(again["dispositions"]["accept_rate"], 100.0)
+        # The comment is posted before the ledger is read, so it never carries the rate.
+        self.assertNotIn("dispositions", posted)
 
 
 if __name__ == "__main__":
