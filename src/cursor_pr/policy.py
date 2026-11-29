@@ -22,7 +22,8 @@ DEFAULTS = (
     ".shellcheckrc", ".eslintrc*", ".semgrepignore", "osv-scanner.toml",
     ".hadolint.yaml", ".hadolint.yml", "zizmor.yml", "zizmor.yaml", "actionlint.yaml", "actionlint.yml",
     "pytest.ini", "eslint.config.*", ".semgrep.yml", ".semgrep.yaml", ".semgrep/**", ".github/actions/**",
-    ".cursor/rules/**", ".cursorrules", "GEMINI.md", ".github/copilot-instructions.md", ".eslintignore",
+    "**/.cursor/rules/**", ".cursorrules", "GEMINI.md", ".gemini/**", ".github/copilot-instructions.md",
+    ".github/instructions/**", ".eslintignore",
 )
 
 

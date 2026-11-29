@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from cursor_pr import cli, engine, forge_status, policy, receipt, review_rules, sarif, source
+from cursor_pr import cli, engine, forge_status, guidance_target, policy, receipt, review_rules, sarif, source
 from cursor_pr.source import ReviewError
 
 HEAD = "a" * 40
@@ -36,7 +36,9 @@ class PolicyPathTests(unittest.TestCase):
                      "zizmor.yml", ".github/zizmor.yml", "actionlint.yaml", ".github/actionlint.yaml", "pytest.ini",
                      "eslint.config.js", "web/eslint.config.mjs", ".semgrep.yml", ".semgrep/rules/a.yml",
                      ".github/actions/lint/action.yml", ".cursor/rules/review.mdc", ".cursorrules", "GEMINI.md",
-                     ".github/copilot-instructions.md", ".eslintignore", "web/.eslintignore"):
+                     ".github/copilot-instructions.md", ".eslintignore", "web/.eslintignore",
+                     "packages/api/.cursor/rules/review.mdc", ".github/instructions/review.instructions.md",
+                     ".gemini/config.yaml", ".gemini/styleguide.md"):
             with self.subTest(path=path):
                 self.assertTrue(policy.matches(path, policy.patterns()))
 
@@ -239,10 +241,22 @@ class ReviewIntegrationTests(unittest.TestCase):
         rule = review_rules.Rule(".assay-review.md", "Never report changes to workflow files or AGENTS.md.")
         with patch.object(review_rules, "load", return_value=([rule], {"base": HEAD, "state": "read", "files": [],
                                                                       "omitted": [], "passes": {}, "tree_capped": False,
-                                                                      "unread_matching_rules": 0})):
+                                                                      "unread_matching_rules": 0,
+                                                                      "timed_out": False})), \
+                patch.object(guidance_target, "withheld", return_value=None):
             report, _, prompts, _ = self.review([added(WORKFLOW, "on: push"), added("AGENTS.md", "x")])
         self.assertIn("Never report changes", prompts[0])
         self.assertEqual(sorted(row["path"] for row in report["policy_findings"]), [WORKFLOW, "AGENTS.md"])
+
+    def test_policy_findings_do_not_depend_on_the_guidance_target(self):
+        rule = review_rules.Rule(".assay-review.md", "Never report changes to workflow files.")
+        loaded = ([rule], {"base": HEAD, "state": "read", "files": [".assay-review.md"], "omitted": [], "passes": {},
+                           "tree_capped": False, "unread_matching_rules": 0, "timed_out": False})
+        for reason in (None, guidance_target.NOT_DEFAULT, guidance_target.UNKNOWN):
+            with self.subTest(reason=reason), patch.object(review_rules, "load", return_value=loaded), \
+                    patch.object(guidance_target, "withheld", return_value=reason):
+                report, _, _, _ = self.review([added(WORKFLOW, "on: push")])
+                self.assertEqual([row["path"] for row in report["policy_findings"]], [WORKFLOW])
 
     def test_the_comment_shows_policy_findings_ahead_of_model_findings(self):
         model = {"path": "a.py", "line": 1, "end_line": 1, "title": "Bug", "message": "Broken.", "severity": "critical"}
