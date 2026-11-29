@@ -167,37 +167,39 @@ class LayaManifestTests(unittest.TestCase):
             bin_dir = Path(tmp, "bin")
             bin_dir.mkdir()
             log = Path(tmp, "calls")
-            for tool in ("kustomize", "kubectl"):
-                stub = bin_dir / tool
-                stub.write_text('#!/bin/sh\necho "%s $*" >> %s\n' % (tool, log))
-                stub.chmod(0o755)
+            stub = bin_dir / "kubectl"
+            stub.write_text('#!/bin/sh\necho "kubectl $*" >> %s\n' % log)
+            stub.chmod(0o755)
             subprocess.run(["sh", "-ec", script], cwd=tmp, check=True,
                            env={"PATH": "%s:/usr/bin:/bin" % bin_dir})
             image = "ghcr.io/medici-finance/assay-pr-agent-laya:sha-" + target
             deployment = Path(tmp, "k8s", "laya", "deployment.yaml").read_text()
             self.assertIn(image, deployment)
             self.assertNotIn(pinned, deployment)
+            moved = yaml.safe_load(Path(tmp, "k8s", "laya", "kustomization.yaml").read_text())
+            self.assertEqual(moved["images"][0]["newTag"], "sha-" + target)
             calls = log.read_text().splitlines()
-        self.assertEqual(calls, ["kustomize edit set image " + image, "kubectl apply -k ."])
+        self.assertEqual(calls, ["kubectl apply -k ."])
 
-    def test_the_readme_rollout_stops_when_deployment_yaml_does_not_change(self):
-        # If the sed pattern ever stops matching, the block must fail rather than apply with
-        # deployment.yaml left on the old build.
+    def test_the_readme_rollout_stops_when_a_file_does_not_change(self):
+        # If either substitution ever stops matching, the block must not apply: kubectl apply -k
+        # would roll out whatever tag kustomization.yaml still holds. Pasted into an interactive
+        # shell there is no set -e, so the guard has to stand on its own (run with plain sh).
         readme = (LAYA.parent / "README.md").read_text()
         script = textwrap.dedent(re.search(r"```sh\n(  cd k8s/laya\n.*?)  ```", readme, re.S).group(1))
-        with tempfile.TemporaryDirectory() as tmp:
-            shutil.copytree(LAYA, Path(tmp, "k8s", "laya"))
-            deployment = Path(tmp, "k8s", "laya", "deployment.yaml")
-            deployment.write_text(re.sub(r"assay-pr-agent-laya:sha-[0-9a-f]+", "assay-pr-agent-laya:main",
-                                         deployment.read_text()))
-            bin_dir = Path(tmp, "bin")
-            bin_dir.mkdir()
-            for tool in ("kustomize", "kubectl"):
-                (bin_dir / tool).write_text("#!/bin/sh\nexit 0\n")
-                (bin_dir / tool).chmod(0o755)
-            result = subprocess.run(["sh", "-ec", script], cwd=tmp, capture_output=True,
-                                    env={"PATH": "%s:/usr/bin:/bin" % bin_dir})
-        self.assertNotEqual(result.returncode, 0)
+        for name in ("deployment.yaml", "kustomization.yaml"):
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                shutil.copytree(LAYA, Path(tmp, "k8s", "laya"))
+                target = Path(tmp, "k8s", "laya", name)
+                target.write_text(re.sub(r"sha-[0-9a-f]{40}", "main", target.read_text()))
+                bin_dir = Path(tmp, "bin")
+                bin_dir.mkdir()
+                log = Path(tmp, "calls")
+                (bin_dir / "kubectl").write_text('#!/bin/sh\necho "kubectl $*" >> %s\n' % log)
+                (bin_dir / "kubectl").chmod(0o755)
+                subprocess.run(["sh", "-c", script], cwd=tmp, capture_output=True,
+                               env={"PATH": "%s:/usr/bin:/bin" % bin_dir})
+                self.assertFalse(log.exists(), "kubectl apply ran with %s unchanged" % name)
 
     def test_pods_land_on_amd64_nodes_only(self):
         # The image is published for linux/amd64 only.

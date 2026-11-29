@@ -132,13 +132,14 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
   ```sh
   cd k8s/laya
   COMMIT=8b707b896fc7076b7a67dab6454f27906b0d386d   # the full sha of the build to run
-  # Set newTag in kustomization.yaml (kustomize edit needs the standalone
-  # kustomize binary; editing the line by hand works too) and the same tag in
-  # deployment.yaml, so a plain kubectl apply -f deployment.yaml stays in step:
-  kustomize edit set image "ghcr.io/medici-finance/assay-pr-agent-laya:sha-$COMMIT"
+  # The same tag in kustomization.yaml (what apply -k deploys) and deployment.yaml
+  # (for a plain kubectl apply -f):
+  sed -i.bak "s|newTag: sha-[0-9a-f]*|newTag: sha-$COMMIT|" kustomization.yaml && rm kustomization.yaml.bak
   sed -i.bak "s|assay-pr-agent-laya:sha-[0-9a-f]*|assay-pr-agent-laya:sha-$COMMIT|" deployment.yaml && rm deployment.yaml.bak
-  # Apply only if deployment.yaml now names the build (sed exits 0 even when it matched nothing):
-  grep -q "assay-pr-agent-laya:sha-$COMMIT" deployment.yaml && kubectl apply -k .
+  # Apply only if both files now name the build (sed exits 0 even when it matched nothing):
+  grep -q "newTag: sha-$COMMIT" kustomization.yaml &&
+    grep -q "assay-pr-agent-laya:sha-$COMMIT" deployment.yaml &&
+    kubectl apply -k .
   ```
 - No authentication. The `laya` NetworkPolicy admits only pods of the
   `pr-agent` namespace, on port 8080, and denies all egress, DNS included.
@@ -188,8 +189,8 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
   shipped placeholder (`SET-LAYA-CLUSTERIP/32`) is not an address, so
   enabling the component without filling it in fails at apply time. The base
   pins no address, so it applies on any Service range and over an existing
-  install. If the Service is ever deleted and recreated, its ClusterIP
-  changes: repeat the lookup and update the file.
+  install. A recreated Service gets a new ClusterIP; follow the steps below
+  before you delete or recreate it.
   A client in another namespace (for example
   `pr-agent-isolated`) needs a `namespaceSelector` entry in the `laya` ingress
   rule and an egress rule of its own.
