@@ -188,7 +188,7 @@ Progress and terminal reasons survive in JSON files beside the private queue. A 
 
 An optional GitHub App webhook integration can send signed `check_run.rerequested` deliveries to `cursor-review-rerun`. Run it with the same persistent state and configured project roster as the poller. The webhook receiver forwards the original request bytes to stdin, the `X-GitHub-Event` value to `--event`, and the `X-Hub-Signature-256` value to `--signature`. Pass the App webhook secret using `--secret-file`. The adapter opens no network listener.
 
-A rerun requires the configured App and installation, this reviewer's check name and exact change URL, and a sender in the project's numeric requester list. The queue deduplicates reruns of one check. If a rerun ends before posting a replacement check, use `/review` for a fresh request. The reviewer checks the pinned head before inference and publishes its disposition using the existing check integration. GitLab, GitHub installations without verified App delivery, and checks that no longer match an open review can request a fresh review with `/review`.
+A rerun requires the configured App and installation, this reviewer's check name and exact change URL, and a sender in the project's numeric requester list. The queue deduplicates reruns of one check. If a rerun ends before posting a replacement check, use `/review` for a fresh request. The reviewer checks the stable GitHub repository ID and pinned head before inference and publishes its disposition using the existing check integration. GitLab, GitHub installations without verified App delivery, and checks that no longer match an open review can request a fresh review with `/review`.
 
 ### Diagnose dropped findings
 

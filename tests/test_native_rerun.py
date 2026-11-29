@@ -27,7 +27,7 @@ class NativeRerunTests(unittest.TestCase):
         self.jobs = Jobs(self.state)
 
     def payload(self):
-        return dict(action="rerequested", repository={"full_name": self.project.slug}, installation={"id": 17},
+        return dict(action="rerequested", repository={"full_name": self.project.slug, "id": 43}, installation={"id": 17},
                     sender={"id": 42, "type": "User", "login": "writer"},
                     check_run=dict(id=82, name=native_rerun.CHECK_NAME, head_sha=self.head,
                                    details_url=self.project.change_url(3), app={"id": 16}))
@@ -82,7 +82,8 @@ class NativeRerunTests(unittest.TestCase):
 
         runner = Mock()
         with patch.dict(os.environ, {native_rerun.APP_ID: "016", native_rerun.INSTALL_ID: " 17 "}), \
-             patch("cursor_pr.poll.poll_project"), patch("cursor_pr.poll.supervised", return_value=outcome) as child:
+             patch("cursor_pr.poll.poll_project"), patch.object(native_rerun, "current_repository_id", return_value=43), \
+             patch("cursor_pr.poll.supervised", return_value=outcome) as child:
             self.assertTrue(native_rerun.still_authorized(self.jobs.path, self.project, self.job))
             cycle(self.projects, self.state, self.jobs, since, runner=runner, ack=ack)
         runner.assert_not_called()
@@ -106,3 +107,9 @@ class NativeRerunTests(unittest.TestCase):
         self.jobs.finish(self.job, "failed")
         self.assertIn("use /review", native_rerun.enqueue(self.state, item))
         self.assertIsNone(self.jobs.next())
+
+    def test_replacement_repository_cannot_dispatch_the_original_signed_request(self):
+        self.assertEqual(native_rerun.enqueue(self.state, self.request()), "queued")
+        with patch.dict(os.environ, {native_rerun.APP_ID: "16", native_rerun.INSTALL_ID: "17"}), \
+             patch.object(native_rerun, "current_repository_id", return_value=44):
+            self.assertFalse(native_rerun.still_authorized(self.jobs.path, self.project, self.job))

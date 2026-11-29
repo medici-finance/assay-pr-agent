@@ -10,11 +10,13 @@ import re
 import sqlite3
 import sys
 
+import httpx
+
 from .config import load_config
 from .credentials import APP_ID, INSTALL_ID
 from .forge_status import NAME as CHECK_NAME
 from .setup import apply_saved_setup, state_dir
-from .source import valid_sha
+from .source import ReviewError, reviewer_token, valid_sha
 
 MAX_DELIVERY_BYTES = 2 * 1024 * 1024
 
@@ -39,6 +41,7 @@ def request(payload, projects, app, installation):
         raise ValueError("GitHub check rerun does not match this installation")
     try:
         repository = payload["repository"]["full_name"]
+        repository_id = payload["repository"]["id"]
         matches = [project for project in projects.values()
                    if project.provider == "github" and project.url.casefold() == "https://github.com/" + repository.casefold()]
         if len(matches) != 1:
@@ -53,7 +56,7 @@ def request(payload, projects, app, installation):
         configured_app, configured_installation = run["app"]["id"], payload["installation"]["id"]
     except (KeyError, TypeError):
         raise ValueError("GitHub check rerun does not identify a configured review") from None
-    if (project.provider != "github" or project.slug.casefold() != repository.casefold()
+    if (project.provider != "github" or project.slug.casefold() != repository.casefold() or not positive(repository_id)
             or not positive(configured_app) or configured_app != app
             or not positive(configured_installation) or configured_installation != installation
             or run.get("name") != CHECK_NAME or not positive(check) or not valid_sha(head)
@@ -64,23 +67,24 @@ def request(payload, projects, app, installation):
     number = details[len(prefix):] if isinstance(details, str) and details.casefold().startswith(prefix.casefold()) else ""
     if not re.fullmatch(r"[1-9][0-9]{0,18}", number) or not positive(int(number)):
         raise ValueError("GitHub check rerun lacks an exact configured pull request address")
-    return project.key, int(number), check, actor, head, app, installation
+    return project.key, int(number), check, actor, head, app, installation, repository_id
 
 
 def enqueue(state, item):
     """One signed rerun per check, using the poller's own head-bound request row."""
-    project, number, check, actor, head, app, installation = item
+    project, number, check, actor, head, app, installation, repository_id = item
     queue = (state / "requests.sqlite3").resolve().as_uri() + "?mode=rw"
     with closing(sqlite3.connect(queue, uri=True)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         db.execute("""CREATE TABLE IF NOT EXISTS native_reruns (
             project TEXT NOT NULL, number INTEGER NOT NULL, comment INTEGER NOT NULL, actor INTEGER NOT NULL,
-            app INTEGER NOT NULL, installation INTEGER NOT NULL, PRIMARY KEY(project, number, comment))""")
+            app INTEGER NOT NULL, installation INTEGER NOT NULL, repository INTEGER NOT NULL, PRIMARY KEY(project, number, comment))""")
         comment = -check  # An internal identity. Forge comment IDs are always positive.
         inserted = db.execute("""INSERT OR IGNORE INTO requests (project, number, comment, status, head)
             VALUES (?,?,?,'queued',?)""", (project, number, comment, head))
         if inserted.rowcount:
-            db.execute("INSERT INTO native_reruns VALUES (?,?,?,?,?,?)", (project, number, comment, actor, app, installation))
+            db.execute("INSERT INTO native_reruns VALUES (?,?,?,?,?,?,?)",
+                       (project, number, comment, actor, app, installation, repository_id))
             return "queued"
         row = db.execute("SELECT status FROM requests WHERE project=? AND number=? AND comment=?",
                          (project, number, comment)).fetchone()
@@ -93,12 +97,29 @@ def still_authorized(database, project, job):
     if project.provider != "github":
         return False
     with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
-        row = db.execute("SELECT actor,app,installation FROM native_reruns WHERE project=? AND number=? AND comment=?",
+        row = db.execute("SELECT actor,app,installation,repository FROM native_reruns WHERE project=? AND number=? AND comment=?",
                          job).fetchone()
     try:
-        return row is not None and row[0] in project.requesters and row[1:] == configured_scope()
+        return (row is not None and row[0] in project.requesters and row[1:3] == configured_scope()
+                and row[3] == current_repository_id(project))
     except (KeyError, ValueError):
         return False
+
+
+def current_repository_id(project):
+    """Keep a queued delivery bound to the original repository even if its name is reused."""
+    if project.url.casefold() != ("https://github.com/" + project.slug).casefold():
+        return None
+    try:
+        token = reviewer_token("github", project.slug, project.checkout)
+        response = httpx.get("https://api.github.com/repos/" + project.slug,
+                             headers={"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json"},
+                             follow_redirects=False, timeout=5)
+        response.raise_for_status()
+        key = response.json()["id"]
+        return key if positive(key) else None
+    except (ReviewError, httpx.HTTPError, OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 def configured_scope():
