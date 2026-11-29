@@ -7,9 +7,11 @@
 # widen this to the Service range: that opens port 8080 on every Service in it.
 # This policy outlives the address: a deleted Service's ClusterIP can go to
 # another Service, which this rule would then admit, and applying k8s/laya with
-# the component disabled does not remove it. Delete it before deleting or
-# recreating the laya Service and before disabling the component:
+# the component disabled does not remove it. Before deleting or recreating the
+# laya Service, or to turn the component off: comment the components entry out,
+# put the placeholder back here, then
 #   kubectl -n pr-agent delete networkpolicy -l app.kubernetes.io/component=laya-pre-dnat-egress
+# The address belongs to one cluster: look it up again in any other.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

@@ -137,7 +137,8 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
   # deployment.yaml, so a plain kubectl apply -f deployment.yaml stays in step:
   kustomize edit set image "ghcr.io/medici-finance/assay-pr-agent-laya:sha-$COMMIT"
   sed -i.bak "s|assay-pr-agent-laya:sha-[0-9a-f]*|assay-pr-agent-laya:sha-$COMMIT|" deployment.yaml && rm deployment.yaml.bak
-  kubectl apply -k .
+  # Apply only if deployment.yaml now names the build (sed exits 0 even when it matched nothing):
+  grep -q "assay-pr-agent-laya:sha-$COMMIT" deployment.yaml && kubectl apply -k .
   ```
 - No authentication. The `laya` NetworkPolicy admits only pods of the
   `pr-agent` namespace, on port 8080, and denies all egress, DNS included.
@@ -166,14 +167,24 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
   The policy outlives the address it names. A deleted Service's ClusterIP can
   be handed to another Service, which this rule would then admit on 8080. A
   later `kubectl apply -k` with the component turned off does not remove the
-  policy either. So delete it first, before you delete or recreate the `laya`
-  Service and before you disable the component:
+  policy either. Before you delete or recreate the `laya` Service, or to turn
+  the component off:
 
-  ```sh
-  kubectl -n pr-agent delete networkpolicy -l app.kubernetes.io/component=laya-pre-dnat-egress
-  ```
+  1. Comment the `components:` entry out again in `k8s/laya/kustomization.yaml`
+     and put the placeholder back in the component's `network.yaml`, so no
+     later apply recreates the rule with the old address.
+  2. Delete the policy:
 
-  Then look up the new address and enable the component again. The
+     ```sh
+     kubectl -n pr-agent delete networkpolicy -l app.kubernetes.io/component=laya-pre-dnat-egress
+     ```
+
+  3. To use it again, recreate the Service and repeat the two passes above.
+
+  The address belongs to one cluster. Do not carry a filled-in `network.yaml`
+  to another cluster, or to a rebuilt one; look the address up there. The
+  `laya` Service is single-stack (the default). If you make it dual-stack, add
+  one `ipBlock` per address in `.spec.clusterIPs`. The
   shipped placeholder (`SET-LAYA-CLUSTERIP/32`) is not an address, so
   enabling the component without filling it in fails at apply time. The base
   pins no address, so it applies on any Service range and over an existing

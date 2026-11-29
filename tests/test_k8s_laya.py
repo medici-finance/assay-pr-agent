@@ -157,6 +157,11 @@ class LayaManifestTests(unittest.TestCase):
         commit = re.search(r"^COMMIT=([0-9a-f]{40})\b", script, re.M)
         self.assertIsNotNone(commit, "the block defines COMMIT=<40-hex sha> once")
         self.assertEqual(script.count("COMMIT="), 1)
+        # Roll to a sha other than the pinned one, so an unchanged deployment.yaml cannot pass.
+        pinned = yaml.safe_load((LAYA / "kustomization.yaml").read_text())["images"][0]["newTag"]
+        target = "0123456789abcdef0123456789abcdef01234567"
+        self.assertNotEqual("sha-" + target, pinned)
+        script = script.replace(commit.group(1), target)
         with tempfile.TemporaryDirectory() as tmp:
             shutil.copytree(LAYA, Path(tmp, "k8s", "laya"))
             bin_dir = Path(tmp, "bin")
@@ -168,10 +173,31 @@ class LayaManifestTests(unittest.TestCase):
                 stub.chmod(0o755)
             subprocess.run(["sh", "-ec", script], cwd=tmp, check=True,
                            env={"PATH": "%s:/usr/bin:/bin" % bin_dir})
-            image = "ghcr.io/medici-finance/assay-pr-agent-laya:sha-" + commit.group(1)
-            self.assertIn(image, Path(tmp, "k8s", "laya", "deployment.yaml").read_text())
+            image = "ghcr.io/medici-finance/assay-pr-agent-laya:sha-" + target
+            deployment = Path(tmp, "k8s", "laya", "deployment.yaml").read_text()
+            self.assertIn(image, deployment)
+            self.assertNotIn(pinned, deployment)
             calls = log.read_text().splitlines()
         self.assertEqual(calls, ["kustomize edit set image " + image, "kubectl apply -k ."])
+
+    def test_the_readme_rollout_stops_when_deployment_yaml_does_not_change(self):
+        # If the sed pattern ever stops matching, the block must fail rather than apply with
+        # deployment.yaml left on the old build.
+        readme = (LAYA.parent / "README.md").read_text()
+        script = textwrap.dedent(re.search(r"```sh\n(  cd k8s/laya\n.*?)  ```", readme, re.S).group(1))
+        with tempfile.TemporaryDirectory() as tmp:
+            shutil.copytree(LAYA, Path(tmp, "k8s", "laya"))
+            deployment = Path(tmp, "k8s", "laya", "deployment.yaml")
+            deployment.write_text(re.sub(r"assay-pr-agent-laya:sha-[0-9a-f]+", "assay-pr-agent-laya:main",
+                                         deployment.read_text()))
+            bin_dir = Path(tmp, "bin")
+            bin_dir.mkdir()
+            for tool in ("kustomize", "kubectl"):
+                (bin_dir / tool).write_text("#!/bin/sh\nexit 0\n")
+                (bin_dir / tool).chmod(0o755)
+            result = subprocess.run(["sh", "-ec", script], cwd=tmp, capture_output=True,
+                                    env={"PATH": "%s:/usr/bin:/bin" % bin_dir})
+        self.assertNotEqual(result.returncode, 0)
 
     def test_pods_land_on_amd64_nodes_only(self):
         # The image is published for linux/amd64 only.
