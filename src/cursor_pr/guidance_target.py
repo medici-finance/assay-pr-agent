@@ -178,7 +178,8 @@ def ci_target_tip(root, target):
             if not has_commit(root, commit) and not shallow(root):
                 git_output(root, *no_redirects, "-c", "maintenance.auto=false", "-c", "gc.auto=0", "fetch", "-q",
                            "--no-tags",
-                           "--no-write-fetch-head", "--recurse-submodules=no", "--refmap=", "origin", ref, env=quiet)
+                           "--no-write-fetch-head", "--recurse-submodules=no", "--no-prune", "--no-prune-tags", "--refmap=",
+                           "origin", ref, env=quiet)
             # Once the remote has answered, its tip is the only authority: an older local ref could
             # still name a commit the branch was force-pushed away from.
             return commit if has_commit(root, commit) else None

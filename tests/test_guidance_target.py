@@ -269,11 +269,16 @@ class GuidanceTargetTests(unittest.TestCase):
                 asked.clear()
                 self.assertIsNone(guidance_target.ci_target_tip(clone, "main"))
                 self.assertEqual(asked, [])
-            # The fetch fills in objects only: the runner's tracking ref stays where the runner left it.
+            # The fetch fills in objects only: the runner's tracking ref and tags stay where the runner left them,
+            # even with tag pruning configured.
             tracked = git(clone, "rev-parse", "refs/remotes/origin/main")
+            git(clone, "tag", "runner-tag", "HEAD")
+            git(clone, "config", "fetch.prune", "true")
+            git(clone, "config", "fetch.pruneTags", "true")
             git(source, "commit", "-q", "--allow-empty", "-m", "moved again")
             self.assertEqual(guidance_target.ci_target_tip(clone, "main"), git(source, "rev-parse", "HEAD"))
             self.assertEqual(git(clone, "rev-parse", "refs/remotes/origin/main"), tracked)
+            self.assertEqual(git(clone, "tag", "--list", "runner-tag"), "runner-tag")
             # A checkout without an origin remote never reads a path named origin from the head's tree.
             git(clone, "remote", "remove", "origin")
             git(clone, "update-ref", "refs/remotes/origin/main", on_main)
