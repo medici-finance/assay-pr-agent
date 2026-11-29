@@ -150,9 +150,10 @@ def ci_target_tip(root, target):
 
     GitHub and GitLab merged-results pipelines report the tip. A detached GitLab merge request
     pipeline does not, so the project's configured `origin` remote, which the runner cloned from
-    that same project with the job's credential, is asked, and its tip fetched when it is missing.
-    The remote-tracking ref the runner fetched earlier is the last resort; it may be older than the
-    merge base, so a check against it can only answer yes or unknown.
+    that same project with the job's credential, is asked, and its tip fetched when it is missing; a
+    tip that cannot be had locally leaves the answer unknown. Only when the remote cannot be asked at
+    all is the remote-tracking ref the runner fetched used, and since it may be stale, a check
+    against it can only answer yes or unknown.
     """
     if os.getenv("GITHUB_ACTIONS") == "true" and os.getenv("GITHUB_EVENT_NAME") == "pull_request":
         try:
@@ -175,9 +176,11 @@ def ci_target_tip(root, target):
             # A shallow checkout cannot list the whole first-parent history anyway, so nothing is fetched.
             if not has_commit(root, commit) and not shallow(root):
                 git_output(root, "fetch", "-q", "--no-tags", "--no-write-fetch-head", "origin", ref, env=quiet)
-            if has_commit(root, commit):
-                return commit, True
-            break
+            # Once the remote has answered, its tip is the only authority: an older local ref could
+            # still name a commit the branch was force-pushed away from.
+            return (commit, True) if has_commit(root, commit) else (None, False)
+    if listed is not None:
+        return None, False  # The remote answered and has no such branch.
     tracked = git_output(root, "rev-parse", "-q", "--verify", f"refs/remotes/origin/{target}^{{commit}}")
     return (tracked.strip(), False) if tracked and valid_sha(tracked.strip()) else (None, False)
 

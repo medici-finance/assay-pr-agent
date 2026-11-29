@@ -257,5 +257,40 @@ class GuidanceTargetTests(unittest.TestCase):
         with patch.dict(os.environ, {"PATH": os.environ["PATH"]}, clear=True):
             self.assertEqual(guidance_target.ci_target_tip(clone, "main"), (None, False))
 
+    def test_a_remote_tip_that_cannot_be_had_locally_never_falls_back_to_an_older_ref(self):
+        source = self.root / "source"
+        source.mkdir()
+
+        def git(cwd, *args):
+            return subprocess.check_output(["git", "-c", "user.name=T", "-c", "user.email=t@example.org", *args],
+                                           cwd=cwd, text=True).strip()
+
+        git(source, "init", "-qb", "main")
+        git(source, "commit", "-q", "--allow-empty", "-m", "start")
+        git(source, "commit", "-q", "--allow-empty", "-m", "rules later removed by a force-push")
+        dropped = git(source, "rev-parse", "HEAD")
+        clone = self.root / "clone"
+        subprocess.check_call(["git", "clone", "-q", f"file://{source}", str(clone)])
+        # The default branch is force-pushed off that commit; the clone's tracking ref still has it.
+        git(source, "reset", "-q", "--hard", "HEAD~1")
+        git(source, "commit", "-q", "--allow-empty", "-m", "rewritten main")
+        ci = SimpleNamespace(change=None, ci=True, base=None)
+        gitlab = {"CI_PIPELINE_SOURCE": "merge_request_event", "CI_MERGE_REQUEST_TARGET_BRANCH_NAME": "main",
+                  "CI_DEFAULT_BRANCH": "main", "CI_PROJECT_ID": "5", "CI_MERGE_REQUEST_PROJECT_ID": "5",
+                  "CI_MERGE_REQUEST_SOURCE_PROJECT_ID": "5", "PATH": os.environ["PATH"]}
+        run = guidance_target.git_output
+
+        def no_fetch(root, *args, **options):
+            return None if args[:1] == ("fetch",) else run(root, *args, **options)
+
+        # As in a shallow checkout or a failed transfer, the new tip cannot be fetched.
+        with patch.dict(os.environ, gitlab, clear=True), patch.object(guidance_target, "git_output", side_effect=no_fetch):
+            self.assertEqual(guidance_target.ci_target_tip(clone, "main"), (None, False))
+            self.assertEqual(guidance_target.withheld(ci, SimpleNamespace(base=dropped), clone),
+                             guidance_target.UNKNOWN)
+        # A remote with no such branch is an answer too: no fallback to the tracking ref.
+        with patch.dict(os.environ, gitlab, clear=True):
+            self.assertEqual(guidance_target.ci_target_tip(clone, "gone"), (None, False))
+
 if __name__ == "__main__":
     unittest.main()
