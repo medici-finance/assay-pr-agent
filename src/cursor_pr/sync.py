@@ -41,7 +41,7 @@ def sync_project(project, state):
 
 
 @contextmanager
-def scan_checkout(root, project, number, head):
+def scan_checkout(root, project, number, head, *, full_history=False):
     """Obtain missing PR/MR source for immutable blob scans without writing the shared volume."""
     if project is None or not project.managed:
         yield root
@@ -59,7 +59,8 @@ def scan_checkout(root, project, number, head):
         candidate = directory / "current"
         try:
             password = reviewer_token_file(project.provider, project.slug, root)
-            sync_ref(project.provider, project.url, directory, f"refs/{namespace}/{number}/head", CHANGE_DEPTH, password, root)
+            sync_ref(project.provider, project.url, directory, f"refs/{namespace}/{number}/head",
+                     0 if full_history else CHANGE_DEPTH, password, root)
             if git(candidate, "rev-parse", "HEAD").decode().strip() == head:
                 root = candidate
         except (OSError, subprocess.SubprocessError, ReviewError):

@@ -7,14 +7,17 @@ import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
+from urllib.parse import quote
 import re
 import selectors
 import subprocess
 import time
 
+import httpx
 from unidiff import PatchSet
 
 from .credentials import SECRET_INPUTS, private_file, validate_token
+from .gitlab_tls import client_options
 from .providers import KEYS
 
 class ReviewError(Exception):
@@ -269,24 +272,39 @@ def open_change(address, expected_url, project, *, automatic=False):
     return numbers, first
 
 
-def forge_change(address, expected_url=None, *, project=None, with_description=False, automatic=False):
-    if automatic:
-        numbers, first = open_change(address, expected_url, project, automatic=True)
-        if not eligible_automatic_context(project, numbers[0], first):
-            raise ReviewError("Change is no longer eligible for automatic review")
-    else:
-        numbers, first = open_change(address, expected_url, project)
+def automatic_snapshot(address, expected_url, project, expected_head):
+    numbers, context = open_change(address, expected_url, project, automatic=True)
+    if context["headSha"] != expected_head or not eligible_automatic_context(project, numbers[0], context):
+        raise ReviewError("Automatic review eligibility or source head changed")
+    target = context.get("baseSha")
+    if project.provider == "gitlab":
+        base = os.getenv("GITLAB_API_BASE", "").rstrip("/")
+        if base != project.url.removesuffix("/" + project.slug) + "/api/v4":
+            raise ReviewError("GITLAB_API_BASE must match the project's HTTPS instance /api/v4")
+        branch = context["baseRef"]
+        url = f"{base}/projects/{quote(project.slug, safe='')}/repository/branches/{quote(branch, safe='')}"
+        token = reviewer_token(project.provider, project.slug, project.checkout)
+        try:
+            response = httpx.get(url, headers={"PRIVATE-TOKEN": token}, follow_redirects=False, timeout=10,
+                                 **client_options())
+            response.raise_for_status()
+            row = response.json()
+            target = row["commit"]["id"] if row.get("name") == branch else None
+        except (httpx.HTTPError, ValueError, KeyError, AttributeError, TypeError) as err:
+            raise ReviewError("Could not read the automatic review target branch") from err
+    if not valid_sha(target):
+        raise ReviewError("Automatic review target has no immutable revision")
+    return context, target
+
+
+def forge_change(address, expected_url=None, *, project=None, with_description=False):
+    numbers, first = open_change(address, expected_url, project)
     head = first["headSha"]
     result = run_forge("change-files", project, numbers=numbers)
     if result.get("headSha") != head:
         raise ReviewError("Forge files do not match the reviewed head")
     last = None
-    if automatic:
-        last = run_forge("automatic-review-context", project, numbers=numbers)
-        if not eligible_automatic_context(project, numbers[0], last) or any(
-                first.get(key) != last.get(key) for key in ("authorId", "sourceRepoId", "targetRepoId")):
-            raise ReviewError("Automatic review eligibility changed during the forge read")
-    elif with_description:
+    if with_description:
         try:
             last = run_forge("change-with-description", project, numbers=numbers)
         except (OSError, ReviewError, ValueError, subprocess.TimeoutExpired):
@@ -413,16 +431,13 @@ def classify_absent(root, head, files, *, base_root, base, supplied_base=False):
             else f for f in files]
 
 
-def local_change(root, base, head):
+def read_local_patches(read_git, base, head):
     from pr_agent.algo.git_patch_processing import to_hunk_only_patch
-    head = commit(root, head)
-    tip = commit(root, base)
-    base = git(root, "merge-base", tip, head).decode().strip()
     flags = ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color"]
-    names = git(root, *flags, "--name-status", "-z", base, head, "--").decode().split("\0")
+    names = read_git(*flags, "--name-status", "-z", base, head, "--").decode().split("\0")
     files = []
     for status, path in zip(names[0:-1:2], names[1::2], strict=True):
-        raw = git(root, *flags, "--unified=3", base, head, "--", path)
+        raw = read_git(*flags, "--unified=3", base, head, "--", path)
         known_no_text = False
         try:
             patch = to_hunk_only_patch(raw.decode("utf8"))
@@ -431,8 +446,50 @@ def local_change(root, base, head):
             # A textual diff in another encoding is incomplete coverage.
             patch = ""
         files.append(File(path, patch, status, not bool(patch), known_no_text=known_no_text))
+    return files
+
+
+def local_change(root, base, head):
+    head = commit(root, head)
+    tip = commit(root, base)
+    base = git(root, "merge-base", tip, head).decode().strip()
+    files = read_local_patches(lambda *args: git(root, *args), base, head)
     return Change(head, files, str(root.resolve()), base=tip, description=local_description(root, base, head),
                   patch_base=base)
+
+
+def automatic_git_change(root, checkout, context, target):
+    # A mutable change-files endpoint can return an inventory for a brief same-head retarget.
+    # Read the patch by object IDs from the confirmed target and source instead.
+    deadline = time.monotonic() + 45
+    if not all(complete_history(repo, deadline) for repo in {root, checkout}):
+        raise ReviewError("Automatic review requires full local source and target history")
+    env = dict(os.environ)
+    if root != checkout:
+        objects = coverage_git(root, "rev-parse", "--path-format=absolute", "--git-path", "objects", deadline=deadline)
+        env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = os.fsdecode(objects).rstrip("\n")
+
+    def read_git(*args):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ReviewError("Automatic review patch read exceeded its time limit")
+        return run(["git", "--literal-pathspecs", "-C", str(checkout), "--no-replace-objects", *args],
+                   env=env, timeout=remaining)
+
+    head = context["headSha"]
+    for revision in (target, head):
+        resolved = read_git("rev-parse", "--verify", "--end-of-options", revision + "^{commit}").decode().strip()
+        if resolved != revision:
+            raise ReviewError("Automatic review could not verify the source or target commit")
+    bases = read_git("merge-base", "--all", target, head).decode().split()
+    if len(bases) != 1 or not valid_sha(bases[0]):
+        raise ReviewError("Automatic review could not establish a unique source/target merge base")
+    base = bases[0]
+    files = read_local_patches(read_git, base, head)
+    return Change(head, files, context["url"], base=target, base_ref=context["baseRef"], patch_base=base,
+                  title=bounded_text(context.get("title"), TITLE_LIMIT),
+                  description=bounded_text(context.get("body"), DESCRIPTION_LIMIT),
+                  description_truncated=context.get("descriptionTruncated") is True)
 
 
 def command_prefix(args, limit, *, timeout=45, env=None):

@@ -1,6 +1,7 @@
 """Poll configured forges and process explicit review requests serially."""
 import argparse
 import fcntl
+from bisect import bisect_right
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -61,6 +62,7 @@ class Jobs:
         # after which the saved wall-clock times are all there is.
         self.read = {}
         self.automatic_cursor = {}
+        self.automatic_project_cursor = ""
         settled = []
         with closing(sqlite3.connect(self.path)) as db, db:
             # One transaction for the schema and the recovery: sqlite3 opens none for DDL by itself,
@@ -166,11 +168,12 @@ class Jobs:
             return db.execute("""SELECT head FROM requests WHERE project=? AND number=? AND comment=?
                 AND status='started'""", job).fetchone()[0]
 
-    def next(self):
+    def next(self, *, automatic=None):
         with closing(sqlite3.connect(self.path)) as db, db:
             return db.execute("""UPDATE requests SET status='started', attempts=attempts+1 WHERE rowid=(
-                SELECT rowid FROM requests WHERE status='queued' ORDER BY comment=0, rowid LIMIT 1)
-                RETURNING project, number, comment""").fetchone()
+                SELECT rowid FROM requests WHERE status='queued' AND (?1 IS NULL OR (comment=0)=?1)
+                ORDER BY comment=0, rowid LIMIT 1)
+                RETURNING project, number, comment""", (automatic,)).fetchone()
 
     def pending(self, project, number):
         with closing(sqlite3.connect(self.path)) as db:
@@ -560,13 +563,33 @@ def read_all(descriptor, seconds):
     return None
 
 
-def dispatch_automatic(project, state, jobs, job, setup_changed):
-    _, number, comment = job
-    pinned = jobs.automatic_pin(job)
-    if setup_changed() or project.auto_review.mode == "manual":
-        return "ignored"
-    tier = getattr(project, "default_tier", "regular")
-    return run_review(project, number, state, tier, comment, automatic_pin=pinned)
+def run_automatic(projects, automatic_numbers, state, jobs, setup_changed):
+    # The scan has one time budget across projects, then the next cycle starts after the last
+    # visited project. A large roster cannot delay queued manual reviews or shepherd commands.
+    keys = sorted(automatic_numbers)
+    offset = bisect_right(keys, jobs.automatic_project_cursor)
+    deadline = time.monotonic() + 10
+    for key in keys[offset:] + keys[:offset]:
+        if setup_changed() or time.monotonic() >= deadline:
+            break
+        jobs.automatic_project_cursor = key
+        try:
+            discover_automatic(projects[key], automatic_numbers[key], jobs, deadline=deadline)
+        except (OSError, sqlite3.Error):
+            log.exception("Automatic review discovery failed for %s", key)
+    if setup_changed() or not (job := jobs.next(automatic=True)):
+        return
+    key, number, comment = job
+    status = "ignored"
+    try:
+        project = projects.get(key)
+        if project is not None and project.auto_review.mode != "manual" and not setup_changed():
+            tier = getattr(project, "default_tier", "regular")
+            status = run_review(project, number, state, tier, comment, automatic_pin=jobs.automatic_pin(job))
+    except Exception:
+        status = "failed"
+        log.exception("Automatic review failed for %s #%d", key, number)
+    jobs.finish(job, status)
 
 
 def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None, *, setup_changed=lambda: False):
@@ -616,27 +639,17 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None, *, set
         log.info("Read the comments of %d open changes; %d quiet ones are due in a later cycle", *polled)
     if ack is not None:
         ack.mark(projects)
-    for key, numbers in automatic_numbers.items():
-        if setup_changed():
-            break
-        try:
-            discover_automatic(projects[key], numbers, jobs)
-        except (OSError, sqlite3.Error):
-            log.exception("Automatic review discovery failed for %s", key)
-    while job := jobs.next():
+    while job := jobs.next(automatic=False):
         key, number, comment = job
         status = "failed"
         if key in projects:
             if ack is not None and comment > 0:
                 ack.starting(projects[key], number, comment)
             try:
-                if comment == 0:
-                    status = dispatch_automatic(projects[key], state, jobs, job, setup_changed)
-                else:
-                    tier = jobs.tier(job)
-                    extra = () if tier == "regular" else (tier,)
-                    status = (runner(projects[key], number, state, *extra) if runner
-                              else run_review(projects[key], number, state, tier, comment))
+                tier = jobs.tier(job)
+                extra = () if tier == "regular" else (tier,)
+                status = (runner(projects[key], number, state, *extra) if runner
+                          else run_review(projects[key], number, state, tier, comment))
             except Exception:
                 log.exception("Review failed for %s #%d comment %d", key, number, comment)
         # The row, not the report, says how it ended: the child settles it before its report can fail.
@@ -651,6 +664,8 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None, *, set
             shepherd_reviews(queue, projects, state, pending)
         except (sqlite3.Error, OSError, SettingsUnavailable):
             log.exception("Shepherd review queue unavailable; will retry next cycle")
+    # At most one automatic review can delay the next cycle's commands.
+    run_automatic(projects, automatic_numbers, state, jobs, setup_changed)
 
 
 @contextmanager

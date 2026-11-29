@@ -74,13 +74,13 @@ def automatic_head(project, number, *, timeout=5):
         return context["headSha"]
 
 
-def discover_automatic(project, numbers, jobs):
+def discover_automatic(project, numbers, jobs, *, deadline=None):
     # Resume after the previous candidate even when that read failed or a change closed.
     # Give comment discovery the earlier part of each cycle and bound this optional work.
     numbers = sorted(numbers)
     offset = bisect_right(numbers, jobs.automatic_cursor.get(project.key, 0))
     order = numbers[offset:] + numbers[:offset]
-    deadline = time.monotonic() + 10
+    deadline = time.monotonic() + 10 if deadline is None else deadline
     once = project.auto_review.mode == "once-when-ready"
     for number in order[:16]:
         remaining = deadline - time.monotonic()

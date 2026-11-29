@@ -4,6 +4,7 @@ import json
 from dataclasses import replace
 from pathlib import Path
 import os
+import subprocess
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -13,6 +14,7 @@ from cursor_pr import cli
 from cursor_pr.config import AutoReview, load_config, project_from
 from cursor_pr.discovery import automatic_head, discover_automatic, poll_project
 from cursor_pr.poll import Jobs, cycle, run_review
+from cursor_pr.source import ReviewError, automatic_git_change, automatic_snapshot
 
 
 HEAD = "a" * 40
@@ -95,9 +97,8 @@ class AutomaticReviewTests(unittest.TestCase):
         stdout, stderr = io.StringIO(), io.StringIO()
 
         def supervised(args, *, cwd, env):
-            patches = dict(headSha=first["headSha"], complete=True, changedFiles=0, files=[])
             with patch.dict(os.environ, env, clear=True), patch("sys.argv", ["cursor-review", *args[4:]]), \
-                 patch("cursor_pr.source.run_forge", side_effect=[first, patches, last]), \
+                 patch("cursor_pr.source.run_forge", side_effect=[first, last]), \
                  patch("cursor_pr.cli.publish"), redirect_stdout(stdout), redirect_stderr(stderr):
                 cli.main()
             return stdout.getvalue()
@@ -105,6 +106,20 @@ class AutomaticReviewTests(unittest.TestCase):
         with patch("cursor_pr.poll.poll_project"), patch("cursor_pr.poll.supervised", side_effect=supervised):
             cycle({project.key: project}, self.state, self.jobs, self.since)
         return stdout.getvalue(), stderr.getvalue()
+
+    def git(self, *args):
+        return subprocess.check_output(["git", "-C", str(self.state), *args], text=True).strip()
+
+    def history(self):
+        self.git("init", "-q")
+        self.git("config", "user.name", "Fixture")
+        self.git("config", "user.email", "fixture@example.invalid")
+        self.git("commit", "--allow-empty", "-qm", "base")
+        base = self.git("rev-parse", "HEAD")
+        self.git("commit", "--allow-empty", "-qm", "first")
+        first = self.git("rev-parse", "HEAD")
+        self.git("commit", "--allow-empty", "-qm", "last")
+        return base, first, self.git("rev-parse", "HEAD")
 
     def test_on_push_dedupes_nonconsecutive_heads_and_restarts(self):
         self.discover()
@@ -131,10 +146,11 @@ class AutomaticReviewTests(unittest.TestCase):
         self.assertEqual(self.dispatch(NEXT, project=project), [])
 
     def test_stale_and_disabled_jobs_can_be_rediscovered_without_spending(self):
-        self.discover()
-        detail = self.detail(changedFiles=0)
+        base, first, _ = self.history()
+        self.discover(first)
+        detail = self.detail(headSha=first, baseSha=base, changedFiles=0)
         _, failure = self.cli_dispatch(detail, detail | {"draft": True}, self.project)
-        self.assertIn("eligibility changed", failure)
+        self.assertIn("eligibility or source head changed", failure)
         self.assertFalse(self.jobs.automatic_spent(self.project.key, 3))
         self.discover(NEXT)
         disabled = replace(self.project, auto_review=AutoReview())
@@ -156,16 +172,54 @@ class AutomaticReviewTests(unittest.TestCase):
 
     def test_cli_pins_and_reserves_only_after_same_head_eligibility(self):
         project = replace(self.project, auto_review=replace(self.project.auto_review, mode="once-when-ready"))
-        self.discover(project=project)
-        detail = self.detail(project, changedFiles=0)
+        base, first, last = self.history()
+        self.discover(first, project=project)
+        detail = self.detail(project, headSha=first, baseSha=base, changedFiles=0)
         _, failure = self.cli_dispatch(detail, detail | {"baseRef": "outside-policy"}, project)
-        self.assertIn("eligibility changed", failure)
+        self.assertIn("eligibility or source head changed", failure)
         self.assertFalse(self.jobs.automatic_spent(project.key, 3))
-        self.discover(NEXT, project=project)
-        detail["headSha"] = NEXT
+        self.discover(last, project=project)
+        detail["headSha"] = last
         output, failure = self.cli_dispatch(detail, detail, project)
-        self.assertEqual(json.loads(output)["head"], NEXT, failure)
+        self.assertEqual(json.loads(output)["head"], last, failure)
         self.assertTrue(self.jobs.automatic_spent(project.key, 3))
+
+    def test_patch_compares_the_verified_objects_without_resolving_a_movable_target_ref(self):
+        base, _, last = self.history()
+        (self.state / "change.py").write_text("source = 1\n")
+        self.git("add", "change.py")
+        self.git("commit", "-qm", "source content")
+        head = self.git("rev-parse", "HEAD")
+        self.git("checkout", "--detach", last)
+        (self.state / "other.py").write_text("wrong_target = 2\n")
+        self.git("add", "other.py")
+        self.git("commit", "-qm", "unrelated target content")
+        self.git("branch", "-f", "main", "HEAD")
+        context = self.detail(headSha=head)
+        result = automatic_git_change(self.state, self.state, context, base)
+        self.assertEqual((result.head, result.base, result.patch_base), (head, base, base))
+        self.assertEqual([file.path for file in result.files], ["change.py"])
+        self.assertIn("+source = 1", result.files[0].patch)
+
+    def test_gitlab_resolves_the_allowed_target_by_exact_branch_api(self):
+        row = self.row | dict(provider="gitlab", url="https://gitlab.com/acme/api")
+        row["auto_review"] = row["auto_review"] | {"target_branches": ["release/stable"]}
+        project = project_from(row)
+        context = self.detail(project, baseRef="release/stable")
+        branch = Mock()
+        branch.json.return_value = {"name": "release/stable", "commit": {"id": NEXT}}
+        url = project.change_url(3)
+        with patch.dict(os.environ, {"GITLAB_API_BASE": "https://gitlab.com/api/v4"}), \
+             patch("cursor_pr.source.run_forge", return_value=context), \
+             patch("cursor_pr.source.reviewer_token", return_value="fixture"), \
+             patch("cursor_pr.source.httpx.get", return_value=branch) as read:
+            self.assertEqual(automatic_snapshot("acme/api#3", url, project, HEAD), (context, NEXT))
+            self.assertEqual(read.call_args.args[0],
+                             "https://gitlab.com/api/v4/projects/acme%2Fapi/repository/branches/release%2Fstable")
+            self.assertFalse(read.call_args.kwargs["follow_redirects"])
+            branch.json.return_value["name"] = "outside-policy"
+            with self.assertRaisesRegex(ReviewError, "no immutable revision"):
+                automatic_snapshot("acme/api#3", url, project, HEAD)
 
     def test_discovery_rotates_and_manual_jobs_have_priority(self):
         with patch("cursor_pr.discovery.automatic_head", return_value=HEAD) as eligible:
@@ -177,6 +231,34 @@ class AutomaticReviewTests(unittest.TestCase):
                              list(range(17, 21)) + list(range(1, 13)))
         self.jobs.enqueue(self.project.key, 3, 12)
         self.assertEqual(self.jobs.next(), (self.project.key, 3, 12))
+
+    def test_cycle_runs_manual_work_before_discovery_and_claims_one_automatic_job(self):
+        self.jobs.enqueue_automatic(self.project.key, 3, HEAD, once=False)
+        self.jobs.enqueue_automatic(self.project.key, 4, NEXT, once=False)
+        self.jobs.enqueue(self.project.key, 3, 12)
+        events = []
+
+        def intake(project, *args, automatic_numbers, **kwargs):
+            automatic_numbers[project.key] = [3, 4]
+
+        def discovery(*args, **kwargs):
+            events.append("discovery")
+
+        def manual(*args):
+            events.append("manual")
+            return "reviewed"
+
+        def child(project, number, *args, **kwargs):
+            events.append(number)
+            return "reviewed"
+
+        with patch("cursor_pr.poll.poll_project", side_effect=intake), \
+             patch("cursor_pr.poll.discover_automatic", side_effect=discovery), \
+             patch("cursor_pr.poll.run_review", side_effect=child):
+            cycle({self.project.key: self.project}, self.state, self.jobs, self.since, runner=manual)
+            self.assertEqual(events, ["manual", "discovery", 3])
+            cycle({self.project.key: self.project}, self.state, self.jobs, self.since)
+            self.assertEqual(events, ["manual", "discovery", 3, "discovery", 4])
 
     def test_project_default_selects_tier_and_automatic_request_posts_expected_head(self):
         self.discover()

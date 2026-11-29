@@ -33,8 +33,8 @@ from . import forge_status, inline
 from .discovery import COMMANDS, DROPPED_COMMANDS, context_comments, help_text
 from .engine import (MAX_FINDINGS, CursorFailure, fit_verification, merge_findings, pack, prompt_advisories, rank,
                      render_sections, review, token_counts, tokens, visible_advisories)
-from .source import (ReviewError, ci_refs, classify_absent, forge_change, local_change, open_change, post_comment,
-                     valid_sha)
+from .source import (ReviewError, automatic_git_change, automatic_snapshot, ci_refs, classify_absent, forge_change,
+                     local_change, open_change, post_comment, valid_sha)
 from . import visual
 
 
@@ -838,16 +838,25 @@ def execute_review(args, verification_resources):
         raise ReviewError("--expected-change-url requires --change")
     if args.go_analysis_producer and not args.expected_change_url:
         raise ReviewError("--go-analysis-producer requires --expected-change-url")
+    automatic_checkout = None
     if args.change:
-        options = {}
+        project = getattr(args, "forge_project", None)
         if args.request and request_row(args)[2] == 0:
             if not getattr(args, "own_row", False) or not args.post or expected_head is None:
                 raise ReviewError("Automatic review requires a verified queue row and exact head")
-            options["automatic"] = True
-        change = forge_change(args.change, args.expected_change_url, project=getattr(args, "forge_project", None),
-                              with_description=True, **options)
-        if expected_head is not None and change.head != expected_head:
-            raise ReviewError("Forge change moved from the requested head")
+            first, target = automatic_snapshot(args.change, args.expected_change_url, project, expected_head)
+            number = args.change.rsplit("#", 1)[1]
+            automatic_checkout = verification_resources.enter_context(scan_checkout(
+                root, project, number, expected_head, full_history=True))
+            change = automatic_git_change(root, automatic_checkout, first, target)
+            last, current_target = automatic_snapshot(args.change, args.expected_change_url, project, expected_head)
+            if current_target != target or any(first.get(key) != last.get(key) for key in
+                    ("baseRef", "authorId", "sourceRepoId", "targetRepoId")):
+                raise ReviewError("Automatic review eligibility changed during the patch read")
+        else:
+            change = forge_change(args.change, args.expected_change_url, project=project, with_description=True)
+            if expected_head is not None and change.head != expected_head:
+                raise ReviewError("Forge change moved from the requested head")
     else:
         base, head = ci_refs() if args.ci else (args.base, args.head or "HEAD")
         change = local_change(root, base, head)
@@ -878,9 +887,9 @@ def execute_review(args, verification_resources):
     static = scanners.ci_results(args.expected_change_url, change.head, root, wanted, args.scanner_ci or {})
     missing = sorted(wanted - static.keys())
     with ExitStack() as stack:
-        checkout = root
+        checkout = automatic_checkout or root
         # A managed checkout holds only the default branch: fetch the head for scans and base drift.
-        if project:
+        if project and automatic_checkout is None:
             number = args.change.rsplit("#", 1)[1]
             if args.expected_change_url != project.change_url(number):
                 raise ReviewError("Managed checkout and reviewed project differ")
