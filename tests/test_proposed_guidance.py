@@ -286,6 +286,72 @@ class ProposedGuidanceTests(unittest.TestCase):
                                              "would not be like for like"))
                 self.assertNotIn("proposed", [kind for kind, _ in self.prompts()])
 
+    def test_a_provider_error_before_any_call_does_not_end_the_review(self):
+        self.propose()
+        _, plain = self.check(cache="plain")
+        real = cli.run_pass
+
+        def run_pass(row, *args, **options):
+            if row["name"] == "proposed-guidance":
+                raise OSError("could not start the provider")
+            return real(row, *args, **options)
+
+        with patch.object(cli, "run_pass", side_effect=run_pass):
+            code, report = self.check("--proposed-guidance-pass")
+        self.assertEqual((code, report["state"], report["model_invocations"]),
+                         (0, plain["state"], plain["model_invocations"]))
+        self.assertEqual((report["proposed_guidance"]["state"], report["proposed_guidance"]["reason"]),
+                         ("failed", "OSError"))
+
+    def test_a_partial_head_lookup_is_not_compared(self):
+        self.propose()
+        real = review_rules.load
+        head = self.git("rev-parse", "HEAD")
+
+        def load(root, checkout, commit, paths):
+            rules, report = real(root, checkout, commit, paths)
+            return (rules, dict(report, unread_matching_rules=1)) if commit == head else (rules, report)
+
+        with patch.object(review_rules, "load", side_effect=load):
+            _, report = self.check("--proposed-guidance-pass")
+        result = report["proposed_guidance"]
+        self.assertEqual((result["state"], result["reason"]),
+                         ("skipped", "the proposed review rules could not all be read"))
+
+    def test_removing_the_only_rule_file_is_compared_with_no_rules(self):
+        self.git("rm", "-q", ".assay-review.md")
+        self.commit("Remove the root rules")
+        _, report = self.check("--proposed-guidance-pass")
+        result = report["proposed_guidance"]
+        self.assertEqual((result["state"], result["applied"]), ("completed", []))
+        # With no proposed rule left, the advisory prompt carries no guidance block at all.
+        decisive, advisory = [prompt for _, prompt in self.prompts()]
+        self.assertIn("Repository review guidance from the trusted target commit.", decisive)
+        self.assertNotIn("review guidance from", advisory)
+        self.assertEqual(result["only_with_current"], [])
+
+    def test_a_decisive_pass_that_could_not_apply_every_current_rule_is_not_a_baseline(self):
+        change = source.Change("a" * 40, [source.File(".assay-review.md", "", "modified")], "local")
+        rule_report = {"state": "available", "timed_out": False, "tree_capped": False, "unread_matching_rules": 0,
+                       "passes": {"review": {"applied": [], "omitted": [{"path": ".assay-review.md",
+                                                                       "reason": "token budget"}]}}}
+        args = SimpleNamespace(model=None)
+        result, prompt = cli.plan_proposed(args, self.root, self.root, change,
+                                           ("review", "prompt", {"src/app.py": {42}}, 100), rule_report,
+                                           1000, 1000, "regular", 2000)
+        self.assertIsNone(prompt)
+        self.assertEqual((result["state"], result["reason"]),
+                         ("skipped", "the decisive pass could not apply every current rule, so the comparison "
+                                     "would not be like for like"))
+
+    def test_a_budget_skip_names_the_limit_that_binds(self):
+        self.assertEqual(cli.budget_reason("mid", 12000, 9000, 5000, 6000),
+                         "pass limit: the advisory pass's estimated 6000 input tokens exceed the 5000-token limit "
+                         "of the pass it copies")
+        self.assertEqual(cli.budget_reason("regular", 2000, 500, 1750, 1400),
+                         "tier budget: the regular tier's 2000 input tokens leave 500 after the decisive passes, "
+                         "less than the advisory pass's estimated 1400")
+
     def test_the_comment_has_a_separate_collapsed_advisory_section(self):
         self.propose()
         self.answers(proposed=answer())

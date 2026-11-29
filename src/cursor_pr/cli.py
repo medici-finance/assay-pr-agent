@@ -550,9 +550,15 @@ def plan_proposed(args, root, checkout, change, unguided, rule_report, left, pas
         # A partial baseline would show differences from rules read only on the head side.
         result["reason"] = "the current review rules could not all be read, so the comparison would not be like for like"
         return result, None
+    if rule_report["passes"].get(name, {}).get("omitted"):
+        # The copied pass reviewed with only part of the current rules; it is no baseline for all of them.
+        result["reason"] = ("the decisive pass could not apply every current rule, so the comparison would not be "
+                            "like for like")
+        return result, None
     rules, head_report = review_rules.load(root, checkout, change.head, reviewed)
     result.update(files=head_report["files"], file_omissions=head_report["omitted"])
-    if head_report["state"] != "available" or head_report["timed_out"] or head_report["tree_capped"]:
+    if (head_report["state"] != "available" or head_report["timed_out"] or head_report["tree_capped"]
+            or head_report["unread_matching_rules"]):
         result["reason"] = "the proposed review rules could not all be read"
         return result, None
     allowance = min(pass_limit, left)
@@ -565,13 +571,17 @@ def plan_proposed(args, root, checkout, change, unguided, rule_report, left, pas
         return result, None
     result.update(applied=applied["applied"], omitted=applied["omitted"], estimated_input_tokens=size)
     if applied["omitted"] or size > allowance:
-        result["reason"] = budget_reason(tier, budget, allowance, size)
+        result["reason"] = budget_reason(tier, budget, left, pass_limit, size)
         return result, None
     result["state"] = "planned"
     return result, prompt
 
 
-def budget_reason(tier, budget, left, size):
+def budget_reason(tier, budget, left, pass_limit, size):
+    """Name the limit that stops the pass: the copied pass's own limit, or what the tier budget has left."""
+    if pass_limit < left:
+        return (f"pass limit: the advisory pass's estimated {size} input tokens exceed the {pass_limit}-token limit "
+                "of the pass it copies")
     return (f"tier budget: the {tier} tier's {budget} input tokens leave {max(0, left)} after the decisive passes, "
             f"less than the advisory pass's estimated {size}")
 
@@ -655,7 +665,7 @@ def run_proposed(result, prompt, locations, args, source, *, cap, timeout, left,
         return
     size = result["estimated_input_tokens"]
     if size > left:
-        result.update(state="skipped", reason=budget_reason(tier, budget, left, size))
+        result.update(state="skipped", reason=budget_reason(tier, budget, left, left, size))
         return
     row = {"name": "proposed-guidance", "estimated_input_tokens": size, "state": "planned"}
     result["pass"] = row
@@ -665,6 +675,7 @@ def run_proposed(result, prompt, locations, args, source, *, cap, timeout, left,
     except (ReviewError, OSError, ValueError, KeyError, TypeError, AttributeError,
             subprocess.TimeoutExpired) as err:
         # An advisory failure is reported in its own field and never ends the review.
+        row.setdefault("model_invocations", 0)
         result.update(state="failed", reason=type(err).__name__)
 
 
