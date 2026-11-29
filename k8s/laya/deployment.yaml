@@ -35,8 +35,10 @@ spec:
         - name: laya
           # Weights, ONNX Runtime and the exported graph are in the image; the pod needs no egress.
           # The tag is set by the images: entry in kustomization.yaml (an immutable
-          # sha-<commit>); apply this directory with kubectl apply -k, not -f.
-          image: ghcr.io/medici-finance/assay-pr-agent-laya
+          # sha-<commit>); apply this directory with kubectl apply -k, not -f. The tag
+          # here is never published, so an apply -f fails visibly instead of running
+          # whatever :latest a node has cached.
+          image: ghcr.io/medici-finance/assay-pr-agent-laya:set-by-kustomization
           imagePullPolicy: IfNotPresent
           ports:
             - name: http

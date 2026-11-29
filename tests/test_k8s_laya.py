@@ -18,6 +18,13 @@ PRE_DNAT = LAYA / "components" / "pre-dnat-egress"
 IMAGE = "ghcr.io/medici-finance/assay-pr-agent-laya"
 
 
+def laya_section(readme):
+    """The "## Laya classification service" section of k8s/README.md, to the next ## or the end."""
+    start = readme.index("## Laya classification service")
+    end = readme.find("\n## ", start + 1)
+    return readme[start:] if end < 0 else readme[start:end]
+
+
 def documents():
     for path in sorted(LAYA.glob("*.yaml")):
         if path.name == "kustomization.yaml":
@@ -140,7 +147,9 @@ class LayaManifestTests(unittest.TestCase):
         # (never a comment), and a moving tag such as :main would leave the pod template
         # unchanged after a publish, so a reapply would roll nothing out.
         container = self.deployment["spec"]["template"]["spec"]["containers"][0]
-        self.assertEqual(container["image"], IMAGE, "deployment.yaml names the image; the tag comes from kustomize")
+        # deployment.yaml carries a tag that is never published, so an apply -f instead of -k
+        # fails visibly (ImagePullBackOff) rather than running a cached :latest.
+        self.assertEqual(container["image"], IMAGE + ":set-by-kustomization")
         self.assertEqual(container["imagePullPolicy"], "IfNotPresent")
         kustomization = yaml.safe_load((LAYA / "kustomization.yaml").read_text())
         [image] = kustomization["images"]
@@ -164,30 +173,34 @@ class LayaManifestTests(unittest.TestCase):
         self.assertEqual(lines[0], "cd k8s/laya")
         self.assertRegex(lines[1], r"^kustomize edit set image %s:sha-[0-9a-f]{40}$" % re.escape(IMAGE))
         self.assertEqual(lines[2:], ["kubectl apply -k ."])
-        section = readme[readme.index("## Laya classification service"):]
-        section = section[:section.index("\n## ", 1)]
+        section = laya_section(readme)
         for block in re.findall(r"```sh\n(.*?)```", section, re.S):
             self.assertNotRegex(block, r"\bsed\b|\.bak\b", "text edits of the manifests in a pasted block")
 
     @unittest.skipUnless(shutil.which("kustomize"), "the standalone kustomize binary edits the pin")
     def test_the_readme_kustomize_edit_moves_the_pin(self):
         readme = (LAYA.parent / "README.md").read_text()
-        edit = re.search(r"^  (kustomize edit set image \S+)$", readme, re.M).group(1).split()
+        match = re.search(r"^  (kustomize edit set image \S+)$", readme, re.M)
+        self.assertIsNotNone(match, "the documented kustomize edit line is missing from k8s/README.md")
+        edit = match.group(1).split()
         target = "sha-0123456789abcdef0123456789abcdef01234567"
         edit[-1] = "%s:%s" % (IMAGE, target)
         with tempfile.TemporaryDirectory() as tmp:
             copy = Path(tmp, "laya")
             shutil.copytree(LAYA, copy)
             subprocess.run(edit, cwd=copy, check=True, capture_output=True)
-            [image] = yaml.safe_load((copy / "kustomization.yaml").read_text())["images"]
+            text = (copy / "kustomization.yaml").read_text()
+        [image] = yaml.safe_load(text)["images"]
         self.assertEqual(image, {"name": IMAGE, "newTag": target})
+        # The documented on/off switch for the pre-DNAT component is a comment; the edit must
+        # keep it.
+        self.assertIn("# components:\n#   - components/pre-dnat-egress\n", text)
 
     def test_the_laya_shell_blocks_carry_no_comments(self):
         # zsh, by default, does not treat # as a comment at the prompt: a pasted COMMIT=<sha> # ...
         # line runs a command named #, and a trailing comment becomes extra arguments.
         readme = (LAYA.parent / "README.md").read_text()
-        section = readme[readme.index("## Laya classification service"):]
-        section = section[:section.index("\n## ", 1)]
+        section = laya_section(readme)
         blocks = re.findall(r"```sh\n(.*?)```", section, re.S)
         self.assertGreaterEqual(len(blocks), 3)
         for block in blocks:
