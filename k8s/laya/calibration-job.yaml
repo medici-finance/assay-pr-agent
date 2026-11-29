@@ -55,7 +55,9 @@ metadata:
 spec:
   # Suspended until there are examples to fit. Run it once by hand with
   #   kubectl -n pr-agent create job --from=cronjob/laya-calibrate laya-calibrate-now
-  # and set suspend: false for a weekly refit.
+  # and set suspend: false for a weekly refit. Each run fits whatever
+  # /data/examples.jsonl holds: a refit learns something new only after a fresh
+  # export has been copied there (laya-service/README.md, Calibration).
   suspend: true
   schedule: "0 4 * * 1"
   concurrencyPolicy: Forbid
@@ -68,14 +70,16 @@ spec:
       activeDeadlineSeconds: 43200
       ttlSecondsAfterFinished: 604800
       # Exit 2 is a refusal (too few examples, or a fit that makes the held-out NLL
-      # worse): the same data would be refused again, so do not retry it.
+      # worse) and exit 3 an error in the input or the service's answers: the same
+      # data would end the same way, so neither is retried. Exit 1 (the service
+      # unreachable or busy past the retries) is.
       podFailurePolicy:
         rules:
           - action: FailJob
             onExitCodes:
               containerName: calibrate
               operator: In
-              values: [2]
+              values: [2, 3]
       template:
         metadata:
           labels:
@@ -116,7 +120,7 @@ spec:
                   memory: 64Mi
                 limits:
                   cpu: 500m
-                  memory: 256Mi
+                  memory: 512Mi
               securityContext:
                 allowPrivilegeEscalation: false
                 readOnlyRootFilesystem: true

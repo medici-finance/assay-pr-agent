@@ -99,8 +99,8 @@ func (c *client) collect(ctx context.Context, examples []*example, questions map
 					model = &m
 				} else if *model != m {
 					mu.Unlock()
-					fail(fmt.Errorf("line %d: answered by %s@%s, earlier answers by %s@%s; the service changed during the run",
-						ex.line, m.Name, m.Revision, model.Name, model.Revision))
+					fail(fatalError{fmt.Errorf("line %d: answered by %s@%s, earlier answers by %s@%s; the service changed during the run",
+						ex.line, m.Name, m.Revision, model.Name, model.Revision)})
 					continue
 				}
 				mu.Unlock()

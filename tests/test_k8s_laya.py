@@ -118,7 +118,7 @@ class LayaManifestTests(unittest.TestCase):
         self.assertEqual(self.cronjob["spec"]["concurrencyPolicy"], "Forbid")
         # A refusal (exit 2) is not retried.
         (rule,) = job["podFailurePolicy"]["rules"]
-        self.assertEqual((rule["action"], rule["onExitCodes"]["values"]), ("FailJob", [2]))
+        self.assertEqual((rule["action"], rule["onExitCodes"]["values"]), ("FailJob", [2, 3]))
         self.assertEqual(spec["restartPolicy"], "Never")
         mounts = {m["name"]: m for m in container["volumeMounts"]}
         args = dict(a.split("=", 1) for a in container["args"])

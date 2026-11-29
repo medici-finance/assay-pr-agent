@@ -341,7 +341,7 @@ func TestA4xxStopsTheRunWithoutRetrying(t *testing.T) {
 		return true
 	}
 	code, _, stderr := h.run(t, "--concurrency", "1")
-	if code != exitError || !strings.Contains(stderr, "413: state is larger") || len(h.slept) != 0 {
+	if code != exitInvalid || !strings.Contains(stderr, "413: state is larger") || len(h.slept) != 0 {
 		t.Fatalf("exit %d slept %v: %s", code, h.slept, stderr)
 	}
 	if n := h.fake.calls.Load(); n > 2 {
@@ -352,12 +352,12 @@ func TestA4xxStopsTheRunWithoutRetrying(t *testing.T) {
 func TestRefusesAServiceThatChangesModelOrCalibrates(t *testing.T) {
 	h := newHarness(t, 100)
 	h.fake.revision = func(n int64) string { return "rev-" + strconv.FormatInt(1+n/50, 10) }
-	if code, _, stderr := h.run(t, "--concurrency", "1"); code != exitError || !strings.Contains(stderr, "the service changed") {
+	if code, _, stderr := h.run(t, "--concurrency", "1"); code != exitInvalid || !strings.Contains(stderr, "the service changed") {
 		t.Errorf("model change: exit %d: %s", code, stderr)
 	}
 	h.fake.revision = nil
 	h.fake.ignore = true
-	if code, _, stderr := h.run(t, "--concurrency", "1"); code != exitError || !strings.Contains(stderr, "calibrated an answer") {
+	if code, _, stderr := h.run(t, "--concurrency", "1"); code != exitInvalid || !strings.Contains(stderr, "calibrated an answer") {
 		t.Errorf("calibrated answer: exit %d: %s", code, stderr)
 	}
 }
@@ -373,7 +373,7 @@ func TestRejectsBadInput(t *testing.T) {
 	}
 	for name, line := range cases {
 		_ = os.WriteFile(h.examples, []byte(line+"\n"), 0o600)
-		if code, _, stderr := h.run(t); code != exitError || !strings.Contains(stderr, "line 1") {
+		if code, _, stderr := h.run(t); code != exitInvalid || !strings.Contains(stderr, "line 1") {
 			t.Errorf("%s: exit %d: %s", name, code, stderr)
 		}
 	}
@@ -382,11 +382,11 @@ func TestRejectsBadInput(t *testing.T) {
 		"endpoint": {"--endpoint", "laya:8080"},
 		"min":      {"--min-per-label", "1"},
 	} {
-		if code, _, _ := h.run(t, args...); code != exitError {
+		if code, _, _ := h.run(t, args...); code != exitInvalid {
 			t.Errorf("%s: exit %d", name, code)
 		}
 	}
-	if code := run(context.Background(), nil, &bytes.Buffer{}, &bytes.Buffer{}, env{now: time.Now, sleep: sleepCtx}); code != exitError {
+	if code := run(context.Background(), nil, &bytes.Buffer{}, &bytes.Buffer{}, env{now: time.Now, sleep: sleepCtx}); code != exitInvalid {
 		t.Errorf("no flags: exit %d", code)
 	}
 }
@@ -444,7 +444,7 @@ func TestARefusalRemovesAnEarlierFile(t *testing.T) {
 func TestAnUnknownRevisionStopsTheRun(t *testing.T) {
 	h := newHarness(t, 50)
 	h.fake.revision = func(int64) string { return "unknown" }
-	if code, _, stderr := h.run(t); code != exitError || !strings.Contains(stderr, "LAYA_MODEL_REVISION") {
+	if code, _, stderr := h.run(t); code != exitInvalid || !strings.Contains(stderr, "LAYA_MODEL_REVISION") {
 		t.Errorf("exit %d: %s", code, stderr)
 	}
 }
@@ -522,7 +522,7 @@ func TestAFailedRunLeavesNoEarlierFile(t *testing.T) {
 	h := newHarness(t, 50)
 	_ = os.WriteFile(h.out, []byte("{}"), 0o600)
 	h.fake.hook = func(w http.ResponseWriter, n int64) bool { w.WriteHeader(400); return true }
-	if code, _, _ := h.run(t); code != exitError {
+	if code, _, _ := h.run(t); code != exitInvalid {
 		t.Fatalf("exit %d", code)
 	}
 	if _, err := os.Stat(h.out); !os.IsNotExist(err) {

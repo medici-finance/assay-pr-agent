@@ -4,11 +4,14 @@
 // held-out split, and writes a calibration file the service loads with LAYA_CALIBRATION.
 //
 // It refuses (exit 2, nothing written) when a question has too few examples of an option or
-// when the temperature makes the held-out NLL worse. Exit 1 is any other error.
+// when the temperature makes the held-out NLL worse. Exit 3 is an error a retry would meet again
+// (bad input, a 4xx, a wrong answer); exit 1 is any other, such as a service still busy after the
+// retries.
 package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -43,8 +46,11 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 // Exit codes.
 const (
 	exitOK      = 0
-	exitError   = 1
+	exitError   = 1 // worth retrying: the service was unreachable or busy past the retries
 	exitRefused = 2
+	// exitInvalid is an error a retry would meet again: bad flags or input, a 4xx, an answer that
+	// is not what was asked, a model change. The CronJob does not retry it.
+	exitInvalid = 3
 )
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer, e env) int {
@@ -54,17 +60,17 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, e env) in
 			return exitOK
 		}
 		fmt.Fprintf(stderr, "laya-calibrate: %v\n", err)
-		return exitError
+		return exitInvalid
 	}
 	questions, questionsHash, err := readQuestions(opts.questions)
 	if err != nil {
 		fmt.Fprintf(stderr, "laya-calibrate: questions: %v\n", err)
-		return exitError
+		return exitInvalid
 	}
 	examples, dataHash, err := readExamples(opts.examples, questions, opts.maxExamples)
 	if err != nil {
 		fmt.Fprintf(stderr, "laya-calibrate: examples: %v\n", err)
-		return exitError
+		return exitInvalid
 	}
 	// An earlier run's file at --out was never installed (the service reads a ConfigMap). Remove it
 	// now, so that whatever this run ends in, a file there is this run's result.
@@ -77,6 +83,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, e env) in
 	model, err := client.collect(ctx, examples, questions, stderr)
 	if err != nil {
 		fmt.Fprintf(stderr, "laya-calibrate: %v\n", err)
+		var fe fatalError
+		if errors.As(err, &fe) {
+			return exitInvalid
+		}
 		return exitError
 	}
 	cal, problems := fit(examples, questions, opts, model, dataHash, questionsHash, e.now().UTC())
