@@ -183,7 +183,7 @@ class Forge:
         pending = pending or combined not in ("SUCCESS", "FAILURE", "ERROR")
         return Snapshot(head, base, pr["head"]["ref"], pr["base"]["ref"],
                         pending or seen != self.checks, tuple(sorted(evidence)), human,
-                        behavior=shepherd_behavior.github_checks(runs, head, self.targeted) if self.targeted else ())
+                        behavior=shepherd_behavior.github_checks(runs, head, base, self.targeted) if self.targeted else ())
 
     def gitlab_snapshot(self, number, project):
         path = f"/merge_requests/{number}"
@@ -240,8 +240,11 @@ class Forge:
                     if len(jobs) < 100:
                         report = self.get(f"/pipelines/{pipeline_id}/test_report")
                 if report:
-                    behavior = shepherd_behavior.gitlab_checks(jobs, report["test_suites"], int(pipeline["id"]),
-                                                               head, self.targeted)
+                    pipeline_id = int(pipeline["id"])
+                    summary = self.get(f"/pipelines/{pipeline_id}/test_report_summary")
+                    suites = shepherd_behavior.gitlab_suites(report, summary)
+                    behavior = shepherd_behavior.gitlab_checks(jobs, suites, pipeline_id, head, target["commit"]["id"],
+                                                               self.targeted)
             except (Handoff, httpx.HTTPError, ValueError, KeyError, TypeError):
                 pass  # An optional targeted result cannot become evidence by default.
         # detailed_merge_status names only the first failing check, so a failed pipeline or an

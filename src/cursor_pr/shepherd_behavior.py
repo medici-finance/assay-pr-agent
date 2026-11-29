@@ -1,4 +1,5 @@
 """Exact parent/candidate behavior checks provided by operator-selected CI."""
+import json
 import re
 
 from .scanners import fence
@@ -11,27 +12,31 @@ def settings(rows, github, required):
     if not isinstance(rows, dict) or len(rows) > 8:
         raise ValueError(f"{CONFIG} must map up to eight trusted producers to exact check selectors")
     for producer, selector in rows.items():
-        if (not isinstance(producer, str) or not isinstance(selector, str) or not re.fullmatch(r"[A-Za-z0-9_./:# -]{1,160}", selector)
-                or not re.fullmatch(r"[A-Za-z0-9_.:-]+/.{1,120}", producer) or not producer.isprintable()):
-            raise ValueError(f"{CONFIG} has an invalid producer or selector")
+        if not isinstance(producer, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]+/.{1,120}", producer) or not producer.isprintable():
+            raise ValueError(f"{CONFIG} has an invalid producer")
+        parts = [selector] if github else selector
+        if (not isinstance(parts, list) or len(parts) != (1 if github else 2)
+                or any(not isinstance(value, str) or not 0 < len(value) <= 120 or not value.isprintable()
+                       for value in parts)):
+            raise ValueError(f"{CONFIG} has an invalid selector")
         if github and producer not in required:
             raise ValueError(f"{CONFIG} GitHub producers must also be required checks")
     return rows
 
 
-def github_checks(runs, head, selectors):
+def github_checks(runs, head, base, selectors):
     observed = []
     for run in runs:
         producer = f'{run["app"]["id"]}/{run["name"]}'
         selector = selectors.get(producer)
         conclusion = run.get("conclusion")
         if (selector and run.get("head_sha") == head and run.get("status") == "completed"
-                and run.get("external_id") == EXTERNAL_ID_PREFIX + selector and conclusion in ("success", "failure")):
+                and run.get("external_id") == EXTERNAL_ID_PREFIX + base + "/" + selector and conclusion in ("success", "failure")):
             observed.append((producer, selector, conclusion))
     return tuple(sorted(observed))
 
 
-def gitlab_checks(jobs, suites, pipeline, head, selectors):
+def gitlab_checks(jobs, suites, pipeline, head, base, selectors):
     observed = []
     for job in jobs:
         producer = f'{job.get("stage")}/{job.get("name")}'
@@ -41,12 +46,41 @@ def gitlab_checks(jobs, suites, pipeline, head, selectors):
             continue
         cases = [case.get("status") for suite in suites if suite.get("build_ids") == [job["id"]]
                  for case in suite.get("test_cases", [])
-                 if f'{case.get("classname") or ""}/{case.get("name") or ""}' == selector]
+                 if case.get("classname") == f"{base}:{selector[0]}" and case.get("name") == selector[1]]
+        identifier = json.dumps(selector, ensure_ascii=False)
         if cases == ["success"] and job.get("status") == "success":
-            observed.append((producer, selector, "success"))
+            observed.append((producer, identifier, "success"))
         elif len(cases) == 1 and cases[0] in ("failed", "error") and job.get("status") == "failed":
-            observed.append((producer, selector, "failure"))
+            observed.append((producer, identifier, "failure"))
     return tuple(sorted(observed))
+
+
+def gitlab_suites(full, summary):
+    """Join complete, uniquely named suites with their authoritative job attribution."""
+    fields = ("total_count", "success_count", "failed_count", "skipped_count", "error_count")
+    details = full["test_suites"]
+    attribution = summary["test_suites"]
+    counts = {}
+    for suite in attribution:
+        name = suite["name"]
+        counts[name] = None if name in counts else suite
+    seen = set()
+    repeated = set()
+    for suite in details:
+        name = suite["name"]
+        if name in seen:
+            repeated.add(name)
+        seen.add(name)
+    result = []
+    for suite in details:
+        name = suite["name"]
+        owned = counts.get(name)
+        if (not owned or name in repeated or owned.get("suite_error")
+                or len(suite["test_cases"]) != suite["total_count"]
+                or not all(suite[key] == owned[key] for key in fields)):
+            continue
+        result.append(dict(suite, build_ids=owned.get("build_ids")))
+    return result
 
 
 def unique(rows):
