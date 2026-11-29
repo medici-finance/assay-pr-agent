@@ -186,11 +186,30 @@ class ReviewUsageTests(unittest.TestCase):
         self.observe(2, request, "codex")
         with patch.object(usage, "ledger", side_effect=sqlite3.OperationalError("database is locked")):
             self.observe(2, request, "codex", {"receipt": {"model_calls": 0, "usage": {}}, "findings": []})
-        with patch.object(Path, "read_text", side_effect=OSError("busy")):
+        with patch.object(Path, "read_bytes", side_effect=OSError("busy")):
             self.observe(3, (self.project, 5, 90), "cursor")
         self.assertEqual(self.report()["deferred_results"], 1)
         self.observe(3, (self.project, 5, 91), "cursor")
         self.assertEqual(self.report()["deferred_results"], 0)
+
+    def test_undecodable_or_misshapen_deferred_results_are_set_aside(self):
+        directory = self.state / usage.PENDING
+        directory.mkdir()
+        (directory / "binary.json").write_bytes(b"\xff\xfe{")
+        (directory / "deep.json").write_text("[" * 100000)
+        (directory / "shape.json").write_text('{"attempt": "z", "admitted": "2026-11-02", "provider": "codex", '
+                                             '"request": ["%s", 3, 80], "result": "{}"}' % self.project)
+        self.observe(2, (self.project, 3, 81), "codex")
+        self.assertEqual(sorted(path.suffix for path in directory.iterdir()), [".rejected"] * 3)
+        self.assertEqual(self.report()["repositories"][0]["reviews"], 1)
+
+    def test_misshapen_ledger_row_counts_as_incomplete(self):
+        self.observe(2, (self.project, 3, 81), "codex")
+        with closing(sqlite3.connect(self.state / usage.NAME)) as db, db:
+            db.execute("INSERT INTO review_attempts VALUES ('a', ?, 3, 82, 'codex', '2026-11-02', '{}')", (self.project,))
+            db.execute("INSERT INTO review_attempts VALUES ('b', ?, 3, 83, 'codex', '2026-11-02', 'None')", (self.project,))
+        row = self.report()["repositories"][0]["providers"][0]
+        self.assertEqual((row["reviews"], row["incomplete_attempts"]), (3, 3))
 
     def test_unexpected_report_shape_does_not_block_publication(self):
         request = (self.project, 3, 81)

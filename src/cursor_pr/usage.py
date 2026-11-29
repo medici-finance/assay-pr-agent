@@ -37,6 +37,19 @@ def ledger(state):
         yield db
 
 
+def well_formed(value):
+    """Whether a stored result has the shape `summary` writes."""
+    if not isinstance(value, dict) or not {"calls", "estimate", "tokens", "severity", "cache_hit",
+                                           "missing_usage"} <= value.keys():
+        return False
+    numbers = [value["estimate"], *value["tokens"].values(), *value["severity"].values()] \
+        if isinstance(value["tokens"], dict) and isinstance(value["severity"], dict) else None
+    return (numbers is not None and value["severity"].keys() <= set(SEVERITIES)
+            and value["tokens"].keys() <= set(TOKEN_FIELDS)
+            and all(type(n) is int for n in numbers) and type(value["calls"]) in (int, type(None))
+            and type(value["cache_hit"]) is bool and type(value["missing_usage"]) is bool)
+
+
 def record(db, attempt, request, provider, admitted, result):
     db.execute("INSERT OR IGNORE INTO review_attempts VALUES (?,?,?,?,?,?,NULL)",
                (attempt, *request, provider, admitted))
@@ -76,16 +89,18 @@ def settle(state, db):
         if path.is_symlink():
             continue
         try:
-            text = path.read_text()
+            text = path.read_bytes()
         except OSError:
             log.warning("A deferred review usage result could not be read and stays pending")
             continue
         try:
-            row = json.loads(text)
+            row = json.loads(text.decode())
             project, number, request = row["request"]
+            if not well_formed(json.loads(row["result"])):
+                raise ValueError("unexpected result shape")
             record(db, str(row["attempt"]), (str(project), int(number), int(request)), str(row["provider"]),
                    str(row["admitted"]), str(row["result"]))
-        except (ValueError, KeyError, TypeError, OverflowError,
+        except (ValueError, KeyError, TypeError, OverflowError, RecursionError,
                 sqlite3.InterfaceError, sqlite3.ProgrammingError):
             # These are raised before the statement runs, so the caller's transaction is intact.
             # Set the file aside so it is neither retried nor counted as waiting.
@@ -161,6 +176,15 @@ def finish(state, request, provider, attempt, report):
             log.warning("Review usage result could not be recorded")
 
 
+def stored(result):
+    """A stored result, or None (counted as incomplete) when it is missing or not in the expected shape."""
+    try:
+        value = json.loads(result) if result else None
+    except (ValueError, RecursionError):
+        return None
+    return value if well_formed(value) else None
+
+
 def rows(path, since, until):
     """Return whether the ledger is initialized, and its attempts in the date range."""
     if not path.is_file() or path.is_symlink():
@@ -168,7 +192,7 @@ def rows(path, since, until):
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='review_attempts'").fetchone() is None:
             return False, []  # A process may have created the file and stopped before initializing its schema.
-        return True, [(project, number, request, provider, json.loads(result) if result else None)
+        return True, [(project, number, request, provider, stored(result))
                       for project, number, request, provider, result in db.execute(
                           """SELECT project,number,request,provider,result FROM review_attempts
                           WHERE admitted>=? AND admitted<? ORDER BY project,provider,number""",
