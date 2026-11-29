@@ -133,6 +133,26 @@ class ReviewUsageTests(unittest.TestCase):
         # Nothing is kept outside the queue: no ledger file and no spool of deferred results.
         self.assertEqual(sorted(path.name for path in self.state.iterdir()), [usage.NAME])
 
+    def test_replay_posts_without_touching_usage(self):
+        args = self.started()
+        cli.claim_head(args, "a" * 40, provider="codex")
+        with patch.object(cli, "execute", return_value=(raw(1, {"input_tokens": 81}), 0)), \
+             patch.object(cli, "publish", side_effect=cli.Stopped("stopped")):
+            with self.assertRaises(cli.Stopped):
+                cli.run_request(args)
+        saved = self.prepared()
+        with closing(sqlite3.connect(self.queue)) as db, db:
+            db.execute("DROP TABLE review_attempts")  # A queue rebuilt without the usage schema.
+        again = cli.parser().parse_args(["--change", "acme/app#3", "--post", "--queue", str(self.queue),
+                                         "--request", self.project, "3", "81"])
+        again.own_row = True
+        self.assertEqual(cli.claim_head(again, "a" * 40, provider="codex"), saved)
+        with patch.object(cli, "execute", return_value=tuple(json.loads(saved))), \
+             patch.object(cli, "publish") as publish, patch.object(cli.forge_status, "outcome"):
+            cli.run_request(again)
+        publish.assert_called_once()
+        self.assertNotIn("usage_attempt", json.loads(saved)[0])
+
     def test_a_refused_queue_write_saves_neither_the_publication_nor_its_usage(self):
         args = self.started()
         cli.claim_head(args, "a" * 40, provider="codex")

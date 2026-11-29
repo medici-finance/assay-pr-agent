@@ -800,7 +800,8 @@ def prepare_publication(args, report, code, *, publication=True):
                 db.execute("""UPDATE requests SET prepared=? WHERE project=? AND number=? AND comment=?
                     AND status='started' AND head=? AND prepared IS NULL""",
                            (json.dumps([report, code]), *request_row(args), report["head"]))
-            if attempt := report.get("usage_attempt"):
+            # Only a fresh execution carries an attempt. A replay's usage was settled with its publication.
+            if attempt := getattr(args, "usage_attempt", None):
                 usage.record(db, request_row(args), attempt, report)
     except sqlite3.Error as err:
         raise ReviewError(f"Review queue: {err}") from err
@@ -1320,9 +1321,7 @@ def run_request(args):
     if args.request:
         # Only a review asked for by comment can point at another comment command: a poller reads it.
         report["comment_request"] = True
-    if args.request and (attempt := getattr(args, "usage_attempt", None)):
-        report["usage_attempt"] = attempt
-    if args.request and (args.post or "usage_attempt" in report):
+    if args.request and (args.post or getattr(args, "usage_attempt", None)):
         prepare_publication(args, report, code, publication=args.post)
     backend = report["provider"]
     if backend != "cursor":
