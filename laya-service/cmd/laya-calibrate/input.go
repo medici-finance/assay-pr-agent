@@ -155,8 +155,8 @@ func readQuestions(path string) (map[string]calibration.QuestionSpec, string, er
 	}
 	out := make(map[string]calibration.QuestionSpec, len(list))
 	for i, q := range list {
-		if !questionID.MatchString(q.ID) {
-			return nil, "", fmt.Errorf("[%d]: id %q must match %s", i, q.ID, questionID)
+		if !questionID.MatchString(q.ID) || len(q.ID)+len(calibration.ReversedSuffix) > 64 {
+			return nil, "", fmt.Errorf("[%d]: id %q must match %s and leave room for %q", i, q.ID, questionID, calibration.ReversedSuffix)
 		}
 		if _, dup := out[q.ID]; dup {
 			return nil, "", fmt.Errorf("[%d]: duplicate id %q", i, q.ID)
@@ -167,9 +167,9 @@ func readQuestions(path string) (map[string]calibration.QuestionSpec, string, er
 				return nil, "", fmt.Errorf("question %q needs at least 2 options", q.ID)
 			}
 		case "yesno":
-			if len(q.Options) != 0 && len(q.Options) != 2 {
-				return nil, "", fmt.Errorf("question %q: a yesno question takes no options or two labels", q.ID)
-			}
+			return nil, "", fmt.Errorf("question %q: yesno questions are refused; laya's yes/no head answers inverted or "+
+				"constant on review findings. Ask a two-option choice instead (laya-service/README.md, "+
+				"\"How to query Laya for review findings\")", q.ID)
 		default:
 			return nil, "", fmt.Errorf("question %q: type must be choice, yesno or score", q.ID)
 		}

@@ -5,12 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,9 +23,9 @@ import (
 	"github.com/medici-finance/assay-pr-agent/laya-service/calibration"
 )
 
-const questionsJSON = `[{"id": "real", "type": "yesno",
-  "instructions": "Is this review finding a real defect the author should fix?",
-  "options": ["real", "nit"]}]`
+const questionsJSON = `[{"id": "real", "type": "choice",
+  "instructions": "What kind of code review finding is this?",
+  "options": ["real", "nit"], "descriptions": {"real": "changes behaviour", "nit": "style only"}}]`
 
 // fakeLaya answers /v1/classify for the "real" question from a table of text -> p(real), as
 // laya-service shapes its response. hook, when set, may answer a request itself.
@@ -38,6 +40,10 @@ type fakeLaya struct {
 	ignore   bool // report calibrated: true, as a service without calibrate:false would
 	// tiesToNit answers "nit" at p = 0.5, as laya can when the rounded probabilities tie.
 	tiesToNit bool
+	// firstBias is added to the probability of whichever option is listed first: laya's
+	// first-option bias, which asking both orders and averaging cancels.
+	firstBias float64
+	asked     atomic.Int64 // questions asked, over all requests
 }
 
 func (f *fakeLaya) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -71,23 +77,48 @@ func (f *fakeLaya) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	p, ok := f.pReal[req.State]
 	f.mu.Unlock()
-	if !ok || len(req.Questions) != 1 {
+	if !ok || len(req.Questions) == 0 {
 		w.WriteHeader(400)
 		fmt.Fprint(w, `{"error":"unknown state"}`)
 		return
 	}
+	f.asked.Add(int64(len(req.Questions)))
 	rev := "rev-1"
 	if f.revision != nil {
 		rev = f.revision(n)
 	}
-	q := req.Questions[0]
-	answer := "real"
-	if p < 0.5 || (p == 0.5 && f.tiesToNit) {
-		answer = "nit"
+	var answers []string
+	for _, q := range req.Questions {
+		// p is for "real" when the question has it, else for the alphabetically first label.
+		target := "real"
+		if !slices.Contains(q.Options, target) {
+			target = slices.Min(q.Options)
+		}
+		other := q.Options[0]
+		if other == target {
+			other = q.Options[1]
+		}
+		pt := p
+		if q.Options[0] == target {
+			pt += f.firstBias
+		} else {
+			pt -= f.firstBias
+		}
+		pt = math.Round(math.Min(1, math.Max(0, pt))*1e4) / 1e4
+		probs := map[string]float64{target: pt, other: math.Round((1-pt)*1e4) / 1e4}
+		answer := target
+		if pt < 0.5 || (pt == 0.5 && f.tiesToNit) {
+			answer = other
+		}
+		var ps []string
+		for _, l := range q.Options {
+			ps = append(ps, fmt.Sprintf("%q:%v", l, probs[l]))
+		}
+		answers = append(answers, fmt.Sprintf(`{"id":%q,"type":"choice","answer":%q,"probabilities":{%s},"calibrated":%t}`,
+			q.ID, answer, strings.Join(ps, ","), f.ignore))
 	}
-	fmt.Fprintf(w, `{"answers":[{"id":%q,"type":"yesno","answer":%q,"probabilities":{"real":%v,"nit":%v},"calibrated":%t}],
-	  "usage":{},"model":{"name":"convaiinnovations/laya","revision":%q},"calibrated":%t}`,
-		q.ID, answer, p, math.Round((1-p)*1e4)/1e4, f.ignore, rev, f.ignore)
+	fmt.Fprintf(w, `{"answers":[%s],"usage":{},"model":{"name":"convaiinnovations/laya","revision":%q},"calibrated":%t}`,
+		strings.Join(answers, ","), rev, f.ignore)
 }
 
 // synthetic writes n examples whose labels follow sigmoid(z) while the fake service reports
@@ -269,24 +300,6 @@ func TestPartialFitsNeedAllowPartial(t *testing.T) {
 		fmt.Fprintf(f, `{"text":%q,"question":"severity","label":"low","source":"s"}`+"\n", text)
 	}
 	f.Close()
-	// The fake answers with real/nit labels; answer severity with its own.
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			State     string                     `json:"state"`
-			Questions []calibration.QuestionSpec `json:"questions"`
-		}
-		body, _ := readAll(r)
-		_ = json.Unmarshal(body, &req)
-		if req.Questions[0].ID == "severity" {
-			fmt.Fprint(w, `{"answers":[{"id":"severity","answer":"low","probabilities":{"low":0.9,"high":0.1},"calibrated":false}],
-			  "model":{"name":"convaiinnovations/laya","revision":"rev-1"},"calibrated":false}`)
-			return
-		}
-		r.Body = readCloser(body)
-		h.fake.ServeHTTP(w, r)
-	}))
-	defer srv.Close()
-	h.srv = srv
 	if code, stdout, _ := h.run(t, "--min-per-label", "10"); code != exitRefused || !strings.Contains(stdout, `severity: too few examples`) {
 		t.Fatalf("exit %d: %s", code, stdout)
 	}
@@ -738,5 +751,48 @@ func TestTheReaderStopsAtTheByteLimitWhateverTheFileGrewTo(t *testing.T) {
 	qs, _, _ := readQuestions(h.questions)
 	if _, _, err := readExamples(h.examples, qs, 100, 200); err == nil || !strings.Contains(err.Error(), "--max-input-bytes") {
 		t.Errorf("err = %v", err)
+	}
+}
+
+func TestRefusesAYesNoQuestion(t *testing.T) {
+	h := newHarness(t, 10)
+	_ = os.WriteFile(h.questions, []byte(`[{"id": "real", "type": "yesno", "instructions": "Is it real?"}]`), 0o600)
+	if code, _, stderr := h.run(t); code != exitInvalid || !strings.Contains(stderr, "yesno") || !strings.Contains(stderr, "README") {
+		t.Errorf("exit %d: %s", code, stderr)
+	}
+}
+
+func TestAChoiceIsAskedInBothOrdersAndAveraged(t *testing.T) {
+	h := newHarness(t, 200)
+	h.fake.firstBias = 0.15 // a strong first-option bias
+	for text := range h.fake.pReal {
+		h.fake.pReal[text] = 0.4 // so the bias never clips at 0 or 1
+	}
+	qs, _, _ := readQuestions(h.questions)
+	examples, _, err := readExamples(h.examples, qs, 1000, 1<<30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts, _ := parseFlags([]string{"--examples", h.examples, "--questions", h.questions, "--out", h.out,
+		"--endpoint", h.srv.URL}, io.Discard)
+	if _, err := newClient(opts, sleepCtx).collect(context.Background(), examples, qs, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if asked, calls := h.fake.asked.Load(), h.fake.calls.Load(); asked != 2*calls {
+		t.Errorf("%d questions in %d requests; every request should ask both orders", asked, calls)
+	}
+	for _, ex := range examples {
+		// Forward 0.55, reversed 0.25: the average is the unbiased 0.4, and the answer is "nit".
+		if math.Abs(ex.probs[0]-0.4) > 1e-9 || math.Abs(ex.probs[1]-0.6) > 1e-9 || ex.answer != 1 {
+			t.Fatalf("probabilities %v answer %d; want [0.4 0.6] and nit", ex.probs, ex.answer)
+		}
+	}
+}
+
+func TestAveragingKeysByLabel(t *testing.T) {
+	q := calibration.QuestionSpec{ID: "k", Type: "choice", Instructions: "?", Options: []string{"a", "b", "c"}}
+	r := reversedQuestion(q)
+	if r.ID != "k.reversed" || fmt.Sprint(r.Options) != "[c b a]" || q.Digest() != r.Digest() {
+		t.Errorf("reversed %+v", r)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -141,13 +142,17 @@ feed:
 // ask classifies one example, retrying a 503 after its Retry-After and a 5xx or a connection
 // error after an exponential backoff (1 s, 2 s, 4 s, ... capped at maxRetryAfter).
 func (c *client) ask(ctx context.Context, ex *example, q calibration.QuestionSpec) (calibration.Model, answered, error) {
-	body, err := json.Marshal(classifyRequest{State: ex.Text, Questions: []calibration.QuestionSpec{q}, Calibrate: false})
+	asked := []calibration.QuestionSpec{q}
+	if q.Type == "choice" {
+		asked = append(asked, reversedQuestion(q))
+	}
+	body, err := json.Marshal(classifyRequest{State: ex.Text, Questions: asked, Calibrate: false})
 	if err != nil {
 		return calibration.Model{}, answered{}, err
 	}
 	backoff := time.Second
 	for attempt := 0; ; attempt++ {
-		m, got, err := c.once(ctx, body, q)
+		m, got, err := c.once(ctx, body, asked)
 		if err == nil {
 			return m, got, nil
 		}
@@ -166,7 +171,7 @@ func (c *client) ask(ctx context.Context, ex *example, q calibration.QuestionSpe
 	}
 }
 
-func (c *client) once(ctx context.Context, body []byte, q calibration.QuestionSpec) (calibration.Model, answered, error) {
+func (c *client) once(ctx context.Context, body []byte, asked []calibration.QuestionSpec) (calibration.Model, answered, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
 	if err != nil {
 		return calibration.Model{}, answered{}, fatalError{err}
@@ -196,38 +201,68 @@ func (c *client) once(ctx context.Context, body []byte, q calibration.QuestionSp
 	if err := json.Unmarshal(data, &out); err != nil {
 		return calibration.Model{}, answered{}, fatalError{fmt.Errorf("unreadable response: %v", err)}
 	}
-	if len(out.Answers) != 1 || out.Answers[0].ID != q.ID {
-		return calibration.Model{}, answered{}, fatalError{errors.New("the response does not answer the question asked")}
+	if len(out.Answers) != len(asked) {
+		return calibration.Model{}, answered{}, fatalError{errors.New("the response does not answer the questions asked")}
 	}
-	if out.Calibrated || out.Answers[0].Calibrated {
+	if out.Calibrated {
 		return calibration.Model{}, answered{}, fatalError{errors.New("the service calibrated an answer it was asked not to; it predates calibrate:false")}
 	}
 	if out.Model.Name == "" || out.Model.Revision == "" || out.Model.Revision == "unknown" {
 		// The service loads no calibration for an unknown revision, so a fit for one is wasted.
 		return calibration.Model{}, answered{}, fatalError{fmt.Errorf("the response names no model revision (%q); set LAYA_MODEL_REVISION on the service", out.Model.Revision)}
 	}
-	labels := q.Labels()
-	if len(out.Answers[0].Probabilities) != len(labels) {
-		return calibration.Model{}, answered{}, fatalError{fmt.Errorf("%d probabilities for %d options", len(out.Answers[0].Probabilities), len(labels))}
+	// Every order's probabilities are read by label, in the first question's option order, and
+	// averaged. The answer is the most probable option of the average; on a tie, the first
+	// order's own answer.
+	labels := asked[0].Labels()
+	sum := make([]float64, len(labels))
+	first := -1
+	for k, a := range out.Answers {
+		if a.ID != asked[k].ID {
+			return calibration.Model{}, answered{}, fatalError{errors.New("the response does not answer the questions asked")}
+		}
+		if a.Calibrated {
+			return calibration.Model{}, answered{}, fatalError{errors.New("the service calibrated an answer it was asked not to; it predates calibrate:false")}
+		}
+		if len(a.Probabilities) != len(labels) {
+			return calibration.Model{}, answered{}, fatalError{fmt.Errorf("%d probabilities for %d options", len(a.Probabilities), len(labels))}
+		}
+		for i, l := range labels {
+			p, ok := a.Probabilities[l]
+			if !ok || math.IsNaN(p) || p < 0 || p > 1 {
+				return calibration.Model{}, answered{}, fatalError{fmt.Errorf("no usable probability for option %q", l)}
+			}
+			sum[i] += p
+		}
+		pick := slices.Index(labels, a.Answer)
+		if pick < 0 {
+			return calibration.Model{}, answered{}, fatalError{fmt.Errorf("the answer %q is not one of the options", a.Answer)}
+		}
+		if k == 0 {
+			first = pick
+		}
 	}
 	probs := make([]float64, len(labels))
-	for i, l := range labels {
-		p, ok := out.Answers[0].Probabilities[l]
-		if !ok || math.IsNaN(p) || p < 0 || p > 1 {
-			return calibration.Model{}, answered{}, fatalError{fmt.Errorf("no usable probability for option %q", l)}
-		}
-		probs[i] = p
+	best := first
+	for i := range sum {
+		probs[i] = sum[i] / float64(len(out.Answers))
 	}
-	pick := -1
-	for i, l := range labels {
-		if l == out.Answers[0].Answer {
-			pick = i
+	for i := range probs {
+		if probs[i] > probs[best] {
+			best = i
 		}
 	}
-	if pick < 0 {
-		return calibration.Model{}, answered{}, fatalError{fmt.Errorf("the answer %q is not one of the options", out.Answers[0].Answer)}
-	}
-	return out.Model, answered{probs: probs, answer: pick}, nil
+	return out.Model, answered{probs: probs, answer: best}, nil
+}
+
+// reversedQuestion is q with its options in the opposite order. laya favours the first option,
+// more so on longer states; asking both orders and averaging cancels that.
+func reversedQuestion(q calibration.QuestionSpec) calibration.QuestionSpec {
+	r := q
+	r.ID = q.ID + calibration.ReversedSuffix
+	r.Options = slices.Clone(q.Options)
+	slices.Reverse(r.Options)
+	return r
 }
 
 // retryAfter reads a Retry-After of delay seconds, capped at maxRetryAfter; 0 for none or for an

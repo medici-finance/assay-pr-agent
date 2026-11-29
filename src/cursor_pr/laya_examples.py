@@ -1,13 +1,18 @@
-"""Export labelled examples for laya-calibrate from what happened to the reviewer's own findings.
+"""Export labelled examples for laya-calibrate, or for laya's fine-tuning, from what happened to
+the reviewer's own findings.
 
 Reads the outcomes ledger (outcomes.sqlite3) read-only, in one deferred transaction, through
-outcomes.derive(), dispositions() and confirmed(). Writes JSONL, one example per finding thread:
+outcomes.derive(), dispositions() and confirmed(). Writes JSONL, one example per finding thread,
+answering the question KIND_QUESTION ("defect" or "style"):
 
-    {"text": ..., "question": "real", "label": "real" | "nit", "source": ..., "evidence": ...}
+    {"text": ..., "question": "kind", "label": "defect" | "style", "source": ..., "evidence": ...}
 
-The text is the finding as it was posted (title, and message where the ledger kept it), never
-the reviewed source, unless --with-cited-line adds the line the finding cited. An example is
-left out when its text holds what the reviewer would refuse to publish (scanners.withheld: a
+or, with --format laya-train, {"state": ..., "questions": [...], "expected": {"kind": ...}}.
+
+The text is a labelled state built from the finding as it was posted: its file and line, the
+language, the title, the message and, unless --no-cited-line, the one line it cited. Never a diff.
+It stays under about 300 tokens; the message is cut first, the title and file never. An example
+is left out when its text holds what the reviewer would refuse to publish (scanners.withheld: a
 withheld identifier, a private repository's name, a personal-data shape) or its source names a
 withheld identifier. A private repository's own findings are kept: the examples stay in the
 cluster, and the source must name the change they came from.
@@ -30,14 +35,35 @@ from .config import project_from
 from .setup import active_bundle, locked, state_dir
 from .source import withheld_identifiers
 
-QUESTION = "real"
-REAL, NIT = "real", "nit"
+DEFECT, STYLE = "defect", "style"
+# The one question the examples answer. Laya judges the kind of claim a finding makes, not
+# whether the claim is true. Measured on 26 real findings (laya-service/README.md), this
+# two-option choice with descriptions read the kind at accuracy 0.96; a yes/no question did not.
+KIND_QUESTION = {
+    "id": "kind", "type": "choice", "instructions": "What kind of code review finding is this?",
+    "options": [DEFECT, STYLE],
+    "descriptions": {
+        DEFECT: "changes how the program behaves: wrong result, crash, data loss, security or availability problem",
+        STYLE: "naming, wording, formatting or structure only; behaviour is unchanged",
+    },
+}
+QUESTION = KIND_QUESTION["id"]
+FORMATS = ("calibrate", "laya-train")
+LANGUAGES = {
+    ".go": "Go", ".py": "Python", ".js": "JavaScript", ".mjs": "JavaScript", ".ts": "TypeScript", ".tsx": "TypeScript",
+    ".jsx": "JavaScript", ".java": "Java", ".kt": "Kotlin", ".rs": "Rust", ".rb": "Ruby", ".php": "PHP", ".c": "C",
+    ".h": "C", ".cc": "C++", ".cpp": "C++", ".hpp": "C++", ".cs": "C#", ".swift": "Swift", ".scala": "Scala",
+    ".sh": "Shell", ".bash": "Shell", ".sql": "SQL", ".yaml": "YAML", ".yml": "YAML", ".json": "JSON", ".toml": "TOML",
+    ".md": "Markdown", ".html": "HTML", ".css": "CSS", ".tf": "Terraform", ".proto": "Protocol Buffers",
+}
+BASENAMES = {"Dockerfile": "Dockerfile", "Makefile": "Makefile"}
 DISPOSITIONS = "finding_dispositions"
 # A finding raised at this many heads, never fixed, on a change quiet for this long, is taken
 # as one the author chose to leave: the weakest label, and the only negative without dispositions.
 IGNORED_MIN_HEADS = 3
-# The model reads 512 tokens; the job refuses a text over 64 KiB. Longer text is cut, not dropped.
-MAX_TEXT_CHARS = 8000
+# About 300 tokens at four characters a token. The model reads 512 per question, part of which
+# the question and its options take, and a longer state made its first-option bias worse.
+MAX_STATE_CHARS = 1200
 SETTLED_DAYS = 14
 
 
@@ -95,9 +121,12 @@ def label(sightings, latest_seen, disposition, stale, now, *, derived):
     """(label, evidence) for one thread, or (None, reason) when it gives no label."""
     last_seen = sightings[-1][0]
     if disposition == "fixed":
-        return REAL, "disposition:fixed"
+        return DEFECT, "disposition:fixed"
     if disposition == "dismissed":
-        return NIT, "disposition:dismissed"
+        # #91 records one "dismissed" for a nit and for a finding that is wrong. Laya judges the
+        # kind of claim, so a dismissed false alarm about behaviour is mislabelled here; the
+        # ledger cannot tell the two apart (laya-service/README.md says so).
+        return STYLE, "disposition:dismissed"
     if stale:
         # The finding came back after a person judged it: neither that judgement nor a guess
         # from the sightings is safe, so the thread gives no example.
@@ -106,29 +135,58 @@ def label(sightings, latest_seen, disposition, stale, now, *, derived):
         return None, "no-disposition"
     gone = last_seen < latest_seen
     if gone and len(sightings) >= 2:
-        return REAL, "ledger:repeated-then-gone"
+        return DEFECT, "ledger:repeated-then-gone"
     if (not gone and len(sightings) >= IGNORED_MIN_HEADS
             and now - latest_seen >= SETTLED_DAYS * 86400):
-        return NIT, "ledger:ignored"
+        return STYLE, "ledger:ignored"
     return None, "unlabelled"
 
 
-def text_of(raw, with_cited_line):
+def language(path):
+    name = Path(path).name
+    return BASENAMES.get(name) or LANGUAGES.get(Path(name).suffix.lower(), "unknown")
+
+
+def line_text(value):
+    return " ".join(value.split()) if isinstance(value, str) else ""
+
+
+def state_of(raw, path, line, cited_line=True):
+    """The labelled state for one sighting, and whether its message was kept; (None, False) when
+    its citation cannot be read. Key facts first; the message is cut to keep the whole under
+    MAX_STATE_CHARS, then the verification lines and the cited line; title and file never."""
     cited = outcomes.loaded(raw)
-    if not isinstance(cited, dict) or not isinstance(cited.get("title"), str):
+    if not isinstance(cited, dict) or not line_text(cited.get("title")):
         return None, False
-    parts = [cited["title"].strip()]
-    message = cited.get("message")
-    has_message = isinstance(message, str) and bool(message.strip())
-    if has_message:
-        parts.append(message.strip())
+    head = ["Code review finding", f"File: {path} (line {line})", f"Language: {language(path)}",
+            f"Finding: {line_text(cited['title'])}"]
+    message = line_text(cited.get("message"))
+    summary = cited.get("summary") if isinstance(cited.get("summary"), dict) else {}
+    tail = [f"{name}: {line_text(summary.get(key))}" for name, key in (("Trigger", "trigger"), ("Consequence", "consequence"))
+            if line_text(summary.get(key))]
     source = cited.get("source")
-    if with_cited_line and isinstance(source, list) and source and isinstance(source[0], str) and source[0].strip():
-        parts.append("Cited line: " + source[0].strip())
-    return "\n\n".join(p for p in parts if p)[:MAX_TEXT_CHARS], has_message
+    if cited_line and isinstance(source, list) and source and line_text(source[0]):
+        tail.append("Cited line: " + line_text(source[0]))
+
+    def join(why):
+        return "\n".join(head + ([f"Why it matters: {why}"] if why else []) + tail)
+
+    while tail and len(join("")) > MAX_STATE_CHARS:
+        tail.pop()  # the cited line first, then the verification lines
+    room = MAX_STATE_CHARS - len(join("x")) + 1
+    if message and len(message) > room:
+        message = message[:max(room - 1, 0)].rstrip() + "…" if room > 1 else ""
+    return join(message), bool(line_text(cited.get("message")))
 
 
-def export(state, *, derived=True, with_cited_line=False, now=None):
+def train_row(state, label):
+    """One row for laya's own fine-tuning: its question form takes criteria, not descriptions."""
+    question = {"id": QUESTION, "type": "choice", "instructions": KIND_QUESTION["instructions"],
+                "criteria": KIND_QUESTION["descriptions"]}
+    return {"state": state, "questions": [question], "expected": {QUESTION: label}}
+
+
+def export(state, *, derived=True, cited_line=True, fmt="calibrate", now=None):
     """The examples as JSONL lines, and the counts for the summary."""
     now = time.time() if now is None else now
     counts, lines = Counter(), []
@@ -143,7 +201,8 @@ def export(state, *, derived=True, with_cited_line=False, now=None):
                 if result is None:
                     counts["skipped:" + evidence] += 1
                     continue
-                text, has_message = text_of(sightings[-1][-1], with_cited_line)
+                _, _, path, start, _, _, raw = sightings[-1]
+                text, has_message = state_of(raw, path, start, cited_line)
                 if not text:
                     counts["skipped:unreadable"] += 1
                     continue
@@ -151,8 +210,9 @@ def export(state, *, derived=True, with_cited_line=False, now=None):
                 if scanners.withheld(text) or any(name in source.lower() for name in withheld_identifiers()):
                     counts["skipped:withheld"] += 1
                     continue
-                lines.append(json.dumps({"text": text, "question": QUESTION, "label": result, "source": source,
-                                         "evidence": evidence}, ensure_ascii=False) + "\n")
+                row = (train_row(text, result) if fmt == "laya-train" else
+                       {"text": text, "question": QUESTION, "label": result, "source": source, "evidence": evidence})
+                lines.append(json.dumps(row, ensure_ascii=False) + "\n")
                 counts[evidence] += 1
                 counts["label:" + result] += 1
                 counts["without_message"] += not has_message
@@ -167,7 +227,7 @@ def summary(counts, derived):
                      "which is weaker than a recorded fixed or dismissed.")
     if not derived:
         lines.append("Only recorded dispositions are used (--confirmed-only).")
-    lines.append("Examples: " + ", ".join(f"{counts['label:' + name]} {name}" for name in (REAL, NIT)) + ".")
+    lines.append("Examples: " + ", ".join(f"{counts['label:' + name]} {name}" for name in (DEFECT, STYLE)) + ".")
     for key in sorted(counts):
         if ":" in key and not key.startswith("label:"):
             lines.append(f"  {key}: {counts[key]}")
@@ -247,8 +307,10 @@ def main(argv=None):
     parser.add_argument("--out", type=Path, default=None, help="write here (mode 0600) instead of standard output")
     parser.add_argument("--confirmed-only", action="store_true",
                         help="use recorded dispositions only, no labels derived from the sightings")
-    parser.add_argument("--with-cited-line", action="store_true",
-                        help="append the first line the finding cited, which is reviewed source code")
+    parser.add_argument("--no-cited-line", action="store_true",
+                        help="leave out the line the finding cited (reviewed source code; on by default, as it helps the model)")
+    parser.add_argument("--format", choices=FORMATS, default="calibrate",
+                        help="calibrate: examples for laya-calibrate (default); laya-train: rows for laya's fine-tuning")
     args = parser.parse_args(argv)
     state = (args.state or state_dir()).resolve()
     derived = not args.confirmed_only
@@ -257,7 +319,7 @@ def main(argv=None):
             check_out(args.out, state)
         load_private_repositories(state)
         # Read everything before writing anything, so a failed read leaves an earlier export intact.
-        lines, counts = export(state, derived=derived, with_cited_line=args.with_cited_line)
+        lines, counts = export(state, derived=derived, cited_line=not args.no_cited_line, fmt=args.format)
         if args.out is None:
             sys.stdout.writelines(lines)
         else:

@@ -101,3 +101,19 @@ func TestDigestTreatsDefaultsAsTheirValues(t *testing.T) {
 		t.Error("a description did not change the digest")
 	}
 }
+
+func TestLookupFindsTheReversedOrderOfAChoice(t *testing.T) {
+	q := QuestionSpec{ID: "kind", Type: "choice", Instructions: "What kind?", Options: []string{"defect", "style"}}
+	f := validFile()
+	f.Questions["kind"] = QuestionCalibration{Type: "choice", Options: q.Options, SpecSHA256: q.Digest(), Temperature: 1.5}
+	r := q
+	r.ID, r.Options = "kind"+ReversedSuffix, []string{"style", "defect"}
+	if got, ok := f.Lookup(r); !ok || got != 1.5 {
+		t.Errorf("the reversed order was not calibrated: %v %v", got, ok)
+	}
+	other := r
+	other.Instructions = "What sort?"
+	if _, ok := f.Lookup(other); ok {
+		t.Error("a reworded reversed question was calibrated")
+	}
+}

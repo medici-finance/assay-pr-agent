@@ -68,12 +68,11 @@ class LayaExamplesTests(unittest.TestCase):
         example = examples[0]
         self.assertEqual(set(example), {"text", "question", "label", "source", "evidence"})
         self.assertEqual((example["question"], example["label"], example["evidence"]),
-                         ("real", "real", "ledger:repeated-then-gone"))
+                         ("kind", "defect", "ledger:repeated-then-gone"))
         (thread,) = self.thread_of()
         self.assertEqual(example["source"], f"{CHANGE}#{thread}")
-        # The posted title and message, never the source by default.
-        self.assertEqual(example["text"], "Unchecked error\n\nos.Remove can fail.")
-        self.assertNotIn("suspect()", example["text"])
+        # A labelled state, key facts first, with the cited line and no diff.
+        self.assertEqual(example["text"], "Code review finding\nFile: app.py (line 2)\nLanguage: Python\nFinding: Unchecked error\nWhy it matters: os.Remove can fail.\nCited line: suspect()")
         self.assertEqual(counts["skipped:unlabelled"], 1)
         self.assertEqual(counts["without_message"], 0)
         self.assertEqual(counts["dispositions_table"], 0)
@@ -86,7 +85,7 @@ class LayaExamplesTests(unittest.TestCase):
         self.assertEqual(counts["skipped:unlabelled"], 1)
         # Same ledger, read 14 days after the last review: the author left it at three heads.
         lines, _ = laya_examples.export(self.state, now=self.clock + laya_examples.SETTLED_DAYS * DAY)
-        self.assertEqual([(e["label"], e["evidence"]) for e in map(json.loads, lines)], [("nit", "ledger:ignored")])
+        self.assertEqual([(e["label"], e["evidence"]) for e in map(json.loads, lines)], [("style", "ledger:ignored")])
 
     def test_two_heads_still_open_is_not_ignored(self):
         self.review("a", [finding()])
@@ -102,7 +101,7 @@ class LayaExamplesTests(unittest.TestCase):
         self.dispose(OTHER, "fixed")
         examples, counts = self.export()
         self.assertEqual(sorted((e["source"].split("#")[0], e["label"], e["evidence"]) for e in examples), [
-            (OTHER, "real", "disposition:fixed"), (CHANGE, "nit", "disposition:dismissed")])
+            (OTHER, "defect", "disposition:fixed"), (CHANGE, "style", "disposition:dismissed")])
         self.assertEqual(counts["dispositions_table"], 1)
         # A finding raised again after its confirmation needs a fresh one.
         self.review("c", [finding()])
@@ -175,7 +174,7 @@ class LayaExamplesTests(unittest.TestCase):
                 db.execute("UPDATE findings SET cited=? WHERE rowid=?", (json.dumps(cited), rowid))
             db.commit()
         (example,), counts = self.export()
-        self.assertEqual(example["text"], "Unchecked error")
+        self.assertNotIn("Why it matters", example["text"])
         self.assertEqual(counts["without_message"], 1)
         self.review("d", [])
         with closing(sqlite3.connect(self.state / outcomes.NAME)) as db:
@@ -184,10 +183,11 @@ class LayaExamplesTests(unittest.TestCase):
                            (json.dumps(dict(json.loads(raw), message="os.Remove can fail.")), rowid))
             db.commit()
         (example,), counts = self.export()
-        self.assertEqual(example["text"], "Unchecked error\n\nos.Remove can fail.")
+        self.assertEqual(example["text"], "Code review finding\nFile: app.py (line 2)\nLanguage: Python\nFinding: Unchecked error\nWhy it matters: os.Remove can fail.\nCited line: suspect()")
         self.assertEqual(counts["without_message"], 0)
-        (example,), _ = self.export(with_cited_line=True)
-        self.assertEqual(example["text"], "Unchecked error\n\nos.Remove can fail.\n\nCited line: suspect()")
+        (example,), _ = self.export(cited_line=False)
+        self.assertNotIn("Cited line", example["text"])
+        self.assertNotIn("suspect()", example["text"])
 
     def test_a_long_message_is_cut(self):
         self.gone("Long", CHANGE)
@@ -197,7 +197,51 @@ class LayaExamplesTests(unittest.TestCase):
                            (json.dumps(dict(json.loads(raw), message="x" * 100_000)), rowid))
             db.commit()
         (example,), _ = self.export()
-        self.assertEqual(len(example["text"]), laya_examples.MAX_TEXT_CHARS)
+        self.assertEqual(len(example["text"]), laya_examples.MAX_STATE_CHARS)
+
+    def test_the_state_is_capped_at_the_message_never_the_title_or_file(self):
+        self.gone("Unchecked error", CHANGE)
+        with closing(sqlite3.connect(self.state / outcomes.NAME)) as db:
+            for rowid, raw in db.execute("SELECT rowid, cited FROM findings").fetchall():
+                db.execute("UPDATE findings SET cited=? WHERE rowid=?",
+                           (json.dumps(dict(json.loads(raw), message="word " * 2000)), rowid))
+            db.commit()
+        (example,), _ = self.export()
+        text = example["text"]
+        self.assertLessEqual(len(text), laya_examples.MAX_STATE_CHARS)
+        self.assertTrue(text.startswith("Code review finding\nFile: app.py (line 2)\nLanguage: Python\nFinding: Unchecked error\n"))
+        self.assertIn("Why it matters: word word", text)
+        self.assertTrue(text.endswith("\nCited line: suspect()"))
+
+    def test_verification_lines_when_the_ledger_has_them(self):
+        self.gone("Unchecked error", CHANGE)
+        with closing(sqlite3.connect(self.state / outcomes.NAME)) as db:
+            for rowid, raw in db.execute("SELECT rowid, cited FROM findings").fetchall():
+                db.execute("UPDATE findings SET cited=? WHERE rowid=?", (json.dumps(dict(
+                    json.loads(raw), summary={"trigger": "cleanup runs", "consequence": "a failed delete passes"})), rowid))
+            db.commit()
+        (example,), _ = self.export()
+        self.assertIn("\nTrigger: cleanup runs\nConsequence: a failed delete passes\nCited line:", example["text"])
+
+    def test_language_from_the_extension(self):
+        for path, language in (("a/b.go", "Go"), ("x.py", "Python"), ("k.yaml", "YAML"), ("Dockerfile", "Dockerfile"),
+                               ("noext", "unknown")):
+            self.assertEqual(laya_examples.language(path), language, path)
+
+    def test_laya_train_format(self):
+        self.gone("Unchecked error", CHANGE)
+        lines, _ = laya_examples.export(self.state, now=NOW, fmt="laya-train")
+        (row,) = map(json.loads, lines)
+        self.assertEqual(set(row), {"state", "questions", "expected"})
+        self.assertEqual(row["expected"], {"kind": "defect"})
+        (question,) = row["questions"]
+        self.assertEqual(question, {"id": "kind", "type": "choice",
+                                    "instructions": laya_examples.KIND_QUESTION["instructions"],
+                                    "criteria": laya_examples.KIND_QUESTION["descriptions"]})
+        self.assertTrue(row["state"].startswith("Code review finding\n"))
+        with redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()):
+            self.assertEqual(laya_examples.main(["--format", "laya-train"]), 0)
+        self.assertEqual(json.loads(stdout.getvalue()), row)
 
     def test_the_ledger_is_only_read(self):
         self.review("a", [finding()])
@@ -265,18 +309,20 @@ class LayaExamplesTests(unittest.TestCase):
             self.assertEqual(laya_examples.main(["--out", str(out)]), 0)
         self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o600)
         self.assertEqual(len(out.read_text().splitlines()), 1)
-        self.assertIn("1 real, 0 nit", err.getvalue())
+        self.assertIn("1 defect, 0 style", err.getvalue())
         with redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()):
             self.assertEqual(laya_examples.main([]), 0)
-        self.assertEqual(json.loads(stdout.getvalue())["label"], "real")
+        self.assertEqual(json.loads(stdout.getvalue())["label"], "defect")
 
     def test_the_example_question_matches_the_calibration_job(self):
         job = Path(__file__).resolve().parent.parent / "k8s" / "laya" / "calibration-job.yaml"
         config = next(d for d in yaml.safe_load_all(job.read_text())
                       if d and d["kind"] == "ConfigMap" and d["metadata"]["name"] == "laya-calibrate-questions")
-        (question,) = json.loads(config["data"]["questions.json"])
-        self.assertEqual((question["id"], question["type"], question["options"]),
-                         (laya_examples.QUESTION, "yesno", [laya_examples.REAL, laya_examples.NIT]))
+        repo = Path(__file__).resolve().parent.parent / "laya-service" / "cmd" / "laya-calibrate" / "questions.json"
+        for questions in (json.loads(config["data"]["questions.json"]), json.loads(repo.read_text())):
+            self.assertEqual(questions, [laya_examples.KIND_QUESTION])
+        self.assertEqual(laya_examples.KIND_QUESTION["type"], "choice")
+        self.assertEqual(laya_examples.KIND_QUESTION["options"], [laya_examples.DEFECT, laya_examples.STYLE])
 
 
 if __name__ == "__main__":

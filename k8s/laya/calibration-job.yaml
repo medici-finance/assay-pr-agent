@@ -28,10 +28,10 @@ spec:
     requests:
       storage: 1Gi
 ---
-# The questions the examples answer. The id and the labels must match what
-# cursor-review-laya-examples writes ("real", labels "real" and "nit"). A calibration
-# applies only to requests that ask exactly this question: same type, instructions,
-# labels and descriptions.
+# The questions the examples answer: the copy of laya-service/cmd/laya-calibrate/questions.json.
+# The id and labels must match what cursor-review-laya-examples writes ("kind", labels "defect"
+# and "style"). A calibration applies only to requests that ask this question: same type,
+# instructions, labels and descriptions (in either option order).
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -41,9 +41,19 @@ metadata:
 data:
   questions.json: |
     [
-      {"id": "real", "type": "yesno",
-       "instructions": "Is this code review finding a real defect that the author should fix, rather than a nit, a style preference or a false alarm?",
-       "options": ["real", "nit"]}
+      {
+        "id": "kind",
+        "type": "choice",
+        "instructions": "What kind of code review finding is this?",
+        "options": [
+          "defect",
+          "style"
+        ],
+        "descriptions": {
+          "defect": "changes how the program behaves: wrong result, crash, data loss, security or availability problem",
+          "style": "naming, wording, formatting or structure only; behaviour is unchanged"
+        }
+      }
     ]
 ---
 apiVersion: batch/v1

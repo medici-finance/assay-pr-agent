@@ -10,6 +10,8 @@ import (
 	"io"
 	"math"
 	"regexp"
+	"sort"
+	"strings"
 	"time"
 )
 
@@ -38,10 +40,18 @@ func (q QuestionSpec) Labels() []string {
 // Digest identifies what the model is asked: the type, the instructions, the labels and their
 // descriptions, but not the id. A temperature fitted for one wording is applied only to a
 // request that asks exactly that, since it is a property of the question as well as the model.
+// A choice's labels are taken in sorted order, so a question asked in either option order (as
+// the calibration job asks it, to cancel laya's first-option bias) has one digest; a score's
+// levels keep their order, which is their meaning.
 func (q QuestionSpec) Digest() string {
 	desc := q.Descriptions
 	if len(desc) == 0 {
 		desc = nil
+	}
+	labels := q.Labels()
+	if q.Type == "choice" {
+		labels = append([]string(nil), labels...)
+		sort.Strings(labels)
 	}
 	// encoding/json writes map keys sorted, so the encoding is canonical.
 	b, _ := json.Marshal(struct {
@@ -49,7 +59,7 @@ func (q QuestionSpec) Digest() string {
 		Instructions string            `json:"instructions"`
 		Options      []string          `json:"options"`
 		Descriptions map[string]string `json:"descriptions"`
-	}{q.Type, q.Instructions, q.Labels(), desc})
+	}{q.Type, q.Instructions, labels, desc})
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
 }
@@ -186,13 +196,23 @@ func Read(r io.Reader) (*File, error) {
 	return &f, nil
 }
 
+// ReversedSuffix names a choice question asked in the reverse option order next to the original
+// in one request ("kind" and "kind.reversed"), as the calibration job asks and callers are told
+// to, so that laya's first-option bias cancels in the average.
+const ReversedSuffix = ".reversed"
+
 // Lookup returns the temperature for a question, or false when the file has none for its id, or
-// has one fitted for a different wording, type or labels.
+// has one fitted for a different wording, type or labels. A choice question "<id>.reversed" uses
+// the temperature of "<id>" when the file has no entry of its own: its digest, which ignores the
+// option order, must still match.
 func (f *File) Lookup(q QuestionSpec) (float64, bool) {
 	if f == nil {
 		return 0, false
 	}
 	c, ok := f.Questions[q.ID]
+	if !ok && q.Type == "choice" && strings.HasSuffix(q.ID, ReversedSuffix) {
+		c, ok = f.Questions[strings.TrimSuffix(q.ID, ReversedSuffix)]
+	}
 	if !ok || c.Type != q.Type || c.SpecSHA256 != q.Digest() {
 		return 0, false
 	}

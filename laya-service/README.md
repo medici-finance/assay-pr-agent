@@ -58,6 +58,10 @@ curl -s http://laya.pr-agent.svc:8080/v1/classify -H 'Content-Type: application/
 
 (The numbers above illustrate the shape; they are not a recorded answer.)
 
+The example shows the API's three question types. For review findings, measured use differs:
+yes/no questions answer inverted or constant, severity is not graded, and choices should be asked
+in both option orders. See [How to query Laya for review findings](#how-to-query-laya-for-review-findings).
+
 Request fields:
 
 - `state` (string, required): the text every question is answered against.
@@ -180,28 +184,39 @@ uncalibrated, and says so.
 JSONL, one example per line:
 
 ```json
-{"text": "Unchecked error\n\nos.Remove can fail, so a failed delete is reported as success.", "question": "real", "label": "real", "source": "https://github.com/org/repo/pull/7#8a7ce0eb8ef8557d5ca1ea73", "evidence": "ledger:repeated-then-gone"}
+{"text": "Code review finding\nFile: internal/store/cleanup.go (line 42)\nLanguage: Go\nFinding: Unchecked error\nWhy it matters: os.Remove can fail, so a failed delete is reported as success.\nCited line: os.Remove(path)", "question": "kind", "label": "defect", "source": "https://github.com/org/repo/pull/7#8a7ce0eb8ef8557d5ca1ea73", "evidence": "disposition:fixed"}
 ```
 
-`text` is what the model reads, `question` an id from the questions file, `label` one of its
+`text` is the state the model reads, `question` an id from the questions file, `label` one of its
 options, `source` where the example came from (kept for tracing, not sent to the model),
-`evidence` how the label was reached (optional, reported, not fitted on). Unknown fields are
-refused, as is a line naming an unknown question or label or holding more than one JSON value
-(and anything after the questions file's array): a fit on silently dropped data would not be the
-fit the file describes.
+`evidence` how the label was reached (optional, counted per question in the calibration file, not
+fitted on). Unknown fields are refused, as is a line naming an unknown question or label or
+holding more than one JSON value (and anything after the questions file's array): a fit on
+silently dropped data would not be the fit the file describes.
 
 `cursor-review-laya-examples` writes them from the outcomes ledger (`outcomes.sqlite3` in the
 reviewer's state directory). It opens the ledger read-only in one deferred transaction and reads
 it through `outcomes.derive()`, so it sees the same threads the reviewer reports. One example per
-finding thread (a finding and its linked repeats), question `real`:
+finding thread (a finding and its linked repeats), for the question `kind` in
+[`cmd/laya-calibrate/questions.json`](cmd/laya-calibrate/questions.json) (the same as the
+CronJob's ConfigMap):
 
 | What happened to the thread | Label | `evidence` | Strength |
 | --- | --- | --- | --- |
-| An operator recorded `fixed` at the thread's latest sighting | `real` | `disposition:fixed` | Recorded |
-| An operator recorded `dismissed` at the thread's latest sighting | `nit` | `disposition:dismissed` | Recorded |
-| Raised at two or more heads, then absent from a later reviewed head | `real` | `ledger:repeated-then-gone` | Derived |
-| Raised at three or more heads, still open at the change's last reviewed head, and that review is at least 14 days old | `nit` | `ledger:ignored` | Derived, weakest |
+| An operator recorded `fixed` at the thread's latest sighting | `defect` | `disposition:fixed` | Recorded |
+| An operator recorded `dismissed` at the thread's latest sighting | `style` | `disposition:dismissed` | Recorded, see below |
+| Raised at two or more heads, then absent from a later reviewed head | `defect` | `ledger:repeated-then-gone` | Derived |
+| Raised at three or more heads, still open at the change's last reviewed head, and that review is at least 14 days old | `style` | `ledger:ignored` | Derived, weakest |
 | Anything else: raised once and gone, or still open on a live change | none | | |
+
+**What the label means.** Laya judges the *kind* of claim a finding makes, a behaviour defect or a
+style point, not whether the claim is true. A finding that claims a crash is a `defect` claim
+even when the claim is wrong. So `fixed` maps to `defect` honestly, but `dismissed` maps to
+`style` only for a finding dismissed as a nit: #91 records one `dismissed` for "a nit" and for
+"not real", and the ledger cannot tell them apart, so a dismissed false alarm about behaviour
+becomes a wrong `style` label. Until dispositions distinguish the two, record `dismissed` only for
+nits if the examples are for Laya, or use `--confirmed-only` and read the per-source counts in
+the calibration file before trusting a fit.
 
 Dispositions are what an operator recorded with `cursor-review-outcomes --disposition`, read with
 the ledger's own `dispositions()` and `confirmed()`: the latest one recorded for each thread's open
@@ -209,21 +224,35 @@ sighting counts, and `pending` clears it. A ledger no operator has written to ha
 table; then every label is derived, and the command says so. A `fixed` or `dismissed` recorded on
 an earlier sighting that a later review repeated is stale (the finding came back): the thread then
 gives no example at all, since neither the person's earlier judgement nor a guess from the
-sightings is safe. `--confirmed-only` uses recorded dispositions alone. Each example carries its
-label source in `evidence`, and the calibration file counts them per question.
+sightings is safe. `--confirmed-only` uses recorded dispositions alone.
 
 The derived labels are guesses about the author's behaviour, not judgements of the finding. A
 finding that disappears may have been fixed, or reworded by the reviewer so it no longer links;
-one the author left at three heads may be a nit, or a real defect the author ignored. Raised once
-and gone is left out because the reviewer may simply not have raised it again. Without
-dispositions, `ledger:ignored` is the only source of `nit`, so expect the job to refuse until
-there are enough of them or dispositions are recorded.
+one the author left at three heads may be a style point, or a real defect the author ignored.
+Raised once and gone is left out because the reviewer may simply not have raised it again.
+Without dispositions, `ledger:ignored` is the only source of `style`, so expect the job to refuse
+until there are enough of them or dispositions are recorded.
 
-The text is the finding as the reviewer posted it: its title, and its message when the ledger
-kept it (sightings recorded before the ledger kept messages have the title only). No reviewed source code
-goes in unless `--with-cited-line` adds the first line the finding cited. An example is left out
-when its text holds what the reviewer refuses to publish, by the same check (`scanners.withheld`):
-a `REVIEW_WITHHELD_IDENTIFIERS` entry, the name of a private repository, or a personal-data shape.
+The state is labelled, key facts first, as the query rules below recommend:
+
+```text
+Code review finding
+File: <path> (line N)
+Language: <from the file extension>
+Finding: <title>
+Why it matters: <message>
+Trigger: <verification trigger, when the ledger has one>
+Consequence: <verification consequence, when the ledger has one>
+Cited line: <the first line the finding cited>
+```
+
+Never a diff. It is kept under 1200 characters (about 300 tokens): the message is cut first, then
+the cited line and the verification lines are dropped; the title and file never are. The cited
+line is reviewed source code, but the one line the forge already shows beside the comment, and it
+helped the model; `--no-cited-line` leaves it out. Sightings recorded before the ledger kept
+messages have no `Why it matters` line. An example is left out when its text holds what the
+reviewer refuses to publish, by the same check (`scanners.withheld`): a
+`REVIEW_WITHHELD_IDENTIFIERS` entry, the name of a private repository, or a personal-data shape.
 It is also left out when its source names a withheld identifier. A private repository's own
 findings are kept under their change's address: the file stays in the cluster, and an example has
 to say where it came from. The private repositories are read from the project configuration, as
@@ -246,8 +275,14 @@ laya-calibrate --examples examples.jsonl --questions questions.json --out calibr
   --endpoint http://laya.pr-agent.svc:8080
 ```
 
-`questions.json` is a JSON array of request questions (the one the CronJob uses is in
-`k8s/laya/calibration-job.yaml`). The job sends each example to `/v1/classify` with
+`questions.json` is a JSON array of request questions
+([`cmd/laya-calibrate/questions.json`](cmd/laya-calibrate/questions.json), also in the CronJob's
+ConfigMap). A `yesno` question is refused with an error pointing here: laya's yes/no head answers
+inverted or constant on review findings (below). The job asks every `choice` question in both
+option orders in one request (`<id>` and `<id>.reversed`) and averages the two answers'
+probabilities by label, which cancels laya's first-option bias; the fit, the metrics and the
+answer judged (the most probable option of the average) all use the average. A `score` question
+is asked in its own order only, since its levels are ordered. The job sends each example to `/v1/classify` with
 `"calibrate": false`, at most `--concurrency` (default 2) at once. A 503 or 429 is retried after its
 `Retry-After` (capped at 60 s), a 5xx or a connection error after 1, 2, 4, ... s, up to
 `--retries` (default 5) times; any other error, a 4xx, or answers from two model revisions stop
@@ -321,6 +356,51 @@ variables Kubernetes sets; on an IPv6-only cluster that address needs brackets, 
 does not add). A new calibration changes every number the service returns, so a
 person reading the metrics before it goes live is wanted anyway, and it takes a restart, which is
 an operator's act.
+
+## How to query Laya for review findings
+
+Measured on 26 real findings from this repository's reviews, each asked in several forms (the
+research summary is linked from PR #125):
+
+- **Ask a two-option `choice` with neutral keys and a description for each option**, not a
+  `yesno`. The `kind` question in `cmd/laya-calibrate/questions.json` (`defect`: changes how the
+  program behaves; `style`: naming, wording, formatting or structure only) read the kind of
+  finding at accuracy 0.96 and AUC 0.96. The yes/no (`noul`) questions came out inverted or
+  constant, consistent with upstream issues #156 and #1244; the calibration job refuses them.
+- **Send a labelled state, key facts first, with the cited line** (the format under
+  [The examples](#the-examples)). Title and message alone, or a state with the diff hunk, did
+  worse: the hunk tripled the tokens, lowered accuracy and increased the order bias.
+- **Ask every choice in both option orders and average by label.** Laya favours the first option,
+  more so on longer states. Send the question as `<id>` and again as `<id>.reversed` with the
+  options reversed; a loaded calibration applies to both (its digest ignores the option order),
+  and averaging the two calibrated answers is close to, though not exactly, the average the
+  temperature was fitted on.
+- **Keep the state short**, under about 300 tokens.
+- **Do not ask Laya for severity.** A five-level severity question piled real defects into the
+  middle levels and could not grade them; severity stays with the review model.
+- **Laya reads the kind of claim, not its truth.** A wrong finding that claims a crash is still a
+  `defect` claim. Use the answer to route or filter findings by kind, not to decide whether a
+  finding is real.
+
+## Fine-tuning before calibrating
+
+Calibration fits one temperature per question. A temperature never changes which option is most
+probable, so it cannot make a model that ranks findings badly rank them well: it fixes how sure
+the model says it is, not what it answers. Fine-tune first, if the zero-shot accuracy on your own
+findings is not good enough, then calibrate the fine-tuned checkpoint (its new revision needs a
+new calibration anyway).
+
+`cursor-review-laya-examples --format laya-train` writes the same examples as rows for laya's own
+fine-tuning (`laya.train.finetune`), one JSON object per line:
+
+```json
+{"state": "Code review finding\nFile: ...", "questions": [{"id": "kind", "type": "choice", "instructions": "What kind of code review finding is this?", "criteria": {"defect": "...", "style": "..."}}], "expected": {"kind": "defect"}}
+```
+
+The question is in laya's own form (`criteria` for the option descriptions). Upstream suggests a
+few hundred examples. This shape follows upstream's description of the trainer's input; check it
+against the `laya.train` version you train with before a long run, since it was not exercised
+here.
 
 ## How it is built
 
