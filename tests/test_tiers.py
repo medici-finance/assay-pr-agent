@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import yaml
 
-from cursor_pr import cli, context, discovery, engine
+from cursor_pr import cli, context, discovery, engine, source
 from cursor_pr.config import project_from
 from cursor_pr.poll import Jobs, cycle, run_review
 
@@ -102,6 +102,50 @@ class TierTests(unittest.TestCase):
             code = cli.main()
         return code, json.loads(out.getvalue())
 
+    def test_monthly_allowance_skips_fresh_inference_but_allows_a_cached_pass(self):
+        project = project_from(dict(provider="github", url="https://github.com/acme/app", checkout=str(self.root), requester_ids=[7]))
+        state = self.root.parent / "state"
+        state.mkdir()
+        local = source.local_change(self.root, "main", "HEAD")
+        self.answers(review=answer())
+
+        def check(*options):
+            args = cli.parser().parse_args(["--repo", str(self.root), "--change", "acme/app#3",
+                                            "--cache-dir", str(self.root.parent / "cache"),
+                                            "--max-input-tokens", "6000", *options])
+            args.forge_project = project
+            args.expected_change_url = project.change_url(3)
+            args.forge_state = state
+            return cli.execute(args)
+
+        with patch.object(cli, "forge_change", return_value=local) as get_change, \
+             patch.object(cli.monthly_budget, "datetime") as clock:
+            clock.now.return_value = datetime(2026, 11, 1, tzinfo=timezone.utc)
+            with patch.dict(os.environ, {"REVIEW_MONTHLY_INPUT_TOKENS": "1"}):
+                estimate, code = check("--estimate")
+                self.assertEqual(code, 0)
+                self.assertFalse((state / "monthly-review-budget.sqlite3").exists())
+                refused, code = check()
+                self.assertEqual((code, refused["passes"][0]["state"]), (2, "monthly-budget-skipped"))
+                self.assertEqual(refused["cursor_invocations"], 0)
+            with patch.dict(os.environ, {"REVIEW_MONTHLY_INPUT_TOKENS": str(estimate["estimated_input_tokens"])}):
+                allowed, code = check()
+                self.assertEqual((code, allowed["cursor_invocations"]), (0, 1))
+                cached, code = check()
+                self.assertEqual((code, cached["cache_hit"], cached["cursor_invocations"]), (0, True, 0))
+                with patch.dict(os.environ, {"REVIEW_MONTHLY_INPUT_TOKENS": ""}):
+                    cached, code = check()
+                    self.assertEqual((code, cached["cache_hit"], cached["cursor_invocations"]), (0, True, 0))
+                self.write("src/app.py", "def compute(value):\n    return value + 1\n")
+                self.commit("Moved")
+                get_change.return_value = source.local_change(self.root, "main", "HEAD")
+                refused, code = check()
+                self.assertEqual((code, refused["passes"][0]["state"]), (2, "monthly-budget-skipped"))
+            with patch.dict(os.environ, {"REVIEW_MONTHLY_INPUT_TOKENS": ""}):
+                refused, code = check()
+                self.assertEqual((code, refused["passes"][0]["budget_reason"]),
+                                 (2, "Monthly review allowance configuration is invalid"))
+
     def test_budget_is_a_multiple_of_the_configured_limit(self):
         for limit in (6000, 9000):
             for tier, times in (("regular", 1), ("mid", 2), ("max", 10)):
@@ -176,6 +220,19 @@ class TierTests(unittest.TestCase):
         with patch.object(cli, "post_comment") as post:
             cli.publish("org/repo#1", self.head, report)
         self.assertIn("Some retained findings are unverified.", post.call_args.args[3])
+
+    def test_max_estimates_each_prompt_with_the_selected_model(self):
+        model = "gpt-4-turbo"
+        code, report = self.check("--tier", "max", "--model", model)
+        self.assertEqual((code, report["state"]), (0, "reviewed"))
+        prompts = self.prompts()
+        self.assertEqual([kind for kind, _ in prompts], ["review", "deep", "verification"])
+        self.assertEqual(
+            [(row["name"], row["estimated_input_tokens"]) for row in report["passes"]],
+            [(kind, engine.tokens(prompt, model)) for kind, prompt in prompts],
+        )
+        self.assertTrue(any(engine.tokens(prompt, model) != engine.tokens(prompt, "gpt-4o")
+                            for _, prompt in prompts))
 
     def test_max_reuses_the_mid_prompt_then_runs_a_deep_pass(self):
         self.check("--tier", "mid")
@@ -301,6 +358,23 @@ class TierTests(unittest.TestCase):
             _, advised = self.check(*args, "--qualgen-store", str(self.root / "qualgen"))
         self.assertEqual(plain["degraded"], [])
         self.assertEqual((advised["delivered"], advised["degraded"]), ("max", []))
+
+    def test_history_can_use_spare_capacity_in_the_nonlimiting_encoding(self):
+        target = "src/app.py"
+        self.write(target, (self.root / target).read_text() + "#" + " tiktoken" * 500 + "\n")
+        self.commit("Add token-heavy patch")
+        self.answers(review=answer())
+        raw = {"change description": "Look at return handling.\n" + " hello" * 160}
+        notice = "日本語のテキストです" * 14
+        qualgen = {"state": "complete", "advisories": [
+            {"path": target, "kind": "co-change", "detail": notice},
+        ], "unscreened": []}
+        with patch.object(context, "gather", return_value=raw), patch.object(cli.history, "screen", return_value=qualgen):
+            _, baseline = self.check("--tier", "mid")
+            code, advised = self.check("--tier", "mid", "--qualgen-store", str(self.root / "qualgen"))
+        self.assertEqual((code, advised["state"]), (0, "reviewed"))
+        self.assertIn(notice, self.prompts()[-1][1])
+        self.assertLessEqual(advised["estimated_input_tokens"], baseline["estimated_input_tokens"])
 
     def test_history_leaves_room_to_verify_a_mid_finding(self):
         issue = dict(finding(42, "Check the returned value"), issue_content="behavior " * 1330 + "here")

@@ -135,6 +135,45 @@ class RepairTest(unittest.TestCase):
         sources, patches = repair.capture(self.repo, base, head, ["value.py", "other.py"])
         self.assertEqual(list(sources), ["other.py"])
 
+    def test_a_very_large_directory_replacing_an_allowlisted_file_cannot_block_another(self):
+        (self.repo / "other.py").write_text("OTHER = 0\n")
+        self.git("add", "other.py")
+        self.git("commit", "-qm", "other")
+        base = self.git("rev-parse", "HEAD").decode().strip()
+        blob = self.git("hash-object", "-w", "--stdin", data=b"PART = 0\n").decode().strip()
+        # More than 1 MiB of descendant names, built from objects without touching the filesystem.
+        rows = "".join(f"100644 blob {blob}\tpart{index:06d}{'x' * 40}.py\n" for index in range(25_000))
+        package = self.git("mktree", data=rows.encode()).decode().strip()
+        other = self.git("hash-object", "-w", "--stdin", data=b"OTHER = 1\n").decode().strip()
+        root = self.git("mktree", data=f"100644 blob {other}\tother.py\n040000 tree {package}\tvalue.py\n".encode())
+        head = self.git("commit-tree", root.decode().strip(), "-p", base, "-m", "huge directory").decode().strip()
+        self.git("update-ref", "HEAD", head)
+        sources, patches = repair.capture(self.repo, base, head, ["value.py", "other.py"])
+        self.assertEqual(list(sources), ["other.py"])
+        self.assertEqual(list(patches), ["other.py"])
+
+    def test_a_tree_with_duplicate_entries_fails_closed(self):
+        first = bytes.fromhex(self.git("hash-object", "-w", "--stdin", data=b"A = 1\n").decode().strip())
+        second = bytes.fromhex(self.git("hash-object", "-w", "--stdin", data=b"A = 2\n").decode().strip())
+        raw = b"100644 value.py\0" + first + b"100644 value.py\0" + second
+        tree = self.git("hash-object", "-t", "tree", "-w", "--literally", "--stdin", data=raw).decode().strip()
+        head = self.git("commit-tree", tree, "-p", self.head, "-m", "duplicate").decode().strip()
+        self.git("update-ref", "HEAD", head)
+        self.assertIsNone(repair.capture(self.repo, self.base, head, ["value.py", "other.py"]))
+
+    def test_a_file_that_loses_its_executable_bit_and_changes_stays_repairable(self):
+        self.git("update-index", "--chmod=+x", "value.py")
+        self.git("commit", "-qm", "executable")
+        base = self.git("rev-parse", "HEAD").decode().strip()
+        self.repo.joinpath("value.py").write_text("def value():\n    return 5\n")
+        self.git("add", "value.py")
+        self.git("update-index", "--chmod=-x", "value.py")
+        self.git("commit", "-qm", "regular again")
+        head = self.git("rev-parse", "HEAD").decode().strip()
+        sources, patches = repair.capture(self.repo, base, head, ["value.py"])
+        self.assertEqual(list(sources), ["value.py"])
+        self.assertIn("+    return 5", patches["value.py"])
+
     def test_environment_pathspec_settings_do_not_change_the_capture(self):
         # The other settings already make ls-tree refuse its pathspec, which fails closed.
         for name in ("GIT_LITERAL_PATHSPECS", "GIT_NOGLOB_PATHSPECS"):

@@ -420,7 +420,8 @@ class ShepherdQueue:
 
     def pending_reviews(self):
         """Queued reviews of active jobs, oldest first. The poller runs at most one per cycle: the
-        first whose change it has just read completely, so one unreadable change blocks no other."""
+        first whose change it has just read completely, both in discovery and again just before
+        dispatch, so one unreadable change blocks no other."""
         with self._db() as db:
             return db.execute("""SELECT project,number,comment,head,actor FROM reviews
                 JOIN runs USING(project,number,comment) WHERE runs.status='active' AND reviews.status='queued'
