@@ -163,6 +163,27 @@ class ReviewTest(unittest.TestCase):
         unavailable = estimate("--pre-existing-advisories", old_results=source.ReviewError("base check failed"))
         self.assertEqual(unavailable["pre_existing_advisories"]["omitted"], {"baseline comparison unavailable": 1})
 
+    def test_a_base_scanner_timeout_counts_as_one_advisory_omission(self):
+        file = source.File("script.sh", "@@ -1 +1,2 @@\n+#!/bin/sh\n echo $value\n", "modified")
+        baseline, head = b"echo $value\n", b"#!/bin/sh\necho $value\n"
+        elapsed = 0
+
+        def scan(tool, args, content, timeout=20):
+            nonlocal elapsed
+            if content == baseline:
+                elapsed += timeout
+                raise subprocess.TimeoutExpired(tool, timeout)
+            return [{"code": 2086, "line": 2, "message": "Quote the argument."}]
+
+        result = {"items": [], "cap": 3, "omitted": cli.Counter()}
+        with patch.object(checks.time, "monotonic", side_effect=lambda: elapsed), \
+             patch.object(checks, "BASE_SCAN_SECONDS", 5), \
+             patch.object(checks.shutil, "which", return_value="/scanner"), \
+             patch.object(checks, "blob", side_effect=[head, baseline]), \
+             patch.object(checks, "scan_blob", side_effect=scan):
+            checks.scan_files(self.root, "head", [file], base="base", advisories=result)
+        self.assertEqual(result["omitted"], {"baseline scan time limit": 1})
+
     def test_baseline_budget_excludes_time_spent_scanning_head(self):
         diff = "@@ -1 +1,2 @@\n+#!/bin/sh\n echo $value\n"
         files = [source.File(path, diff, "modified") for path in ("first.sh", "second.sh")]

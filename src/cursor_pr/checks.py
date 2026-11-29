@@ -142,7 +142,7 @@ def baseline_matches(file, rows, head, base, tool, args, deadline, *, locations=
                 return set()
             previous[diagnostic(row, row["line"])] += 1
     except (ReviewError, UnidiffParseError, ValueError, TypeError, KeyError, OSError, subprocess.TimeoutExpired):
-        if omissions is not None:
+        if omissions is not None and time.monotonic() < deadline:
             omissions["baseline comparison unavailable"] += 1
         return set()
     matched = set()
