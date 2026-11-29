@@ -50,6 +50,8 @@ class ShepherdBehaviorTests(unittest.TestCase):
         full = {"test_suites": [dict(counts, test_cases=[{"status": "success"}])]}
         summary = {"test_suites": [dict(counts, build_ids=[21], suite_error=None)]}
         self.assertEqual(behavior.gitlab_suites(full, summary)[0]["build_ids"], [21])
+        contradictory = {"test_suites": [dict(counts, test_cases=[{"status": "failed"}])]}
+        self.assertEqual(behavior.gitlab_suites(contradictory, summary), [])
         self.assertEqual(behavior.gitlab_suites(full, {"test_suites": summary["test_suites"] * 2}), [])
         self.assertEqual(behavior.gitlab_suites(full, {"test_suites": [dict(counts, total_count=2)]}), [])
         truncated = dict(counts, name="truncated", total_count=2, test_cases=[{"status": "success"}])

@@ -173,7 +173,7 @@ class Worker:
                     kind = "repair"
                     update = {"repaired_feedback": feedback_keys}
                 verified = self.check(job, snap)
-                if kind == "repair":
+                if kind == "repair" and self.forge.targeted:
                     update["behavior_parent"] = {"head": verified.head, "base": verified.base, "candidate": commit,
                                                  "checks": list(verified.behavior)}
                 prepared = dict(record, candidate=commit, kind=kind, unprepared=record, **update)
@@ -301,6 +301,8 @@ def main():
     if not isinstance(required, list) or any(not isinstance(c, str) or not c for c in required):
         raise ValueError("SHEPHERD_REQUIRED_CHECKS must be a JSON list of app-ID/check names")
     targeted = json.loads(os.getenv(shepherd_behavior.CONFIG, "{}"))
+    if targeted is None:
+        raise ValueError(f"{shepherd_behavior.CONFIG} must be a JSON object")
     budget = max_input_tokens(state)
     total = int(os.getenv("SHEPHERD_MAX_INPUT_TOKENS", budget * 5))
     attempts = int(os.getenv("SHEPHERD_MAX_ATTEMPTS", "2"))

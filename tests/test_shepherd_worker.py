@@ -22,7 +22,7 @@ class WorkerTests(unittest.TestCase):
         self.root = Path(root.name)
         self.queue = ShepherdQueue(self.root)
         self.project = Project("github", "https://github.com/org/repo", "org/repo", self.root, frozenset({27}))
-        self.forge = Mock(project=self.project)
+        self.forge = Mock(project=self.project, targeted={})
         self.repo = Mock()
         self.job = (self.project.key, 12, 32)
         self.queue.commands(*self.job[:2], [(32, 27, "/shepherd")])
@@ -69,6 +69,7 @@ class WorkerTests(unittest.TestCase):
     @patch("cursor_pr.shepherd_worker.propose")
     def test_ready_receipt_cites_targeted_failure_and_success_for_actual_candidate(self, propose):
         check = ("42/targeted", "loader/reject_missing_key")
+        self.forge.targeted = {check[0]: check[1]}
         self.snap = replace(self.snap, behavior=((*check, "failure"),))
         self.forge.snapshot.return_value = self.snap
         self.reviewed(self.snap.head, ["wrong result"])

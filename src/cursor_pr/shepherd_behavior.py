@@ -1,4 +1,5 @@
 """Exact parent/candidate behavior checks provided by operator-selected CI."""
+from collections import Counter
 import json
 import re
 
@@ -86,9 +87,11 @@ def gitlab_suites(full, summary):
     for suite in details:
         name = suite["name"]
         owned = counts.get(name)
+        outcomes = Counter(case["status"] for case in suite["test_cases"])
         if (not owned or owned.get("suite_error") or not isinstance(owned.get("build_ids"), list)
                 or len(suite["test_cases"]) != suite["total_count"]
-                or not all(suite[key] == owned[key] for key in fields)):
+                or not all(suite[key] == owned[key] for key in fields)
+                or any(outcomes[status] != suite[f"{status}_count"] for status in ("success", "failed", "skipped", "error"))):
             return []  # A hidden case could make a visible result ambiguous.
         result.append(dict(suite, build_ids=owned.get("build_ids")))
     return result

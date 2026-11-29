@@ -251,14 +251,16 @@ class Forge:
         behavior = ()
         if self.targeted and pipeline.get("sha") == head:
             try:
-                if pipeline.get("status") == "success":
-                    pipeline_id = int(pipeline["id"])
-                    jobs = self.get(f"/pipelines/{pipeline_id}/jobs?per_page=100")
-                    if (isinstance(jobs, list) and len(jobs) < 100
-                            and any(shepherd_behavior.gitlab_candidates(jobs, pipeline_id, head, self.targeted))):
+                pipeline_id = int(pipeline["id"])
+                status = pipeline.get("status")
+                if status in ("success", "failed"):
+                    successful = self.get(f"/pipelines/{pipeline_id}/jobs?scope%5B%5D=success&per_page=100")
+                    if not isinstance(successful, list) or len(successful) >= 100:
+                        raise Handoff("The complete set of successful CI jobs could not be read.")
+                    jobs = [*jobs, *successful]
+                if any(shepherd_behavior.gitlab_candidates(jobs, pipeline_id, head, self.targeted)):
+                    if not report:
                         report = self.get(f"/pipelines/{pipeline_id}/test_report")
-                if report and any(shepherd_behavior.gitlab_candidates(jobs, int(pipeline["id"]), head, self.targeted)):
-                    pipeline_id = int(pipeline["id"])
                     summary = self.get(f"/pipelines/{pipeline_id}/test_report_summary")
                     suites = shepherd_behavior.gitlab_suites(report, summary)
                     behavior = shepherd_behavior.gitlab_checks(jobs, suites, pipeline_id, head, target["commit"]["id"],
