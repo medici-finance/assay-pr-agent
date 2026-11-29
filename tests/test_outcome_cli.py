@@ -107,6 +107,12 @@ class DispositionTests(unittest.TestCase):
         self.assertIn("requires a finding ID", stderr.getvalue())
         self.assertFalse((self.state / outcomes.NAME).exists())
 
+    def test_change_numbers_must_fit_the_ledger_integer_type(self):
+        with redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit) as failure:
+            self.run_cli(change="https://github.com/acme/app/pull/9223372036854775808")
+        self.assertEqual(failure.exception.code, 2)
+        self.assertIn("canonical GitHub pull request or GitLab merge request URL", stderr.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

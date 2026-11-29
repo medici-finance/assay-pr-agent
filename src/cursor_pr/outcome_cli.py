@@ -17,7 +17,8 @@ def change_url(value):
     except ValueError as exc:
         raise argparse.ArgumentTypeError("Use the canonical GitHub pull request or GitLab merge request URL") from exc
     if (url.scheme != "https" or not url.hostname or url.username or url.password or url.query or url.fragment
-            or not re.fullmatch(r"/[^/]+(?:/[^/]+)+/(?:pull|-/merge_requests)/[1-9][0-9]*", url.path)):
+            or not re.fullmatch(r"/[^/]+(?:/[^/]+)+/(?:pull|-/merge_requests)/[1-9][0-9]{0,18}", url.path)
+            or int(url.path.rsplit("/", 1)[-1]) > 2**63 - 1):
         raise argparse.ArgumentTypeError("Use the canonical GitHub pull request or GitLab merge request URL")
     return value
 
