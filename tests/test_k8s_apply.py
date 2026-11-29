@@ -89,6 +89,19 @@ class ManualInstallTests(TestCase):
         self.assertNotIn("Rollout", submitted)
         self.assertNotIn("Deployment", submitted)
 
+    def test_site_policy_and_secret_resources_stay_before_workloads(self):
+        extra = [{"apiVersion": "cilium.io/v2", "kind": "CiliumNetworkPolicy",
+                  "metadata": {"name": "site-egress", "namespace": "pr-agent-isolated"}},
+                 {"apiVersion": "external-secrets.io/v1beta1", "kind": "ExternalSecret",
+                  "metadata": {"name": "forge", "namespace": "pr-agent-isolated"}}]
+        with patch.object(installer, "ensure_seed"), patch.object(installer, "apply") as apply:
+            installer.reconcile(yaml.safe_dump_all(self.rendered_objects() + extra))
+        batches = [{item["kind"] for item in call.args[0].get("items", [])} for call in apply.call_args_list]
+        middle = next(batch for batch in batches if "CiliumNetworkPolicy" in batch)
+        self.assertIn("ExternalSecret", middle)
+        self.assertNotIn("Deployment", middle)
+        self.assertEqual(batches[-1], {"Deployment"})
+
     def test_concurrent_create_and_failed_create(self):
         seed = {"metadata": {"name": installer.SEED, "namespace": "example"}}
         missing = CompletedProcess([], 0, stdout="")
