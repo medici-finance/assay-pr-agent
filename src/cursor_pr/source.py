@@ -163,18 +163,21 @@ def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy
         if not posted and legacy is not None and legacy.is_file():
             posted = legacy.read_text() in ("posted\n", keys[0] + "\n")
         run_forge("comment", project, publication=publication(project, number, head, body, posted))
-        if recovery is not None:
-            path, outcome = recovery
-            try:
-                path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                durable_private_file(path, outcome)
-            except OSError as err:
-                log.warning("Could not record the confirmed replacement summary (%s)", type(err).__name__)
-        if not posted:
-            private_file(primary, "posted")
-        if legacy is not None and (not posted or (fitted_posted and not legacy.is_file())):
-            # Older workers check for the file. New workers also verify which fitted body it records.
-            private_file(legacy, keys[0])
+        try:
+            if not posted:
+                private_file(primary, "posted")
+            if legacy is not None and (not posted or (fitted_posted and not legacy.is_file())):
+                # Older workers check for the file. New workers also verify which fitted body it records.
+                private_file(legacy, keys[0])
+        finally:
+            if recovery is not None:
+                # Once the request can recover as complete, an identical later request must deduplicate.
+                path, outcome = recovery
+                try:
+                    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    durable_private_file(path, outcome)
+                except OSError as err:
+                    log.warning("Could not record the confirmed replacement summary (%s)", type(err).__name__)
 
 
 def valid_sha(value):

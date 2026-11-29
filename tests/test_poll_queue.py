@@ -1,6 +1,7 @@
 import argparse
 from contextlib import closing, contextmanager, nullcontext
 import errno
+import hashlib
 from datetime import datetime, timezone
 import io
 import json
@@ -482,6 +483,8 @@ class QueueRestartTests(unittest.TestCase):
                     FROM requests WHERE comment=?""", comment), [("partial", 2, replacement, None, None, None)])
                 self.assertIsNone(jobs.next())
                 self.assertFalse(source.replacement_receipt(self.state, job, replacement).exists())
+                marker_key = hashlib.sha256(json.dumps([self.gh.key, 3, replacement, f"Summary at {replacement}"]).encode())
+                self.assertTrue((self.state / "publications" / (marker_key.hexdigest() + ".posted")).is_file())
 
     def test_replacement_failure_is_logged_without_losing_the_published_outcome(self):
         original, replacement = "a" * 40, "b" * 40
