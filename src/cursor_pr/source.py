@@ -4,6 +4,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
+from itertools import chain
 import json
 import logging
 import os
@@ -136,10 +137,15 @@ def replacement_receipt(state, request, head):
 
 
 def receipt_state(path):
-    try:
-        return path.read_text(encoding="utf-8").strip() or None
-    except (OSError, ValueError):
-        return None
+    # A confirmation saved after a marker failure also acts as the exact summary's deduplication record.
+    alternatives = (path.parent / "confirmed").glob(f"*.{path.stem}.replacement")
+    for candidate in chain((path,), alternatives):
+        try:
+            if outcome := candidate.read_text(encoding="utf-8").strip():
+                return outcome
+        except (OSError, ValueError):
+            continue
+    return None
 
 
 def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy_dedupe_body=None, recovery=None):
@@ -153,23 +159,39 @@ def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy
     keys = [hashlib.sha256(json.dumps([project.key, number, head, key_body]).encode()).hexdigest()
             for key_body in key_bodies]
     primary = directory / (keys[0] + ".posted")
+    confirmed = directory / "confirmed"
     legacy = directory / (keys[1] + ".posted") if len(keys) == 2 and keys[0] != keys[1] else None
     with ExitStack() as locks:
         for key in sorted(set(keys)):
             lock = locks.enter_context((directory / (key + ".lock")).open("a"))
             fcntl.flock(lock, fcntl.LOCK_EX)
         fitted_posted = primary.is_file()
-        posted = fitted_posted
+        posted = fitted_posted or any(path.is_file() for path in confirmed.glob(f"{keys[0]}.*.replacement"))
         if not posted and legacy is not None and legacy.is_file():
             posted = legacy.read_text() in ("posted\n", keys[0] + "\n")
         run_forge("comment", project, publication=publication(project, number, head, body, posted))
-        if not posted:
-            private_file(primary, "posted")
-        if legacy is not None and (not posted or (fitted_posted and not legacy.is_file())):
-            # Older workers check for the file. New workers also verify which fitted body it records.
-            private_file(legacy, keys[0])
-        if recovery is not None:
-            # A replacement is recoverable once its summary is protected against duplicate posts.
+        try:
+            if not posted:
+                private_file(primary, "posted")
+            if legacy is not None and (not posted or (fitted_posted and not legacy.is_file())):
+                # Older workers check for the file. New workers also verify which fitted body it records.
+                private_file(legacy, keys[0])
+        except OSError as err:
+            if recovery is None:
+                raise
+            path, outcome = recovery
+            request = path.stem if path is not None else "standalone"
+            try:
+                confirmed.mkdir(exist_ok=True, mode=0o700)
+                durable_private_file(confirmed / f"{keys[0]}.{request}.replacement", outcome)
+            except OSError as confirmation_error:
+                log.warning("Replacement summary is confirmed, but its deduplication record could not be saved (%s)",
+                            type(confirmation_error).__name__)
+                return
+            log.warning("Saved confirmed replacement after a deduplication marker write failed (%s)", type(err).__name__)
+            if path is None or path.parent == directory:
+                return
+        if recovery is not None and recovery[0] is not None:
             path, outcome = recovery
             try:
                 path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)

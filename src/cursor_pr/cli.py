@@ -1397,16 +1397,17 @@ def review_and_publish(args, *, replacement=False):
         report["receipt"] = receipt.build(report)
     if args.post:
         options = {}
-        if replacement and args.request:
-            args.replacement_receipt = replacement_receipt(args.queue.parent, request_row(args), report["head"])
-            options["recovery"] = (args.replacement_receipt, report["state"])
+        if replacement:
+            path = replacement_receipt(args.queue.parent, request_row(args), report["head"]) if args.request else None
+            args.replacement_receipt = path
+            options["recovery"] = (path, report["state"])
         try:
             publish(args.change, report["head"], report, project=getattr(args, "forge_project", None),
                     state=getattr(args, "forge_state", None), **options)
         except (ReviewError, OSError, ValueError, subprocess.TimeoutExpired) as err:
             return dict(report, publication="failed", publication_error=str(err) or type(err).__name__), 2
         report["publication"] = "posted-or-already-present"
-        if (options and receipt_state(args.replacement_receipt) != report["state"]
+        if (replacement and args.request and receipt_state(args.replacement_receipt) != report["state"]
                 and not remember_published_summary(args, report["head"], report["state"], attempt=2)):
             # Give the child a chance to settle the confirmed result before any more forge waits.
             return dict(report, forge_status="skipped", inline_publication="skipped"), code

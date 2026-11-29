@@ -278,16 +278,34 @@ class ReceiptTests(unittest.TestCase):
         self.assertNotEqual(first["Body"], retried["Body"])
         self.assertTrue(retried["AlreadyPosted"])
 
-    def test_replacement_requires_a_confirmed_deduplication_marker(self):
+    def test_replacement_confirmation_survives_a_failed_deduplication_marker(self):
         project = SimpleNamespace(key="github/org/repo", visibility="private")
         head = "a" * 40
         with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge") as forge:
             state = Path(tmp)
-            path = source.replacement_receipt(state, (project.key, 1, 81), head)
+            job = (project.key, 1, 81)
+            path = source.replacement_receipt(state, job, head)
             with patch.object(source, "private_file", side_effect=OSError("marker write failed")), \
-                 self.assertRaisesRegex(OSError, "marker write failed"):
+                 self.assertLogs("cursor_pr.source", level="WARNING"):
                 source.post_comment(project, 1, head, "Replacement summary", state, recovery=(path, "reviewed"))
-            forge.assert_called_once()
+            self.assertEqual(source.receipt_state(path), "reviewed")
+            self.assertIsNone(source.receipt_state(source.replacement_receipt(state, job, "b" * 40)))
+            self.assertEqual(list((state / "publications").glob("*.posted")), [])
+            path.unlink(missing_ok=True)  # Queue settlement removes the ordinary per-request receipt.
+            source.post_comment(project, 1, head, "Replacement summary", state)
+            source.post_comment(project, 1, head, "Different summary", state)
+        self.assertEqual([call.kwargs["publication"]["AlreadyPosted"] for call in forge.call_args_list],
+                         [False, True, False])
+
+    def test_failed_forge_write_cannot_record_a_replacement_confirmation(self):
+        project = SimpleNamespace(key="github/org/repo", visibility="private")
+        head = "a" * 40
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(source, "run_forge", side_effect=source.ReviewError("forge refused")):
+            state = Path(tmp)
+            path = source.replacement_receipt(state, (project.key, 1, 81), head)
+            with self.assertRaisesRegex(source.ReviewError, "forge refused"):
+                source.post_comment(project, 1, head, "Replacement summary", state, recovery=(path, "reviewed"))
             self.assertIsNone(source.receipt_state(path))
             self.assertEqual(list((state / "publications").glob("*.posted")), [])
 

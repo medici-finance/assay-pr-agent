@@ -486,6 +486,28 @@ class QueueRestartTests(unittest.TestCase):
                 marker_key = hashlib.sha256(json.dumps([self.gh.key, 3, replacement, f"Summary at {replacement}"]).encode())
                 self.assertTrue((self.state / "publications" / (marker_key.hexdigest() + ".posted")).is_file())
 
+    def test_restart_recovers_replacement_after_deduplication_marker_failure(self):
+        original, replacement = "a" * 40, "b" * 40
+        jobs = Jobs(self.state)
+        jobs.enqueue(*self.job)
+        self.assertEqual(jobs.next(), self.job)
+        args = child_of(self.state, self.job)
+        cli.claim_head(args, original)
+        self.assertTrue(cli.remember_published_summary(args, original, "reviewed"))
+        self.assertTrue(cli.retarget_request(args, original, replacement))
+        path = source.replacement_receipt(self.state, self.job, replacement)
+        with patch.object(source, "run_forge") as forge, \
+             patch.object(source, "private_file", side_effect=OSError("marker write failed")), \
+             self.assertLogs("cursor_pr.source", level="WARNING"):
+            source.post_comment(self.gh, 3, replacement, "Replacement summary", self.state,
+                                recovery=(path, "partial"))
+            jobs, logged = self.restart()
+            self.assertIn(f"kept its published summary at {replacement}", logged[0])
+            self.assertEqual(self.sql("SELECT status, head FROM requests"), [("partial", replacement)])
+            self.assertIsNone(jobs.next())
+            source.post_comment(self.gh, 3, replacement, "Replacement summary", self.state)
+        self.assertEqual([call.kwargs["publication"]["AlreadyPosted"] for call in forge.call_args_list], [False, True])
+
     def test_poller_keeps_the_confirmed_replacement_report_when_child_cannot_save_it(self):
         original, replacement = "a" * 40, "b" * 40
         jobs = Jobs(self.state)
