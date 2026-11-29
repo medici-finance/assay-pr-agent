@@ -20,7 +20,7 @@ from .config import FINDINGS_SETTINGS, load_config
 from .shepherd_queue import ShepherdQueue
 from .shepherd_settings import SettingsUnavailable, locked_settings
 from .credentials import SETUP_INPUTS, forge_credentials
-from .discovery import poll_project, record_writer_reviews, refresh_shepherd_commands, retry_command
+from .discovery import poll_project, refresh_shepherd_commands, retry_command, writer_reads
 from .manager import ConfigurationWatch
 from .login import auth_mode, ensure_session, login_directory
 from . import acknowledge, buildinfo, history, setup, providers, requester_access
@@ -60,9 +60,10 @@ class Jobs:
         # When this process last read each change, by the steady clock. Not kept across a restart,
         # after which the saved wall-clock times are all there is.
         self.read = {}
-        # Each project's intake order of writer requests: (attempted, turn) by (change, author, comment).
-        self.role_order = {}
-        self.role_turns = 0
+        # The writer authorization queue: when each (project, change, author) was last attempted, or
+        # first seen, by a counter that only grows.
+        self.read_order = {}
+        self.read_turns = 0
         settled = []
         with closing(sqlite3.connect(self.path)) as db, db:
             # One transaction for the schema and the recovery: sqlite3 opens none for DDL by itself,
@@ -154,9 +155,15 @@ class Jobs:
                 db.execute("INSERT INTO acknowledgements (project, number, comment) VALUES (?,?,?)",
                            (project, number, comment))
 
-    def next_role_turn(self):
-        self.role_turns += 1
-        return self.role_turns
+    def next_read_turn(self):
+        self.read_turns += 1
+        return self.read_turns
+
+    def queued_for(self, project, number, author):
+        with closing(sqlite3.connect(self.path)) as db:
+            return [(project, number, comment) for (comment,) in db.execute(
+                """SELECT comment FROM requests WHERE project=? AND number=? AND requester=? AND status='queued'
+                ORDER BY rowid""", (project, number, author))]
 
     def set_requester(self, job, author):
         """Record the author recovered for a queued row kept from before authors were stored."""
@@ -592,29 +599,6 @@ def dispatch_review(project, state, jobs, job, runner, ack, *, allowed):
     return status
 
 
-def dispatch_writer_reviews(projects, state, jobs, waiting, runner, ack):
-    """Verify each queued writer request's current permission before claiming it.
-
-    Every forge call has its own time limit, so a slow lookup or a long review cannot use up the
-    checks of the requests after it. A request whose check is unavailable stays queued."""
-    for job, author in waiting.items():
-        project = projects[job[0]]
-        try:
-            if author is None:
-                # A row queued before authors were stored: read the author of its comment again.
-                author = requester_access.comment_author(project, job[1], job[2])
-                if type(author) is int and not jobs.set_requester(job, author):
-                    continue
-            decision = author if author is None or author is False else requester_access.allowed(project, job[1], author)
-        except Exception:
-            log.exception("Could not verify requester before dispatch of %s #%d comment %d", *job)
-            decision = None
-        if decision is False:
-            dispatch_review(project, state, jobs, job, runner, ack, allowed=False)
-        elif decision is True:
-            dispatch_review(project, state, jobs, job, runner, ack, allowed=True)
-
-
 def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
     if ack is not None:
         ack.settle(projects)
@@ -676,18 +660,17 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
             shepherd_reviews(queue, projects, state, pending)
         except (sqlite3.Error, OSError, SettingsUnavailable):
             log.exception("Shepherd review queue unavailable; will retry next cycle")
-    # Forge permission reads for new writer requests wait until the reviews already queued have run.
-    for intake in writer_intake:
+    # Writer requests, new and queued, need forge reads: they wait until the reviews already queued have
+    # run, and share one fair queue with one cap per cycle.
+    writers = [(projects[key], (key, number, comment), author) for key, number, comment, author in jobs.queued()
+               if key in projects and projects[key].requester_policy == requester_access.FORGE_WRITE]
+    if writer_intake or writers:
         try:
-            record_writer_reviews(*intake)
+            writer_reads(jobs, writer_intake, ack is not None, writers,
+                         lambda project, job, allowed: dispatch_review(project, state, jobs, job, runner, ack,
+                                                                       allowed=allowed))
         except Exception:
-            log.exception("Writer request intake failed for %s; will retry next cycle", intake[0].key)
-    if writer_intake and ack is not None:
-        ack.mark(projects)
-    writer_waiting = {(key, number, comment): author for key, number, comment, author in jobs.queued()
-                      if key in projects and projects[key].requester_policy == requester_access.FORGE_WRITE}
-    if writer_waiting:
-        dispatch_writer_reviews(projects, state, jobs, writer_waiting, runner, ack)
+            log.exception("Writer authorization unavailable; will retry next cycle")
 
 
 @contextmanager

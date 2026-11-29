@@ -18,8 +18,8 @@ from .shepherd_settings import SettingsUnavailable, locked_settings
 from .source import ReviewError, reviewer_token, run_forge
 
 log = logging.getLogger(__name__)
-ROLE_LOOKUPS_PER_PROJECT = 16
-NOTE_READS_PER_PROJECT = 16
+# Forge reads for writer requests per cycle, for intake and queued requests together.
+READS_PER_CYCLE = 16
 # Each forge call has its own time limit, so no lookup can use up the time of the next one.
 NOTE_SECONDS = 15
 # A request is a comment holding exactly one of these commands. The value is the review tier, or
@@ -286,42 +286,71 @@ def record_review(project, jobs, number, note, acknowledge, *, bounded=False):
     return True
 
 
-def record_writer_reviews(project, jobs, candidates, listed, still_open, acknowledge):
-    """Check current writer access for listed requests, at most ROLE_LOOKUPS_PER_PROJECT identities and
-    NOTE_READS_PER_PROJECT GitLab notes per poll. Every intake reads the role afresh.
+def writer_reads(jobs, intake, acknowledge, queued=(), dispatch=None):
+    """Check current writer access for new and queued writer requests, in one fair queue with one cap.
 
-    One fair order: requests never attempted come first, by when they were first seen, then the rest by
-    when they were last attempted. Every request that gets a forge read moves to the back, whatever the
-    outcome, so no group of unavailable checks can hold the others back."""
-    order = jobs.role_order.setdefault(project.key, {})
+    intake holds (project, candidates, listed, still_open) per project read this cycle; queued holds
+    (project, job, author) for rows already queued. Work is grouped by (project, change, author), the
+    identity a permission read decides. Items are served by when each was last attempted, a new item
+    counting from when it was first seen, and every item that gets a read moves to the back. At most
+    READS_PER_CYCLE forge reads run: role checks, author recoveries and GitLab note reads. The rest wait
+    for the next cycle. dispatch(project, job, allowed) settles or starts a queued request."""
+    order = jobs.read_order
+    present = {}
+    for project, candidates, _, _ in intake:
+        for (number, author, comment), note in candidates.items():
+            present.setdefault((project.key, number, author), (project, {}))[1][comment] = note
+    for project, job, author in queued:
+        # A row queued before authors were stored is its own item until its author is read again.
+        present.setdefault((project.key, job[1], author if author is not None else ("comment", job[2])),
+                           (project, {}))
+    read = {project.key: (listed, still_open) for project, _, listed, still_open in intake}
     for key in list(order):
-        # Its change was read and the request is settled, edited or gone, or a complete listing
-        # shows the change is no longer open.
-        if key not in candidates and (key[0] in listed or (still_open is not None and key[0] not in still_open)):
-            del order[key]
-    for key in candidates:
-        order.setdefault(key, (0, jobs.next_role_turn()))
-    checked, lookups, reads = {}, 0, 0
-    for key in sorted(candidates, key=order.__getitem__):
-        number, author, comment = key
-        identity = number, author
-        if identity not in checked:
-            if lookups >= ROLE_LOOKUPS_PER_PROJECT:
+        if key not in present and key[0] in read:
+            listed, still_open = read[key[0]]
+            if key[1] in listed or (still_open is not None and key[1] not in still_open):
+                del order[key]  # Its change was read and nothing is left of it, or the change is closed.
+    for key in present:
+        order.setdefault(key, jobs.next_read_turn())
+    reads = 0
+    for key in sorted(present, key=order.__getitem__):
+        if reads >= READS_PER_CYCLE:
+            break
+        project, comments = present[key]
+        _, number, author = key
+        order[key] = jobs.next_read_turn()
+        reads += 1
+        try:
+            if type(author) is not int:
+                job = project.key, number, author[1]
+                recovered = requester_access.comment_author(project, number, author[1])
+                if recovered is False and dispatch is not None:
+                    dispatch(project, job, False)
+                elif type(recovered) is int:
+                    jobs.set_requester(job, recovered)  # Checked as its author's item from the next cycle.
+                if recovered is not None:
+                    del order[key]
                 continue
-            lookups += 1
-            checked[identity] = requester_access.allowed(project, number, author)
-        decision = checked[identity]
-        if decision is True and project.provider == "gitlab":
-            if reads >= NOTE_READS_PER_PROJECT:
-                continue
-            reads += 1
-        order[key] = 1, jobs.next_role_turn()
-        if decision is False:
-            jobs.enqueue(project.key, number, comment, "ignored")
-            del order[key]
-        elif decision is True and record_review(
-                project, jobs, number, candidates[key], acknowledge, bounded=True) is not None:
-            del order[key]
+            decision = requester_access.allowed(project, number, author)
+            settled = decision is not None
+            for comment, note in comments.items():
+                if decision is False:
+                    jobs.enqueue(project.key, number, comment, "ignored")
+                elif decision is True:
+                    if project.provider == "gitlab":
+                        if reads >= READS_PER_CYCLE:
+                            settled = False
+                            continue
+                        reads += 1
+                    if record_review(project, jobs, number, note, acknowledge, bounded=True) is None:
+                        settled = False
+            if decision is not None and dispatch is not None:
+                for job in jobs.queued_for(project.key, number, author):
+                    dispatch(project, job, decision)
+            if settled:
+                del order[key]
+        except Exception:
+            log.exception("Writer authorization failed for %s #%d; will retry next cycle", project.key, number)
 
 
 def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, review_numbers=(), seen=None,
@@ -335,7 +364,7 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
     verified is added to seen; only those may have their private review dispatched this cycle.
 
     With writer_intake, a list, the forge permission checks of new writer requests are added to it for
-    the caller to run after the reviews already queued, instead of being run here.
+    the caller to run with the queued writer requests after the reviews already queued, instead of here.
     """
     numbers, listing_complete = open_changes(project)
     opened = numbers
@@ -403,9 +432,9 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
                                         for number, notes in threads.items() if complete or number in active],
                           time.time(), *idle)
     if project.requester_policy == requester_access.FORGE_WRITE:
-        intake = project, jobs, candidates, listed, set(opened) if listing_complete else None, ack is not None
+        intake = project, candidates, listed, set(opened) if listing_complete else None
         if writer_intake is None:
-            record_writer_reviews(*intake)
+            writer_reads(jobs, [intake], ack is not None)
         else:
             writer_intake.append(intake)
     if handoff_failed:
