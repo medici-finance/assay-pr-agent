@@ -442,6 +442,7 @@ dependencies = [
     { name = "httpx" },
     { name = "markdown-it-py" },
     { name = "pr-agent" },
+    { name = "tiktoken" },
 ]
 
 [package.metadata]
@@ -449,6 +450,7 @@ requires-dist = [
     { name = "httpx" },
     { name = "markdown-it-py", specifier = "==4.3.0" },
     { name = "pr-agent", specifier = "==0.50.0" },
+    { name = "tiktoken" },
 ]
 
 [[package]]
