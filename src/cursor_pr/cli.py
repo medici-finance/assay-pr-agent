@@ -527,7 +527,7 @@ PROPOSED_TITLE = "With this change's proposed review rules (advisory, does not a
 PROPOSED_ROWS = 10
 
 
-def plan_proposed(args, root, checkout, change, unguided, rule_report, left, pass_limit):
+def plan_proposed(args, root, checkout, change, unguided, rule_report, left, pass_limit, tier, budget):
     """The advisory pass's report and prompt: a copy of the first decisive prompt before guidance,
     with the rule files as the change's head has them. The decisive prompts are never touched."""
     if unguided is None:
@@ -539,8 +539,12 @@ def plan_proposed(args, root, checkout, change, unguided, rule_report, left, pas
         return {"state": "not-applicable",
                 "reason": "the change edits no review rule file that applies to the reviewed paths"}, None
     result = {"state": "skipped", "changed_rules": changed, "compared_with": name, "head": change.head}
-    if rule_report["state"] != "available":
+    if rule_report["state"] in GUIDANCE_UNAVAILABLE:
         result["reason"] = "the current review rules were not read, so there is nothing to compare with"
+        return result, None
+    if rule_report["state"] != "available":
+        # The decisive passes had no trusted guidance here: proposed rules are never run alone.
+        result["reason"] = "no trusted guidance on this target"
         return result, None
     rules, head_report = review_rules.load(root, checkout, change.head, reviewed)
     result.update(files=head_report["files"], file_omissions=head_report["omitted"])
@@ -557,11 +561,15 @@ def plan_proposed(args, root, checkout, change, unguided, rule_report, left, pas
         return result, None
     result.update(applied=applied["applied"], omitted=applied["omitted"], estimated_input_tokens=size)
     if applied["omitted"] or size > allowance:
-        result["reason"] = (f"the pass does not fit the {max(0, allowance)} tokens the tier budget leaves after "
-                            "the decisive passes")
+        result["reason"] = budget_reason(tier, budget, allowance, size)
         return result, None
     result["state"] = "planned"
     return result, prompt
+
+
+def budget_reason(tier, budget, left, size):
+    return (f"tier budget: the {tier} tier's {budget} input tokens leave {max(0, left)} after the decisive passes, "
+            f"less than the advisory pass's estimated {size}")
 
 
 def unmatched(left, right):
@@ -593,15 +601,14 @@ def unmatched(left, right):
             [other for index, other in enumerate(right) if index not in used])
 
 
-def run_proposed(result, prompt, locations, args, source, *, cap, timeout, left, first, decisive):
+def run_proposed(result, prompt, locations, args, source, *, cap, timeout, left, first, decisive, tier, budget):
     """Run the advisory pass and compare it with the decisive pass it copies. Only `result` changes."""
     if first is None:
         result.update(state="skipped", reason="the decisive pass it compares with did not complete")
         return
     size = result["estimated_input_tokens"]
     if size > left:
-        result.update(state="skipped", reason=f"the tier budget left after the decisive review ({max(0, left)} "
-                                              f"tokens) is below its estimated {size}")
+        result.update(state="skipped", reason=budget_reason(tier, budget, left, size))
         return
     row = {"name": "proposed-guidance", "estimated_input_tokens": size, "state": "planned"}
     result["pass"] = row
@@ -1342,7 +1349,7 @@ def execute_review(args, verification_resources):
         decisive = sum(row["estimated_input_tokens"] for row in passes)
         report["proposed_guidance"], proposed_prompt = plan_proposed(
             args, root, checkout, change, unguided, rule_report, budget - decisive - reserve,
-            deep_limit if unguided and unguided[0] == "deep" else limit)
+            deep_limit if unguided and unguided[0] == "deep" else limit, tier, budget)
     if advisory is not None:
         report["pre_existing_advisories"] = advisory
     if static:
@@ -1455,10 +1462,13 @@ def execute_review(args, verification_resources):
         name, _, locations, _ = unguided
         run_proposed(report["proposed_guidance"], proposed_prompt, locations, args, change.identity,
                      cap=caps[first_tier], timeout=TIMEOUTS["max" if name == "deep" else first_tier],
-                     left=budget - report["estimated_input_tokens"], first=first_findings, decisive=findings)
-    report.update(findings=findings, dropped=dropped_findings, cursor_usage=total_usage(passes),
+                     left=budget - report["estimated_input_tokens"], first=first_findings, decisive=findings,
+                     tier=tier, budget=budget)
+    # Totals are real spend, the advisory pass included; it is labelled apart in its field and the receipt.
+    spent = [*passes, *([report["proposed_guidance"]["pass"]] if "pass" in report.get("proposed_guidance", {}) else [])]
+    report.update(findings=findings, dropped=dropped_findings, cursor_usage=total_usage(spent),
                   cache_hit=bool(passes) and all(row["state"] == "cached" for row in passes),
-                  cursor_invocations=sum(row["model_invocations"] for row in passes))
+                  cursor_invocations=sum(row["model_invocations"] for row in spent))
     counts["reviewed"] = len(coverage)
     degraded = sorted(reviewable - coverage.keys())
     failed_coverage = sorted(planned_paths - coverage.keys())

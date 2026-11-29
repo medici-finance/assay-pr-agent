@@ -157,8 +157,8 @@ class ProposedGuidanceTests(unittest.TestCase):
                 self.answers(proposed=proposed)
                 code, report = self.check("--proposed-guidance-pass", cache=name)
                 self.assertEqual(code, 0)
-                for key in ("state", "findings", "severity_counts", "cursor_invocations", "estimated_input_tokens",
-                            "passes", "cursor_usage"):
+                for key in ("state", "findings", "severity_counts", "estimated_input_tokens", "passes",
+                            "cache_hit", "verification", "delivered"):
                     self.assertEqual(report[key], plain[key], key)
         self.assertEqual(report["proposed_guidance"]["state"], "completed")
 
@@ -226,6 +226,36 @@ class ProposedGuidanceTests(unittest.TestCase):
         self.assertEqual([item["title"] for item in result["only_with_current"]], ["Wide"])
         self.assertEqual(result["only_with_proposed"], [])
 
+    def test_advisory_spend_is_in_the_totals_and_labelled_in_the_receipt(self):
+        self.propose()
+        _, plain = self.check(cache="plain")
+        _, report = self.check("--proposed-guidance-pass")
+        row = report["proposed_guidance"]["pass"]
+        self.assertEqual(row["model_invocations"], 1)
+        self.assertEqual(report["model_invocations"], plain["model_invocations"] + 1)
+        self.assertEqual(report["model_usage"]["input_tokens"], plain["model_usage"]["input_tokens"] + 10)
+        self.assertEqual(report["receipt"]["advisory"], {"calls": 1, "input_tokens": row["estimated_input_tokens"]})
+        self.assertIsNone(plain["receipt"]["advisory"])
+        head = cli.receipt.render(report["receipt"])[0]
+        self.assertIn(f"Advisory: 1 call, {row['estimated_input_tokens']:,} estimated input tokens, included in the "
+                      "calls and CLI totals", head)
+        self.assertEqual((report["state"], report["severity_counts"]), (plain["state"], plain["severity_counts"]))
+
+    def test_no_trusted_guidance_on_the_target_skips_the_proposed_rules(self):
+        self.propose()
+        real = review_rules.load
+
+        def load(root, checkout, commit, paths):
+            rules, report = real(root, checkout, commit, paths)
+            return ([], dict(report, state="not-default-branch", files=[])) if commit != self.git("rev-parse", "HEAD") \
+                else (rules, report)
+
+        with patch.object(review_rules, "load", side_effect=load):
+            _, report = self.check("--proposed-guidance-pass")
+        result = report["proposed_guidance"]
+        self.assertEqual((result["state"], result["reason"]), ("skipped", "no trusted guidance on this target"))
+        self.assertEqual([kind for kind, _ in self.prompts()], ["review"])
+
     def test_the_comment_has_a_separate_collapsed_advisory_section(self):
         self.propose()
         self.answers(proposed=answer())
@@ -250,7 +280,8 @@ class ProposedGuidanceTests(unittest.TestCase):
         _, report = self.check("--proposed-guidance-pass", "--max-input-tokens", "2000")
         result = report["proposed_guidance"]
         self.assertEqual(result["state"], "skipped")
-        self.assertIn("tier budget", result["reason"])
+        self.assertRegex(result["reason"], r"^tier budget: the regular tier's 2000 input tokens leave \d+ after the "
+                                           r"decisive passes, less than the advisory pass's estimated \d+$")
         self.assertEqual([kind for kind, _ in self.prompts()], ["review"])
         self.assertEqual(report["state"], "reviewed")
 

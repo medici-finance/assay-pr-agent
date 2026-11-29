@@ -96,7 +96,17 @@ def build(report):
                      "dropped": len(report.get("dropped") or []),
                      "unchecked": sum(f.get("evidence") == "unverified" for f in report["findings"])},
         "checks": {"complete": sum(c["state"] == "complete" for c in checks), "total": len(checks)},
+        "advisory": advisory(report),
     }
+
+
+def advisory(report):
+    """The advisory pass's own spend, already counted in the model calls and usage totals."""
+    row = (report.get("proposed_guidance") or {}).get("pass")
+    if row is None:
+        return None
+    return {"calls": row.get("model_invocations", 0), "input_tokens": row["estimated_input_tokens"]
+            if row.get("model_invocations") else 0}
 
 
 def render(receipt):
@@ -121,6 +131,9 @@ def render(receipt):
                     ("cache_write", "cache write"), ("output", "output"))
     if usage:
         head += "; the CLI reported " + " and ".join(f"{usage[key]:,} {label}" for key, label in usage_labels if key in usage) + " tokens"
+    if extra := receipt.get("advisory"):
+        head += (f". Advisory: {extra['calls']} call{'s' if extra['calls'] != 1 else ''}, "
+                 f"{extra['input_tokens']:,} estimated input tokens, included in the calls and CLI totals")
     coverage = receipt["coverage"]
     if coverage["reviewed"] is None:
         foot = "Coverage: counts unavailable for this saved review."
