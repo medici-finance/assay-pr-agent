@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"time"
 
 	"github.com/medici-finance/assay/tools/desk/forgechange"
 )
@@ -20,10 +21,27 @@ type reviewComments struct {
 	Error    string                      `json:"error,omitempty"`
 }
 
+// auditFile is where the records go: appended, and flushed to disk for the intent record.
+type auditFile interface {
+	io.WriteCloser
+	Sync() error
+}
+
+// auditIntent is appended and flushed before the run makes any forge request, so an audit
+// file that cannot be written blocks every write instead of failing after one has landed.
+type auditIntent struct {
+	Time       string   `json:"ts"`
+	Operation  string   `json:"operation"`
+	Repository string   `json:"repository"`
+	Number     int      `json:"number"`
+	Head       string   `json:"head"`
+	Keys       []string `json:"keys"`
+}
+
 // openAudit opens the file each audit record is appended to; tests replace it. A record
 // an earlier run could only write in part, on a full disk, is ended first, so that the
 // records after it still read as lines of their own.
-var openAudit = func(path string) (io.WriteCloser, error) {
+var openAudit = func(path string) (auditFile, error) {
 	file, err := os.OpenFile(path, os.O_RDWR|os.O_APPEND|os.O_CREATE, 0o600)
 	if err != nil {
 		return nil, err
@@ -81,11 +99,25 @@ func auditSink(w io.Writer, audit *[]forgechange.AuditRecord, stop *auditStop) f
 // publishReviewComments places the review's comments through the library's guarded,
 // audited write. A comment whose key the caller lists in receipts is one it recorded
 // as posted at this head; the library reports it already present without a write.
-func publishReviewComments(client *forgechange.Client, review forgechange.InlineReview, receipts []string,
-	audit *[]forgechange.AuditRecord, stop *auditStop) reviewComments {
+func publishReviewComments(client *forgechange.Client, repository string, review forgechange.InlineReview,
+	receipts []string, file auditFile, audit *[]forgechange.AuditRecord, stop *auditStop) reviewComments {
 	review.Comments = slices.Clone(review.Comments)
+	intent := auditIntent{Time: time.Now().UTC().Format(time.RFC3339), Operation: "inline-comment-intent",
+		Repository: repository, Number: review.Number, Head: review.Head, Keys: []string{}}
 	for i, comment := range review.Comments {
-		review.Comments[i].AlreadyPosted = slices.Contains(receipts, forgechange.InlineCommentKey(review.Head, comment))
+		key := forgechange.InlineCommentKey(review.Head, comment)
+		review.Comments[i].AlreadyPosted = slices.Contains(receipts, key)
+		intent.Keys = append(intent.Keys, key)
+	}
+	line, err := json.Marshal(intent)
+	if err == nil {
+		if _, err = file.Write(append(line, '\n')); err == nil {
+			err = file.Sync()
+		}
+	}
+	if err != nil {
+		return reviewComments{Outcomes: []forgechange.InlineOutcome{}, Audit: []forgechange.AuditRecord{},
+			Error: "cannot write the inline comment audit file"}
 	}
 	outcomes, err := client.PublishReviewComments(review)
 	out := reviewComments{Outcomes: outcomes, Audit: *audit}

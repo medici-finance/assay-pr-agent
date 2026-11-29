@@ -67,6 +67,7 @@ func execute(verb string, in request) (any, error) {
 	}
 	var audit []forgechange.AuditRecord
 	var stop *auditStop
+	var file auditFile
 	if verb == "review-comments" {
 		if transport == nil {
 			transport = &http.Client{Transport: http.DefaultTransport}
@@ -82,7 +83,8 @@ func execute(verb string, in request) (any, error) {
 		if !filepath.IsAbs(in.AuditFile) {
 			return nil, errors.New("inline comments need an absolute audit file")
 		}
-		file, err := openAudit(in.AuditFile)
+		var err error
+		file, err = openAudit(in.AuditFile)
 		if err != nil {
 			return nil, errors.New("cannot open the inline comment audit file")
 		}
@@ -151,7 +153,7 @@ func execute(verb string, in request) (any, error) {
 		err := client.PublishComment(in.Publication)
 		return nil, err
 	case "review-comments":
-		return publishReviewComments(client, in.Review, in.Receipts, &audit, stop), nil
+		return publishReviewComments(client, in.Repository, in.Review, in.Receipts, file, &audit, stop), nil
 	default:
 		return nil, errors.New("unknown forge operation")
 	}

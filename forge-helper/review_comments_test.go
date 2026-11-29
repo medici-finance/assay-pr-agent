@@ -109,7 +109,12 @@ func TestReviewCommentsPublishesThroughTheLibraryWithReceipts(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines := strings.Split(strings.TrimSpace(string(written)), "\n")
-	if len(lines) != 3 || lines[0] != `{"earlier":true}` || !strings.Contains(lines[2], `"result":"posted"`) ||
+	var intent auditIntent
+	if err := json.Unmarshal([]byte(lines[1]), &intent); err != nil || intent.Operation != "inline-comment-intent" ||
+		intent.Head != head || intent.Number != 7 || intent.Repository != "org/repo" || len(intent.Keys) != 2 || intent.Keys[0] != held {
+		t.Fatalf("no intent record before the run: %s", written)
+	}
+	if len(lines) != 4 || lines[0] != `{"earlier":true}` || !strings.Contains(lines[3], `"result":"posted"`) ||
 		strings.Contains(string(written), "second") {
 		t.Fatalf("the audit file was not appended record by record: %s", written)
 	}
@@ -150,6 +155,32 @@ type brokenAudit struct{}
 
 func (brokenAudit) Write([]byte) (int, error) { return 0, errors.New("no space left on device") }
 func (brokenAudit) Close() error              { return nil }
+func (brokenAudit) Sync() error               { return nil }
+
+// unsyncable takes the intent but cannot flush it to disk.
+type unsyncable struct{ brokenAudit }
+
+func (unsyncable) Write(p []byte) (int, error) { return len(p), nil }
+func (unsyncable) Sync() error                 { return errors.New("input/output error") }
+
+func TestAnUnwritableAuditFileBlocksEveryForgeRequest(t *testing.T) {
+	head := strings.Repeat("a", 40)
+	for _, file := range []auditFile{brokenAudit{}, unsyncable{}} {
+		requests := 0
+		defaultTransport := http.DefaultTransport
+		http.DefaultTransport = testTransport(func(req *http.Request) (*http.Response, error) {
+			requests++
+			return nil, errors.New("no request may be made")
+		})
+		opened := openAudit
+		openAudit = func(string) (auditFile, error) { return file, nil }
+		out := decodeReview(t, reviewRequest(head, nil, filepath.Join(t.TempDir(), "audit.jsonl")))
+		http.DefaultTransport, openAudit = defaultTransport, opened
+		if out.Error != "cannot write the inline comment audit file" || requests != 0 || len(out.Outcomes) != 0 {
+			t.Fatalf("%T: %d forge requests with an unwritable audit file: %+v", file, requests, out)
+		}
+	}
+}
 
 func TestReviewCommentsStopsWhenAnAuditRecordCannotBeKept(t *testing.T) {
 	head := strings.Repeat("a", 40)
@@ -157,9 +188,9 @@ func TestReviewCommentsStopsWhenAnAuditRecordCannotBeKept(t *testing.T) {
 	githubInline(t, head, &reviews)
 	opened := openAudit
 	t.Cleanup(func() { openAudit = opened })
-	openAudit = func(string) (io.WriteCloser, error) { return brokenAudit{}, nil }
-	// The held receipt settles first, without a write; its record cannot be kept, so the
-	// comment that needs a write is not written.
+	openAudit = func(string) (auditFile, error) { return &failingAfter{left: 1}, nil }
+	// The intent is kept; the held receipt settles first, without a write; its record cannot
+	// be kept, so the comment that needs a write is not written.
 	held := forgechange.InlineCommentKey(head, forgechange.InlineComment{Path: "a.go", Line: 3, Body: "`first`"})
 	out := decodeReview(t, reviewRequest(head, []string{held}, filepath.Join(t.TempDir(), "audit.jsonl")))
 	if out.Error != "cannot write the inline comment audit file" || len(reviews) != 0 {
@@ -219,6 +250,7 @@ func (f *failingAfter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 func (f *failingAfter) Close() error { return nil }
+func (f *failingAfter) Sync() error  { return nil }
 
 func TestReviewCommentsKeepsWhatABatchPostedWhenItsRecordFails(t *testing.T) {
 	head := strings.Repeat("a", 40)
@@ -226,8 +258,8 @@ func TestReviewCommentsKeepsWhatABatchPostedWhenItsRecordFails(t *testing.T) {
 	githubInline(t, head, &reviews)
 	opened := openAudit
 	t.Cleanup(func() { openAudit = opened })
-	sink := &failingAfter{}
-	openAudit = func(string) (io.WriteCloser, error) { return sink, nil }
+	sink := &failingAfter{left: 1}
+	openAudit = func(string) (auditFile, error) { return sink, nil }
 	// One review carries both comments, and the record of the first already fails: both landed,
 	// so both come back posted.
 	out := decodeReview(t, reviewRequest(head, nil, filepath.Join(t.TempDir(), "audit.jsonl")))

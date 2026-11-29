@@ -87,11 +87,12 @@ class InlineTests(unittest.TestCase):
             return {"url": SITES["github"], "state": "open", "headSha": self.head}
         self.assertEqual((verb, list(numbers), timeout), ("review-comments", [], inline.TIMEOUT))
         self.calls.append(dict(review=review, receipts=receipts))
-        self.assertEqual(audit_file, self.state / "inline-publications" / f"audit-{hashlib.sha256(project.key.encode()).hexdigest()[:16]}.jsonl")
         # The caller holds its lock for this change and head while the library writes.
         lock = hashlib.sha256(json.dumps([project.key, 7, HEAD]).encode()).hexdigest()
         with (self.state / "inline-publications" / (lock + ".lock")).open("a") as competing, self.assertRaises(BlockingIOError):
             fcntl.flock(competing, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # Its own audit file, under the same lock as the change and head it is for.
+        self.assertEqual(audit_file, self.state / "inline-publications" / (lock + ".audit.jsonl"))
         for index, comment in enumerate(review["Comments"], 1):
             # As the library refuses a whole call for one body its outbound checks turn away.
             if "codename" in comment["Body"].lower():
@@ -154,7 +155,7 @@ class InlineTests(unittest.TestCase):
         return {k: v for k, v in report.items() if k.startswith("inline")}
 
     def audit(self):
-        [path] = list((self.state / "inline-publications").glob("audit-*.jsonl")) or [self.state / "none"]
+        [path] = list((self.state / "inline-publications").glob("*.audit.jsonl")) or [self.state / "none"]
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
     def test_github_publishes_through_the_audited_helper(self):

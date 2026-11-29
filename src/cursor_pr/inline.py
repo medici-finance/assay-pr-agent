@@ -187,9 +187,10 @@ def post(address, value, project, state, rows, progress):
         account = author if provider == "github" else hashlib.sha256(
             ("gitlab-credential\0" + reviewer_token(provider, slug, project.checkout)).encode()).hexdigest()
         receipts = directory / (hashlib.sha256(json.dumps([project.key, number, head, account]).encode()).hexdigest() + ".receipts")
-        # One audit file per project: the records name no forge host, and runs for this change and
-        # head hold the lock, so what is appended to it during a call is that call's.
-        audit = directory / f"audit-{hashlib.sha256(project.key.encode()).hexdigest()[:16]}.jsonl"
+        # One audit file per change and head, under the lock this run holds: the helper's repair
+        # of a torn record and its appends cannot interleave with another run's, and what is
+        # appended to it during a call is that call's.
+        audit = directory / (key + ".audit.jsonl")
         held = set(receipts.read_text().split()) if receipts.is_file() else set()
         policy = publication(project, number, head, "")
         while True:
