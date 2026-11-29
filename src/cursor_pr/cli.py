@@ -1136,7 +1136,7 @@ def execute_review(args, verification_resources):
         report["state"] = "degraded"
     else:
         report["state"] = "partial" if incomplete else ("reviewed" if has_text else "empty")
-    if args.post and not args.explain_dropped and os.getenv("REVIEW_STATE_DIR") and state_dir().is_dir():
+    if args.post and not args.explain_dropped and os.getenv("REVIEW_STATE_DIR"):
         # Only successfully completed passes provide evidence about what was shown.
         shown = {path: {line: rendered[path][1][line] for line in lines} for path, lines in coverage.items()}
         complete = {path for path, lines in coverage.items() if lines == rendered[path][1].keys() and path not in unavailable}
@@ -1197,15 +1197,21 @@ def run_request(args):
     report, code = execute(args)
     with ExitStack() as resources:
         if args.post and (args.outcome_evidence or "_outcome_plan" in report):
+            locked = False
             try:
                 state = state_dir()
+                if not state.is_dir():
+                    raise FileNotFoundError("The review state directory does not exist")
                 resources.enter_context(outcomes.publication_lock(state, report["source"]))
+                locked = True
                 if args.outcome_evidence:
                     report["outcomes"], report["_outcome_plan"] = outcomes.prepare(state, *args.outcome_evidence)
                 else:
                     report["outcomes"] = outcomes.preview(state, report["_outcome_plan"])
             except (OSError, ValueError, KeyError, sqlite3.Error) as err:
-                report.pop("_outcome_plan", None)  # A lock or ledger failure must not prevent publication.
+                if not locked:
+                    report.pop("_outcome_plan", None)
+                # A queued sighting can still be committed if SQLite recovers after the preview.
                 report.pop("outcomes", None)
                 print(f"cursor-review: finding ledger preview failed: {type(err).__name__}", file=sys.stderr)
         return finish_request(args, report, code)
