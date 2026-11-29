@@ -2,6 +2,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from cursor_pr import engine, review_rules, source
 
@@ -43,7 +44,7 @@ class ReviewRulesTests(unittest.TestCase):
                                          {"other/a.py", "src/sub/b.py", "tests/c.py"})
         self.assertEqual([(rule.path, rule.text) for rule in rules],
                          [(".assay-review.md", "base root"), ("src/.assay-review.md", "base src")])
-        self.assertEqual(report["omitted"], [
+        self.assertCountEqual(report["omitted"], [
             {"path": "other/.assay-review.md", "reason": "not a regular file"},
             {"path": "src/sub/.assay-review.md", "reason": "byte limit"},
         ])
@@ -58,6 +59,39 @@ class ReviewRulesTests(unittest.TestCase):
         rules, report = review_rules.load(self.root, self.root, base, paths)
         self.assertEqual(report["unsearched"], 0)
         self.assertEqual([rule.path for rule in rules], ["z/enforced/.assay-review.md"])
+
+    def test_unrelated_tree_and_non_regular_entries_leave_room_for_applicable_rules(self):
+        for index in range(66):
+            directory = self.root / f"a{index:03d}"
+            directory.mkdir()
+            directory.joinpath(".assay-review.md").symlink_to("../z/.assay-review.md")
+            self.write(f"other/o{index:03d}.txt", "noise")
+        self.write("z/.assay-review.md", "keep the active rule")
+        base = self.commit()
+        paths = {"z/app.py", *(f"a{index:03d}/app.py" for index in range(66))}
+        rules, report = review_rules.load(self.root, self.root, base, paths)
+        self.assertEqual([rule.path for rule in rules], ["z/.assay-review.md"])
+        self.assertGreater(report["unsearched"], 0)
+        with patch.object(review_rules, "MAX_TREE_BYTES", 160):
+            rules, report = review_rules.load(self.root, self.root, base, {"z/app.py"})
+        self.assertEqual([rule.path for rule in rules], ["z/.assay-review.md"])
+        self.assertFalse(report["tree_capped"])
+
+    def test_alternate_checkout_supplies_an_exact_missing_tree_or_blob(self):
+        self.write(".assay-review.md", "from the trusted target")
+        base = self.commit()
+        absent = self.root / "missing-checkout"
+        rules, report = review_rules.load(absent, self.root, base, {"src/a.py"})
+        self.assertEqual([rule.text for rule in rules], ["from the trusted target"])
+        self.assertEqual(report["state"], "available")
+        read = review_rules.blob_prefix
+
+        def blob(repo, *args):
+            return None if repo == self.root else read(self.root, *args)
+
+        with patch.object(review_rules, "blob_prefix", side_effect=blob):
+            rules, report = review_rules.load(self.root, absent, base, {"src/a.py"})
+        self.assertEqual([rule.text for rule in rules], ["from the trusted target"])
 
     def test_missing_base_never_reads_checkout_or_resolves_a_branch(self):
         self.write(".assay-review.md", "untrusted")

@@ -1,16 +1,16 @@
 """Review guidance read only from the immutable target commit."""
-from bisect import bisect_left
 from dataclasses import dataclass
 import json
-import subprocess
 import time
 
 from .engine import tokens
-from .source import ReviewError, blob_prefix, command_prefix, coverage_git, valid_sha
+from .source import blob_prefix, command_prefix, valid_sha
 
 RULE_FILE = ".assay-review.md"
 MAX_RULE_FILES = 64
 MAX_TREE_BYTES = 2 * 1024 * 1024
+MAX_PATH_ARGUMENT_BYTES = 64 * 1024
+REGULAR_MODES = (b"100644", b"100755")
 MAX_FILE_BYTES = 2_048
 MAX_TOTAL_BYTES = 8_192
 READ_SECONDS = 5
@@ -27,33 +27,52 @@ class Rule:
             path.startswith(directory + "/") for path in reviewed_paths))
 
 
-def candidate_entries(repo, base, paths, deadline):
-    """Index actual rule files from the trusted tree, independent of added path names."""
+def candidate_paths(paths):
+    """Search only exact ancestor paths, with bounded Git arguments and no recursive tree scan."""
+    candidates = {RULE_FILE}
+    remaining = MAX_PATH_ARGUMENT_BYTES - len(RULE_FILE) - 1
+    for path in sorted(paths):
+        try:
+            path_size = len(path.encode("utf-8"))
+        except UnicodeEncodeError:
+            continue
+        parts = path.split("/")
+        if path_size > 4096 or "\x00" in path or any(part in ("", ".", "..") for part in parts):
+            continue
+        prefix = ""
+        for part in parts[:-1]:
+            prefix += part + "/"
+            name = prefix + RULE_FILE
+            if name not in candidates:
+                size = len(name.encode("utf-8")) + 1
+                if size > remaining:
+                    return candidates, True
+                candidates.add(name)
+                remaining -= size
+    return candidates, False
+
+
+def candidate_entries(repo, base, candidates, deadline):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         return None, False
-    tree = command_prefix(["git", "--no-replace-objects", "-C", str(repo), "ls-tree", "-rz", "--full-tree", base],
-                          MAX_TREE_BYTES + 1, timeout=remaining)
+    arguments = ["git", "--no-replace-objects", "--literal-pathspecs", "-C", str(repo), "ls-tree", "-z",
+                 "--full-tree", base + "^{commit}", "--", *sorted(candidates)]
+    tree = command_prefix(arguments, MAX_TREE_BYTES + 1, timeout=remaining)
     if tree is None:
         return None, False
-    clipped = len(tree) > MAX_TREE_BYTES
-    paths = sorted(paths)
     entries = []
     for entry in tree[:MAX_TREE_BYTES].split(b"\0")[:-1]:
         metadata, _, path = entry.partition(b"\t")
-        if not (path == RULE_FILE.encode() or path.endswith(b"/" + RULE_FILE.encode())):
-            continue
         try:
             name = path.decode("utf-8")
         except UnicodeDecodeError:
             continue
-        directory, slash, _ = name.rpartition("/")
-        prefix = directory + slash
-        index = bisect_left(paths, prefix)
-        if index < len(paths) and paths[index].startswith(prefix):
+        if name in candidates:
             mode, _, oid = metadata.split()
             entries.append((name, mode, oid))
-    return sorted(entries, key=lambda item: (item[0].count("/"), item[0])), clipped
+    # Keep missing or non-regular candidates from consuming a regular file slot.
+    return sorted(entries, key=lambda item: (item[1] not in REGULAR_MODES, item[0].count("/"), item[0])), len(tree) > MAX_TREE_BYTES
 
 
 def load(root, checkout, base, paths):
@@ -66,30 +85,31 @@ def load(root, checkout, base, paths):
     if not valid_sha(base):
         return [], report
     deadline = time.monotonic() + READ_SECONDS
-    for repo in dict.fromkeys((root, checkout)):
-        try:
-            if coverage_git(repo, "cat-file", "-t", base, deadline=deadline).strip() == b"commit":
-                break
-        except (ReviewError, OSError, ValueError, subprocess.SubprocessError):
-            continue
+    paths, report["tree_capped"] = candidate_paths(paths)
+    repositories = tuple(dict.fromkeys((root, checkout)))
+    for repo in repositories:
+        entries, clipped = candidate_entries(repo, base, paths, deadline)
+        if entries is not None:
+            report["tree_capped"] |= clipped
+            break
     else:
         return [], report
 
     found, total = [], 0
-    entries, report["tree_capped"] = candidate_entries(repo, base, paths, deadline)
-    if entries is None:
-        report["state"] = "tree-unavailable"
-        return [], report
     report["state"] = "available"
     searched = 0
     for path, mode, oid in entries[:MAX_RULE_FILES]:
         if time.monotonic() >= deadline:
             break
         searched += 1
-        if mode not in (b"100644", b"100755"):
+        if mode not in REGULAR_MODES:
             report["omitted"].append({"path": path, "reason": "not a regular file"})
             continue
-        data = blob_prefix(repo, oid.decode("ascii"), MAX_FILE_BYTES + 1, deadline)
+        data = None
+        for candidate_checkout in dict.fromkeys((repo, *repositories)):
+            data = blob_prefix(candidate_checkout, oid.decode("ascii"), MAX_FILE_BYTES + 1, deadline)
+            if data is not None:
+                break
         if data is None:
             report["omitted"].append({"path": path, "reason": "could not read"})
         elif len(data) > MAX_FILE_BYTES or total + len(data) > MAX_TOTAL_BYTES:
