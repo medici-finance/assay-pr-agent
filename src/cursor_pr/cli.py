@@ -892,7 +892,6 @@ def execute_review(args, verification_resources):
             with target_checkout(root, automatic_checkout, project, first["baseRef"], target) as base_checkout:
                 change = automatic_git_change(base_checkout, automatic_checkout, first, target)
             args.automatic_review_snapshot = first, target
-            check_automatic_commands(args)
             confirm_automatic_snapshot(args, args.automatic_review_snapshot)
         else:
             change = forge_change(args.change, args.expected_change_url, project=project, with_description=True)
@@ -910,6 +909,8 @@ def execute_review(args, verification_resources):
     if args.request:
         if not getattr(args, "own_row", False):
             raise ReviewError("The request's row was not checked against the change")
+        if automatic_checkout is not None:
+            check_automatic_commands(args)
         prepared = claim_head(args, change.head)
         if prepared is not None:
             report, code = json.loads(prepared)
@@ -1254,8 +1255,8 @@ def run_request(args):
     if args.post:
         try:
             if automatic is not None:
-                check_automatic_commands(args)
                 confirm_automatic_snapshot(args, automatic)
+                check_automatic_commands(args)
             publish(args.change, report["head"], report, project=getattr(args, "forge_project", None),
                     state=getattr(args, "forge_state", None))
         except (ReviewError, OSError, ValueError, subprocess.TimeoutExpired) as err:

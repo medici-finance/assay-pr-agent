@@ -248,6 +248,7 @@ def auto_preference_commands(project, number, notes, db, since, *, acknowledge=F
                 created = exact_gitlab_time(project, number, note, since, timeout=timeout)
             except (OSError, ValueError, ReviewError, httpx.HTTPError):
                 log.exception("Could not verify automatic review command for %s #%d", project.key, number)
+                auto_preferences.unverified(db, (project.key, number, comment))
                 verified = False
                 continue
             if created is None:

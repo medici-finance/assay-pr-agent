@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import httpx
 
-from cursor_pr import auto_preferences, cli
+from cursor_pr import auto_preferences, cli, context
 from cursor_pr.config import AutoReview, project_from
 from cursor_pr.discovery import poll_project
 from cursor_pr.poll import Jobs, cycle
@@ -204,6 +204,39 @@ class AutomaticPreferenceTests(unittest.TestCase):
             publish.assert_not_called()
         self.assertFalse(self.jobs.automatic_spent(project.key, 3))
 
+    def check_stop_during_snapshot(self, during_call, *, inferred):
+        project, base, head, args = self.child_args()
+        notes, reads = [], []
+
+        def snapshot(*_, **__):
+            reads.append(None)
+            if len(reads) == during_call:
+                notes.append(self.note("/review unsubscribe", 2))
+            return self.change(project, head), base
+
+        with patch("cursor_pr.cli.automatic_snapshot", side_effect=snapshot), \
+                patch("cursor_pr.discovery.comment_threads", return_value=({3: notes}, True)), \
+                patch("cursor_pr.cli.review", return_value=(dict(findings=[], dropped=[]), False)) as model, \
+                patch("cursor_pr.cli.publish") as publish:
+            if inferred:
+                report, code = cli.run_request(args)
+                self.assertEqual(("failed", 2), (report["publication"], code))
+                self.assertIn("Automatic review has been disabled", report["publication_error"])
+                model.assert_called_once()
+            else:
+                with self.assertRaisesRegex(ReviewError, "Automatic review has been disabled"):
+                    cli.run_request(args)
+                model.assert_not_called()
+            publish.assert_not_called()
+        self.assertEqual(inferred, self.jobs.automatic_spent(project.key, 3))
+        self.assertEqual(("stopped", 9), self.jobs.auto_preference(project, 3))
+
+    def test_stop_created_during_preclaim_identity_read(self):
+        self.check_stop_during_snapshot(2, inferred=False)
+
+    def test_stop_created_during_prepublication_identity_read(self):
+        self.check_stop_during_snapshot(3, inferred=True)
+
     def test_subscription_does_not_override_project_or_change_boundaries(self):
         subscribe = self.note("/review subscribe", 1)
         for changes in ({"draft": True}, {"sourceRepoId": 99}, {"baseRef": "other"}, {"authorId": 99}):
@@ -261,7 +294,8 @@ class AutomaticPreferenceTests(unittest.TestCase):
             self.assertEqual((0, []), self.tick([old], project=project))
         self.assertFalse(self.jobs.recorded(project.key, 3, 1))
         with patch("cursor_pr.discovery.open_changes", return_value=([], True)), \
-                patch("cursor_pr.auto_preferences.time.time", return_value=activated + 10):
+                patch("cursor_pr.auto_preferences.time.time", return_value=activated + 0.5):
+            # The clock is behind the forge. Prior observation establishes the note's ordering.
             poll_project(project, self.jobs, self.since[project.key])
         self.jobs = Jobs(self.state)
         with patch("cursor_pr.discovery.exact_gitlab_time", return_value=activated + 1):
@@ -270,3 +304,46 @@ class AutomaticPreferenceTests(unittest.TestCase):
         fresh = self.note("/review subscribe", 20, project=project)
         with patch("cursor_pr.discovery.exact_gitlab_time", return_value=activated + 20):
             self.assertEqual(1, self.tick([old, fresh], project=project)[0])
+
+    def test_close_same_second_command_remains_undecided_and_can_be_retried(self):
+        self.assertEqual((0, []), self.tick())
+        activation = self.since[self.project.key].replace(microsecond=0)
+        second = activation + timedelta(seconds=10)
+        with patch("cursor_pr.discovery.open_changes", return_value=([], True)), \
+                patch("cursor_pr.auto_preferences.time.time", return_value=second.timestamp() + 0.2):
+            poll_project(self.project, self.jobs, self.since[self.project.key])
+        timestamp = second.isoformat()
+        subscribe = self.note("/review subscribe", 1, createdAt=timestamp, updatedAt=timestamp)
+        called, receipts = self.tick([subscribe])
+        self.assertEqual(0, called)
+        self.assertIn("undecided after closure. Post `/review subscribe` again", receipts[0])
+        with closing(sqlite3.connect(self.jobs.path)) as db:
+            self.assertEqual("undecided", db.execute(
+                """SELECT status FROM requests WHERE project=? AND number=3 AND comment=1""",
+                (self.project.key,)).fetchone()[0])
+        self.assertEqual((0, []), self.tick([subscribe]))
+        fresh = self.note("/review subscribe", 2, at=30)
+        self.assertEqual(1, self.tick([subscribe, fresh])[0])
+
+    def test_uncertain_unsubscribe_pauses_automatic_project_until_a_newer_command(self):
+        self.tick()
+        cutoff = self.since[self.project.key].timestamp() + 5
+        with patch("cursor_pr.discovery.open_changes", return_value=([], True)), \
+                patch("cursor_pr.auto_preferences.time.time", return_value=cutoff):
+            poll_project(self.project, self.jobs, self.since[self.project.key])
+        project = replace(self.project, auto_review=replace(self.project.auto_review, mode="on-push"))
+        stop = self.note("/review unsubscribe", 1)
+        called, receipts = self.tick([stop], project=project)
+        self.assertEqual(0, called)
+        self.assertIn("Effective scheduling is `manual`.", receipts[0])
+        self.assertIn("Post `/review unsubscribe` again", receipts[0])
+        self.assertEqual(0, self.tick([stop, self.note("/review unsubscribe", 2, at=10)], project=project)[0])
+        self.assertEqual(("stopped", 9), self.jobs.auto_preference(project, 3))
+
+    def test_earlier_comments_keep_discussion_that_uses_a_receipt_heading(self):
+        receipt = auto_preferences.receipt(12, "subscribed", "on-push", True)
+        retry = auto_preferences.receipt(13, "undecided", "manual", True, retry="/review unsubscribe")
+        quoted = receipt + "How will this change the retry path?"
+        prefixed = f"{auto_preferences.RECEIPT_HEADING}14\nCan the review use a different fixture?"
+        notes = [dict(body=text) for text in (receipt, retry, quoted, prefixed)]
+        self.assertEqual(f"## Comment 1\n{quoted}\n\n## Comment 2\n{prefixed}", context.earlier_comments(notes))

@@ -91,6 +91,7 @@ class Jobs:
                 PRIMARY KEY(project, number, head))""")
             db.execute(auto_preferences.SCHEMA)
             db.execute(auto_preferences.CLOSURES)
+            db.execute(auto_preferences.UNVERIFIED)
             db.execute(self.TIERS)
             # An automatic dispatch may already have spent tokens. Never replay it after a restart.
             db.execute("""UPDATE requests SET status='failed', prepared=NULL
@@ -614,20 +615,16 @@ def run_automatic(projects, automatic_numbers, state, jobs, since, setup_changed
     jobs.finish(job, status)
 
 
-def answer_auto_preference(project, state, jobs, number, comment):
+def answer_auto_preference(project, state, jobs, number, comment, kind):
     address = f"{project.slug}#{number}"
     _, change = open_change(address, project.change_url(number), project)
     preference = jobs.auto_preference(project, number)
     name = preference[0] if preference else "project default"
     mode = auto_preferences.effective(project, preference)
-    lines = [f"{auto_preferences.RECEIPT_HEADING}{comment}", "", f"Change preference is {name}.",
-             f"Effective scheduling is `{mode}`."]
-    if not auto_preferences.permitted(project):
-        lines.append("The project needs explicit contributor and target branch allowlists to enable subscriptions.")
-    else:
-        lines.append("The project’s contributor, target, readiness, and same-repository rules still apply.")
-    post_comment(project, number, change["headSha"], "\n".join(lines) + "\n", state)
-    return "reviewed"
+    retry = auto_preferences.RETRY_COMMANDS.get(kind)
+    text = auto_preferences.receipt(comment, name, mode, auto_preferences.permitted(project), retry=retry)
+    post_comment(project, number, change["headSha"], text, state)
+    return "undecided" if retry else "reviewed"
 
 
 def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None, *, setup_changed=lambda: False):
@@ -686,7 +683,7 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None, *, set
             try:
                 tier = jobs.tier(job)
                 if tier in auto_preferences.KINDS:
-                    status = answer_auto_preference(projects[key], state, jobs, number, comment)
+                    status = answer_auto_preference(projects[key], state, jobs, number, comment, tier)
                 else:
                     extra = () if tier == "regular" else (tier,)
                     status = (runner(projects[key], number, state, *extra) if runner

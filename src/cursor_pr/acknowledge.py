@@ -8,6 +8,7 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
+from .auto_preferences import RETRY_COMMANDS
 from .discovery import COMMANDS
 from .gitlab_tls import client_options
 from .source import ReviewError, post_comment, reviewer_token, run_forge, valid_sha
@@ -324,7 +325,7 @@ class Acknowledgement:
         def report_failure():
             # Named for what was asked: posting another command would start another kind of review.
             kind = self.jobs.tier(job)
-            command = next((name for name, value in COMMANDS.items() if value == kind), "/review")
+            command = RETRY_COMMANDS.get(kind) or next((name for name, value in COMMANDS.items() if value == kind), "/review")
             notify(project, number, comment, self.state, deadline, command)
 
         # Kept apart: each is done, tried again and given up by itself, and while only one is owed
