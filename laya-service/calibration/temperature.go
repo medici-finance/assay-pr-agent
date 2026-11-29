@@ -94,6 +94,21 @@ type Metrics struct {
 // the tie laya broke: the rounding unit of its probabilities.
 const tieTolerance = 1e-4
 
+// rawTie reports whether e's answer ties another option for the most probable of its raw average.
+func rawTie(e Example) bool {
+	top := 0.0
+	for _, v := range e.P {
+		top = math.Max(top, v)
+	}
+	tied := 0
+	for _, v := range e.P {
+		if v >= top-1e-12 {
+			tied++
+		}
+	}
+	return tied > 1 && e.P[e.Answer] >= top-1e-12
+}
+
 // ECEBins is the number of confidence bins ECE uses.
 const ECEBins = 15
 
@@ -121,8 +136,8 @@ func Measure(examples []Example, t float64) Metrics {
 			// (with three or more options), so the pick is the caller's, the most probable
 			// option of the calibrated average, and the answer given only breaks a tie.
 			// A raw tie moves by up to the rounding of each order once each is renormalised,
-			// so the answer given wins within that.
-			if len(e.Orders) == 0 || q[e.Answer] >= q[best]-tieTolerance {
+			// so on a tie of the raw average the answer given wins within that.
+			if len(e.Orders) == 0 || q[e.Answer] >= q[best] || (rawTie(e) && q[e.Answer] >= q[best]-tieTolerance) {
 				best = e.Answer
 			}
 		}
@@ -171,8 +186,9 @@ var ErrNoExamples = errors.New("calibration: no examples to fit")
 // of examples, by golden-section search on log t. The NLL is convex in 1/t (it is -b*z_y +
 // logsumexp(b*z) with b = 1/t), so it has one minimum along log t, which the search finds. With
 // Orders the NLL is of an average of such softmaxes, which need not be convex; for two orders of
-// one question, which answer alike up to the order bias, it has one minimum in practice, and the
-// search returns the best point it visited or an end of the range in any case.
+// one question, which answer alike up to the order bias, it has one minimum in practice. Should it
+// have two, the search returns the minimum of the bracket it narrowed to, or an end of the range
+// when that is lower, not necessarily the lower of the two.
 func Fit(examples []Example) (float64, error) {
 	if len(examples) == 0 {
 		return 0, ErrNoExamples

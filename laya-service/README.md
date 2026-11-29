@@ -302,8 +302,10 @@ search on `log T` (for one order the NLL is convex in `1/T`, so there is one min
 average of two orders it is not guaranteed, but the two answer alike up to the order bias). The
 job refuses (exit 3) to write a calibration larger than the 1 MiB the service reads. The report gives, for
 the training and the held-out part, before and after: NLL, ECE (15 equal-width bins), Brier
-score and accuracy. Accuracy and ECE judge the option the service answered, which on a tie of
-rounded probabilities is laya's own pick rather than the first of them.
+score and accuracy. Accuracy and ECE judge the option a caller would read: for a question asked
+in one order, the option the service answered (on a tie of rounded probabilities, laya's own pick
+rather than the first of them); for a choice asked in both orders, the most probable option of
+the calibrated average, with the service's answer kept on a tie of the raw average.
 
 Before it reads its inputs, the job checks that `--out` can be written and removes an earlier
 file there (exit 3 if it cannot), so after any run a file at `--out` is that run's result or
@@ -339,6 +341,7 @@ takes effect on the next restart.
 In Kubernetes, `k8s/laya/calibration-job.yaml` is the job, suspended until there are examples:
 
 ```sh
+set -e  # run the steps as a script: a failed or cut-off export stops the copy after it
 kubectl apply -n pr-agent -f k8s/laya/calibration-job.yaml
 # Put the examples on the job's volume, through a short-lived pod that mounts it.
 (umask 077; kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- cursor-review-laya-examples > examples.jsonl)

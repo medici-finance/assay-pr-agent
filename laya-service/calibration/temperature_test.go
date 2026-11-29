@@ -216,3 +216,17 @@ func TestARawTieKeepsTheServicesPickAfterCalibratingEachOrder(t *testing.T) {
 		t.Errorf("accuracy %v; a tie of rounded probabilities is the service's pick", m.Accuracy)
 	}
 }
+
+func TestTheTieToleranceAppliesOnlyToARawTie(t *testing.T) {
+	// No raw tie: laya answered a (0.367 against 0.354). At T=2 the calibrated average puts b
+	// ahead of a by less than 1e-4; a caller reads b, so b is what is judged.
+	orders := [][]float64{{0.196, 0.2803, 0.5237}, {0.5383, 0.4268, 0.0349}}
+	ex := Example{P: []float64{0.36715, 0.35355, 0.2793}, Orders: orders, Label: 1, Answer: 0, Answered: true}
+	q := ex.Calibrated(2)
+	if !(q[1] > q[0] && q[1]-q[0] < tieTolerance) {
+		t.Fatalf("the test does not reach a near-tie: %v", q)
+	}
+	if m := Measure([]Example{ex}, 2); m.Accuracy != 1 {
+		t.Errorf("accuracy %v; without a raw tie the caller's pick b is judged", m.Accuracy)
+	}
+}

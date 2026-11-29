@@ -402,6 +402,9 @@ class ReadmeTests(unittest.TestCase):
         # A short upload must not replace a good file: the byte count is checked before the move.
         self.assertIn("wc -c", line)
         self.assertLess(line.index("wc -c"), line.index("mv "))
+        # A failed or cut-off export must stop the steps after it, so it never replaces good examples.
+        block = readme[readme.rindex("```sh", 0, readme.index(line)):readme.index(line)]
+        self.assertIn("set -e", block)
 
 
 if __name__ == "__main__":
