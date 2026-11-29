@@ -29,7 +29,7 @@ from .credentials import forge_credentials
 from .artifacts import forge_go_report
 from .checks import blob, go_report, scan_files
 from .sync import scan_checkout
-from . import forge_status
+from . import forge_status, inline
 from .discovery import COMMANDS, DROPPED_COMMANDS, context_comments, help_text
 from .engine import (MAX_FINDINGS, CursorFailure, fit_verification, merge_findings, pack, prompt_advisories, rank,
                      render_sections, review, token_counts, tokens, visible_advisories)
@@ -773,6 +773,8 @@ def parser():
     p.add_argument("--sarif", type=Path, help="Also write the findings as a SARIF 2.1.0 log at this path")
     p.add_argument("--forge-status", action="store_true",
                    help="Report the review on the reviewed head as a GitHub check run or GitLab commit status")
+    p.add_argument("--inline-comments", action="store_true",
+                   help="With --post, also comment on the reviewed head's lines for each model finding")
     return p
 
 
@@ -1205,6 +1207,7 @@ def run_request(args):
     # same name it would replace that review's findings, or pass for one that never ran.
     # The answer to /help is no review at all.
     report["forge_status"] = "skipped" if "map" in report or "help" in report else forge_status.outcome(args, report)
+    report.update(inline.outcome(args, report))
     return report, code
 
 

@@ -94,3 +94,376 @@ kubectl exec -n pr-agent deploy/pr-agent -c setup -- touch /state/.reauth
   Ingress is not restricted, so `kubectl port-forward` works and you can expose
   the setup port with your own Traefik `IngressRoute` (limit it to the Traefik
   namespace).
+
+## Isolated reviewer and shepherd
+
+Use the standalone `k8s/isolated` Kustomization for the separate setup,
+reviewer, and shepherd Deployments. It installs into `pr-agent-isolated`.
+Render the profile with `kubectl kustomize k8s/isolated`. Keep the existing
+Flux path for your running reviewer until you are ready to cut over.
+
+| Identity | Credential and private storage | Access |
+| --- | --- | --- |
+| `pr-agent-setup` | Its own Kubernetes ServiceAccount token | Get, update and patch the named `pr-agent-shepherd-settings` ConfigMap |
+| `pr-agent-reviewer` | `pr-agent-reviewer-credentials`, reviewer state and ledger PVCs | Read change contents, post reviews and configured checks |
+| `pr-agent-shepherd` | `pr-agent-shepherd-branch` (file key `token`), `pr-agent-shepherd-model`, worker journal PVC | Read one project's change and CI, update eligible source branches under forge protection |
+| Sync container in the reviewer pod | `pr-agent-clone-credentials`, a private temporary directory | Refresh checkouts using a separate clone-only identity. The reviewer mounts the checkout directory read-only. |
+
+The runtime pods have no Kubernetes API token. Setup has no Secret references,
+state mounts, or rollout permission. Its settings document is projected into
+both runtimes as a read-only directory. Flux seeds the ConfigMap once via
+`kustomize.toolkit.fluxcd.io/ssa: IfNotPresent`. Other controllers must also
+leave the mutable document under setup's ownership after creation. The isolated
+profile uses API-key provider credentials. Keep each runtime's provider key in
+its own Secret and provision the credentials through your normal secret
+management system.
+
+Before starting the isolated reviewer:
+
+1. Pin the tested image in a site overlay and create the role-specific Secrets
+   named in the table. Use the forge/provider environment variable names in the
+   [project README](../README.md). The clone Secret needs only the configured
+   forge's read-only credentials. Supply the branch token with access to one
+   project, without protection bypass. Scope the reviewer credential to
+   contents-read, PR comments and any configured status/check publishing.
+2. Supply a GitOps-owned `pr-agent-site-policy` ConfigMap in
+   `pr-agent-isolated`. Its data keys are startup environment variables.
+   Include `REVIEW_PROJECTS` with a managed checkout, HTTPS forge address,
+   visibility and numeric requester IDs. Set the worker's `SHEPHERD_PROJECT`
+   to that exact project key and supply `SHEPHERD_BRANCH_PREFIX`,
+   `SHEPHERD_REQUIRED_CHECKS`, `SHEPHERD_REPAIR_PATHS`,
+   `REVIEW_MAX_INPUT_TOKENS`, `SHEPHERD_MAX_INPUT_TOKENS` and
+   `SHEPHERD_MAX_ATTEMPTS` as documented in the project README. Keep tokens,
+   private keys, filesystem paths to private state, and secret references out
+   of shared settings. Update resource limits, network destinations, credentials,
+   and hard ceilings in the site overlay.
+3. When migrating a project, stop the original poller and worker and let
+   in-flight operations settle. Back up the stopped reviewer state, ledger,
+   and outstanding worker journals before switching. Restore review queues and
+   publication receipts to the new review-state PVC. Remove legacy wizard
+   credential bundles from the restored copy and supply new role-specific
+   identities. Keep the ledger and journal backups for the handoff API cutover.
+   Running two independent pollers against one project can duplicate reviews
+   and model spend.
+4. Reconcile the isolated profile through Flux or use the manual installer below.
+   Confirm that sync populates the managed checkout and one reviewer polls
+   the expected project. The setup and shepherd Deployments initially have zero
+   replicas. Leave the shepherd off until the handoff API, private ledger
+   cutover and shared settings are available. Check the ledger and journal
+   subdirectories remain owned by UID 10001 with mode 0700 across a pod
+   recreation. Prepare the volume roots as described below. Keep the old workloads stopped
+   for the duration of the cutover.
+
+### Manual reconciliation
+
+The settings ConfigMap contains live data once setup has saved a revision.
+Flux honors the seed annotation in this profile. For manual installation
+and every subsequent update, use the helper from the repository root. Point
+`kubectl kustomize` at your complete site overlay, including the site policy,
+network rules, and, when enabled, the handoff API resources:
+
+```sh
+kubectl kustomize path/to/your/site-overlay | uv run --frozen --python 3.12 python k8s/apply-isolated.py
+```
+
+The helper checks for exactly one namespaced settings seed in the rendered
+manifests, establishes the namespace, and creates the seed only when absent.
+It applies NetworkPolicies first, then dependencies and then workloads. A
+failed policy apply stops the installation before it submits the workload
+batch, and workloads start only after an isolation probe passes (below). Install any site CRDs, wait for their Established condition, and make
+their controllers available before installing the profile. Render CRDs in a
+separate Kustomization. These steps preserve the operator's
+revision and enabled state even during simultaneous first installations.
+A direct `kubectl apply -k` of this profile would reapply the seed value.
+
+Kubernetes accepts a NetworkPolicy before the CNI enforces it. So the helper
+does not start workloads until it has seen the policies take effect:
+
+1. It creates each new Deployment (or other workload with a replica count)
+   with `replicas: 0`. It does not touch workloads that already exist.
+2. It starts one probe pod for each isolated runtime it is about to run:
+   the reviewer, and the shepherd when the overlay gives it replicas or a
+   KEDA scaler or HPA targets it. Both must be in the same namespace. Each
+   probe pod has its runtime's labels, ServiceAccount, image, node placement,
+   DNS settings, runtime class and security settings, so that runtime's
+   policies select it. The runtime's pod affinity and anti-affinity rules
+   are left out, so the probe can share a node with a running replica and
+   does not wait for a pod that is still at zero replicas. Pull secrets must
+   be listed in the pod template's `imagePullSecrets`: the control pod uses
+   the namespace's default ServiceAccount. Each runtime must be a
+   Deployment or an Argo `Rollout`, whose controllers never adopt a pod
+   without their template hash.
+3. It also starts a control pod with the reviewer's image, node affinity
+   and security settings but none of its labels or its ServiceAccount, together with a
+   temporary NetworkPolicy, `pr-agent-isolation-probe-control-<run>`, that
+   lets only that pod open TCP connections. No pod has Secrets, volumes or a
+   Kubernetes API token, and all of them opt out of Istio and Linkerd sidecars.
+   A readiness probe that never runs keeps each pod out of Service
+   endpoints, so a Service that selects the reviewer's labels does not send
+   traffic to a probe pod (unless it publishes not-ready addresses; see below).
+4. It reads every cluster IP and port of the `kubernetes` Service, and the
+   API server's real backend addresses and ports from its EndpointSlices,
+   for both IP families, in `default`. If it cannot read them, or they list
+   no TCP address, it stops here and fails closed.
+5. Using `kubectl exec`, it checks each runtime in rounds. In a round the
+   control pod must reach the API server at `KUBERNETES_SERVICE_HOST`, at
+   every Service IP and at every backend address. Then the runtime's pod must resolve
+   `kubernetes.default.svc` through the cluster DNS within 10 seconds (its
+   policy allows this), and must fail to connect to the Service address, to
+   any other address the name resolves to (such as a dual-stack cluster's
+   second API Service IP) and to every backend address (its policy must
+   block all of these). A CNI that checks egress before Service translation
+   could block the Service IP yet allow a public backend directly; this
+   catches it. Then the control pod must reach them all again. The control
+   pod skips the DNS lookup, which its policy does not allow. The control
+   checks show the API server was up, so a refused connection during a
+   control-plane restart is not taken as proof. An inconclusive round is
+   retried until the deadline.
+6. Only after every runtime passes does the helper apply the workload batch
+   at the configured replica counts, together with any KEDA `ScaledObject`
+   or `ScaledJob`, which could otherwise scale a workload up from zero by
+   itself. It deletes the probe pods, the control pod and the temporary
+   policy whether the probe passed or not.
+
+The operator running the helper needs permission to create and delete pods
+and NetworkPolicies in the namespace, to `exec` into pods, and to read
+the `kubernetes` Service and list `endpointslices` (group
+`discovery.k8s.io`) in the `default` namespace. Each kubectl
+call during the probe is bounded by the remaining time, and the cleanup
+calls by 30 seconds each.
+
+If the probe fails, or it gives no result within `--probe-timeout` seconds
+(300 by default, including the image pull), the helper exits non-zero.
+New workloads stay at zero replicas and existing workloads keep their
+current spec, except that workloads the overlay sets to zero replicas, and
+KEDA scalers it pauses at zero, are applied before the probe. A workload that
+a KEDA scaler targets is never applied before the probe, even at zero
+replicas; only the scaler's pause is, and KEDA then scales the workload down.
+HorizontalPodAutoscalers, and KEDA `ScaledJob`s even when paused, are
+applied only after the probe. A Deployment that an Argo Rollout names in
+`workloadRef` is treated the same way, and gets probed. The helper reads scalers only from the
+rendered overlay. A ScaledObject you removed from the overlay stays live in
+the cluster (the helper never deletes), and its target is then treated as
+unscaled. Delete such a scaler before reconciling: a live scaler that
+targets a workload the overlay creates can scale that new workload up from
+zero before the probe finishes. The helper also matches an autoscaler to
+its target by name only, not by namespace, group or kind. Keep autoscalers
+for other namespaces out of this overlay. Otherwise one that targets a
+Deployment of the same name elsewhere makes the helper treat the isolated
+workload as autoscaled. That workload then misses the early scale-down to
+zero when the probe fails. The helper refuses a
+runtime that uses `hostNetwork` or a Multus secondary network, which the
+probe cannot vouch for. A Service that selects a runtime's labels and sets
+`publishNotReadyAddresses: true` lists probe pods as endpoints while the
+probe runs, so clients may briefly reach a pod that serves nothing. If a
+running reviewer has a required pod anti-affinity rule against its own
+labels and there is no other eligible node, the scheduler keeps the probe
+pod Pending and the helper fails closed with that reason. Relax the rule or
+add a node before reconciling. Each check tries its targets one after
+another with a 3-second connect timeout, inside a 30-second limit per
+`kubectl exec`. On a CNI that drops packets, a cluster with more than about
+eight API backend addresses can exceed that limit, and the probe then fails
+closed. A workload that an autoscaler or a Rollout
+`workloadRef` targets is created only after the probe, even when it is new.
+An Argo Rollout is never created or applied before the probe, even at zero
+replicas,
+because its preview or canary counts can start pods on their own. The message names the runtime and quotes the last real
+observation. If the control pod could not reach the API server, check that
+no cluster-wide policy blocks it. A reachable API server usually means the CNI does not enforce
+NetworkPolicy, or that the cluster's Service range or the API server's
+endpoint address is missing from the egress `except` list (see [Site egress rules](#site-egress-rules)).
+On a CNI that applies policy after Service translation, the destination it
+checks is the API server's endpoint. A managed cluster with a public
+control-plane endpoint on port 443 then needs that address in the `except`
+list. Read it from the `kubernetes` EndpointSlice, as shown under Site
+egress rules. A failed
+DNS lookup usually means the DNS rule does not match your resolver. Correct
+the cause and run the helper again. It runs the probe on every reconciliation,
+on one node per runtime, so it shows that policies are enforced for those
+pods; it cannot show it for every node. The control pod checks the route to
+the API server only from its own node. If a runtime's probe pod lands on a
+node with broken routing to the API server but working DNS, a CNI that does
+not enforce policy there could still pass. Settle this with a canary run on
+your CNI before relying on the probe. The setup Deployment is not probed
+separately, because its site policy is meant to allow the API server.
+
+Only the built-in workload kinds and the custom resources the helper knows
+(Argo `Rollout`, `Workflow` and `CronWorkflow`; Knative `Service`,
+`Configuration` and `Revision`; OpenKruise workloads and jobs; OpenShift
+`DeploymentConfig`; KEDA scalers and HPAs) wait
+for the probe. Any other resource that creates pods, such as a Flux
+`HelmRelease`, is applied with the prerequisites before the probe; keep such
+resources out of this overlay. Each probe container requests 10m CPU and
+32 MiB of memory with a 128 MiB memory limit. If a ResourceQuota in the
+namespace requires other limits, give the namespace a LimitRange with
+defaults, or the probe pod is rejected and the helper stops.
+
+Flux applies the profile without this probe. For a first installation
+through Flux, keep the reviewer at `replicas: 0` in the overlay until you
+have confirmed that the policies are enforced, for example by running this
+helper once against the same overlay.
+
+The helper only creates and updates; it never deletes. NetworkPolicy allows
+add up, so a site policy you remove or rename from the overlay stays in force
+until you delete it. When you drop or rename one, delete the old object
+explicitly, then check that only the intended policies remain:
+
+```sh
+kubectl -n pr-agent-isolated delete networkpolicy <old-name>
+kubectl -n pr-agent-isolated get networkpolicy
+```
+
+### Rolling out startup policy
+
+The `pr-agent-site-policy` ConfigMap supplies environment variables at pod
+creation. For GitOps, use a content-hashed ConfigMap in the site overlay.
+For example, place the bootstrap settings in `site-policy.env` and add:
+
+```yaml
+configMapGenerator:
+  - name: pr-agent-site-policy
+    envs: [site-policy.env]
+```
+
+Keep Kustomize's name suffix hashes enabled for this generator. Render the
+overlay and check that the reviewer, sync, and shepherd `envFrom` references
+carry the new hash. The site owner reconciles it through Flux or the manual
+installer. Changed pod templates trigger replacement of the affected pods.
+For site policy changes involving authorization or budget ceilings, use two
+reconciliations. In the first, set the shepherd Deployment to `replicas: 0` in
+the overlay together with the policy change, so neither Flux nor the manual
+installer can restart the worker from a replica count the overlay still
+declares. If a KEDA `ScaledObject` targets the shepherd, also pause it in the
+same change with the annotation `autoscaling.keda.sh/paused-replicas: "0"`,
+because KEDA would otherwise scale the worker up again when its trigger is
+active. Wait for any in-flight operation to settle and for the reviewer
+rollout to finish. Only then, in a second reconciliation, restore the
+shepherd's replica count and remove the pause annotation. The manual
+installer applies the pause before its isolation probe, so KEDA scales the
+worker down even if the probe fails. The shepherd's new template waits for the
+probe. Check the applied templates and rollout with:
+
+```sh
+kubectl -n pr-agent-isolated rollout status deployment/pr-agent-reviewer
+kubectl -n pr-agent-isolated rollout status deployment/pr-agent-shepherd
+```
+
+If your site uses a fixed ConfigMap name, include a new site-owned revision
+annotation in each affected Deployment's `spec.template.metadata.annotations`
+in the same change. The fixed-name `pr-agent-shepherd-settings` document is
+separate. The setup service owns its mutable revisions and the shared reload
+milestone reads these between jobs.
+
+### Storage preparation
+
+The sync checkout has a 20 GiB ephemeral limit. The reviewer and sync containers
+request 24 GiB of node ephemeral storage in total, including temporary files
+and room for logs. Size the checkout limit and both requests in your overlay
+if a project's full history exceeds this capacity. A pod replacement fetches
+the checkouts again.
+
+Prepare each restored volume offline before starting either pod. Use a storage
+administrator or the CSI provisioner's restore controls. Set the *root* of each
+ledger and journal volume to group 10001 with mode 2770. Kubelet checks the
+mount root when the workload requests `OnRootMismatch`. A mismatched group,
+missing group rwx, or missing setgid bit can trigger a recursive ownership and
+mode change that opens the service's private child and prevents it starting.
+On Linux, for a stopped restore mounted at the example paths:
+
+```sh
+for root in /restore/ledger /restore/journal; do
+    chgrp 10001 "$root" && chmod 2770 "$root" || exit 1
+    install -d -o 10001 -g 10001 -m 0700 "$root/private" || exit 1
+    chmod g-s "$root/private" || exit 1
+    stat -c '%n %u:%g %a' "$root" "$root/private" || exit 1
+done
+```
+
+The parent should report group 10001 and mode 2770. The child should report
+10001:10001 and mode 700. Keep restored database, lock and journal files
+readable and writable by UID 10001. Verify both paths after mounting and after
+a pod recreation. CSI drivers that apply mount groups themselves can ignore
+`fsGroupChangePolicy`. Use a compatible storage class for volumes that rely
+on private POSIX modes.
+
+### Site egress rules
+
+The isolated policies deny pod ingress and permit the runtimes to reach the
+public HTTPS endpoints and cluster DNS pods. Before deployment, obtain the
+actual pod, Service, node, control-plane and metadata CIDRs from your cluster
+and network administrators. The runtime's public HTTPS rule excludes the
+default private and link-local ranges for both IP families. For every cluster
+range outside those exclusions, append its prefix to the matching IP family's
+`except` list in your site Kustomization. A separate NetworkPolicy cannot
+subtract an existing allow. Replace the example prefixes in this patch and
+repeat each `add` for the other site-specific prefixes:
+
+```yaml
+patches:
+  - target:
+      group: networking.k8s.io
+      version: v1
+      kind: NetworkPolicy
+      name: pr-agent-runtime-egress
+    patch: |-
+      - op: test
+        path: /spec/egress/1/to/0/ipBlock/cidr
+        value: 0.0.0.0/0
+      - op: add
+        path: /spec/egress/1/to/0/ipBlock/except/-
+        value: 192.0.2.0/24
+      - op: test
+        path: /spec/egress/1/to/1/ipBlock/cidr
+        value: '::/0'
+      - op: add
+        path: /spec/egress/1/to/1/ipBlock/except/-
+        value: '2001:db8::/48'
+```
+
+Apply the rules to an isolated canary before enabling adoption. Standard
+NetworkPolicy cannot block traffic to the pod's own node in all cases. Use
+host-level policy for node services requiring isolation. Configure an explicit
+destination rule for any private forge, nonstandard HTTPS port or proxy. If
+your CNI evaluates egress before Service translation,
+add the exact DNS Service IP on UDP/TCP 53. For NodeLocal DNSCache allow the
+node-local resolver address on those same ports.
+
+Before enabling the setup Deployment, include an egress rule for your cluster's
+API server. Read its Service IP and the backend addresses and ports:
+
+```sh
+kubectl -n default get svc kubernetes -o wide
+kubectl -n default get endpointslice -l kubernetes.io/service-name=kubernetes -o wide
+```
+
+Replace the two example addresses below with those addresses, include each
+actual control-plane backend, and use the advertised backend port. Use /128
+for individual IPv6 addresses. Add this policy to the site Kustomization. On
+an identity-based CNI, use its API-server identity rule if the endpoint IP
+rules cannot select the control plane.
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: setup-to-apiserver
+  namespace: pr-agent-isolated
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: pr-agent-setup
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock: {cidr: 192.0.2.1/32}   # Kubernetes Service IP
+      ports:
+        - {protocol: TCP, port: 443}
+    - to:
+        - ipBlock: {cidr: 198.51.100.2/32}   # API endpoint address
+      ports:
+        - {protocol: TCP, port: 6443}
+```
+
+Operators can inspect the setup binding after applying the profile with
+`kubectl auth can-i patch configmap/pr-agent-shepherd-settings -n pr-agent-isolated --as=system:serviceaccount:pr-agent-isolated:pr-agent-setup`.
+The corresponding Deployment patch and Secret reads should each return `no`.

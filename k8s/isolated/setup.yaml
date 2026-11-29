@@ -1,0 +1,39 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pr-agent-setup
+spec:
+  # The shared settings endpoint is introduced in the next milestone.
+  replicas: 0
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: pr-agent-setup
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: pr-agent-setup
+    spec:
+      serviceAccountName: pr-agent-setup
+      automountServiceAccountToken: true
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: setup
+          image: ghcr.io/medici-finance/assay-pr-agent:main
+          command: ["/opt/reviewer/.venv/bin/python", "-m", "cursor_pr.shepherd_settings", "serve"]
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
