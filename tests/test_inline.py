@@ -167,7 +167,7 @@ class InlineTests(unittest.TestCase):
         self.assertEqual(call, dict(receipts=[], review=dict(
             Number=7, Head=HEAD, MaxVisibility="private", AuthorID=ME, HumanLogins=["alice:13"],
             PrivateRepositories=["org/secret"], WithheldIdentifiers=["codename", "other"],
-            Comments=[dict(Path=path, Line=line, Body=body) for path, line, body in rows])))
+            Comments=[dict(Path=path, Line=line, Body=body) for path, line, body, _ in rows])))
         self.assertEqual([c["Body"] for c in call["review"]["Comments"]],
                          ["` Unchecked input `\n\n` Validate it. `", "` Off by one `\n\n` Start at zero. `"])
         # The summary is posted first; the only request of this module's own is the identity read.
@@ -302,13 +302,26 @@ class InlineTests(unittest.TestCase):
         self.assertEqual(len(list((self.state / "inline-publications").glob("*.receipts"))), 1)
 
     def test_findings_that_read_the_same_on_one_line_are_sent_once(self):
-        twin = dict(FINDINGS[0], end_line=5)
+        twin = dict(FINDINGS[0], end_line=5, severity="high")
         long = [dict(FINDINGS[1], title="T" * 300 + suffix) for suffix in ("a", "b")]
         with self.assertLogs(LOG, level="WARNING") as logs:
             report, *_ = self.exercise("github", "--post", "--inline-comments", findings=[FINDINGS[0], twin, *long])
         self.assertEqual([c["Path"] for c in self.calls[0]["review"]["Comments"]], ["src/app.py", "src/util.py"])
+        self.assertEqual(self.calls[0]["review"]["Comments"][0]["DisplayPrefix"], "[High] ")
         self.assertEqual(self.inline_keys(report), {"inline_publication": "posted", "inline_posted": 2, "inline_refused": 2})
         self.assertIn("2 posted, 2 refused", logs.output[0])
+
+    def test_severity_is_display_metadata_and_reuses_legacy_receipts(self):
+        for provider in ("github", "gitlab"):
+            with self.subTest(provider=provider):
+                self.calls = []
+                self.exercise(provider, "--post", "--inline-comments")
+                legacy = self.calls[0]["review"]["Comments"][0]
+                rated = [dict(FINDINGS[0], severity="high"), dict(FINDINGS[1], severity="low")]
+                report, *_ = self.exercise(provider, "--post", "--inline-comments", findings=rated,
+                                           cache=self.root / "rated")
+                self.assertEqual(self.calls[-1]["review"]["Comments"][0], dict(legacy, DisplayPrefix="[High] "))
+                self.assertEqual(report["inline_publication"], "already-present")
 
     def test_a_comment_the_library_refuses_is_left_out_and_the_rest_sent(self):
         secret = dict(FINDINGS[0], line=5, message="Long text. " * 30 + "Ask Codename.")

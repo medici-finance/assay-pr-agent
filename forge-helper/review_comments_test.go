@@ -16,7 +16,7 @@ import (
 
 // githubInline answers the reads PublishReviewComments makes on a GitHub pull request,
 // with the head the pull request currently has, and records each review it is sent.
-func githubInline(t *testing.T, current string, reviews *[]map[string]any) {
+func githubInline(t *testing.T, current string, reviews *[]map[string]any, existing ...string) {
 	t.Helper()
 	defaultTransport := http.DefaultTransport
 	t.Cleanup(func() { http.DefaultTransport = defaultTransport })
@@ -32,7 +32,7 @@ func githubInline(t *testing.T, current string, reviews *[]map[string]any) {
 			return reply(200, `{"number":7,"state":"open","changed_files":1,"html_url":"https://github.com/org/repo/pull/7",`+
 				`"head":{"sha":"`+current+`"},"base":{"ref":"main","sha":"`+strings.Repeat("b", 40)+`"}}`)
 		case req.Method == http.MethodGet && path == "/repos/org/repo/pulls/7/comments":
-			return reply(200, `[]`)
+			return reply(200, "["+strings.Join(existing, ",")+"]")
 		case req.Method == http.MethodPost && path == "/repos/org/repo/pulls/7/reviews":
 			var sent map[string]any
 			if err := json.NewDecoder(req.Body).Decode(&sent); err != nil {
@@ -83,7 +83,10 @@ func TestReviewCommentsPublishesThroughTheLibraryWithReceipts(t *testing.T) {
 		t.Fatal(err)
 	}
 	held := forgechange.InlineCommentKey(head, forgechange.InlineComment{Path: "a.go", Line: 3, Body: "`first`"})
-	out := decodeReview(t, reviewRequest(head, []string{held}, auditFile))
+	input := reviewRequest(head, []string{held}, auditFile)
+	input = bytes.Replace(input, []byte("\"Body\":\"`first`\""), []byte("\"Body\":\"`first`\",\"DisplayPrefix\":\"[High] \""), 1)
+	input = bytes.Replace(input, []byte("\"Body\":\"`second`\""), []byte("\"Body\":\"`second`\",\"DisplayPrefix\":\"[Low] \""), 1)
+	out := decodeReview(t, input)
 	if out.Error != "" || len(out.Outcomes) != 2 {
 		t.Fatalf("unexpected answer %+v", out)
 	}
@@ -97,7 +100,9 @@ func TestReviewCommentsPublishesThroughTheLibraryWithReceipts(t *testing.T) {
 		t.Fatalf("unexpected reviews %v", reviews)
 	}
 	comments, _ := reviews[0]["comments"].([]any)
-	if len(comments) != 1 || !strings.HasPrefix(comments[0].(map[string]any)["body"].(string), "`second`\n\n<!-- assay:inline-comment key=") {
+	secondKey := forgechange.InlineCommentKey(head, forgechange.InlineComment{Path: "b.go", Line: 5, Body: "`second`"})
+	body := "[Low] `second`\n\n<!-- assay:inline-comment key=" + secondKey + " head=" + head + " -->"
+	if len(comments) != 1 || comments[0].(map[string]any)["body"] != body {
 		t.Fatalf("unexpected review comments %v", comments)
 	}
 	if len(out.Audit) != 2 || out.Audit[0].Result != forgechange.ResultPresent || out.Audit[1].Result != forgechange.ResultPosted ||
@@ -117,6 +122,40 @@ func TestReviewCommentsPublishesThroughTheLibraryWithReceipts(t *testing.T) {
 	if len(lines) != 4 || lines[0] != `{"earlier":true}` || !strings.Contains(lines[3], `"result":"posted"`) ||
 		strings.Contains(string(written), "second") {
 		t.Fatalf("the audit file was not appended record by record: %s", written)
+	}
+}
+
+func TestReviewCommentsReusesAnUnratedForgeMarker(t *testing.T) {
+	head := strings.Repeat("a", 40)
+	key := forgechange.InlineCommentKey(head, forgechange.InlineComment{Path: "a.go", Line: 3, Body: "`first`"})
+	marker := "<!-- assay:inline-comment key=" + key + " head=" + head + " -->"
+	existing, err := json.Marshal(map[string]any{"id": 82, "user": map[string]any{"id": 4242}, "body": "`first`\n\n" + marker})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reviews []map[string]any
+	githubInline(t, head, &reviews, string(existing))
+	input := reviewRequest(head, nil, filepath.Join(t.TempDir(), "audit.jsonl"))
+	input = bytes.Replace(input, []byte("\"Body\":\"`first`\""), []byte("\"Body\":\"`first`\",\"DisplayPrefix\":\"[High] \""), 1)
+	out := decodeReview(t, input)
+	if out.Error != "" || len(out.Outcomes) != 2 || len(reviews) != 1 {
+		t.Fatalf("unexpected answer %+v or %d writes", out, len(reviews))
+	}
+	if first := out.Outcomes[0]; first.Result != forgechange.ResultPresent || first.Key != key || first.ForgeID != 82 {
+		t.Fatalf("the legacy forge marker was not reused: %+v", first)
+	}
+}
+
+func TestReviewCommentsChecksTheDisplayPrefixWithTheSamePolicy(t *testing.T) {
+	head := strings.Repeat("a", 40)
+	var reviews []map[string]any
+	githubInline(t, head, &reviews)
+	input := reviewRequest(head, nil, filepath.Join(t.TempDir(), "audit.jsonl"))
+	input = bytes.Replace(input, []byte("\"Body\":\"`first`\""),
+		[]byte("\"Body\":\"`first`\",\"DisplayPrefix\":\"Contact owner@fixture.company \""), 1)
+	out := decodeReview(t, input)
+	if !strings.Contains(out.Error, "pii.email") || len(out.Outcomes) != 0 || len(reviews) != 0 {
+		t.Fatalf("the display prefix was not checked before publication: %+v, %d writes", out, len(reviews))
 	}
 }
 

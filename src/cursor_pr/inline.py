@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
-from . import forge_status, providers
+from . import forge_status, providers, severity
 from .credentials import private_file
 from .scanners import fence, safe_path
 from .setup import state_dir
@@ -48,21 +48,23 @@ class Progress:
 
 
 def comments(value):
-    """([path, line, body]) per model finding that can be placed, and how many could not be."""
-    rows, left = [], 0
-    for f in value["findings"]:
+    """(path, line, body, display prefix) per placeable model finding, plus the refusal count."""
+    rows, seen, left = [], set(), 0
+    for f in sorted(value["findings"], key=severity.rank):
         line = f["line"]
         if not (safe_path(f["path"]) and type(line) is int and line > 0 and isinstance(f["title"], str) and f["title"].strip()
                 and isinstance(f["message"], str) and f["message"].strip()):
             left += 1
             continue
-        row = [f["path"], line, "\n\n".join(fence(part, cap) for part, cap in zip((f["title"], f["message"]), CAPS))]
+        body = "\n\n".join(fence(part, cap) for part, cap in zip((f["title"], f["message"]), CAPS))
+        identity = (f["path"], line, body)
         # Two findings can read the same on one line, for example when only their end lines differ
-        # or their titles share the capped prefix. The library refuses a review that repeats one.
-        if row in rows:
+        # or titles share the capped prefix. A severity label does not create a new thread.
+        if identity in seen:
             left += 1
             continue
-        rows.append(row)
+        seen.add(identity)
+        rows.append((*identity, severity.label(f)))
     return rows, left
 
 
@@ -123,7 +125,7 @@ def settled(answer, rows):
     outcomes = answer.get("outcomes") if isinstance(answer, dict) else None
     if not isinstance(outcomes, list) or len(outcomes) > len(rows) or not isinstance(answer.get("audit"), list):
         raise ReviewError("Invalid inline comment publication answer")
-    asked = [(path, line) for path, line, _ in rows]
+    asked = [(path, line) for path, line, _, _ in rows]
     for outcome in outcomes:
         place = (outcome.get("path"), outcome.get("line")) if isinstance(outcome, dict) else None
         if (place not in asked or outcome.get("result") not in RESULTS or not isinstance(outcome.get("key"), str)
@@ -197,7 +199,9 @@ def post(address, value, project, state, rows, progress):
             review = dict(Number=number, Head=head, MaxVisibility=policy["MaxVisibility"], AuthorID=author,
                           HumanLogins=policy["HumanLogins"], PrivateRepositories=policy["PrivateRepositories"],
                           WithheldIdentifiers=policy["WithheldIdentifiers"],
-                          Comments=[dict(Path=path, Line=line, Body=body) for path, line, body in rows])
+                          Comments=[dict(Path=path, Line=line, Body=body,
+                                         **({"DisplayPrefix": prefix} if prefix else {}))
+                                    for path, line, body, prefix in rows])
             # The helper appends each audit record as the library makes it, so a helper stopped
             # partway, by the timeout or otherwise, still leaves the records of what it wrote.
             offset = audit.stat().st_size if audit.exists() else 0
