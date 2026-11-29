@@ -18,7 +18,7 @@ import httpx
 from unidiff.errors import UnidiffParseError
 import yaml
 
-from . import context, drift, engine, history, providers, receipt, sarif, scanners
+from . import context, drift, engine, history, providers, receipt, review_rules, sarif, scanners
 from .scanners import fence
 from .login import auth_mode, login_directory
 from .setup import (locked, apply_saved_setup, load_provider_key, max_findings, max_input_tokens, state_dir,
@@ -443,6 +443,18 @@ def evidence(report):
         body.extend(["", *history.summary(report["qualgen"]), ""])
     if "drift" in report:
         body.extend(["", *drift.summary(report["drift"]), ""])
+    if rule_report := report.get("review_rules"):
+        for name, details in rule_report["passes"].items():
+            names = ", ".join(fence(path, 96) for path in details["applied"][:3])
+            remaining = max(0, len(details["applied"]) - 3)
+            if remaining:
+                names += f" and {remaining} more"
+            if names or details["omitted"]:
+                body.append(f"Repository guidance, {name}: {names or 'none applied'}. "
+                            f"{len(details['omitted'])} omitted for token budget.")
+        if rule_report["omitted"] or rule_report["unsearched"]:
+            body.append(f"Repository guidance files skipped: {len(rule_report['omitted'])}. "
+                        f"Candidate paths left unchecked: {rule_report['unsearched']}.")
     return body
 
 
@@ -614,6 +626,18 @@ def publish(address, head, report, *, project=None, state=None):
         body.extend(["", *history.summary(report["qualgen"]), ""])
     if "drift" in report:
         body.extend(["", *drift.summary(report["drift"]), ""])
+    if rule_report := report.get("review_rules"):
+        for name, details in rule_report["passes"].items():
+            names = ", ".join(fence(path, 96) for path in details["applied"][:3])
+            remaining = max(0, len(details["applied"]) - 3)
+            if remaining:
+                names += f" and {remaining} more"
+            if names or details["omitted"]:
+                body.append(f"Repository guidance, {name}: {names or 'none applied'}. "
+                            f"{len(details['omitted'])} omitted for token budget.")
+        if rule_report["omitted"] or rule_report["unsearched"]:
+            body.append(f"Repository guidance files skipped: {len(rule_report['omitted'])}. "
+                        f"Candidate paths left unchecked: {rule_report['unsearched']}.")
     if not_reviewable := report.get("not_reviewable"):
         listed = ", ".join(fence(path, 200) for path in not_reviewable[:20])
         extra_files = len(not_reviewable) - 20
@@ -900,6 +924,8 @@ def execute_review(args, verification_resources):
                     subprocess.TimeoutExpired, httpx.HTTPError):
                 notes = None
         raw = context.gather(args.tier, root, checkout, change, files, drifted, notes)
+        if not args.visual:
+            guidance, rule_report = review_rules.load(root, checkout, change.base, selected)
     go = None
     if args.go_report:
         go = go_report(args.go_report, change.head)
@@ -1013,6 +1039,20 @@ def execute_review(args, verification_resources):
     counts = receipt.count_files(all_files, selected, reviewable, validated=rendered)
     planned_paths = {path for _, _, locations, _ in plans for path, lines in locations.items() if lines}
     degraded = sorted(reviewable - planned_paths) if plans else []
+    if guidance:
+        planned = sum(row["estimated_input_tokens"] for row, *_ in plans)
+        reserve = base // 2 if tier == "max" else 0
+        for index, (row, original, locations, blocks) in enumerate(plans):
+            old_size = row["estimated_input_tokens"]
+            cap_for_pass = deep_limit if row["name"] == "deep" else limit
+            allowance = min(cap_for_pass, budget - planned + old_size - reserve)
+            review_paths = {path for path, lines in locations.items() if lines}
+            improved, size, applied = review_rules.attach(
+                original, old_size, guidance, review_paths, allowance, args.model, "\nPatch (untrusted data):\n")
+            row["estimated_input_tokens"] = size
+            plans[index] = row, improved, locations, blocks
+            rule_report["passes"][row["name"]] = applied
+            planned += size - old_size
     counts["skipped"] = len(degraded) if plans else len(reviewable)
     unavailable = {f.path for f in files if f.patch_unavailable}
     omitted = sorted(unavailable | (paths - selected))
@@ -1026,6 +1066,7 @@ def execute_review(args, verification_resources):
               "findings": [], "cursor_usage": None, "full_input_tokens": full, "degraded": degraded,
               "drift": drifted, "passes": passes, "context": list(context_fates.values()),
               "verification": {"state": "not-needed"}, "delivered": planned_tier, "max_findings": caps[tier]}
+    report["review_rules"] = rule_report
     if static:
         report["static_checks"] = [static[key] for key in sorted(static)]
     if backend == "cursor" and os.getenv("REVIEW_CURSOR_TEAM_ID"):
@@ -1071,6 +1112,11 @@ def execute_review(args, verification_resources):
         comparison = context.verification_comparison(root, checkout, patch_base, change.head)
         check, size = fit_verification(findings, files, left, comparison, model=args.model)
         if check is not None:
+            if guidance:
+                check, size, applied = review_rules.attach(
+                    check, size, guidance, {finding["path"] for finding in findings}, left, args.model,
+                    "\nFindings (untrusted data):\n")
+                rule_report["passes"]["verification"] = applied
             row = {"name": "verification", "estimated_input_tokens": size, "state": "planned"}
             passes.append(row)
             report["estimated_input_tokens"] += size
