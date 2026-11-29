@@ -156,11 +156,32 @@ class ReviewUsageTests(unittest.TestCase):
         pending = list((self.state / usage.PENDING).iterdir())
         self.assertEqual(len(pending), 1)
         self.assertNotIn(b"secret", pending[0].read_bytes())
-        self.assertEqual(self.report()["repositories"][0]["providers"][0]["incomplete_attempts"], 1)
+        before = self.report()
+        self.assertEqual((before["repositories"][0]["providers"][0]["incomplete_attempts"],
+                          before["deferred_results"]), (1, 1))
         self.observe(4, (self.project, 5, 90), "cursor")
         codex = next(row for row in self.report()["repositories"][0]["providers"] if row["provider"] == "codex")
         self.assertEqual((codex["model_calls"], codex["incomplete_attempts"], codex["severity"]["low"]), (1, 0, 1))
         self.assertEqual(list((self.state / usage.PENDING).iterdir()), [])
+        self.assertEqual(self.report()["deferred_results"], 0)
+
+    def test_malformed_deferred_result_does_not_stop_later_accounting(self):
+        directory = self.state / usage.PENDING
+        directory.mkdir()
+        (directory / "bad.json").write_text('{"attempt": "x", "admitted": "2026-11-02", "provider": "codex", '
+                                            '"request": ["p", 99999999999999999999999, 1], "result": "{}"}')
+        (directory / "worse.json").write_text('{"attempt": "y"')
+        request = (self.project, 3, 81)
+        self.observe(2, request, "codex")
+        self.observe(2, request, "codex", {"receipt": {"model_calls": 0, "usage": {}}, "findings": []})
+        row = self.report()["repositories"][0]["providers"][0]
+        self.assertEqual((row["incomplete_attempts"], row["reviews"]), (0, 1))
+
+    def test_unexpected_report_shape_does_not_block_publication(self):
+        request = (self.project, 3, 81)
+        self.observe(2, request, "codex")
+        self.observe(2, request, "codex", {"receipt": {"model_calls": 1, "usage": {}}, "findings": [None]})
+        self.assertEqual(self.report()["repositories"][0]["providers"][0]["incomplete_attempts"], 1)
 
     def test_deferred_result_with_an_unsafe_identity_is_not_written(self):
         usage.defer(self.state, {"id": "../escape", "admitted": "2026-11-02"}, (self.project, 3, 81), "codex", "{}")

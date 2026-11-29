@@ -78,9 +78,11 @@ def settle(state, db):
         try:
             row = json.loads(path.read_text())
             project, number, request = row["request"]
-            record(db, row["attempt"], (str(project), int(number), int(request)), str(row["provider"]),
+            record(db, str(row["attempt"]), (str(project), int(number), int(request)), str(row["provider"]),
                    str(row["admitted"]), str(row["result"]))
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, ValueError, KeyError, TypeError, OverflowError,
+                sqlite3.InterfaceError, sqlite3.ProgrammingError):
+            # These are raised before the statement runs, so the caller's transaction is intact.
             log.warning("A deferred review usage result could not be read")
             continue
         settled.append(path)
@@ -108,8 +110,8 @@ def start(state, request, provider):
     return {"id": attempt, "admitted": now}
 
 
-def finish(state, request, provider, attempt, report):
-    """Save only numeric metadata and leave prepared publication replays idempotent."""
+def summary(report):
+    """Numeric metadata only: no patch, source, model text or credential."""
     calls = report["receipt"]["model_calls"]
     passes = report.get("passes")
     if calls == 0:
@@ -126,8 +128,18 @@ def finish(state, request, provider, attempt, report):
     measured = [usage_totals(row.get("model_usage")) for row in passes or () if row.get("model_invocations")]
     missing_usage = calls is None or any(
         not {"input", "output"} <= sample.keys() for sample in measured or ([billed] if calls else []))
-    result = json.dumps(dict(calls=calls, estimate=estimated, tokens=billed, severity=findings,
-                             cache_hit=report.get("cache_hit", False), missing_usage=missing_usage))
+    return json.dumps(dict(calls=calls, estimate=estimated, tokens=billed, severity=findings,
+                           cache_hit=report.get("cache_hit", False), missing_usage=missing_usage))
+
+
+def finish(state, request, provider, attempt, report):
+    """Save the summary and leave prepared publication replays idempotent."""
+    try:
+        result = summary(report)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        # An unexpected report shape stays an incomplete attempt rather than blocking publication.
+        log.warning("Review usage result could not be summarized")
+        return
     try:
         write(state, lambda db: record(db, attempt["id"], request, provider, attempt["admitted"], result))
     except (OSError, sqlite3.Error):
@@ -214,8 +226,11 @@ def report(state, since, until):
             providers.append(dict(row, provider=name, changes=unique_changes, reviews=unique_reviews))
         repositories.append(dict(project=project, changes=len(scoped), reviews=len(requests[project]),
                                  providers=providers, confirmed_dispositions=outcome_counts(state, scoped)))
-    return dict(since=since.isoformat(), until=until.isoformat(),
-                ledger_available=available, repositories=repositories)
+    pending = state / PENDING
+    deferred = 0 if pending.is_symlink() or not pending.is_dir() else sum(1 for _ in pending.glob("*.json"))
+    # Deferred results are not dated in this report until a later review writes them to the ledger.
+    return dict(since=since.isoformat(), until=until.isoformat(), ledger_available=available,
+                deferred_results=deferred, repositories=repositories)
 
 
 def main(argv=None):
