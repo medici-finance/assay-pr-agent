@@ -490,6 +490,7 @@ header file that only you can read, and pass that file to curl:
 
 ```sh
 umask 077
+rm -f editor-auth  # A new file, so an older one's mode or a symlink cannot apply.
 printf 'Authorization: Bearer %s\n' "$(kubectl -n pr-agent-isolated exec deployment/pr-agent-setup -- \
   cat /run/pr-agent-setup/editor-token)" > editor-auth
 ```
