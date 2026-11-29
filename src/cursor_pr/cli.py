@@ -18,8 +18,8 @@ import httpx
 from unidiff.errors import UnidiffParseError
 import yaml
 
-from . import (context, drift, engine, history, monthly_budget, outcomes, providers, receipt, requester_access,
-               review_rules, sarif, scanners, setting_references, severity, usage)
+from . import (context, drift, engine, history, monthly_budget, outcomes, policy, providers, receipt,
+               requester_access, review_rules, sarif, scanners, setting_references, severity, usage)
 from .scanners import fence
 from .login import auth_mode, login_directory
 from .setup import (locked, apply_saved_setup, load_provider_key, max_findings, max_input_tokens, state_dir,
@@ -394,6 +394,29 @@ def finding_line(issue, *, compact=False, shorten_path=False, clip=None, withhel
             + (" (shortened)" if clip else ""))
 
 
+POLICY_ROWS = 8
+
+
+def policy_rows(report, *, withheld=()):
+    """Review policy findings, ahead of the model's. Paths come from the change, so they are quoted as code."""
+    issues = report.get("policy_findings") or []
+    if not issues:
+        return []
+    rows = [f"Review policy findings: {len(issues)}. They are made from the patch, not by the model, "
+            "and repository guidance cannot remove them."]
+    for issue in issues[:POLICY_ROWS]:
+        where = fence(issue["path"], 120)
+        if issue["line"] is not None:
+            where += f":{issue['line']}"
+        elif issue.get("base_line") is not None:
+            where += f" (base line {issue['base_line']})"
+        rows.append(f"- {where} — {severity.label(issue, withheld=withheld)}{fence(issue['title'])}. "
+                    f"{fence(issue['message'], 320)}")
+    if len(issues) > POLICY_ROWS:
+        rows.append(f"{len(issues) - POLICY_ROWS} more review policy findings omitted from this comment.")
+    return rows
+
+
 def verification_line(issue, position):
     summary = issue.get("verification_summary")
     if summary and not any(scanners.withheld(summary[key]) for key in ("trigger", "consequence")):
@@ -703,6 +726,7 @@ def publish(address, head, report, *, project=None, state=None, recovery=None):
     withheld = withheld_identifiers(project.visibility) if project else ()
     if severity_summary := severity.summary(report, withheld=withheld):
         header.append(severity_summary)
+    header.extend(policy_rows(report, withheld=withheld))
     findings = [finding_line(issue, withheld=withheld) for issue in report["findings"]]
     verification = [verification_line(issue, position) for position, issue in enumerate(report["findings"], 1)
                     if "verification_summary" in issue]
@@ -1325,6 +1349,9 @@ def execute_review(args, verification_resources):
               "drift": drifted, "passes": passes, "context": list(context_fates.values()),
               "verification": {"state": "not-needed"}, "delivered": planned_tier, "max_findings": caps[tier],
               "severity_counts": None}
+    # Made from the patch alone, ahead of any model call: no model, verifier, cap or guidance can drop them.
+    # Every changed file is checked, including those outside --path: a narrower scope cannot hide one.
+    report["policy_findings"] = policy.findings(all_files)
     report["review_rules"] = rule_report
     if advisory is not None:
         report["pre_existing_advisories"] = advisory
@@ -1668,10 +1695,15 @@ def finish_request(args, report, code, *, replacement=False):
             if replacement and not recorded and receipt_state(args.replacement_receipt) != report["state"]:
                 return dict(report, forge_status="skipped", inline_publication="skipped"), code
         if outcome_plan is not None:
+            # Read after the post, so the comment never shows the counts or the accept rate.
+            accepted = {}
             try:
-                report["outcomes"] = outcomes.commit(state_dir(), outcome_plan)
+                report["outcomes"] = outcomes.commit(state_dir(), outcome_plan, accepted=accepted)
             except Exception as err:  # The comment is already posted.
                 print(f"cursor-review: finding ledger update failed: {type(err).__name__}", file=sys.stderr)
+            else:
+                if accepted:
+                    report["dispositions"] = accepted
     # The check says how a review for defects ended, and a visual review is none: posted under the
     # same name it would replace that review's findings, or pass for one that never ran.
     # The answer to /help is no review at all.

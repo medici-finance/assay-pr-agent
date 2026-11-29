@@ -66,6 +66,8 @@ def facts(value, *, withheld=()):
               tally(sum(len(c["findings"]) for c in checks), "static and scanner finding"),
               tally(sum(c["state"] != "complete" for c in checks), "check that could not run"),
               tally(len(value["omitted"]), "path outside the review")]
+    if policy := value.get("policy_findings"):
+        counts.insert(1, tally(len(policy), "review policy finding"))
     sentence = SENTENCES.get(state, "See the change for the result.")
     # The severity sentence comes last: a GitLab description that cannot hold it leaves it out whole.
     detail = " ".join(filter(None, (sentence, " · ".join(counts), severity.summary(value, withheld=withheld))))
@@ -74,7 +76,7 @@ def facts(value, *, withheld=()):
 
 def annotations(value, *, withheld=()):
     rows = []
-    for f in sorted(value["findings"], key=severity.rank):
+    for f in sorted([*value.get("policy_findings", []), *value["findings"]], key=severity.rank):
         line, end, title, message = f["line"], f.get("end_line"), f["title"], f["message"]
         if not (safe_path(f["path"]) and type(line) is int and line > 0
                 and isinstance(title, str) and title.strip() and isinstance(message, str) and message.strip()):
