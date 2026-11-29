@@ -27,8 +27,14 @@ DEFAULTS = (
 # and `LINT_DISABLE` count and "shallow" does not; `-Dskip` covers Maven's `-DskipTests`.
 # It errs toward high: any removed line counts as weakening on its own.
 WEAKENING = re.compile(r"(?<![a-z0-9])(ignore|skip|disable|allow|exclud)|-Dskip|continue-on-error|pull_request_target"
-                       r"|write-all|\bif:\s*(\$\{\{\s*)?false\b|\|\|\s*true\b|--no-verify|secrets:\s*inherit",
-                       re.IGNORECASE)
+                       r"|write-all|\bif:\s*['\"]?(\$\{\{\s*)?false\b|\|\|\s*true\b|--no-verify|secrets:\s*inherit"
+                       r"|skippermissions|bypasspermissions|\bset\s+\+e\b|--exit-zero", re.IGNORECASE)
+
+
+def every_line_loosens(path):
+    """In an ownership or ignore file, any added line can take a path out of review or a scan."""
+    name = path.rpartition("/")[2]
+    return name == "CODEOWNERS" or name.endswith("ignore")
 RUBRIC = ("Changes to files that control review, CI, ownership or scanner policy are in scope; "
           "flag any that weaken checks.")
 REMOVED = ("removed", "deleted", "D")
@@ -68,6 +74,7 @@ def matches(path, compiled):
 def scan(file):
     """(first weakening added line, first added line, first removed base line, head line beside it)."""
     weakening = first_added = removed = beside = None
+    loosens = every_line_loosens(file.path)
     for hunk in hunks(file):
         previous = None
         pending = False
@@ -83,7 +90,7 @@ def scan(file):
                 previous = row.target_line_no
                 if row.is_added:
                     first_added = first_added or row.target_line_no
-                    if weakening is None and WEAKENING.search(row.value):
+                    if weakening is None and (loosens or WEAKENING.search(row.value)):
                         weakening = row.target_line_no
     return weakening, first_added, removed, beside
 
@@ -109,14 +116,19 @@ def finding(file, path, renamed_from="", brought_from=""):
             detail = "Its patch is not available, so it could not be checked for weakened lines."
         else:
             detail = "This change adds, moves or changes the mode of it without a text change."
+        if brought_from:
+            detail += f" Its content came from {brought_from}, outside the policy paths, and was not checked."
     else:
         weakening, first_added, removed, beside = lines
         if removed is not None and file.status in REMOVED:
             level, line, base = "high", None, removed
             detail = "This change deletes it."
         elif removed is not None:
-            level, line, base = "high", beside, removed
+            # Cite the line that loosens a check when there is one: it is the line a maintainer must see.
+            level, line, base = "high", weakening or beside, removed
             detail = f"This change removes lines from it, starting at base line {removed}."
+            if weakening is not None:
+                detail += f" Head line {weakening} adds text that can loosen a check."
         elif weakening is not None:
             level, line = "high", weakening
             detail = f"Head line {weakening} adds text that can loosen a check."

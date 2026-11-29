@@ -86,7 +86,9 @@ class PolicyFindingTests(unittest.TestCase):
         for line in ("    continue-on-error: true", "on: pull_request_target", "permissions: write-all",
                      "ignore: [SC2086]", "skip-checks: true", "disable=all", "allow-failure: true", "exclude: src/",
                      "    if: false", "    if: ${{ false }}", "  run: make lint || true", "git commit --no-verify",
-                     "    secrets: inherit", "  CI_SKIP: true", "mvn -DskipTests", "LINT_DISABLE=1"):
+                     "    secrets: inherit", "  CI_SKIP: true", "mvn -DskipTests", "LINT_DISABLE=1",
+                     '"dangerouslySkipPermissions": true', '"defaultMode": "bypassPermissions"', "    if: 'false'",
+                     "set +e", "ruff check --exit-zero"):
             with self.subTest(line=line):
                 [row] = policy.findings([added(WORKFLOW, "name: ci", line)])
                 self.assertEqual((row["severity"], row["line"]), ("high", 2))
@@ -131,6 +133,23 @@ class PolicyFindingTests(unittest.TestCase):
                                                 previous=WORKFLOW)])
                 self.assertEqual(row["severity"], level)
                 self.assertNotIn("outside the policy paths", row["message"])
+
+    def test_any_added_line_in_an_ownership_or_ignore_file_is_high(self):
+        for path in ("CODEOWNERS", "docs/CODEOWNERS", ".semgrepignore"):
+            with self.subTest(path=path):
+                [row] = policy.findings([added(path, "/src/ @contributor")])
+                self.assertEqual((row["severity"], row["line"]), ("high", 1))
+
+    def test_a_weakening_line_is_cited_ahead_of_a_removal(self):
+        patch_text = "@@ -1,2 +1,3 @@\n name: ci\n-# old\n+# new\n+    continue-on-error: true\n"
+        [row] = policy.findings([edited(WORKFLOW, patch_text)])
+        self.assertEqual((row["severity"], row["line"], row["base_line"]), ("high", 3, 2))
+        self.assertIn("base line 2", row["message"])
+        self.assertIn("Head line 3", row["message"])
+
+    def test_an_unedited_file_brought_into_a_policy_path_names_its_source(self):
+        [row] = policy.findings([edited(WORKFLOW, "", status="renamed", previous="disabled/ci.yml")])
+        self.assertIn("disabled/ci.yml", row["message"])
 
     def test_weakening_words_inside_other_words_do_not_count(self):
         for line in ("fetch-depth: 1  # shallow clone", "# follow the docs", "uses: actions/checkout@v4"):
