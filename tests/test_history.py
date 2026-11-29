@@ -198,8 +198,9 @@ class HistoryTests(unittest.TestCase):
 
     @unittest.skipUnless(JSON_CHECK, "needs a qualgen whose check takes --json, as the image's does")
     def test_real_check_answers_in_the_format_this_reviewer_reads(self):
-        # Ties the reader to what the Qualgen in the image prints. A Qualgen whose core changed
-        # fails here, in CI, and not as reviews without history.
+        # Ties the reader to what the Qualgen in the image prints. ci/publish-image.sh runs this suite
+        # in the built image, whose build refuses a Qualgen without --json, so there it cannot skip: a
+        # Qualgen whose core changed fails the publish, not reviews. Elsewhere it skips without one.
         for n in (1, 2, 3):
             for name in ("alpha.py", "beta.py", "gamma.py", "opt[1].py"):
                 (self.repo / name).write_text(f"value = {n}\n")
