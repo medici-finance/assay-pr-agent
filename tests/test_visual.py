@@ -819,7 +819,7 @@ class VisualRequestTests(unittest.TestCase):
                     patch("cursor_pr.poll.history.interval", return_value=0):
                 self.assertEqual(run_review(self.gh, 3, self.state, kind), "reviewed")
             argv = run.call_args.args[0]
-            self.assertEqual(("--visual" in argv, "--tier" in argv), (flag, False))
+            self.assertEqual(("--visual" in argv, "--tier" in argv), (flag, not flag))
             self.assertEqual(argv[argv.index("--max-input-tokens") + 1], budget)
             self.assertEqual(argv[argv.index("--max-findings") + 1] if "--max-findings" in argv else None, cap)
         # With neither budget in the environment the child resolves the saved one for its command.
@@ -834,9 +834,8 @@ class VisualRequestTests(unittest.TestCase):
         jobs = Jobs(self.state)
         posted = []
         for comment, body in ((81, "/review"), (82, "/visual-review"), (83, "/review-max")):
-            jobs.enqueue(self.gh.key, 3, comment, acknowledge=True)
-            if discovery.COMMANDS[body] != "regular":
-                jobs.set_tier(self.gh.key, 3, comment, discovery.COMMANDS[body])
+            tier = self.gh.default_tier if body == "/review" else discovery.COMMANDS[body]
+            jobs.enqueue(self.gh.key, 3, comment, acknowledge=True, tier=tier)
             jobs.finish(jobs.next(), "failed")
         ack = acknowledge.Acknowledgement(jobs, self.state)
         with patch.object(acknowledge, "run_forge", return_value=dict(headSha="a" * 40)), \

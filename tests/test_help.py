@@ -117,8 +117,7 @@ class HelpRequestTests(unittest.TestCase):
 
     def test_help_is_published_once_on_the_current_head_without_a_model_a_scanner_or_a_check(self):
         jobs = Jobs(self.state)
-        jobs.enqueue(self.gh.key, 3, 82)
-        jobs.set_tier(self.gh.key, 3, 82, "help")
+        jobs.enqueue(self.gh.key, 3, 82, tier="help")
         self.assertEqual(jobs.next(), (self.gh.key, 3, 82))
         argv = self.child_argv(82)
         forge = dict(url=self.gh.change_url(3), state="open", headSha=HEAD, title="@all [hostile](https://evil.example)")
@@ -173,8 +172,7 @@ class HelpRequestTests(unittest.TestCase):
     def test_a_failed_help_request_is_told_to_post_its_own_command_again(self):
         jobs = Jobs(self.state)
         posted = []
-        jobs.enqueue(self.gh.key, 3, 82, acknowledge=True)
-        jobs.set_tier(self.gh.key, 3, 82, "help")
+        jobs.enqueue(self.gh.key, 3, 82, acknowledge=True, tier="help")
         jobs.finish(jobs.next(), "failed")
         ack = acknowledge.Acknowledgement(jobs, self.state)
         with patch.object(acknowledge, "run_forge", return_value=dict(headSha=HEAD)), \

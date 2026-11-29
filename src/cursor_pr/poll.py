@@ -97,6 +97,7 @@ class Jobs:
                                  ("notice_tries", "INTEGER"), ("notice_retry_at", "REAL")):
                 if column not in columns:
                     db.execute(f"ALTER TABLE acknowledgements ADD COLUMN {column} {kind} NOT NULL DEFAULT 0")
+            db.execute(self.TIERS)
             if upgraded:
                 # Requests a version without acknowledgements left waiting. With a record, they are
                 # marked and, when one fails, reported like any other.
@@ -128,10 +129,12 @@ class Jobs:
             return db.execute("SELECT 1 FROM requests WHERE project=? AND number=? AND comment=?",
                               (project, number, comment)).fetchone() is not None
 
-    def enqueue(self, project, number, comment, status="queued", *, acknowledge=False):
+    def enqueue(self, project, number, comment, status="queued", *, acknowledge=False, tier="regular"):
         with closing(sqlite3.connect(self.path)) as db, db:
             inserted = db.execute("INSERT OR IGNORE INTO requests (project, number, comment, status) VALUES (?,?,?,?)",
                                   (project, number, comment, status))
+            if inserted.rowcount and tier != "regular":
+                db.execute("INSERT OR IGNORE INTO tiers VALUES (?,?,?,?)", (project, number, comment, tier))
             if acknowledge and inserted.rowcount:
                 db.execute("INSERT INTO acknowledgements (project, number, comment) VALUES (?,?,?)",
                            (project, number, comment))
@@ -258,18 +261,12 @@ class Jobs:
             log.warning("Review of %s #%d comment %d was not completed by its retry; a new /review retries it", *job)
         return row[0] if row else status
 
-    # Tiers live in their own table: a request without a row is a plain /review.
+    # Legacy requests and requests queued at regular depth have no separate tier row.
     TIERS = "CREATE TABLE IF NOT EXISTS tiers (project TEXT, number INTEGER, comment INTEGER, tier TEXT NOT NULL, " \
             "PRIMARY KEY(project, number, comment))"
 
-    def set_tier(self, project, number, comment, tier):
-        with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute(self.TIERS)
-            db.execute("INSERT OR IGNORE INTO tiers VALUES (?,?,?,?)", (project, number, comment, tier))
-
     def tier(self, job):
-        with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute(self.TIERS)
+        with closing(sqlite3.connect(self.path)) as db:
             row = db.execute("SELECT tier FROM tiers WHERE project=? AND number=? AND comment=?", job).fetchone()
             return row[0] if row else "regular"
 
@@ -296,7 +293,7 @@ def review_options(project, state, tier, private_budget=None):
         argv.extend(["--model", os.environ["REVIEW_MODEL"]])
     if visual:
         argv.append("--visual")
-    elif tier != "regular":
+    else:
         argv.extend(["--tier", tier])
     return argv
 

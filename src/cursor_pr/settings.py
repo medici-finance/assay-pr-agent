@@ -61,10 +61,11 @@ FIELDS = (
 )
 VISIBILITIES = (("private", "Private"), ("internal", "Internal"), ("public", "Public"))
 GITLAB_CREDENTIALS = (TOKEN, *gitlab_tls.NAMES)
-PROJECT_FIELDS = ("requester_ids", "visibility", "go_analysis", "scanner_ci")
+PROJECT_FIELDS = ("requester_ids", "visibility", "go_analysis", "scanner_ci", "default_tier")
 PROJECT_ROW_FIELDS = (
     ("requester_ids", "Who can request reviews", "text", "GitHub or GitLab usernames or numeric account IDs, separated by commas."),
     ("visibility", "Visibility", "choice", "Set the actual visibility to authorize posting on internal or public projects."),
+    ("default_tier", "Default review depth", "choice", "Applies to /review and command-line reviews of a change without --tier."),
     ("go_analysis", "Trusted Go analysis producer", "text", "A GitHub Actions workflow filename or ID, or a GitLab CI job name. Leave blank to skip."),
     ("scanner_ci", "Scanner CI reports", "json", "JSON overrides per scanner (hadolint, zizmor, osv-scanner) that reuse your CI reports. Leave blank for defaults."))
 LOCATION_HELP = {
@@ -287,13 +288,16 @@ def project_rows(config):
     projects = []
     for row in setup.effective_projects(config):
         values = {"requester_ids": ", ".join(map(str, row["requester_ids"])), "visibility": row.get("visibility", "private"),
-                  "go_analysis": row.get("go_analysis", ""), "scanner_ci": json.dumps(row.get("scanner_ci", {}), indent=2)}
+                  "go_analysis": row.get("go_analysis", ""), "scanner_ci": json.dumps(row.get("scanner_ci", {}), indent=2),
+                  "default_tier": row.get("default_tier", "regular")}
         fields = []
         for name, label, kind, help in PROJECT_ROW_FIELDS:
             field = {"name": name, "label": label, "kind": kind, "locked": locked, "value": values[name],
                      "help": from_environment("REVIEW_PROJECTS", "the saved repositories") if locked else help}
-            if kind == "choice":
+            if name == "visibility":
                 field["choices"] = VISIBILITIES
+            if name == "default_tier":
+                field["choices"] = [(tier, tier.capitalize()) for tier in FINDINGS_SETTINGS]
             fields.append(field)
         projects.append({"url": row["url"], "provider": row["provider"], "settings": fields})
     return projects
