@@ -364,6 +364,23 @@ class SettingReferenceTests(unittest.TestCase):
         self.assertIn("time limit", report["groups"][0]["ambiguous"])
         self.assertNotIn("Located 0", "\n".join(setting_references.summary(report)))
 
+    def test_non_utf8_git_path_is_skipped_not_reported_with_replacements(self):
+        blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=self.root, check=True, capture_output=True,
+                              input=b'import os\nvalue = os.getenv("OLD_SETTING")\n').stdout.strip()
+        subprocess.run(["git", "update-index", "-z", "--index-info"], cwd=self.root, check=True,
+                       input=b"100644 " + blob + b"\tbad\xff.py\0")
+        # The path exists only in the index, so commit it without `add -A`.
+        self.git("commit", "-qm", "tracked path with a non-UTF-8 byte")
+        head = self.git("rev-parse", "HEAD")
+        # Discovery uses the declaration change; the search reads the later head tree.
+        change = local_change(self.root, self.base, self.head)
+        report = setting_references.scan(self.root, head, change.files, base_root=self.root, base=self.base)
+        group, = report["groups"]
+        self.assertEqual(3, group["reference_count"])
+        self.assertFalse(any("\ufffd" in ref["path"] for ref in group["references"]))
+        self.assertIn({"path": "bad\\xff.py", "reason": "path is not valid UTF-8"}, report["skipped_paths"])
+        self.assertEqual([], setting_references.continuity(report))
+
     def test_dotted_os_import_binds_os_for_the_search(self):
         self.write("dotted.py", 'import os.path\nvalue = os.getenv("OLD_SETTING")\n')
         self.write("both.py", 'import os, os.path\nvalue = os.environ["OLD_SETTING"]\n')

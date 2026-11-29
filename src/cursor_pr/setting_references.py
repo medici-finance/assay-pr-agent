@@ -366,8 +366,14 @@ def scan(root, head, files, *, base_root, base):
         mode, _, oid = (entry.split(b" ") if entry else (b"", b"", b""))
         if not raw_path.endswith(b".py") and mode != b"160000":
             continue
-        path = raw_path.decode("utf-8", "replace")
-        if mode not in MODES:
+        try:
+            path, readable = raw_path.decode("utf-8"), True
+        except UnicodeDecodeError:
+            # A replacement character would name a path that does not exist.
+            path, readable = raw_path.decode("utf-8", "backslashreplace"), False
+        if not readable:
+            body, reason, text = None, "path is not valid UTF-8", ""
+        elif mode not in MODES:
             body, reason, text = None, "submodule or non-regular source", ""
         elif result["checked"] + result["skipped"] >= MAX_FILES or time.monotonic() >= deadline:
             body, reason, text = None, "file or time limit reached", ""
