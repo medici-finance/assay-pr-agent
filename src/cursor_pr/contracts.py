@@ -109,7 +109,7 @@ def unreserved(match):
 def local_resource(path, location):
     if not location:
         return path
-    if not URI_PATH.fullmatch(location) or location.startswith("/") or "//" in location:
+    if not URI_PATH.fullmatch(location) or location.startswith("/"):
         return None
     location = URI_ESCAPE.sub(unreserved, location)
     if URI_SCHEME.match(location) or location.endswith(("/", "/.", "/..")):
@@ -203,12 +203,15 @@ def references(path, document, coverage):
         if (key := refkey(path, ref, coverage)) is not None:
             result.add((key, pointer))
             continue
+        # An existing reference we cannot resolve cannot establish the absence of this dependency.
+        uncomparable.add(pointer)
         location = ref.partition("#")[0]
         resource = local_resource(path, location)
         if resource in (path, CONFIG):
             # Locally scoped anchors, indirection and whole documents may already reach the key.
             coverage["indirection"] = True
-            uncomparable.add(pointer)
+        else:
+            coverage["unsupported_reference_scope"] = True
     return result, uncomparable
 
 
@@ -571,7 +574,7 @@ def summary(result):
     if result.get("indirection"):
         lines.append("Sibling configuration comparison skipped a local indirect schema reference.")
     if result.get("unsupported_reference_scope"):
-        lines.append("Sibling configuration comparison skipped a reference with its own schema base or dialect.")
+        lines.append("Sibling configuration comparison skipped a reference with an unsupported location, base or dialect.")
     if count := result.get("unavailable_files"):
         lines.append(f"Sibling configuration comparison could not read {count} schema file(s).")
     if result["unavailable"]:

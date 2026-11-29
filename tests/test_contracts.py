@@ -238,7 +238,7 @@ class TestSiblingContracts(unittest.TestCase):
         self.assertEqual(report["overlap"], 1)
 
     def test_equivalent_paths_and_invalid_utf8_do_not_make_a_false_or_lost_advisory(self):
-        previously = schema(properties={"one": {"$ref": "././nested/../con%66ig.schema.json#%2Fpr%6Fperties%2Fregion"}})
+        previously = schema(properties={"one": {"$ref": "././nested//../../con%66ig.schema.json#%2Fpr%6Fperties%2Fregion"}})
         use = schema(properties={"one": {"$ref": "config.schema.json#/properties/region"},
                                  "bad": {"$ref": "./config.schema.json#/properties/%FF"},
                                  "new": {"$ref": "./config.schema.json#/properties/region"}})
@@ -279,6 +279,13 @@ class TestSiblingContracts(unittest.TestCase):
             with self.subTest(target=target):
                 report, _ = self.compare(use=schema(properties={"cfg": {"$ref": target + "#/properties/region"}}))
                 self.assertEqual([], report["advisories"])
+
+    def test_unsupported_existing_uri_does_not_prove_a_new_dependency(self):
+        old = schema(properties={"existing": {"$ref": "/config.schema.json#/properties/region"}})
+        new = schema(properties={"existing": {"$ref": "config.schema.json#/properties/region"}})
+        result, _ = self.compare(use=new, extra={(BASE, USE): old}, statuses={2: "modified"})
+        self.assertEqual([], result["advisories"])
+        self.assertTrue(result["unsupported_reference_scope"])
 
     def test_dynamic_pointer_is_not_treated_as_absence_at_the_same_site(self):
         target = "config.schema.json#/properties/region"
