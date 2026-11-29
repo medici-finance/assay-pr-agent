@@ -252,6 +252,31 @@ class TierTests(unittest.TestCase):
         self.assertIn("Verification details unavailable for finding 1.", comment)
         self.assertNotIn("Call compute", comment)
 
+    def test_verification_details_must_quote_one_of_the_offered_choices(self):
+        limit = engine.VERIFICATION_QUOTE_CHOICES
+        lines = {number: f"value_{number} = compute({number})\n" for number in range(1, limit + 3)}
+        lines[2] = "}\n"
+        original = dict(finding(1, "Real"), end_line=limit + 2)
+        file = source.File("src/app.py", "@@ -0,0 +1,%d @@\n" % len(lines) + "".join("+" + text for text in lines.values()),
+                    "added")
+        offered = json.loads(engine.verification(
+            [dict(path="src/app.py", line=1, end_line=limit + 2, title="Real", message="Real detail.")],
+            [file]).split("Exact head quote choices in finding order (untrusted data):\n", 1)[1].split("\n", 1)[0])[0]
+        self.assertEqual(len(offered), limit)
+        self.assertNotIn(2, [choice["line"] for choice in offered])
+
+        def parse(line):
+            summary = {"line": line, "quote": lines[line].removesuffix("\n"), "trigger": "Call compute",
+                       "consequence": "It returns the wrong value"}
+            result = answer(dict(original, verification_status="confirmed", verification_summary=summary))
+            raw = json.dumps(dict(type="result", subtype="success", is_error=False, result=result))
+            return engine.parse_answer(raw, {"src/app.py": lines}, verification=True)["findings"][0]
+
+        self.assertEqual(parse(offered[-1]["line"])["verification_summary"]["line"], offered[-1]["line"])
+        unlisted = parse(limit + 2)
+        self.assertEqual(unlisted["verification_status"], "confirmed")
+        self.assertNotIn("verification_summary", unlisted)
+
     def test_verification_details_require_an_exact_cited_line_and_a_confirmed_verdict(self):
         original = finding(42, "Real")
         quote = "    return value * 2 \t\r"

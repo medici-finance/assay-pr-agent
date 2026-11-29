@@ -393,12 +393,7 @@ def verification(findings, files, radius=15, *, comparison=None, source_radius=N
         patch = hunks(file)
         rows = verification_rows(patch, start, end, radius)
         if with_summary:
-            anchors = DiffAnchors(patch)
-            candidates = ((line, anchors.source_line(line)) for line in range(finding["line"], finding["end_line"] + 1)
-                          if line in anchors)
-            eligible = ({"line": line, "quote": code} for line, code in candidates
-                        if len(code) <= VERIFICATION_QUOTE_LIMIT and substantive(code))
-            quote_choices.append(list(islice(eligible, VERIFICATION_QUOTE_CHOICES)))
+            quote_choices.append(verification_quote_choices(DiffAnchors(patch), finding["line"], finding["end_line"]))
         if comparison is not None:
             window = radius if source_radius is None else source_radius
             rows += comparison(file, finding["line"], finding["end_line"], window)
@@ -788,18 +783,27 @@ def finding(issue, anchors, *, normalized=False, verification=False, evidence_bu
     return valid, None
 
 
+def verification_quote_choices(lines, start, end):
+    """The exact head lines a verifier may quote for one citation, in the order the prompt offers them."""
+    def source(line):
+        return lines.source_line(line) if isinstance(lines, DiffAnchors) else without_line_ending(lines[line])
+    # Walk the patch's own lines, so a wide citation costs no more than the patch it cites.
+    candidates = ((line, source(line)) for line in sorted(line for line in lines if start <= line <= end))
+    eligible = ({"line": line, "quote": code} for line, code in candidates
+                if len(code) <= VERIFICATION_QUOTE_LIMIT and substantive(code))
+    return list(islice(eligible, VERIFICATION_QUOTE_CHOICES))
+
+
 def verification_summary(value, lines, start, end):
-    """Keep a short explanation tied to an exact source line in the original citation."""
+    """Keep a short explanation tied to one of the quote choices offered for the original citation."""
     if not isinstance(value, dict) or not isinstance(lines, dict):
         return None
     line, quote = value.get("line"), value.get("quote")
-    if (type(line) is not int or not start <= line <= end or line not in lines or not isinstance(quote, str)
-            or len(quote) > VERIFICATION_QUOTE_LIMIT):
+    if type(line) is not int or not isinstance(quote, str):
         return None
-    source = lines.source_line(line) if isinstance(lines, DiffAnchors) else without_line_ending(lines[line])
-    if quote != source or not substantive(source):
+    if {"line": line, "quote": quote} not in verification_quote_choices(lines, start, end):
         return None
-    summary = {"line": line, "quote": source}
+    summary = {"line": line, "quote": quote}
     for key in ("trigger", "consequence"):
         text = value.get(key)
         if not isinstance(text, str) or not 0 < len(text) <= VERIFICATION_TEXT_LIMIT:
