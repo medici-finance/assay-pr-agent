@@ -528,3 +528,34 @@ class GitTests(unittest.TestCase):
             subprocess.run(["git", "-C", str(remote), "update-ref", "refs/heads/work/fix", base], check=True)
             with self.assertRaises(Handoff):
                 work.push(snap, new)
+
+    def test_merge_attribute_on_a_changed_path_hands_off(self):
+        # merge=union resolves conflicting lines by keeping both, so merge-tree reports a clean
+        # tree that no maintainer chose. Any changed path with a merge attribute is left to a
+        # maintainer.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)/"objects"
+            repo.mkdir()
+            work = Workspace(repo, "unused", "unused", True)
+            # Some Git releases read HEAD:.gitattributes in a bare repository by default; pin that
+            # behaviour so the union driver really applies here.
+            work.env |= {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "attr.tree", "GIT_CONFIG_VALUE_0": "HEAD"}
+            def commit(files, parent, message):
+                rows = b"".join(b"100644 blob " + work.git("hash-object", "-w", "--stdin", data=body).encode()
+                                + b"\t" + name.encode() + b"\n" for name, body in sorted(files.items()))
+                return work.git("commit-tree", work.git("mktree", data=rows), *(("-p", parent) if parent else ()),
+                                "-m", message)
+            attributes = {".gitattributes": b"settings.py merge=union\n"}
+            root = commit(attributes | {"settings.py": b"limit = 1\n", "notes.txt": b"a\n"}, None, "root")
+            head = commit(attributes | {"settings.py": b"limit = 2\n", "notes.txt": b"a\n"}, root, "head")
+            base = commit(attributes | {"settings.py": b"limit = 3\n", "notes.txt": b"a\n"}, root, "base")
+            work.git("update-ref", "--no-deref", "HEAD", head)
+            snap = Snapshot(head, base, "work/fix", "main", False, (), False)
+            with self.assertRaisesRegex(Handoff, "merge attribute"):
+                work.merge_base_tip(snap)
+            # Without an attribute on a changed path, a clean merge is still made.
+            plain = commit({"settings.py": b"limit = 1\n", "notes.txt": b"b\n"}, root, "plain")
+            other = commit({"settings.py": b"limit = 1\n", "notes.txt": b"a\n", "new.txt": b"c\n"}, root, "other")
+            work.git("update-ref", "--no-deref", "HEAD", plain)
+            merged = work.merge_base_tip(Snapshot(plain, other, "work/fix", "main", False, (), False))
+            self.assertEqual(work.git("show", f"{merged}:notes.txt"), "b")
