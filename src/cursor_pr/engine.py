@@ -1,5 +1,5 @@
 """One bounded Cursor request using the published PR-Agent review rubric."""
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import defaultdict, deque
 import fcntl
 import hashlib
@@ -18,6 +18,7 @@ import unicodedata
 from jinja2 import Environment
 from markdown_it import MarkdownIt
 import yaml
+from tiktoken import encoding_name_for_model
 
 from .source import TRUNCATED, ReviewError, hunks
 from .login import auth_mode, login_directory, login_env
@@ -50,6 +51,98 @@ def rank(path):
     if "docs" in parts[:-1] or name.endswith((".md", ".rst", ".txt", ".adoc")):
         return 2
     return 3
+
+
+class EncodingDropOrder:
+    """Choose the best remaining removal for two encodings in logarithmic time."""
+
+    # Real priorities are (fits alone, file rank). An empty node sorts last.
+    EMPTY = ((True, float("inf")), 0, "")
+
+    def __init__(self, sizes, priorities):
+        def threshold(path):
+            first, second = sizes[path]
+            return priorities[path], first - second
+
+        paths = sorted(sizes, key=threshold)
+        self.thresholds = [threshold(path) for path in paths]
+        self.positions = {path: index for index, path in enumerate(paths)}
+        self.trees = []
+        for encoding in range(2):
+            # Each segment tree stores the best ranked reduction for its encoding.
+            tree = [self.EMPTY] * len(paths)
+            tree.extend((priorities[path], -sizes[path][encoding], path) for path in paths)
+            for node in range(len(paths) - 1, 0, -1):
+                tree[node] = min(tree[2 * node], tree[2 * node + 1])
+            self.trees.append(tree)
+
+    def minimum(self, tree, start, end, excluded=None):
+        if excluded is not None and start <= excluded < end:
+            return min(self.minimum(tree, start, excluded), self.minimum(tree, excluded + 1, end))
+        start += len(self.thresholds)
+        end += len(self.thresholds)
+        best = self.EMPTY
+        while start < end:
+            if start % 2:
+                best = min(best, tree[start])
+                start += 1
+            if end % 2:
+                end -= 1
+                best = min(best, tree[end])
+            start //= 2
+            end //= 2
+        return best
+
+    def best(self, counts, exclude=None):
+        first, second = self.trees
+        excluded = self.positions.get(exclude)
+        priority = (first[1] if excluded is None else self.minimum(first, 0, len(self.thresholds), excluded))[0]
+        # Below the split, the first encoding limits the prompt after removal.
+        # Above it, the second encoding limits it.
+        split = bisect_right(self.thresholds, (priority, counts[0] - counts[1]))
+        left = self.minimum(first, 0, split, excluded)
+        right = self.minimum(second, split, len(self.thresholds), excluded)
+        _, _, path = min((row[0], total + row[1], row[2]) for row, total in zip((left, right), counts))
+        return path
+
+    def pop(self, counts):
+        path = self.best(counts)
+        leaf = len(self.thresholds) + self.positions.pop(path)
+        for tree in self.trees:
+            node = leaf
+            tree[node] = self.EMPTY
+            while node > 1:
+                node //= 2
+                tree[node] = min(tree[2 * node], tree[2 * node + 1])
+        return path
+
+
+def complementary_pair(sizes, priorities, quotas, counts):
+    """Find the best projected pair within the current removals per priority."""
+    groups = defaultdict(dict)
+    for path, size in sizes.items():
+        priority = priorities[path]
+        if quotas.get(priority, 0):
+            groups[priority][path] = size
+    orders = {priority: EncodingDropOrder(group, priorities) for priority, group in groups.items()}
+
+    winner = None
+    # There are at most eight priorities. For each first file, query its best
+    # partner in each eligible group in logarithmic time.
+    for priority, group in groups.items():
+        for path, (first, second) in group.items():
+            remaining = counts[0] - first, counts[1] - second
+            for partner_priority, order in orders.items():
+                same_group = partner_priority == priority
+                if same_group and (quotas[priority] < 2 or len(group) < 2):
+                    continue
+                partner = order.best(remaining, exclude=path if same_group else None)
+                first_size, second_size = sizes[partner]
+                pair = tuple(sorted((path, partner)))
+                choice = max(remaining[0] - first_size, remaining[1] - second_size), pair
+                if winner is None or choice < winner:
+                    winner = choice
+    return winner[1] if winner else ()
 
 
 # Provider CLI processes this process has started. A caller counts a pass's calls as the difference.
@@ -305,16 +398,16 @@ def verification(findings, files, radius=15, *, comparison=None, source_radius=N
             + "\n\n".join(shown))
 
 
-def fit_verification(findings, files, limit, comparison):
+def fit_verification(findings, files, limit, comparison, *, model=None):
     """Fit the widest cited patch, then spend any remaining budget on source excerpts."""
     for radius in (15, 8, 3, 0):
         patch = verification(findings, files, radius)
-        patch_size = tokens(patch)
+        patch_size = tokens(patch, model)
         if patch_size > limit:
             continue
         for source_radius in (15, 8, 3):
             prompt = verification(findings, files, radius, comparison=comparison, source_radius=source_radius)
-            size = tokens(prompt)
+            size = tokens(prompt, model)
             if size <= limit:
                 return prompt, size
         return patch, patch_size
@@ -355,9 +448,28 @@ def merge_findings(first, second):
     return list(merged.values())
 
 
-def tokens(prompt):
+ESTIMATE_MODELS = {"cl100k_base": "gpt-4", "o200k_base": "gpt-4o"}
+
+
+def estimate_models(model):
+    """Select the PR-Agent encoder models backed by the bundled vocabularies."""
+    try:
+        name = encoding_name_for_model((model or "").lower())
+    except KeyError:
+        name = None
+    return (ESTIMATE_MODELS[name],) if name in ESTIMATE_MODELS else tuple(ESTIMATE_MODELS.values())
+
+
+def token_counts(prompt, model=None):
+    """Return each applicable encoding's count in the order selected by estimate_models."""
     from pr_agent.algo.token_handler import TokenEncoder
-    return len(TokenEncoder.get_token_encoder("gpt-4o").encode(prompt, disallowed_special=()))
+
+    return tuple(len(TokenEncoder.get_token_encoder(name).encode(prompt, disallowed_special=()))
+                 for name in estimate_models(model))
+
+
+def tokens(prompt, model=None):
+    return max(token_counts(prompt, model))
 
 
 YAML_TAG = "tag:yaml.org,2002:"
