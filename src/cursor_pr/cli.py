@@ -18,7 +18,7 @@ import httpx
 from unidiff.errors import UnidiffParseError
 import yaml
 
-from . import context, drift, engine, history, providers, receipt, sarif, scanners
+from . import context, drift, engine, history, monthly_budget, providers, receipt, sarif, scanners
 from .scanners import fence
 from .login import auth_mode, login_directory
 from .setup import (locked, apply_saved_setup, load_provider_key, max_findings, max_input_tokens, state_dir,
@@ -266,9 +266,16 @@ def run_pass(row, prompt, anchors, args, source, *, cap, timeout, originals=None
     before = engine.started
     if args.explain_dropped and originals is None:
         options["explain_dropped"] = True
+    project = getattr(args, "forge_project", None)
+    if project is not None and (project.monthly_input_tokens is not None or monthly_budget.ENV in os.environ):
+        state = getattr(args, "forge_state", None) or state_dir().resolve()
+        options["reserve_input"] = lambda: monthly_budget.reserve_project(state, project, row["estimated_input_tokens"])
     try:
         answer, cached = review(prompt, args.model, anchors, args.cache_dir, source,
                                 limit=cap, timeout=timeout, originals=originals, **options)
+    except monthly_budget.Denied as err:
+        row.update(state="monthly-budget-skipped", model_invocations=0, budget_reason=str(err))
+        return None, str(err)
     except CursorFailure as err:
         row.update(state="failed", model_invocations=engine.started - before)
         if row["model_invocations"] and err.usage is not None:
@@ -531,6 +538,8 @@ def publish(address, head, report, *, project=None, state=None):
     intro, body = body, []
     tier = report.get("tier", "regular")
     explain_dropped = report.get("explain_dropped")
+    if any(row["state"] == "monthly-budget-skipped" for row in report.get("passes", ())):
+        body.append("Monthly input-token allowance skipped one or more provider calls.")
     if explain_dropped:
         request = report.get("diagnostic_request")
         intro.append(f"Rejection details for request {request}." if request is not None else "Rejection details.")
@@ -1112,7 +1121,7 @@ def execute_review(args, verification_resources):
         return dict(report, state="findings-dropped"), 2
     unverified = tier != "regular" and any(f.get("verification_status") == "unverified" for f in findings)
     lowered = ((has_text and report["delivered"] != tier) or report["verification"]["state"] == "unavailable" or unverified
-               or any(row["state"] == "failed" for row in passes))
+               or any(row["state"] in ("failed", "monthly-budget-skipped") for row in passes))
     incomplete = bool(omitted or any(c["state"] != "complete" for c in [*checks, *static.values()]))
     if degraded or lowered:
         report["state"] = "degraded"
@@ -1158,6 +1167,8 @@ def visual_review(args, change, files, all_files, checks, static, qualgen, drift
         answer, error = run_pass(row, prompt, anchors, args, change.identity, cap=MAX_FINDINGS, timeout=TIMEOUTS["regular"],
                                  parse=visual.parse_answer, version=visual.VERSION)
         report.update(cursor_invocations=row["model_invocations"], cursor_usage=row.get("model_usage"))
+        if row["state"] == "monthly-budget-skipped":
+            report["monthly_budget"] = row["budget_reason"]
         if answer is None:
             # The map and the deterministic evidence are kept even if the model failed.
             counts["failed"] = len(shown)
