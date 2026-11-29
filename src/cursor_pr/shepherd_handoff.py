@@ -24,7 +24,7 @@ STATIC = "static"
 VERBS = {
     "active": (), "inactive": (), "claim": (), "usage": (), "reserve": ("head", "tokens", "operation"),
     "request-review": ("head",), "review": ("head",), "admit": ("head", "candidate", "kind", "operation"),
-    "receipts": (), "take-receipt": ("operation", "event"), "delivered": ("event",),
+    "receipts": (), "recovery-receipts": (), "take-receipt": ("operation", "event"), "delivered": ("event",),
     "receipt-current": ("operation", "event"), "landed": ("candidate",),
     "settle": ("candidate",), "probe": ("candidate",), "finish": ("status", "reason", "head"),
 }
@@ -74,7 +74,7 @@ class Service:
         inside the admission transaction, so a token revoked while its request arrived is refused."""
         if action not in VERBS:
             raise Rejected(404)
-        listing = action in ("active", "inactive", "receipts")
+        listing = action in ("active", "inactive", "receipts", "recovery-receipts")
         fields = {"holder", "revision", *VERBS[action]}
         if not listing:
             fields.update(("number", "comment"))
@@ -112,6 +112,8 @@ class Service:
             holder = body["holder"]
             if action == "receipts":
                 return q.pending_receipts(project, holder)
+            if action == "recovery-receipts":
+                return q.pending_recovery_receipts(project, holder)
             if action == "inactive":
                 return q.pending_probes(project, holder)
             if action == "active":

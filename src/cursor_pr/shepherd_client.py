@@ -130,7 +130,15 @@ class RemoteQueue:
         return self.call("finish", job, status=status, reason=wire_reason, head=head)
 
     def pending_receipts(self):
-        return self.call("receipts")
+        receipts = self.call("receipts")
+        try:
+            return receipts + self.call("recovery-receipts")
+        except Unavailable as error:
+            cause = error.__cause__
+            # A handoff that predates recovery receipts has none to list.
+            if isinstance(cause, httpx.HTTPStatusError) and cause.response.status_code == 404:
+                return receipts
+            raise
 
     def take_receipt(self, job, event):
         return self.grant("take-receipt", job, event=event)

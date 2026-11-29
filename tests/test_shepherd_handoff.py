@@ -335,10 +335,45 @@ class HandoffTests(unittest.TestCase):
         runtime.deliver_receipts()
         runtime.deliver_receipts()
         self.assertEqual(self.forge.notice.call_count, 2)
-        self.assertIn(f"The final probe report confirmed candidate `{self.next}` was absent.",
-                      self.forge.notice.call_args.args[1])
+        self.assertIn(f"The final probe report confirmed candidate `{self.next}` was absent. "
+                      "This resolves the earlier unknown outcome.", self.forge.notice.call_args.args[1])
         self.assertEqual(self.worker.usage(self.job), [0, 0])
         self.repo.push.assert_not_called()
+
+    def test_absence_after_lost_prepublication_grant_does_not_claim_an_unposted_notice(self):
+        runtime = self.exhausted_candidate()
+        self.dropped["receipt-current"] = 1
+
+        def settle_after_lost_reply(action):
+            self.assertEqual(action, "receipt-current")
+            self.assertTrue(self.worker.settle_push(self.job, self.next))
+
+        self.after_drop = settle_after_lost_reply
+        runtime.deliver_receipts()
+        self.forge.notice.assert_not_called()
+        runtime.deliver_receipts()
+        runtime.deliver_receipts()
+        self.forge.notice.assert_called_once()
+        message = self.forge.notice.call_args.args[1]
+        self.assertIn(f"The final probe report confirmed candidate `{self.next}` was absent", message)
+        self.assertNotIn("resolves the earlier unknown outcome", message)
+        with sqlite3.connect(self.queue.path) as db:
+            self.assertEqual(db.execute("SELECT kind,delivery FROM handoff_recovery_receipts ORDER BY kind").fetchall(),
+                             [(PUSH_ABSENT, "delivered"), (PUSH_UNKNOWN, "uncertain")])
+
+    def test_older_worker_receipt_listing_never_carries_recovery_rows(self):
+        self.exhausted_candidate()
+        with patch("cursor_pr.shepherd_queue.time.time", return_value=1180):
+            self.assertEqual(self.worker.call("receipts"), [])
+            row, = self.worker.pending_receipts()
+        self.assertEqual(row[2], PUSH_UNKNOWN)
+
+    def test_worker_against_older_handoff_still_lists_terminal_receipts(self):
+        self.assertTrue(self.worker.finish(self.job, "blocked", reason="Stopped.", head=None))
+        with patch.dict("cursor_pr.shepherd_handoff.VERBS") as verbs:
+            del verbs["recovery-receipts"]
+            row, = self.worker.pending_receipts()
+        self.assertEqual(row[2:4], ["blocked", "Stopped."])
 
     def test_reviewer_rechecks_deadline_even_without_worker_or_api_call(self):
         self.assertTrue(self.worker.request_review(self.job, self.head))

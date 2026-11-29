@@ -163,7 +163,8 @@ reconciliation probes. If they end without a confirmed result, the worker posts 
 the admitted candidate SHA and asks for maintainer inspection. The ledger keeps the receipt
 across restarts and unreadable worker journals. The worker rechecks the ledger before posting.
 A final observation that settles during the forge request can still race the notice. A later
-landed or confirmed-absent receipt for the same SHA resolves the earlier unknown outcome.
+landed or confirmed-absent receipt for the same SHA resolves the earlier unknown outcome. If the
+unknown notice was never confirmed as posted, the absence receipt does not claim to resolve it.
 Reconciliation cannot restart the adoption or spend its model budget.
 
 See the [handoff deployment and migration guide](k8s/shepherd/README.md) for the Kubernetes overlay, optional Compose services and offline cutover.

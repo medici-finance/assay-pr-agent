@@ -142,21 +142,34 @@ class ShepherdQueue:
         return True
 
     def pending_receipts(self, project, holder):
-        self.expire_probes(project, time.time())
         return self.connection.execute("""SELECT number,comment,t.kind,t.message,t.candidate FROM handoff_push_receipts t
             JOIN handoff_runs h USING(project,number,comment) WHERE project=? AND holder=? AND delivery='pending'
             UNION ALL SELECT number,comment,r.status,o.reason,t.head FROM handoff_receipts t
             JOIN runs r USING(project,number,comment) JOIN outcomes o USING(project,number,comment)
             JOIN handoff_runs h USING(project,number,comment) WHERE project=? AND holder=? AND delivery='pending'
-            UNION ALL SELECT number,comment,t.kind,
+            LIMIT 50""", (project, holder, project, holder)).fetchall()
+
+    def pending_recovery_receipts(self, project, holder):
+        # A separate listing: a worker that predates recovery receipts never asks for it, so it
+        # cannot mistake one for a terminal receipt.
+        self.expire_probes(project, time.time())
+        # The absence notice resolves the unknown one only when that notice is known to be
+        # posted. Its grant may have committed with no forge request after it.
+        return self.connection.execute("""SELECT number,comment,t.kind,
                 CASE WHEN t.kind=? THEN
                     'Push outcome was unknown when automatic reconciliation ended for candidate `' || t.candidate ||
                     '`. Maintainer inspection is required while the outcome remains unknown.'
+                WHEN EXISTS(SELECT 1 FROM handoff_recovery_receipts u WHERE u.project=t.project
+                    AND u.number=t.number AND u.comment=t.comment AND u.candidate=t.candidate
+                    AND u.kind=? AND u.delivery='delivered') THEN
+                    'The final probe report confirmed candidate `' || t.candidate ||
+                    '` was absent. This resolves the earlier unknown outcome.'
                 ELSE 'The final probe report confirmed candidate `' || t.candidate ||
-                    '` was absent. This resolves the earlier unknown outcome.' END,t.candidate
+                    '` was absent after automatic reconciliation ended. If a notice reported this outcome '
+                    || 'as unknown, this supersedes it.' END,t.candidate
             FROM handoff_recovery_receipts t JOIN handoff_runs h USING(project,number,comment)
             WHERE project=? AND holder=? AND delivery IN ('pending','claimed')
-            LIMIT 50""", (project, holder, project, holder, PUSH_UNKNOWN, project, holder)).fetchall()
+            LIMIT 50""", (PUSH_UNKNOWN, PUSH_UNKNOWN, project, holder)).fetchall()
 
     def take_receipt(self, job, event):
         if recovery_receipt(event) is None:

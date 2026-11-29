@@ -49,8 +49,15 @@ SELECT project, number, comment, 'terminal' AS event, delivery
 FROM handoff_receipts WHERE delivery <> 'delivered'
 UNION ALL
 SELECT project, number, comment, candidate AS event, delivery
-FROM handoff_push_receipts WHERE delivery <> 'delivered';
+FROM handoff_push_receipts WHERE delivery <> 'delivered'
+UNION ALL
+SELECT project, number, comment, kind || ':' || candidate AS event, delivery
+FROM handoff_recovery_receipts WHERE delivery NOT IN ('delivered', 'superseded');
 ```
+
+Recovery receipts (`push-unknown` and `push-absent`) have their own listing, so a worker from
+before them never receives one. Either service can be upgraded first: a newer worker against an
+older handoff delivers only the older receipts.
 
 For an uncertain delivery, check the PR or MR for the original notice before manually posting it. A repair reservation or push admission whose response is lost can be retried once with the same operation ID and a fresh policy check. A process crash preserves uncertainty for reconciliation and keeps the original debit.
 
