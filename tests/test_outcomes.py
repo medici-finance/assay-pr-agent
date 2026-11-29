@@ -374,6 +374,20 @@ class OutcomeTests(unittest.TestCase):
         self.assertEqual(original.kwargs, retry.kwargs)
         self.assertEqual(result["outcomes"]["repeated"], 1)
 
+    def test_outcome_counts_do_not_change_the_identity_of_a_fresh_publication(self):
+        head = "b" * 40
+        report = {"provider": "cursor", "state": "reviewed", "findings": [], "checks": [], "omitted": [],
+                  "receipt": {}}
+        tracked = {"fixed": 1, "unaddressed": 0, "gone": 0, "repeated": 0, "open": 0, "accept_rate": 100}
+        with patch.object(cli.receipt, "render", return_value=("Cost", "Coverage")), \
+             patch.object(cli, "post_comment") as post:
+            cli.publish("org/repo#7", head, report)
+            cli.publish("org/repo#7", head, dict(report, outcomes=tracked))
+        original, later = post.call_args_list
+        self.assertNotIn("Tracked findings", original.args[3])
+        self.assertIn("Tracked findings", later.args[3])
+        self.assertEqual(original.kwargs, later.kwargs)
+
     def test_blank_cited_lines_do_not_count_as_a_change(self):
         self.record("a" * 40, [finding("a.py", 1, end=2)], anchors({"a.py": ["", "y = 2"]}))
         later = self.record("b" * 40, [], anchors({"a.py": ["y = 2"]}))
