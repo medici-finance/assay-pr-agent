@@ -476,6 +476,12 @@ class VisualTests(unittest.TestCase):
         self.assertTrue(self.check()[1]["cache_hit"])
         self.assertEqual(len(self.prompts()), 1)
 
+    def test_visual_estimate_uses_the_selected_model(self):
+        model = "gpt-4-turbo"
+        code, report = self.check("--model", model)
+        self.assertEqual((code, report["state"]), (0, "reviewed"))
+        self.assertEqual(report["estimated_input_tokens"], engine.tokens(self.prompts()[0], model))
+
     def test_budget_is_the_visual_one_and_over_it_only_the_map_is_left(self):
         code, report = self.check("--max-input-tokens", "1")
         self.assertEqual((code, report["state"]), (2, "over-budget"))
