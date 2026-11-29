@@ -257,6 +257,11 @@ class DispositionTests(unittest.TestCase):
                 "SELECT project FROM findings UNION SELECT project FROM reviewed_heads "
                 "UNION SELECT project FROM finding_dispositions")}, {"https://github.com/Acme/App/pull"})
 
+    def test_the_usage_report_counts_a_change_named_twice_once(self):
+        self.post()
+        spellings = [("https://github.com/acme/app/pull", 7), ("https://github.com/Acme/App/pull", 7)]
+        self.assertEqual(usage.outcome_counts(self.state, spellings), {"open": 1, "repeated": 0})
+
     def test_a_new_change_is_recorded_under_its_canonical_address(self):
         outcomes.commit(self.state, outcomes.publication_plan(
             "https://GitHub.com:443/Acme/App/pull/7/", FIRST, [FINDING], SOURCE, {"app.py"}))
