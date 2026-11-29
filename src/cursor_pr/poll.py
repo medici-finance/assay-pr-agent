@@ -21,7 +21,7 @@ from .credentials import SETUP_INPUTS, forge_credentials
 from .discovery import poll_project, refresh_shepherd_commands
 from .manager import ConfigurationWatch
 from .login import auth_mode, ensure_session, login_directory
-from . import acknowledge, buildinfo, history, setup, providers
+from . import acknowledge, buildinfo, history, setup, providers, requester_access
 
 log = logging.getLogger(__name__)
 
@@ -80,6 +80,8 @@ class Jobs:
                 db.execute("UPDATE requests SET status='failed' WHERE status='started'")
             if "prepared" not in columns:
                 db.execute("ALTER TABLE requests ADD COLUMN prepared TEXT")
+            if "requester" not in columns:
+                db.execute("ALTER TABLE requests ADD COLUMN requester INTEGER")
             db.execute("""CREATE TABLE IF NOT EXISTS activations (
                 project TEXT PRIMARY KEY, since TEXT NOT NULL)""")
             db.execute("""CREATE TABLE IF NOT EXISTS schedule (
@@ -128,13 +130,17 @@ class Jobs:
             return db.execute("SELECT 1 FROM requests WHERE project=? AND number=? AND comment=?",
                               (project, number, comment)).fetchone() is not None
 
-    def enqueue(self, project, number, comment, status="queued", *, acknowledge=False):
+    def enqueue(self, project, number, comment, status="queued", *, acknowledge=False, author=None):
         with closing(sqlite3.connect(self.path)) as db, db:
-            inserted = db.execute("INSERT OR IGNORE INTO requests (project, number, comment, status) VALUES (?,?,?,?)",
-                                  (project, number, comment, status))
+            inserted = db.execute("""INSERT OR IGNORE INTO requests (project, number, comment, status, requester)
+                                  VALUES (?,?,?,?,?)""", (project, number, comment, status, author))
             if acknowledge and inserted.rowcount:
                 db.execute("INSERT INTO acknowledgements (project, number, comment) VALUES (?,?,?)",
                            (project, number, comment))
+
+    def requester(self, job):
+        with closing(sqlite3.connect(self.path)) as db:
+            return db.execute("SELECT requester FROM requests WHERE project=? AND number=? AND comment=?", job).fetchone()[0]
 
     def next(self):
         with closing(sqlite3.connect(self.path)) as db, db:
@@ -330,7 +336,8 @@ def run_review(project, number, state, tier="regular", comment=None, *, private_
     env["REVIEW_STATE_DIR"] = str(state)
     env["REVIEW_FORGE_PROJECT"] = json.dumps(dict(provider=project.provider, url=project.url,
         managed=project.managed, checkout=str(project.checkout), requester_ids=sorted(project.requesters),
-        visibility=project.visibility, gitlab_base=project.url.removesuffix("/" + project.slug)))
+        visibility=project.visibility, requester_policy=project.requester_policy,
+        gitlab_base=project.url.removesuffix("/" + project.slug)))
     for key in ("REVIEW_PROJECTS", *SETUP_INPUTS):
         env.pop(key, None)
     for key in list(env):
@@ -559,10 +566,15 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
             if ack is not None:
                 ack.starting(projects[key], number, comment)
             try:
-                tier = jobs.tier(job)
-                extra = () if tier == "regular" else (tier,)
-                status = (runner(projects[key], number, state, *extra) if runner
-                          else run_review(projects[key], number, state, tier, comment))
+                project, author = projects[key], jobs.requester(job)
+                legacy_allowlist = author is None and project.requester_policy == requester_access.ALLOWLIST
+                if legacy_allowlist or requester_access.allowed(project, number, author):
+                    tier = jobs.tier(job)
+                    extra = () if tier == "regular" else (tier,)
+                    status = (runner(project, number, state, *extra) if runner
+                              else run_review(project, number, state, tier, comment))
+                else:
+                    log.warning("Review of %s #%d comment %d lost requester authorization before inference", *job)
             except Exception:
                 log.exception("Review failed for %s #%d comment %d", key, number, comment)
         # The row, not the report, says how it ended: the child settles it before its report can fail.

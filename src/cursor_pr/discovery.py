@@ -9,6 +9,7 @@ from urllib.parse import quote
 
 import httpx
 
+from . import requester_access
 from .gitlab_tls import client_options
 from .providers import ATTRIBUTION
 from .source import ReviewError, reviewer_token, run_forge
@@ -93,7 +94,8 @@ def signature(notes):
 
 def is_request(project, number, note, since, commands=COMMANDS):
     author, comment = note.get("authorId"), note.get("databaseId")
-    if (type(author) is not int or author not in project.requesters
+    live_policy = commands is COMMANDS and project.requester_policy == requester_access.FORGE_WRITE
+    if (type(author) is not int or not 0 < author < 2**63 or (not live_policy and author not in project.requesters)
             or type(comment) is not int or comment < 1 or not isinstance(note.get("body"), str)
             or note["body"].strip() not in commands or not note.get("createdAt")
             or note["createdAt"] != note.get("updatedAt")):
@@ -301,11 +303,15 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
                     if not public:
                         jobs.enqueue(project.key, number, comment, "ignored")
                         continue
+                author = note["authorId"] if project.requester_policy == requester_access.FORGE_WRITE else None
+                if author is not None and not requester_access.allowed(project, number, author):
+                    jobs.enqueue(project.key, number, comment, "ignored")
+                    continue
                 tier = COMMANDS[note["body"].strip()]
                 if tier != "regular":
                     jobs.set_tier(project.key, number, comment, tier)
                 # Marked by the cycle once the reading is done, within a time budget: see Acknowledgement.mark.
-                jobs.enqueue(project.key, number, comment, acknowledge=ack is not None)
+                jobs.enqueue(project.key, number, comment, acknowledge=ack is not None, author=author)
                 active.add(number)
         # An incomplete read says nothing about the changes it asked for, so it never advances the schedule.
         # A request it did return is the exception: it is recorded now and will not count as new again,

@@ -20,6 +20,7 @@ DEFAULT_VISUAL_MAX_INPUT_TOKENS = 12000
 # Findings each tier asks the model for, by setting. Twelve compact finding rows of
 # four-byte text still fit the 16 KiB forge comment limit with the rest of a summary.
 FINDINGS_SETTINGS = {"regular": "REVIEW_MAX_FINDINGS", "mid": "REVIEW_MAX_FINDINGS_MID", "max": "REVIEW_MAX_FINDINGS_MAX"}
+REQUESTER_POLICIES = ("allowlist", "forge-write")
 DEFAULT_MAX_FINDINGS = 6
 MAX_FINDINGS_LIMIT = 12
 
@@ -35,6 +36,7 @@ class Project:
     go_analysis: str = ""
     managed: bool = False
     scanner_ci: dict = field(default_factory=dict)
+    requester_policy: str = "allowlist"
 
     @property
     def key(self):
@@ -89,8 +91,12 @@ def project_from(row):
         raise ValueError("Invalid project slug")
     if row["provider"] not in ("github", "gitlab"):
         raise ValueError("Provider must be github or gitlab")
+    policy = row.get("requester_policy", "allowlist")
+    if policy not in REQUESTER_POLICIES:
+        raise ValueError("requester_policy must be allowlist or forge-write")
     ids = row["requester_ids"]
-    if not isinstance(ids, list) or not ids or any(type(i) is not int or i <= 0 for i in ids):
+    if (not isinstance(ids, list) or (not ids and policy == "allowlist")
+            or any(type(i) is not int or i <= 0 for i in ids)):
         raise ValueError("requester_ids must list positive numeric IDs of human reviewers")
     managed = row.get("managed", False)
     if type(managed) is not bool:
@@ -110,7 +116,7 @@ def project_from(row):
         raise ValueError("go_analysis must be a GitHub workflow filename or numeric ID")
     settings = row.get("scanner_ci", {})
     ci_config(settings, row["provider"])
-    return Project(row["provider"], url, slug, checkout, frozenset(ids), visibility, producer, managed, settings)
+    return Project(row["provider"], url, slug, checkout, frozenset(ids), visibility, producer, managed, settings, policy)
 
 
 def prompt_config(*, visibility=False, default_gitlab=None):
@@ -183,7 +189,7 @@ def load_config(state):
     projects = parse_projects(rows)
     if save:
         with tempfile.NamedTemporaryFile(mode="w", dir=state, delete=False) as temp:
-            json.dump({"projects": [{k: row[k] for k in ("provider", "url", "checkout", "requester_ids", "visibility", "go_analysis", "managed", "scanner_ci", "gitlab_base") if k in row}
+            json.dump({"projects": [{k: row[k] for k in ("provider", "url", "checkout", "requester_ids", "visibility", "go_analysis", "managed", "scanner_ci", "gitlab_base", "requester_policy") if k in row}
                                     for row in rows]}, temp)
         os.replace(temp.name, path)
     return projects
