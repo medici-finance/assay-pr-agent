@@ -239,6 +239,11 @@ class TierTests(unittest.TestCase):
                 report, code = cli.execute(args)
                 self.assertEqual(report["passes"][0]["retry"]["state"], want)
                 self.assertEqual(len(calls), calls_made)
+                self.assertEqual(report["estimated_input_tokens"], calls_made * estimate)
+                if calls_made == 1:
+                    self.assertEqual(report["passes"][0]["state"], "failed")
+                    self.assertIn("budget_reason", report["passes"][0])
+                    self.assertNotIn("allowance", report["error"].lower())
                 self.assertEqual(code, 2 if calls_made == 1 else 0, report.get("error"))
 
     def test_monthly_allowance_skips_fresh_inference_but_allows_a_cached_pass(self):
