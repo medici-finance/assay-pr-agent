@@ -496,8 +496,10 @@ An operator with access to the reviewer’s state volume can list the findings f
 
 ```sh
 cursor-review-outcomes --change https://github.com/acme/app/pull/7
+FINDING_ID=...   # the finding's id from the listing
+HEAD_SHA=...     # its recorded head from the listing
 cursor-review-outcomes --change https://github.com/acme/app/pull/7 \
-  --finding <finding-id> --head <recorded-head-sha> --disposition fixed
+  --finding "$FINDING_ID" --head "$HEAD_SHA" --disposition fixed
 ```
 
 Use `--state-dir` to select a different state directory. The dispositions are `fixed`, `dismissed`, and `pending`. Set a finding to `pending` to clear its confirmation. A repeat at a later reviewed head requires a fresh confirmation. The accept rate is the percentage of confirmed findings marked fixed, and stays unavailable until a finding is confirmed. The command reports the current rate, and later review comments include it when available.

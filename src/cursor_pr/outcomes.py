@@ -157,12 +157,20 @@ def apply(db, plan):
         if identity not in recorded:
             continue
         prior, current = json.loads(recorded[identity]), json.loads(raw)
-        if (isinstance(prior, dict) and isinstance(current, dict) and current.get("unique")
-                and not prior.get("unique")
+        if not (isinstance(prior, dict) and isinstance(current, dict)):
+            continue
+        if (current.get("unique") and not prior.get("unique")
                 and (not prior.get("source") or prior["source"] == current["source"])):
-            db.execute("""UPDATE findings SET cited=?
-                WHERE project=? AND number=? AND head=? AND path=? AND start=? AND "end"=? AND digest=?""",
-                (raw, project, number, head, *identity))
+            cited = raw
+        elif "message" not in prior and "message" in current:
+            # A sighting recorded before messages were kept. The digest covers the
+            # title and message, so the same identity carries the same message.
+            cited = json.dumps(dict(prior, message=current["message"]))
+        else:
+            continue
+        db.execute("""UPDATE findings SET cited=?
+            WHERE project=? AND number=? AND head=? AND path=? AND start=? AND "end"=? AND digest=?""",
+            (cited, project, number, head, *identity))
 
     added = set()
     for path, start, end, key, raw in new:

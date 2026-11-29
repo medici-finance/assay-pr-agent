@@ -34,7 +34,7 @@ def main(argv=None):
     if args.disposition:
         if not args.finding or not re.fullmatch(r"[0-9a-f]{24}", args.finding) or not valid_sha(args.head):
             parser.error("--disposition requires a finding ID and its recorded --head SHA")
-    elif args.head or args.finding:
+    elif args.head is not None or args.finding is not None:
         parser.error("--finding and --head are used with --disposition")
     try:
         state = args.state_dir.expanduser()

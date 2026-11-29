@@ -107,6 +107,29 @@ class DispositionTests(unittest.TestCase):
         self.assertIn("requires a finding ID", stderr.getvalue())
         self.assertFalse((self.state / outcomes.NAME).exists())
 
+    def test_an_explicitly_empty_finding_or_head_without_a_disposition_is_rejected(self):
+        for flag in ("--finding", "--head"):
+            with self.subTest(flag=flag), redirect_stderr(io.StringIO()) as stderr, \
+                    self.assertRaises(SystemExit) as failure:
+                self.run_cli(flag, "")
+            self.assertEqual(failure.exception.code, 2)
+            self.assertIn("used with --disposition", stderr.getvalue())
+
+    def test_a_same_head_review_backfills_the_message_of_an_older_sighting(self):
+        first, second = FINDING, dict(FINDING, message="Another problem")
+        self.post(findings=(first, second))
+        with outcomes.ledger(self.state, persist=True) as db:
+            for rowid, raw in db.execute("SELECT rowid, cited FROM findings").fetchall():
+                cited = json.loads(raw)
+                del cited["message"]
+                db.execute("UPDATE findings SET cited=? WHERE rowid=?", (json.dumps(cited), rowid))
+        self.assertEqual({row["message"] for row in self.run_cli()["findings"]}, {None})
+        ids = {row["id"] for row in self.run_cli()["findings"]}
+        self.post(findings=(first, second))
+        listed = self.run_cli()["findings"]
+        self.assertEqual({row["message"] for row in listed}, {"Why it matters", "Another problem"})
+        self.assertEqual({row["id"] for row in listed}, ids)
+
     def test_change_numbers_must_fit_the_ledger_integer_type(self):
         with redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit) as failure:
             self.run_cli(change="https://github.com/acme/app/pull/9223372036854775808")
