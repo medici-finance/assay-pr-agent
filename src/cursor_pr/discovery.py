@@ -322,6 +322,10 @@ def writer_reads(jobs, intake, acknowledge, queued=(), dispatch=None):
             break
         project, comments = present[key]
         _, number, author = key
+        if project.provider == "gitlab" and comments and reads + 2 > READS_PER_CYCLE:
+            # A role read without room for one of its notes would be spent for nothing. The group keeps
+            # its place, so it comes first next cycle; work needing one read may still use the last one.
+            continue
         order[key] = jobs.next_read_turn()
         reads += 1
         try:

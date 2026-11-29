@@ -836,6 +836,23 @@ class RequesterAccessTests(unittest.TestCase):
         self.assertTrue(jobs.recorded(project.key, 3, 999))
         self.assertLessEqual(polls, 2)
 
+    def test_a_gitlab_group_is_not_started_on_the_last_read_of_a_cycle(self):
+        project = self.gitlab
+        since = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        jobs = Jobs(self.state)
+        cap = discovery.READS_PER_CYCLE
+        # cap - 1 groups whose role reads stay unknown are always served first; the writer comes last.
+        notes = [self.review_note(project, 3, author, 100 + author) for author in range(1, cap)]
+        notes.append(self.review_note(project, 3, 99, 999))
+        with patch.object(discovery, "open_changes", return_value=([3], True)), \
+             patch.object(discovery, "comment_threads", side_effect=lambda *_: ({3: notes}, True)), \
+             patch.object(discovery, "verified_gitlab_note", side_effect=lambda *_, seconds: dict(id=999)), \
+             patch.object(requester_access, "allowed",
+                          side_effect=lambda project, number, author: True if author == 99 else None):
+            for _ in range(2):
+                discovery.poll_project(project, jobs, since)
+        self.assertTrue(jobs.recorded(project.key, 3, 999))
+
     def test_a_closed_change_leaves_the_intake_order(self):
         project = self.github
         since = datetime(2026, 1, 1, tzinfo=timezone.utc)
