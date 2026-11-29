@@ -167,13 +167,15 @@ def ci_target_tip(root, target):
         return None
     ref = "refs/heads/" + target
     quiet = {"GIT_TERMINAL_PROMPT": "0"}
-    listed = git_output(root, "ls-remote", "--", "origin", ref, env=quiet)
+    # A redirect could hand the request to another repository behind the matching project URL.
+    listed = git_output(root, *NO_REDIRECTS, "ls-remote", "--", "origin", ref, env=quiet)
     for line in (listed or "").splitlines():
         commit, _, name = line.partition("\t")
         if name == ref and valid_sha(commit):
             # A shallow checkout cannot list the whole first-parent history anyway, so nothing is fetched.
             if not has_commit(root, commit) and not shallow(root):
-                git_output(root, "-c", "maintenance.auto=false", "-c", "gc.auto=0", "fetch", "-q", "--no-tags",
+                git_output(root, *NO_REDIRECTS, "-c", "maintenance.auto=false", "-c", "gc.auto=0", "fetch", "-q",
+                           "--no-tags",
                            "--no-write-fetch-head", "--recurse-submodules=no", "--refmap=", "origin", ref, env=quiet)
             # Once the remote has answered, its tip is the only authority: an older local ref could
             # still name a commit the branch was force-pushed away from.
@@ -216,6 +218,9 @@ def origin_is_ci_project(root):
     expected = {project_address(os.getenv(name, "")) for name in ("CI_PROJECT_URL", "CI_REPOSITORY_URL")}
     expected.discard(None)
     return origin is not None and origin in expected
+
+
+NO_REDIRECTS = ("-c", "http.followRedirects=false")
 
 
 def has_commit(root, commit):
