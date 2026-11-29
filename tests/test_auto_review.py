@@ -323,11 +323,14 @@ class AutomaticReviewTests(unittest.TestCase):
 
     def test_each_uncached_pass_rechecks_automatic_policy_before_billing(self):
         context = self.detail()
+        project = replace(self.project, monthly_input_tokens=5000)
         args = SimpleNamespace(automatic_review_snapshot=(context, NEXT), explain_dropped=False,
                                model=None, cache_dir=self.state / "cache", change="acme/api#3",
-                               expected_change_url=context["url"], forge_project=self.project, expected_head=HEAD)
-        first, second = {}, {}
+                               expected_change_url=context["url"], forge_project=project, expected_head=HEAD,
+                               forge_state=self.state)
+        first, second = {"estimated_input_tokens": 100}, {"estimated_input_tokens": 200}
         with patch.object(cli, "automatic_snapshot", side_effect=[(context, NEXT), (context, HEAD)]) as refresh, \
+             patch.object(cli.monthly_budget, "reserve_project") as reserve, \
              patch.object(engine, "invoke", return_value={"findings": [], "cursor_usage": None}) as provider:
             result, error = cli.run_pass(first, "first prompt", {}, args, context["url"], cap=3, timeout=120)
             self.assertEqual((result["findings"], error, first["state"]), ([], None, "called"))
@@ -336,6 +339,7 @@ class AutomaticReviewTests(unittest.TestCase):
             self.assertIn("eligibility changed", error)
             self.assertEqual((second["state"], second["model_invocations"]), ("failed", 0))
             self.assertEqual(refresh.call_count, 2)
+            reserve.assert_called_once_with(self.state, project, 100)
             provider.assert_called_once()
 
     def test_discovery_rotates_and_manual_jobs_have_priority(self):

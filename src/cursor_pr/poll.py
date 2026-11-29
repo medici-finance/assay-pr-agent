@@ -364,7 +364,8 @@ def run_review(project, number, state, tier="regular", comment=None, *, private_
     policy = project.auto_review
     env["REVIEW_FORGE_PROJECT"] = json.dumps(dict(provider=project.provider, url=project.url,
         managed=project.managed, checkout=str(project.checkout), requester_ids=sorted(project.requesters),
-        visibility=project.visibility, gitlab_base=project.url.removesuffix("/" + project.slug),
+        visibility=project.visibility, monthly_input_tokens=project.monthly_input_tokens,
+        gitlab_base=project.url.removesuffix("/" + project.slug),
         auto_review=dict(mode=policy.mode, contributors=sorted(policy.contributors),
                          target_branches=sorted(policy.target_branches))))
     for key in ("REVIEW_PROJECTS", *SETUP_INPUTS):
