@@ -1,0 +1,39 @@
+--- a/tools/desk/internal/deskkit/standaloneinline.go
++++ b/tools/desk/internal/deskkit/standaloneinline.go
+@@ -31,6 +31,9 @@
+ 	PreviousPath string
+ 	Line         int // line number in the file at the reviewed head
+ 	Body         string
++	// DisplayPrefix is published with Body and checked by the same outbound policy.
++	// It can change without changing the inline comment key.
++	DisplayPrefix string
+ 	// AlreadyPosted records the caller's receipt for this comment's key at this head
+ 	// (InlineCommentKey). The caller serializes the lookup and records what was posted.
+ 	AlreadyPosted bool
+@@ -106,7 +109,7 @@
+ 	bodies := make([]string, len(in.Comments))
+ 	for i, comment := range in.Comments {
+ 		keys[i] = InlineCommentKey(in.Head, comment)
+-		bodies[i] = comment.Body + "\n\n" + inlineMarker(in.Head, keys[i])
++		bodies[i] = comment.DisplayPrefix + comment.Body + "\n\n" + inlineMarker(in.Head, keys[i])
+ 	}
+ 	var outcomes []StandaloneInlineOutcome
+ 	settle := func(i int, result string, forgeID int64, reason string) {
+@@ -131,7 +134,7 @@
+ 			policy := StandalonePublication{HumanLogins: in.HumanLogins, PrivateRepositories: in.PrivateRepositories,
+ 				WithheldIdentifiers: in.WithheldIdentifiers}
+ 			for i, comment := range in.Comments {
+-				if err := c.checkComment(in.Number, comment.Body, policy, configured); err != nil {
++				if err := c.checkComment(in.Number, comment.DisplayPrefix+comment.Body, policy, configured); err != nil {
+ 					return fmt.Errorf("inline comment %d: %w", i+1, err)
+ 				}
+ 			}
+@@ -178,7 +181,7 @@
+ 			return fmt.Errorf("inline comment %d: body must contain between 1 and %d bytes of text", i+1,
+ 				OutboundBodyMaxBytes-len(bodies[i])+len(comment.Body))
+ 		}
+-		if inlineMarkerPattern.MatchString(comment.Body) {
++		if inlineMarkerPattern.MatchString(comment.DisplayPrefix + comment.Body) {
+ 			return fmt.Errorf("inline comment %d: body must not carry an inline-comment marker", i+1)
+ 		}
+ 		if seen[keys[i]] {
