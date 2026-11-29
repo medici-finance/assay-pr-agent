@@ -6,6 +6,7 @@ from contextlib import closing, contextmanager
 import fcntl
 import os
 import sqlite3
+import stat
 
 NAME = "outcomes.sqlite3"
 
@@ -199,6 +200,11 @@ def publication_lock(state, address):
     locks = state / "outcome-locks"
     locks.mkdir(mode=0o700, exist_ok=True)
     key = hashlib.sha256(address.encode()).hexdigest()
-    with (locks / key).open("a") as lock:
+    lock = os.open(locks / key, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(lock).st_mode):
+            raise OSError("The finding ledger lock must be a regular file")
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
+    finally:
+        os.close(lock)

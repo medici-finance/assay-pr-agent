@@ -124,6 +124,14 @@ class OutcomeTests(unittest.TestCase):
                 with outcomes.ledger(self.tmp, persist=persist):
                     self.fail("Opened a FIFO as a database")
 
+    def test_publication_raises_instead_of_waiting_on_a_fifo_lock_path(self):
+        with outcomes.publication_lock(self.tmp, CHANGE_URL):
+            lock, = (self.tmp / "outcome-locks").iterdir()
+        lock.unlink()
+        os.mkfifo(lock)
+        with self.assertRaises(OSError), outcomes.publication_lock(self.tmp, CHANGE_URL):
+            self.fail("Acquired a FIFO as a lock")
+
     def test_an_edit_and_a_narrower_citation_both_leave_the_original_open(self):
         shown = anchors({"a.py": ["before()", "connect()", "send(secret)", "after()"]})
         edited = anchors({"a.py": ["before()", "connect()", "send(other)", "after()"]})
