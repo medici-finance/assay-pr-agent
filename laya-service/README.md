@@ -341,14 +341,21 @@ takes effect on the next restart.
 In Kubernetes, `k8s/laya/calibration-job.yaml` is the job, suspended until there are examples:
 
 ```sh
-set -e  # run the steps as a script: a failed or cut-off export stops the copy after it
 kubectl apply -n pr-agent -f k8s/laya/calibration-job.yaml
-# Put the examples on the job's volume, through a short-lived pod that mounts it.
-(umask 077; kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- cursor-review-laya-examples > examples.jsonl)
-kubectl -n pr-agent run laya-calibration-files --restart=Never --image=busybox:1.37 \
-  --overrides='{"spec":{"securityContext":{"runAsNonRoot":true,"runAsUser":65532,"fsGroup":65532,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"files","image":"busybox:1.37","command":["sleep","3600"],"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}},"volumeMounts":[{"name":"data","mountPath":"/data"}]}],"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"laya-calibration"}}]}}'
-n=$(wc -c < examples.jsonl); kubectl -n pr-agent exec -i laya-calibration-files -- sh -c "umask 077 && cat > /data/examples.jsonl.tmp && test \$(wc -c < /data/examples.jsonl.tmp) -eq $n && mv -f /data/examples.jsonl.tmp /data/examples.jsonl" < examples.jsonl
-kubectl -n pr-agent delete pod laya-calibration-files
+# Put the examples on the job's volume, through a short-lived pod that mounts it. The steps run
+# in a subshell with set -e, so a failed or cut-off export stops before the copy, and the pod is
+# deleted however they end (your own shell keeps its options).
+(
+  set -e
+  trap 'kubectl -n pr-agent delete pod laya-calibration-files --ignore-not-found' EXIT
+  kubectl -n pr-agent delete pod laya-calibration-files --ignore-not-found
+  umask 077
+  kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- cursor-review-laya-examples > examples.jsonl
+  kubectl -n pr-agent run laya-calibration-files --restart=Never --image=busybox:1.37 \
+    --overrides='{"spec":{"securityContext":{"runAsNonRoot":true,"runAsUser":65532,"fsGroup":65532,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"files","image":"busybox:1.37","command":["sleep","3600"],"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}},"volumeMounts":[{"name":"data","mountPath":"/data"}]}],"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"laya-calibration"}}]}}'
+  kubectl -n pr-agent wait --for=condition=Ready pod/laya-calibration-files --timeout=120s
+  n=$(wc -c < examples.jsonl); kubectl -n pr-agent exec -i laya-calibration-files -- sh -c "umask 077 && cat > /data/examples.jsonl.tmp && test \$(wc -c < /data/examples.jsonl.tmp) -eq $n && mv -f /data/examples.jsonl.tmp /data/examples.jsonl" < examples.jsonl
+)
 # Fit, read the report, and install the result if it is good.
 kubectl -n pr-agent create job --from=cronjob/laya-calibrate laya-calibrate-now
 kubectl -n pr-agent logs -f job/laya-calibrate-now

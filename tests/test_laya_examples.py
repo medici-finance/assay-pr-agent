@@ -405,6 +405,8 @@ class ReadmeTests(unittest.TestCase):
         # A failed or cut-off export must stop the steps after it, so it never replaces good examples.
         block = readme[readme.rindex("```sh", 0, readme.index(line)):readme.index(line)]
         self.assertIn("set -e", block)
+        self.assertIn("trap 'kubectl -n pr-agent delete pod laya-calibration-files --ignore-not-found' EXIT", block)
+        self.assertNotIn("\nset -e", block)  # in the subshell only, never the reader's own shell
 
 
 if __name__ == "__main__":
