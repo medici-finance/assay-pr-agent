@@ -21,6 +21,8 @@ DEFAULT_INTERVAL = 86400
 # too old to take the option, leaves the screen unavailable: nothing is guessed from it.
 SCHEMA = "qualgen-check-v1"
 UNSUPPORTED = "unsupported-format"
+# How a Qualgen without the options refuses them (cobra's message, as v1.0.95 prints it).
+REFUSALS = ("qualgen: unknown flag: --json", "qualgen: unknown flag: --literal-paths")
 
 
 def interval():
@@ -147,14 +149,18 @@ def screen(repo, store, paths, head):
             # as written: glob characters, and paths the checkout no longer has.
             sent = sorted(path for path in paths
                           if path.isprintable() and not Path(path).is_absolute() and ".." not in Path(path).parts)
+            # check also reads the checkout for live reference-rot notices. They are this review's
+            # only if the checkout stayed at its head for the whole check.
+            same_head = tip(repo) == head
             try:
                 output = qualgen("check", repo, snapshot, "--json", "--literal-paths", "--", *sent, timeout=60) if sent else None
             except subprocess.CalledProcessError as err:
-                # A Qualgen from before the option refuses it. Any other failure is a screen that
-                # could not be made, as it was before. Nothing else of what it printed is read.
-                if "unknown flag" in (err.stderr or ""):
+                # A Qualgen from before the option refuses it by name. Any other failure is a screen
+                # that could not be made, as it was before. Nothing else of what it printed is read.
+                if any(line.startswith(REFUSALS) for line in (err.stderr or "").splitlines()):
                     raise Unsupported("it does not take --json") from None
                 raise
+            same_head = same_head and tip(repo) == head
         commit, entries = screened(output) if sent else (head, {})
         seen = set()
         for path in sent:
@@ -167,7 +173,7 @@ def screen(repo, store, paths, head):
             # A path without mined history can still carry what was read from the checkout.
             for advisory in entry["advisories"]:
                 # reference-rot is read from the checkout, which is this review's only at its head.
-                if advisory["kind"] != "reference-rot" or commit == head:
+                if advisory["kind"] != "reference-rot" or (same_head and commit == head):
                     result["advisories"].append({"path": path, "kind": advisory["kind"], "detail": advisory["detail"]})
         result["unscreened"] = sorted(set(paths) - seen)
         result["state"] = "partial" if result["unscreened"] else "complete"

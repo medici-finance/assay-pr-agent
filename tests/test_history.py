@@ -110,6 +110,14 @@ class HistoryTests(unittest.TestCase):
         with patch.object(history, "qualgen", return_value=self.answer("b" * 40, *files)):
             elsewhere = history.screen(self.repo, self.store, paths, head)
         self.assertEqual([a["kind"] for a in elsewhere["advisories"]], ["coupling-partner", "kind-of-a-later-release"])
+        # Nor is it this review's when the checkout moved while Qualgen ran, whatever head it reported.
+        def moving(*args, **kwargs):
+            self.advance(2)
+            return self.answer(head, *files)
+        with patch.object(history, "qualgen", side_effect=moving):
+            moved = history.screen(self.repo, self.store, paths, head)
+        self.assertEqual([a["kind"] for a in moved["advisories"]], ["coupling-partner", "kind-of-a-later-release"])
+        self.git("reset", "-q", "--hard", head)
         with patch.object(history, "qualgen", return_value=self.answer(head, dict(path="partner.py", could_not_screen=False, advisories=[]))):
             quiet = history.screen(self.repo, self.store, {"partner.py"}, head)
         self.assertEqual((quiet["state"], quiet["unscreened"]), ("complete", []))
@@ -143,12 +151,16 @@ class HistoryTests(unittest.TestCase):
 
     def test_a_qualgen_from_before_the_option_or_one_that_fails_leaves_the_screen_unavailable(self):
         head = self.snapshot()
-        refusal = subprocess.CalledProcessError(1, "qualgen", stderr="qualgen: unknown flag: --json\nRun 'qualgen --help' for usage.\n")
-        with patch.object(history, "qualgen", side_effect=refusal), self.assertLogs(history.log, level="WARNING") as logs:
-            result = history.screen(self.repo, self.store, {"partner.py"}, head)
-        self.assertEqual((result["state"], result["reason"], len(logs.output)), ("unavailable", "unsupported-format", 1))
-        # A screen that could not be made for another reason is not put down to the format.
+        for flag in ("--json", "--literal-paths"):
+            refusal = subprocess.CalledProcessError(1, "qualgen", stderr=f"qualgen: unknown flag: {flag}\nRun 'qualgen --help' for usage.\n")
+            with self.subTest(flag=flag), patch.object(history, "qualgen", side_effect=refusal), \
+                    self.assertLogs(history.log, level="WARNING") as logs:
+                result = history.screen(self.repo, self.store, {"partner.py"}, head)
+            self.assertEqual((result["state"], result["reason"], len(logs.output)), ("unavailable", "unsupported-format", 1))
+        # A screen that could not be made for another reason is not put down to the format, even
+        # when its message carries repository text that reads like the refusal.
         for failure in (subprocess.CalledProcessError(1, "qualgen", stderr="qualgen check: PRIVATE-MARKER"), FileNotFoundError("qualgen"),
+                        subprocess.CalledProcessError(1, "qualgen", stderr='qualgen check: read "docs/unknown flag: --json.md": denied'),
                         subprocess.TimeoutExpired("qualgen", 60)):
             with self.subTest(failure=type(failure).__name__), patch.object(history, "qualgen", side_effect=failure), \
                     self.assertNoLogs(history.log, level="WARNING"):
