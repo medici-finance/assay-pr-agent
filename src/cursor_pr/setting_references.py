@@ -124,6 +124,27 @@ def character_column(lines, line, offset):
     return len(lines[line - 1].encode("utf-8")[:offset].decode("utf-8", "replace")) + 1
 
 
+WALK_CHECK = 1024
+
+
+def file_reads(body, keys, deadline):
+    """Declared keys and literal reads of `keys`, or None when the deadline passes mid-file."""
+    declared, locations = set(), {}
+    visited = 0
+    for statement in body:
+        for node in ast.walk(statement):
+            visited += 1
+            if visited % WALK_CHECK == 0 and time.monotonic() >= deadline:
+                return None
+            if key := default_key(node):
+                declared.add(key)
+            if (read := direct_read(node)) and read[0] in keys:
+                key, start, end, offset = read
+                # Byte offsets sort like character columns; only retained rows are converted.
+                locations.setdefault(key, []).append((start, end, offset))
+    return declared, locations
+
+
 def os_attribute(node, name):
     return (isinstance(node, ast.Attribute) and node.attr == name
             and isinstance(node.value, ast.Name) and node.value.id == "os")
@@ -331,6 +352,7 @@ def scan(root, head, files, *, base_root, base):
             group["ambiguous"] = "the head tree could not be listed for old-key reads"
         return dict(result, reason="head tree listing unavailable or above the size limit")
     existing_keys = set()
+    olds = {group["old"] for group in groups}
     for row in listing.split(b"\0"):
         entry, _, raw_path = row.partition(b"\t")
         mode, _, oid = (entry.split(b" ") if entry else (b"", b"", b""))
@@ -348,27 +370,28 @@ def scan(root, head, files, *, base_root, base):
             if len(result["skipped_paths"]) < 10:
                 result["skipped_paths"].append(dict(path=path, reason=reason))
             continue
+        found = file_reads(body, olds, deadline)
+        if found is None:
+            result["skipped"] += 1
+            if len(result["skipped_paths"]) < 10:
+                result["skipped_paths"].append(dict(path=path, reason="file or time limit reached"))
+            continue
         result["checked"] += 1
-        locations = {}
-        lines = re.split(r"\r\n|\r|\n", text)
-        for statement in body:
-            for node in ast.walk(statement):
-                if key := default_key(node):
-                    existing_keys.add(key)
-                if read := direct_read(node):
-                    key, start, end, offset = read
-                    locations.setdefault(key, []).append((start, end, character_column(lines, start, offset)))
+        declared, locations = found
+        existing_keys.update(declared)
+        lines = None
         for group in groups:
             rows = sorted(locations.get(group["old"], ()))
             group["reference_count"] += len(rows)
             line_counts = Counter(start for start, _, _ in rows)
             left = MAX_LOCATIONS - len(group["references"])
-            for start, end, column in rows[:left]:
+            for start, end, offset in rows[:left]:
                 reference = dict(path=path, line=start)
                 if end > start:
                     reference["end_line"] = end
                 if line_counts[start] > 1:
-                    reference["column"] = column
+                    lines = lines if lines is not None else re.split(r"\r\n|\r|\n", text)
+                    reference["column"] = character_column(lines, start, offset)
                 group["references"].append(reference)
     claims = Counter(group["old"] for group in groups)
     for group in groups:

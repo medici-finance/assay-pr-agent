@@ -1,3 +1,4 @@
+import ast
 import contextlib
 import io
 import json
@@ -5,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 import unittest
 import warnings
 from dataclasses import replace
@@ -172,6 +174,33 @@ class SettingReferenceTests(unittest.TestCase):
         second = line.index('"OLD_SETTING"', first + 1)
         self.assertEqual([first + 1, second + 1],
                          [ref["column"] for ref in report["groups"][0]["references"] if ref["path"] == "app.py"])
+
+    def test_many_reads_on_one_line_convert_only_retained_columns(self):
+        reads = ", ".join(['os.getenv("OLD_SETTING")'] * 10000 + ['os.getenv("OTHER")'] * 10000)
+        self.write("generated.py", f"import os\nvalues = ({reads})\n")
+        head = self.commit("generated lookups on one line")
+        original = setting_references.character_column
+        with patch.object(setting_references, "MAX_BYTES", 1024 * 1024), \
+                patch.object(setting_references, "character_column", side_effect=original) as convert:
+            report = self.scan(head)
+        group, = report["groups"]
+        self.assertEqual(10003, group["reference_count"])
+        self.assertLessEqual(convert.call_count, setting_references.MAX_LOCATIONS)
+        self.assertEqual(len("values = (os.getenv(") + 1,
+                         next(ref["column"] for ref in group["references"] if ref["path"] == "generated.py"))
+
+    def test_scan_deadline_fires_inside_a_file_walk(self):
+        tree = ast.parse("import os\n" + "value = os.getenv('OLD_SETTING')\n" * 2000)
+        self.assertIsNone(setting_references.file_reads(tree.body, {"OLD_SETTING"}, time.monotonic() - 1))
+        declared, locations = setting_references.file_reads(tree.body, {"OLD_SETTING"}, time.monotonic() + 60)
+        self.assertEqual(2000, len(locations["OLD_SETTING"]))
+        with patch.object(setting_references, "file_reads",
+                          side_effect=lambda body, keys, deadline: None):
+            report = self.scan()
+        self.assertTrue(report["skipped_paths"])
+        self.assertEqual({"file or time limit reached"}, {row["reason"] for row in report["skipped_paths"]})
+        self.assertEqual(0, report["groups"][0]["reference_count"])
+        self.assertEqual([], setting_references.continuity(report))
 
     def test_multiline_key_span_and_literal_only_repair(self):
         self.write("extra.py", 'import os\nvalue = os.getenv(\n    "OLD_"\n    "SETTING",\n)\n')
