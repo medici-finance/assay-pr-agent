@@ -79,19 +79,21 @@ class LayaManifestTests(unittest.TestCase):
         self.assertEqual(spec["policyTypes"], ["Egress"])
         [rule] = spec["egress"]
         self.assertEqual(rule["ports"], [{"protocol": "TCP", "port": 8080}])
-        [to] = rule["to"]
-        self.assertEqual(list(to), ["ipBlock"])
-        self.assertNotIn("except", to["ipBlock"])
-        # Either the shipped placeholder, which is not an address (so enabling the component
-        # unfilled fails at apply time instead of admitting nothing in silence), or the one
-        # address an operator filled in: /32 for IPv4, /128 for IPv6, never a range.
-        address, _, prefix = to["ipBlock"]["cidr"].partition("/")
-        try:
-            parsed = ipaddress.ip_address(address)
-        except ValueError:
-            self.assertEqual(to["ipBlock"]["cidr"], "SET-LAYA-CLUSTERIP/32")
-        else:
-            self.assertEqual(prefix, str(parsed.max_prefixlen), "a single address, not a range")
+        self.assertGreaterEqual(len(rule["to"]), 1)
+        # One entry per ClusterIP (two on a dual-stack Service). Each is either the shipped
+        # placeholder, which is not an address (so enabling the component unfilled fails at
+        # apply time instead of admitting nothing in silence), or one address an operator
+        # filled in: /32 for IPv4, /128 for IPv6, never a range.
+        for to in rule["to"]:
+            self.assertEqual(list(to), ["ipBlock"])
+            self.assertNotIn("except", to["ipBlock"])
+            address, _, prefix = to["ipBlock"]["cidr"].partition("/")
+            try:
+                parsed = ipaddress.ip_address(address)
+            except ValueError:
+                self.assertEqual(to["ipBlock"]["cidr"], "SET-LAYA-CLUSTERIP/32")
+            else:
+                self.assertEqual(prefix, str(parsed.max_prefixlen), "a single address, not a range")
 
     @unittest.skipUnless(shutil.which("kubectl"), "kubectl renders the component")
     def test_enabling_the_component_as_documented_renders_both_rules(self):
@@ -146,9 +148,9 @@ class LayaManifestTests(unittest.TestCase):
         self.assertEqual(container["imagePullPolicy"], "IfNotPresent")
 
     def test_the_readme_rollout_commands_run_as_written(self):
-        # The documented update, run in a copy of k8s/laya with stub kustomize and kubectl: it
-        # must parse as shell (no <placeholder> that sh reads as a redirection) and move the tag
-        # in deployment.yaml to the commit it names.
+        # The documented update, run in a copy of k8s/laya with a stub kubectl: it must parse as
+        # shell (no <placeholder> that sh reads as a redirection), move the tag in both
+        # kustomization.yaml and deployment.yaml to the commit it names, then apply once.
         readme = (LAYA.parent / "README.md").read_text()
         block = re.search(r"```sh\n(  cd k8s/laya\n.*?)  ```", readme, re.S)
         self.assertIsNotNone(block, "rollout block not found in k8s/README.md")
@@ -200,6 +202,29 @@ class LayaManifestTests(unittest.TestCase):
                 subprocess.run(["sh", "-c", script], cwd=tmp, capture_output=True,
                                env={"PATH": "%s:/usr/bin:/bin" % bin_dir})
                 self.assertFalse(log.exists(), "kubectl apply ran with %s unchanged" % name)
+                # The block did reach the guard: the other file moved to the new build.
+                other = {"deployment.yaml": "kustomization.yaml",
+                         "kustomization.yaml": "deployment.yaml"}[name]
+                commit = re.search(r"^COMMIT=([0-9a-f]{40})", script, re.M).group(1)
+                self.assertIn("sha-" + commit, Path(tmp, "k8s", "laya", other).read_text())
+
+    def test_the_readme_rollout_refuses_a_short_or_uppercase_sha(self):
+        # Every publish pushes sha-<full lowercase commit>; any other spelling names a tag that
+        # does not exist, and the rollout would stall in ImagePullBackOff.
+        readme = (LAYA.parent / "README.md").read_text()
+        script = textwrap.dedent(re.search(r"```sh\n(  cd k8s/laya\n.*?)  ```", readme, re.S).group(1))
+        commit = re.search(r"^COMMIT=([0-9a-f]{40})", script, re.M).group(1)
+        for bad in (commit[:7], commit.upper(), commit + "0"):
+            with self.subTest(bad), tempfile.TemporaryDirectory() as tmp:
+                shutil.copytree(LAYA, Path(tmp, "k8s", "laya"))
+                bin_dir = Path(tmp, "bin")
+                bin_dir.mkdir()
+                log = Path(tmp, "calls")
+                (bin_dir / "kubectl").write_text('#!/bin/sh\necho "kubectl $*" >> %s\n' % log)
+                (bin_dir / "kubectl").chmod(0o755)
+                subprocess.run(["sh", "-c", script.replace(commit, bad)], cwd=tmp, capture_output=True,
+                               env={"PATH": "%s:/usr/bin:/bin" % bin_dir})
+                self.assertFalse(log.exists(), "kubectl apply ran for COMMIT=%s" % bad)
 
     def test_pods_land_on_amd64_nodes_only(self):
         # The image is published for linux/amd64 only.
