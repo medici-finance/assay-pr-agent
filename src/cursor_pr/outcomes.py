@@ -54,13 +54,22 @@ def citation(finding, anchors, complete):
     return result
 
 
+def loaded(raw):
+    """A stored citation, or None for one that cannot be read."""
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+
+
 def linkable(raw):
     """The citation if it can identify a repeat; a stored row that cannot be read stays unlinked."""
+    cited = loaded(raw)
     try:
-        cited = json.loads(raw)
         if isinstance(cited, dict) and cited.get("unique"):
-            return dict(cited, source=tuple(cited["source"]), context=list(cited["context"]),
-                        anchored=bool(cited["anchored"]))
+            source = tuple(cited["source"])
+            hash(source)
+            return dict(cited, source=source, context=list(cited["context"]), anchored=bool(cited["anchored"]))
     except (TypeError, ValueError, KeyError):
         pass
     return None
@@ -164,7 +173,7 @@ def apply(db, plan):
             db.execute("INSERT INTO findings VALUES (?,?,?,?,?,?,?,?)", (project, number, head, *identity, raw))
             recorded[identity] = raw
             continue
-        prior, current = json.loads(recorded[identity]), json.loads(raw)
+        prior, current = loaded(recorded[identity]), loaded(raw)
         if (isinstance(prior, dict) and isinstance(current, dict) and current.get("unique")
                 and not prior.get("unique")
                 and (not prior.get("source") or prior["source"] == current["source"])):

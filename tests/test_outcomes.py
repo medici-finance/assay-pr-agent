@@ -275,15 +275,21 @@ class OutcomeTests(unittest.TestCase):
             db.execute("UPDATE findings SET cited='not json'")
         # A row that cannot be read is left unlinked; the change keeps its counts.
         self.assertEqual(self.record("b", [finding("a.py", 1)], shown), {"open": 2, "repeated": 0})
+        # A rerun of the head with the unreadable row still records, and so does one with an unhashable source.
+        self.assertEqual(self.record("a", [finding("a.py", 1)], shown), {"open": 2, "repeated": 0})
+        with sqlite3.connect(self.tmp / outcomes.NAME) as db:
+            db.execute("""UPDATE findings SET cited='{"unique": true, "source": [["x"]], "context": [], "anchored": false}'
+                          WHERE head='b'""")
+        self.assertEqual(self.record("b2", [finding("a.py", 1)], shown), {"open": 3, "repeated": 0})
         with sqlite3.connect(self.tmp / outcomes.NAME) as db:
             db.execute("""UPDATE findings SET cited='{"unique": true, "source": ["suspect()"]}' WHERE head='a'""")
-        self.assertEqual(self.record("c", [finding("a.py", 1)], shown), {"open": 2, "repeated": 1})
+        self.assertEqual(self.record("c", [finding("a.py", 1)], shown), {"open": 3, "repeated": 1})
         with patch.object(outcomes, "summary", side_effect=ValueError("broken")), self.assertRaises(ValueError):
             self.record("d", [finding("a.py", 1)], shown)
         with sqlite3.connect(self.tmp / outcomes.NAME) as db:
             self.assertEqual(db.execute("SELECT head FROM findings ORDER BY head").fetchall(),
-                             [("a",), ("b",), ("c",), ("d",)])
-            self.assertEqual(db.execute("SELECT COUNT(*) FROM reviewed_heads").fetchone(), (4,))
+                             [("a",), ("b",), ("b2",), ("c",), ("d",)])
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM reviewed_heads").fetchone(), (5,))
 
     def test_a_plan_without_a_finite_start_time_is_placed_now(self):
         shown = anchors({"a.py": ["suspect()"]})
@@ -477,7 +483,7 @@ class OutcomeTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(posted["outcomes"], {"open": 1, "repeated": 0})
 
-    def test_a_review_is_placed_by_when_it_started_not_when_it_finished(self):
+    def test_a_review_is_placed_by_when_it_learned_its_head_not_when_it_finished(self):
         import time
 
         args = self.post_args()
@@ -492,6 +498,25 @@ class OutcomeTests(unittest.TestCase):
              patch.object(outcomes, "commit") as commit:
             cli.run_request(args)
         self.assertLess(commit.call_args.args[1]["seen"], finished[0])
+
+    def test_a_run_that_waits_before_fetching_its_head_is_placed_after_heads_reviewed_meanwhile(self):
+        import time
+
+        args = self.post_args()
+        fetched = cli.forge_change.return_value
+
+        def wait_then_fetch(*args, **kwargs):
+            # Another review of a newer head finishes while this run waits.
+            other = outcomes.publication_plan(CHANGE_URL, "e" * 40, [], {}, set())
+            outcomes.commit(self.tmp, other)
+            time.sleep(0.01)
+            return fetched
+
+        with patch.object(cli, "forge_change", side_effect=wait_then_fetch), patch.object(cli, "post_comment"):
+            cli.run_request(args)
+        with sqlite3.connect(self.tmp / outcomes.NAME) as db:
+            self.assertEqual([head for head, in db.execute("SELECT head FROM reviewed_heads ORDER BY seen")],
+                             ["e" * 40, "d" * 40])
 
     def test_the_ledger_is_touched_only_after_the_post(self):
         events, ledger = [], outcomes.ledger
