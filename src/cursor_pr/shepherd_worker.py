@@ -123,14 +123,11 @@ class Worker:
                 raise Handoff("A human reviewer has an outstanding decision.")
             if self.settings is not None and isinstance(self.queue, RemoteQueue):
                 obligation = missing_check(snap)
-                if obligation is not None and record.get("check_observation") != obligation:
+                if obligation is not None:
                     try:
-                        held = self.queue.hold_check(job, obligation)
+                        self.queue.hold_check(job, obligation)
                     except Unavailable:
-                        held = False  # An older ledger or interrupted request does not change active CI waiting.
-                    if held:
-                        record["check_observation"] = obligation
-                        self.save(job, record)
+                        pass  # An older ledger or interrupted request does not change active CI waiting.
             same_base = record.get("current") == [snap.head, snap.base]
             if same_base:
                 if snap.pending:

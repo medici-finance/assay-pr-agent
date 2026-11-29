@@ -259,6 +259,26 @@ class HandoffTests(unittest.TestCase):
         with sqlite3.connect(self.queue.path) as db:
             self.assertEqual(db.execute("SELECT status FROM runs WHERE project=?", (self.project,)).fetchone(), ("blocked",))
 
+    def test_recorded_pending_check_needs_no_local_journal_write(self):
+        runtime, snap = self.pending_external_check(expire=False)
+        record = runtime.read_journal(self.job)
+        record.pop("check_observation", None)
+        runtime.save(self.job, record)
+        with patch("cursor_pr.shepherd_worker.read_settings", return_value=self.settings), \
+             patch("cursor_pr.shepherd_worker.ensure_current"), \
+             patch.object(self.worker, "hold_check", wraps=self.worker.hold_check) as hold, \
+             patch.object(runtime, "save", side_effect=OSError("worker volume full")) as save:
+            runtime.run_job(self.job)
+        hold.assert_called_once_with(self.job, missing_check(snap))
+        save.assert_not_called()
+        self.assertTrue(self.worker.active())
+        with sqlite3.connect(self.queue.path) as db:
+            self.assertEqual(db.execute("SELECT state FROM handoff_evidence").fetchone(), ("observed",))
+            db.execute("UPDATE handoff_runs SET deadline=? WHERE project=?", (time.time()-1, self.project))
+        self.forge.snapshot.return_value = Snapshot(snap.head, snap.base, snap.branch, snap.target, False, (), False,
+                                                    app_check=(*snap.app_check[:3], "completed", "success"))
+        self.assertEqual(self.evidence_only(runtime), "passed")
+
     def test_recheck_uses_newer_confirmed_candidate_without_extending_the_allowance(self):
         runtime, first = self.pending_external_check(expire=False)
         with sqlite3.connect(self.queue.path) as db:
