@@ -417,6 +417,7 @@ class ForgeTests(unittest.TestCase):
         rows = {"": dict(id=12, visibility="private", default_branch="main"), "/merge_requests/1": mr,
                 "/repository/branches/main": dict(commit=dict(id="b"*40)),
                 "/repository/branches/work%2Ftest": dict(protected=False, commit=dict(id=head)),
+                "/merge_requests/1/reviewers?per_page=100": [],
                 "/merge_requests/1/discussions?per_page=100": [dict(notes=[
                     dict(resolvable=True, resolved=False, internal=True, body="private note")])]}
         forge.get = rows.__getitem__
@@ -431,6 +432,13 @@ class ForgeTests(unittest.TestCase):
         public["position"]["new_path"] = "other.py"
         self.assertNotEqual(first.evidence, forge.snapshot(1).evidence)
         rows["/merge_requests/1/discussions?per_page=100"] = []
+        self.assertFalse(forge.snapshot(1).human)
+        # A failed pipeline or open discussion is reported first in detailed_merge_status, so a
+        # reviewer's requested change is read from the reviewer list too.
+        mr["detailed_merge_status"] = "ci_must_pass"
+        rows["/merge_requests/1/reviewers?per_page=100"] = [dict(user=dict(id=4), state="requested_changes")]
+        self.assertTrue(forge.snapshot(1).human)
+        rows["/merge_requests/1/reviewers?per_page=100"] = []
         mr["detailed_merge_status"] = "requested_changes"
         self.assertTrue(forge.snapshot(1).human)
         mr["head_pipeline"]["ref"] = "refs/merge-requests/1/merge"
@@ -452,12 +460,13 @@ class ForgeTests(unittest.TestCase):
         head = "a"*40
         rows = {"/merge_requests/1": dict(iid=1,state="opened",source_project_id=3,target_project_id=3,
                 sha=head,target_branch="main",source_branch="work/x",head_pipeline=dict(sha=head,id=9,status="failed")),
-                "/repository/branches/main": dict(commit=dict(id="b"*40)), "/merge_requests/1/discussions?per_page=100": [],
+                "/repository/branches/main": dict(commit=dict(id="b"*40)), "/merge_requests/1/discussions?per_page=100": [], "/merge_requests/1/reviewers?per_page=100": [],
                 "/pipelines/9/test_report": dict(test_suites=[
                     dict(name="tests", build_ids=[11], test_cases=[dict(name="first",status="failed")]),
                     dict(name="lint", build_ids=[20], test_cases=[dict(name="style",status="failed")])]),
                 "/pipelines/9/jobs?scope%5B%5D=failed&per_page=100": [dict(name="tests",id=11,allow_failure=False,
-                    failure_reason="script_failure")]}
+                    failure_reason="script_failure")],
+                "/pipelines/9/bridges?scope%5B%5D=failed&per_page=100": []}
         forge.get = rows.__getitem__
         suites = rows["/pipelines/9/test_report"]["test_suites"]
         jobs = rows["/pipelines/9/jobs?scope%5B%5D=failed&per_page=100"]
@@ -485,6 +494,30 @@ class ForgeTests(unittest.TestCase):
         with self.assertRaisesRegex(Handoff, "downstream"):
             forge.gitlab_snapshot(1, {"id":3})
 
+    def test_failed_bridge_beside_a_failed_job_hands_off(self):
+        # GitLab's jobs endpoint omits trigger jobs, so a failed downstream pipeline must be
+        # read from the bridges endpoint before an ordinary failure counts as repair evidence.
+        project = Project("gitlab", "https://gitlab.example/g/r", "g/r", Path("/tmp"), frozenset({1}))
+        forge = Forge(project, "unused", True, "work/", set())
+        self.addCleanup(forge.client.close)
+        head = "a"*40
+        bridges = "/pipelines/9/bridges?scope%5B%5D=failed&per_page=100"
+        jobs = "/pipelines/9/jobs?scope%5B%5D=failed&per_page=100"
+        rows = {"/merge_requests/1": dict(iid=1,state="opened",source_project_id=3,target_project_id=3,
+                sha=head,target_branch="main",source_branch="work/x",head_pipeline=dict(sha=head,id=9,status="failed")),
+                "/repository/branches/main": dict(commit=dict(id="b"*40)), "/merge_requests/1/discussions?per_page=100": [], "/merge_requests/1/reviewers?per_page=100": [],
+                "/pipelines/9/test_report": dict(test_suites=[]),
+                jobs: [dict(name="tests",id=11,allow_failure=False,failure_reason="script_failure")],
+                bridges: [dict(name="deploy",id=12,allow_failure=False,status="failed")]}
+        forge.get = rows.__getitem__
+        with self.assertRaisesRegex(Handoff, "downstream"):
+            forge.gitlab_snapshot(1, {"id":3})
+        rows[bridges][0]["allow_failure"] = True
+        self.assertTrue(forge.gitlab_snapshot(1, {"id":3}).evidence)
+        rows[bridges] = [dict(name=f"b{i}", id=i, allow_failure=True, status="failed") for i in range(100)]
+        with self.assertRaisesRegex(Handoff, "complete set"):
+            forge.gitlab_snapshot(1, {"id":3})
+
     def test_github_checks_bind_app_name_and_sha(self):
         project = Project("github", "https://github.com/org/repo", "org/repo", Path("/tmp"), frozenset({1}))
         forge = Forge(project, "dummy", True, "work/", {"42/tests"})
@@ -498,6 +531,7 @@ class ForgeTests(unittest.TestCase):
                 f"/commits/{head}/check-runs?filter=latest&per_page=100": dict(total_count=1, check_runs=[check])}
         forge.get = rows.__getitem__
         review = dict(headRefOid=head, baseRefOid=base, reviewDecision=None,
+                      latestOpinionatedReviews=dict(totalCount=0, nodes=[]),
                       reviewThreads=dict(pageInfo=dict(hasNextPage=False), nodes=[]),
                       commits=dict(nodes=[dict(commit=dict(oid=head,statusCheckRollup=dict(state="SUCCESS")))]))
         forge.request = Mock(return_value=dict(data=dict(repository=dict(pullRequest=review))))
@@ -505,8 +539,29 @@ class ForgeTests(unittest.TestCase):
         check["conclusion"] = "skipped"
         self.assertEqual(forge.snapshot(1).evidence, ())
         review["reviewThreads"]["nodes"] = [dict(isResolved=False, isOutdated=False, path="f.py",
-            opening=dict(nodes=[dict(body="wrong value")]), latest=dict(nodes=[dict(body="looking")]))]
+            comments=dict(totalCount=2, nodes=[dict(body="wrong value"), dict(body="looking")]))]
         self.assertEqual(forge.snapshot(1).evidence, ("f.py: wrong value\nlooking",))
+        # A correction in a middle reply is part of the evidence, and a truncated thread hands off.
+        comments = review["reviewThreads"]["nodes"][0]["comments"]
+        comments["nodes"].insert(1, dict(body="actually keep it; fix the null check"))
+        comments["totalCount"] = 3
+        self.assertEqual(forge.snapshot(1).evidence,
+                         ("f.py: wrong value\nactually keep it; fix the null check\nlooking",))
+        comments["totalCount"] = 51
+        with self.assertRaisesRegex(Handoff, "review thread"):
+            forge.snapshot(1)
+        comments["totalCount"] = 3
+        del comments["nodes"][1]
+        comments["totalCount"] = 2
+        # reviewDecision is null on a repository without required reviews; a reviewer's
+        # latest change request still counts as an outstanding human decision.
+        self.assertFalse(forge.snapshot(1).human)
+        review["latestOpinionatedReviews"] = dict(totalCount=1, nodes=[dict(state="CHANGES_REQUESTED")])
+        self.assertTrue(forge.snapshot(1).human)
+        review["latestOpinionatedReviews"] = dict(totalCount=2, nodes=[dict(state="APPROVED")])
+        with self.assertRaisesRegex(Handoff, "reviews"):
+            forge.snapshot(1)
+        review["latestOpinionatedReviews"] = dict(totalCount=0, nodes=[])
         thread = review["reviewThreads"]["nodes"][0]
         review["reviewThreads"]["nodes"].append(dict(thread, path="a.py"))
         first = forge.snapshot(1)
@@ -538,8 +593,9 @@ class ForgeTests(unittest.TestCase):
                 f"/commits/{head}/status?per_page=100": statuses}
         forge.get = rows.__getitem__
         thread = dict(isResolved=False, isOutdated=False, path="Required check spoof",
-                      opening=dict(nodes=[dict(body="x")]), latest=dict(nodes=[dict(body="x")]))
+                      comments=dict(totalCount=1, nodes=[dict(body="x")]))
         review = dict(headRefOid=head, baseRefOid=base, reviewDecision=None,
+                      latestOpinionatedReviews=dict(totalCount=0, nodes=[]),
                       reviewThreads=dict(pageInfo=dict(hasNextPage=False), nodes=[thread]),
                       commits=dict(nodes=[dict(commit=dict(oid=head, statusCheckRollup=dict(state="FAILURE")))]))
         forge.request = Mock(return_value=dict(data=dict(repository=dict(pullRequest=review))))
@@ -583,3 +639,46 @@ class GitTests(unittest.TestCase):
             subprocess.run(["git", "-C", str(remote), "update-ref", "refs/heads/work/fix", base], check=True)
             with self.assertRaises(Handoff):
                 work.push(snap, new)
+
+    def test_merge_attribute_on_a_changed_path_hands_off(self):
+        # merge=union resolves conflicting lines by keeping both, so merge-tree reports a clean
+        # tree that no maintainer chose. Any changed path with a merge attribute is left to a
+        # maintainer.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)/"objects"
+            repo.mkdir()
+            work = Workspace(repo, "unused", "unused", True)
+            # Some Git releases read HEAD:.gitattributes in a bare repository by default; pin that
+            # behaviour so the union driver really applies here.
+            work.env |= {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "attr.tree", "GIT_CONFIG_VALUE_0": "HEAD"}
+            def commit(files, parent, message):
+                rows = b"".join(b"100644 blob " + work.git("hash-object", "-w", "--stdin", data=body).encode()
+                                + b"\t" + name.encode() + b"\n" for name, body in sorted(files.items()))
+                return work.git("commit-tree", work.git("mktree", data=rows), *(("-p", parent) if parent else ()),
+                                "-m", message)
+            attributes = {".gitattributes": b"settings.py merge=union\n"}
+            root = commit(attributes | {"settings.py": b"limit = 1\n", "notes.txt": b"a\n"}, None, "root")
+            head = commit(attributes | {"settings.py": b"limit = 2\n", "notes.txt": b"a\n"}, root, "head")
+            base = commit(attributes | {"settings.py": b"limit = 3\n", "notes.txt": b"a\n"}, root, "base")
+            work.git("update-ref", "--no-deref", "HEAD", head)
+            snap = Snapshot(head, base, "work/fix", "main", False, (), False)
+            with self.assertRaisesRegex(Handoff, "merge attribute"):
+                work.merge_base_tip(snap)
+            # Without an attribute on a changed path, a clean merge is still made.
+            plain = commit({"settings.py": b"limit = 1\n", "notes.txt": b"b\n"}, root, "plain")
+            other = commit({"settings.py": b"limit = 1\n", "notes.txt": b"a\n", "new.txt": b"c\n"}, root, "other")
+            work.git("update-ref", "--no-deref", "HEAD", plain)
+            merged = work.merge_base_tip(Snapshot(plain, other, "work/fix", "main", False, (), False))
+            self.assertEqual(work.git("show", f"{merged}:notes.txt"), "b")
+            # A path with a merge attribute that only the target changed is not content-merged.
+            target_only = commit(attributes | {"settings.py": b"limit = 3\n", "notes.txt": b"a\n"}, root, "target")
+            source_only = commit(attributes | {"settings.py": b"limit = 1\n", "notes.txt": b"b\n"}, root, "source")
+            work.git("update-ref", "--no-deref", "HEAD", source_only)
+            merged = work.merge_base_tip(Snapshot(source_only, target_only, "work/fix", "main", False, (), False))
+            self.assertEqual(work.git("show", f"{merged}:settings.py"), "limit = 3")
+            # A rename on one side of a path the other side changed still counts.
+            moved = commit({".gitattributes": b"*.py merge=union\n", "config.py": b"limit = 1\n",
+                            "notes.txt": b"a\n"}, root, "rename")
+            work.git("update-ref", "--no-deref", "HEAD", head)
+            with self.assertRaisesRegex(Handoff, "merge attribute"):
+                work.merge_base_tip(Snapshot(head, moved, "work/fix", "main", False, (), False))

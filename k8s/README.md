@@ -170,11 +170,138 @@ The helper checks for exactly one namespaced settings seed in the rendered
 manifests, establishes the namespace, and creates the seed only when absent.
 It applies NetworkPolicies first, then dependencies and then workloads. A
 failed policy apply stops the installation before it submits the workload
-batch. Install any site CRDs, wait for their Established condition, and make
+batch, and workloads start only after an isolation probe passes (below). Install any site CRDs, wait for their Established condition, and make
 their controllers available before installing the profile. Render CRDs in a
 separate Kustomization. These steps preserve the operator's
 revision and enabled state even during simultaneous first installations.
 A direct `kubectl apply -k` of this profile would reapply the seed value.
+
+Kubernetes accepts a NetworkPolicy before the CNI enforces it. So the helper
+does not start workloads until it has seen the policies take effect:
+
+1. It creates each new Deployment (or other workload with a replica count)
+   with `replicas: 0`. It does not touch workloads that already exist.
+2. It starts one probe pod for each isolated runtime it is about to run:
+   the reviewer, and the shepherd when the overlay gives it replicas or a
+   KEDA scaler or HPA targets it. Both must be in the same namespace. Each
+   probe pod has its runtime's labels, ServiceAccount, image, node placement,
+   DNS settings, runtime class and security settings, so that runtime's
+   policies select it. The runtime's pod affinity and anti-affinity rules
+   are left out, so the probe can share a node with a running replica and
+   does not wait for a pod that is still at zero replicas. Pull secrets must
+   be listed in the pod template's `imagePullSecrets`: the control pod uses
+   the namespace's default ServiceAccount. Each runtime must be a
+   Deployment or an Argo `Rollout`, whose controllers never adopt a pod
+   without their template hash.
+3. It also starts a control pod with the reviewer's image, node affinity
+   and security settings but none of its labels or its ServiceAccount, together with a
+   temporary NetworkPolicy, `pr-agent-isolation-probe-control-<run>`, that
+   lets only that pod open TCP connections. No pod has Secrets, volumes or a
+   Kubernetes API token, and all of them opt out of Istio and Linkerd sidecars.
+   A readiness probe that never runs keeps each pod out of Service
+   endpoints, so a Service that selects the reviewer's labels does not send
+   traffic to a probe pod (unless it publishes not-ready addresses; see below).
+4. It reads every cluster IP and port of the `kubernetes` Service, and the
+   API server's real backend addresses and ports from its EndpointSlices,
+   for both IP families, in `default`. If it cannot read them, or they list
+   no TCP address, it stops here and fails closed.
+5. Using `kubectl exec`, it checks each runtime in rounds. In a round the
+   control pod must reach the API server at `KUBERNETES_SERVICE_HOST`, at
+   every Service IP and at every backend address. Then the runtime's pod must resolve
+   `kubernetes.default.svc` through the cluster DNS within 10 seconds (its
+   policy allows this), and must fail to connect to the Service address, to
+   any other address the name resolves to (such as a dual-stack cluster's
+   second API Service IP) and to every backend address (its policy must
+   block all of these). A CNI that checks egress before Service translation
+   could block the Service IP yet allow a public backend directly; this
+   catches it. Then the control pod must reach them all again. The control
+   pod skips the DNS lookup, which its policy does not allow. The control
+   checks show the API server was up, so a refused connection during a
+   control-plane restart is not taken as proof. An inconclusive round is
+   retried until the deadline.
+6. Only after every runtime passes does the helper apply the workload batch
+   at the configured replica counts, together with any KEDA `ScaledObject`
+   or `ScaledJob`, which could otherwise scale a workload up from zero by
+   itself. It deletes the probe pods, the control pod and the temporary
+   policy whether the probe passed or not.
+
+The operator running the helper needs permission to create and delete pods
+and NetworkPolicies in the namespace, to `exec` into pods, and to read
+the `kubernetes` Service and list `endpointslices` (group
+`discovery.k8s.io`) in the `default` namespace. Each kubectl
+call during the probe is bounded by the remaining time, and the cleanup
+calls by 30 seconds each.
+
+If the probe fails, or it gives no result within `--probe-timeout` seconds
+(300 by default, including the image pull), the helper exits non-zero.
+New workloads stay at zero replicas and existing workloads keep their
+current spec, except that workloads the overlay sets to zero replicas, and
+KEDA scalers it pauses at zero, are applied before the probe. A workload that
+a KEDA scaler targets is never applied before the probe, even at zero
+replicas; only the scaler's pause is, and KEDA then scales the workload down.
+HorizontalPodAutoscalers, and KEDA `ScaledJob`s even when paused, are
+applied only after the probe. A Deployment that an Argo Rollout names in
+`workloadRef` is treated the same way, and gets probed. The helper reads scalers only from the
+rendered overlay. A ScaledObject you removed from the overlay stays live in
+the cluster (the helper never deletes), and its target is then treated as
+unscaled. Delete such a scaler before reconciling: a live scaler that
+targets a workload the overlay creates can scale that new workload up from
+zero before the probe finishes. The helper also matches an autoscaler to
+its target by name only, not by namespace, group or kind. Keep autoscalers
+for other namespaces out of this overlay. Otherwise one that targets a
+Deployment of the same name elsewhere makes the helper treat the isolated
+workload as autoscaled. That workload then misses the early scale-down to
+zero when the probe fails. The helper refuses a
+runtime that uses `hostNetwork` or a Multus secondary network, which the
+probe cannot vouch for. A Service that selects a runtime's labels and sets
+`publishNotReadyAddresses: true` lists probe pods as endpoints while the
+probe runs, so clients may briefly reach a pod that serves nothing. If a
+running reviewer has a required pod anti-affinity rule against its own
+labels and there is no other eligible node, the scheduler keeps the probe
+pod Pending and the helper fails closed with that reason. Relax the rule or
+add a node before reconciling. Each check tries its targets one after
+another with a 3-second connect timeout, inside a 30-second limit per
+`kubectl exec`. On a CNI that drops packets, a cluster with more than about
+eight API backend addresses can exceed that limit, and the probe then fails
+closed. A workload that an autoscaler or a Rollout
+`workloadRef` targets is created only after the probe, even when it is new.
+An Argo Rollout is never created or applied before the probe, even at zero
+replicas,
+because its preview or canary counts can start pods on their own. The message names the runtime and quotes the last real
+observation. If the control pod could not reach the API server, check that
+no cluster-wide policy blocks it. A reachable API server usually means the CNI does not enforce
+NetworkPolicy, or that the cluster's Service range or the API server's
+endpoint address is missing from the egress `except` list (see [Site egress rules](#site-egress-rules)).
+On a CNI that applies policy after Service translation, the destination it
+checks is the API server's endpoint. A managed cluster with a public
+control-plane endpoint on port 443 then needs that address in the `except`
+list. Read it from the `kubernetes` EndpointSlice, as shown under Site
+egress rules. A failed
+DNS lookup usually means the DNS rule does not match your resolver. Correct
+the cause and run the helper again. It runs the probe on every reconciliation,
+on one node per runtime, so it shows that policies are enforced for those
+pods; it cannot show it for every node. The control pod checks the route to
+the API server only from its own node. If a runtime's probe pod lands on a
+node with broken routing to the API server but working DNS, a CNI that does
+not enforce policy there could still pass. Settle this with a canary run on
+your CNI before relying on the probe. The setup Deployment is not probed
+separately, because its site policy is meant to allow the API server.
+
+Only the built-in workload kinds and the custom resources the helper knows
+(Argo `Rollout`, `Workflow` and `CronWorkflow`; Knative `Service`,
+`Configuration` and `Revision`; OpenKruise workloads and jobs; OpenShift
+`DeploymentConfig`; KEDA scalers and HPAs) wait
+for the probe. Any other resource that creates pods, such as a Flux
+`HelmRelease`, is applied with the prerequisites before the probe; keep such
+resources out of this overlay. Each probe container requests 10m CPU and
+32 MiB of memory with a 128 MiB memory limit. If a ResourceQuota in the
+namespace requires other limits, give the namespace a LimitRange with
+defaults, or the probe pod is rejected and the helper stops.
+
+Flux applies the profile without this probe. For a first installation
+through Flux, keep the reviewer at `replicas: 0` in the overlay until you
+have confirmed that the policies are enforced, for example by running this
+helper once against the same overlay.
 
 The helper only creates and updates; it never deletes. NetworkPolicy allows
 add up, so a site policy you remove or rename from the overlay stays in force
@@ -206,9 +333,15 @@ For site policy changes involving authorization or budget ceilings, use two
 reconciliations. In the first, set the shepherd Deployment to `replicas: 0` in
 the overlay together with the policy change, so neither Flux nor the manual
 installer can restart the worker from a replica count the overlay still
-declares. Wait for any in-flight operation to settle and for the reviewer
-rollout to finish. Only then restore the shepherd's replica count in a second
-reconciliation. Check the applied templates and rollout with:
+declares. If a KEDA `ScaledObject` targets the shepherd, also pause it in the
+same change with the annotation `autoscaling.keda.sh/paused-replicas: "0"`,
+because KEDA would otherwise scale the worker up again when its trigger is
+active. Wait for any in-flight operation to settle and for the reviewer
+rollout to finish. Only then, in a second reconciliation, restore the
+shepherd's replica count and remove the pause annotation. The manual
+installer applies the pause before its isolation probe, so KEDA scales the
+worker down even if the probe fails. The shepherd's new template waits for the
+probe. Check the applied templates and rollout with:
 
 ```sh
 kubectl -n pr-agent-isolated rollout status deployment/pr-agent-reviewer

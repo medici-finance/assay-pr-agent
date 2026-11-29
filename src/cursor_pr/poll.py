@@ -20,7 +20,7 @@ from .config import FINDINGS_SETTINGS, load_config
 from .shepherd_queue import ShepherdQueue
 from .shepherd_settings import SettingsUnavailable, locked_settings
 from .credentials import SETUP_INPUTS, forge_credentials
-from .discovery import poll_project
+from .discovery import poll_project, refresh_shepherd_commands
 from .manager import ConfigurationWatch
 from .login import auth_mode, ensure_session, login_directory
 from . import acknowledge, buildinfo, history, setup, providers
@@ -399,11 +399,23 @@ def private_result(stdout, head):
 
 
 def shepherd_reviews(queue, projects, state, pending):
+    fresh = {}  # One read per change this cycle, whatever its outcome, however many heads it has queued.
     for key, number, comment, head, actor in pending:
         job = key, number, comment
         project = projects[key]
         base = setup.max_input_tokens(state)
         limit = int(os.environ.get("SHEPHERD_MAX_INPUT_TOKENS", 5 * base))
+        if (key, number) not in fresh:
+            try:
+                # The cycle's command read is from before its public reviews, which can take long.
+                # A stop posted meanwhile must be applied before this review is charged and started.
+                # It takes the revision lock itself, so it is read before the lock is held below.
+                fresh[key, number] = refresh_shepherd_commands(queue, project, number)
+            except Exception:
+                log.exception("Shepherd command read failed for %s #%d; its review waits", key, number)
+                fresh[key, number] = False
+        if not fresh[key, number]:
+            continue
         # The revision lock is held through the debit, as the worker and handoff server do, so a
         # revision accepted meanwhile cannot be bypassed by this reservation.
         with locked_settings() as settings:
@@ -419,6 +431,9 @@ def shepherd_reviews(queue, projects, state, pending):
         except Exception:
             log.exception("Shepherd review failed for %s #%d", key, number)
         queue.reviewed(job, head, result)
+        # At most one private inference per cycle. A candidate whose fresh read failed, or whose
+        # reservation was refused, did not take the slot, so a later candidate may.
+        return
 
 
 def supervised(argv, **options):
@@ -553,7 +568,7 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
             # runs this cycle. Other projects keep their command intake and their reviews.
             seen = {change for change in seen if change[0] != project.key}
             pending = [row for row in pending if row[0] != project.key]
-    pending = [row for row in pending if (row[0], row[1]) in seen][:1]
+    pending = [row for row in pending if (row[0], row[1]) in seen]
     if idle is not None:
         log.info("Read the comments of %d open changes; %d quiet ones are due in a later cycle", *polled)
     if ack is not None:

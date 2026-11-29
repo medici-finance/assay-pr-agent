@@ -167,6 +167,85 @@ class SummaryScannerTests(unittest.TestCase):
                 self.assertIn("CI-only marker", posts[-1])
         self.assertEqual(calls, [expected, expected])
 
+    def test_osv_advisory_descriptions_reach_the_comment_before_lint_details(self):
+        report = {"results": [{"source": {"path": LOCK}, "packages": [{
+            "package": {"name": "fixturelib", "version": "1.0.0"},
+            "vulnerabilities": [
+                {"id": "OSV-FIXTURE-1", "summary": "Incomplete validation in fixturelib",
+                 "details": "Long explanation"},
+                {"id": "OSV-FIXTURE-2", "details": "Details with `code`\n@literal text"},
+                {"id": "OSV-FIXTURE-3"},
+                {"id": "OSV-FIXTURE-4", "details": "a" * 301},
+                {"id": "OSV-FIXTURE-5", "details": "a" * 270 + "\n" + " " * 40 + "final words"},
+            ],
+        }]}]}
+        vulnerabilities = scanners.native_report("osv-scanner", report)[LOCK]
+        self.assertEqual(vulnerabilities[0]["advisory_summary"], "Incomplete validation in fixturelib")
+        self.assertEqual(vulnerabilities[1]["advisory_summary"], "Details with `code` @literal text")
+        self.assertNotIn("advisory_summary", vulnerabilities[2])
+        self.assertEqual(vulnerabilities[3]["advisory_summary"], "a" * 299 + "…")
+        self.assertEqual(vulnerabilities[4]["advisory_summary"], "a" * 270 + " final words")
+        lint = [{"line": index + 1, "rule": "DL1234", "message": "Lint detail"} for index in range(30)]
+        comment = scanners.summary([scanners.completed("hadolint", DOCKER, "local", lint),
+                                    scanners.completed("osv-scanner", LOCK, "ci", vulnerabilities)])
+        self.assertIn("— OSV-FIXTURE-1 fixturelib 1.0.0 — Incomplete validation in fixturelib", comment[3])
+        self.assertTrue(comment[4].startswith("- `` "))
+        self.assertIn("OSV-FIXTURE-2 fixturelib 1.0.0 — Details with `code` @literal text", comment[4])
+        self.assertTrue(comment[5].endswith("OSV-FIXTURE-3 fixturelib 1.0.0 `"))
+        self.assertTrue(comment[6].endswith("a" * 299 + "… `"))
+        self.assertTrue(comment[7].endswith("final words `"))
+        self.assertEqual(comment[-1], "5 additional entries omitted.")
+
+    def test_osv_findings_leave_room_for_coverage_failures(self):
+        unavailable = dict(scanners.completed("osv-scanner", "other/uv.lock", "local", []),
+                           state="could-not-check", reason="database unavailable")
+        advisories = [{"line": None, "rule": f"OSV-FIXTURE-{index}", "message": "fixturelib 1.0.0"}
+                      for index in range(30)]
+        # The advisories come first, so an ordering by input would drop the unavailable scan.
+        comment = scanners.summary([scanners.completed("osv-scanner", LOCK, "local", advisories), unavailable])
+        self.assertIn("other/uv.lock — could not check: database unavailable", comment[2])
+        self.assertEqual(comment[-1], "1 additional entries omitted.")
+
+    def test_a_long_path_leaves_the_advisory_whole_and_cuts_its_description_visibly(self):
+        path = "deep/" * 39 + "uv.lock"
+        advisory = [{"line": None, "rule": "OSV-FIXTURE-9", "message": "fixturelib 1.0.0",
+                     "advisory_summary": "word " * 50 + "end"}]
+        row = scanners.summary([scanners.completed("osv-scanner", path, "local", advisory)])[2]
+        self.assertIn("OSV-FIXTURE-9 fixturelib 1.0.0 — word", row)
+        self.assertTrue(row.endswith("… `"), row)
+        self.assertLessEqual(len(row), len("- `  `") + scanners.ROW_LIMIT)
+        # A row with no room left keeps the advisory and drops the description.
+        crowded_path = "d/" * 194 + "uv.lock"  # The row without a description is 448 characters.
+        crowded = scanners.summary([scanners.completed("osv-scanner", crowded_path, "local", advisory)])[2]
+        self.assertIn("OSV-FIXTURE-9 fixturelib 1.0.0", crowded)
+        self.assertNotIn("word", crowded)
+
+    def test_a_refused_name_across_the_clipping_limit_is_checked_before_the_clip(self):
+        text = "a" * 290 + " project-nightjar was affected"
+        report = {"results": [{"source": {"path": str(self.root / LOCK)}, "packages": [{
+            "package": {"name": "fixturelib", "version": "1.0.0"},
+            "vulnerabilities": [{"id": "OSV-FIXTURE-8", "summary": text}]}]}]}
+        with patch.dict(os.environ, {"REVIEW_WITHHELD_IDENTIFIERS": "project-nightjar"}):
+            rows = [row for rows in scanners.native_report("osv-scanner", report).values() for row in rows]
+        self.assertEqual(len(rows), 1)
+        self.assertNotIn("advisory_summary", rows[0])
+
+    def test_a_description_naming_a_withheld_identifier_or_private_repository_is_left_out(self):
+        def row(text):
+            advisory = [{"line": None, "rule": "OSV-FIXTURE-7", "message": "fixturelib 1.0.0", "advisory_summary": text}]
+            return scanners.summary([scanners.completed("osv-scanner", LOCK, "local", advisory)])[2]
+        settings = {"REVIEW_WITHHELD_IDENTIFIERS": "Project-Nightjar, ", "REVIEW_PRIVATE_REPOSITORIES": "acme/secret-repo"}
+        with patch.dict(os.environ, settings):
+            for text in ("Seen first in project-nightjar builds", "Fixed in ACME/Secret-Repo#4"):
+                with self.subTest(text=text):
+                    self.assertTrue(row(text).endswith("OSV-FIXTURE-7 fixturelib 1.0.0 `"), row(text))
+            self.assertIn("— Incomplete validation", row("Incomplete validation"))
+        # The forge library's personal-data shapes are left out too, whatever is configured.
+        for text in ("Reported by jane.doe@corp.example.com", "Call +1 415 555 0100 for the patch"):
+            with self.subTest(text=text):
+                self.assertTrue(row(text).endswith("OSV-FIXTURE-7 fixturelib 1.0.0 `"), row(text))
+        self.assertIn("— Fixed in 1.2.3 (CVE-2024-1234)", row("Fixed in 1.2.3 (CVE-2024-1234)"))
+
     def files_sorted(self):
         return sorted(self.files, key=lambda item:item.path)
 
@@ -175,7 +254,8 @@ class SummaryScannerTests(unittest.TestCase):
         cache = self.root / "osv-cache"
         db = cache/"osv-scalibr"/"PyPI"/"all.zip"
         db.parent.mkdir(parents=True)
-        advisory = {"id":"OSV-FIXTURE-1","modified":"2025-01-01T00:00:00Z","affected":[
+        advisory = {"id":"OSV-FIXTURE-1","modified":"2025-01-01T00:00:00Z",
+                    "summary": "Incomplete validation in fixturelib", "affected":[
             {"package":{"ecosystem":"PyPI","name":"fixturelib"}, "versions":["1.0.0"]}]}
         with zipfile.ZipFile(db, "w") as z:
             z.writestr("OSV-FIXTURE-1.json", json.dumps(advisory))
@@ -186,5 +266,7 @@ class SummaryScannerTests(unittest.TestCase):
                 result = scanners.local(self.root,self.head,tool,path,cache)
                 self.assertEqual(result["state"], "complete", result)
                 self.assertTrue(any(r["rule"].startswith(rule) for r in result["findings"]), result)
+                if tool == "osv-scanner":
+                    self.assertTrue(any("Incomplete validation in fixturelib" in line for line in scanners.summary([result])))
         db.unlink()
         self.assertEqual(scanners.local(self.root,self.head,"osv-scanner",LOCK,self.root/"missing")["state"],"could-not-check")
