@@ -65,9 +65,8 @@ def matches(earlier, sightings):
         current = json.loads(raw)
         if isinstance(current, dict) and current.get("unique"):
             for identity, prior in by_source[path, key, tuple(current["source"])]:
-                context = zip(prior["context"], current["context"], strict=True)
-                conflict = any(old is not None and new is not None and old != new for old, new in context)
-                if not conflict and (start == identity[2] or (prior["anchored"] and current["anchored"])):
+                if prior["context"] == current["context"] and (
+                        start == identity[2] or (prior["anchored"] and current["anchored"])):
                     pairs.append((identity, (path, start, end, key)))
     old_counts = Counter(old for old, _ in pairs)
     new_counts = Counter(new for _, new in pairs)
@@ -131,14 +130,26 @@ def apply(db, plan):
     else:
         project, number, head, rows = (plan[key] for key in ("project", "number", "head", "rows"))
 
-    recorded = set(db.execute('SELECT path, start, "end", digest FROM findings WHERE project=? AND number=? AND head=?',
-                              (project, number, head)))
+    recorded = {tuple(row[:4]): row[4] for row in db.execute(
+        'SELECT path, start, "end", digest, cited FROM findings WHERE project=? AND number=? AND head=?',
+        (project, number, head))}
     earlier = db.execute("""SELECT head, path, start, "end", digest, cited FROM findings
                          WHERE project=? AND number=? AND head<>? AND status='open'""",
                          (project, number, head))
     new = [row for row in rows if tuple(row[:4]) not in recorded]
     # Recompute from the ledger on a queued retry. The stored plan contains the original sightings.
     links = matches(earlier, new)
+
+    for path, start, end, key, raw in rows:
+        identity = (path, start, end, key)
+        if identity not in recorded:
+            continue
+        prior, current = json.loads(recorded[identity]), json.loads(raw)
+        if (isinstance(prior, dict) and isinstance(current, dict) and current.get("unique")
+                and not prior.get("unique") and prior.get("source") == current["source"]):
+            db.execute("""UPDATE findings SET cited=?
+                WHERE project=? AND number=? AND head=? AND path=? AND start=? AND "end"=? AND digest=?""",
+                (raw, project, number, head, *identity))
 
     added = set()
     for path, start, end, key, raw in new:
