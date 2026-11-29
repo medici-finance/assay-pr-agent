@@ -4,6 +4,7 @@ import json
 import math
 from collections import Counter, defaultdict
 from contextlib import closing, contextmanager
+import fcntl
 import os
 import sqlite3
 import stat
@@ -81,23 +82,30 @@ def set_aside_unsupported(database):
     """Move a ledger written by a pre-release build, or a file that is not a database, out of the way.
 
     Nothing is migrated. A ledger from a newer build is left alone and refused when it is opened.
+    Runs that set a ledger aside take turns, so none can move a ledger another has just started.
     """
-    checked = os.stat(database)
-    with closing(sqlite3.connect(database)) as db:
-        try:
-            db.execute("BEGIN IMMEDIATE")
-            version = db.execute("PRAGMA user_version").fetchone()[0]
-            unsupported = version < VERSION and db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table'").fetchone()[0]
-        except sqlite3.DatabaseError as err:
-            if type(err) is not sqlite3.DatabaseError:  # A busy or locked ledger is not set aside.
-                raise
-            unsupported = True
-        current = os.stat(database)
-        # Another run may have set the old file aside and started a fresh ledger meanwhile.
-        if not unsupported or (current.st_dev, current.st_ino) != (checked.st_dev, checked.st_ino):
+    lock = os.open(database.with_name(f"{database.name}.lock"), os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(lock).st_mode):
+            raise OSError("The finding ledger lock must be a regular file")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not database.exists():
+            return
+        with closing(sqlite3.connect(database)) as db:
+            try:
+                version = db.execute("PRAGMA user_version").fetchone()[0]
+                unsupported = version < VERSION and db.execute(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table'").fetchone()[0]
+            except sqlite3.DatabaseError as err:
+                if type(err) is not sqlite3.DatabaseError:  # A busy or locked ledger is not set aside.
+                    raise
+                unsupported = True
+        if not unsupported:
             return
         aside = database.with_name(f"{database.name}.unsupported-{time.time_ns()}")
         os.rename(database, aside)
+    finally:
+        os.close(lock)
     print(f"cursor-review: set aside an unsupported finding ledger as {aside.name}", file=sys.stderr)
 
 

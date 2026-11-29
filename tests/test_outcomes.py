@@ -393,25 +393,35 @@ class OutcomeTests(unittest.TestCase):
                          {"open": 1, "repeated": 0})
         self.assertEqual(len(list(self.tmp.glob(outcomes.NAME + ".unsupported-*"))), 1)
 
-    def test_setting_aside_never_moves_a_ledger_another_run_just_started(self):
-        with sqlite3.connect(self.tmp / outcomes.NAME) as db:
-            db.execute("CREATE TABLE findings (x)")
-            db.execute("PRAGMA user_version=2")
-        connect, calls = sqlite3.connect, []
+    def test_concurrent_runs_set_an_old_ledger_aside_once_and_keep_each_others_facts(self):
+        import threading
 
-        def after_another_run(path, *args, **kwargs):
-            connection = connect(path, *args, **kwargs)
-            calls.append(path)
-            if len(calls) == 1:
-                # Another run sets the old ledger aside and starts a fresh one before this run's lock.
-                os.rename(path, str(path) + ".unsupported-other")
-                self.record("a", [finding("a.py", 1)], anchors({"a.py": ["suspect()"]}))
-            return connection
+        shown = anchors({"a.py": ["suspect()"]})
+        for old in ("version 2", "not a database"):
+            with self.subTest(old=old):
+                for path in self.tmp.glob(outcomes.NAME + "*"):
+                    path.unlink()
+                if old == "version 2":
+                    with sqlite3.connect(self.tmp / outcomes.NAME) as db:
+                        db.execute("CREATE TABLE findings (x)")
+                        db.execute("PRAGMA user_version=2")
+                else:
+                    (self.tmp / outcomes.NAME).write_bytes(b"junk" * 1000)
+                start = threading.Barrier(4)
 
-        with patch.object(outcomes.sqlite3, "connect", side_effect=after_another_run):
-            outcomes.set_aside_unsupported(self.tmp / outcomes.NAME)
-        with closing(sqlite3.connect(self.tmp / outcomes.NAME)) as db:
-            self.assertEqual(db.execute("SELECT head FROM reviewed_heads").fetchall(), [("a",)])
+                def run(head):
+                    start.wait()
+                    self.record(head, [finding("a.py", 1, title=head)], shown)
+
+                workers = [threading.Thread(target=run, args=(f"h{n}",)) for n in range(4)]
+                for worker in workers:
+                    worker.start()
+                for worker in workers:
+                    worker.join(30)
+                self.assertEqual(len(list(self.tmp.glob(outcomes.NAME + ".unsupported-*"))), 1)
+                with closing(sqlite3.connect(self.tmp / outcomes.NAME)) as db:
+                    self.assertEqual(sorted(db.execute("SELECT head FROM reviewed_heads")),
+                                     [("h0",), ("h1",), ("h2",), ("h3",)])
 
     def test_a_posted_review_without_findings_records_its_head(self):
         self.review("a" * 40, ["fine()"], [], "--post")
