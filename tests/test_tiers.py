@@ -147,7 +147,7 @@ class TierTests(unittest.TestCase):
                     return invoke(argv, **kw)
                 calls.append(argv)
                 if stdout is None:
-                    return subprocess.CompletedProcess(argv, 1, b"", b"network connection error ECONNRESET")
+                    raise subprocess.TimeoutExpired(argv, kw["timeout"], output=b"[" * 2000)
                 return subprocess.CompletedProcess(argv, 0, stdout, b"")
 
             with self.subTest(options=options, stdout=stdout), patch.object(engine.subprocess, "run", side_effect=provider):
@@ -186,7 +186,7 @@ class TierTests(unittest.TestCase):
             if argv[0] != str(self.bin / "cursor-agent"):
                 return invoke(argv, **kw)
             calls.append(argv)
-            return subprocess.CompletedProcess(argv, 1, b"", b"network connection error ECONNRESET")
+            raise subprocess.TimeoutExpired(argv, kw["timeout"])
 
         local = source.local_change(self.root, "main", "HEAD")
         project = project_from(dict(provider="github", url="https://github.com/acme/app", checkout=str(self.root), requester_ids=[7]))
