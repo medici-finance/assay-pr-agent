@@ -1,8 +1,8 @@
-import asyncio
 from contextlib import closing, nullcontext
 from dataclasses import replace
 from datetime import timedelta
 import json
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 import httpx
 
-from cursor_pr import auto_preferences, cli, context
+from cursor_pr import auto_preferences, cli, context, gitlab_note
 from cursor_pr.config import AutoReview, project_from
 from cursor_pr.discovery import auto_preference_commands, poll_project, refresh_auto_preferences
 from cursor_pr.poll import Jobs, cycle, verify_deferred_preferences
@@ -532,24 +532,24 @@ class AutomaticPreferenceTests(unittest.TestCase):
         notes = [stop, subscribe]
         visited, now = [], 0
 
-        async def detail(request):
+        def detail(command, *, input, timeout, **_):
             nonlocal now
-            comment = int(request.url.path.rpartition("/")[2])
+            payload = json.loads(input)
+            self.assertEqual(payload["token"], "test")
+            comment = int(payload["url"].rpartition("/")[2])
             visited.append(comment)
             if comment == 1:
-                now += 5
-                raise httpx.ReadTimeout("The first note used the verification window", request=request)
+                now += timeout
+                raise subprocess.TimeoutExpired(command, timeout)
             body = json.dumps(dict(
                 id=comment, author={"id": 9}, body=subscribe["body"],
                 created_at=subscribe["createdAt"], updated_at=subscribe["updatedAt"],
                 internal=False, confidential=False, system=False, noteable_type="MergeRequest", noteable_iid=3)).encode()
-            return httpx.Response(200, stream=httpx.ByteStream(body))
+            return subprocess.CompletedProcess(command, 0, body)
 
-        client = httpx.AsyncClient
         with patch.dict("os.environ", GITLAB_API_BASE="https://gitlab.com/api/v4"), \
                 patch("cursor_pr.discovery.reviewer_token", return_value="test"), \
-                patch("cursor_pr.discovery.httpx.AsyncClient",
-                      side_effect=lambda **options: client(transport=httpx.MockTransport(detail), **options)), \
+                patch("cursor_pr.discovery.subprocess.run", side_effect=detail), \
                 patch("cursor_pr.discovery.comment_threads", return_value=({3: notes}, True)), \
                 patch("cursor_pr.poll.time.monotonic", side_effect=lambda: now), \
                 self.assertLogs("cursor_pr.discovery", level="ERROR"):
@@ -566,49 +566,61 @@ class AutomaticPreferenceTests(unittest.TestCase):
             with closing(sqlite3.connect(self.jobs.path)) as db:
                 self.assertFalse(refresh_auto_preferences(project, 3, db, since))
 
-    def test_gitlab_preference_timeout_limits_a_dripping_response(self):
+    def test_gitlab_preference_timeout_reaps_a_child_stuck_in_resolution(self):
         project = project_from(dict(provider="gitlab", url="https://gitlab.com/acme/api", checkout=str(self.state),
             requester_ids=[9], auto_review=dict(mode="manual", contributors=[7], target_branches=["main"])))
         since = self.since[project.key] = self.jobs.activated(project.key)
         stop = self.note("/review unsubscribe", 1, project=project)
-        body = json.dumps(dict(
-            id=1, author={"id": 9}, body=stop["body"], created_at=stop["createdAt"], updated_at=stop["updatedAt"],
-            internal=False, confidential=False, system=False, noteable_type="MergeRequest", noteable_iid=3)).encode()
+        helper = self.state / "stuck_note_reader.py"
+        started = self.state / "lookup.pid"
+        helper.write_text(f"""
+import json
+import os
+from pathlib import Path
+import socket
+import sys
+import time
 
-        class Drip(httpx.AsyncByteStream):
-            chunks = 0
-            closed = False
+assert json.load(sys.stdin)["token"] == "test-token"
+assert "test-token" not in sys.argv
+assert "test-token" not in os.environ.values()
 
-            async def __aiter__(self):
-                for _ in range(20):
-                    await asyncio.sleep(0.02)
-                    self.chunks += 1
-                    yield b" "
-                yield body
+def stuck_resolver(*_):
+    Path({str(started)!r}).write_text(str(os.getpid()))
+    print("private-partial-response", flush=True)
+    time.sleep(20)
 
-            async def aclose(self):
-                self.closed = True
-
-        stream = Drip()
-
-        async def detail(request):
-            self.assertEqual(request.headers["private-token"], "test")
-            self.assertEqual(request.headers["accept-encoding"], "identity")
-            return httpx.Response(200, stream=stream)
-
-        client = httpx.AsyncClient
-        with patch.dict("os.environ", GITLAB_API_BASE="https://gitlab.com/api/v4"), \
-                patch("cursor_pr.discovery.reviewer_token", return_value="test"), \
-                patch("cursor_pr.discovery.httpx.AsyncClient",
-                      side_effect=lambda **options: client(transport=httpx.MockTransport(detail), **options)), \
-                self.assertLogs("cursor_pr.discovery", level="ERROR"), \
+socket.getaddrinfo = stuck_resolver
+socket.getaddrinfo("fixture.invalid", 443)
+""")
+        before = time.monotonic()
+        with patch.dict("os.environ", GITLAB_API_BASE="https://gitlab.com/api/v4", REVIEW_GITLAB_TOKEN="test-token"), \
+                patch("cursor_pr.discovery.reviewer_token", return_value="test-token"), \
+                patch("cursor_pr.discovery.PREFERENCE_NOTE_HELPER", helper), \
+                self.assertLogs("cursor_pr.discovery", level="ERROR") as log, \
                 closing(sqlite3.connect(self.jobs.path)) as db:
             self.assertEqual((False, False), auto_preference_commands(
-                project, 3, [stop], db, since, deadline=time.monotonic() + 0.15))
-        self.assertTrue(stream.closed)
-        self.assertLess(stream.chunks, 20)
+                project, 3, [stop], db, since, deadline=before + 0.5))
+        self.assertLess(time.monotonic() - before, 2)
+        pid = int(started.read_text())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+        self.assertNotIn("private-partial-response", "\n".join(log.output))
+        self.assertNotIn("test-token", "\n".join(log.output))
         self.assertIsNone(self.jobs.auto_preference(project, 3))
         self.assertIsNone(self.jobs.next(automatic=False))
+
+    def test_gitlab_preference_reader_caps_the_raw_body(self):
+        def response(request):
+            self.assertEqual(request.headers["private-token"], "test")
+            self.assertEqual(request.headers["accept-encoding"], "identity")
+            return httpx.Response(200, stream=httpx.ByteStream(b"x" * (gitlab_note.NOTE_BYTES + 1)))
+
+        client = httpx.Client
+        with patch("cursor_pr.gitlab_note.httpx.Client",
+                   side_effect=lambda **options: client(transport=httpx.MockTransport(response), **options)):
+            with self.assertRaisesRegex(ValueError, "response exceeds its size limit"):
+                gitlab_note.read_note("https://gitlab.example.invalid/notes/1", "test")
 
     def test_earlier_comments_keep_discussion_that_uses_a_receipt_heading(self):
         receipt = auto_preferences.receipt(12, "subscribed", "on-push", True)

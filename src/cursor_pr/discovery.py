@@ -1,5 +1,4 @@
 """Discover review requests in the current open forge conversations."""
-import asyncio
 from bisect import bisect_right
 from contextlib import closing
 from datetime import datetime
@@ -8,20 +7,24 @@ import json
 import logging
 from operator import itemgetter
 import os
+from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 import time
 from urllib.parse import quote
 
 import httpx
 
+from .gitlab_note import NOTE_BYTES, NOT_FOUND
 from .gitlab_tls import client_options
 from . import auto_preferences
 from .providers import ATTRIBUTION
 from .shepherd_settings import SettingsUnavailable, locked_settings
-from .source import ReviewError, eligible_automatic_context, reviewer_token, run_forge
+from .source import ReviewError, child_env, eligible_automatic_context, reviewer_token, run_forge
 
 log = logging.getLogger(__name__)
-PREFERENCE_NOTE_BYTES = 128 * 1024
+PREFERENCE_NOTE_HELPER = Path(__file__).with_name("gitlab_note.py")
 # A request is a comment holding exactly one of these commands. The value is the review tier, or
 # "visual" for the comment that explains the change instead of looking for defects in it.
 # "help" is the comment that lists these commands, which no model takes part in.
@@ -197,29 +200,30 @@ def context_comments(project, number):
             and author["id"] in project.requesters and not author.get("bot")]
 
 
-async def bounded_gitlab_note(url, token, deadline):
-    options = client_options()
+def bounded_gitlab_note(url, token, deadline):
+    request = json.dumps({"url": url, "token": token}).encode()
+    env = child_env()
+    if "REVIEW_FORGE_DIR" in os.environ:
+        env["REVIEW_FORGE_DIR"] = os.environ["REVIEW_FORGE_DIR"]
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError("GitLab preference verification deadline expired")
-    headers = {"PRIVATE-TOKEN": token, "Accept-Encoding": "identity"}
-    async with asyncio.timeout(remaining):
-        async with httpx.AsyncClient(headers=headers, follow_redirects=False, **options) as client:
-            async with client.stream("GET", url) as response:
-                if response.status_code == 404:
-                    return None
-                response.raise_for_status()
-                if response.headers.get("content-encoding", "identity").lower() != "identity":
-                    raise ReviewError("Unsupported encoding for GitLab preference note")
-                body = bytearray()
-                async for chunk in response.aiter_raw():
-                    if len(body) + len(chunk) > PREFERENCE_NOTE_BYTES:
-                        raise ReviewError("GitLab preference note response exceeds its size limit")
-                    body.extend(chunk)
-                latest = json.loads(body)
-                if not isinstance(latest, dict):
-                    raise ReviewError("Invalid GitLab preference note response")
-                return latest
+    # The parent owns the deadline and reaps the child even if its DNS resolver is blocked.
+    try:
+        result = subprocess.run([sys.executable, "-I", str(PREFERENCE_NOTE_HELPER)], input=request, env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=remaining)
+    except subprocess.TimeoutExpired:
+        raise TimeoutError("GitLab preference verification deadline expired") from None
+    if time.monotonic() >= deadline:
+        raise TimeoutError("GitLab preference verification deadline expired")
+    if result.returncode == NOT_FOUND:
+        return None
+    if result.returncode or len(result.stdout) > NOTE_BYTES:
+        raise ReviewError("Could not read the GitLab preference note")
+    latest = json.loads(result.stdout)
+    if not isinstance(latest, dict):
+        raise ReviewError("Invalid GitLab preference note response")
+    return latest
 
 
 def verified_gitlab_note(project, number, note, *, deadline=None):
@@ -235,9 +239,7 @@ def verified_gitlab_note(project, number, note, *, deadline=None):
         response.raise_for_status()
         latest = response.json()
     else:
-        latest = asyncio.run(bounded_gitlab_note(url, token, deadline))
-        if time.monotonic() >= deadline:
-            raise TimeoutError("GitLab preference verification deadline expired")
+        latest = bounded_gitlab_note(url, token, deadline)
         if latest is None:
             return None
     if (visible_gitlab_note(latest, number) and latest.get("id") == note["databaseId"]
