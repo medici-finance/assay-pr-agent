@@ -33,7 +33,7 @@ from . import forge_status, inline
 from .discovery import COMMANDS, DROPPED_COMMANDS, context_comments, help_text
 from .engine import (MAX_FINDINGS, CursorFailure, fit_verification, merge_findings, pack, prompt_advisories, rank,
                      render_sections, review, token_counts, tokens, visible_advisories)
-from .source import (ReviewError, ci_refs, classify_absent, forge_change, local_change, open_change, post_comment,
+from .source import (ReviewError, ci_refs, classify_absent, commit, forge_change, local_change, open_change, post_comment,
                      valid_sha, withheld_identifiers)
 from . import visual
 
@@ -261,7 +261,7 @@ def with_context(files, checks, packed, estimated, dropped, limit, cap, names, r
     return packed, estimated, fates, text, baseline
 
 
-def run_pass(row, prompt, anchors, args, source, *, cap, timeout, originals=None, **options):
+def run_attempt(row, prompt, anchors, args, source, *, cap, timeout, originals=None, **options):
     """Run one pass and record billing data only for fresh provider calls."""
     before = engine.started
     if args.explain_dropped and originals is None:
@@ -275,20 +275,64 @@ def run_pass(row, prompt, anchors, args, source, *, cap, timeout, originals=None
                                 limit=cap, timeout=timeout, originals=originals, **options)
     except monthly_budget.Denied as err:
         row.update(state="monthly-budget-skipped", model_invocations=0, budget_reason=str(err))
-        return None, str(err)
+        return None, str(err), False
     except CursorFailure as err:
         row.update(state="failed", model_invocations=engine.started - before)
         if row["model_invocations"] and err.usage is not None:
             row["model_usage"] = err.usage
-        return None, str(err)
+        return None, str(err), err.interrupted
     except (ReviewError, OSError, ValueError, KeyError, TypeError, AttributeError,
             subprocess.TimeoutExpired, yaml.YAMLError) as err:
         row.update(state="failed", model_invocations=engine.started - before)
-        return None, str(err) if isinstance(err, ReviewError) else type(err).__name__
+        return None, str(err) if isinstance(err, ReviewError) else type(err).__name__, False
     row.update(state="cached" if cached else "called", model_invocations=engine.started - before)
     if not cached and answer.get("cursor_usage") is not None:
         row["model_usage"] = answer["cursor_usage"]
-    return answer, None
+    return answer, None, False
+
+
+def run_pass(row, prompt, anchors, args, source, *, cap, timeout, originals=None, retry_head=None, remaining=0, **options):
+    answer, error, interrupted = run_attempt(
+        row, prompt, anchors, args, source, cap=cap, timeout=timeout, originals=originals, **options)
+    if not (retry_head and interrupted and row["model_invocations"]):
+        return answer, error
+    cost = row["estimated_input_tokens"]
+    decision = retry_head() if cost <= remaining else "budget-unavailable"
+    row["retry"] = {"state": decision, "first_usage_reported": "model_usage" in row}
+    if decision != "admitted":
+        return answer, error
+
+    # The second attempt reserves its own prompt against any monthly allowance.
+    second = {"estimated_input_tokens": cost}
+    retried, retry_error, _ = run_attempt(second, prompt, anchors, args, source, cap=cap, timeout=timeout, **options)
+    row["retry"].update(state=second["state"], second_usage_reported="model_usage" in second)
+    if second["state"] == "monthly-budget-skipped":
+        # Nothing was reserved or called, so the pass keeps its first estimate and the timeout error.
+        row["budget_reason"] = second["budget_reason"]
+        return answer, error
+    answer, error = retried, retry_error
+    if second["model_invocations"]:
+        # A cache hit or a failure before the provider started reserved nothing for the retry.
+        row["estimated_input_tokens"] += cost
+    row["state"] = "called" if answer is not None else "failed"
+    row["model_invocations"] += second["model_invocations"]
+    usage = total_usage([row, second])
+    if usage is not None:
+        row["model_usage"] = usage
+    return answer, error
+
+
+def current_retry_head(args, head):
+    """Check the same source identity again before paying for an interrupted review."""
+    try:
+        if args.change:
+            _, change = open_change(args.change, args.expected_change_url, getattr(args, "forge_project", None))
+            current = change["headSha"]
+        else:
+            current = commit(args.repo, ci_refs()[1] if args.ci else (args.head or "HEAD"))
+    except (ReviewError, OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+        return "head-unavailable"
+    return "admitted" if current == head else "head-moved"
 
 
 def merged_fates(groups):
@@ -801,6 +845,8 @@ def parser():
                         "saved " + ", ".join(FINDINGS_SETTINGS.values()) + " setting for that tier)")
     p.add_argument("--tier", choices=list(TIERS), default="regular",
                    help="Review depth: mid and max add context beyond the patch at 2 and 10 times the token limit")
+    p.add_argument("--retry-interrupted", action="store_true",
+                   help="Permit one transient standalone retry when both regular attempts fit the original input budget")
     p.add_argument("--pre-existing-advisories", action="store_true",
                    help="Show bounded pre-existing scanner advisories with exact base/head evidence")
     p.add_argument("--estimate", action="store_true", help="Prepare the inputs and report cost estimate without calling the model")
@@ -1095,8 +1141,13 @@ def execute_review(args, verification_resources):
     for row, pass_prompt, locations, blocks in plans:
         depth = "max" if row["name"] == "deep" else first_tier
         pass_options = {"first_pass_keys": {engine.finding_key(issue) for issue in findings}} if depth == "max" else {}
+        if tier == "regular" and args.retry_interrupted and not args.request and args.expected_head is None:
+            pass_options.update(retry_head=lambda: current_retry_head(args, change.head),
+                                remaining=budget - report["estimated_input_tokens"])
+        old_size = row["estimated_input_tokens"]
         answer, error = run_pass(row, pass_prompt, locations, args, change.identity, cap=cap,
                                  timeout=TIMEOUTS[depth], **pass_options)
+        report["estimated_input_tokens"] += row["estimated_input_tokens"] - old_size
         if answer is None:
             last_error = error
             continue

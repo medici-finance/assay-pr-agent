@@ -102,6 +102,174 @@ class TierTests(unittest.TestCase):
             code = cli.main()
         return code, json.loads(out.getvalue())
 
+    def test_regular_transient_retry_charges_both_attempts_and_caches_success(self):
+        invoke = subprocess.run
+        attempts = []
+
+        def provider(argv, **options):
+            if argv[0] != str(self.bin / "cursor-agent"):
+                return invoke(argv, **options)
+            attempts.append(options["input"])
+            if len(attempts) == 1:
+                raise subprocess.TimeoutExpired(argv, options["timeout"],
+                                                output=b'{"usage": {"input_tokens": 10}}')
+            result = dict(type="result", subtype="success", is_error=False, result=answer(),
+                          usage=dict(input_tokens=15, output_tokens=2))
+            return subprocess.CompletedProcess(argv, 0, json.dumps(result).encode(), b"")
+
+        with patch.object(engine.subprocess, "run", side_effect=provider):
+            code, report = self.check("--retry-interrupted", "--max-input-tokens", "6000")
+            repeated_code, repeated = self.check("--retry-interrupted", "--max-input-tokens", "6000")
+        self.assertEqual((code, repeated_code), (0, 0), (report["state"], report.get("error")))
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[0], attempts[1])
+        self.assertEqual(report["passes"][0]["retry"], {
+            "state": "called", "first_usage_reported": True, "second_usage_reported": True,
+        })
+        self.assertEqual(report["estimated_input_tokens"], 2 * repeated["estimated_input_tokens"])
+        self.assertLessEqual(report["estimated_input_tokens"], report["max_input_tokens"])
+        self.assertEqual(report["model_invocations"], 2)
+        self.assertEqual(report["model_usage"], {"input_tokens": 25, "output_tokens": 2})
+        self.assertEqual(repeated["model_invocations"], 0)
+        self.assertTrue(repeated["cache_hit"])
+
+    def test_retry_refuses_default_off_malformed_answers_and_unaffordable_attempts(self):
+        invoke = subprocess.run
+        estimate = self.check("--estimate", "--max-input-tokens", "6000")[1]["estimated_input_tokens"]
+        for options, stdout, want in (
+                ([], None, None),
+                (["--retry-interrupted"], b"invalid output", None),
+                (["--retry-interrupted", "--max-input-tokens", str(estimate + 20)], None, "budget-unavailable")):
+            calls = []
+
+            def provider(argv, **kw):
+                if argv[0] != str(self.bin / "cursor-agent"):
+                    return invoke(argv, **kw)
+                calls.append(argv)
+                if stdout is None:
+                    raise subprocess.TimeoutExpired(argv, kw["timeout"], output=b"[" * 2000)
+                return subprocess.CompletedProcess(argv, 0, stdout, b"")
+
+            with self.subTest(options=options, stdout=stdout), patch.object(engine.subprocess, "run", side_effect=provider):
+                code, report = self.check(*options)
+                self.assertEqual(code, 2)
+                self.assertEqual(report["state"], "model-unavailable")
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(report["passes"][0].get("retry", {}).get("state"), want)
+
+    def test_retry_ignores_an_old_errno_and_still_reports_large_malformed_usage(self):
+        invoke = subprocess.run
+        calls = []
+        usage = {"input_tokens": 400, "output_tokens": 9}
+        large = json.dumps(dict(type="result", subtype="success", is_error=False,
+                                result="invalid " * 40000, usage=usage)).encode()
+        for code, stdout, stderr, want in (
+                (1, b"", b"network ECONNRESET\nnetwork connection failure ENOTFOUND\n", None),
+                (0, large, b"", usage)):
+            def provider(argv, **options):
+                if argv[0] != str(self.bin / "cursor-agent"):
+                    return invoke(argv, **options)
+                calls.append(argv)
+                return subprocess.CompletedProcess(argv, code, stdout, stderr)
+
+            with self.subTest(code=code), patch.object(engine.subprocess, "run", side_effect=provider):
+                status, report = self.check("--retry-interrupted", "--max-input-tokens", "6000")
+                self.assertEqual((status, report["model_usage"]), (2, want))
+                self.assertNotIn("retry", report["passes"][0])
+        self.assertEqual(len(calls), 2)
+
+    def test_moved_forge_head_prevents_second_inference(self):
+        invoke = subprocess.run
+        calls = []
+
+        def provider(argv, **kw):
+            if argv[0] != str(self.bin / "cursor-agent"):
+                return invoke(argv, **kw)
+            calls.append(argv)
+            raise subprocess.TimeoutExpired(argv, kw["timeout"])
+
+        local = source.local_change(self.root, "main", "HEAD")
+        project = project_from(dict(provider="github", url="https://github.com/acme/app", checkout=str(self.root), requester_ids=[7]))
+        args = cli.parser().parse_args(["--repo", str(self.root), "--change", "acme/app#3", "--retry-interrupted",
+                                        "--cache-dir", str(self.root.parent / "cache"), "--max-input-tokens", "6000"])
+        args.forge_project = project
+        args.expected_change_url = project.change_url(3)
+        with patch.object(cli, "forge_change", return_value=local), \
+             patch.object(cli, "open_change", return_value=([3], {"headSha": "a" * 40})) as recheck,              patch.object(engine.subprocess, "run", side_effect=provider):
+            report, code = cli.execute(args)
+        self.assertEqual((code, report["state"], len(calls)), (2, "model-unavailable", 1))
+        self.assertEqual(report["passes"][0]["retry"]["state"], "head-moved")
+        recheck.assert_called_once_with("acme/app#3", project.change_url(3), project)
+
+    def test_retry_without_a_fresh_second_call_keeps_the_first_estimate(self):
+        estimate = self.check("--estimate", "--max-input-tokens", "6000")[1]["estimated_input_tokens"]
+        for second, want in (((dict(findings=[], dropped=[]), True), "cached"),
+                             (source.ReviewError("prepared call failed"), "failed")):
+            attempts = []
+
+            def fake(*args, **kwargs):
+                attempts.append(args)
+                if len(attempts) == 1:
+                    engine.started += 1
+                    raise engine.CursorFailure("provider timed out", interrupted=True)
+                if isinstance(second, Exception):
+                    raise second
+                return second
+
+            with self.subTest(want=want), patch.object(cli, "review", side_effect=fake):
+                _, report = self.check("--retry-interrupted", "--max-input-tokens", "6000")
+                row = report["passes"][0]
+                self.assertEqual(len(attempts), 2)
+                self.assertEqual(row["retry"]["state"], want)
+                self.assertEqual(row["model_invocations"], 1)
+                self.assertEqual(row["estimated_input_tokens"], estimate)
+                self.assertEqual(report["estimated_input_tokens"], estimate)
+
+    def test_retry_reserves_its_own_attempt_against_the_monthly_allowance(self):
+        invoke = subprocess.run
+        project = project_from(dict(provider="github", url="https://github.com/acme/app", checkout=str(self.root), requester_ids=[7]))
+        local = source.local_change(self.root, "main", "HEAD")
+
+        def forge_args(state, *options):
+            args = cli.parser().parse_args(["--repo", str(self.root), "--change", "acme/app#3", "--retry-interrupted",
+                                            "--cache-dir", str(state / "cache"), "--max-input-tokens", "6000", *options])
+            args.forge_project = project
+            args.expected_change_url = project.change_url(3)
+            args.forge_state = state
+            return args
+
+        with patch.object(cli, "forge_change", return_value=local):
+            estimate = cli.execute(forge_args(self.root.parent, "--estimate"))[0]["estimated_input_tokens"]
+        for allowance, want, calls_made in ((estimate, "monthly-budget-skipped", 1), (2 * estimate, "called", 2)):
+            calls = []
+            state = Path(tempfile.mkdtemp(dir=self.root.parent))
+
+            def provider(argv, **kw):
+                if argv[0] != str(self.bin / "cursor-agent"):
+                    return invoke(argv, **kw)
+                calls.append(argv)
+                if len(calls) == 1:
+                    raise subprocess.TimeoutExpired(argv, kw["timeout"])
+                result = dict(type="result", subtype="success", is_error=False, result=answer(),
+                              usage=dict(input_tokens=15, output_tokens=2))
+                return subprocess.CompletedProcess(argv, 0, json.dumps(result).encode(), b"")
+
+            args = forge_args(state)
+            with self.subTest(allowance=allowance), \
+                 patch.dict(os.environ, {"REVIEW_MONTHLY_INPUT_TOKENS": str(allowance)}), \
+                 patch.object(cli, "forge_change", return_value=local), \
+                 patch.object(cli, "open_change", return_value=([3], {"headSha": local.head})), \
+                 patch.object(engine.subprocess, "run", side_effect=provider):
+                report, code = cli.execute(args)
+                self.assertEqual(report["passes"][0]["retry"]["state"], want)
+                self.assertEqual(len(calls), calls_made)
+                self.assertEqual(report["estimated_input_tokens"], calls_made * estimate)
+                if calls_made == 1:
+                    self.assertEqual(report["passes"][0]["state"], "failed")
+                    self.assertIn("budget_reason", report["passes"][0])
+                    self.assertNotIn("allowance", report["error"].lower())
+                self.assertEqual(code, 2 if calls_made == 1 else 0, report.get("error"))
+
     def test_monthly_allowance_skips_fresh_inference_but_allows_a_cached_pass(self):
         project = project_from(dict(provider="github", url="https://github.com/acme/app", checkout=str(self.root), requester_ids=[7]))
         state = self.root.parent / "state"
