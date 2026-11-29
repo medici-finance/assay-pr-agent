@@ -133,6 +133,7 @@ def probe_pod(runtime, timeout, labels=None, run=None):
     container = next((c for c in spec["containers"] if c.get("name") == role), spec["containers"][0])
     fields = ["securityContext", "imagePullSecrets", "nodeSelector", "tolerations", "priorityClassName",
               "runtimeClassName"]
+    labels_copied = labels is None
     if labels is None:
         fields += ["serviceAccountName", "affinity", "dnsPolicy", "dnsConfig"]
         labels = copy.deepcopy(template.get("metadata", {}).get("labels", {}))
@@ -140,14 +141,20 @@ def probe_pod(runtime, timeout, labels=None, run=None):
         if "sidecar.istio.io/inject" in labels:
             labels["sidecar.istio.io/inject"] = "false"
     pod_spec = {key: copy.deepcopy(spec[key]) for key in fields if key in spec}
-    if "affinity" not in fields and "nodeAffinity" in spec.get("affinity", {}):
+    if "affinity" not in fields and "nodeAffinity" in (spec.get("affinity") or {}):
         # The control pod stays in the runtime's node pool, where its image is known to run.
         pod_spec["affinity"] = {"nodeAffinity": copy.deepcopy(spec["affinity"]["nodeAffinity"])}
     # The probe carries the runtime's labels, so a one-per-node anti-affinity rule would keep it
     # off the running runtime's node, and possibly off every node.
     # Required co-location with another pod could also never be met while workloads are at zero.
-    pod_spec.get("affinity", {}).pop("podAntiAffinity", None)
-    pod_spec.get("affinity", {}).pop("podAffinity", None)
+    if pod_spec.get("affinity"):
+        pod_spec["affinity"].pop("podAntiAffinity", None)
+        pod_spec["affinity"].pop("podAffinity", None)
+    else:
+        pod_spec.pop("affinity", None)
+    if labels_copied and "serviceAccountName" not in pod_spec and spec.get("serviceAccount"):
+        # The deprecated field names the same account.
+        pod_spec["serviceAccountName"] = spec["serviceAccount"]
     lifetime = math.ceil(timeout) + 30
     probe = {"name": "probe", "image": container["image"],
              "command": [PYTHON, "-c", f"import time; time.sleep({lifetime})"],
@@ -351,6 +358,14 @@ def reconcile(stream, timeout=PROBE_TIMEOUT):
         return found[0] if found else None
 
     reviewer, shepherd = runtime(REVIEWER), runtime(SHEPHERD)
+    for doc in filter(None, (reviewer, shepherd)):
+        template = doc["spec"]["template"]
+        # A probe on the pod network says nothing about a pod on the host network or an extra
+        # interface that NetworkPolicy does not police.
+        if template["spec"].get("hostNetwork") or "k8s.v1.cni.cncf.io/networks" in (
+                (template.get("metadata") or {}).get("annotations") or {}):
+            raise ValueError(f"{doc['metadata']['name']} uses the host network or a secondary network,"
+                             " which the isolation probe cannot vouch for")
     if workloads and reviewer is None:
         raise ValueError(f"Expected one namespaced {REVIEWER} Deployment or Rollout for the isolation probe")
     if reviewer and shepherd and shepherd["metadata"]["namespace"] != reviewer["metadata"]["namespace"]:
@@ -358,7 +373,9 @@ def reconcile(stream, timeout=PROBE_TIMEOUT):
     # Each isolated runtime is probed under its own labels; the shepherd only when it is enabled,
     # by its replica count or by an autoscaler that could start it.
     def paused(doc):
-        return doc["metadata"].get("annotations", {}).get("autoscaling.keda.sh/paused-replicas") == "0"
+        # KEDA honours paused-replicas on a ScaledObject; a ScaledJob pauses differently, so it waits.
+        return doc["kind"] == "ScaledObject" and (doc["metadata"].get("annotations") or {}).get(
+            "autoscaling.keda.sh/paused-replicas") == "0"
 
     scaled = {doc.get("spec", {}).get("scaleTargetRef", {}).get("name") for doc in workloads
               if group(doc) == "keda.sh"}

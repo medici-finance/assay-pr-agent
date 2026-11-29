@@ -229,7 +229,13 @@ current spec, except that workloads the overlay sets to zero replicas, and
 KEDA scalers it pauses at zero, are applied before the probe. A workload that
 a KEDA scaler targets is never applied before the probe, even at zero
 replicas; only the scaler's pause is, and KEDA then scales the workload down.
-HorizontalPodAutoscalers are applied only after the probe. The message names the runtime and quotes the last real
+HorizontalPodAutoscalers, and KEDA `ScaledJob`s even when paused, are
+applied only after the probe. The helper reads scalers only from the
+rendered overlay. A ScaledObject you removed from the overlay stays live in
+the cluster (the helper never deletes), and its target is then treated as
+unscaled. Delete such a scaler before reconciling. The helper refuses a
+runtime that uses `hostNetwork` or a Multus secondary network, which the
+probe cannot vouch for. The message names the runtime and quotes the last real
 observation. If the control pod could not reach the API server, check that
 no cluster-wide policy blocks it. A reachable API server usually means the CNI does not enforce
 NetworkPolicy, or that the cluster's Service range or the API server's

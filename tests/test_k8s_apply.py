@@ -254,6 +254,42 @@ class ManualInstallTests(TestCase):
         self.assertNotIn("annotations", shepherd["spec"]["template"]["metadata"])
         self.assertEqual(cluster["objects"]["ScaledObject", "shepherd"], scaler)
 
+    def test_a_paused_scaled_job_waits_for_the_probe(self):
+        job = {"apiVersion": "keda.sh/v1alpha1", "kind": "ScaledJob",
+               "metadata": {"name": "batch", "namespace": "pr-agent-isolated",
+                            "annotations": {"autoscaling.keda.sh/paused-replicas": "0"}}, "spec": {}}
+        cluster = self.cluster(reach={"pr-agent-reviewer": True})
+        with self.assertRaises(RuntimeError):
+            self.install(cluster, self.rendered_objects() + [job], clock=count(0, 1).__next__, timeout=20)
+        self.assertNotIn(("ScaledJob", "batch"), cluster["objects"])
+
+    def test_host_or_secondary_network_runtimes_are_refused_before_writing(self):
+        for change in ({"hostNetwork": True}, "annotation"):
+            objects = self.rendered_objects()
+            for doc in objects:
+                if (doc["kind"], doc["metadata"]["name"]) == ("Deployment", "pr-agent-reviewer"):
+                    template = doc["spec"]["template"]
+                    if change == "annotation":
+                        template["metadata"]["annotations"] = {"k8s.v1.cni.cncf.io/networks": "macvlan"}
+                    else:
+                        template["spec"].update(change)
+            with self.subTest(change=change), patch.object(installer.subprocess, "run") as kubectl, \
+                    self.assertRaisesRegex(ValueError, "host network or a secondary network"):
+                installer.reconcile(yaml.safe_dump_all(objects))
+            kubectl.assert_not_called()
+
+    def test_probe_tolerates_null_affinity_and_the_deprecated_account_field(self):
+        reviewer = next(doc for doc in self.rendered_objects()
+                        if (doc["kind"], doc["metadata"]["name"]) == ("Deployment", "pr-agent-reviewer"))
+        spec = reviewer["spec"]["template"]["spec"]
+        spec["affinity"] = None
+        spec["serviceAccount"] = spec.pop("serviceAccountName")
+        pod = installer.probe_pod(reviewer, 60)
+        self.assertEqual(pod["spec"]["serviceAccountName"], "pr-agent-reviewer")
+        self.assertNotIn("affinity", pod["spec"])
+        control = installer.probe_pod(reviewer, 60, {"app.kubernetes.io/name": "pr-agent-isolation-control"})
+        self.assertNotIn("serviceAccountName", control["spec"])
+
     def test_horizontal_pod_autoscalers_wait_for_the_probe(self):
         hpa = {"apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler",
                "metadata": {"name": "pr-agent-reviewer", "namespace": "pr-agent-isolated"},
