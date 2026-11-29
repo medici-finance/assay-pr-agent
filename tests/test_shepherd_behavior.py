@@ -52,6 +52,18 @@ class ShepherdBehaviorTests(unittest.TestCase):
         self.assertEqual(behavior.gitlab_suites(full, summary)[0]["build_ids"], [21])
         self.assertEqual(behavior.gitlab_suites(full, {"test_suites": summary["test_suites"] * 2}), [])
         self.assertEqual(behavior.gitlab_suites(full, {"test_suites": [dict(counts, total_count=2)]}), [])
+        truncated = dict(counts, name="truncated", total_count=2, test_cases=[{"status": "success"}])
+        owned = dict(counts, name="truncated", total_count=2, build_ids=[21], suite_error=None)
+        self.assertEqual(behavior.gitlab_suites({"test_suites": [*full["test_suites"], truncated]},
+                                                {"test_suites": [*summary["test_suites"], owned]}), [])
+
+    def test_gitlab_stage_and_job_names_do_not_alias_another_producer(self):
+        selectors = {"integration tests/api/regression": ["loader", "same"]}
+        self.assertEqual(behavior.settings(selectors, False, set()), selectors)
+        job = dict(stage="integration tests/api", name="regression", id=21, pipeline={"id": 9},
+                   commit={"id": self.candidate}, allow_failure=False, status="success")
+        suite = dict(build_ids=[21], test_cases=[dict(classname=f"{self.base}:loader", name="same", status="success")])
+        self.assertEqual(behavior.gitlab_checks([job], [suite], 9, self.candidate, self.base, selectors), ())
 
     def test_operator_must_explicitly_approve_a_required_github_producer(self):
         with self.assertRaisesRegex(ValueError, "required checks"):

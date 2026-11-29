@@ -231,22 +231,6 @@ class Forge:
             if failures:
                 evidence.append(TEST_REPORT + ", ".join(failures)[:1600])
             pending = False
-        behavior = ()
-        if self.targeted and pipeline.get("sha") == head:
-            try:
-                if pipeline.get("status") == "success":
-                    pipeline_id = int(pipeline["id"])
-                    jobs = self.get(f"/pipelines/{pipeline_id}/jobs?per_page=100")
-                    if len(jobs) < 100:
-                        report = self.get(f"/pipelines/{pipeline_id}/test_report")
-                if report:
-                    pipeline_id = int(pipeline["id"])
-                    summary = self.get(f"/pipelines/{pipeline_id}/test_report_summary")
-                    suites = shepherd_behavior.gitlab_suites(report, summary)
-                    behavior = shepherd_behavior.gitlab_checks(jobs, suites, pipeline_id, head, target["commit"]["id"],
-                                                               self.targeted)
-            except (Handoff, httpx.HTTPError, ValueError, KeyError, TypeError):
-                pass  # An optional targeted result cannot become evidence by default.
         # detailed_merge_status names only the first failing check, so a failed pipeline or an
         # open discussion hides a requested change. Read each reviewer's state as well.
         reviewers = self.get(path + "/reviewers?per_page=100")
@@ -264,6 +248,23 @@ class Forge:
                         evidence.append(json.dumps({"discussion": discussion["id"], "note": note["id"],
                                                     "path": pos.get("new_path"), "line": pos.get("new_line"),
                                                     "body": note["body"][:1200]}, sort_keys=True))
+        behavior = ()
+        if self.targeted and pipeline.get("sha") == head:
+            try:
+                if pipeline.get("status") == "success":
+                    pipeline_id = int(pipeline["id"])
+                    jobs = self.get(f"/pipelines/{pipeline_id}/jobs?per_page=100")
+                    if (isinstance(jobs, list) and len(jobs) < 100
+                            and any(shepherd_behavior.gitlab_candidates(jobs, pipeline_id, head, self.targeted))):
+                        report = self.get(f"/pipelines/{pipeline_id}/test_report")
+                if report and any(shepherd_behavior.gitlab_candidates(jobs, int(pipeline["id"]), head, self.targeted)):
+                    pipeline_id = int(pipeline["id"])
+                    summary = self.get(f"/pipelines/{pipeline_id}/test_report_summary")
+                    suites = shepherd_behavior.gitlab_suites(report, summary)
+                    behavior = shepherd_behavior.gitlab_checks(jobs, suites, pipeline_id, head, target["commit"]["id"],
+                                                               self.targeted)
+            except (Handoff, httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
+                pass  # An optional targeted result cannot become evidence by default.
         return Snapshot(head, target["commit"]["id"], mr["source_branch"], mr["target_branch"],
                         pending, tuple(sorted(evidence)), human, tuple(sorted(ci_keys)), behavior)
 

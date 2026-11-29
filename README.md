@@ -189,7 +189,7 @@ Progress and terminal reasons survive in JSON files beside the private queue. A 
 An operator can set `SHEPHERD_TARGETED_CHECKS` on the project worker to a JSON object of trusted CI producers and exact regression selectors. Use a producer whose CI definition and result metadata the changed branch cannot control.
 
 - On GitHub, map a required `app-ID/check name` to a selector. The exact-head check must carry the same selector in its external ID as `assay-regression/v1/<tested-target-sha>/<selector>`.
-- On GitLab, map an exact `stage/job name` to a JSON pair `[classname, test name]`. Publish the case with `<tested-target-sha>:<classname>` as its JUnit class. The report and report summary must agree on a uniquely named, complete suite from a single exact-head job.
+- On GitLab, map an exact `stage/job name` to a JSON pair `[classname, test name]`. Publish the case with `<tested-target-sha>:<classname>` as its JUnit class. Use a stage name without a slash. The report and report summary must agree on a uniquely named, complete suite from a single exact-head job. The worker skips targeted comparison when the job inventory reaches its page limit.
 
 A repair receipt reports behavioral evidence only when the same check fails on the parent and passes on that candidate against the same target. A general green suite, skipped test, different selector, moved target or missing result leaves behavior unproven. The worker reads existing CI results without scheduling jobs or spending model tokens on this check.
 

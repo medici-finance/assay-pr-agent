@@ -12,7 +12,8 @@ def settings(rows, github, required):
     if not isinstance(rows, dict) or len(rows) > 8:
         raise ValueError(f"{CONFIG} must map up to eight trusted producers to exact check selectors")
     for producer, selector in rows.items():
-        if not isinstance(producer, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]+/.{1,120}", producer) or not producer.isprintable():
+        shape = r"[1-9][0-9]*/.{1,120}" if github else r"[^/]{1,120}/.{1,120}"
+        if not isinstance(producer, str) or not re.fullmatch(shape, producer) or not producer.isprintable():
             raise ValueError(f"{CONFIG} has an invalid producer")
         parts = [selector] if github else selector
         if (not isinstance(parts, list) or len(parts) != (1 if github else 2)
@@ -36,14 +37,22 @@ def github_checks(runs, head, base, selectors):
     return tuple(sorted(observed))
 
 
+def gitlab_candidates(jobs, pipeline, head, selectors):
+    for job in jobs:
+        stage, name = job.get("stage"), job.get("name")
+        if not isinstance(stage, str) or "/" in stage or not isinstance(name, str):
+            continue  # A stage cannot contain the separator used in configured producer keys.
+        producer = f"{stage}/{name}"
+        selector = selectors.get(producer)
+        if (selector and (job.get("commit") or {}).get("id") == head
+                and (job.get("pipeline") or {}).get("id") == pipeline and job.get("allow_failure") is False
+                and job.get("status") in ("success", "failed")):
+            yield job, producer, selector
+
+
 def gitlab_checks(jobs, suites, pipeline, head, base, selectors):
     observed = []
-    for job in jobs:
-        producer = f'{job.get("stage")}/{job.get("name")}'
-        selector = selectors.get(producer)
-        if (not selector or (job.get("commit") or {}).get("id") != head
-                or (job.get("pipeline") or {}).get("id") != pipeline or job.get("allow_failure") is not False):
-            continue
+    for job, producer, selector in gitlab_candidates(jobs, pipeline, head, selectors):
         cases = [case.get("status") for suite in suites if suite.get("build_ids") == [job["id"]]
                  for case in suite.get("test_cases", [])
                  if case.get("classname") == f"{base}:{selector[0]}" and case.get("name") == selector[1]]
@@ -71,14 +80,16 @@ def gitlab_suites(full, summary):
         if name in seen:
             repeated.add(name)
         seen.add(name)
+    if repeated or seen != counts.keys():
+        return []
     result = []
     for suite in details:
         name = suite["name"]
         owned = counts.get(name)
-        if (not owned or name in repeated or owned.get("suite_error")
+        if (not owned or owned.get("suite_error") or not isinstance(owned.get("build_ids"), list)
                 or len(suite["test_cases"]) != suite["total_count"]
                 or not all(suite[key] == owned[key] for key in fields)):
-            continue
+            return []  # A hidden case could make a visible result ambiguous.
         result.append(dict(suite, build_ids=owned.get("build_ids")))
     return result
 
