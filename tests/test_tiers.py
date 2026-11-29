@@ -211,11 +211,16 @@ class TierTests(unittest.TestCase):
         self.assertEqual((code, report["state"], report["delivered"]), (2, "degraded", "mid"))
         self.assertEqual(report["verification"], {"state": "filtered", "before": 2, "after": 2})
         self.assertEqual([row["verification_status"] for row in report["findings"]], ["confirmed", "unverified"])
+        self.assertIsNone(report["findings"][0]["verification_summary"])
         with patch.object(cli, "post_comment") as post:
             cli.publish("org/repo#1", self.head, report)
         comment = post.call_args.args[3]
         self.assertIn("Some retained findings are unverified.", comment)
         self.assertIn("Verification details unavailable for ` Real ` at ` src/app.py `:42.", comment)
+        report["findings"][0].pop("verification_summary")
+        with patch.object(cli, "post_comment") as post:
+            cli.publish("org/repo#1", self.head, report)
+        self.assertNotIn("Verification details", post.call_args.args[3])
 
     def test_max_estimates_each_prompt_with_the_selected_model(self):
         model = "gpt-4-turbo"

@@ -579,7 +579,7 @@ def publish(address, head, report, *, project=None, state=None):
     header, body = body, []
     findings = [finding_line(issue) for issue in report["findings"]]
     verification = [verification_line(issue) for issue in report["findings"]
-                    if issue.get("verification_status") == "confirmed"]
+                    if "verification_summary" in issue]
     # Keep the counts even when the comment needs to shorten its evidence.
     dropped_counts = Counter(item["reason"] for item in report.get("dropped", []))
     for reason, count in sorted(dropped_counts.items()):
@@ -1092,6 +1092,10 @@ def execute_review(args, verification_resources):
                                   cap=before, timeout=120, originals=findings)
             if verdict is not None:
                 findings = verdict["findings"]
+                # Older prepared publications lack this field and keep their original rendered key.
+                for finding in findings:
+                    if finding.get("verification_status") == "confirmed":
+                        finding.setdefault("verification_summary", None)
                 report["verification"] = {"state": "filtered", "before": before, "after": len(findings)}
         if report["verification"]["state"] == "unavailable":
             findings = [dict(finding, verification_status="unverified") for finding in findings]

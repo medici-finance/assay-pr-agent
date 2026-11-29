@@ -378,7 +378,7 @@ Each tier's findings cap is a setting: `REVIEW_MAX_FINDINGS` for regular, `REVIE
 
 The first prompt of a mid or max review can use up to 1.75 times the configured limit. Max planning reserves half the configured limit for verification. Verification can use all remaining tier tokens once the review prompts are sized. The first call may run for 240 seconds, the deep pass for 480 and verification for 120. Every provider reads its prompt on standard input. The JSON includes `tier`, `delivered`, `base_input_tokens`, `passes`, `context` and `verification`. The `max_input_tokens` field is the tier’s whole budget. Any allowed requester can use any tier.
 
-For a confirmed finding, the verifier can supply a short triggering condition and observable consequence. The reviewer checks the supporting quote against the cited head line before including the `verification_summary` in JSON. The posted comment shows that explanation with its line reference when it fits. A confirmed finding can retain its status when the explanation is unavailable, including when an older saved review has no explanation.
+For a confirmed finding, the verifier can supply a short triggering condition and observable consequence. The reviewer checks the supporting quote against the cited head line before including the `verification_summary` in JSON. The posted comment shows that explanation with its line reference when it fits. A new confirmed finding whose explanation is unavailable keeps its status and reports `verification_summary` as `null`.
 
 ### Static analysis
 
