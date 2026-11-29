@@ -146,7 +146,8 @@ def apply(db, plan):
             continue
         prior, current = json.loads(recorded[identity]), json.loads(raw)
         if (isinstance(prior, dict) and isinstance(current, dict) and current.get("unique")
-                and not prior.get("unique") and prior.get("source") == current["source"]):
+                and not prior.get("unique")
+                and (not prior.get("source") or prior["source"] == current["source"])):
             db.execute("""UPDATE findings SET cited=?
                 WHERE project=? AND number=? AND head=? AND path=? AND start=? AND "end"=? AND digest=?""",
                 (raw, project, number, head, *identity))

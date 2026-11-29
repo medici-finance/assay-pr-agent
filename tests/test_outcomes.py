@@ -145,6 +145,14 @@ class OutcomeTests(unittest.TestCase):
         self.assertEqual(self.record("a", [issue], shown), {"open": 1, "repeated": 0})
         self.assertEqual(self.record("b", [issue], shown), {"open": 1, "repeated": 1})
 
+    def test_a_complete_same_head_review_can_fill_an_unshown_line(self):
+        issue = finding("a.py", 1, end=3)
+        first = {"a.py": {1: "start()", 3: "end()"}}
+        shown = anchors({"a.py": ["start()", "middle()", "end()"]})
+        self.record("a", [issue], first, complete=set())
+        self.record("a", [issue], shown)
+        self.assertEqual(self.record("b", [issue], shown), {"open": 1, "repeated": 1})
+
     def test_missing_context_does_not_bridge_conflicting_context_across_heads(self):
         self.record("a", [finding("a.py", 2)], anchors({"a.py": ["before()", "suspect()", "old()"]}))
         self.record("b", [finding("a.py", 2)], anchors({"a.py": ["before()", "suspect()"]}))
@@ -236,6 +244,20 @@ class OutcomeTests(unittest.TestCase):
         self.assertEqual(posted["outcomes"], {"open": 1, "repeated": 0})
         self.assertEqual(rerun["outcomes"], posted["outcomes"])
         self.assertNotIn("_outcome_plan", posted)
+
+    def test_a_transient_preview_error_does_not_discard_a_prepared_plan(self):
+        head = "a" * 40
+        tracked, plan = outcomes.prepare(self.tmp, CHANGE_URL, head, [finding("a.py", 1)],
+                                         anchors({"a.py": ["suspect()"]}), {"a.py"})
+        report = {"provider": "cursor", "source": CHANGE_URL, "state": "reviewed", "head": head,
+                  "cursor_invocations": 1, "cursor_usage": None, "outcomes": tracked, "_outcome_plan": plan}
+        args = cli.parser().parse_args(["--change", "org/repo#7", "--post"])
+        with patch.object(cli, "execute", return_value=(report, 0)), \
+             patch.object(outcomes, "preview", side_effect=sqlite3.OperationalError("database is locked")), \
+             patch.object(cli.receipt, "build", return_value={}), patch.object(cli, "publish"):
+            posted, code = cli.run_request(args)
+        self.assertEqual(code, 0)
+        self.assertEqual(posted["outcomes"], {"open": 1, "repeated": 0})
 
     def test_outcome_counts_do_not_change_the_publication_identity(self):
         head = "b" * 40
