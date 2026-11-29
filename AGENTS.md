@@ -84,14 +84,16 @@ Step back again after every further five revisions. The runs of the procedure ab
 
 ## When a pull request is ready to merge
 
-A pull request is ready when the procedure above found nothing new that is real and the deployed reviewer's latest review of its current head is back. The severity on each of that review's findings decides what happens next:
+A pull request is ready when the procedure above found nothing new that is real and the deployed reviewer's latest review of its current head is back. The one exception is a push that only fixes low findings, as described below: the review of the head before that push still counts.
+
+Until a pull request has had three revisions, counted as in the section above, it is ready only when that review has no findings. Fix every finding, whatever its severity, and ask for a new review. Once it has had three revisions, the severity on each of that review's findings decides what happens next:
 
 - **Critical or high:** not ready. Fix the finding, push and ask for a new review.
 - **Medium that weakens security**, such as a permission bypass, data published where it should not be, or a finding the reviewer can be made to suppress: not ready, as for high.
 - **Any other medium:** ready. Merge it, then open one follow-up pull request, titled `Follow-ups from #N`, that fixes the remaining medium findings, each with a test that fails without the fix. Branch it from `main` after the merge, run the procedure above on it, and list each finding with a link to the review that raised it.
-- **Low:** fix it before merging if the fix is a few lines, with no new deployed review needed for that fix. Otherwise list it in the follow-up pull request.
+- **Low:** fix it before merging if the fix is a few lines, with a test, and push only that fix. No new deployed review is needed for that push. Otherwise leave it for the follow-up pull request.
 
-Every remaining finding is fixed in the follow-up pull request or named there as not real, with the reason. None is dropped. A follow-up pull request is a new change: count its revisions from zero.
+Whenever a finding of any severity is left unfixed at merge, open the follow-up pull request, even if every finding left is low. Every remaining finding is fixed there or named there as not real, with the reason. None is dropped. A follow-up pull request is a new change: count its revisions from zero.
 
 ## Do not
 
