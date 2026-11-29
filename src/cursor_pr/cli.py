@@ -19,7 +19,7 @@ from unidiff.errors import UnidiffParseError
 import yaml
 
 from . import (context, drift, engine, history, monthly_budget, outcomes, providers, receipt, requester_access, sarif,
-               scanners, setting_references, severity)
+               scanners, setting_references, severity, usage)
 from .scanners import fence
 from .login import auth_mode, login_directory
 from .setup import (locked, apply_saved_setup, load_provider_key, max_findings, max_input_tokens, state_dir,
@@ -293,6 +293,11 @@ def run_attempt(row, prompt, anchors, args, source, *, cap, timeout, originals=N
     return answer, None, False
 
 
+def attempt_record(row):
+    totals = receipt.usage_totals(row.get("model_usage"))
+    return {"model_invocations": row["model_invocations"], "usage_complete": {"input", "output"} <= totals.keys()}
+
+
 def run_pass(row, prompt, anchors, args, source, *, cap, timeout, originals=None, retry_head=None, remaining=0, **options):
     answer, error, interrupted = run_attempt(
         row, prompt, anchors, args, source, cap=cap, timeout=timeout, originals=originals, **options)
@@ -301,13 +306,16 @@ def run_pass(row, prompt, anchors, args, source, *, cap, timeout, originals=None
     cost = row["estimated_input_tokens"]
     decision = retry_head() if cost <= remaining else "budget-unavailable"
     row["retry"] = {"state": decision, "first_usage_reported": "model_usage" in row}
+    # Per provider attempt: whether it called the provider and reported both input and output.
+    attempts = [attempt_record(row)]
     if decision != "admitted":
         return answer, error
 
     # The second attempt reserves its own prompt against any monthly allowance.
     second = {"estimated_input_tokens": cost}
     retried, retry_error, _ = run_attempt(second, prompt, anchors, args, source, cap=cap, timeout=timeout, **options)
-    row["retry"].update(state=second["state"], second_usage_reported="model_usage" in second)
+    row["retry"].update(state=second["state"], second_usage_reported="model_usage" in second,
+                        attempts=[*attempts, attempt_record(second)])
     if second["state"] == "monthly-budget-skipped":
         # Nothing was reserved or called, so the pass keeps its first estimate and the timeout error.
         row["budget_reason"] = second["budget_reason"]
@@ -769,7 +777,7 @@ def open_queue(args):
     return closing(sqlite3.connect(args.queue.resolve().as_uri() + "?mode=rw", uri=True))
 
 
-def claim_head(args, head):
+def claim_head(args, head, provider=None):
     # The row of the request under review takes the head before any other work. A repeat of the
     # request finds the head of its interrupted start there and is refused at another. Read and
     # written in one transaction on the row the poller reads, so the two cannot disagree.
@@ -784,6 +792,15 @@ def claim_head(args, head):
                 raise ReviewError(f"Change is at {head}, not at {row[0]}, the head of its interrupted start")
             db.execute("UPDATE requests SET head=? WHERE project=? AND number=? AND comment=?",
                        (head, *request_row(args)))
+            if provider is not None and row[1] is None:
+                # A fresh execution is admitted with the head it claims. A prepared replay keeps its own
+                # and never consults the provider setting.
+                try:
+                    name = provider()
+                except ValueError:
+                    name = None  # The review reports the setting itself; the claim stands without usage.
+                if name is not None and (attempt := usage.start(db, request_row(args), name)) is not None:
+                    args.usage_attempt = attempt
             return row[1]
     except sqlite3.Error as err:
         raise ReviewError(f"Review queue: {err}") from err
@@ -816,13 +833,18 @@ def confirm_queued_writer(args):
     raise ReviewError("The requester could not be authorized before inference")
 
 
-def prepare_publication(args, report, code):
+def prepare_publication(args, report, code, *, publication=True):
     # A restart can retry the same publication without repeating a model call or changing its text.
+    # The execution's usage settles in the same transaction, so a saved publication is never unaccounted.
     try:
         with open_queue(args) as db, db:
-            db.execute("""UPDATE requests SET prepared=? WHERE project=? AND number=? AND comment=?
-                AND status='started' AND head=? AND prepared IS NULL""",
-                       (json.dumps([report, code]), *request_row(args), report["head"]))
+            if publication:
+                db.execute("""UPDATE requests SET prepared=? WHERE project=? AND number=? AND comment=?
+                    AND status='started' AND head=? AND prepared IS NULL""",
+                           (json.dumps([report, code]), *request_row(args), report["head"]))
+            # Only a fresh execution carries an attempt. A replay's usage was settled with its publication.
+            if attempt := getattr(args, "usage_attempt", None):
+                usage.record(db, request_row(args), attempt, report)
     except sqlite3.Error as err:
         raise ReviewError(f"Review queue: {err}") from err
 
@@ -976,7 +998,7 @@ def execute_review(args, verification_resources):
     if args.request:
         if not getattr(args, "own_row", False):
             raise ReviewError("The request's row was not checked against the change")
-        prepared = claim_head(args, change.head)
+        prepared = claim_head(args, change.head, provider=providers.provider)
         if prepared is not None:
             report, code = json.loads(prepared)
             return report, code
@@ -1369,6 +1391,12 @@ def finish_request(args, report, code):
         report["comment_request"] = True
     if args.request and args.post:
         prepare_publication(args, report, code)
+    elif args.request and getattr(args, "usage_attempt", None):
+        # Nothing is published, so the usage record is advisory and a queue error must not cost the result.
+        try:
+            prepare_publication(args, report, code, publication=False)
+        except ReviewError as err:
+            print(f"cursor-review: could not record review usage: {err}", file=sys.stderr)
     outcome_plan = report.pop("_outcome_plan", None)
     backend = report["provider"]
     if backend != "cursor":
