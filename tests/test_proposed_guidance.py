@@ -215,6 +215,17 @@ class ProposedGuidanceTests(unittest.TestCase):
         self.assertEqual(cli.unmatched(decisive, proposed), ([], []))
         self.assertEqual(cli.unmatched(decisive, proposed[:1]), ([decisive[0]], []))
 
+    def test_a_finding_verification_removed_keeps_its_own_advisory_counterpart(self):
+        self.propose()
+        wide = {**finding(40, "Wide"), "end_line": 45}
+        self.answers(review=answer(wide, finding(44, "Rejected")),
+                     verification=verified(wide), proposed=answer(finding(44, "Rejected, reworded")))
+        _, report = self.check("--proposed-guidance-pass", "--tier", "mid")
+        self.assertEqual([item["title"] for item in report["findings"]], ["Wide"])
+        result = report["proposed_guidance"]
+        self.assertEqual([item["title"] for item in result["only_with_current"]], ["Wide"])
+        self.assertEqual(result["only_with_proposed"], [])
+
     def test_the_comment_has_a_separate_collapsed_advisory_section(self):
         self.propose()
         self.answers(proposed=answer())

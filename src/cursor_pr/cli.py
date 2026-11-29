@@ -622,11 +622,12 @@ def run_and_compare(result, row, prompt, locations, args, source, *, cap, timeou
     if answer is None:
         result.update(state="failed", reason=error)
         return
-    first_keys = {engine.finding_key(issue) for issue in first}
-    # Decisive findings that came from the copied pass, after verification where it ran.
-    current = [issue for issue in decisive if engine.finding_key(issue) in first_keys]
-    only_with_current, _ = unmatched(current, answer["findings"])
-    _, only_with_proposed = unmatched(first, answer["findings"])
+    # One pairing of the whole copied pass, so an advisory finding pairs with its own counterpart even
+    # when verification or the cap later removed that counterpart from the result.
+    lost, only_with_proposed = unmatched(first, answer["findings"])
+    lost_keys = {engine.finding_key(issue) for issue in lost}
+    # Reported decisive findings, after verification and the cap, that the advisory pass did not reproduce.
+    only_with_current = [issue for issue in decisive if engine.finding_key(issue) in lost_keys]
     result.update(state="completed", findings=answer["findings"], dropped=len(answer.get("dropped", [])),
                   only_with_proposed=only_with_proposed, only_with_current=only_with_current)
 
