@@ -22,6 +22,7 @@ from .shepherd_settings import SettingsUnavailable, locked_settings
 from .credentials import SETUP_INPUTS, forge_credentials
 from .discovery import poll_project, refresh_shepherd_commands, retry_command, writer_reads
 from .manager import ConfigurationWatch
+from .source import receipt_state, replacement_receipt, valid_sha
 from .login import auth_mode, ensure_session, login_directory
 from . import acknowledge, buildinfo, history, requester_access, setting_references, setup, providers
 
@@ -64,7 +65,7 @@ class Jobs:
         # first seen, by a counter that only grows.
         self.read_order = {}
         self.read_turns = 0
-        settled = []
+        settled, receipts = [], []
         with closing(sqlite3.connect(self.path)) as db, db:
             # One transaction for the schema and the recovery: sqlite3 opens none for DDL by itself,
             # and a poller that stops halfway must leave nothing behind.
@@ -72,7 +73,8 @@ class Jobs:
             db.execute("""CREATE TABLE IF NOT EXISTS requests (
                 project TEXT NOT NULL, number INTEGER NOT NULL, comment INTEGER NOT NULL,
                 status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, head TEXT NOT NULL DEFAULT '',
-                prepared TEXT,
+                prepared TEXT, requester INTEGER, writer_recheck_deferred INTEGER NOT NULL DEFAULT 0,
+                fallback_head TEXT, fallback_status TEXT,
                 PRIMARY KEY(project, number, comment))""")
             columns = {row[1] for row in db.execute("PRAGMA table_info(requests)")}
             if "attempts" not in columns:
@@ -90,6 +92,9 @@ class Jobs:
                 db.execute("ALTER TABLE requests ADD COLUMN requester INTEGER")
             if "writer_recheck_deferred" not in columns:
                 db.execute("ALTER TABLE requests ADD COLUMN writer_recheck_deferred INTEGER NOT NULL DEFAULT 0")
+            for column in ("fallback_head", "fallback_status"):
+                if column not in columns:
+                    db.execute(f"ALTER TABLE requests ADD COLUMN {column} TEXT")
             db.execute("""CREATE TABLE IF NOT EXISTS activations (
                 project TEXT PRIMARY KEY, since TEXT NOT NULL)""")
             db.execute("""CREATE TABLE IF NOT EXISTS schedule (
@@ -117,13 +122,23 @@ class Jobs:
             # that lock until it exits and settles its own row before it does. So a row still started
             # belongs to a review that was cut off. It runs once more, held to the head in its row if
             # it had resolved one. A request that keeps killing the poller must not loop.
-            for *job, attempts in db.execute(
-                    "SELECT project, number, comment, attempts FROM requests WHERE status='started'").fetchall():
+            for *job, attempts, attempted_head, prepared in db.execute("""SELECT project, number, comment,
+                    attempts, head, prepared IS NOT NULL FROM requests WHERE status='started'""").fetchall():
+                # Give the first prepared review a chance to finish its outstanding writes on the same head.
+                if (attempts >= 2 or not prepared) and (recovered := self.recover_published(db, job)):
+                    status, head, receipt = recovered
+                    receipts.append(receipt)
+                    settled.append((job, status, f"kept its published summary at {head}"))
+                    continue
                 settled.append((job, "failed", GIVEN_UP) if attempts >= 2 else (job, "queued", "queued again"))
+                if attempts >= 2:
+                    receipts.append(replacement_receipt(self.path.parent, job, attempted_head))
                 db.execute("""UPDATE requests SET status=?, prepared=CASE WHEN ?='failed' THEN NULL ELSE prepared END
                     WHERE project=? AND number=? AND comment=?""", (settled[-1][1], settled[-1][1], *job))
             db.executemany("INSERT OR IGNORE INTO acknowledgements (project, number, comment) VALUES (?,?,?)",
                            [job for job, status, _ in settled if status == "failed"])
+        for receipt in receipts:
+            self.clear_receipt(receipt)
         for job, status, reason in settled:
             if status == "failed":
                 reason += f", a new {retry_command(self.tier(job))} retries it"
@@ -293,15 +308,59 @@ class Jobs:
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("DELETE FROM acknowledgements WHERE project=? AND number=? AND comment=?", job)
 
-    def finish(self, job, status, *, queued=False):
+    def recover_published(self, db, job, *, confirmed=None):
+        row = db.execute("""SELECT head, attempts, fallback_head, fallback_status FROM requests
+            WHERE project=? AND number=? AND comment=? AND status='started'""", job).fetchone()
+        if row is None:
+            return None
+        head, attempts, original, original_state = row
+        receipt = replacement_receipt(self.path.parent, job, head)
+        state = receipt_state(receipt) if attempts == 2 else None
+        if confirmed is not None and confirmed[0] == head:
+            state = confirmed[1]
+        if state is None:
+            head, state = original, original_state
+        if state is None:
+            return None
+        db.execute("""UPDATE requests SET status=?, head=?, prepared=NULL, fallback_head=NULL, fallback_status=NULL
+            WHERE project=? AND number=? AND comment=? AND status='started'""", (state, head, *job))
+        return state, head, receipt
+
+    @staticmethod
+    def clear_receipt(receipt):
+        try:
+            receipt.unlink(missing_ok=True)
+        except OSError as err:
+            log.warning("Could not remove the settled replacement receipt (%s)", type(err).__name__)
+
+    def finish(self, job, status, *, published_head=None, queued=False):
         """Settle a review the child did not settle itself, and return how the request ended."""
+        recovered = None
         with closing(sqlite3.connect(self.path)) as db, db:
-            # The child settles its own row. Parent-side rejection can also end an unstarted row.
-            db.execute("""UPDATE requests SET status=?, prepared=NULL WHERE project=? AND number=? AND comment=?
-                AND status=?""", (status, *job, "queued" if queued else "started"))
-            row = db.execute("SELECT status, attempts FROM requests WHERE project=? AND number=? AND comment=?",
+            if status == "interrupted":
+                replay = db.execute("""UPDATE requests SET status='queued'
+                    WHERE project=? AND number=? AND comment=? AND status='started' AND attempts=1
+                    AND prepared IS NOT NULL AND fallback_head=head AND fallback_status IS NOT NULL""", job)
+                if replay.rowcount:
+                    log.warning("Review of %s #%d comment %d was queued to finish publishing its saved report", *job)
+                    return "queued"
+                status = "failed"
+            # Parent-side rejection can also end an unstarted row.
+            if not queued:
+                recovered = self.recover_published(db, job, confirmed=(published_head, status))
+            db.execute("""UPDATE requests SET status=COALESCE(fallback_status, ?), head=COALESCE(fallback_head, head),
+                prepared=NULL, fallback_head=NULL, fallback_status=NULL
+                WHERE project=? AND number=? AND comment=? AND status=?""",
+                       (status, *job, "queued" if queued else "started"))
+            row = db.execute("SELECT status, attempts, head FROM requests WHERE project=? AND number=? AND comment=?",
                              job).fetchone()
-        if row and row[0] == "failed" and row[1] > 1:
+        if recovered:
+            self.clear_receipt(recovered[2])
+            if recovered[1] != published_head:
+                log.warning("Review of %s #%d comment %d could not finish; kept its published summary at %s",
+                            *job, recovered[1])
+        elif row and row[0] == "failed" and row[1] > 1:
+            self.clear_receipt(replacement_receipt(self.path.parent, job, row[2]))
             # The head may have moved on since the first start, or the retry failed like the first did.
             log.warning("Review of %s #%d comment %d was not completed by its retry; a new %s retries it",
                         *job, retry_command(self.tier(job)))
@@ -348,7 +407,8 @@ def review_options(project, state, tier, private_budget=None):
     return argv
 
 
-def run_review(project, number, state, tier="regular", comment=None, *, private_head=None, private_budget=None):
+def run_review(project, number, state, tier="regular", comment=None, *, private_head=None, private_budget=None,
+               with_head=False):
     address = f"{project.slug}#{number}"
     argv = [sys.executable, "-I", "-m", "cursor_pr.cli", "--repo", str(project.checkout),
             "--change", address, "--expected-change-url", project.change_url(number),
@@ -390,17 +450,27 @@ def run_review(project, number, state, tier="regular", comment=None, *, private_
         return private_result(stdout, private_head)
     if stdout is None:
         log.warning("Review %s did not end within %d seconds and was stopped", address, REVIEW_SECONDS + STOP_SECONDS)
-        return "failed"
     try:
-        report = json.loads(stdout)
+        report = json.loads(stdout or b"{}")
     except ValueError:
-        return "failed"
+        report = {}
+    if not isinstance(report, dict) or "state" not in report:
+        return ("interrupted", None) if with_head else "failed"
     log.info("Review %s state=%s publication=%s provider=%s model_invocations=%s", address, report["state"],
              report.get("publication"), report.get("provider", "cursor"), report.get("model_invocations"))
     if report.get("publication") == "failed":
         log.warning("Review %s publication failed: %r", address,
                     report.get("publication_error", "reason not reported"))
-    return report["state"] if report.get("publication") == "posted-or-already-present" else "failed"
+    published = report.get("publication") == "posted-or-already-present"
+    if failure := report.get("replacement_failure"):
+        if published:
+            log.warning("Review %s kept its published summary at %s after the replacement at %s failed: %r",
+                        address, report["head"], failure["head"], failure["reason"])
+        else:
+            log.warning("Review %s replacement at %s failed: %r", address, failure["head"], failure["reason"])
+    status = report["state"] if published else "failed"
+    head = report.get("head") if published else None
+    return (status, head if valid_sha(head) else None) if with_head else status
 
 
 def private_result(stdout, head):
@@ -588,15 +658,18 @@ def dispatch_review(project, state, jobs, job, runner, ack, *, allowed):
     elif jobs.next(job):
         if ack is not None:
             ack.starting(project, number, comment)
+        published_head = None
         try:
             tier = jobs.tier(job)
             extra = () if tier == "regular" else (tier,)
-            status = (runner(project, number, state, *extra) if runner
-                      else run_review(project, number, state, tier, comment))
+            if runner:
+                status = runner(project, number, state, *extra)
+            else:
+                status, published_head = run_review(project, number, state, tier, comment, with_head=True)
         except Exception:
             log.exception("Review failed for %s #%d comment %d", key, number, comment)
-        # The child settles its row before its report can fail.
-        status = jobs.finish(job, status)
+        # A confirmed report can settle the exact in-flight head if the child's queue write failed.
+        status = jobs.finish(job, status, published_head=published_head)
     else:
         return
     if status != "queued" and ack is not None and project is not None:
