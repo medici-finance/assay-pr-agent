@@ -74,9 +74,9 @@ def facts(value, *, withheld=()):
     return f"{state}: {counts[0]}", detail, head
 
 
-def annotations(value, *, withheld=()):
+def annotation_rows(findings, withheld):
     rows = []
-    for f in sorted([*value.get("policy_findings", []), *value["findings"]], key=severity.rank):
+    for f in sorted(findings, key=severity.rank):
         line, end, title, message = f["line"], f.get("end_line"), f["title"], f["message"]
         if not (safe_path(f["path"]) and type(line) is int and line > 0
                 and isinstance(title, str) and title.strip() and isinstance(message, str) and message.strip()):
@@ -86,7 +86,14 @@ def annotations(value, *, withheld=()):
                      "annotation_level": ANNOTATION_LEVELS.get(severity.value(f), "warning"),
                      "message": f"{label}{fence(title, 255)}. {fence(message, 700)}"})
     # GitHub renders annotations as Markdown, so each untrusted value sits in its own code span.
-    return rows[:ANNOTATIONS]
+    return rows
+
+
+def annotations(value, *, withheld=()):
+    """Model annotations ranked and capped as they always were; policy findings take only the slots left over."""
+    rows = annotation_rows(value["findings"], withheld)[:ANNOTATIONS]
+    spare = ANNOTATIONS - len(rows)
+    return rows + annotation_rows(value.get("policy_findings", []), withheld)[:spare]
 
 
 def github(value, url, title, detail, head, *, withheld=()):
