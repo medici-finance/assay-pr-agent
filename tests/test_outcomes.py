@@ -375,7 +375,11 @@ class OutcomeTests(unittest.TestCase):
                 stored = outcomes.merge(json.loads(stored), cited) or stored
             return json.loads(stored)
 
+        anchored_a = outcomes.citation(finding("a.py", 2), {1: "before()", 2: "suspect()", 3: "after()"}, True)
+        loose_anchor = outcomes.citation(finding("a.py", 2), {1: "before()", 2: "suspect()", 3: "after()", 4: "before()"}, True)
+        self.assertEqual((anchored_a["anchored"], loose_anchor["anchored"]), (True, False))
         for members, conflicted in (((empty, partial_a, partial_b, complete_a), True),
+                                    ((anchored_a, loose_anchor), False),
                                     ((empty, partial_a, complete_a), False),
                                     ((empty, partial_b, partial_a), True),
                                     ((empty, partial_a), False)):
@@ -386,6 +390,17 @@ class OutcomeTests(unittest.TestCase):
                 self.assertEqual(bool(result.get("conflicted")), conflicted)
                 if not conflicted and complete_a in members:
                     self.assertEqual((result["unique"], result["source"]), (True, ["suspect()"]))
+                if anchored_a in members:
+                    # Only `anchored` differed, so the weaker value is kept.
+                    self.assertEqual((result["unique"], result["anchored"]), (True, False))
+
+    def test_a_rerun_that_only_loses_unique_neighbours_still_links_at_the_same_line(self):
+        issue = finding("a.py", 2)
+        self.record("a", [issue], anchors({"a.py": ["before()", "suspect()", "after()"]}))
+        # The target branch moved: a neighbour now also appears elsewhere, nothing else changed.
+        self.record("a", [issue], anchors({"a.py": ["before()", "suspect()", "after()", "before()"]}))
+        self.assertEqual(self.record("b", [issue], anchors({"a.py": ["before()", "suspect()", "after()"]})),
+                         {"open": 1, "repeated": 1})
 
     def test_a_complete_rerun_with_a_different_quote_is_not_a_repeat_of_it(self):
         issue = finding("a.py", 1)

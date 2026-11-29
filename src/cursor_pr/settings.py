@@ -44,6 +44,11 @@ FIELDS = (
     {"name": "REVIEW_OSV_DOWNLOAD_DATABASES", "section": "Timing and limits", "label": "OSV advisory database downloads",
      "help": "Whether OSV-Scanner may download public advisory databases.", "kind": "choice", "default": "1",
      "choices": (("1", "Allow downloads"), ("0", "Offline"))},
+    {"name": "REVIEW_PROPOSED_GUIDANCE_PASS", "section": "Timing and limits",
+     "label": "Advisory pass with a change's proposed review rules",
+     "help": "When a change edits an applicable .assay-review.md, one more model pass uses the change's own rules and "
+             "the comment shows how its findings differ. It never affects the result and uses tokens of its own.",
+     "kind": "choice", "default": "0", "choices": (("0", "Off"), ("1", "Run the advisory pass"))},
     {"name": "REVIEW_PROVIDER", "section": "Review provider", "label": "Review provider", "wizard": True,
      "help": "Switching provider needs a sign-in or an API key, so change it in the setup wizard."},
     {"name": "REVIEW_MODEL", "section": "Review provider", "label": "Model", "kind": "text", "default": "auto",
@@ -209,7 +214,7 @@ VALIDATORS = {
     "REVIEW_VISUAL_MAX_INPUT_TOKENS": plain(setup.number), "REVIEW_POLL_IDLE_MAX_SECONDS": plain(setup.number),
     **dict.fromkeys(FINDINGS_SETTINGS.values(), plain(setup.findings_cap)),
     "REVIEW_SYNC_SECONDS": plain(setup.number), "REVIEW_QUALGEN_INTERVAL_SECONDS": plain(setup.nonnegative),
-    "REVIEW_OSV_DOWNLOAD_DATABASES": plain(choice(("1", "0"))), "REVIEW_MODEL": model,
+    "REVIEW_OSV_DOWNLOAD_DATABASES": plain(choice(("1", "0"))), "REVIEW_PROPOSED_GUIDANCE_PASS": plain(choice(("0", "1"))), "REVIEW_MODEL": model,
     "REVIEW_CURSOR_TEAM_ID": cursor_team, "REVIEW_OPERATOR": operator,
     APP_ID: plain(lambda value: setup.number(value).lstrip("0")),
     INSTALL_ID: plain(lambda value: setup.number(value).lstrip("0"))}

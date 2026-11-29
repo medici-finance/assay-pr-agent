@@ -18,8 +18,15 @@ from .shepherd_settings import SettingsUnavailable, locked_settings
 from .source import ReviewError, reviewer_token, run_forge
 
 log = logging.getLogger(__name__)
-# Forge reads for writer requests per cycle, for intake and queued requests together.
-READS_PER_CYCLE = 16
+# Forge API requests for writer requests per cycle, for intake and queued requests together.
+REQUESTS_PER_CYCLE = 48
+# The most forge API requests each kind of check can send. A role check reads the change, the account
+# and the role; a missing change reads its project instead and stops there. Author recovery reads the
+# change and the comment, or the change and its project when the change is missing.
+ROLE_REQUESTS, NOTE_REQUESTS, AUTHOR_REQUESTS = 3, 1, 2
+# GitLab note reads per author group turn. Each can take up to NOTE_SECONDS, so the group then goes to the
+# back and its other notes wait for its next turn, as a dispatch does.
+NOTES_PER_TURN = 4
 # Each forge call has its own time limit, so no lookup can use up the time of the next one.
 NOTE_SECONDS = 15
 # A request is a comment holding exactly one of these commands. The value is the review tier, or
@@ -294,7 +301,8 @@ def writer_reads(jobs, intake, acknowledge, queued=(), dispatch=None):
     (project, job, author) for rows already queued. Work is grouped by (project, change, author), the
     identity a permission read decides. Items are served by when each was last attempted, a new item
     counting from when it was first seen, and every item that gets a read moves to the back. At most
-    READS_PER_CYCLE forge reads run: role checks, author recoveries and GitLab note reads. The rest wait
+    REQUESTS_PER_CYCLE forge API requests run, each check charged the most requests it can send: role checks,
+    author recoveries and GitLab note reads. The rest wait
     for the next cycle. dispatch(project, job, allowed) settles or starts a queued request."""
     order = jobs.read_order
     present, notes = {}, {}  # Dicts, so arrival turns follow the listing order.
@@ -319,16 +327,18 @@ def writer_reads(jobs, intake, acknowledge, queued=(), dispatch=None):
         order.setdefault(key, jobs.next_read_turn())
     reads = 0
     for key in sorted(present, key=order.__getitem__):
-        if reads >= READS_PER_CYCLE:
-            break
         project, comments = present[key]
         _, number, author = key
-        if project.provider == "gitlab" and comments and reads + 2 > READS_PER_CYCLE:
-            # A role read without room for one of its notes would be spent for nothing. The group keeps
-            # its place, so it comes first next cycle; work needing one read may still use the last one.
+        if type(author) is not int:
+            cost = AUTHOR_REQUESTS
+        else:
+            # A role read without room for one of its notes would be spent for nothing.
+            cost = ROLE_REQUESTS + (NOTE_REQUESTS if project.provider == "gitlab" and comments else 0)
+        if reads + cost > REQUESTS_PER_CYCLE:
+            # The item keeps its place, so it comes first next cycle; cheaper work may use what is left.
             continue
         order[key] = jobs.next_read_turn()
-        reads += 1
+        reads += AUTHOR_REQUESTS if type(author) is not int else ROLE_REQUESTS
         try:
             if type(author) is not int:
                 job = project.key, number, author[1]
@@ -343,27 +353,54 @@ def writer_reads(jobs, intake, acknowledge, queued=(), dispatch=None):
             decision = requester_access.allowed(project, number, author)
             settled = decision is not None
             gitlab = project.provider == "gitlab"
+
+            def dispatch_queued():
+                # A denial fails every queued request at once. A passed read starts one review per turn:
+                # the group then goes to the back, so other groups interleave and each further review
+                # gets its own fresh read in a later turn.
+                nonlocal settled, ran
+                queued = jobs.queued_for(project.key, number, author)
+                for job in queued if decision is False else queued[:1]:
+                    dispatch(project, job, decision)
+                if decision is True and queued:
+                    ran = True
+                    settled = settled and len(queued) == 1
+
+            # GitLab note reads can take minutes, so queued requests are dispatched on the role read first;
+            # a request a note read records here is dispatched on a fresh read next cycle.
+            ran = False  # Whether a review ran on a passed read, after which that read is out of date.
+            if gitlab and decision is not None and dispatch is not None:
+                dispatch_queued()
             # Within the group, notes are served by when each was last read, new ones from their arrival.
             ordered = sorted(comments, key=lambda comment: order[key + (comment,)]) if gitlab else list(comments)
+            noted = 0
             for comment in ordered:
                 note_key = key + (comment,)
                 if decision is False:
                     jobs.enqueue(project.key, number, comment, "ignored")
                     order.pop(note_key, None)
                 elif decision is True:
+                    if ran:
+                        settled = False  # Recorded on a fresh read next cycle.
+                        continue
                     if gitlab:
-                        if reads >= READS_PER_CYCLE:
+                        if noted >= NOTES_PER_TURN or reads + NOTE_REQUESTS > REQUESTS_PER_CYCLE:
                             settled = False
                             continue
-                        reads += 1
+                        noted += 1
+                        reads += NOTE_REQUESTS
                         order[note_key] = jobs.next_read_turn()
-                    if record_review(project, jobs, number, comments[comment], acknowledge, bounded=True) is None:
+                    recorded = record_review(project, jobs, number, comments[comment], acknowledge, bounded=True)
+                    if recorded is None:
                         settled = False
                     else:
                         order.pop(note_key, None)
-            if decision is not None and dispatch is not None:
-                for job in jobs.queued_for(project.key, number, author):
-                    dispatch(project, job, decision)
+                        if recorded and gitlab:
+                            # The new review waits for its own read: the group keeps its turn as a dispatch
+                            # item instead of arriving again behind newer work.
+                            settled = False
+            if not gitlab and decision is not None and dispatch is not None:
+                dispatch_queued()
             if settled:
                 del order[key]
         except Exception:
