@@ -58,6 +58,9 @@ class ProposedGuidanceTests(unittest.TestCase):
         self.write(".assay-review.md", "BASE ROOT: flag every unchecked multiplication.")
         self.write("docs/.assay-review.md", "BASE DOCS: unrelated guidance.")
         self.commit("base")
+        # Record origin/HEAD as a clone does: guidance applies only to changes into the default branch.
+        self.git("update-ref", "refs/remotes/origin/main", "main")
+        self.git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
         self.git("switch", "-qc", "feature")
         self.write("src/app.py", filler + "def compute(value):\n    return value * 2\n" + filler)
         self.commit("double the value")
@@ -242,19 +245,30 @@ class ProposedGuidanceTests(unittest.TestCase):
         self.assertEqual((report["state"], report["severity_counts"]), (plain["state"], plain["severity_counts"]))
 
     def test_no_trusted_guidance_on_the_target_skips_the_proposed_rules(self):
+        # A change into another branch: its base is not on the default branch's history.
+        self.git("switch", "-qc", "release", "main")
+        self.write("NOTES", "release notes")
+        self.commit("Release branch")
+        self.git("switch", "-q", "feature")
+        self.git("merge", "-q", "release")
         self.propose()
-        real = review_rules.load
-
-        def load(root, checkout, commit, paths):
-            rules, report = real(root, checkout, commit, paths)
-            return ([], dict(report, state="not-default-branch", files=[])) if commit != self.git("rev-parse", "HEAD") \
-                else (rules, report)
-
-        with patch.object(review_rules, "load", side_effect=load):
-            _, report = self.check("--proposed-guidance-pass")
-        result = report["proposed_guidance"]
-        self.assertEqual((result["state"], result["reason"]), ("skipped", "no trusted guidance on this target"))
-        self.assertEqual([kind for kind, _ in self.prompts()], ["review"])
+        cases = (("not-default-branch", ["--base", "release"]), ("default-branch-unknown", []))
+        for state, options in cases:
+            with self.subTest(state):
+                if state == "default-branch-unknown":
+                    self.git("symbolic-ref", "-d", "refs/remotes/origin/HEAD")
+                argv = ["cursor-review", "--repo", str(self.root), "--cache-dir", str(self.root.parent / state),
+                        "--base", "main", "--max-input-tokens", "6000", "--proposed-guidance-pass"]
+                argv[argv.index("--base") + 1] = options[1] if options else "main"
+                out = io.StringIO()
+                with patch("sys.argv", argv), contextlib.redirect_stdout(out):
+                    cli.main()
+                report = json.loads(out.getvalue())
+                self.assertEqual(report["review_rules"]["state"], state)
+                result = report["proposed_guidance"]
+                self.assertEqual((result["state"], result["reason"]), ("skipped", "no trusted guidance on this target"))
+        self.assertNotIn("proposed", [kind for kind, _ in self.prompts()])
+        self.assertFalse(any("review guidance from" in prompt for _, prompt in self.prompts()))
 
     def test_overlap_pairing_matches_as_many_findings_as_possible_before_distance(self):
         def item(line, end, title):
