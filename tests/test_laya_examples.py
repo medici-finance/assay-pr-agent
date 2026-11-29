@@ -184,6 +184,16 @@ class LayaExamplesTests(unittest.TestCase):
         (example,), _ = self.export(with_cited_line=True)
         self.assertEqual(example["text"], "Unchecked error\n\nos.Remove can fail.\n\nCited line: suspect()")
 
+    def test_a_long_message_is_cut(self):
+        self.gone("Long", CHANGE)
+        with closing(sqlite3.connect(self.state / outcomes.NAME)) as db:
+            for rowid, raw in db.execute("SELECT rowid, cited FROM findings").fetchall():
+                db.execute("UPDATE findings SET cited=? WHERE rowid=?",
+                           (json.dumps(dict(json.loads(raw), message="x" * 100_000)), rowid))
+            db.commit()
+        (example,), _ = self.export()
+        self.assertEqual(len(example["text"]), laya_examples.MAX_TEXT_CHARS)
+
     def test_the_ledger_is_only_read(self):
         self.review("a", [finding()])
         self.review("b", [finding()])
@@ -219,6 +229,10 @@ class LayaExamplesTests(unittest.TestCase):
         self.review("c", [])
         out = self.state / "examples.jsonl"
         with redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(laya_examples.main(["--out", str(out)]), 0)
+        self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o600)
+        out.chmod(0o644)
+        with redirect_stderr(io.StringIO()):
             self.assertEqual(laya_examples.main(["--out", str(out)]), 0)
         self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o600)
         self.assertEqual(len(out.read_text().splitlines()), 1)

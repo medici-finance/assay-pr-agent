@@ -427,3 +427,41 @@ type nopCloser struct{ *bytes.Reader }
 func (nopCloser) Close() error { return nil }
 
 func readCloser(b []byte) nopCloser { return nopCloser{bytes.NewReader(b)} }
+
+func TestARefusalRemovesAnEarlierFile(t *testing.T) {
+	h := newHarness(t, 60)
+	if err := os.WriteFile(h.out, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, _ := h.run(t, "--min-per-label", "40"); code != exitRefused {
+		t.Fatalf("exit %d", code)
+	}
+	if _, err := os.Stat(h.out); !os.IsNotExist(err) {
+		t.Error("the earlier file is still there after a refusal")
+	}
+}
+
+func TestAnUnknownRevisionStopsTheRun(t *testing.T) {
+	h := newHarness(t, 50)
+	h.fake.revision = func(int64) string { return "unknown" }
+	if code, _, stderr := h.run(t); code != exitError || !strings.Contains(stderr, "LAYA_MODEL_REVISION") {
+		t.Errorf("exit %d: %s", code, stderr)
+	}
+}
+
+func TestTheSameTextIsOnOneSideOfTheSplit(t *testing.T) {
+	var xs []*example
+	for i := range 40 {
+		xs = append(xs, &example{record: record{Text: fmt.Sprint("text ", i%8), Source: fmt.Sprint("change ", i)}, line: i})
+	}
+	train, holdout := split(xs, 1, 0.3, 1)
+	side := map[string]bool{}
+	for _, x := range train {
+		side[x.Text] = true
+	}
+	for _, x := range holdout {
+		if side[x.Text] {
+			t.Fatalf("%q is in both parts", x.Text)
+		}
+	}
+}

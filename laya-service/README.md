@@ -241,9 +241,10 @@ laya-calibrate --examples examples.jsonl --questions questions.json --out calibr
 the run.
 
 Each question's examples are split per option into a training part and a held-out part
-(`--holdout`, default 0.3, at least one held out per option), ordered by a hash of `--seed`
-(default 1), the source and the text, so the same examples give the same split whatever their
-order. `T` is the value in [0.1, 10] that minimises the training NLL, found by golden-section
+(`--holdout`, default 0.3). Whole texts are held out, in the order of a hash of `--seed`
+(default 1) and the text, until the option has its share, always leaving one text to train on:
+a finding posted in the same words on several changes is never on both sides, and the same
+examples give the same split whatever their order. `T` is the value in [0.1, 10] that minimises the training NLL, found by golden-section
 search on `log T` (the NLL is convex in `1/T`, so there is one minimum). The report gives, for
 the training and the held-out part, before and after: NLL, ECE (15 equal-width bins), Brier
 score and accuracy.

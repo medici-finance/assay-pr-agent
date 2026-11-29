@@ -64,7 +64,8 @@ spec:
   jobTemplate:
     spec:
       backoffLimit: 2
-      activeDeadlineSeconds: 10800
+      # One request at a time; 20000 examples (--max-examples) at about 1 s each fit in 12 h.
+      activeDeadlineSeconds: 43200
       ttlSecondsAfterFinished: 604800
       # Exit 2 is a refusal (too few examples, or a fit that makes the held-out NLL
       # worse): the same data would be refused again, so do not retry it.

@@ -34,6 +34,8 @@ DISPOSITIONS = "finding_dispositions"
 # A finding raised at this many heads, never fixed, on a change quiet for this long, is taken
 # as one the author chose to leave: the weakest label, and the only negative without dispositions.
 IGNORED_MIN_HEADS = 3
+# The model reads 512 tokens; the job refuses a text over 64 KiB. Longer text is cut, not dropped.
+MAX_TEXT_CHARS = 8000
 SETTLED_DAYS = 14
 
 
@@ -104,7 +106,7 @@ def text_of(raw, with_cited_line):
     source = cited.get("source")
     if with_cited_line and isinstance(source, list) and source and isinstance(source[0], str) and source[0].strip():
         parts.append("Cited line: " + source[0].strip())
-    return "\n\n".join(p for p in parts if p), has_message
+    return "\n\n".join(p for p in parts if p)[:MAX_TEXT_CHARS], has_message
 
 
 def export(state, *, derived=True, with_cited_line=False, now=None):
@@ -208,6 +210,7 @@ def main(argv=None):
             sys.stdout.writelines(lines)
         else:
             fd = os.open(args.out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+            os.fchmod(fd, 0o600)  # an existing file keeps its mode through O_TRUNC
             with os.fdopen(fd, "w", encoding="utf-8") as out:
                 out.writelines(lines)
     except (OSError, sqlite3.Error) as err:

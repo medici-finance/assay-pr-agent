@@ -17,45 +17,50 @@ import (
 )
 
 // split divides one question's examples into training and held-out sets, per option, so each
-// option is represented in both. Within an option the order is by a hash of the seed, the source
-// and the text, so the split depends on the seed and the examples, not on the file's line order.
-// Each option holds out ceil(fraction * n) examples, at least one and at most n - 1.
+// option is represented in both. Within an option the distinct texts are ordered by a hash of the
+// seed and the text, so the split depends on the seed and the examples, not on the file's line
+// order, and a finding posted in the same words on several changes falls wholly in one part:
+// the held-out check never measures what was trained on. Each option holds out whole texts until
+// it has ceil(fraction * n) examples, but always keeps one text for training; an option with a
+// single distinct text holds out none.
 func split(examples []*example, nOptions int, fraction float64, seed uint64) (train, holdout []*example) {
-	byLabel := make([][]*example, nOptions)
+	byLabel := make([]map[string][]*example, nOptions)
+	counts := make([]int, nOptions)
 	for _, ex := range examples {
-		byLabel[ex.label] = append(byLabel[ex.label], ex)
+		if byLabel[ex.label] == nil {
+			byLabel[ex.label] = map[string][]*example{}
+		}
+		byLabel[ex.label][ex.Text] = append(byLabel[ex.label][ex.Text], ex)
+		counts[ex.label]++
 	}
-	key := func(ex *example) [32]byte {
+	key := func(text string) string {
 		h := sha256.New()
 		var s [8]byte
 		binary.BigEndian.PutUint64(s[:], seed)
 		h.Write(s[:])
-		b, _ := json.Marshal([]string{ex.Source, ex.Text})
-		h.Write(b)
-		var out [32]byte
-		copy(out[:], h.Sum(nil))
-		return out
+		h.Write([]byte(text))
+		return string(h.Sum(nil))
 	}
-	for _, group := range byLabel {
-		if len(group) == 0 {
+	for label, texts := range byLabel {
+		if len(texts) == 0 {
 			continue
 		}
-		keys := make(map[*example][32]byte, len(group))
-		for _, ex := range group {
-			keys[ex] = key(ex)
+		order := make([]string, 0, len(texts))
+		for text := range texts {
+			order = append(order, text)
 		}
-		// Examples with the same source and text are interchangeable, so a tie may fall either way.
-		sort.Slice(group, func(i, j int) bool {
-			a, b := keys[group[i]], keys[group[j]]
-			return string(a[:]) < string(b[:])
-		})
-		n := int(math.Ceil(fraction * float64(len(group))))
-		n = max(1, min(n, len(group)-1))
-		if len(group) == 1 {
-			n = 0
+		sort.Slice(order, func(i, j int) bool { return key(order[i]) < key(order[j]) })
+		want := max(1, int(math.Ceil(fraction*float64(counts[label]))))
+		held := 0
+		for i, text := range order {
+			group := texts[text]
+			if held < want && i < len(order)-1 {
+				holdout = append(holdout, group...)
+				held += len(group)
+			} else {
+				train = append(train, group...)
+			}
 		}
-		holdout = append(holdout, group[:n]...)
-		train = append(train, group[n:]...)
 	}
 	return train, holdout
 }

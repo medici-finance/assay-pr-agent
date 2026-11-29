@@ -194,8 +194,9 @@ func (c *client) once(ctx context.Context, body []byte, q calibration.QuestionSp
 	if out.Calibrated || out.Answers[0].Calibrated {
 		return calibration.Model{}, nil, fatalError{errors.New("the service calibrated an answer it was asked not to; it predates calibrate:false")}
 	}
-	if out.Model.Name == "" || out.Model.Revision == "" {
-		return calibration.Model{}, nil, fatalError{errors.New("the response names no model")}
+	if out.Model.Name == "" || out.Model.Revision == "" || out.Model.Revision == "unknown" {
+		// The service loads no calibration for an unknown revision, so a fit for one is wasted.
+		return calibration.Model{}, nil, fatalError{fmt.Errorf("the response names no model revision (%q); set LAYA_MODEL_REVISION on the service", out.Model.Revision)}
 	}
 	labels := q.Labels()
 	if len(out.Answers[0].Probabilities) != len(labels) {
