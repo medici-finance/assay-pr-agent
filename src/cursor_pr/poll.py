@@ -21,6 +21,7 @@ from .shepherd_queue import ShepherdQueue
 from .shepherd_settings import SettingsUnavailable, locked_settings
 from .credentials import SETUP_INPUTS, forge_credentials
 from .discovery import poll_project, refresh_shepherd_commands
+from .forge_status import review_outcome
 from .manager import ConfigurationWatch
 from .login import auth_mode, ensure_session, login_directory
 from . import acknowledge, buildinfo, history, native_rerun, setup, providers
@@ -321,11 +322,12 @@ def run_review(project, number, state, tier="regular", comment=None, *, private_
                                    private_budget if private_head is not None else None))
         if tier.startswith("dropped-"):
             argv.append("--explain-dropped")
+    native = comment is not None and comment < 0
     if comment is not None:
         # The child keeps the request's row itself: the head it resolves, which a repeat of the
         # request is held to, and how it ended, for a poller that stops before it can read the report.
         argv.extend(["--queue", str(state / "requests.sqlite3"), "--request", project.key, str(number), str(comment)])
-        if comment < 0:
+        if native:
             argv.append("--forge-status")
     env = dict(os.environ)
     if private_head is not None:
@@ -355,7 +357,7 @@ def run_review(project, number, state, tier="regular", comment=None, *, private_
     if report.get("publication") == "failed":
         log.warning("Review %s publication failed: %r", address,
                     report.get("publication_error", "reason not reported"))
-    return report["state"] if report.get("publication") == "posted-or-already-present" else "failed"
+    return review_outcome(report, require_check=native)
 
 
 def private_result(stdout, head):

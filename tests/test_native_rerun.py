@@ -2,6 +2,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 import hashlib
 import hmac
+import io
 import json
 import os
 from pathlib import Path
@@ -78,7 +79,7 @@ class NativeRerunTests(unittest.TestCase):
         self.assertEqual(native_rerun.enqueue(self.state, item), "queued")
         ack = Mock()
         since = {self.project.key: datetime(2026, 1, 1, tzinfo=timezone.utc)}
-        outcome = json.dumps(dict(state="reviewed", publication="posted-or-already-present")).encode()
+        outcome = json.dumps(dict(state="reviewed", publication="posted-or-already-present", forge_status="posted")).encode()
 
         runner = Mock()
         with patch.dict(os.environ, {native_rerun.APP_ID: "016", native_rerun.INSTALL_ID: " 17 "}), \
@@ -93,6 +94,39 @@ class NativeRerunTests(unittest.TestCase):
         self.assertIn("-82", argv)
         ack.starting.assert_not_called()
         ack.finished.assert_not_called()
+        self.assertIn("recorded rerun", native_rerun.enqueue(self.state, item))
+
+    def test_parent_requires_the_replacement_check_even_if_the_summary_posted(self):
+        item = self.request()
+        native_rerun.enqueue(self.state, item)
+        report = dict(state="reviewed", publication="posted-or-already-present", forge_status="failed")
+        since = {self.project.key: datetime(2026, 1, 1, tzinfo=timezone.utc)}
+        with patch("cursor_pr.poll.poll_project"), patch.object(native_rerun, "still_authorized", return_value=True), \
+             patch("cursor_pr.poll.supervised", return_value=json.dumps(report).encode()):
+            cycle(self.projects, self.state, self.jobs, since)
+        self.assertIn("use /review", native_rerun.enqueue(self.state, item))
+
+    def test_child_keeps_failed_check_outcome_before_returning_its_report(self):
+        item = self.request()
+        native_rerun.enqueue(self.state, item)
+        self.assertEqual(self.jobs.next(), self.job)
+        project = dict(provider="github", url=self.project.url, requester_ids=[42], checkout=str(self.state))
+        env = dict(CURSOR_REVIEW_POLLER_CHILD="1", REVIEW_STATE_DIR=str(self.state),
+                   REVIEW_FORGE_PROJECT=json.dumps(project), REVIEW_FORGE_STATUS="0")
+        argv = ["cursor-review", "--repo", str(self.state), "--change", "acme/repo#3", "--post",
+                "--forge-status", "--max-input-tokens", "6000", "--queue", str(self.jobs.path),
+                "--request", self.project.key, "3", "-82"]
+        report = dict(state="reviewed", head=self.head, provider="cursor", cursor_invocations=1, cursor_usage=None)
+        with patch.dict(os.environ, env, clear=True), patch("sys.argv", argv), \
+             patch("sys.stdout", new_callable=io.StringIO) as output, \
+             patch.object(cli, "execute", return_value=(report, 0)), patch.object(cli, "publish") as publish, \
+             patch.object(cli.receipt, "build", return_value={}), patch.object(cli.inline, "outcome", return_value={}), \
+             patch.object(cli.forge_status, "post", side_effect=OSError), self.assertLogs(cli.forge_status.log):
+            self.assertEqual(cli.main(), 2)
+        publish.assert_called_once()
+        self.assertEqual(json.loads(output.getvalue())["forge_status"], "failed")
+        self.assertIn("use /review", native_rerun.enqueue(self.state, item))
+        self.assertIsNone(self.jobs.next())
 
     def test_repo_identity_and_configured_check_url_allow_forge_equivalent_case(self):
         payload = self.payload()

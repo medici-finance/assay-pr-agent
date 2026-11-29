@@ -30,6 +30,7 @@ from .artifacts import forge_go_report
 from .checks import blob, go_report, scan_files
 from .sync import scan_checkout
 from . import forge_status, inline
+from .forge_status import review_outcome
 from .discovery import COMMANDS, DROPPED_COMMANDS, context_comments, help_text
 from .engine import (MAX_FINDINGS, CursorFailure, fit_verification, merge_findings, pack, prompt_advisories, rank,
                      render_sections, review, token_counts, tokens, visible_advisories)
@@ -724,11 +725,6 @@ def settle(args, status):
         print(f"cursor-review: could not record how the review ended: {err}", file=sys.stderr)
 
 
-def review_outcome(report):
-    # What the poller keeps for a finished review: its state once its result is on the change.
-    return report["state"] if report.get("publication") == "posted-or-already-present" else "failed"
-
-
 def parser():
     p = argparse.ArgumentParser(description="Run one bounded code review and emit a JSON report.")
     mode = p.add_mutually_exclusive_group(required=True)
@@ -1198,6 +1194,8 @@ def run_request(args):
     # The answer to /help is no review at all.
     report["forge_status"] = "skipped" if "map" in report or "help" in report else forge_status.outcome(args, report)
     report.update(inline.outcome(args, report))
+    if args.request and request_row(args)[2] < 0 and report["forge_status"] != "posted":
+        return report, 2
     return report, code
 
 
@@ -1281,7 +1279,7 @@ def main():
             report, status = run_request(args)
             if args.request:
                 # At once, before the cleanup or the report can fail.
-                settle(args, review_outcome(report))
+                settle(args, review_outcome(report, require_check=request_row(args)[2] < 0))
             if args.sarif:
                 # Print the report first, then export while the reviewed checkout is still available.
                 print(json.dumps(report, ensure_ascii=True, indent=2), flush=True)
