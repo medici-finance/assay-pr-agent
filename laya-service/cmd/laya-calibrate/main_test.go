@@ -352,7 +352,7 @@ func TestA4xxStopsTheRunWithoutRetrying(t *testing.T) {
 func TestRefusesAServiceThatChangesModelOrCalibrates(t *testing.T) {
 	h := newHarness(t, 100)
 	h.fake.revision = func(n int64) string { return "rev-" + strconv.FormatInt(1+n/50, 10) }
-	if code, _, stderr := h.run(t, "--concurrency", "1"); code != exitInvalid || !strings.Contains(stderr, "the service changed") {
+	if code, _, stderr := h.run(t, "--concurrency", "1"); code != exitError || !strings.Contains(stderr, "the service changed") {
 		t.Errorf("model change: exit %d: %s", code, stderr)
 	}
 	h.fake.revision = nil
@@ -608,5 +608,16 @@ func TestTheFileCountsEachLabelSource(t *testing.T) {
 	want := map[string]int{"disposition:fixed": 100, "ledger:repeated-then-gone": 100, "unspecified": 200}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("evidence %v, want %v", got, want)
+	}
+}
+
+func TestAnUnwritableOutStopsBeforeAnyRequest(t *testing.T) {
+	h := newHarness(t, 50)
+	h.out = filepath.Join(h.dir, "missing", "calibration.json")
+	if code, _, stderr := h.run(t); code != exitInvalid || !strings.Contains(stderr, "--out") {
+		t.Errorf("exit %d: %s", code, stderr)
+	}
+	if n := h.fake.calls.Load(); n != 0 {
+		t.Errorf("%d requests before the refusal", n)
 	}
 }

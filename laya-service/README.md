@@ -267,7 +267,7 @@ nothing written) when, for any question in the questions file:
 - the split leaves an option with no example on one side (its examples repeat too few texts), or
 - the held-out NLL does not fall by at least `--min-nll-gain` (default 0: refuse when it rises).
 
-`--allow-partial` writes the questions that pass when others do not. Exit 3 is an error a retry would meet again (bad flags or input, a 4xx, an answer that is not what was asked, a model change); exit 1 is any other, such as the service still busy after the retries. The CronJob retries only exit 1.
+`--allow-partial` writes the questions that pass when others do not. Exit 3 is an error a retry would meet again (bad flags or input, an `--out` that cannot be written, checked before the first request, a 4xx, an answer that is not what was asked); exit 1 is any other, such as the service still busy after the retries, or a model revision that changed during the run (a rollout: a new run gets one revision throughout). The CronJob retries only exit 1.
 
 The file (`format: laya-service-calibration/v1`) holds a `version` (creation time and the start
 of the data hash), the creation time, the model name and revision the service reported, the

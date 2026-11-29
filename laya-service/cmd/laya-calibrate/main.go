@@ -16,6 +16,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 )
@@ -71,6 +72,14 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, e env) in
 	if err != nil {
 		fmt.Fprintf(stderr, "laya-calibrate: examples: %v\n", err)
 		return exitInvalid
+	}
+	// Fail now, not after hours of requests, when the result could not be written.
+	if probe, err := os.CreateTemp(filepath.Dir(opts.out), ".laya-calibration-probe-*"); err != nil {
+		fmt.Fprintf(stderr, "laya-calibrate: --out %s cannot be written: %v\n", opts.out, err)
+		return exitInvalid
+	} else {
+		probe.Close()
+		os.Remove(probe.Name())
 	}
 	// An earlier run's file at --out was never installed (the service reads a ConfigMap). Remove it
 	// now, so that whatever this run ends in, a file there is this run's result.
