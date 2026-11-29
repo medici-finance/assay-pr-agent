@@ -234,6 +234,17 @@ class LayaExamplesTests(unittest.TestCase):
         self.assertIn("Finding: Newer", row["text"])
         self.assertEqual(counts["skipped:over-limit"], 1)
 
+    def test_a_message_crowded_out_counts_as_missing(self):
+        self.gone("Unchecked error", CHANGE)
+        with closing(sqlite3.connect(self.state / outcomes.NAME)) as db:
+            for rowid, raw in db.execute("SELECT rowid, cited FROM findings").fetchall():
+                db.execute("UPDATE findings SET cited=? WHERE rowid=?", (json.dumps(dict(
+                    json.loads(raw), summary={"trigger": "t" * 540, "consequence": "c" * 540})), rowid))
+            db.commit()
+        (example,), counts = self.export(cited_line=False)
+        self.assertNotIn("Why it matters", example["text"])
+        self.assertEqual(counts["without_message"], 1)
+
     def test_verification_lines_when_the_ledger_has_them(self):
         self.gone("Unchecked error", CHANGE)
         with closing(sqlite3.connect(self.state / outcomes.NAME)) as db:

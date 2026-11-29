@@ -76,10 +76,11 @@ spec:
   jobTemplate:
     spec:
       # One retry. The deadline is the Job's, retries included, and a retry starts the
-      # collection again: one request at a time, 20000 examples (--max-examples) at
-      # about 1 s each take some 6 h, so 24 h leaves room for a whole second run.
+      # collection again: one request at a time, each asking a choice in both orders
+      # (two forward passes), 20000 examples (--max-examples) take some 11 h, so 48 h
+      # leaves room for a whole second run.
       backoffLimit: 1
-      activeDeadlineSeconds: 86400
+      activeDeadlineSeconds: 172800
       ttlSecondsAfterFinished: 604800
       # Exit 2 is a refusal (too few examples, or a fit that makes the held-out NLL
       # worse) and exit 3 an error in the input or the service's answers: the same

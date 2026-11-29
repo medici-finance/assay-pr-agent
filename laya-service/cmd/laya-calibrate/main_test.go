@@ -796,3 +796,11 @@ func TestAveragingKeysByLabel(t *testing.T) {
 		t.Errorf("reversed %+v", r)
 	}
 }
+
+func TestRefusesAQuestionIDEndingInTheReversedSuffix(t *testing.T) {
+	h := newHarness(t, 10)
+	_ = os.WriteFile(h.questions, []byte(`[{"id": "kind.reversed", "type": "choice", "instructions": "?", "options": ["a", "b"]}]`), 0o600)
+	if code, _, stderr := h.run(t); code != exitInvalid || !strings.Contains(stderr, ".reversed") {
+		t.Errorf("exit %d: %s", code, stderr)
+	}
+}

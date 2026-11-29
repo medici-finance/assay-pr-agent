@@ -183,7 +183,7 @@ def state_of(raw, path, line, cited_line=True):
     room = MAX_STATE_CHARS - len(join("x")) + 1
     if message and len(message) > room:
         message = message[:max(room - 1, 0)].rstrip() + "…" if room > 1 else ""
-    return join(message), bool(line_text(cited.get("message")))
+    return join(message), bool(message)  # whether a message is in the state, not only in the ledger
 
 
 def train_row(state, label):

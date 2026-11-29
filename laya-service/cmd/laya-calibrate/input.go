@@ -158,6 +158,9 @@ func readQuestions(path string) (map[string]calibration.QuestionSpec, string, er
 		if !questionID.MatchString(q.ID) || len(q.ID)+len(calibration.ReversedSuffix) > 64 {
 			return nil, "", fmt.Errorf("[%d]: id %q must match %s and leave room for %q", i, q.ID, questionID, calibration.ReversedSuffix)
 		}
+		if strings.HasSuffix(q.ID, calibration.ReversedSuffix) {
+			return nil, "", fmt.Errorf("[%d]: id %q ends in %q, which names the reversed order of another question", i, q.ID, calibration.ReversedSuffix)
+		}
 		if _, dup := out[q.ID]; dup {
 			return nil, "", fmt.Errorf("[%d]: duplicate id %q", i, q.ID)
 		}
