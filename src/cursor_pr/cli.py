@@ -782,15 +782,26 @@ def claim_head(args, head):
         raise ReviewError(f"Review queue: {err}") from err
 
 
-def retarget_request(args, previous, head, *, published_state=None):
+def remember_published_summary(args, head, state):
+    """Keep the confirmed outcome before waiting on the forge for a replacement head."""
+    try:
+        with open_queue(args) as db, db:
+            updated = db.execute("""UPDATE requests SET fallback_head=?, fallback_status=?
+                WHERE project=? AND number=? AND comment=? AND status='started' AND head=? AND attempts=1""",
+                                 (head, state, *request_row(args), head))
+            return updated.rowcount == 1
+    except sqlite3.Error as err:
+        print(f"cursor-review: could not record the published summary for replacement: {err}", file=sys.stderr)
+        return False
+
+
+def retarget_request(args, previous, head):
     """Use the request's remaining attempt to replace its head and discard its prepared report."""
     try:
         with open_queue(args) as db, db:
-            updated = db.execute("""UPDATE requests SET head=?, prepared=NULL, attempts=attempts+1,
-                fallback_head=?, fallback_status=?
+            updated = db.execute("""UPDATE requests SET head=?, prepared=NULL, attempts=attempts+1
                 WHERE project=? AND number=? AND comment=? AND status='started' AND head=? AND attempts=1""",
-                                 (head, previous if published_state is not None else None, published_state,
-                                  *request_row(args), previous))
+                                 (head, *request_row(args), previous))
             return updated.rowcount == 1
     except sqlite3.Error as err:
         raise ReviewError(f"Review queue: {err}") from err
@@ -1314,6 +1325,9 @@ def run_request(args):
     # A refused publication can have many causes. Retarget only when the same open change
     # confirms a different SHA. The forge still checks the SHA of every write independently.
     previous = report["head"]
+    original_published = report.get("publication") == "posted-or-already-present"
+    if args.request and original_published and not remember_published_summary(args, previous, report["state"]):
+        return report, code
     try:
         _, live = open_change(args.change, args.expected_change_url, getattr(args, "forge_project", None))
     except (ReviewError, OSError, ValueError, subprocess.TimeoutExpired):
@@ -1322,11 +1336,9 @@ def run_request(args):
     if head == previous:
         return report, code
 
-    original_published = report.get("publication") == "posted-or-already-present"
     original_checkout = getattr(args, "sarif_checkout", args.repo)
     try:
-        published_state = report["state"] if original_published else None
-        if args.request and not retarget_request(args, previous, head, published_state=published_state):
+        if args.request and not retarget_request(args, previous, head):
             return report, code
         args.expected_head = head
         fresh, fresh_code = review_and_publish(args)

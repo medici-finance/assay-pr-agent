@@ -384,6 +384,25 @@ class QueueRestartTests(unittest.TestCase):
                 self.assertEqual(run_review(self.gh, 3, self.state), cli.review_outcome(report))
 
 
+    def test_interrupted_replacement_lookup_recovers_the_original_publication(self):
+        head = "a" * 40
+        jobs = Jobs(self.state)
+        jobs.enqueue(*self.job)
+        self.assertEqual(jobs.next(), self.job)
+        args = cli.parser().parse_args(["--change", f"{self.gh.slug}#3", "--post", "--inline-comments",
+                                       "--queue", str(jobs.path), "--request", self.gh.key, "3", "81"])
+        args.own_row = True
+        cli.claim_head(args, head)
+        report = dict(head=head, state="reviewed", publication="posted-or-already-present", inline_publication="stale")
+        with patch.object(cli, "review_and_publish", return_value=(report, 0)), \
+             patch.object(cli, "open_change", side_effect=cli.Stopped("interrupted")), \
+             self.assertRaises(cli.Stopped):
+            cli.run_request(args)
+        jobs, logged = self.restart()
+        self.assertIn("kept its published summary", logged[0])
+        self.assertEqual(self.sql("SELECT status, attempts, head FROM requests"), [("reviewed", 1, head)])
+        self.assertIsNone(jobs.next())
+
     def test_interrupted_replacement_keeps_the_original_publication(self):
         original, replacement = "a" * 40, "b" * 40
         jobs = Jobs(self.state)
@@ -394,7 +413,8 @@ class QueueRestartTests(unittest.TestCase):
                 self.assertEqual(jobs.next(), job)
                 args = child_of(self.state, job)
                 cli.claim_head(args, original)
-                self.assertTrue(cli.retarget_request(args, original, replacement, published_state="reviewed"))
+                self.assertTrue(cli.remember_published_summary(args, original, "reviewed"))
+                self.assertTrue(cli.retarget_request(args, original, replacement))
                 with self.assertLogs("cursor_pr.poll", level="WARNING") as logged:
                     if restart:
                         jobs = Jobs(self.state)
