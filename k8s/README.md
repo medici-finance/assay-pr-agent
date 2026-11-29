@@ -127,15 +127,17 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
 - The Kustomization pins the image to an immutable `sha-<commit>` tag, so a
   newer build is a changed pod template and applying it rolls the pod. To move
   to a newer build, pick the commit's tag (every publish pushes
-  `sha-<full commit>` next to `main` and `latest`) and run:
+  `sha-<full commit>` next to `main` and `latest`), set `COMMIT` to that full
+  sha and run the block below. It refuses anything but a full lowercase sha,
+  the only form that names a published tag. It sets the same tag in
+  `kustomization.yaml` (what `apply -k` deploys) and `deployment.yaml` (for
+  `kubectl apply -f`). It applies only if both files changed; otherwise it
+  restores both from their `.bak` copies. Every failure ends non-zero. The
+  block has no comments, so it pastes into zsh as well.
 
   ```sh
   cd k8s/laya
-  COMMIT=8b707b896fc7076b7a67dab6454f27906b0d386d   # the full sha of the build to run
-  # Only a full lowercase sha names a published tag (sha- and 40 hex digits). Set the same tag in
-  # kustomization.yaml (what apply -k deploys) and deployment.yaml (for kubectl apply -f).
-  # sed exits 0 even when it matched nothing, so check both files before applying; if either
-  # did not change, put both back from the .bak copies. Every failure ends non-zero.
+  COMMIT=8b707b896fc7076b7a67dab6454f27906b0d386d
   if printf '%s\n' "$COMMIT" | grep -Eqx '[0-9a-f]{40}'; then
     sed -i.bak "s|newTag: sha-[0-9A-Za-z]*|newTag: sha-$COMMIT|" kustomization.yaml
     sed -i.bak "s|assay-pr-agent-laya:sha-[0-9A-Za-z]*|assay-pr-agent-laya:sha-$COMMIT|" deployment.yaml
@@ -165,14 +167,19 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
   case enable the optional component `k8s/laya/components/pre-dnat-egress`. It
   adds `pr-agent-to-laya-clusterip`, which admits that one address (a `/32`
   for IPv4, a `/128` for IPv6) on 8080. The cluster assigns the address when the Service is created, so a
-  first install takes two passes:
+  first install takes two passes. First apply the base, which creates the
+  Service, and read its address:
 
   ```sh
-  kubectl apply -k k8s/laya        # base only: creates the Service
+  kubectl apply -k k8s/laya
   kubectl -n pr-agent get svc laya -o jsonpath='{.spec.clusterIP}'
-  # put it in k8s/laya/components/pre-dnat-egress/network.yaml
-  # (cidr: <ip>/32 for IPv4, <ip>/128 for IPv6),
-  # uncomment the components entry in k8s/laya/kustomization.yaml, then:
+  ```
+
+  Put the address in `k8s/laya/components/pre-dnat-egress/network.yaml`
+  (`cidr: <ip>/32` for IPv4, `<ip>/128` for IPv6), uncomment the components
+  entry in `k8s/laya/kustomization.yaml`, then apply again:
+
+  ```sh
   kubectl apply -k k8s/laya
   ```
 

@@ -239,6 +239,18 @@ class LayaManifestTests(unittest.TestCase):
                 self.assertEqual(after, before)
                 self.assertEqual(leftovers, [])
 
+    def test_the_laya_shell_blocks_carry_no_comments(self):
+        # zsh, by default, does not treat # as a comment at the prompt: a pasted COMMIT=<sha> # ...
+        # line runs a command named #, and a trailing comment becomes extra arguments.
+        readme = (LAYA.parent / "README.md").read_text()
+        section = readme[readme.index("## Laya classification service"):]
+        section = section[:section.index("\n## ", 1)]
+        blocks = re.findall(r"```sh\n(.*?)```", section, re.S)
+        self.assertGreaterEqual(len(blocks), 3)
+        for block in blocks:
+            for line in textwrap.dedent(block).splitlines():
+                self.assertNotRegex(line, r"(^|\s)#", "comment in a pasted shell block: %r" % line)
+
     def test_pods_land_on_amd64_nodes_only(self):
         # The image is published for linux/amd64 only.
         pod = self.deployment["spec"]["template"]["spec"]
