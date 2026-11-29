@@ -285,6 +285,10 @@ def scan(root, head, files, *, base_root, base):
 
 def continuity(result):
     """Retain bounded current locations without turning a scope advisory into repair authority."""
+    if result.get("reason") or result.get("skipped") or result.get("unavailable_patches"):
+        # A skipped file may declare this same key for a separate consumer. Keep visible
+        # advisory coverage, without using it as evidence that a repair failed to resolve this group.
+        return []
     groups = []
     remaining = 24 * 1024
     for group in result.get("groups", []):
@@ -305,8 +309,7 @@ def continuity(result):
             declaration = None
         groups.append(dict(id=group["id"], old=group["old"], new=group["new"], references=locations,
                            declaration=declaration, declaration_line=group["line"], reference_count=count,
-                           incomplete=bool(len(locations) < count or declaration is None or result.get("skipped")
-                                           or result.get("reason") or result.get("unpaired_hunks"))))
+                           incomplete=bool(len(locations) < count or declaration is None or result.get("unpaired_hunks"))))
     return groups
 
 

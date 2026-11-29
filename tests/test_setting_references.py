@@ -74,6 +74,17 @@ class SettingReferenceTests(unittest.TestCase):
         self.assertEqual((2, 5), (limited["checked"], limited["skipped"]))
         group, = limited["groups"]
         self.assertEqual((3, 1), (group["reference_count"], len(group["references"])))
+        self.assertEqual([], setting_references.continuity(limited))
+
+    def test_unsearched_competing_default_cannot_block_a_later_repair(self):
+        self.write("zz_settings.py", 'import os\nos.environ.setdefault("OLD_SETTING", "worker")\n')
+        head = self.commit("separate default outside the bounded search")
+        with patch.object(setting_references, "MAX_FILES", 4):
+            report = self.scan(head)
+        self.assertEqual(3, report["groups"][0]["reference_count"])
+        self.assertEqual(1, report["skipped"])
+        self.assertIn("skipped 1 paths", "\n".join(setting_references.summary(report)))
+        self.assertEqual([], setting_references.continuity(report))
 
     def test_a_different_default_does_not_pair_two_settings(self):
         self.write("settings.py", 'import os\nos.environ.setdefault("NEW_SETTING", "on")\n')
