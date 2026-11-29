@@ -27,18 +27,25 @@ SCAN_SECONDS = 8
 def replacements(file):
     """Pair one removed and one added single-line declaration within the same hunk."""
     try:
-        for hunk in hunks(file):
-            before, after = [], []
-            for row in hunk:
-                if match := DECLARATION.match(row.value):
-                    if row.is_removed:
-                        before.append((match[1], row.source_line_no))
-                    elif row.is_added:
-                        after.append((match[1], row.target_line_no))
-            if len(before) == len(after) == 1 and before[0][0] != after[0][0]:
-                yield before[0], after[0]
+        patch = hunks(file)
     except (ReviewError, UnidiffParseError, ValueError):
-        return
+        return [], []
+    pairs, unpaired = [], []
+    for hunk in patch:
+        before, after = [], []
+        for row in hunk:
+            if match := DECLARATION.match(row.value):
+                if row.is_removed:
+                    before.append((match[1], row.source_line_no))
+                elif row.is_added:
+                    after.append((match[1], row.target_line_no))
+        if not before or not after:
+            continue
+        if len(before) == len(after) == 1 and before[0][0] != after[0][0]:
+            pairs.append((before[0], after[0]))
+        elif Counter(key for key, _ in before) != Counter(key for key, _ in after):
+            unpaired.append(hunk.target_start)
+    return pairs, unpaired
 
 
 def source_tree(repo, oid, filename, deadline):
@@ -143,30 +150,36 @@ def direct_read(node):
 
 def scan(root, head, files, *, base_root, base):
     deadline = time.monotonic() + SCAN_SECONDS
-    if len(files) > MAX_CHANGED_FILES:
-        return {"reason": "changed file limit reached before looking for possible renames", "groups": []}
+    discovery = dict(groups=[], unpaired_hunks=0, unpaired_locations=[])
     candidates = []
+    changed_files = 0
     remaining_patch = MAX_REQUEST_PATCH_BYTES
     for file in files:
         if not (file.path.endswith(".py") and file.status in ("M", "modified") and file.patch and not file.absent):
             continue
+        changed_files += 1
+        if changed_files > MAX_CHANGED_FILES:
+            return dict(discovery, reason="changed Python file limit reached while looking for possible renames")
         if time.monotonic() >= deadline:
-            return {"reason": "time limit reached while looking for possible renames", "groups": []}
+            return dict(discovery, reason="time limit reached while looking for possible renames")
         patch_room = min(remaining_patch, MAX_PATCH_BYTES)
         if (len(file.patch) > patch_room
                 or (patch_bytes := len(file.patch.encode("utf-8", errors="surrogatepass"))) > patch_room):
-            return {"reason": "patch size limit reached while looking for possible renames", "groups": []}
+            return dict(discovery, reason="patch size limit reached while looking for possible renames")
         remaining_patch -= patch_bytes
         if "os.environ.setdefault(" not in file.patch:
             continue
-        for before, after in replacements(file):
-            candidates.append((file.path, before, after))
-            if len(candidates) > MAX_GROUPS:
-                return {"reason": "too many possible declaration renames", "groups": []}
+        pairs, unpaired = replacements(file)
+        discovery["unpaired_hunks"] += len(unpaired)
+        left = 10 - len(discovery["unpaired_locations"])
+        discovery["unpaired_locations"].extend(dict(path=file.path, line=line) for line in unpaired[:left])
+        if len(candidates) + len(pairs) > MAX_GROUPS:
+            return dict(discovery, reason="too many possible declaration renames")
+        candidates.extend((file.path, before, after) for before, after in pairs)
     if not candidates:
-        return None
+        return discovery if discovery["unpaired_hunks"] else None
     if not (valid_sha(base) and valid_sha(head)):
-        return {"reason": "comparison commits unavailable", "groups": []}
+        return dict(discovery, reason="comparison commits unavailable")
     groups = []
     for path, (old, old_line), (new, line) in candidates:
         before = declaration_blob(base_root, base, path, deadline)
@@ -174,7 +187,7 @@ def scan(root, head, files, *, base_root, base):
             before = declaration_blob(root, base, path, deadline)
         after = declaration_blob(root, head, path, deadline)
         if before is None or after is None:
-            return {"reason": "could not inspect possible declaration rename", "groups": []}
+            return dict(discovery, reason="could not inspect possible declaration rename")
         default = default_at(before, old, old_line)
         if default is not None and default == default_at(after, new, line):
             group_id = hashlib.sha256(json.dumps([path, old, new]).encode()).hexdigest()
@@ -182,12 +195,12 @@ def scan(root, head, files, *, base_root, base):
                 groups.append(dict(id=group_id, declaration=path, line=line, old=old, new=new,
                                    references=[], reference_count=0))
     if not groups:
-        return None
+        return discovery if discovery["unpaired_hunks"] else None
 
     listing = command_prefix(["git", "--no-replace-objects", "-C", str(root),
                               "ls-tree", "-r", "-z", "--full-tree", head],
                              1024 * 1024 + 1, timeout=max(0, deadline - time.monotonic()))
-    result = dict(groups=groups, checked=0, skipped=0, skipped_paths=[])
+    result = dict(discovery, groups=groups, checked=0, skipped=0, skipped_paths=[])
     if listing is None or len(listing) > 1024 * 1024 or (listing and not listing.endswith(b"\0")):
         return dict(result, reason="head tree listing unavailable or above the size limit")
     existing_keys = set()
@@ -237,6 +250,10 @@ def summary(result):
         rows.append(f"Examined {result['checked']} tracked Python files and skipped {result['skipped']} paths.")
     if "reason" in result:
         rows.append(f"Coverage incomplete ({result['reason']}).")
+    if unpaired := result.get("unpaired_hunks"):
+        rows.append(f"Coverage incomplete. Could not pair changed declarations in {unpaired} Python hunks.")
+        rows.extend(f"- Unpaired setting declarations near {shown_path(item['path'])}:{item['line']}."
+                    for item in result["unpaired_locations"])
     for item in result.get("skipped_paths", ()):
         rows.append(f"- Skipped {shown_path(item['path'])} ({item['reason']}).")
     for group in result["groups"]:

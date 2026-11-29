@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from cursor_pr import cli, setting_references
-from cursor_pr.source import local_change
+from cursor_pr.source import File, local_change
 
 
 class SettingReferenceTests(unittest.TestCase):
@@ -118,6 +118,31 @@ class SettingReferenceTests(unittest.TestCase):
                 self.assertIn("limit", report["reason"])
                 self.assertEqual([], report["groups"])
                 hunks.assert_not_called()
+
+    def test_unrelated_paths_do_not_use_the_changed_python_file_limit(self):
+        change = local_change(self.root, self.base, self.head)
+        other_files = [File("file1.js", "patch", "M"), File("file2.js", "patch", "M")]
+        with patch.object(setting_references, "MAX_CHANGED_FILES", 1):
+            unrelated = setting_references.scan(self.root, self.head, other_files,
+                                                base_root=self.root, base=self.base)
+            combined = setting_references.scan(self.root, self.head, other_files + change.files,
+                                               base_root=self.root, base=self.base)
+        self.assertIsNone(unrelated)
+        self.assertEqual(3, combined["groups"][0]["reference_count"])
+
+    def test_multiple_renames_in_one_hunk_report_unpaired_coverage(self):
+        self.write("settings.py", 'import os\n'
+                   'os.environ.setdefault("OLD_SETTING", "off")\n'
+                   'os.environ.setdefault("OLD_SECOND", "off")\n')
+        self.base = self.commit("two potentially related defaults")
+        self.write("settings.py", 'import os\n'
+                   'os.environ.setdefault("NEW_SETTING", "off")\n'
+                   'os.environ.setdefault("NEW_SECOND", "off")\n')
+        report = self.scan(self.commit("change both names in one hunk"))
+        self.assertEqual(1, report["unpaired_hunks"])
+        self.assertEqual([{"path": "settings.py", "line": 1}], report["unpaired_locations"])
+        self.assertEqual([], report["groups"])
+        self.assertIn("Could not pair changed declarations", "\n".join(setting_references.summary(report)))
 
     def test_comment_location_is_self_contained_and_normalizes_withheld_text(self):
         self.write("private\npath.py", 'import os\nvalue = os.getenv("OLD_SETTING")\n')
