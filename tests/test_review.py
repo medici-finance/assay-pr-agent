@@ -476,6 +476,7 @@ class ReviewTest(unittest.TestCase):
                 if when in ("pinned", "twice"):
                     self.assertEqual((code, report["head"], report["publication"]), (2, final_head, "failed"))
                     self.assertEqual((len(prompts), summaries, notes), (attempts, [], []))
+                    self.assertNotIn("superseded_head", report)
                     continue
                 self.assertEqual((code, report["head"], report["inline_publication"]), (0, revised, "posted"))
                 self.assertEqual(report["superseded_head"], self.head)

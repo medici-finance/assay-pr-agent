@@ -278,6 +278,19 @@ class ReceiptTests(unittest.TestCase):
         self.assertNotEqual(first["Body"], retried["Body"])
         self.assertTrue(retried["AlreadyPosted"])
 
+    def test_replacement_requires_a_confirmed_deduplication_marker(self):
+        project = SimpleNamespace(key="github/org/repo", visibility="private")
+        head = "a" * 40
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge") as forge:
+            state = Path(tmp)
+            path = source.replacement_receipt(state, (project.key, 1, 81), head)
+            with patch.object(source, "private_file", side_effect=OSError("marker write failed")), \
+                 self.assertRaisesRegex(OSError, "marker write failed"):
+                source.post_comment(project, 1, head, "Replacement summary", state, recovery=(path, "reviewed"))
+            forge.assert_called_once()
+            self.assertIsNone(source.receipt_state(path))
+            self.assertEqual(list((state / "publications").glob("*.posted")), [])
+
     def test_legacy_marker_stops_old_retries_but_allows_a_new_fitted_body(self):
         project = SimpleNamespace(key="github/org/repo", visibility="private")
         head = "a" * 40

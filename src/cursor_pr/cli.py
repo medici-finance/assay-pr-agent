@@ -1360,8 +1360,10 @@ def run_request(args):
             raise
         reason = str(err) or type(err).__name__
     else:
-        if not original_published or fresh["publication"] == "posted-or-already-present":
+        if fresh["publication"] == "posted-or-already-present":
             return dict(fresh, superseded_head=previous), fresh_code
+        if not original_published:
+            return fresh, fresh_code
         reason = fresh["publication_error"]
     finally:
         args.expected_head = None
@@ -1402,9 +1404,7 @@ def review_and_publish(args, *, replacement=False):
             publish(args.change, report["head"], report, project=getattr(args, "forge_project", None),
                     state=getattr(args, "forge_state", None), **options)
         except (ReviewError, OSError, ValueError, subprocess.TimeoutExpired) as err:
-            if not options or receipt_state(args.replacement_receipt) != report["state"]:
-                return dict(report, publication="failed", publication_error=str(err) or type(err).__name__), 2
-            print(f"cursor-review: replacement summary posted but its deduplication receipt failed: {err}", file=sys.stderr)
+            return dict(report, publication="failed", publication_error=str(err) or type(err).__name__), 2
         report["publication"] = "posted-or-already-present"
         if (options and receipt_state(args.replacement_receipt) != report["state"]
                 and not remember_published_summary(args, report["head"], report["state"], attempt=2)):
