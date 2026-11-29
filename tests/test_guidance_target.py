@@ -68,17 +68,58 @@ class GuidanceTargetTests(unittest.TestCase):
 
     def test_ci_reviews_use_the_branches_the_ci_system_reports(self):
         event = self.root / "event.json"
-        event.write_text(json.dumps({"pull_request": {"base": {"ref": "main", "repo": {"default_branch": "main"}}}}))
+        repo = {"full_name": "acme/app", "default_branch": "main"}
+        event.write_text(json.dumps({"pull_request": {"base": {"ref": "main", "repo": repo},
+                                                      "head": {"repo": {"full_name": "acme/app"}}}}))
         args = SimpleNamespace(change=None, ci=True, base=None)
         github = {"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "pull_request", "GITHUB_EVENT_PATH": str(event)}
         with patch.dict(os.environ, github, clear=True):
             self.assertIsNone(guidance_target.withheld(args, None, self.root))
         gitlab = {"CI_PIPELINE_SOURCE": "merge_request_event", "CI_MERGE_REQUEST_TARGET_BRANCH_NAME": "release",
-                  "CI_DEFAULT_BRANCH": "main"}
+                  "CI_DEFAULT_BRANCH": "main", "CI_PROJECT_ID": "5", "CI_MERGE_REQUEST_PROJECT_ID": "5",
+                  "CI_MERGE_REQUEST_SOURCE_PROJECT_ID": "5"}
         with patch.dict(os.environ, gitlab, clear=True):
             self.assertEqual(guidance_target.withheld(args, None, self.root), guidance_target.NOT_DEFAULT)
         with patch.dict(os.environ, {"CI_PIPELINE_SOURCE": "merge_request_event"}, clear=True):
             self.assertEqual(guidance_target.withheld(args, None, self.root), guidance_target.UNKNOWN)
+
+    def test_a_pipeline_across_projects_trusts_no_default_branch(self):
+        args = SimpleNamespace(change=None, ci=True, base=None)
+        # A fork's pipeline reports the fork's default branch, which may equal the targeted upstream branch.
+        fork = {"CI_PIPELINE_SOURCE": "merge_request_event", "CI_MERGE_REQUEST_TARGET_BRANCH_NAME": "release",
+                "CI_DEFAULT_BRANCH": "release", "CI_PROJECT_ID": "9", "CI_MERGE_REQUEST_PROJECT_ID": "5",
+                "CI_MERGE_REQUEST_SOURCE_PROJECT_ID": "9"}
+        with patch.dict(os.environ, fork, clear=True):
+            self.assertEqual(guidance_target.withheld(args, None, self.root), guidance_target.UNKNOWN)
+        event = self.root / "fork.json"
+        event.write_text(json.dumps({"pull_request": {
+            "base": {"ref": "main", "repo": {"full_name": "acme/app", "default_branch": "main"}},
+            "head": {"repo": {"full_name": "someone/app"}}}}))
+        github = {"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "pull_request", "GITHUB_EVENT_PATH": str(event)}
+        with patch.dict(os.environ, github, clear=True):
+            self.assertEqual(guidance_target.withheld(args, None, self.root), guidance_target.UNKNOWN)
+
+    def test_a_commit_merged_in_through_a_second_parent_is_not_the_default_branch(self):
+        def git(*args):
+            return subprocess.check_output(["git", "-c", "user.name=T", "-c", "user.email=t@example.org", *args],
+                                           cwd=self.root, text=True).strip()
+
+        git("init", "-qb", "main")
+        git("commit", "-q", "--allow-empty", "-m", "start")
+        git("switch", "-qc", "side")
+        git("commit", "-q", "--allow-empty", "-m", "side rules")
+        side = git("rev-parse", "HEAD")
+        git("switch", "-q", "main")
+        git("commit", "-q", "--allow-empty", "-m", "main work")
+        git("merge", "-q", "--no-ff", "-m", "merge side", "side")
+        main = git("rev-parse", "HEAD")
+        git("update-ref", "refs/remotes/origin/main", main)
+        git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+        args = SimpleNamespace(change=None, ci=False, base="side")
+        self.assertEqual(guidance_target.withheld(args, SimpleNamespace(base=side), self.root),
+                         guidance_target.NOT_DEFAULT)
+        self.assertIsNone(guidance_target.withheld(args, SimpleNamespace(base=git("rev-parse", "HEAD^1")),
+                                                   self.root))
 
     def test_local_reviews_need_a_base_on_the_history_origin_head_names(self):
         def git(*args):
