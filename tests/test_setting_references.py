@@ -6,6 +6,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+import warnings
+from dataclasses import replace
 from unittest.mock import patch
 
 from cursor_pr import cli, poll, setting_references
@@ -242,6 +244,25 @@ class SettingReferenceTests(unittest.TestCase):
         self.assertEqual([first + 1, line.index('"OLD_SETTING"', first + 1) + 1],
                          [ref["column"] for ref in group["references"] if ref["path"] == "latin.py"])
         self.assertEqual(1, len(setting_references.continuity(report)))
+
+    def test_moved_declaration_rename_is_disclosed(self):
+        change = local_change(self.root, self.base, self.head)
+        moved = [replace(file, status="renamed", previous=file.path) for file in change.files]
+        report = setting_references.scan(self.root, self.head, moved, base_root=self.root, base=self.base)
+        self.assertEqual(([], 1), (report["groups"], report["moved_declarations"]))
+        self.assertIn("Did not group 1 declaration renames in moved Python files",
+                      "\n".join(setting_references.summary(report)))
+
+    def test_parser_warnings_neither_leak_nor_skip_a_file(self):
+        self.write("pattern.py", 'import os, re\nPATTERN = re.compile("\\d+")\nvalue = os.getenv("OLD_SETTING")\n')
+        head = self.commit("invalid escape in a searched file")
+        stderr = io.StringIO()
+        with warnings.catch_warnings(), contextlib.redirect_stderr(stderr):
+            warnings.simplefilter("error")
+            report = self.scan(head)
+        self.assertEqual([], report["skipped_paths"])
+        self.assertIn({"path": "pattern.py", "line": 3}, report["groups"][0]["references"])
+        self.assertEqual("", stderr.getvalue())
 
     def test_dotted_os_import_binds_os_for_the_search(self):
         self.write("dotted.py", 'import os.path\nvalue = os.getenv("OLD_SETTING")\n')

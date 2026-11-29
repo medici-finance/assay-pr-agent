@@ -7,6 +7,7 @@ import json
 import re
 import symtable
 import time
+import warnings
 
 from unidiff.errors import UnidiffParseError
 
@@ -69,8 +70,11 @@ def source_tree(repo, oid, filename, deadline):
     try:
         # Apply Python's BOM and coding-cookie rules, as the interpreter does when it imports the file.
         text = importlib.util.decode_source(raw)
-        tree = ast.parse(text, filename=filename)
-        symbols = symtable.symtable(text, filename, "exec")
+        with warnings.catch_warnings():
+            # Repository content must not reach the reviewer's logs or turn into errors under -W error.
+            warnings.simplefilter("ignore")
+            tree = ast.parse(text, filename=filename)
+            symbols = symtable.symtable(text, filename, "exec")
     except (SyntaxError, UnicodeDecodeError, LookupError, RecursionError, ValueError):
         return None, "Python source could not be parsed", ""
     top_level = {node for node in tree.body if isinstance(node, ast.Import)}
@@ -208,6 +212,9 @@ def scan(root, head, files, *, base_root, base):
     unparsed = 0
     files = list(files)
 
+    def undisclosed():
+        return discovery["unpaired_hunks"] or unparsed or discovery.get("moved_declarations")
+
     def limited(reason):
         # A limit matters only when some changed Python patch could hold a setting declaration.
         if not any("setdefault" in (file.patch or "") for file in files
@@ -259,12 +266,14 @@ def scan(root, head, files, *, base_root, base):
             ambiguous_keys.update(keys)
         if file.status in RENAMED:
             ambiguous_keys.update(old for (old, _), _ in pairs)
+            if pairs:
+                discovery["moved_declarations"] = discovery.get("moved_declarations", 0) + len(pairs)
             continue
         if len(candidates) + len(pairs) > MAX_GROUPS:
             return dict(discovery, reason="too many possible declaration renames")
         candidates.extend((file.path, before, after) for before, after in pairs)
     if not candidates:
-        return discovery if discovery["unpaired_hunks"] or unparsed else None
+        return discovery if undisclosed() else None
     if not (valid_sha(base) and valid_sha(head)):
         return dict(discovery, reason="comparison commits unavailable")
     old_bodies = {}
@@ -298,7 +307,7 @@ def scan(root, head, files, *, base_root, base):
             groups.append(dict(id=group_id, declaration=path, line=line, old=old, new=new,
                                references=[], reference_count=0))
     if not groups:
-        return discovery if discovery["unpaired_hunks"] or unparsed else None
+        return discovery if undisclosed() else None
     if unknown:
         for group in groups:
             group["ambiguous"] = "unavailable old Python sources may contain competing declarations"
@@ -443,6 +452,8 @@ def summary(result):
                     "competing declarations.")
     if unavailable := result.get("unavailable_old_sources"):
         rows.append(f"Coverage incomplete. Could not inspect {unavailable} old Python sources for competing declarations.")
+    if moved := result.get("moved_declarations"):
+        rows.append(f"Coverage incomplete. Did not group {moved} declaration renames in moved Python files.")
     if unpaired := result.get("unpaired_hunks"):
         rows.append(f"Coverage incomplete. Could not pair changed declarations in {unpaired} Python hunks.")
         rows.extend(f"- Unpaired setting declarations near {shown_path(item['path'])}:{item['line']}."
