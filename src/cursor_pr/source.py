@@ -3,9 +3,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import fcntl
-from fnmatch import fnmatchcase
 import hashlib
-from itertools import chain
 import json
 import logging
 import os
@@ -137,35 +135,18 @@ def replacement_receipt(state, request, head):
     return state / "publications" / (key + ".replacement")
 
 
-def confirmed_records(directory, pattern):
-    try:
-        for path in directory.iterdir():
-            if fnmatchcase(path.name, pattern):
-                yield path
-    except FileNotFoundError:
-        return
-
-
 def receipt_state(path):
-    # The same replacement confirmation serves the queue and deduplicates the exact summary.
-    alternatives = confirmed_records(path.parent / "confirmed", f"*.{path.stem}.replacement")
     try:
-        for candidate in chain((path,), alternatives):
-            try:
-                content = candidate.read_text(encoding="utf-8").strip()
-                if candidate == path and path.is_symlink():
-                    # The target is a shared deduplication marker. Recover only this request's confirmation.
-                    record = json.loads(content)
-                    if isinstance(record, dict) and record.get("request") == path.stem:
-                        return record["state"]
-                elif content:
-                    return content
-            except (OSError, ValueError, KeyError):
-                continue
-    except OSError:
-        # A broken receipt directory leaves the queue's other confirmation paths available.
+        content = path.read_text(encoding="utf-8").strip()
+        if path.is_symlink():
+            # The linked deduplication marker must confirm this specific request.
+            record = json.loads(content)
+            if isinstance(record, dict) and record.get("request") == path.stem:
+                return record["state"]
+            return None
+        return content or None
+    except (OSError, ValueError, KeyError):
         return None
-    return None
 
 
 def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy_dedupe_body=None, recovery=None):
@@ -179,14 +160,13 @@ def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy
     keys = [hashlib.sha256(json.dumps([project.key, number, head, key_body]).encode()).hexdigest()
             for key_body in key_bodies]
     primary = directory / (keys[0] + ".posted")
-    confirmed = directory / "confirmed"
     legacy = directory / (keys[1] + ".posted") if len(keys) == 2 and keys[0] != keys[1] else None
     with ExitStack() as locks:
         for key in sorted(set(keys)):
             lock = locks.enter_context((directory / (key + ".lock")).open("a"))
             fcntl.flock(lock, fcntl.LOCK_EX)
         fitted_posted = primary.is_file()
-        posted = fitted_posted or any(path.is_file() for path in confirmed_records(confirmed, f"{keys[0]}.*.replacement"))
+        posted = fitted_posted
         if not posted and legacy is not None and legacy.is_file():
             saved = legacy.read_text()
             posted = saved in ("posted\n", keys[0] + "\n")

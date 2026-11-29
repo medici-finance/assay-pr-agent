@@ -322,25 +322,6 @@ class ReceiptTests(unittest.TestCase):
             source.post_comment(project, 1, head, "Replacement summary", state)
         self.assertEqual([call.kwargs["publication"]["AlreadyPosted"] for call in forge.call_args_list], [False, True])
 
-    def test_replacement_deduplicates_when_the_old_confirmation_directory_is_unwritable(self):
-        project = SimpleNamespace(key="github/org/repo", visibility="private")
-        head = "a" * 40
-        write_marker = source.durable_private_file
-        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge") as forge:
-            state = Path(tmp)
-            path = source.replacement_receipt(state, (project.key, 1, 81), head)
-
-            def restricted_write(marker, value):
-                if marker.parent.name == "confirmed":
-                    raise PermissionError("old confirmation directory is read-only")
-                write_marker(marker, value)
-
-            with patch.object(source, "durable_private_file", side_effect=restricted_write):
-                source.post_comment(project, 1, head, "Replacement summary", state, recovery=(path, "reviewed"))
-            self.assertEqual(source.receipt_state(path), "reviewed")
-            source.post_comment(project, 1, head, "Replacement summary", state)
-        self.assertEqual([call.kwargs["publication"]["AlreadyPosted"] for call in forge.call_args_list], [False, True])
-
     def test_replacement_records_confirmation_when_the_durable_write_fails(self):
         project = SimpleNamespace(key="github/org/repo", visibility="private")
         head = "a" * 40
@@ -353,17 +334,28 @@ class ReceiptTests(unittest.TestCase):
             source.post_comment(project, 1, head, "Replacement summary", state)
         self.assertEqual([call.kwargs["publication"]["AlreadyPosted"] for call in forge.call_args_list], [False, True])
 
-    def test_unreadable_confirmation_directory_prevents_a_duplicate_write(self):
+    def test_obsolete_confirmation_directory_does_not_block_publication(self):
         project = SimpleNamespace(key="github/org/repo", visibility="private")
         head = "a" * 40
-        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge") as forge, \
-             patch.object(Path, "iterdir", side_effect=OSError("directory unavailable")):
+        list_directory = Path.iterdir
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge") as forge:
             state = Path(tmp)
+            obsolete = state / "publications" / "confirmed"
+            obsolete.mkdir(parents=True)
             path = source.replacement_receipt(state, (project.key, 1, 81), head)
-            self.assertIsNone(source.receipt_state(path))
-            with self.assertRaisesRegex(OSError, "directory unavailable"):
+
+            def deny_obsolete(directory):
+                if directory == obsolete:
+                    raise PermissionError("obsolete confirmation directory is unreadable")
+                return list_directory(directory)
+
+            with patch.object(Path, "iterdir", deny_obsolete):
+                source.post_comment(project, 1, head, "Ordinary summary", state)
+                source.post_comment(project, 1, head, "Replacement summary", state, recovery=(path, "reviewed"))
+                self.assertEqual(source.receipt_state(path), "reviewed")
                 source.post_comment(project, 1, head, "Replacement summary", state)
-            forge.assert_not_called()
+        self.assertEqual([call.kwargs["publication"]["AlreadyPosted"] for call in forge.call_args_list],
+                         [False, False, True])
 
     def test_failed_forge_write_cannot_record_a_replacement_confirmation(self):
         project = SimpleNamespace(key="github/org/repo", visibility="private")
