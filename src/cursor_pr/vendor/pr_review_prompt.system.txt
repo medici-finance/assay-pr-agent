@@ -37,6 +37,7 @@ class KeyIssuesComponentLink(BaseModel):
     start_line: int = Field(description="The start line that corresponds to this issue in the relevant file")
     end_line: int = Field(description="The end line that corresponds to this issue in the relevant file")
     relevant_code: str = Field(description="The lines from start_line to end_line, quoted exactly as shown")
+    verification_status: Literal["unverified"] | None = None  # Set when attribution evidence is incomplete.
 
 class Review(BaseModel):
     key_issues_to_review: List[KeyIssuesComponentLink] = Field("A concise list (0-__MAX_FINDINGS__ issues) of bugs, security vulnerabilities, or significant performance concerns introduced in this PR. Only include issues you are confident about. If confidence is limited but the potential impact is high (e.g., data loss, security), you may include it only if you explicitly note what remains uncertain. Each issue must identify a concrete problem with a realistic trigger scenario. An empty list is acceptable if no clear issues are found.")

@@ -15,10 +15,14 @@ class ProviderNeutralNamesTests(unittest.TestCase):
         args = cli.parser().parse_args(["--change", "org/repo#1", "--repo", tmp.name, "--cache-dir", str(Path(tmp.name) / "cache"),
                                         "--max-input-tokens", "6000"])
         answer = {"findings": [], "dropped": [], "model_usage": {"input_tokens": 5}}
+        def invoke(*args, **kwargs):
+            engine.started += 1
+            return answer
         with patch.dict(os.environ, {"REVIEW_PROVIDER": provider, "REVIEW_CURSOR_TEAM_ID": team}), \
              patch.object(cli, "forge_change", return_value=source.Change("a" * 40, [file], "org/repo#1")), \
              patch.object(cli.drift, "forge", return_value={"state": "could-not-check", "behind": None, "both": [], "references": []}), \
-             patch.object(cli, "scan_files", return_value=[]), patch.object(engine, "invoke", return_value=answer):
+             patch.object(cli, "scan_files", return_value=[]), patch.object(engine, "started", 0), \
+             patch.object(engine, "invoke", side_effect=invoke):
             return cli.run_request(args)[0]
 
     def test_every_provider_reports_the_same_keys(self):

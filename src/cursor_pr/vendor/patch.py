@@ -32,6 +32,14 @@ def one_line(value):
     return _SLASHES.sub(lambda match: match[0] * 2, value).translate(_BREAKS)
 
 
+def evidence_line(value, quote):
+    """Compare displayed escapes literally, with support for verbatim inline separators."""
+    raw = value.rstrip("\r\n")
+    if any(char in raw for char in _SEPARATORS) and raw.lstrip(" \t") in quote:
+        return raw
+    return one_line(value)
+
+
 def numbered(name, hunks):
     """The text the model reads for one file, built from the unidiff hunks the anchors come from.
 
