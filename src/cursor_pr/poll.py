@@ -20,7 +20,7 @@ from .config import FINDINGS_SETTINGS, load_config
 from .shepherd_queue import ShepherdQueue
 from .shepherd_settings import SettingsUnavailable, locked_settings
 from .credentials import SETUP_INPUTS, forge_credentials
-from .discovery import poll_project, refresh_shepherd_commands
+from .discovery import poll_project, refresh_shepherd_commands, retry_command
 from .manager import ConfigurationWatch
 from .login import auth_mode, ensure_session, login_directory
 from . import acknowledge, buildinfo, history, setting_references, setup, providers
@@ -28,8 +28,8 @@ from . import acknowledge, buildinfo, history, setting_references, setup, provid
 log = logging.getLogger(__name__)
 
 # How a restart settles a review it found running.
-GIVEN_UP = "marked failed, a new /review retries it"
-UNRECORDED = "marked failed, the head it started at was not recorded, a new /review retries it"
+GIVEN_UP = "marked failed"
+UNRECORDED = "marked failed, the head it started at was not recorded"
 
 # The longest a review may run. Its waits on the forge, the model and the scanners have timeouts of
 # their own. This is for one that hangs anyway.
@@ -99,6 +99,7 @@ class Jobs:
                                  ("notice_tries", "INTEGER"), ("notice_retry_at", "REAL")):
                 if column not in columns:
                     db.execute(f"ALTER TABLE acknowledgements ADD COLUMN {column} {kind} NOT NULL DEFAULT 0")
+            db.execute(self.TIERS)
             if upgraded:
                 # Requests a version without acknowledgements left waiting. With a record, they are
                 # marked and, when one fails, reported like any other.
@@ -115,7 +116,9 @@ class Jobs:
                     WHERE project=? AND number=? AND comment=?""", (settled[-1][1], settled[-1][1], *job))
             db.executemany("INSERT OR IGNORE INTO acknowledgements (project, number, comment) VALUES (?,?,?)",
                            [job for job, status, _ in settled if status == "failed"])
-        for job, _, reason in settled:
+        for job, status, reason in settled:
+            if status == "failed":
+                reason += f", a new {retry_command(self.tier(job))} retries it"
             log.warning("Review of %s #%d comment %d was interrupted by a restart; %s", *job, reason)
 
     def activated(self, project):
@@ -130,10 +133,16 @@ class Jobs:
             return db.execute("SELECT 1 FROM requests WHERE project=? AND number=? AND comment=?",
                               (project, number, comment)).fetchone() is not None
 
-    def enqueue(self, project, number, comment, status="queued", *, acknowledge=False):
+    def enqueue(self, project, number, comment, status="queued", *, acknowledge=False, tier="regular"):
         with closing(sqlite3.connect(self.path)) as db, db:
             inserted = db.execute("INSERT OR IGNORE INTO requests (project, number, comment, status) VALUES (?,?,?,?)",
                                   (project, number, comment, status))
+            if inserted.rowcount:
+                # A tier row left without its request, by an earlier version that stopped between the two
+                # writes, is not this request's: the depth resolved now replaces it.
+                db.execute("DELETE FROM tiers WHERE project=? AND number=? AND comment=?", (project, number, comment))
+                if tier != "regular":
+                    db.execute("INSERT INTO tiers VALUES (?,?,?,?)", (project, number, comment, tier))
             if acknowledge and inserted.rowcount:
                 db.execute("INSERT INTO acknowledgements (project, number, comment) VALUES (?,?,?)",
                            (project, number, comment))
@@ -257,21 +266,16 @@ class Jobs:
                              job).fetchone()
         if row and row[0] == "failed" and row[1] > 1:
             # The head may have moved on since the first start, or the retry failed like the first did.
-            log.warning("Review of %s #%d comment %d was not completed by its retry; a new /review retries it", *job)
+            log.warning("Review of %s #%d comment %d was not completed by its retry; a new %s retries it",
+                        *job, retry_command(self.tier(job)))
         return row[0] if row else status
 
-    # Tiers live in their own table: a request without a row is a plain /review.
+    # Legacy requests and requests queued at regular depth have no separate tier row.
     TIERS = "CREATE TABLE IF NOT EXISTS tiers (project TEXT, number INTEGER, comment INTEGER, tier TEXT NOT NULL, " \
             "PRIMARY KEY(project, number, comment))"
 
-    def set_tier(self, project, number, comment, tier):
-        with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute(self.TIERS)
-            db.execute("INSERT OR IGNORE INTO tiers VALUES (?,?,?,?)", (project, number, comment, tier))
-
     def tier(self, job):
-        with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute(self.TIERS)
+        with closing(sqlite3.connect(self.path)) as db:
             row = db.execute("SELECT tier FROM tiers WHERE project=? AND number=? AND comment=?", job).fetchone()
             return row[0] if row else "regular"
 
@@ -300,7 +304,7 @@ def review_options(project, state, tier, private_budget=None):
         argv.append("--pre-existing-advisories")
     if visual:
         argv.append("--visual")
-    elif tier != "regular":
+    else:
         argv.extend(["--tier", tier])
     return argv
 
