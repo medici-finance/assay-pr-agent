@@ -136,49 +136,58 @@ def contains_unique_excerpt(lines, excerpt):
 
 
 def matches_bracketed_location(finding, prior, anchors):
-    """Use the source between both old neighbors to compare different citation ranges."""
+    """Rank a changed citation range using the source between both old neighbors."""
     shown = shown_lines(anchors, exact=prior.get("exact", False))
     span = citation_span(prior, shown, anchors)
     if not span or span[2] != "both":
-        return False
+        return None
     low, high, _ = span
     if low == high:
-        return False
+        return None
     first, last = finding["line"], finding["end_line"]
     inside_first, inside_last = shown[low][0], shown[high - 1][0]
     if last < inside_first or first > inside_last:
-        return False
+        return None
     quoted = prior["lines"]
     region = shown[low:high]
     matches = list(occurrences(region, quoted, anchors, prior.get("source")))
     # A nearby new warning must not take over an unchanged original occurrence.
     if matches:
         if len(matches) != 1:
-            return False
+            return None
         index = matches[0]
         old_first, old_last = region[index][0], region[index + len(quoted) - 1][0]
-        return (first <= old_first <= old_last <= last) or (old_first <= first <= last <= old_last)
-    covers_region = shown[low - 1][0] <= first <= inside_first <= inside_last <= last <= shown[high][0]
-    if covers_region and len(region) >= len(quoted):
-        return True
-    if not inside_first <= first <= last <= inside_last:
-        return False
+        if first <= old_first <= old_last <= last:
+            return "wide"
+        if not old_first <= first <= last <= old_last:
+            return None
+    else:
+        covers_region = shown[low - 1][0] <= first <= inside_first <= inside_last <= last <= shown[high][0]
+        if covers_region and len(region) >= len(quoted):
+            return "wide"
+        if not inside_first <= first <= last <= inside_last:
+            return None
     # Compare the entire excerpt, including whitespace between its nonblank lines.
     narrowed = [(number, line) for number, line in region if first <= number <= last]
     if "source" in prior:
         excerpt = source_lines(narrowed, anchors)
-        return (contains_unique_excerpt(prior["source"], excerpt)
-                and contains_unique_excerpt(source_lines(region, anchors), excerpt))
-    excerpt = [line for _, line in narrowed]
-    return contains_unique_excerpt(quoted, excerpt) and contains_unique_excerpt([line for _, line in region], excerpt)
+        old_source, new_source = prior["source"], source_lines(region, anchors)
+    else:
+        excerpt = [line for _, line in narrowed]
+        old_source, new_source = quoted, [line for _, line in region]
+    return "narrow" if contains_unique_excerpt(old_source, excerpt) and contains_unique_excerpt(new_source, excerpt) else None
 
 
-def repeated_at(path, start, old, prior, evidence, anchors, *, exact_only):
+def repeated_at(path, start, old, prior, evidence, anchors, *, match_kind):
     for index, (finding, key, current) in enumerate(evidence):
         if finding["path"] != path or key != old:
             continue
         if isinstance(prior, list):
-            if finding["line"] == start and prior == [" ".join(line.split()) for line in current["lines"]]:
+            if match_kind == "direct" and finding["line"] == start and prior == [" ".join(line.split()) for line in current["lines"]]:
+                return index
+            continue
+        if match_kind != "direct":
+            if current["lines"] and matches_bracketed_location(finding, prior, anchors) == match_kind:
                 return index
             continue
         exact = prior.get("exact", False)
@@ -190,25 +199,24 @@ def repeated_at(path, start, old, prior, evidence, anchors, *, exact_only):
         anchored = same_context(old_context, neighbors)
         bracketed = all(old and old == new for old, new in zip(old_context, neighbors, strict=True))
         same_line = not any(old_context) and not prior["duplicates"] and not current["duplicates"] and finding["line"] == start
-        if bracketed or (prior["lines"] == lines and not current["duplicates"] and (anchored or same_line)):
-            return index
-        if not exact_only and lines and matches_bracketed_location(finding, prior, anchors):
+        same_source = prior["lines"] == lines and ("source" not in prior or prior["source"] == current.get("source"))
+        if bracketed or (same_source and not current["duplicates"] and (anchored or same_line)):
             return index
     return None
 
 
 def match_repeats(earlier, evidence, anchors, changed_paths):
-    """Reserve directly matched findings before using evidence from a changed citation range."""
+    """Prefer directly matched findings, then precise excerpts, then broader ranges."""
     unmatched = evidence.copy()
     matched = set()
-    for exact_only in (True, False):
+    for kind in ("direct", "narrow", "wide"):
         for index, (_, path, start, old, prior, _, _) in enumerate(earlier):
             if index in matched or not anchors.get(path) or (changed_paths is not None and path not in changed_paths):
                 continue
             quoted = prior if isinstance(prior, list) else prior["lines"]
             if not quoted:
                 continue
-            match = repeated_at(path, start, old, prior, unmatched, anchors[path], exact_only=exact_only)
+            match = repeated_at(path, start, old, prior, unmatched, anchors[path], match_kind=kind)
             if match is not None:
                 unmatched.pop(match)
                 matched.add(index)

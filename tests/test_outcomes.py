@@ -338,6 +338,28 @@ class OutcomeTests(unittest.TestCase):
         summary = self.record("b" * 40, [finding("a.py", 1, end=2)], anchors({"a.py": new_lines}))
         self.assertEqual((summary["fixed"], summary["repeated"]), (1, 0))
 
+    def test_an_inserted_call_with_different_interior_whitespace_is_a_separate_warning(self):
+        original = ['send("""first', "", 'last""")']
+        inserted = ['send("""first', 'last""")']
+        first = anchors({"a.py": ["before()", *original, "after()"]})
+        edited = anchors({"a.py": ["before()", *inserted, *original, "after()"]})
+        self.record("a" * 40, [finding("a.py", 2, end=4)], first)
+        summary = self.record("b" * 40, [finding("a.py", 2, end=3)], edited)
+        self.assertEqual((summary["unaddressed"], summary["repeated"], summary["open"]), (1, 0, 1))
+
+    def test_a_narrowed_repeat_must_be_unique_even_if_the_full_quote_is_unique(self):
+        shown = anchors({"a.py": ["before()", "log(secret)", "cleanup()", "log(secret)", "after()"]})
+        self.record("a" * 40, [finding("a.py", 2, end=4)], shown)
+        summary = self.record("b" * 40, [finding("a.py", 4)], shown)
+        self.assertEqual((summary["unaddressed"], summary["repeated"], summary["open"]), (1, 0, 1))
+
+    def test_a_narrowed_match_can_take_precedence_over_a_widened_match(self):
+        shown = anchors({"a.py": ["one()", "send(secret_a)", "two()", "separator()",
+                                   "three()", "send(", "    secret_b)", "four()"]})
+        self.record("a" * 40, [finding("a.py", 2), finding("a.py", 6, end=7)], shown)
+        summary = self.record("b" * 40, [finding("a.py", 1, end=8), finding("a.py", 7)], shown)
+        self.assertEqual((summary["unaddressed"], summary["repeated"], summary["open"]), (0, 2, 2))
+
     def test_same_head_repeat_supersedes_a_gone_classification(self):
         issue = finding("a.py", 2)
         first = anchors({"a.py": ["before()", "suspect()", "after()"]})
