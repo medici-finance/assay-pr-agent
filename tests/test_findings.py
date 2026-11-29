@@ -30,12 +30,19 @@ class ParseAnswerTests(unittest.TestCase):
 
     def test_every_reason_and_the_finding_limit(self):
         issues = [issue(), "text", {"relevant_file": "a.py", "start_line": True, "end_line": 2}, issue("a.py", 4, 2),
-                  issue(header=" "), dict(issue(), issue_header="x" * 5), issue(), issue(), issue()]
+                  issue(header=" "), issue(header="xxxxx"), issue(header="Third"),
+                  issue(header="Fourth"), issue(header="Fifth")]
         parsed = engine.parse_answer(envelope(issues), ANCHORS, limit=3)
-        self.assertEqual([f["title"] for f in parsed["findings"]], ["Possible Bug", "xxxxx", "Possible Bug"])
+        self.assertEqual([f["title"] for f in parsed["findings"]], ["Possible Bug", "xxxxx", "Third"])
         self.assertEqual(sorted(d["reason"] for d in parsed["dropped"]),
                          ["cited line outside the reviewed patch", "empty finding", "malformed finding",
                           "malformed finding", "over the finding limit", "over the finding limit"])
+
+    def test_duplicate_verifier_rows_still_invalidate_the_verdict(self):
+        original = engine.parse_answer(envelope([issue()]), ANCHORS)["findings"]
+        repeated = engine.parse_answer(envelope([issue(), issue()]), ANCHORS, limit=2, verification=True)
+        with self.assertRaisesRegex(source.ReviewError, "Verifier repeated a finding"):
+            engine.kept(original, repeated)
 
     def test_all_dropped_still_answers(self):
         parsed = engine.parse_answer(envelope([issue("@team secret"), issue("a.py", 2, 2, body="")]), ANCHORS)
@@ -347,7 +354,7 @@ review:
         decode.assert_called_once()
 
     def test_dropped_path_detail_stays_bounded_without_losing_reasons(self):
-        raw = envelope([issue(), issue(body=""), issue(), issue()])
+        raw = envelope([issue(), issue(body=""), issue(header="Next"), issue(header="Last")])
         with patch.object(engine, "DROPPED_PATH_CHARS", len("a.py")):
             parsed = engine.parse_answer(raw, ANCHORS, limit=1)
         self.assertEqual([row["path"] for row in parsed["findings"]], ["a.py"])
