@@ -192,6 +192,24 @@ class SettingReferenceTests(unittest.TestCase):
                 self.assertEqual([], report["groups"])
                 hunks.assert_not_called()
 
+    def test_discovery_limits_stay_silent_without_a_changed_declaration(self):
+        self.write("settings.py", 'import os\nos.environ.setdefault("OLD_SETTING", "off")\n')
+        self.write("app.py", 'import os\na = os.getenv("OLD_SETTING")\n')
+        head = self.commit("change a read only")
+        for limit in ("MAX_CHANGED_FILES", "MAX_PATCH_BYTES", "MAX_REQUEST_PATCH_BYTES", "SCAN_SECONDS"):
+            with self.subTest(limit=limit), patch.object(setting_references, limit, 0):
+                self.assertIsNone(self.scan(head))
+
+    def test_dotted_os_import_binds_os_for_the_search(self):
+        self.write("dotted.py", 'import os.path\nvalue = os.getenv("OLD_SETTING")\n')
+        self.write("both.py", 'import os, os.path\nvalue = os.environ["OLD_SETTING"]\n')
+        self.write("rebound.py", 'import os.path as os\nvalue = os.getenv("OLD_SETTING")\n')
+        report = self.scan(self.commit("dotted os imports"))
+        group, = report["groups"]
+        self.assertEqual(["rebound.py"], [row["path"] for row in report["skipped_paths"]])
+        self.assertEqual(5, group["reference_count"])
+        self.assertIn({"path": "dotted.py", "line": 2}, group["references"])
+
     def test_unrelated_paths_do_not_use_the_changed_python_file_limit(self):
         change = local_change(self.root, self.base, self.head)
         other_files = [File("file1.js", "patch", "M"), File("file2.js", "patch", "M")]

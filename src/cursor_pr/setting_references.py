@@ -76,7 +76,8 @@ def source_tree(repo, oid, filename, deadline):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if (alias.asname or alias.name.split(".", 1)[0]) == "os":
-                    if node not in top_level or alias.name != "os":
+                    # `import os.path` binds `os` to the os module, as `import os` does.
+                    if node not in top_level or (alias.asname and alias.name != "os"):
                         return None, "os binding could not be established", ""
                     direct_imports += 1
                 elif alias.name == "os":
@@ -202,15 +203,24 @@ def scan(root, head, files, *, base_root, base):
     changed_files = 0
     remaining_patch = MAX_REQUEST_PATCH_BYTES
     unparsed = 0
+    files = list(files)
+
+    def limited(reason):
+        # A limit matters only when some changed Python patch could hold a setting declaration.
+        if not any("setdefault" in (file.patch or "") for file in files
+                   if file.path.endswith(".py") or (file.previous or "").endswith(".py")):
+            return None
+        return dict(discovery, reason=reason)
+
     for file in files:
         python_path = file.path.endswith(".py") or bool(file.previous and file.previous.endswith(".py"))
         if not python_path or file.status not in (*MODIFIED, *RENAMED, "D", "removed", "deleted"):
             continue
         changed_files += 1
         if changed_files > MAX_CHANGED_FILES:
-            return dict(discovery, reason="changed Python file limit reached while looking for possible renames")
+            return limited("changed Python file limit reached while looking for possible renames")
         if time.monotonic() >= deadline:
-            return dict(discovery, reason="time limit reached while looking for possible renames")
+            return limited("time limit reached while looking for possible renames")
         old_path = file.previous if file.status in RENAMED else file.path
         if old_path:
             changed_paths.add(old_path)
@@ -222,7 +232,7 @@ def scan(root, head, files, *, base_root, base):
         patch_room = min(remaining_patch, MAX_PATCH_BYTES)
         if (len(file.patch) > patch_room
                 or (patch_bytes := len(file.patch.encode("utf-8", errors="surrogatepass"))) > patch_room):
-            return dict(discovery, reason="patch size limit reached while looking for possible renames")
+            return limited("patch size limit reached while looking for possible renames")
         remaining_patch -= patch_bytes
         if "setdefault" not in file.patch:
             continue
