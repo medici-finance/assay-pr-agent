@@ -665,7 +665,8 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None, *, set
         except (sqlite3.Error, OSError, SettingsUnavailable):
             log.exception("Shepherd review queue unavailable; will retry next cycle")
     # At most one automatic review can delay the next cycle's commands.
-    run_automatic(projects, automatic_numbers, state, jobs, setup_changed)
+    if any(project.auto_review.mode != "manual" for project in projects.values()):
+        run_automatic(projects, automatic_numbers, state, jobs, setup_changed)
 
 
 @contextmanager
