@@ -152,6 +152,11 @@ def probe_pod(runtime, timeout, labels=None, run=None):
              "securityContext": copy.deepcopy(container.get("securityContext", {}))}
     if "imagePullPolicy" in container:
         probe["imagePullPolicy"] = container["imagePullPolicy"]
+    # The probe carries the runtime's labels, so a Service selecting them would route to it once
+    # Ready. This readiness check first runs after the pod's deadline, so the pod never becomes
+    # Ready and is never a Service endpoint.
+    probe["readinessProbe"] = {"exec": {"command": [PYTHON, "-c", "raise SystemExit(1)"]},
+                               "initialDelaySeconds": lifetime + 60, "periodSeconds": 3600}
     pod_spec.update({"automountServiceAccountToken": False, "enableServiceLinks": False,
                      "restartPolicy": "Never", "activeDeadlineSeconds": lifetime + 30,
                      "terminationGracePeriodSeconds": 0, "containers": [probe]})

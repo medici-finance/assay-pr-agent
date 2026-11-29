@@ -329,6 +329,8 @@ class ManualInstallTests(TestCase):
             self.assertEqual(container["securityContext"], reviewer["spec"]["containers"][0]["securityContext"])
             self.assertNotIn("envFrom", container)
             self.assertNotIn("volumeMounts", container)
+            # Never Ready, so never an endpoint of a Service that selects the runtime's labels.
+            self.assertGreater(container["readinessProbe"]["initialDelaySeconds"], spec["activeDeadlineSeconds"])
 
     def test_probe_ignores_reviewer_anti_affinity_and_has_a_name_per_run(self):
         objects = self.rendered_objects()

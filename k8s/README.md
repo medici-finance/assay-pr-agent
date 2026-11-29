@@ -195,6 +195,9 @@ does not start workloads until it has seen the policies take effect:
    temporary NetworkPolicy, `pr-agent-isolation-probe-control-<run>`, that
    lets only that pod open TCP connections. No pod has Secrets, volumes or a
    Kubernetes API token, and all of them opt out of Istio and Linkerd sidecars.
+   A readiness probe that never runs keeps each pod out of Service
+   endpoints, so a Service that selects the reviewer's labels never sends
+   traffic to a probe pod.
 4. Using `kubectl exec`, it checks each runtime in rounds. In a round the
    control pod must reach the API server at `KUBERNETES_SERVICE_HOST`, then
    the runtime's pod must resolve `kubernetes.default.svc` through the
@@ -279,7 +282,10 @@ For site policy changes involving authorization or budget ceilings, use two
 reconciliations. In the first, set the shepherd Deployment to `replicas: 0` in
 the overlay together with the policy change, so neither Flux nor the manual
 installer can restart the worker from a replica count the overlay still
-declares. Wait for any in-flight operation to settle and for the reviewer
+declares. If a KEDA `ScaledObject` targets the shepherd, also pause it in the
+same change with the annotation `autoscaling.keda.sh/paused-replicas: "0"`,
+because KEDA would otherwise scale the worker up again when its trigger is
+active. Remove the annotation in the second reconciliation. Wait for any in-flight operation to settle and for the reviewer
 rollout to finish. Only then restore the shepherd's replica count in a second
 reconciliation. Check the applied templates and rollout with:
 
