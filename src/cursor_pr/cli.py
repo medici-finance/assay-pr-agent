@@ -36,7 +36,7 @@ from .engine import (MAX_FINDINGS, CursorFailure, fit_verification, merge_findin
                      render_sections, review, token_counts, tokens, visible_advisories)
 from .source import (ReviewError, ci_refs, classify_absent, commit, forge_change, local_change, open_change, post_comment,
                      valid_sha, withheld_identifiers)
-from . import visual
+from . import guidance_target, visual
 
 
 MAX_DEGRADED_ROWS = 50
@@ -490,9 +490,30 @@ def fit_tier_comment(header, findings, coverage, extra_coverage, outside, detail
     return body + "".join(model) + skipped + outside_text + evidence + end
 
 
-GUIDANCE_UNAVAILABLE = {"timed-out": "the lookup ran out of time",
-                        "base-unavailable": "the target commit could not be resolved or listed"}
+GUIDANCE_UNAVAILABLE = {
+    "not-default-branch": "Repository guidance not applied: the change does not target the default branch.",
+    "default-branch-unknown": "Repository guidance not applied: the default branch could not be determined.",
+    "timed-out": "Repository guidance was not read: the lookup ran out of time.",
+    "base-unavailable": "Repository guidance was not read: the target commit could not be resolved or listed."}
 
+
+def verification_floor(plans, files, cap, model):
+    """Tokens of a status-only verification prompt for as many findings as the passes may return.
+
+    Findings are unknown until the passes answer, so each stands in as a finding on a planned line
+    with a title and message of VERIFICATION_FLOOR_TEXT characters, cited without surrounding lines.
+    """
+    lines = [(path, line) for _, _, locations, _ in plans for path, rows in sorted(locations.items())
+             for line in sorted(rows)[:1]]
+    if not lines:
+        return 0
+    count = cap * len(plans)
+    stand_ins = [{"path": path, "line": line, "end_line": line, "title": "x" * 60,
+                  "message": "x" * VERIFICATION_FLOOR_TEXT} for path, line in (lines * count)[:count]]
+    return tokens(engine.verification(stand_ins, files, 0, with_summary=False), model)
+
+
+VERIFICATION_FLOOR_TEXT = 600
 
 def guidance_rows(rule_report):
     """Summary rows for repository guidance. A pass that failed before an answer did not apply its rules."""
@@ -512,7 +533,7 @@ def guidance_rows(rule_report):
             body.append(f"Repository guidance, {name}: {names or 'none applied'}. "
                         f"{len(details['omitted'])} omitted for token budget.")
     if rule_report["state"] in GUIDANCE_UNAVAILABLE:
-        body.append(f"Repository guidance was not read: {GUIDANCE_UNAVAILABLE[rule_report['state']]}.")
+        body.append(GUIDANCE_UNAVAILABLE[rule_report["state"]])
     if rule_report.get("timed_out"):
         body.append("Repository guidance lookup ran out of time. Later rule files were not read.")
     if rule_report["tree_capped"]:
@@ -1150,9 +1171,16 @@ def execute_review(args, verification_resources):
     planned_paths = {path for _, _, locations, _ in plans for path, lines in locations.items() if lines}
     degraded = sorted(reviewable - planned_paths) if plans else []
     guidance, rule_report = review_rules.load(root, checkout, change.base, planned_paths)
+    # Only the default branch may supply guidance; the forge is asked only when there are rules to apply.
+    if guidance and (reason := guidance_target.withheld(args, change, root)):
+        guidance, rule_report = [], review_rules.withheld(rule_report, reason)
     if guidance:
         planned = sum(row["estimated_input_tokens"] for row, *_ in plans)
         reserve = {"regular": 0, "mid": base // 4, "max": base // 2}[tier]
+        if tier != "regular":
+            # Verification is required and guidance is not: keep room for the smallest verification
+            # prompt the planned passes could need, even when that is more than the tier's reserve.
+            reserve = max(reserve, verification_floor(plans, files, caps[first_tier], args.model))
         for index, (row, original, locations, blocks) in enumerate(plans):
             old_size = row["estimated_input_tokens"]
             cap_for_pass = deep_limit if row["name"] == "deep" else limit
