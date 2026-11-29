@@ -261,6 +261,9 @@ class ReviewUsageTests(unittest.TestCase):
             cli.run_request(args)
         publish.assert_called_once()
         self.assertIsNotNone(self.prepared())
+        # The retry saved the publication without usage, so the attempt stays incomplete.
+        scope = usage.report(self.state, date(2000, 1, 1), date(2100, 1, 1))["repositories"][0]["providers"][0]
+        self.assertEqual((scope["incomplete_attempts"], scope["model_calls"]), (1, 0))
 
     def test_a_non_posting_review_survives_an_unopenable_queue_path(self):
         args = self.started()
