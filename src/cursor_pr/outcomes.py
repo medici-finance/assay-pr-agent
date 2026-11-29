@@ -25,7 +25,8 @@ def thread_id(head, path, start, end, key):
 
 def citation(finding, anchors, complete):
     start, end = finding["line"], finding["end_line"]
-    result = {"title": finding["title"], "source": [], "unique": False, "context": [], "anchored": False}
+    result = {"title": finding["title"], "message": finding["message"],
+              "source": [], "unique": False, "context": [], "anchored": False}
     if end - start >= len(anchors) or any(n not in anchors for n in range(start, end + 1)):
         return result
     source = [anchors[n].removesuffix("\n") for n in range(start, end + 1)]
@@ -185,15 +186,16 @@ def disposition_report(state, address):
     project, number = scope(address)
     with ledger(state, persist=False) as db:
         findings = []
-        rows = db.execute("""SELECT f.thread, f.head, f.path, f.start, f.cited, COALESCE(d.disposition,'pending')
+        rows = db.execute("""SELECT f.thread, f.head, f.path, f.start, f."end", f.cited, COALESCE(d.disposition,'pending')
             FROM findings f LEFT JOIN finding_dispositions d
             ON d.project=f.project AND d.number=f.number AND d.thread=f.thread AND d.head=f.head
-            WHERE f.project=? AND f.number=? AND f.status='open' ORDER BY f.path, f.start, f.thread""",
+            WHERE f.project=? AND f.number=? AND f.status='open' ORDER BY f.path, f.start, f."end", f.thread""",
             (project, number))
-        for thread, head, path, start, raw, disposition in rows:
+        for thread, head, path, start, end, raw, disposition in rows:
             citation = json.loads(raw)
-            title = citation.get("title") if isinstance(citation, dict) else None
-            findings.append(dict(id=thread, head=head, path=path, line=start, title=title, disposition=disposition))
+            details = citation if isinstance(citation, dict) else {}
+            findings.append(dict(id=thread, head=head, path=path, line=start, end_line=end,
+                                 title=details.get("title"), message=details.get("message"), disposition=disposition))
         return {"outcomes": summary(db, project, number), "findings": findings}
 
 

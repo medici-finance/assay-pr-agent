@@ -64,6 +64,13 @@ class DispositionTests(unittest.TestCase):
         self.assertIn("different head", stderr.getvalue())
         self.assertEqual(self.mark(current, "dismissed")["accept_rate"], 0)
 
+    def test_listing_identifies_findings_at_the_same_start(self):
+        self.post(findings=(FINDING, dict(FINDING, end_line=3), dict(FINDING, message="Another problem")))
+        listed = self.run_cli()["findings"]
+        self.assertEqual({(row["line"], row["end_line"], row["message"]) for row in listed},
+                         {(2, 2, "Why it matters"), (2, 3, "Why it matters"), (2, 2, "Another problem")})
+        self.assertEqual(len({row["id"] for row in listed}), 3)
+
     def test_confirmations_are_scoped_to_the_change(self):
         self.post()
         finding, = self.run_cli()["findings"]
