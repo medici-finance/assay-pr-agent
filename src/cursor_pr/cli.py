@@ -546,6 +546,10 @@ def plan_proposed(args, root, checkout, change, unguided, rule_report, left, pas
         # The decisive passes had no trusted guidance here: proposed rules are never run alone.
         result["reason"] = "no trusted guidance on this target"
         return result, None
+    if rule_report["timed_out"] or rule_report["tree_capped"] or rule_report["unread_matching_rules"]:
+        # A partial baseline would show differences from rules read only on the head side.
+        result["reason"] = "the current review rules could not all be read, so the comparison would not be like for like"
+        return result, None
     rules, head_report = review_rules.load(root, checkout, change.head, reviewed)
     result.update(files=head_report["files"], file_omissions=head_report["omitted"])
     if head_report["state"] != "available" or head_report["timed_out"] or head_report["tree_capped"]:
@@ -587,18 +591,61 @@ def unmatched(left, right):
             lonely.append(issue)
         else:
             used.add(hit)
-    # Closest pairs first, so a wide finding cannot take the counterpart of a narrower one it overlaps.
-    pairs = sorted((abs(issue["line"] - other["line"]) + abs(issue["end_line"] - other["end_line"]), mine, theirs)
-                   for mine, issue in enumerate(lonely) for theirs, other in enumerate(right)
-                   if theirs not in used and other["path"] == issue["path"]
-                   and other["line"] <= issue["end_line"] and issue["line"] <= other["end_line"])
+    rest = [index for index in range(len(right)) if index not in used]
     paired = set()
-    for _, mine, theirs in pairs:
-        if mine not in paired and theirs not in used:
-            paired.add(mine)
-            used.add(theirs)
+    for mine, theirs in overlap_matching(lonely, [right[index] for index in rest]):
+        paired.add(mine)
+        used.add(rest[theirs])
     return ([issue for mine, issue in enumerate(lonely) if mine not in paired],
             [other for index, other in enumerate(right) if index not in used])
+
+
+def overlap_matching(left, right):
+    """The most pairs of findings on the same path with overlapping lines, and among those the closest.
+
+    A minimum-cost assignment where a pair that does not overlap costs more than all overlapping pairs
+    together, so no closer pairing can ever cost a match. Both lists are bounded by the findings cap.
+    """
+    def distance(a, b):
+        return abs(a["line"] - b["line"]) + abs(a["end_line"] - b["end_line"])
+
+    def overlaps(a, b):
+        return a["path"] == b["path"] and b["line"] <= a["end_line"] and a["line"] <= b["end_line"]
+
+    if not left or not right:
+        return []
+    size = max(len(left), len(right))
+    apart = 1 + sum(distance(a, b) for a in left for b in right if overlaps(a, b))
+    cost = [[distance(left[i], right[j]) if i < len(left) and j < len(right) and overlaps(left[i], right[j])
+             else apart for j in range(size)] for i in range(size)]
+    # Hungarian method, one-based potentials (e-maxx formulation).
+    u, v, match, way = [0] * (size + 1), [0] * (size + 1), [0] * (size + 1), [0] * (size + 1)
+    for row in range(1, size + 1):
+        match[0], column = row, 0
+        least, done = [float("inf")] * (size + 1), [False] * (size + 1)
+        while match[column]:
+            done[column] = True
+            current, delta, nearest = match[column], float("inf"), 0
+            for j in range(1, size + 1):
+                if not done[j]:
+                    reduced = cost[current - 1][j - 1] - u[current] - v[j]
+                    if reduced < least[j]:
+                        least[j], way[j] = reduced, column
+                    if least[j] < delta:
+                        delta, nearest = least[j], j
+            for j in range(size + 1):
+                if done[j]:
+                    u[match[j]] += delta
+                    v[j] -= delta
+                else:
+                    least[j] -= delta
+            column = nearest
+        while column:
+            previous = way[column]
+            match[column] = match[previous]
+            column = previous
+    return sorted((match[j] - 1, j - 1) for j in range(1, size + 1)
+                  if match[j] - 1 < len(left) and j - 1 < len(right) and overlaps(left[match[j] - 1], right[j - 1]))
 
 
 def run_proposed(result, prompt, locations, args, source, *, cap, timeout, left, first, decisive, tier, budget):

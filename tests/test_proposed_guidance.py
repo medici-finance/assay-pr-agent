@@ -256,6 +256,36 @@ class ProposedGuidanceTests(unittest.TestCase):
         self.assertEqual((result["state"], result["reason"]), ("skipped", "no trusted guidance on this target"))
         self.assertEqual([kind for kind, _ in self.prompts()], ["review"])
 
+    def test_overlap_pairing_matches_as_many_findings_as_possible_before_distance(self):
+        def item(line, end, title):
+            return {"path": "src/app.py", "line": line, "end_line": end, "title": title, "message": title}
+        current = [item(10, 20, "First"), item(20, 30, "Second")]
+        proposed = [item(11, 20, "Near the first"), item(10, 16, "Inside the first")]
+        self.assertEqual(cli.unmatched(current, proposed), ([], []))
+        # Among maximum matchings, the closer pairs win.
+        self.assertEqual(cli.unmatched([item(10, 20, "A"), item(12, 18, "B")],
+                                       [item(12, 18, "B again"), item(10, 20, "A again")]), ([], []))
+        self.assertEqual(cli.unmatched([item(10, 20, "A")], [item(30, 40, "Elsewhere")]),
+                         ([item(10, 20, "A")], [item(30, 40, "Elsewhere")]))
+
+    def test_an_incomplete_target_lookup_is_not_compared(self):
+        self.propose()
+        real = review_rules.load
+        head = self.git("rev-parse", "HEAD")
+        for flag, value in (("timed_out", True), ("tree_capped", True), ("unread_matching_rules", 1)):
+            with self.subTest(flag):
+                def load(root, checkout, commit, paths):
+                    rules, report = real(root, checkout, commit, paths)
+                    return (rules, report) if commit == head else (rules, dict(report, **{flag: value}))
+
+                with patch.object(review_rules, "load", side_effect=load):
+                    _, report = self.check("--proposed-guidance-pass", cache="cache-" + flag)
+                result = report["proposed_guidance"]
+                self.assertEqual((result["state"], result["reason"]),
+                                 ("skipped", "the current review rules could not all be read, so the comparison "
+                                             "would not be like for like"))
+                self.assertNotIn("proposed", [kind for kind, _ in self.prompts()])
+
     def test_the_comment_has_a_separate_collapsed_advisory_section(self):
         self.propose()
         self.answers(proposed=answer())
