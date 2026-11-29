@@ -76,7 +76,8 @@ class ReviewUsageTests(unittest.TestCase):
             db.executemany("INSERT INTO finding_dispositions VALUES (?,?,?,?,?)",
                            [(address, 3, "first", "sha", "fixed"),
                             (address, 3, "second", "old-sha", "fixed"),
-                            (address, 3, "third", "sha", "dismissed")])
+                            (address, 3, "third", "sha", "dismissed"),
+                            (address, 3, "first", "sha", "fixed")])
         self.assertEqual(self.report()["repositories"][0]["confirmed_dispositions"], {"fixed": 1, "dismissed": 1})
 
     def test_pre_install_publication_retry_is_not_backdated_to_the_replay_day(self):
@@ -174,8 +175,11 @@ class ReviewUsageTests(unittest.TestCase):
         request = (self.project, 3, 81)
         self.observe(2, request, "codex")
         self.observe(2, request, "codex", {"receipt": {"model_calls": 0, "usage": {}}, "findings": []})
-        row = self.report()["repositories"][0]["providers"][0]
+        output = self.report()
+        row = output["repositories"][0]["providers"][0]
         self.assertEqual((row["incomplete_attempts"], row["reviews"]), (0, 1))
+        self.assertEqual(output["deferred_results"], 0)
+        self.assertEqual(sorted(path.name for path in directory.iterdir()), ["bad.rejected", "worse.rejected"])
 
     def test_unexpected_report_shape_does_not_block_publication(self):
         request = (self.project, 3, 81)

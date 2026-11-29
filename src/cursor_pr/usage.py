@@ -83,7 +83,12 @@ def settle(state, db):
         except (OSError, ValueError, KeyError, TypeError, OverflowError,
                 sqlite3.InterfaceError, sqlite3.ProgrammingError):
             # These are raised before the statement runs, so the caller's transaction is intact.
-            log.warning("A deferred review usage result could not be read")
+            # Set the file aside so it is neither retried nor counted as waiting.
+            log.warning("A deferred review usage result could not be read and was set aside")
+            try:
+                path.replace(path.with_suffix(".rejected"))
+            except OSError:
+                pass
             continue
         settled.append(path)
     return settled
@@ -177,7 +182,7 @@ def outcome_counts(state, changes):
             if present.fetchone() is None:
                 return None
             for address, number in changes:
-                for disposition, count in db.execute("""SELECT d.disposition, COUNT(*)
+                for disposition, count in db.execute("""SELECT d.disposition, COUNT(DISTINCT d.thread)
                         FROM finding_dispositions d JOIN findings f USING (project,number,thread,head)
                         WHERE f.project=? AND f.number=? AND f.status='open' GROUP BY d.disposition""", (address, number)):
                     if disposition in counts:
