@@ -558,7 +558,8 @@ PROPOSED_TITLE = "With this change's proposed review rules (advisory, does not a
 PROPOSED_ROWS = 10
 
 
-def plan_proposed(args, root, checkout, change, unguided, rule_report, left, pass_limit, tier, budget):
+def plan_proposed(args, root, checkout, change, unguided, rule_report, left, pass_limit, tier, budget,
+                  after="the decisive passes"):
     """The advisory pass's report and prompt: a copy of the first decisive prompt before guidance,
     with the rule files as the change's head has them. The decisive prompts are never touched."""
     if unguided is None:
@@ -606,19 +607,21 @@ def plan_proposed(args, root, checkout, change, unguided, rule_report, left, pas
         return result, None
     result.update(applied=applied["applied"], omitted=applied["omitted"], estimated_input_tokens=size)
     if applied["omitted"] or size > allowance:
-        result["reason"] = budget_reason(tier, budget, left, pass_limit, size)
+        result["reason"] = budget_reason(tier, budget, left, pass_limit, size, after=after,
+                                         left_out=len(applied["omitted"]))
         return result, None
     result["state"] = "planned"
     return result, prompt
 
 
-def budget_reason(tier, budget, left, pass_limit, size):
-    """Name the limit that stops the pass: the copied pass's own limit, or what the tier budget has left."""
+def budget_reason(tier, budget, left, pass_limit, size, *, after="the decisive passes", left_out=0):
+    """Name the limit that stops the pass, the copied pass's own limit or what the tier budget has left,
+    and what does not fit: the whole pass, or some of the proposed rule files."""
+    what = (f"{left_out} proposed rule file{' does' if left_out == 1 else 's do'} not fit" if left_out
+            else f"the advisory pass's estimated {size} input tokens do not fit")
     if pass_limit < left:
-        return (f"pass limit: the advisory pass's estimated {size} input tokens exceed the {pass_limit}-token limit "
-                "of the pass it copies")
-    return (f"tier budget: the {tier} tier's {budget} input tokens leave {max(0, left)} after the decisive passes, "
-            f"less than the advisory pass's estimated {size}")
+        return f"pass limit: {what} in the {pass_limit}-token limit of the pass it copies"
+    return f"tier budget: {what} in the {max(0, left)} of the {tier} tier's {budget} input tokens left after {after}"
 
 
 def unmatched(left, right):
@@ -711,6 +714,8 @@ def run_proposed(result, prompt, locations, args, source, *, cap, timeout, left,
             subprocess.TimeoutExpired) as err:
         # An advisory failure is reported in its own field and never ends the review.
         row.setdefault("model_invocations", 0)
+        if row["state"] == "planned":
+            row["state"] = "failed"
         result.update(state="failed", reason=type(err).__name__)
 
 
@@ -1480,7 +1485,8 @@ def execute_review(args, verification_resources):
         decisive = sum(row["estimated_input_tokens"] for row in passes)
         report["proposed_guidance"], proposed_prompt = plan_proposed(
             args, root, checkout, change, unguided, rule_report, budget - decisive - reserve,
-            deep_limit if unguided and unguided[0] == "deep" else limit, tier, budget)
+            deep_limit if unguided and unguided[0] == "deep" else limit, tier, budget,
+            "the decisive passes and the verification reserve" if reserve else "the decisive passes")
     if advisory is not None:
         report["pre_existing_advisories"] = advisory
     if static:

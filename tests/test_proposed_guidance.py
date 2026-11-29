@@ -316,6 +316,7 @@ class ProposedGuidanceTests(unittest.TestCase):
                          (0, plain["state"], plain["model_invocations"]))
         self.assertEqual((report["proposed_guidance"]["state"], report["proposed_guidance"]["reason"]),
                          ("failed", "OSError"))
+        self.assertEqual(report["proposed_guidance"]["pass"]["state"], "failed")
 
     def test_a_partial_head_lookup_is_not_compared(self):
         self.propose()
@@ -360,11 +361,16 @@ class ProposedGuidanceTests(unittest.TestCase):
 
     def test_a_budget_skip_names_the_limit_that_binds(self):
         self.assertEqual(cli.budget_reason("mid", 12000, 9000, 5000, 6000),
-                         "pass limit: the advisory pass's estimated 6000 input tokens exceed the 5000-token limit "
-                         "of the pass it copies")
+                         "pass limit: the advisory pass's estimated 6000 input tokens do not fit in the 5000-token "
+                         "limit of the pass it copies")
         self.assertEqual(cli.budget_reason("regular", 2000, 500, 1750, 1400),
-                         "tier budget: the regular tier's 2000 input tokens leave 500 after the decisive passes, "
-                         "less than the advisory pass's estimated 1400")
+                         "tier budget: the advisory pass's estimated 1400 input tokens do not fit in the 500 of the "
+                         "regular tier's 2000 input tokens left after the decisive passes")
+        # Some rule files fit and others do not: the reason names those, not a size that did fit.
+        self.assertEqual(cli.budget_reason("mid", 12000, 1000, 5000, 900, left_out=1,
+                                           after="the decisive passes and the verification reserve"),
+                         "tier budget: 1 proposed rule file does not fit in the 1000 of the mid tier's 12000 input "
+                         "tokens left after the decisive passes and the verification reserve")
 
     def test_a_finding_another_decisive_pass_reported_is_not_new_with_the_proposed_rules(self):
         self.propose()
@@ -406,8 +412,9 @@ class ProposedGuidanceTests(unittest.TestCase):
         _, report = self.check("--proposed-guidance-pass", "--max-input-tokens", "2000")
         result = report["proposed_guidance"]
         self.assertEqual(result["state"], "skipped")
-        self.assertRegex(result["reason"], r"^tier budget: the regular tier's 2000 input tokens leave \d+ after the "
-                                           r"decisive passes, less than the advisory pass's estimated \d+$")
+        self.assertRegex(result["reason"], r"^tier budget: 1 proposed rule file does not "
+                                           r"fit in the \d+ of the regular tier's 2000 input tokens left after the "
+                                           r"decisive passes$")
         self.assertEqual([kind for kind, _ in self.prompts()], ["review"])
         self.assertEqual(report["state"], "reviewed")
 
