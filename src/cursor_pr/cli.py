@@ -692,8 +692,17 @@ def claim_head(args, head):
                 raise ReviewError("The queue has no running request for this review")
             if row[0] and row[0] != head:
                 raise ReviewError(f"Change is at {head}, not at {row[0]}, the head of its interrupted start")
+            project, number, comment = request_row(args)
+            if comment == 0:
+                once = args.forge_project.auto_review.mode == "once-when-ready"
+                if (args.forge_project.auto_review.mode == "manual" or row[0] != head
+                        or not db.execute("""INSERT OR IGNORE INTO automatic_review_attempts
+                            SELECT ?1, ?2, ?3 WHERE NOT ?4 OR NOT EXISTS (
+                                SELECT 1 FROM automatic_review_attempts WHERE project=?1 AND number=?2)""",
+                            (project, number, head, once)).rowcount):
+                    raise ReviewError("Automatic review was disabled or already attempted")
             db.execute("UPDATE requests SET head=? WHERE project=? AND number=? AND comment=?",
-                       (head, *request_row(args)))
+                       (head, project, number, comment))
             return row[1]
     except sqlite3.Error as err:
         raise ReviewError(f"Review queue: {err}") from err
@@ -830,8 +839,13 @@ def execute_review(args, verification_resources):
     if args.go_analysis_producer and not args.expected_change_url:
         raise ReviewError("--go-analysis-producer requires --expected-change-url")
     if args.change:
+        options = {}
+        if args.request and request_row(args)[2] == 0:
+            if not getattr(args, "own_row", False) or not args.post or expected_head is None:
+                raise ReviewError("Automatic review requires a verified queue row and exact head")
+            options["automatic"] = True
         change = forge_change(args.change, args.expected_change_url, project=getattr(args, "forge_project", None),
-                              with_description=True)
+                              with_description=True, **options)
         if expected_head is not None and change.head != expected_head:
             raise ReviewError("Forge change moved from the requested head")
     else:

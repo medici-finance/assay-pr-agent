@@ -20,7 +20,7 @@ from .config import FINDINGS_SETTINGS, load_config
 from .shepherd_queue import ShepherdQueue
 from .shepherd_settings import SettingsUnavailable, locked_settings
 from .credentials import SETUP_INPUTS, forge_credentials
-from .discovery import automatic_head, poll_project, refresh_shepherd_commands
+from .discovery import discover_automatic, poll_project, refresh_shepherd_commands
 from .manager import ConfigurationWatch
 from .login import auth_mode, ensure_session, login_directory
 from . import acknowledge, buildinfo, history, setup, providers
@@ -60,6 +60,7 @@ class Jobs:
         # When this process last read each change, by the steady clock. Not kept across a restart,
         # after which the saved wall-clock times are all there is.
         self.read = {}
+        self.automatic_cursor = {}
         settled = []
         with closing(sqlite3.connect(self.path)) as db, db:
             # One transaction for the schema and the recovery: sqlite3 opens none for DDL by itself,
@@ -165,18 +166,10 @@ class Jobs:
             return db.execute("""SELECT head FROM requests WHERE project=? AND number=? AND comment=?
                 AND status='started'""", job).fetchone()[0]
 
-    def reserve_automatic(self, job, head, *, once):
-        with closing(sqlite3.connect(self.path)) as db, db:
-            return bool(db.execute("""INSERT OR IGNORE INTO automatic_review_attempts
-                SELECT project, number, head FROM requests WHERE project=?1 AND number=?2
-                    AND comment=?3 AND head=?4 AND status='started' AND (NOT ?5 OR NOT EXISTS (
-                        SELECT 1 FROM automatic_review_attempts WHERE project=?1 AND number=?2))""",
-                (*job, head, once)).rowcount)
-
     def next(self):
         with closing(sqlite3.connect(self.path)) as db, db:
             return db.execute("""UPDATE requests SET status='started', attempts=attempts+1 WHERE rowid=(
-                SELECT rowid FROM requests WHERE status='queued' ORDER BY rowid LIMIT 1)
+                SELECT rowid FROM requests WHERE status='queued' ORDER BY comment=0, rowid LIMIT 1)
                 RETURNING project, number, comment""").fetchone()
 
     def pending(self, project, number):
@@ -366,9 +359,12 @@ def run_review(project, number, state, tier="regular", comment=None, *, private_
         env["REVIEW_FORGE_STATUS"] = "0"
     env["CURSOR_REVIEW_POLLER_CHILD"] = "1"
     env["REVIEW_STATE_DIR"] = str(state)
+    policy = project.auto_review
     env["REVIEW_FORGE_PROJECT"] = json.dumps(dict(provider=project.provider, url=project.url,
         managed=project.managed, checkout=str(project.checkout), requester_ids=sorted(project.requesters),
-        visibility=project.visibility, gitlab_base=project.url.removesuffix("/" + project.slug)))
+        visibility=project.visibility, gitlab_base=project.url.removesuffix("/" + project.slug),
+        auto_review=dict(mode=policy.mode, contributors=sorted(policy.contributors),
+                         target_branches=sorted(policy.target_branches))))
     for key in ("REVIEW_PROJECTS", *SETUP_INPUTS):
         env.pop(key, None)
     for key in list(env):
@@ -567,9 +563,7 @@ def read_all(descriptor, seconds):
 def dispatch_automatic(project, state, jobs, job, setup_changed):
     _, number, comment = job
     pinned = jobs.automatic_pin(job)
-    if setup_changed() or automatic_head(project, number) != pinned or setup_changed():
-        return "ignored"
-    if not jobs.reserve_automatic(job, pinned, once=project.auto_review.mode == "once-when-ready"):
+    if setup_changed() or project.auto_review.mode == "manual":
         return "ignored"
     tier = getattr(project, "default_tier", "regular")
     return run_review(project, number, state, tier, comment, automatic_pin=pinned)
@@ -602,11 +596,13 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None, *, set
         queue = None
     polled = [0, 0]
     seen = set()
+    automatic_numbers = {}
     for project in projects.values():
         try:
             numbers = {row[1] for row in pending if row[0] == project.key}
+            options = {"automatic_numbers": automatic_numbers} if project.auto_review.mode != "manual" else {}
             counts = poll_project(project, jobs, since[project.key], ack, idle, shepherd=queue,
-                                  review_numbers=numbers, seen=seen)
+                                  review_numbers=numbers, seen=seen, **options)
             if idle is not None:
                 polled = [total + count for total, count in zip(polled, counts)]
         except Exception:
@@ -620,6 +616,13 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None, *, set
         log.info("Read the comments of %d open changes; %d quiet ones are due in a later cycle", *polled)
     if ack is not None:
         ack.mark(projects)
+    for key, numbers in automatic_numbers.items():
+        if setup_changed():
+            break
+        try:
+            discover_automatic(projects[key], numbers, jobs)
+        except (OSError, sqlite3.Error):
+            log.exception("Automatic review discovery failed for %s", key)
     while job := jobs.next():
         key, number, comment = job
         status = "failed"

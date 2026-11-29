@@ -1,4 +1,5 @@
 """Discover review requests in the current open forge conversations."""
+from bisect import bisect_right
 from datetime import datetime
 from itertools import batched
 import logging
@@ -12,7 +13,7 @@ import httpx
 from .gitlab_tls import client_options
 from .providers import ATTRIBUTION
 from .shepherd_settings import SettingsUnavailable, locked_settings
-from .source import ReviewError, reviewer_token, run_forge, valid_sha
+from .source import ReviewError, eligible_automatic_context, reviewer_token, run_forge
 
 log = logging.getLogger(__name__)
 # A request is a comment holding exactly one of these commands. The value is the review tier, or
@@ -64,34 +65,37 @@ def open_changes(project):
     return numbers, complete
 
 
-def automatic_head(project, number):
-    """Return a verified, eligible current head. No forge read is made in manual mode."""
-    policy = project.auto_review
-    if policy.mode == "manual":
+def automatic_head(project, number, *, timeout=5):
+    """Return an eligible current head. No forge read is made in manual mode."""
+    if project.auto_review.mode == "manual":
         return None
-    context = run_forge("automatic-review-context", project, numbers=[number])
-    author = context.get("authorId")
-    source, target = context.get("sourceRepoId"), context.get("targetRepoId")
-    head, base = context.get("headSha"), context.get("baseRef")
-    if (context.get("url") == project.change_url(number)
-            and context.get("state") in ("open", "opened") and context.get("draft") is False
-            and type(author) is int and author in policy.contributors
-            and type(source) is int and type(target) is int and source == target and target > 0
-            and isinstance(base, str) and base in policy.target_branches and valid_sha(head)):
-        return head
+    context = run_forge("automatic-review-context", project, numbers=[number], timeout=timeout)
+    if eligible_automatic_context(project, number, context):
+        return context["headSha"]
 
 
 def discover_automatic(project, numbers, jobs):
-    for number in numbers:
-        if project.auto_review.mode == "once-when-ready" and jobs.automatic_spent(project.key, number):
+    # Resume after the previous candidate even when that read failed or a change closed.
+    # Give comment discovery the earlier part of each cycle and bound this optional work.
+    numbers = sorted(numbers)
+    offset = bisect_right(numbers, jobs.automatic_cursor.get(project.key, 0))
+    order = numbers[offset:] + numbers[:offset]
+    deadline = time.monotonic() + 10
+    once = project.auto_review.mode == "once-when-ready"
+    for number in order[:16]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        jobs.automatic_cursor[project.key] = number
+        if once and jobs.automatic_spent(project.key, number):
             continue
         try:
-            head = automatic_head(project, number)
+            head = automatic_head(project, number, timeout=min(5, remaining))
         except Exception:
             log.exception("Could not verify automatic review eligibility for %s #%d", project.key, number)
             continue
         if head:
-            jobs.enqueue_automatic(project.key, number, head, once=project.auto_review.mode == "once-when-ready")
+            jobs.enqueue_automatic(project.key, number, head, once=once)
 
 
 def comment_threads(project, numbers, *, verb="comments"):
@@ -272,7 +276,8 @@ def refresh_shepherd_commands(queue, project, number):
     return shepherd_commands(queue, project, number, notes, queue.activated(project.key), True)[1]
 
 
-def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, review_numbers=(), seen=None):
+def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, review_numbers=(), seen=None,
+                 automatic_numbers=None):
     """Read new requests; return how many open changes were read and how many were left for a later cycle.
 
     idle is (poll interval, cap). A change whose complete read found nothing new waits twice as long
@@ -301,9 +306,8 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
             shepherd = None
             handoff_failed = True
     due = [number for number in numbers if number not in waiting]
-    if project.auto_review.mode != "manual":
-        discover_automatic(project, due, jobs)
     read = 0
+    open_numbers = numbers
     for numbers in batched(due, 16):
         try:
             threads, complete = comment_threads(project, numbers)
@@ -356,6 +360,8 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
             jobs.observed(project.key, [(number, *signature(notes), number in active)
                                         for number, notes in threads.items() if complete or number in active],
                           time.time(), *idle)
+    if automatic_numbers is not None and project.auto_review.mode != "manual":
+        automatic_numbers[project.key] = open_numbers
     if handoff_failed:
         # Public requests from this read have been recorded. A discovered stop may still
         # be uncommitted, so the caller must defer this project's private inference until the next read.

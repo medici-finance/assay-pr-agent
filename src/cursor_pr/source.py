@@ -239,7 +239,20 @@ class Change:
     patch_base: str = ""  # immutable preimage commit when the comparison supplies it
 
 
-def open_change(address, expected_url, project):
+def eligible_automatic_context(project, number, context):
+    """An automatic request requires known author, open state, readiness and same-repository IDs."""
+    policy = project.auto_review
+    author = context.get("authorId")
+    source, target = context.get("sourceRepoId"), context.get("targetRepoId")
+    head, base = context.get("headSha"), context.get("baseRef")
+    return (policy.mode != "manual" and context.get("url") == project.change_url(number)
+            and context.get("state") in ("open", "opened") and context.get("draft") is False
+            and type(author) is int and author in policy.contributors
+            and type(source) is int and type(target) is int and source == target and target > 0
+            and isinstance(base, str) and base in policy.target_branches and valid_sha(head))
+
+
+def open_change(address, expected_url, project, *, automatic=False):
     """The number of an open change of the configured project and the forge's first read of it, head included."""
     if not re.fullmatch(r"[\w.\-]+/[\w.\-]+#[1-9][0-9]*", address):
         raise ReviewError("Use an owner/repo#number address from the configured projects")
@@ -247,7 +260,8 @@ def open_change(address, expected_url, project):
     if project is None or repo != project.slug:
         raise ReviewError("Use a --change address from the configured review projects")
     numbers = [int(number)]
-    first = run_forge("change", project, numbers=numbers)
+    verb = "automatic-review-context" if automatic else "change"
+    first = run_forge(verb, project, numbers=numbers)
     if first.get("url") != (expected_url or project.change_url(number)) or first.get("state") not in ("open", "opened"):
         raise ReviewError("Forge resolved a different or closed change")
     if not valid_sha(first.get("headSha")):
@@ -255,14 +269,24 @@ def open_change(address, expected_url, project):
     return numbers, first
 
 
-def forge_change(address, expected_url=None, *, project=None, with_description=False):
-    numbers, first = open_change(address, expected_url, project)
+def forge_change(address, expected_url=None, *, project=None, with_description=False, automatic=False):
+    if automatic:
+        numbers, first = open_change(address, expected_url, project, automatic=True)
+        if not eligible_automatic_context(project, numbers[0], first):
+            raise ReviewError("Change is no longer eligible for automatic review")
+    else:
+        numbers, first = open_change(address, expected_url, project)
     head = first["headSha"]
     result = run_forge("change-files", project, numbers=numbers)
     if result.get("headSha") != head:
         raise ReviewError("Forge files do not match the reviewed head")
     last = None
-    if with_description:
+    if automatic:
+        last = run_forge("automatic-review-context", project, numbers=numbers)
+        if not eligible_automatic_context(project, numbers[0], last) or any(
+                first.get(key) != last.get(key) for key in ("authorId", "sourceRepoId", "targetRepoId")):
+            raise ReviewError("Automatic review eligibility changed during the forge read")
+    elif with_description:
         try:
             last = run_forge("change-with-description", project, numbers=numbers)
         except (OSError, ReviewError, ValueError, subprocess.TimeoutExpired):

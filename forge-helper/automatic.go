@@ -7,7 +7,7 @@ import (
 )
 
 type automaticContext struct {
-	forgechange.Change
+	describedChange
 	AuthorID     int64 `json:"authorId,omitempty"`
 	Draft        *bool `json:"draft"`
 	SourceRepoID int64 `json:"sourceRepoId,omitempty"`
@@ -15,7 +15,7 @@ type automaticContext struct {
 }
 
 func (c *forgeCapture) automaticContext(change forgechange.Change, forge string) automaticContext {
-	result := automaticContext{Change: change}
+	result := automaticContext{describedChange: c.describe(change, forge)}
 	type branch struct {
 		Repo struct {
 			ID int64 `json:"id"`

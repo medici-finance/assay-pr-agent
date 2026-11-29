@@ -1,3 +1,5 @@
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -7,8 +9,9 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from cursor_pr import cli
 from cursor_pr.config import AutoReview, load_config, project_from
-from cursor_pr.discovery import automatic_head, poll_project
+from cursor_pr.discovery import automatic_head, discover_automatic, poll_project
 from cursor_pr.poll import Jobs, cycle, run_review
 
 
@@ -52,7 +55,7 @@ class AutomaticReviewTests(unittest.TestCase):
         for project in (self.project, gitlab):
             with patch("cursor_pr.discovery.run_forge", return_value=self.detail(project)) as forge:
                 self.assertEqual(automatic_head(project, 3), HEAD)
-                forge.assert_called_once_with("automatic-review-context", project, numbers=[3])
+                forge.assert_called_once_with("automatic-review-context", project, numbers=[3], timeout=5)
                 for denied in (dict(draft=True), dict(draft=None), dict(authorId=11), dict(sourceRepoId=32),
                                dict(sourceRepoId=None), dict(baseRef="test"), dict(state="closed"),
                                dict(headSha="unknown"), dict(url="https://other.invalid/change/3")):
@@ -68,63 +71,117 @@ class AutomaticReviewTests(unittest.TestCase):
         with patch("cursor_pr.discovery.open_changes", return_value=([3], True)), \
              patch("cursor_pr.discovery.comment_threads", return_value=({3: []}, True)), \
              patch("cursor_pr.discovery.run_forge", return_value=self.detail(project, headSha=head, **changes)):
-            poll_project(project, self.jobs, self.since[project.key])
+            open_numbers = {}
+            poll_project(project, self.jobs, self.since[project.key], automatic_numbers=open_numbers)
+            if project.key in open_numbers:
+                discover_automatic(project, open_numbers[project.key], self.jobs)
 
     def dispatch(self, head=HEAD, project=None, setup_changed=lambda: False):
         project = project or self.project
-        with patch("cursor_pr.poll.poll_project"), patch("cursor_pr.poll.automatic_head", return_value=head) as fresh, \
-             patch("cursor_pr.poll.run_review", return_value="reviewed") as review:
+
+        def child(project, number, state, tier, comment, *, automatic_pin):
+            if head != automatic_pin:
+                return "failed"
+            args = SimpleNamespace(forge_project=project, own_row=True, queue=state / "requests.sqlite3",
+                                   request=(project.key, str(number), str(comment)))
+            cli.claim_head(args, head)
+            return "reviewed"
+
+        with patch("cursor_pr.poll.poll_project"), patch("cursor_pr.poll.run_review", side_effect=child) as review:
             cycle({project.key: project}, self.state, self.jobs, self.since, setup_changed=setup_changed)
-            return review.mock_calls, fresh.mock_calls
+            return review.mock_calls
+
+    def cli_dispatch(self, first, last, project):
+        stdout, stderr = io.StringIO(), io.StringIO()
+
+        def supervised(args, *, cwd, env):
+            patches = dict(headSha=first["headSha"], complete=True, changedFiles=0, files=[])
+            with patch.dict(os.environ, env, clear=True), patch("sys.argv", ["cursor-review", *args[4:]]), \
+                 patch("cursor_pr.source.run_forge", side_effect=[first, patches, last]), \
+                 patch("cursor_pr.cli.publish"), redirect_stdout(stdout), redirect_stderr(stderr):
+                cli.main()
+            return stdout.getvalue()
+
+        with patch("cursor_pr.poll.poll_project"), patch("cursor_pr.poll.supervised", side_effect=supervised):
+            cycle({project.key: project}, self.state, self.jobs, self.since)
+        return stdout.getvalue(), stderr.getvalue()
 
     def test_on_push_dedupes_nonconsecutive_heads_and_restarts(self):
         self.discover()
         self.discover()
-        calls, _ = self.dispatch()
+        calls = self.dispatch()
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0].args, (self.project, 3, self.state, "regular", 0))
         self.assertEqual(calls[0].kwargs, {"automatic_pin": HEAD})
         self.jobs = Jobs(self.state)
         self.discover()
-        self.assertEqual(self.dispatch()[0], [])
+        self.assertEqual(self.dispatch(), [])
         self.discover(NEXT)
-        self.assertEqual(self.dispatch(NEXT)[0][0].kwargs, {"automatic_pin": NEXT})
+        self.assertEqual(self.dispatch(NEXT)[0].kwargs, {"automatic_pin": NEXT})
         self.discover()
-        self.assertEqual(self.dispatch()[0], [])
+        self.assertEqual(self.dispatch(), [])
 
     def test_once_waits_for_ready_and_dispatches_at_most_once_across_heads(self):
         project = replace(self.project, auto_review=replace(self.project.auto_review, mode="once-when-ready"))
         self.discover(project=project, draft=True)
-        self.assertEqual(self.dispatch(project=project)[0], [])
+        self.assertEqual(self.dispatch(project=project), [])
         self.discover(project=project)
-        self.assertEqual(len(self.dispatch(project=project)[0]), 1)
+        self.assertEqual(len(self.dispatch(project=project)), 1)
         self.discover(NEXT, project=project)
-        self.assertEqual(self.dispatch(NEXT, project=project)[0], [])
+        self.assertEqual(self.dispatch(NEXT, project=project), [])
 
     def test_stale_and_disabled_jobs_can_be_rediscovered_without_spending(self):
         self.discover()
-        self.assertEqual(self.dispatch(NEXT)[0], [])
-        self.discover(NEXT)
-        disabled = replace(self.project, auto_review=AutoReview())
-        self.assertEqual(self.dispatch(None, project=disabled)[0], [])
+        detail = self.detail(changedFiles=0)
+        _, failure = self.cli_dispatch(detail, detail | {"draft": True}, self.project)
+        self.assertIn("eligibility changed", failure)
         self.assertFalse(self.jobs.automatic_spent(self.project.key, 3))
         self.discover(NEXT)
-        self.assertEqual(self.dispatch(NEXT, setup_changed=Mock(side_effect=[False, True]))[0], [])
+        disabled = replace(self.project, auto_review=AutoReview())
+        self.assertEqual(self.dispatch(None, project=disabled), [])
+        self.assertFalse(self.jobs.automatic_spent(self.project.key, 3))
         self.discover(NEXT)
-        self.assertEqual(len(self.dispatch(NEXT)[0]), 1)
+        self.assertEqual(self.dispatch(NEXT, setup_changed=Mock(return_value=True)), [])
+        self.discover(NEXT)
+        self.assertEqual(len(self.dispatch(NEXT)), 1)
 
     def test_started_dispatch_with_a_reservation_is_not_replayed(self):
         self.discover()
         job = self.jobs.next()
-        self.assertTrue(self.jobs.reserve_automatic(job, HEAD, once=False))
+        cli.claim_head(SimpleNamespace(forge_project=self.project, own_row=True,
+                                       queue=self.state / "requests.sqlite3", request=job), HEAD)
         self.jobs = Jobs(self.state)
         self.discover()
         self.assertIsNone(self.jobs.next())
 
+    def test_cli_pins_and_reserves_only_after_same_head_eligibility(self):
+        project = replace(self.project, auto_review=replace(self.project.auto_review, mode="once-when-ready"))
+        self.discover(project=project)
+        detail = self.detail(project, changedFiles=0)
+        _, failure = self.cli_dispatch(detail, detail | {"baseRef": "outside-policy"}, project)
+        self.assertIn("eligibility changed", failure)
+        self.assertFalse(self.jobs.automatic_spent(project.key, 3))
+        self.discover(NEXT, project=project)
+        detail["headSha"] = NEXT
+        output, failure = self.cli_dispatch(detail, detail, project)
+        self.assertEqual(json.loads(output)["head"], NEXT, failure)
+        self.assertTrue(self.jobs.automatic_spent(project.key, 3))
+
+    def test_discovery_rotates_and_manual_jobs_have_priority(self):
+        with patch("cursor_pr.discovery.automatic_head", return_value=HEAD) as eligible:
+            discover_automatic(self.project, list(range(1, 21)), self.jobs)
+            self.assertEqual([call.args[1] for call in eligible.call_args_list], list(range(1, 17)))
+            eligible.reset_mock()
+            discover_automatic(self.project, list(range(1, 21)), self.jobs)
+            self.assertEqual([call.args[1] for call in eligible.call_args_list],
+                             list(range(17, 21)) + list(range(1, 13)))
+        self.jobs.enqueue(self.project.key, 3, 12)
+        self.assertEqual(self.jobs.next(), (self.project.key, 3, 12))
+
     def test_project_default_selects_tier_and_automatic_request_posts_expected_head(self):
         self.discover()
         project = SimpleNamespace(**self.project.__dict__, default_tier="mid", key=self.project.key)
-        calls, _ = self.dispatch(project=project)
+        calls = self.dispatch(project=project)
         self.assertEqual(calls[0].args[3], "mid")
         result = json.dumps(dict(state="reviewed", publication="posted-or-already-present"))
         with patch("cursor_pr.poll.history.interval", return_value=0), \
