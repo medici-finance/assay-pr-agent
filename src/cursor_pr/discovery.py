@@ -390,10 +390,15 @@ def writer_reads(jobs, intake, acknowledge, queued=(), dispatch=None):
                         noted += 1
                         reads += NOTE_REQUESTS
                         order[note_key] = jobs.next_read_turn()
-                    if record_review(project, jobs, number, comments[comment], acknowledge, bounded=True) is None:
+                    recorded = record_review(project, jobs, number, comments[comment], acknowledge, bounded=True)
+                    if recorded is None:
                         settled = False
                     else:
                         order.pop(note_key, None)
+                        if recorded and gitlab:
+                            # The new review waits for its own read: the group keeps its turn as a dispatch
+                            # item instead of arriving again behind newer work.
+                            settled = False
             if not gitlab and decision is not None and dispatch is not None:
                 dispatch_queued()
             if settled:

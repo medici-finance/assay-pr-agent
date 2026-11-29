@@ -996,6 +996,32 @@ class RequesterAccessTests(unittest.TestCase):
         self.assertEqual(read.count(41), discovery.NOTES_PER_TURN)
         self.assertTrue(jobs.recorded(project.key, 4, 2000))  # The other author is read in the first cycle.
 
+    def test_a_review_a_gitlab_note_queued_keeps_its_turn_ahead_of_new_arrivals(self):
+        projects = {project.key: project for project in (self.gitlab, self.github)}
+        since = {key: datetime(2026, 1, 1, tzinfo=timezone.utc) for key in projects}
+        jobs = Jobs(self.state)
+        runner = Mock(return_value="reviewed")
+        gitlab = {3: [self.review_note(self.gitlab, 3, 41, 81)]}
+        # Next cycle, 16 new intake groups arrive, enough to use the whole cycle's requests.
+        arrivals = {number: [self.review_note(self.github, number, 100 + number, 1000 + number)] for number in range(4, 20)}
+        listings = {self.gitlab.key: gitlab, self.github.key: {}}
+
+        def listed(project, numbers):
+            return {number: listings[project.key][number] for number in numbers}, True
+
+        with patch.object(discovery, "open_changes", side_effect=lambda project: (sorted(listings[project.key]), True)), \
+             patch.object(discovery, "comment_threads", side_effect=listed), \
+             patch.object(discovery, "verified_gitlab_note", side_effect=lambda *_, seconds: dict(id=81)), \
+             patch.object(requester_access, "allowed",
+                          side_effect=lambda project, number, author: None if author > 100 else True):
+            cycle(projects, self.state, jobs, since, runner)
+            self.assertTrue(jobs.recorded(self.gitlab.key, 3, 81))
+            runner.assert_not_called()  # Queued by the note read; it waits for its own read.
+            listings[self.github.key] = arrivals
+            cycle(projects, self.state, jobs, since, runner)
+        runner.assert_called_once()
+        self.assertEqual(runner.call_args.args[:2], (self.gitlab, 3))
+
     def test_a_further_queued_request_waits_when_its_read_is_unavailable(self):
         since = {self.github.key: datetime(2026, 1, 1, tzinfo=timezone.utc)}
         jobs = Jobs(self.state)
@@ -1125,7 +1151,8 @@ class RequesterAccessTests(unittest.TestCase):
         self.assertEqual([call.args[2] for call in lookup.call_args_list], [41, 42])
         self.assertTrue(jobs.recorded(project.key, 3, 82))
         self.assertFalse(jobs.recorded(project.key, 3, 81))
-        self.assertEqual(set(jobs.read_order), {(project.key, 3, 41), (project.key, 3, 41, 81)})  # Its group and its note.
+        # 41's group and note wait for a read; 42's group keeps its turn for the review its note queued.
+        self.assertEqual(set(jobs.read_order), {(project.key, 3, 41), (project.key, 3, 41, 81), (project.key, 3, 42)})
 
     def test_unresolved_permission_reads_do_not_starve_other_authors(self):
         project = self.github
