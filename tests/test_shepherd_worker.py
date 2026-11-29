@@ -358,7 +358,8 @@ class ForgeTests(unittest.TestCase):
                     dict(name="tests", build_ids=[11], test_cases=[dict(name="first",status="failed")]),
                     dict(name="lint", build_ids=[20], test_cases=[dict(name="style",status="failed")])]),
                 "/pipelines/9/jobs?scope%5B%5D=failed&per_page=100": [dict(name="tests",id=11,allow_failure=False,
-                    failure_reason="script_failure")]}
+                    failure_reason="script_failure")],
+                "/pipelines/9/bridges?scope%5B%5D=failed&per_page=100": []}
         forge.get = rows.__getitem__
         suites = rows["/pipelines/9/test_report"]["test_suites"]
         jobs = rows["/pipelines/9/jobs?scope%5B%5D=failed&per_page=100"]
@@ -384,6 +385,30 @@ class ForgeTests(unittest.TestCase):
         self.assertEqual(sharded, forge.gitlab_snapshot(1, {"id":3}).ci_identities)
         rows["/pipelines/9/jobs?scope%5B%5D=failed&per_page=100"] = []
         with self.assertRaisesRegex(Handoff, "downstream"):
+            forge.gitlab_snapshot(1, {"id":3})
+
+    def test_failed_bridge_beside_a_failed_job_hands_off(self):
+        # GitLab's jobs endpoint omits trigger jobs, so a failed downstream pipeline must be
+        # read from the bridges endpoint before an ordinary failure counts as repair evidence.
+        project = Project("gitlab", "https://gitlab.example/g/r", "g/r", Path("/tmp"), frozenset({1}))
+        forge = Forge(project, "unused", True, "work/", set())
+        self.addCleanup(forge.client.close)
+        head = "a"*40
+        bridges = "/pipelines/9/bridges?scope%5B%5D=failed&per_page=100"
+        jobs = "/pipelines/9/jobs?scope%5B%5D=failed&per_page=100"
+        rows = {"/merge_requests/1": dict(iid=1,state="opened",source_project_id=3,target_project_id=3,
+                sha=head,target_branch="main",source_branch="work/x",head_pipeline=dict(sha=head,id=9,status="failed")),
+                "/repository/branches/main": dict(commit=dict(id="b"*40)), "/merge_requests/1/discussions?per_page=100": [],
+                "/pipelines/9/test_report": dict(test_suites=[]),
+                jobs: [dict(name="tests",id=11,allow_failure=False,failure_reason="script_failure")],
+                bridges: [dict(name="deploy",id=12,allow_failure=False,status="failed")]}
+        forge.get = rows.__getitem__
+        with self.assertRaisesRegex(Handoff, "downstream"):
+            forge.gitlab_snapshot(1, {"id":3})
+        rows[bridges][0]["allow_failure"] = True
+        self.assertTrue(forge.gitlab_snapshot(1, {"id":3}).evidence)
+        rows[bridges] = [dict(name=f"b{i}", id=i, allow_failure=True, status="failed") for i in range(100)]
+        with self.assertRaisesRegex(Handoff, "complete set"):
             forge.gitlab_snapshot(1, {"id":3})
 
     def test_github_checks_bind_app_name_and_sha(self):

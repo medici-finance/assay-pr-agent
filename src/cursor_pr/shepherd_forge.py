@@ -186,6 +186,13 @@ class Forge:
         ci_keys = []
         if pipeline.get("sha") == head and pipeline.get("status") == "failed":
             jobs = self.get(f'/pipelines/{int(pipeline["id"])}/jobs?scope%5B%5D=failed&per_page=100')
+            # The jobs endpoint omits trigger (bridge) jobs. A failed downstream pipeline is not
+            # visible here, so an ordinary failure beside it would be incomplete repair evidence.
+            bridges = self.get(f'/pipelines/{int(pipeline["id"])}/bridges?scope%5B%5D=failed&per_page=100')
+            if len(jobs) >= 100 or len(bridges) >= 100:
+                raise Handoff("The complete set of failed CI jobs could not be read.")
+            if any(bridge.get("allow_failure") is not True for bridge in bridges):
+                raise Handoff("A downstream pipeline failed. Inspect downstream CI.")
             report = self.get(f'/pipelines/{int(pipeline["id"])}/test_report')
             failures = sorted({(case.get("classname") or "") + "/" + case["name"]
                                for suite in report["test_suites"] for case in suite["test_cases"]
