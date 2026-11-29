@@ -21,6 +21,9 @@ def anchors(files):
     return {path: {n + 1: text for n, text in enumerate(lines)} for path, lines in files.items()}
 
 
+def counts(open_findings, repeated):
+    return {"open": open_findings, "repeated": repeated, "fixed": 0, "dismissed": 0, "accept_rate": None}
+
 class OutcomeTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -57,7 +60,7 @@ class OutcomeTests(unittest.TestCase):
 
     def test_first_publication_records_one_open_sighting(self):
         tracked = self.record("a", [finding("a.py", 1)], anchors({"a.py": ["suspect()"]}))
-        self.assertEqual(tracked, {"open": 1, "repeated": 0})
+        self.assertEqual(tracked, counts(1, 0))
 
     def test_ledger_is_private_even_with_a_permissive_umask(self):
         previous = os.umask(0o022)
@@ -72,7 +75,7 @@ class OutcomeTests(unittest.TestCase):
         issue = finding("a.py", 2)
         for head in ("a", "b", "c", "c"):
             tracked = self.record(head, [issue], shown)
-        self.assertEqual(tracked, {"open": 1, "repeated": 2})
+        self.assertEqual(tracked, counts(1, 2))
         with sqlite3.connect(self.tmp / outcomes.NAME) as db:
             self.assertEqual(db.execute("SELECT COUNT(DISTINCT thread) FROM findings").fetchone(), (1,))
 
@@ -81,19 +84,19 @@ class OutcomeTests(unittest.TestCase):
         issue = finding("a.py", 1)
         for head in ("a", "b", "a"):
             tracked = self.record(head, [issue], shown)
-        self.assertEqual(tracked, {"open": 1, "repeated": 1})
+        self.assertEqual(tracked, counts(1, 1))
 
     def test_unique_neighbors_can_follow_a_shift_in_line_numbers(self):
         first = anchors({"a.py": ["before()", "suspect()", "after()"]})
         shifted = anchors({"a.py": ["inserted()", "before()", "suspect()", "after()"]})
         self.record("a", [finding("a.py", 2)], first)
-        self.assertEqual(self.record("b", [finding("a.py", 3)], shifted), {"open": 1, "repeated": 1})
+        self.assertEqual(self.record("b", [finding("a.py", 3)], shifted), counts(1, 1))
 
     def test_conflicting_context_keeps_an_identical_line_separate(self):
         first = anchors({"a.py": ["before()", "suspect()", "after()"]})
         edited = anchors({"a.py": ["another()", "suspect()", "other()"]})
         self.record("a", [finding("a.py", 2)], first)
-        self.assertEqual(self.record("b", [finding("a.py", 2)], edited), {"open": 2, "repeated": 0})
+        self.assertEqual(self.record("b", [finding("a.py", 2)], edited), counts(2, 0))
 
     def test_an_edit_and_a_narrower_citation_both_leave_the_original_open(self):
         shown = anchors({"a.py": ["before()", "connect()", "send(secret)", "after()"]})
@@ -101,31 +104,31 @@ class OutcomeTests(unittest.TestCase):
         self.record("a", [finding("a.py", 2, end=3)], shown)
         self.record("b", [finding("a.py", 2, end=3)], edited)
         tracked = self.record("c", [finding("a.py", 3)], shown)
-        self.assertEqual(tracked, {"open": 3, "repeated": 0})
+        self.assertEqual(tracked, counts(3, 0))
 
     def test_missing_findings_and_deleted_files_remain_open(self):
         shown = anchors({"a.py": ["suspect()"]})
         self.record("a", [finding("a.py", 1)], shown)
-        self.assertEqual(self.record("b", [], shown), {"open": 1, "repeated": 0})
-        self.assertEqual(self.record("c", [], {}), {"open": 1, "repeated": 0})
+        self.assertEqual(self.record("b", [], shown), counts(1, 0))
+        self.assertEqual(self.record("c", [], {}), counts(1, 0))
 
     def test_partial_coverage_does_not_establish_a_unique_occurrence(self):
         shown = anchors({"a.py": ["suspect()"]})
         issue = finding("a.py", 1)
         self.record("a", [issue], shown, complete=set())
         self.record("b", [issue], shown, complete=set())
-        self.assertEqual(self.record("c", [issue], shown), {"open": 3, "repeated": 0})
+        self.assertEqual(self.record("c", [issue], shown), counts(3, 0))
 
     def test_duplicate_source_in_the_review_never_identifies_a_repeat(self):
         shown = anchors({"a.py": ["suspect()", "separator()", "suspect()"]})
         self.record("a", [finding("a.py", 1)], shown)
-        self.assertEqual(self.record("b", [finding("a.py", 3)], shown), {"open": 2, "repeated": 0})
+        self.assertEqual(self.record("b", [finding("a.py", 3)], shown), counts(2, 0))
 
     def test_overlapping_ranges_do_not_greedily_consume_a_repeat(self):
         shown = anchors({"a.py": [f"unique_{n}()" for n in range(1, 12)]})
         self.record("a", [finding("a.py", 3), finding("a.py", 7)], shown)
         report = self.record("b", [finding("a.py", 1, end=10), finding("a.py", 6, end=8)], shown)
-        self.assertEqual(report, {"open": 4, "repeated": 0})
+        self.assertEqual(report, counts(4, 0))
 
     def test_more_than_one_prior_candidate_keeps_all_sightings_open(self):
         first = anchors({"a.py": ["before()", "suspect()", "after()"]})
@@ -133,26 +136,26 @@ class OutcomeTests(unittest.TestCase):
         shifted = {"a.py": {9: "before()", 10: "suspect()", 11: "after()"}}
         self.record("a", [finding("a.py", 2)], first)
         self.record("b", [finding("a.py", 10)], moved)
-        self.assertEqual(self.record("c", [finding("a.py", 10)], shifted), {"open": 3, "repeated": 0})
+        self.assertEqual(self.record("c", [finding("a.py", 10)], shifted), counts(3, 0))
 
     def test_scope_and_wording_are_part_of_repeat_identity(self):
         shown = anchors({"a.py": ["suspect()"]})
         self.record("a", [finding("a.py", 1)], shown)
         self.record("a", [finding("a.py", 1)], shown, address=CHANGE_URL + "0")
-        self.assertEqual(self.record("b", [finding("a.py", 1, "Different")], shown), {"open": 2, "repeated": 0})
+        self.assertEqual(self.record("b", [finding("a.py", 1, "Different")], shown), counts(2, 0))
 
     def test_interior_blank_lines_and_indentation_are_part_of_the_exact_quote(self):
         first = anchors({"a.py": ['send("""first', "", 'last""")']})
         edited = anchors({"a.py": ['send("""first', " ", 'last""")']})
         issue = finding("a.py", 1, end=3)
         self.record("a", [issue], first)
-        self.assertEqual(self.record("b", [issue], edited), {"open": 2, "repeated": 0})
+        self.assertEqual(self.record("b", [issue], edited), counts(2, 0))
 
     def test_unshown_lines_inside_a_citation_are_not_linkable(self):
         shown = {"a.py": {1: "first()", 3: "last()"}}
         issue = finding("a.py", 1, end=3)
         self.record("a", [issue], shown)
-        self.assertEqual(self.record("b", [issue], shown), {"open": 2, "repeated": 0})
+        self.assertEqual(self.record("b", [issue], shown), counts(2, 0))
 
     def test_legacy_outcomes_are_reopened_and_sightings_are_preserved(self):
         shown = anchors({"a.py": ["suspect()"]})
@@ -161,24 +164,24 @@ class OutcomeTests(unittest.TestCase):
             db.execute("ALTER TABLE findings DROP COLUMN thread")
             db.execute("UPDATE findings SET status='fixed', later_head='b', cited=?", (json.dumps(["suspect()"]),))
             db.execute("PRAGMA user_version=1")
-        self.assertEqual(self.record("b", [], {}), {"open": 1, "repeated": 0})
+        self.assertEqual(self.record("b", [], {}), counts(1, 0))
         with sqlite3.connect(self.tmp / outcomes.NAME) as db:
             self.assertEqual(db.execute("SELECT head, length(thread), later_head FROM findings").fetchall(), [("a", 24, None)])
 
     def test_legacy_prepared_reports_keep_sightings_and_drop_inferred_outcomes(self):
         old = ["https://github.com/org/repo/pull", 7, "a", [["fixed"]], [["a.py", 1, 1, "old", '["suspect()"]']]]
-        self.assertEqual(outcomes.commit(self.tmp, old), {"open": 1, "repeated": 0})
-        self.assertEqual(outcomes.commit(self.tmp, old), {"open": 1, "repeated": 0})
+        self.assertEqual(outcomes.commit(self.tmp, old), counts(1, 0))
+        self.assertEqual(outcomes.commit(self.tmp, old), counts(1, 0))
 
     def test_preview_is_recomputed_against_sightings_published_before_retry(self):
         shown = anchors({"a.py": ["suspect()"]})
         issue = finding("a.py", 1)
         self.record("a", [issue], shown)
         tracked, plan = outcomes.prepare(self.tmp, CHANGE_URL, "b", [], {}, set())
-        self.assertEqual(tracked, {"open": 1, "repeated": 0})
+        self.assertEqual(tracked, counts(1, 0))
         self.record("b", [issue], shown)
-        self.assertEqual(outcomes.preview(self.tmp, plan), {"open": 1, "repeated": 1})
-        self.assertEqual(outcomes.commit(self.tmp, plan), {"open": 1, "repeated": 1})
+        self.assertEqual(outcomes.preview(self.tmp, plan), counts(1, 1))
+        self.assertEqual(outcomes.commit(self.tmp, plan), counts(1, 1))
 
     def test_a_prepared_publication_can_be_retried_without_recording_twice(self):
         head = "a" * 40
@@ -195,7 +198,7 @@ class OutcomeTests(unittest.TestCase):
             self.assertFalse((self.tmp / outcomes.NAME).exists())
             posted, _ = cli.run_request(args)
             rerun, _ = cli.run_request(args)
-        self.assertEqual(posted["outcomes"], {"open": 1, "repeated": 0})
+        self.assertEqual(posted["outcomes"], counts(1, 0))
         self.assertEqual(rerun["outcomes"], posted["outcomes"])
         self.assertNotIn("_outcome_plan", posted)
 
@@ -206,7 +209,7 @@ class OutcomeTests(unittest.TestCase):
         with patch.object(cli.receipt, "render", return_value=("Cost", "Coverage")), \
              patch.object(cli, "post_comment") as post:
             cli.publish("org/repo#7", head, report)
-            cli.publish("org/repo#7", head, dict(report, outcomes={"open": 1, "repeated": 1}))
+            cli.publish("org/repo#7", head, dict(report, outcomes=counts(1, 1)))
         first, later = post.call_args_list
         self.assertNotIn("Tracked findings", first.args[3])
         self.assertIn("1 repeat sightings", later.args[3])
@@ -216,10 +219,10 @@ class OutcomeTests(unittest.TestCase):
         issue = finding("app.py", 2)
         lines = ["before()", "suspect()", "after()"]
         first, body = self.review("a" * 40, lines, [issue], "--post")
-        self.assertEqual(first["outcomes"], {"open": 1, "repeated": 0})
+        self.assertEqual(first["outcomes"], counts(1, 0))
         self.assertIn("1 open. 0 repeat sightings", body)
         later, body = self.review("b" * 40, lines, [issue], "--post")
-        self.assertEqual(later["outcomes"], {"open": 1, "repeated": 1})
+        self.assertEqual(later["outcomes"], counts(1, 1))
         self.assertIn("1 open. 1 repeat sightings", body)
         self.assertNotIn("accept rate", body)
 
@@ -243,7 +246,7 @@ class OutcomeTests(unittest.TestCase):
         failed, _ = self.review("c" * 40, ["suspect()"], [issue], "--post", fail_post=True)
         self.assertNotIn("outcomes", failed)
         observed, _ = outcomes.prepare(self.tmp, CHANGE_URL, "c" * 40, [], {}, set())
-        self.assertEqual(observed, {"open": 1, "repeated": 0})
+        self.assertEqual(observed, counts(1, 0))
 
 
 if __name__ == "__main__":

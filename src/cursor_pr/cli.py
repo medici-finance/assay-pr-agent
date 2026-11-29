@@ -498,7 +498,11 @@ def render_publication(format_summary, report, max_bytes):
 def tracked_summary(tracked):
     if not tracked or not any(tracked.values()):
         return []
-    return [f"Tracked findings for this change: {tracked['open']} open. {tracked['repeated']} repeat sightings."]
+    rows = [f"Tracked findings for this change: {tracked['open']} open. {tracked['repeated']} repeat sightings."]
+    if tracked.get("accept_rate") is not None:
+        rows.append(f"Confirmed dispositions: {tracked['fixed']} fixed, {tracked['dismissed']} dismissed. "
+                    f"Accept rate {tracked['accept_rate']}%.")
+    return rows
 
 
 def publish(address, head, report, *, project=None, state=None):

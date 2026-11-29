@@ -1,0 +1,89 @@
+import io
+import json
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+
+from cursor_pr import cli, outcome_cli, outcomes
+
+
+CHANGE = "https://github.com/acme/app/pull/7"
+FIRST, NEXT = "a" * 40, "b" * 40
+SOURCE = {"app.py": {1: "before()", 2: "suspect()", 3: "after()", 4: "other()"}}
+FINDING = {"path": "app.py", "line": 2, "end_line": 2, "title": "First", "message": "Why it matters"}
+
+
+class DispositionTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state = Path(tmp.name)
+
+    def post(self, head=FIRST, findings=(FINDING,)):
+        _, plan = outcomes.prepare(self.state, CHANGE, head, findings, SOURCE, {"app.py"})
+        return outcomes.commit(self.state, plan)
+
+    def run_cli(self, *args, change=CHANGE):
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            self.assertEqual(outcome_cli.main(["--state-dir", str(self.state), "--change", change, *args]), 0)
+        return json.loads(stdout.getvalue())
+
+    def mark(self, finding, disposition, **options):
+        return self.run_cli("--finding", finding["id"], "--head", finding["head"],
+                            "--disposition", disposition, **options)["outcomes"]
+
+    def test_reports_only_confirmed_dispositions_in_the_rate(self):
+        other = dict(FINDING, line=4, end_line=4, title="Second")
+        pending = dict(FINDING, title="Third")
+        self.post(findings=(FINDING, other, pending))
+        listed = {row["title"]: row for row in self.run_cli()["findings"]}
+        first, second = listed["First"], listed["Second"]
+        self.assertEqual(first["disposition"], "pending")
+        self.assertNotIn("source", first)
+        fixed = self.mark(first, "fixed")
+        self.assertEqual((fixed["fixed"], fixed["dismissed"], fixed["open"], fixed["accept_rate"]), (1, 0, 2, 100))
+        both = self.mark(second, "dismissed")
+        self.assertEqual((both["fixed"], both["dismissed"], both["open"], both["accept_rate"]), (1, 1, 1, 50))
+        self.assertIn("Accept rate 50%", " ".join(cli.tracked_summary(both)))
+        self.assertEqual(listed["Third"]["disposition"], "pending")
+        cleared = self.mark(first, "pending")
+        self.assertEqual((cleared["fixed"], cleared["dismissed"], cleared["open"], cleared["accept_rate"]), (0, 1, 2, 0))
+
+    def test_a_later_repeat_needs_a_fresh_confirmation(self):
+        self.post()
+        finding, = self.run_cli()["findings"]
+        self.assertEqual(self.mark(finding, "fixed")["accept_rate"], 100)
+        next_report = self.post(NEXT)
+        self.assertEqual((next_report["repeated"], next_report["open"], next_report["accept_rate"]), (1, 1, None))
+        current, = self.run_cli()["findings"]
+        self.assertEqual((current["id"], current["head"], current["disposition"]), (finding["id"], NEXT, "pending"))
+        with redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit):
+            self.mark(finding, "fixed")
+        self.assertIn("different head", stderr.getvalue())
+        self.assertEqual(self.mark(current, "dismissed")["accept_rate"], 0)
+
+    def test_confirmations_are_scoped_to_the_change(self):
+        self.post()
+        finding, = self.run_cli()["findings"]
+        with redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit):
+            self.mark(finding, "fixed", change=CHANGE + "0")
+        self.assertIn("Unknown finding", stderr.getvalue())
+        self.assertIsNone(self.run_cli()["outcomes"]["accept_rate"])
+
+    def test_listing_an_empty_gitlab_change_does_not_create_a_database(self):
+        report = self.run_cli(change="https://gitlab.example/team/subgroup/app/-/merge_requests/19")
+        self.assertEqual(report["findings"], [])
+        self.assertIsNone(report["outcomes"]["accept_rate"])
+        self.assertFalse((self.state / outcomes.NAME).exists())
+
+    def test_confirmation_requires_a_valid_id_and_head(self):
+        with redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit):
+            self.run_cli("--disposition", "fixed")
+        self.assertIn("requires a finding ID", stderr.getvalue())
+        self.assertFalse((self.state / outcomes.NAME).exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

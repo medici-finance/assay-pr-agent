@@ -436,6 +436,16 @@ Add `--post` to the `--change` command to post the reviewed commit and findings 
 
 Posted defect reviews can track findings in `outcomes.sqlite3` when `REVIEW_STATE_DIR` names an existing directory. The ledger links a repeat when both sightings have the same wording and a unique exact citation in their reviewed patches, at the same line or between the same unique neighboring lines. Each sighting must have exactly one candidate. A changed or ambiguous citation leaves the earlier finding open. The report and comment show open findings and repeat sightings. The ledger stores cited lines on the private state volume.
 
+An operator with access to the reviewer’s state volume can list the findings for a change and confirm a disposition. Use the canonical change URL and copy the finding ID and recorded head from the listing.
+
+```sh
+cursor-review-outcomes --change https://github.com/acme/app/pull/7
+cursor-review-outcomes --change https://github.com/acme/app/pull/7 \
+  --finding <finding-id> --head <recorded-head-sha> --disposition fixed
+```
+
+Use `--state-dir` to select a different state directory. The dispositions are `fixed`, `dismissed`, and `pending`. Set a finding to `pending` to clear its confirmation. A repeat at a later reviewed head requires a fresh confirmation. The accept rate is the percentage of confirmed findings marked fixed, and stays unavailable until a finding is confirmed. The command reports the current rate, and later review comments include it when available.
+
 Every posted summary includes a receipt with model calls, cache status, prompt estimates, reported token usage, and the counts of findings and completed checks. The coverage percentage uses confirmed text patches across the whole change. The receipt also reports unavailable patches and files skipped for budget, outside the path selection, or counted without showing their hunks. The same numbers are in the JSON report under `receipt`.
 
 The standalone poller supports `/review` with its tiers `/review-mid` and `/review-max`, `/visual-review`, `/review-dropped` and `/help`. For additional upstream PR-Agent chat commands such as `/ask` and `/improve`, see [GitHub integration](https://docs.pr-agent.ai/installation/github/) and [GitLab integration](https://docs.pr-agent.ai/installation/gitlab/). GitLab pipeline jobs alone do not receive comment events. The upstream comment server and this CLI are separate entry points.

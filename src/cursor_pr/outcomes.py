@@ -100,6 +100,10 @@ def ledger(state, *, persist):
                 db.execute("UPDATE findings SET status='open', later_head=NULL, thread=? WHERE rowid=?",
                            (thread_id(head, path, start, key), rowid))
             db.execute("PRAGMA user_version=2")
+        db.execute("""CREATE TABLE IF NOT EXISTS finding_dispositions (
+            project TEXT NOT NULL, number INTEGER NOT NULL, thread TEXT NOT NULL, head TEXT NOT NULL,
+            disposition TEXT NOT NULL CHECK(disposition IN ('fixed','dismissed')),
+            PRIMARY KEY(project, number, thread))""")
         yield db
         if persist:
             db.commit()
@@ -153,10 +157,55 @@ def apply(db, plan):
                 (predecessor[0], project, number, head, *target))
             added.remove(target)
 
-    counts = {"open": 0, "repeated": 0}
+    return summary(db, project, number)
+
+
+def summary(db, project, number):
+    counts = {"open": 0, "repeated": 0, "fixed": 0, "dismissed": 0}
     counts.update(db.execute("SELECT status, COUNT(*) FROM findings WHERE project=? AND number=? GROUP BY status",
                              (project, number)))
-    return counts
+    counts.update(db.execute("""SELECT d.disposition, COUNT(*) FROM findings f JOIN finding_dispositions d
+        ON d.project=f.project AND d.number=f.number AND d.thread=f.thread AND d.head=f.head
+        WHERE f.project=? AND f.number=? AND f.status='open'
+        GROUP BY d.disposition""", (project, number)))
+    confirmed = counts["fixed"] + counts["dismissed"]
+    counts["open"] -= confirmed
+    return dict(counts, accept_rate=round(100 * counts["fixed"] / confirmed) if confirmed else None)
+
+
+def disposition_report(state, address):
+    project, number = scope(address)
+    with ledger(state, persist=False) as db:
+        findings = []
+        rows = db.execute("""SELECT f.thread, f.head, f.path, f.start, f.cited, COALESCE(d.disposition,'pending')
+            FROM findings f LEFT JOIN finding_dispositions d
+            ON d.project=f.project AND d.number=f.number AND d.thread=f.thread AND d.head=f.head
+            WHERE f.project=? AND f.number=? AND f.status='open' ORDER BY f.path, f.start, f.thread""",
+            (project, number))
+        for thread, head, path, start, raw, disposition in rows:
+            citation = json.loads(raw)
+            title = citation.get("title") if isinstance(citation, dict) else None
+            findings.append(dict(id=thread, head=head, path=path, line=start, title=title, disposition=disposition))
+        return {"outcomes": summary(db, project, number), "findings": findings}
+
+
+def record_disposition(state, address, thread, head, disposition):
+    project, number = scope(address)
+    with publication_lock(state, f"{project}/{number}"), ledger(state, persist=True) as db:
+        sighting = db.execute("""SELECT head FROM findings
+            WHERE project=? AND number=? AND thread=? AND status='open'""", (project, number, thread)).fetchone()
+        if sighting is None:
+            raise ValueError("Unknown finding for this change")
+        if sighting[0] != head:
+            raise ValueError("The latest recorded sighting has a different head. List the findings again.")
+        if disposition == "pending":
+            db.execute("DELETE FROM finding_dispositions WHERE project=? AND number=? AND thread=?",
+                       (project, number, thread))
+        else:
+            db.execute("""INSERT INTO finding_dispositions VALUES (?,?,?,?,?)
+                ON CONFLICT(project,number,thread) DO UPDATE SET head=excluded.head, disposition=excluded.disposition""",
+                (project, number, thread, head, disposition))
+        return summary(db, project, number)
 
 
 def preview(state, plan):
