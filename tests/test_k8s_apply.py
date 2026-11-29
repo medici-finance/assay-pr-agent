@@ -497,6 +497,27 @@ class ManualInstallTests(TestCase):
         self.assertNotEqual(first["metadata"]["name"], second["metadata"]["name"])
         self.assertTrue(first["metadata"]["name"].startswith(installer.PROBE + "-"))
 
+    def test_other_pod_creating_resources_wait_for_the_probe(self):
+        extra = [{"apiVersion": api, "kind": kind, "metadata": {"name": f"x{i}", "namespace": "pr-agent-isolated"}}
+                 for i, (api, kind) in enumerate((("serving.knative.dev/v1", "Configuration"),
+                                                  ("apps.kruise.io/v1alpha1", "BroadcastJob"),
+                                                  ("argoproj.io/v1alpha1", "Workflow"),
+                                                  ("apps.openshift.io/v1", "DeploymentConfig")))]
+        with patch.object(installer, "ensure_seed"), patch.object(installer, "create_absent"), \
+                patch.object(installer, "probe", side_effect=RuntimeError("not enforced")), \
+                patch.object(installer, "apply") as apply, self.assertRaises(RuntimeError):
+            installer.reconcile(yaml.safe_dump_all(self.rendered_objects() + extra))
+        submitted = {item["kind"] for call in apply.call_args_list for item in call.args[0].get("items", [])}
+        self.assertFalse(submitted & {"Configuration", "BroadcastJob", "Workflow", "DeploymentConfig"})
+
+    def test_probe_timeout_must_be_finite(self):
+        for value in ("inf", "nan", "0", "100000"):
+            with self.subTest(value=value):
+                result = run([sys.executable, "-I", str(K8S / "apply-isolated.py"), "--probe-timeout", value],
+                             input="", capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("--probe-timeout must be", result.stderr)
+
     def test_scale_from_zero_autoscalers_wait_for_the_probe(self):
         scaler = {"apiVersion": "keda.sh/v1alpha1", "kind": "ScaledObject",
                   "metadata": {"name": "reviewer", "namespace": "pr-agent-isolated"}}

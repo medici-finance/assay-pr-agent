@@ -259,7 +259,9 @@ your CNI before relying on the probe. The setup Deployment is not probed
 separately, because its site policy is meant to allow the API server.
 
 Only the built-in workload kinds and the custom resources the helper knows
-(Argo `Rollout`, Knative `Service`, OpenKruise workloads, KEDA scalers) wait
+(Argo `Rollout`, `Workflow` and `CronWorkflow`; Knative `Service`,
+`Configuration` and `Revision`; OpenKruise workloads and jobs; OpenShift
+`DeploymentConfig`; KEDA scalers and HPAs) wait
 for the probe. Any other resource that creates pods, such as a Flux
 `HelmRelease`, is applied with the prerequisites before the probe; keep such
 resources out of this overlay. Each probe container requests 10m CPU and

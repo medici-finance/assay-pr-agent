@@ -30,7 +30,11 @@ WORKLOADS = {"Pod", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Rep
 # certificates) stay with the prerequisites, where a failed apply stops the installation.
 WORKLOAD_RESOURCES = {("argoproj.io", "Rollout"), ("serving.knative.dev", "Service"),
                       ("apps.kruise.io", "CloneSet"), ("apps.kruise.io", "StatefulSet"),
-                      ("apps.kruise.io", "DaemonSet"),
+                      ("apps.kruise.io", "DaemonSet"), ("apps.kruise.io", "BroadcastJob"),
+                      ("apps.kruise.io", "AdvancedCronJob"), ("apps.kruise.io", "UnitedDeployment"),
+                      ("serving.knative.dev", "Configuration"), ("serving.knative.dev", "Revision"),
+                      ("argoproj.io", "Workflow"), ("argoproj.io", "CronWorkflow"),
+                      ("apps.openshift.io", "DeploymentConfig"),
                       # KEDA scales a target up from zero by itself, so it waits for the probe too.
                       ("keda.sh", "ScaledObject"), ("keda.sh", "ScaledJob"),
                       # An HPA can add replicas to a running workload, so it waits for the probe too.
@@ -422,8 +426,8 @@ if __name__ == "__main__":
     parser.add_argument("--probe-timeout", type=float, default=PROBE_TIMEOUT, metavar="SECONDS",
                         help="how long the isolation probe may take, including the image pull (default %(default)s)")
     options = parser.parse_args()
-    if options.probe_timeout <= 0:
-        parser.error("--probe-timeout must be positive")
+    if not 0 < options.probe_timeout <= 86400:
+        parser.error("--probe-timeout must be a positive number of seconds, at most 86400")
     try:
         reconcile(sys.stdin, options.probe_timeout)
     except (ValueError, RuntimeError, subprocess.CalledProcessError, subprocess.TimeoutExpired,
