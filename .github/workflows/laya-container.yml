@@ -7,11 +7,18 @@ on:
       - 'ci/publish-image.sh'
       - 'ci/smoke-laya.*'
       - '.github/workflows/laya-container.yml'
+  # A pull request that touches the service builds it (its Go tests run in the build) and
+  # smoke-tests it, without pushing, so a broken service does not first fail on main.
+  pull_request:
+    paths:
+      - 'laya-service/**'
+      - 'ci/publish-image.sh'
+      - 'ci/smoke-laya.*'
+      - '.github/workflows/laya-container.yml'
   workflow_dispatch:
 
 permissions:
   contents: read
-  packages: write
 
 # Queued, not cancelled: a run cancelled inside the tag/push loop would leave the
 # aliases pointing at different images.
@@ -20,8 +27,25 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  test:
+    if: github.event_name == 'pull_request'
+    # A hosted runner: pull request code never runs on the publishing runner.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and smoke-test
+        run: |
+          docker build --platform linux/amd64 -t laya-service:pr laya-service
+          ci/smoke-laya.sh laya-service:pr
+
   publish:
+    if: github.event_name != 'pull_request'
     runs-on: ${{ vars.CONTAINER_RUNNER || 'ubuntu-latest' }}
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
