@@ -14,7 +14,6 @@ import unittest
 import yaml
 
 LAYA = Path(__file__).resolve().parent.parent / "k8s" / "laya"
-PRE_DNAT = LAYA / "components" / "pre-dnat-egress"
 IMAGE = "ghcr.io/medici-finance/assay-pr-agent-laya"
 
 
@@ -23,6 +22,8 @@ def laya_section(readme):
     start = readme.index("## Laya classification service")
     end = readme.find("\n## ", start + 1)
     return readme[start:] if end < 0 else readme[start:end]
+# Applied on its own, after the service: not in kustomization.yaml.
+OPTIONAL = {"calibration-job.yaml"}
 
 
 def documents():
@@ -40,13 +41,14 @@ class LayaManifestTests(unittest.TestCase):
         cls.docs = list(documents())
         cls.policies = {d["metadata"]["name"]: d for d in cls.docs if d["kind"] == "NetworkPolicy"}
         cls.deployment = next(d for d in cls.docs if d["kind"] == "Deployment")
+        cls.cronjob = next(d for d in cls.docs if d["kind"] == "CronJob")
         cls.service = next(d for d in cls.docs if d["kind"] == "Service")
 
     def test_kustomization_lists_every_manifest_and_sets_the_namespace(self):
         kustomization = yaml.safe_load((LAYA / "kustomization.yaml").read_text())
         self.assertEqual(kustomization["namespace"], "pr-agent")
         self.assertEqual(sorted(kustomization["resources"]),
-                         sorted(p.name for p in LAYA.glob("*.yaml") if p.name != "kustomization.yaml"))
+                         sorted(p.name for p in LAYA.glob("*.yaml") if p.name not in {"kustomization.yaml", *OPTIONAL}))
 
     def test_ingress_only_from_the_namespace_on_the_service_port_and_no_egress(self):
         policy = self.policies["laya"]["spec"]
@@ -68,58 +70,18 @@ class LayaManifestTests(unittest.TestCase):
             "ports": [{"protocol": "TCP", "port": 8080}]}])
         self.assertNotIn("clusterIP", self.service["spec"])
 
-    def test_the_pre_dnat_component_adds_one_clusterip_rule(self):
-        # For a CNI that applies egress before DNAT, the optional component admits laya's
-        # ClusterIP as a /32, on the laya port only; the operator fills in the address.
-        component = PRE_DNAT / "kustomization.yaml"
-        kustomization = yaml.safe_load(component.read_text())
-        self.assertEqual(kustomization["kind"], "Component")
-        self.assertEqual(kustomization["apiVersion"], "kustomize.config.k8s.io/v1alpha1")
-        docs = [d for name in kustomization["resources"]
-                for d in yaml.safe_load_all((PRE_DNAT / name).read_text()) if d]
-        [policy] = docs
-        self.assertEqual(policy["kind"], "NetworkPolicy")
-        # A label a one-line delete (or an apply --prune -l) can find it by: the policy outlives
-        # the component and the Service unless it is removed explicitly.
-        self.assertEqual(policy["metadata"]["labels"], {"app.kubernetes.io/component": "laya-pre-dnat-egress"})
-        spec = policy["spec"]
-        self.assertEqual(spec["podSelector"], {"matchLabels": {"app.kubernetes.io/name": "pr-agent"}})
-        self.assertEqual(spec["policyTypes"], ["Egress"])
-        [rule] = spec["egress"]
-        self.assertEqual(rule["ports"], [{"protocol": "TCP", "port": 8080}])
-        self.assertGreaterEqual(len(rule["to"]), 1)
-        # One entry per ClusterIP (two on a dual-stack Service). Each is either the shipped
-        # placeholder, which is not an address (so enabling the component unfilled fails at
-        # apply time instead of admitting nothing in silence), or one address an operator
-        # filled in: /32 for IPv4, /128 for IPv6, never a range.
-        for to in rule["to"]:
-            self.assertEqual(list(to), ["ipBlock"])
-            self.assertNotIn("except", to["ipBlock"])
-            address, _, prefix = to["ipBlock"]["cidr"].partition("/")
-            try:
-                parsed = ipaddress.ip_address(address)
-            except ValueError:
-                self.assertEqual(to["ipBlock"]["cidr"], "SET-LAYA-CLUSTERIP/32")
-            else:
-                self.assertEqual(prefix, str(parsed.max_prefixlen), "a single address, not a range")
-
-    @unittest.skipUnless(shutil.which("kubectl"), "kubectl renders the component")
-    def test_enabling_the_component_as_documented_renders_both_rules(self):
-        # The documented switch: uncomment the components entry in k8s/laya/kustomization.yaml.
-        with tempfile.TemporaryDirectory() as tmp:
-            copy = Path(tmp, "laya")
-            shutil.copytree(LAYA, copy)
-            text = (copy / "kustomization.yaml").read_text()
-            enabled = text.replace("# components:\n#   - components/pre-dnat-egress\n",
-                                   "components:\n  - components/pre-dnat-egress\n")
-            self.assertNotEqual(enabled, text, "the commented components entry is missing")
-            (copy / "kustomization.yaml").write_text(enabled)
-            rendered = subprocess.run(["kubectl", "kustomize", str(copy)],
-                                      check=True, capture_output=True, text=True).stdout
-        policies = {d["metadata"]["name"]: d for d in yaml.safe_load_all(rendered)
-                    if d and d["kind"] == "NetworkPolicy"}
-        self.assertEqual(set(policies), {"laya", "pr-agent-to-laya", "pr-agent-to-laya-clusterip"})
-        self.assertEqual(policies["pr-agent-to-laya-clusterip"]["metadata"]["namespace"], "pr-agent")
+    def test_no_shipped_rule_names_a_cluster_ip(self):
+        # An ipBlock for laya's ClusterIP outlives the Service: once the address is reused by
+        # another Service, the reviewer pods could reach that one on 8080. Nothing shipped here
+        # carries such a rule; k8s/README.md leaves it to an operator whose CNI needs it.
+        self.assertFalse((LAYA / "components").exists())
+        for path in LAYA.rglob("*.yaml"):
+            self.assertNotIn("ipBlock", path.read_text(), path)
+        kustomization = yaml.safe_load((LAYA / "kustomization.yaml").read_text())
+        self.assertNotIn("components", kustomization)
+        section = laya_section((LAYA.parent / "README.md").read_text())
+        self.assertIn("before DNAT", section)
+        self.assertIn("remove it before you delete", section)
 
     def test_service_port_matches_the_container(self):
         container = self.deployment["spec"]["template"]["spec"]["containers"][0]
@@ -193,9 +155,6 @@ class LayaManifestTests(unittest.TestCase):
             text = (copy / "kustomization.yaml").read_text()
         [image] = yaml.safe_load(text)["images"]
         self.assertEqual(image, {"name": IMAGE, "newTag": target})
-        # The documented on/off switch for the pre-DNAT component is a comment; the edit must
-        # keep it.
-        self.assertIn("# components:\n#   - components/pre-dnat-egress\n", text)
 
     def test_the_laya_shell_blocks_carry_no_comments(self):
         # zsh, by default, does not treat # as a comment at the prompt: a pasted COMMIT=<sha> # ...
@@ -207,11 +166,65 @@ class LayaManifestTests(unittest.TestCase):
         for block in blocks:
             for line in textwrap.dedent(block).splitlines():
                 self.assertNotRegex(line, r"(^|\s)#", "comment in a pasted shell block: %r" % line)
+    def test_the_service_mounts_an_optional_calibration(self):
+        pod = self.deployment["spec"]["template"]["spec"]
+        (container,) = pod["containers"]
+        env = {e["name"]: e["value"] for e in container["env"]}
+        (mount,) = container["volumeMounts"]
+        self.assertTrue(mount["readOnly"])
+        self.assertEqual(env["LAYA_CALIBRATION"], mount["mountPath"] + "/calibration.json")
+        (volume,) = pod["volumes"]
+        self.assertEqual(volume, {"name": mount["name"], "configMap": {"name": "laya-calibration", "optional": True}})
+
+    def test_the_calibration_job_reaches_only_the_laya_pods(self):
+        policy = self.policies["laya-calibrate"]["spec"]
+        pod = self.cronjob["spec"]["jobTemplate"]["spec"]["template"]
+        self.assertEqual(policy["podSelector"]["matchLabels"], pod["metadata"]["labels"])
+        self.assertEqual(sorted(policy["policyTypes"]), ["Egress", "Ingress"])
+        self.assertEqual(policy["ingress"], [])
+        self.assertEqual(policy["egress"], [{
+            "to": [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": "laya"}}}],
+            "ports": [{"protocol": "TCP", "port": 8080}]}])
+        # No DNS is allowed, so the endpoint is the Service's cluster IP from service links.
+        spec = pod["spec"]
+        self.assertTrue(spec["enableServiceLinks"])
+        (container,) = spec["containers"]
+        env = {e["name"]: e["value"] for e in container["env"]}
+        self.assertEqual(env["LAYA_ENDPOINT"], "http://$(LAYA_SERVICE_HOST):$(LAYA_SERVICE_PORT)")
+        self.assertEqual(self.service["metadata"]["name"], "laya")
+
+    def test_the_calibration_job_has_no_api_access_and_a_restricted_pod(self):
+        job = self.cronjob["spec"]["jobTemplate"]["spec"]
+        spec = job["template"]["spec"]
+        self.assertFalse(spec["automountServiceAccountToken"])
+        self.assertNotIn("serviceAccountName", spec)
+        self.assertFalse([d for d in self.docs if d["kind"] in {"Role", "RoleBinding", "ServiceAccount", "ClusterRole"}])
+        self.assertTrue(spec["securityContext"]["runAsNonRoot"])
+        self.assertEqual(spec["securityContext"]["seccompProfile"], {"type": "RuntimeDefault"})
+        (container,) = spec["containers"]
+        context = container["securityContext"]
+        self.assertFalse(context["allowPrivilegeEscalation"])
+        self.assertTrue(context["readOnlyRootFilesystem"])
+        self.assertEqual(context["capabilities"], {"drop": ["ALL"]})
+        self.assertIn("limits", container["resources"])
+        self.assertTrue(self.cronjob["spec"]["suspend"])
+        self.assertEqual(self.cronjob["spec"]["concurrencyPolicy"], "Forbid")
+        # A refusal (exit 2) is not retried.
+        (rule,) = job["podFailurePolicy"]["rules"]
+        self.assertEqual((rule["action"], rule["onExitCodes"]["values"]), ("FailJob", [2, 3]))
+        self.assertEqual(spec["restartPolicy"], "Never")
+        mounts = {m["name"]: m for m in container["volumeMounts"]}
+        args = dict(a.split("=", 1) for a in container["args"])
+        self.assertTrue(args["--examples"].startswith(mounts["data"]["mountPath"] + "/"))
+        self.assertTrue(args["--out"].startswith(mounts["data"]["mountPath"] + "/"))
+        self.assertTrue(args["--questions"].startswith(mounts["questions"]["mountPath"] + "/"))
 
     def test_pods_land_on_amd64_nodes_only(self):
         # The image is published for linux/amd64 only.
         pod = self.deployment["spec"]["template"]["spec"]
         self.assertEqual(pod["nodeSelector"], {"kubernetes.io/arch": "amd64"})
+        job = self.cronjob["spec"]["jobTemplate"]["spec"]["template"]["spec"]
+        self.assertEqual(job["nodeSelector"], {"kubernetes.io/arch": "amd64"})
 
     def test_grace_period_covers_the_drain_and_the_longest_request(self):
         # laya-service/main.go: 5 s drain, then Shutdown waits for a request of up to

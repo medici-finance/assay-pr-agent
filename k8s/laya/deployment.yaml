@@ -57,6 +57,11 @@ spec:
               value: "4"
             - name: LAYA_REQUEST_TIMEOUT_SECONDS
               value: "30"
+            # Optional temperatures fitted on this deployment's own findings (calibration-job.yaml).
+            # Read once at start; with no ConfigMap, or one fitted for another model revision,
+            # the service logs why and answers uncalibrated.
+            - name: LAYA_CALIBRATION
+              value: /etc/laya/calibration/calibration.json
           resources:
             requests:
               cpu: "2"
@@ -69,6 +74,10 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+          volumeMounts:
+            - name: calibration
+              mountPath: /etc/laya/calibration
+              readOnly: true
           # Liveness passes while the model loads; this bounds the load to 2 minutes
           # (about 3 s measured) and restarts a container whose load hangs.
           startupProbe:
@@ -92,3 +101,8 @@ spec:
             periodSeconds: 5
             timeoutSeconds: 3
             failureThreshold: 3
+      volumes:
+        - name: calibration
+          configMap:
+            name: laya-calibration
+            optional: true

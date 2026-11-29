@@ -28,8 +28,8 @@ spec:
 #
 # A connection to laya.pr-agent.svc is addressed to the Service's ClusterIP.
 # Identity-based CNIs (Cilium, Calico) apply egress policy after Service DNAT,
-# where this podSelector matches the laya pods. For a CNI that applies it before
-# DNAT, enable components/pre-dnat-egress with the Service's actual ClusterIP.
+# where this podSelector matches the laya pods. A CNI that applies it before
+# DNAT needs an extra rule for the Service IP; see k8s/README.md.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

@@ -70,7 +70,7 @@ func TestChoiceOutsideTheOptionsIsAnError(t *testing.T) {
 	}
 	ps := schema.Probabilities{{Label: schema.Text("x"), P: 0.4}, {Label: schema.Text("y"), P: 0.6}}
 	pred := schema.Prediction{Answers: schema.Answers{{ID: "a", Answer: &schema.ChoiceAnswer{Choice: schema.Text("z"), Probabilities: ps}}}}
-	if _, err := buildResponse(req, pred, testModel); err == nil {
+	if _, err := buildResponse(req, pred, testModel, nil); err == nil {
 		t.Error("a choice that is none of the options was accepted")
 	}
 }

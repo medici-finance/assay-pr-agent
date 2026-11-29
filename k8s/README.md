@@ -150,55 +150,14 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
   networks, so `pr-agent-to-laya` adds one egress rule for the `pr-agent` pods,
   on port 8080 only. It names the `laya` pods by `podSelector`, which matches
   on CNIs that apply egress policy after Service DNAT (Cilium, Calico). A CNI
-  that applies it before DNAT sees the Service's ClusterIP instead. For that
-  case enable the optional component `k8s/laya/components/pre-dnat-egress`. It
-  adds `pr-agent-to-laya-clusterip`, which admits that one address (a `/32`
-  for IPv4, a `/128` for IPv6) on 8080. The cluster assigns the address when the Service is created, so a
-  first install takes two passes. First apply the base, which creates the
-  Service, and read its address:
-
-  ```sh
-  kubectl apply -k k8s/laya
-  kubectl -n pr-agent get svc laya -o jsonpath='{.spec.clusterIP}'
-  ```
-
-  Put the address in `k8s/laya/components/pre-dnat-egress/network.yaml`
-  (`cidr: <ip>/32` for IPv4, `<ip>/128` for IPv6), uncomment the components
-  entry in `k8s/laya/kustomization.yaml`, then apply again (kustomize
-  components need kubectl 1.21 or newer, or kustomize v3.7 or newer):
-
-  ```sh
-  kubectl apply -k k8s/laya
-  ```
-
-  Until the second pass the reviewer cannot reach laya on such a CNI.
-
-  The policy outlives the address it names. A deleted Service's ClusterIP can
-  be handed to another Service, which this rule would then admit on 8080. A
-  later `kubectl apply -k` with the component turned off does not remove the
-  policy either. Before you delete or recreate the `laya` Service, or to turn
-  the component off:
-
-  1. Comment the `components:` entry out again in `k8s/laya/kustomization.yaml`
-     and put the placeholder back in the component's `network.yaml`, so no
-     later apply recreates the rule with the old address.
-  2. Delete the policy:
-
-     ```sh
-     kubectl -n pr-agent delete networkpolicy -l app.kubernetes.io/component=laya-pre-dnat-egress
-     ```
-
-  3. To use it again, recreate the Service and repeat the two passes above.
-
-  The address belongs to one cluster. Do not carry a filled-in `network.yaml`
-  to another cluster, or to a rebuilt one; look the address up there. The
-  `laya` Service is single-stack (the default). If you make it dual-stack, add
-  one `ipBlock` per address in `.spec.clusterIPs`. The
-  shipped placeholder (`SET-LAYA-CLUSTERIP/32`) is not an address, so
-  enabling the component without filling it in fails at apply time. The base
-  pins no address, so it applies on any Service range and over an existing
-  install. A recreated Service gets a new ClusterIP, which is why the steps
-  above come first.
+  that applies it before DNAT sees the Service's ClusterIP instead, and this
+  example ships no rule for that. A rule for a ClusterIP outlives the Service.
+  If the Service is deleted and its address is reused by another Service, the
+  reviewer pods could reach that Service on 8080. On such a CNI, add your own
+  egress rule for the `pr-agent` pods: an `ipBlock` of the laya Service's
+  ClusterIP (`/32`, or `/128` for IPv6), on TCP 8080 only. Keep it outside
+  this directory, and remove it before you delete or recreate the Service.
+  Cilium, which the production cluster runs, does not need it.
   A client in another namespace (for example
   `pr-agent-isolated`) needs a `namespaceSelector` entry in the `laya` ingress
   rule and an egress rule of its own.
