@@ -813,7 +813,7 @@ def help_answer(args):
     if (not args.change or not args.post or args.visual or args.explain_dropped or args.tier != "regular" or args.max_findings is not None
             or args.sarif or args.estimate or args.path or args.head or args.go_report or args.go_analysis_producer
             or args.qualgen_store or args.max_input_tokens is not None or getattr(args, "forge_status", False)
-            or getattr(args, "expected_head", None) is not None):
+            or getattr(args, "expected_head", None) is not None or args.pre_existing_advisories):
         raise ReviewError("--help-comment answers a forge change with fixed text: it takes --change with --post "
                           "and no review option")
     if bool(args.queue) != bool(args.request):
@@ -839,6 +839,8 @@ def execute_review(args, verification_resources):
         raise ReviewError("--visual has no tiers and reports no findings: it takes neither --tier nor --max-findings")
     if args.visual and args.sarif:
         raise ReviewError("--visual reports no findings, so there is nothing to write with --sarif")
+    if args.visual and args.pre_existing_advisories:
+        raise ReviewError("--visual reports no findings, so it shows no --pre-existing-advisories")
     root = args.repo.resolve()
     expected_head = getattr(args, "expected_head", None)
     if expected_head is not None and (not args.change or not valid_sha(expected_head)):
@@ -899,7 +901,7 @@ def execute_review(args, verification_resources):
             files = all_files[:len(files)]
         advisory = None
         proof = {}
-        if not args.visual and getattr(args, "pre_existing_advisories", False):
+        if args.pre_existing_advisories:
             cap = {"regular": 3, "mid": 4, "max": 6}[args.tier]
             advisory = dict(cap=cap, items=[], omitted=Counter())
             proof["advisories"] = advisory
