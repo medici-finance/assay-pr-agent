@@ -230,6 +230,7 @@ class ShepherdIntakeTests(unittest.TestCase):
         command.assert_called_once()
         argv = command.call_args.args[0]
         self.assertNotIn("--post", argv)
+        self.assertIn("--shepherd-evidence", argv)
         self.assertEqual(argv[argv.index("--expected-head") + 1], self.head)
         self.assertEqual(argv[argv.index("--max-input-tokens") + 1], "123")
         self.assertEqual(command.call_args.kwargs["env"]["REVIEW_FORGE_STATUS"], "0")

@@ -312,7 +312,7 @@ def run_review(project, number, state, tier="regular", comment=None, *, private_
     if private_head is None:
         argv.append("--post")
     else:
-        argv.extend(["--expected-head", private_head])
+        argv.extend(["--expected-head", private_head, "--shepherd-evidence"])
     if tier == "help":
         # Answered from the command table: no history, scanner, budget, cap or model is its concern.
         argv.append("--help-comment")

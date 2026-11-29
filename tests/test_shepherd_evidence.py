@@ -1,14 +1,18 @@
 """The deterministic checker reads exact Git blobs without executing their contents."""
+from dataclasses import replace
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
+from cursor_pr import cli
 from cursor_pr.checks import PYTHON_GRAMMAR, python_syntax_checks
 from cursor_pr.poll import private_result
 from cursor_pr.shepherd_evidence import corroborated
-from cursor_pr.source import local_change
+from cursor_pr.source import ReviewError, local_change
 
 
 class PythonSyntaxEvidenceTests(unittest.TestCase):
@@ -44,6 +48,40 @@ class PythonSyntaxEvidenceTests(unittest.TestCase):
         report = dict(head=after, state="reviewed", findings=[], checks=self.checks(before, after))
         finding, = private_result(json.dumps(report), after)["findings"]
         return finding
+
+    def test_only_private_poller_reviews_collect_shepherd_evidence(self):
+        base = self.commit("value = True\n")
+        head = self.commit("if value\n    pass\n")
+        url = "https://github.com/example/repo/pull/7"
+        change = replace(local_change(self.root, base, head), identity=url)
+        options = ["--repo", str(self.root), "--change", "example/repo#7", "--expected-change-url", url,
+                   "--expected-head", head, "--go-analysis-producer", "check.yml", "--max-input-tokens", "6000"]
+
+        def run(*extra):
+            args = cli.parser().parse_args([*options, *extra])
+            return cli.run_request(args)[0]
+
+        def go_check(*args):
+            return {"tool": "go-analysis", "state": "could-not-check", "findings": []}
+
+        with patch.object(cli, "forge_change", return_value=change), \
+             patch.object(cli, "forge_go_report", side_effect=go_check), \
+             patch.object(cli.forge_status, "outcome", return_value="skipped") as status:
+            with patch.dict(os.environ, {"CURSOR_REVIEW_POLLER_CHILD": "0"}):
+                ordinary = run("--estimate")
+                self.assertEqual([entry["tool"] for entry in ordinary["checks"]], ["go-analysis"])
+                self.assertNotIn("evidence_producer", ordinary["checks"][0])
+                with self.assertRaisesRegex(ReviewError, "private poller review"):
+                    run("--estimate", "--shepherd-evidence")
+            status.reset_mock()
+            with patch.dict(os.environ, {"CURSOR_REVIEW_POLLER_CHILD": "1"}):
+                private = run("--estimate", "--shepherd-evidence")
+                self.assertEqual([entry["tool"] for entry in private["checks"]], ["python-syntax", "go-analysis"])
+                self.assertEqual(private["checks"][-1]["evidence_producer"], "check.yml")
+                self.assertEqual(private["forge_status"], "skipped")
+                status.assert_not_called()
+                with self.assertRaisesRegex(ReviewError, "unpublished"):
+                    run("--post", "--shepherd-evidence")
 
     def test_new_error_requires_the_exact_preimage_to_parse(self):
         valid = self.commit("raise RuntimeError('source must not execute')\n", executable=True)
