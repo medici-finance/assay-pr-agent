@@ -120,8 +120,9 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
   -d '{"state":"cleanup() ignores the error from os.Remove","questions":[{"id":"severity","type":"choice","instructions":"How severe is this review finding?","options":["nit","low","medium","high"]}]}'
 ```
 
-- Image: `ghcr.io/medici-finance/assay-pr-agent-laya:main`, published by
-  `.github/workflows/laya-container.yml`. The weights, ONNX Runtime and the
+- Image: `ghcr.io/medici-finance/assay-pr-agent-laya:main` (linux/amd64 only;
+  the Deployment sets `nodeSelector: kubernetes.io/arch: amd64`), published by
+  `.github/workflows/laya-container.yml` from `main` only. The weights, ONNX Runtime and the
   exported graph are in the image; the pod downloads nothing.
 - No authentication. The `laya` NetworkPolicy admits only pods of the
   `pr-agent` namespace, on port 8080, and denies all egress, DNS included.

@@ -10,6 +10,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import yaml
+
 ROOT = Path(__file__).resolve().parent.parent
 GOOD = {
     "answers": [
@@ -81,6 +83,8 @@ class SmokeTests(unittest.TestCase):
                 probabilities={"yes": 0.8, "no": 0.8})),
             "missing answer": changed(lambda b: b["answers"].pop()),
             "no revision": changed(lambda b: b["model"].pop("revision")),
+            "boolean probabilities": changed(lambda b: b["answers"][1].update(
+                probabilities={"yes": True, "no": False})),
         }
         for name, body in cases.items():
             with self.subTest(name), self.assertRaises(SystemExit):
@@ -97,6 +101,26 @@ class PublishOrderTests(unittest.TestCase):
         smoke = script.index('"$SMOKE_TEST" "$image"')
         self.assertLess(smoke, script.index("docker push"))
         self.assertLess(smoke, script.index("docker tag"))
+
+    def test_only_main_reaches_the_publishing_job(self):
+        workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "laya-container.yml").read_text())
+        publish = workflow["jobs"]["publish"]
+        condition = re.sub(r"\s+", " ", publish["if"])
+        self.assertIn("github.ref == 'refs/heads/main'", condition)
+        self.assertIn("github.event_name == 'push'", condition)
+        self.assertIn("github.event_name == 'workflow_dispatch'", condition)
+        self.assertNotIn("pull_request", condition)
+        self.assertEqual(publish["permissions"], {"contents": "read", "packages": "write"})
+
+    def test_the_pull_request_job_has_no_write_token_or_secret(self):
+        text = (ROOT / ".github" / "workflows" / "laya-container.yml").read_text()
+        workflow = yaml.safe_load(text)
+        self.assertEqual(workflow["permissions"], {"contents": "read"})
+        test = workflow["jobs"]["test"]
+        self.assertEqual(test["if"], "github.event_name == 'pull_request'")
+        self.assertNotIn("permissions", test)  # inherits contents: read only
+        self.assertNotIn("secrets.", yaml.safe_dump(test))
+        self.assertEqual(test["runs-on"], "ubuntu-latest")
 
     def test_the_laya_workflow_sets_the_smoke_test(self):
         workflow = (ROOT / ".github" / "workflows" / "laya-container.yml").read_text()

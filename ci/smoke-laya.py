@@ -40,7 +40,9 @@ def check_probabilities(answer, labels):
     if not isinstance(probabilities, dict) or list(probabilities) != labels:
         fail("probabilities of %r are not keyed by its options in order: %r" % (answer.get("id"), probabilities))
     values = list(probabilities.values())
-    if not all(isinstance(v, (int, float)) and math.isfinite(v) and 0 <= v <= 1 for v in values):
+    # bool is an int subclass in Python, so a JSON true/false would otherwise pass as 1/0.
+    if not all(isinstance(v, (int, float)) and not isinstance(v, bool)
+               and math.isfinite(v) and 0 <= v <= 1 for v in values):
         fail("probabilities of %r are not in [0, 1]: %r" % (answer.get("id"), values))
     if abs(sum(values) - 1) > 0.01:
         fail("probabilities of %r sum to %f" % (answer.get("id"), sum(values)))

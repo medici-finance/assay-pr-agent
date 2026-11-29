@@ -70,6 +70,11 @@ class LayaManifestTests(unittest.TestCase):
             self.assertEqual(container["readinessProbe"]["httpGet"]["path"], "/readyz")
             self.assertIn("limits", container["resources"])
 
+    def test_pods_land_on_amd64_nodes_only(self):
+        # The image is published for linux/amd64 only.
+        pod = self.deployment["spec"]["template"]["spec"]
+        self.assertEqual(pod["nodeSelector"], {"kubernetes.io/arch": "amd64"})
+
     def test_grace_period_covers_the_drain_and_the_longest_request(self):
         # laya-service/main.go: 5 s drain, then Shutdown waits for a request of up to
         # 10 s body read + slot wait + inference (each LAYA_REQUEST_TIMEOUT_SECONDS) + 5 s.

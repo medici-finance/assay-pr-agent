@@ -41,7 +41,11 @@ jobs:
           ci/smoke-laya.sh laya-service:pr
 
   publish:
-    if: github.event_name != 'pull_request'
+    # The package-write token and the publishing runner are for main only: a manual run from
+    # any other ref, or any pull request, never reaches this job.
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ${{ vars.CONTAINER_RUNNER || 'ubuntu-latest' }}
     permissions:
       contents: read
