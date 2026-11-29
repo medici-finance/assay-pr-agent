@@ -15,11 +15,15 @@ class ReviewUsageTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.state = Path(temp.name)
         self.project = "github/github.com/acme/app"
+        self.attempts = {}
 
     def observe(self, day, request, provider, value=None):
         with patch.object(usage, "datetime") as clock:
             clock.now.return_value = datetime(2026, 11, day, tzinfo=timezone.utc)
-            usage.observe(self.state, request, provider, value)
+            if value is None:
+                self.attempts[request, provider] = usage.start(self.state, request, provider)
+            else:
+                usage.finish(self.state, request, provider, self.attempts.get((request, provider), "untracked"), value)
 
     def report(self):
         return usage.report(self.state, date(2026, 11, 1), date(2026, 11, 5))
@@ -79,6 +83,23 @@ class ReviewUsageTests(unittest.TestCase):
         completed = {"receipt": {"model_calls": 1, "usage": {"input": 88}},
                      "estimated_input_tokens": 70, "findings": []}
         self.observe(4, (self.project, 24, 81), "cursor", completed)
+        self.assertEqual(self.report()["repositories"], [])
+
+    def test_queue_restart_keeps_each_attempt_in_its_own_date_range(self):
+        request = (self.project, 3, 81)
+        self.observe(1, request, "cursor")
+        self.observe(2, request, "cursor")
+        self.observe(3, request, "cursor", {"receipt": {"model_calls": 1, "usage": {"input": 88}},
+                                           "estimated_input_tokens": 70, "findings": []})
+        first = usage.report(self.state, date(2026, 11, 1), date(2026, 11, 2))["repositories"][0]["providers"][0]
+        second = usage.report(self.state, date(2026, 11, 2), date(2026, 11, 3))["repositories"][0]["providers"][0]
+        self.assertEqual((first["model_calls"], first["incomplete_attempts"]), (0, 1))
+        self.assertEqual((second["model_calls"], second["provider_tokens"]["input"]), (1, 88))
+        report = self.report()["repositories"][0]
+        self.assertEqual((report["reviews"], report["providers"][0]["reviews"]), (1, 1))
+
+    def test_partially_initialized_ledger_reads_as_empty(self):
+        (self.state / usage.NAME).touch()
         self.assertEqual(self.report()["repositories"], [])
 
     def test_missing_ledger_is_reported_without_creating_a_file(self):

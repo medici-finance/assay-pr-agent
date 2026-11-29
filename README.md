@@ -380,7 +380,7 @@ The first prompt of a mid or max review can use up to 1.75 times the configured 
 
 ### Aggregate review usage
 
-Run `cursor-review-usage --state-dir /state --since 2026-11-01 --until 2026-12-01` with local access to the reviewer's state volume. The report uses UTC dates, includes the first date and excludes the last. It groups poller requests by repository and provider and shows unique changes, model calls, estimated inputs, available provider token counts, and finding severity. A cached result spends zero new model tokens. A prepared publication replay keeps the original result. Interrupted attempts and missing usage stay visible. The ledger starts collecting after installation.
+Run `cursor-review-usage --state-dir /state --since 2026-11-01 --until 2026-12-01` with local access to the reviewer's state volume. The report uses UTC dates, includes the first date and excludes the last. It groups poller requests by repository and provider and shows unique changes, model calls, estimated inputs, available provider token counts, and finding severity. A cached result spends zero new model tokens. Each execution is dated when it starts. A prepared publication replay keeps the original execution and usage. Interrupted attempts and missing usage stay visible. The ledger starts collecting after installation.
 
 When the local finding ledger supports confirmed dispositions, the report includes current fixed and dismissed counts for the changes in the selected period. Dispositions are repository-wide. Usage is only recorded for poller reviews, and the report contains no source, model output, or forge credentials.
 
