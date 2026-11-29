@@ -63,6 +63,11 @@ func (s *auditStop) RoundTrip(req *http.Request) (*http.Response, error) {
 func auditSink(w io.Writer, audit *[]forgechange.AuditRecord, stop *auditStop) func(forgechange.AuditRecord) {
 	return func(record forgechange.AuditRecord) {
 		*audit = append(*audit, record)
+		// After a failed append the file may end inside a record, so nothing more goes to it
+		// in this run; the next run ends that record before it appends.
+		if stop.stopped {
+			return
+		}
 		line, err := json.Marshal(record)
 		if err == nil {
 			_, err = w.Write(append(line, '\n'))

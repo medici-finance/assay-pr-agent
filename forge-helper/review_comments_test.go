@@ -199,12 +199,21 @@ func TestAuditFileEndsARecordLeftInPart(t *testing.T) {
 	}
 }
 
-// failingAfter keeps records until a number of them have been written, then refuses.
-type failingAfter struct{ left int }
+// failingAfter keeps records until a number of them have been written, then refuses one
+// and takes the rest again, as a disk that briefly ran out of space would.
+type failingAfter struct {
+	left   int
+	failed bool
+	later  int
+}
 
 func (f *failingAfter) Write(p []byte) (int, error) {
-	if f.left == 0 {
+	if f.left == 0 && !f.failed {
+		f.failed = true
 		return 0, errors.New("no space left on device")
+	}
+	if f.failed {
+		f.later++
 	}
 	f.left--
 	return len(p), nil
@@ -217,12 +226,16 @@ func TestReviewCommentsKeepsWhatABatchPostedWhenItsRecordFails(t *testing.T) {
 	githubInline(t, head, &reviews)
 	opened := openAudit
 	t.Cleanup(func() { openAudit = opened })
-	openAudit = func(string) (io.WriteCloser, error) { return &failingAfter{}, nil }
+	sink := &failingAfter{}
+	openAudit = func(string) (io.WriteCloser, error) { return sink, nil }
 	// One review carries both comments, and the record of the first already fails: both landed,
 	// so both come back posted.
 	out := decodeReview(t, reviewRequest(head, nil, filepath.Join(t.TempDir(), "audit.jsonl")))
 	if out.Error != "cannot write the inline comment audit file" || len(reviews) != 1 || len(out.Outcomes) != 2 ||
 		out.Outcomes[0].Result != forgechange.ResultPosted || out.Outcomes[1].Result != forgechange.ResultPosted {
 		t.Fatalf("a batch that landed was not reported in full: %+v, %d reviews", out, len(reviews))
+	}
+	if sink.later != 0 || len(out.Audit) != 2 {
+		t.Fatalf("%d records were appended after a failed one; answer holds %d", sink.later, len(out.Audit))
 	}
 }
