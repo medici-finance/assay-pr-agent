@@ -414,6 +414,55 @@ class TierTests(unittest.TestCase):
         # A max review's first pass is the mid prompt, under the mid cap, and reuses the cached mid answer.
         self.assertEqual(report["passes"][0]["state"], "cached")
 
+    def test_severity_ranks_model_output_before_the_pass_cap(self):
+        rows = [finding(41, "Minor") | {"severity": "low"},
+                finding(42, "Serious") | {"severity": "high"},
+                finding(43, "Unknown") | {"severity": ["critical"]}]
+        self.answers(review=answer(*rows))
+        code, report = self.check("--max-findings", "1")
+        self.assertEqual((code, report["state"]), (0, "reviewed"))
+        self.assertEqual([(f["title"], f["severity"]) for f in report["findings"]], [("Serious", "high")])
+        self.assertEqual([item["line"] for item in report["dropped"]], [41, 43])
+        self.assertIn('severity: Literal["critical", "high", "medium", "low"]', self.prompts()[0][1])
+        _, report = self.check("--max-findings", "3")
+        self.assertEqual([f["title"] for f in report["findings"]], ["Serious", "Minor", "Unknown"])
+        self.assertNotIn("severity", report["findings"][-1])
+        self.assertEqual(report["severity_counts"], dict(critical=0, high=1, medium=0, low=1, unknown=1))
+
+    def test_a_rating_differing_only_in_case_keeps_its_rank(self):
+        rows = [finding(41, "Minor") | {"severity": "low"}, finding(42, "Serious") | {"severity": " High"}]
+        self.answers(review=answer(*rows))
+        code, report = self.check("--max-findings", "1")
+        self.assertEqual((code, report["state"]), (0, "reviewed"))
+        self.assertEqual([(f["title"], f["severity"]) for f in report["findings"]], [("Serious", "high")])
+        self.assertEqual(report["severity_counts"], dict(critical=0, high=1, medium=0, low=0, unknown=0))
+        self.assertEqual(engine.finding({"relevant_file": "src/app.py", "start_line": 42, "end_line": 42,
+                                         "issue_header": "Serious", "issue_content": "Fix it.", "severity": "CRITICAL"},
+                                        {"src/app.py": {42}}, verification=True)[0]["severity"], "critical")
+
+    def test_regular_and_mid_deduplicate_before_the_pass_cap(self):
+        os.environ.update(REVIEW_MAX_FINDINGS="2", REVIEW_MAX_FINDINGS_MID="2")
+        medium = finding(41, "Distinct") | {"severity": "medium"}
+        high = finding(42, "Repeated") | {"severity": "high"}
+        self.answers(review=answer(medium, high, high), verification=verified_answer(high, medium))
+        for tier in ("regular", "mid"):
+            with self.subTest(tier=tier):
+                code, report = self.check("--tier", tier)
+                self.assertEqual((code, report["state"]), (0, "reviewed"))
+                self.assertEqual([f["title"] for f in report["findings"]], ["Repeated", "Distinct"])
+                self.assertEqual(report["dropped"], [])
+
+    def test_unavailable_severity_counts_differ_from_a_clean_result(self):
+        self.assertIsNone(self.check("--estimate")[1]["severity_counts"])
+        self.answers(review=answer(finding(400, "Invalid") | {"severity": "high"}))
+        _, dropped = self.check()
+        self.assertEqual(dropped["state"], "findings-dropped")
+        self.assertIsNone(dropped["severity_counts"])
+        self.answers(review=answer())
+        code, clean = self.check()
+        self.assertEqual((code, clean["state"]), (0, "reviewed"))
+        self.assertEqual(clean["severity_counts"], dict(critical=0, high=0, medium=0, low=0, unknown=0))
+
     def test_cli_override_replaces_an_invalid_configured_cap(self):
         os.environ.update(REVIEW_MAX_FINDINGS="13", REVIEW_MAX_FINDINGS_MID="invalid")
         code, report = self.check("--estimate", "--max-findings", "5")
@@ -532,6 +581,73 @@ class TierTests(unittest.TestCase):
                 with patch.object(cli, "post_comment") as post:
                     cli.publish("org/repo#1", self.head, report)
                 self.assertIn("2 findings omitted by the 10-finding tier limit.", post.call_args.args[3])
+
+    def test_max_preserves_severity_and_counts_before_the_tier_cap(self):
+        os.environ["REVIEW_MAX_FINDINGS_MAX"] = "1"
+        high = finding(41, "Major") | {"severity": "high"}
+        low = finding(42, "Minor") | {"severity": "low"}
+        self.answers(review=answer(high), deep=answer(low),
+                     verification=verified_answer(low, dict(high, severity="low")))
+        code, report = self.check("--tier", "max")
+        self.assertEqual((code, report["state"], report["omitted_findings"]), (0, "reviewed", 1))
+        self.assertEqual([(f["title"], f["severity"]) for f in report["findings"]], [("Major", "high")])
+        self.assertEqual(report["severity_counts"], dict(critical=0, high=1, medium=0, low=1, unknown=0))
+        with patch.object(cli, "post_comment") as post:
+            cli.publish("org/repo#1", self.head, report)
+        body = post.call_args.args[3]
+        self.assertIn("Model severity counts: 0 critical, 1 high, 0 medium, 1 low, 0 unknown.", body)
+        self.assertIn("[High] ` Confirmed Major `", body)
+
+    def test_max_reconciles_duplicate_severity_before_the_tier_cap(self):
+        os.environ["REVIEW_MAX_FINDINGS_MAX"] = "1"
+        initially_minor = finding(41, "Same finding") | {"severity": "low"}
+        medium = finding(42, "Separate finding") | {"severity": "medium"}
+        critical = dict(initially_minor, severity="critical")
+        self.answers(review=answer(initially_minor, medium), deep=answer(critical),
+                     verification=verified_answer(critical, medium))
+        code, report = self.check("--tier", "max")
+        self.assertEqual((code, report["state"], report["omitted_findings"]), (0, "reviewed", 1))
+        self.assertEqual([(f["title"], f["severity"]) for f in report["findings"]], [("Same finding", "critical")])
+        self.assertEqual(report["severity_counts"], dict(critical=1, high=0, medium=1, low=0, unknown=0))
+
+    def test_max_deep_duplicate_does_not_consume_the_distinct_finding_slot(self):
+        os.environ.update(REVIEW_MAX_FINDINGS_MID="1", REVIEW_MAX_FINDINGS_MAX="2")
+        high = finding(41, "First") | {"severity": "high"}
+        medium = finding(42, "Distinct") | {"severity": "medium"}
+        low = finding(43, "Excess") | {"severity": "low"}
+        self.answers(review=answer(high), deep=answer(medium, high, high, low),
+                     verification=verified_answer(high, medium))
+        code, report = self.check("--tier", "max")
+        self.assertEqual((code, report["state"]), (0, "reviewed"))
+        self.assertEqual([f["title"] for f in report["findings"]], ["First", "Distinct"])
+        self.assertEqual(report["dropped"], [{"path": "src/app.py", "line": 43, "reason": engine.OVER_LIMIT}])
+        code, cached = self.check("--tier", "max")
+        self.assertEqual((code, cached["cache_hit"], cached["model_invocations"]), (0, True, 0))
+        self.assertEqual(cached["findings"], report["findings"])
+
+    def test_max_deep_repeat_does_not_displace_an_equally_severe_new_finding(self):
+        os.environ.update(REVIEW_MAX_FINDINGS_MID="1", REVIEW_MAX_FINDINGS_MAX="1")
+        first = finding(41, "First") | {"severity": "medium"}
+        new = finding(42, "New") | {"severity": "medium"}
+        self.answers(review=answer(first), deep=answer(new, first),
+                     verification=verified_answer(first, new))
+        code, report = self.check("--tier", "max")
+        self.assertEqual((code, report["state"], report["omitted_findings"]), (0, "reviewed", 1))
+        self.assertEqual([f["title"] for f in report["findings"]], ["New"])
+
+    def test_max_keeps_a_reassessment_even_if_excess_new_findings_rank_higher(self):
+        os.environ.update(REVIEW_MAX_FINDINGS_MID="1", REVIEW_MAX_FINDINGS_MAX="2")
+        first = finding(41, "First") | {"severity": "low"}
+        critical = finding(42, "Highest new finding") | {"severity": "critical"}
+        high = finding(43, "Excess new finding") | {"severity": "high"}
+        reassessed = dict(first, severity="medium")
+        self.answers(review=answer(first), deep=answer(critical, high, reassessed),
+                     verification=verified_answer(critical, reassessed))
+        code, report = self.check("--tier", "max")
+        self.assertEqual((code, report["state"]), (0, "reviewed"))
+        self.assertEqual([(f["title"], f["severity"]) for f in report["findings"]],
+                         [("Highest new finding", "critical"), ("First", "medium")])
+        self.assertEqual(report["dropped"], [{"path": "src/app.py", "line": 43, "reason": engine.OVER_LIMIT}])
 
     def test_deep_pass_can_review_a_file_the_first_pass_cannot_fit(self):
         self.write("src/data.py", "".join(f"VALUE_{n} = {n}  # generated row\n" for n in range(250)))
