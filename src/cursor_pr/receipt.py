@@ -103,10 +103,9 @@ def build(report):
 def advisory(report):
     """The advisory pass's own spend, already counted in the model calls and usage totals."""
     row = (report.get("proposed_guidance") or {}).get("pass")
-    if row is None:
-        return None
-    return {"calls": row.get("model_invocations", 0), "input_tokens": row["estimated_input_tokens"]
-            if row.get("model_invocations") else 0}
+    if row is None or not row.get("model_invocations"):
+        return None  # Refused, cached or failed before a call: nothing was spent.
+    return {"calls": row["model_invocations"], "input_tokens": row["estimated_input_tokens"]}
 
 
 def render(receipt):

@@ -352,6 +352,22 @@ class ProposedGuidanceTests(unittest.TestCase):
                          "tier budget: the regular tier's 2000 input tokens leave 500 after the decisive passes, "
                          "less than the advisory pass's estimated 1400")
 
+    def test_a_finding_another_decisive_pass_reported_is_not_new_with_the_proposed_rules(self):
+        self.propose()
+        self.answers(review=answer(finding(42, "Real")), deep=answer(finding(44, "Deep only")),
+                     verification=verified(finding(42, "Real"), finding(44, "Deep only")),
+                     proposed=answer(finding(42, "Real"), {**finding(44, "Deep, reworded"), "issue_content": "Other."}))
+        _, report = self.check("--proposed-guidance-pass", "--tier", "max")
+        self.assertIn("Deep only", [item["title"] for item in report["findings"]])
+        result = report["proposed_guidance"]
+        self.assertEqual((result["state"], result["only_with_proposed"], result["only_with_current"]),
+                         ("completed", [], []))
+
+    def test_the_receipt_has_no_advisory_line_for_a_pass_that_made_no_call(self):
+        row = {"name": "proposed-guidance", "estimated_input_tokens": 900, "state": "monthly-budget-skipped",
+               "model_invocations": 0}
+        self.assertIsNone(cli.receipt.advisory({"proposed_guidance": {"pass": row}}))
+
     def test_the_comment_has_a_separate_collapsed_advisory_section(self):
         self.propose()
         self.answers(proposed=answer())

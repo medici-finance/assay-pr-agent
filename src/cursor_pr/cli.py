@@ -693,6 +693,10 @@ def run_and_compare(result, row, prompt, locations, args, source, *, cap, timeou
     lost_keys = {engine.finding_key(issue) for issue in lost}
     # Reported decisive findings, after verification and the cap, that the advisory pass did not reproduce.
     only_with_current = [issue for issue in decisive if engine.finding_key(issue) in lost_keys]
+    # A finding another decisive pass (deep) already reported is not new with the proposed rules.
+    first_keys = {engine.finding_key(issue) for issue in first}
+    _, only_with_proposed = unmatched([issue for issue in decisive if engine.finding_key(issue) not in first_keys],
+                                      only_with_proposed)
     result.update(state="completed", findings=answer["findings"], dropped=len(answer.get("dropped", [])),
                   only_with_proposed=only_with_proposed, only_with_current=only_with_current)
 
