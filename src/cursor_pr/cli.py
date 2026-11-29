@@ -18,7 +18,7 @@ import httpx
 from unidiff.errors import UnidiffParseError
 import yaml
 
-from . import context, drift, engine, history, providers, receipt, sarif, scanners, usage
+from . import context, drift, engine, history, monthly_budget, providers, receipt, sarif, scanners, severity, usage
 from .scanners import fence
 from .login import auth_mode, login_directory
 from .setup import (locked, apply_saved_setup, load_provider_key, max_findings, max_input_tokens, state_dir,
@@ -29,12 +29,12 @@ from .credentials import forge_credentials
 from .artifacts import forge_go_report
 from .checks import blob, go_report, scan_files
 from .sync import scan_checkout
-from . import forge_status
+from . import forge_status, inline
 from .discovery import COMMANDS, DROPPED_COMMANDS, context_comments, help_text
 from .engine import (MAX_FINDINGS, CursorFailure, fit_verification, merge_findings, pack, prompt_advisories, rank,
                      render_sections, review, token_counts, tokens, visible_advisories)
-from .source import (ReviewError, ci_refs, classify_absent, forge_change, local_change, open_change, post_comment,
-                     valid_sha)
+from .source import (ReviewError, ci_refs, classify_absent, commit, forge_change, local_change, open_change, post_comment,
+                     valid_sha, withheld_identifiers)
 from . import visual
 
 
@@ -261,27 +261,78 @@ def with_context(files, checks, packed, estimated, dropped, limit, cap, names, r
     return packed, estimated, fates, text, baseline
 
 
-def run_pass(row, prompt, anchors, args, source, *, cap, timeout, originals=None, **options):
+def run_attempt(row, prompt, anchors, args, source, *, cap, timeout, originals=None, **options):
     """Run one pass and record billing data only for fresh provider calls."""
     before = engine.started
     if args.explain_dropped and originals is None:
         options["explain_dropped"] = True
+    project = getattr(args, "forge_project", None)
+    if project is not None and (project.monthly_input_tokens is not None or monthly_budget.ENV in os.environ):
+        state = getattr(args, "forge_state", None) or state_dir().resolve()
+        options["reserve_input"] = lambda: monthly_budget.reserve_project(state, project, row["estimated_input_tokens"])
     try:
         answer, cached = review(prompt, args.model, anchors, args.cache_dir, source,
                                 limit=cap, timeout=timeout, originals=originals, **options)
+    except monthly_budget.Denied as err:
+        row.update(state="monthly-budget-skipped", model_invocations=0, budget_reason=str(err))
+        return None, str(err), False
     except CursorFailure as err:
         row.update(state="failed", model_invocations=engine.started - before)
         if row["model_invocations"] and err.usage is not None:
             row["model_usage"] = err.usage
-        return None, str(err)
+        return None, str(err), err.interrupted
     except (ReviewError, OSError, ValueError, KeyError, TypeError, AttributeError,
             subprocess.TimeoutExpired, yaml.YAMLError) as err:
         row.update(state="failed", model_invocations=engine.started - before)
-        return None, str(err) if isinstance(err, ReviewError) else type(err).__name__
+        return None, str(err) if isinstance(err, ReviewError) else type(err).__name__, False
     row.update(state="cached" if cached else "called", model_invocations=engine.started - before)
     if not cached and answer.get("cursor_usage") is not None:
         row["model_usage"] = answer["cursor_usage"]
-    return answer, None
+    return answer, None, False
+
+
+def run_pass(row, prompt, anchors, args, source, *, cap, timeout, originals=None, retry_head=None, remaining=0, **options):
+    answer, error, interrupted = run_attempt(
+        row, prompt, anchors, args, source, cap=cap, timeout=timeout, originals=originals, **options)
+    if not (retry_head and interrupted and row["model_invocations"]):
+        return answer, error
+    cost = row["estimated_input_tokens"]
+    decision = retry_head() if cost <= remaining else "budget-unavailable"
+    row["retry"] = {"state": decision, "first_usage_reported": "model_usage" in row}
+    if decision != "admitted":
+        return answer, error
+
+    # The second attempt reserves its own prompt against any monthly allowance.
+    second = {"estimated_input_tokens": cost}
+    retried, retry_error, _ = run_attempt(second, prompt, anchors, args, source, cap=cap, timeout=timeout, **options)
+    row["retry"].update(state=second["state"], second_usage_reported="model_usage" in second)
+    if second["state"] == "monthly-budget-skipped":
+        # Nothing was reserved or called, so the pass keeps its first estimate and the timeout error.
+        row["budget_reason"] = second["budget_reason"]
+        return answer, error
+    answer, error = retried, retry_error
+    if second["model_invocations"]:
+        # A cache hit or a failure before the provider started reserved nothing for the retry.
+        row["estimated_input_tokens"] += cost
+    row["state"] = "called" if answer is not None else "failed"
+    row["model_invocations"] += second["model_invocations"]
+    usage = total_usage([row, second])
+    if usage is not None:
+        row["model_usage"] = usage
+    return answer, error
+
+
+def current_retry_head(args, head):
+    """Check the same source identity again before paying for an interrupted review."""
+    try:
+        if args.change:
+            _, change = open_change(args.change, args.expected_change_url, getattr(args, "forge_project", None))
+            current = change["headSha"]
+        else:
+            current = commit(args.repo, ci_refs()[1] if args.ci else (args.head or "HEAD"))
+    except (ReviewError, OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+        return "head-unavailable"
+    return "admitted" if current == head else "head-moved"
 
 
 def merged_fates(groups):
@@ -315,7 +366,7 @@ def total_usage(passes):
     return totals or None
 
 
-def finding_line(issue, *, compact=False, shorten_path=False, clip=None):
+def finding_line(issue, *, compact=False, shorten_path=False, clip=None, withheld=()):
     # Fence displayed text after clipping so the shortened value stays literal.
     path = issue["path"]
     if shorten_path and len(path) > 80:
@@ -326,19 +377,28 @@ def finding_line(issue, *, compact=False, shorten_path=False, clip=None):
     title_text = prefix + issue["title"]
     title = fence(title_text, 60 if compact else None)
     message = fence(issue["message"], COMPACT_FINDING_MESSAGE if compact else clip)
-    return f"- {fence(path)}:{issue['line']} — {title}. {message}" + (" (shortened)" if clip else "")
+    return (f"- {fence(path)}:{issue['line']} — {severity.label(issue, withheld=withheld)}{title}. {message}"
+            + (" (shortened)" if clip else ""))
+
+
+def verification_line(issue, position):
+    summary = issue.get("verification_summary")
+    if summary and not any(scanners.withheld(summary[key]) for key in ("trigger", "consequence")):
+        return (f"- Verification details for finding {position} (head line {summary['line']}). "
+                f"Trigger {fence(summary['trigger'])}. Consequence {fence(summary['consequence'])}.")
+    return f"- Verification details unavailable for finding {position}."
 
 
 def size_of(text):
     return len(text.encode("utf-8"))
 
 
-def shortened_finding(issue, allowance):
+def shortened_finding(issue, allowance, withheld):
     """The finding row with the longest message that fits, keeping at least the compact 140 characters."""
     low, high, best = COMPACT_FINDING_MESSAGE, len(issue["message"]), None
     while low <= high:
         middle = (low + high) // 2
-        row = comment_text([finding_line(issue, clip=middle)])
+        row = comment_text([finding_line(issue, clip=middle, withheld=withheld)])
         if size_of(row) <= allowance:
             best, low = row, middle + 1
         else:
@@ -346,13 +406,13 @@ def shortened_finding(issue, allowance):
     return best
 
 
-def bounded_findings(issues, space):
+def bounded_findings(issues, space, withheld):
     """Reserve the minimum for each row before sharing space for additional detail."""
-    full = [comment_text([finding_line(issue)]) for issue in issues]
+    full = [comment_text([finding_line(issue, withheld=withheld)]) for issue in issues]
     rows = full.copy()
     for index, issue in enumerate(issues):
         if len(issue["message"]) > COMPACT_FINDING_MESSAGE:
-            shortened = comment_text([finding_line(issue, clip=COMPACT_FINDING_MESSAGE)])
+            shortened = comment_text([finding_line(issue, clip=COMPACT_FINDING_MESSAGE, withheld=withheld)])
             rows[index] = min((full[index], shortened), key=size_of)
     minimum_sizes = [size_of(row) for row in rows]
     remaining = space - sum(minimum_sizes)
@@ -365,7 +425,7 @@ def bounded_findings(issues, space):
         if size_of(full[index]) <= allowance:
             rows[index] = full[index]
         else:
-            rows[index] = shortened_finding(issues[index], allowance) or rows[index]
+            rows[index] = shortened_finding(issues[index], allowance, withheld) or rows[index]
         remaining -= size_of(rows[index]) - minimum_sizes[index]
     return rows
 
@@ -397,14 +457,15 @@ def fit_comment_rows(rows, allowance, label, *, already_omitted=0):
     return "".join(included) + omission_notice(omitted, label)
 
 
-def fit_tier_comment(header, findings, coverage, extra_coverage, outside, details, footer, *, coverage_label):
+def fit_tier_comment(header, findings, coverage, extra_coverage, outside, details, footer, *, coverage_label, withheld):
     """Keep finding summaries and coverage before spending space on optional evidence."""
     body = comment_text(header + ["Some review details were shortened to fit the forge comment."])
     end = comment_text(footer)
     space = FORGE_COMMENT_BYTES - len((body + end).encode("utf-8"))
 
-    exact = [comment_text([finding_line(issue, compact=True)]) for issue in findings]
-    abbreviated = [comment_text([finding_line(issue, compact=True, shorten_path=True)]) for issue in findings]
+    exact = [comment_text([finding_line(issue, compact=True, withheld=withheld)]) for issue in findings]
+    abbreviated = [comment_text([finding_line(issue, compact=True, shorten_path=True, withheld=withheld)])
+                   for issue in findings]
     model = [min((full, short), key=lambda row: len(row.encode("utf-8")))
              for full, short in zip(exact, abbreviated, strict=True)]
     space -= sum(len(row.encode("utf-8")) for row in model)
@@ -531,6 +592,8 @@ def publish(address, head, report, *, project=None, state=None):
     intro, body = body, []
     tier = report.get("tier", "regular")
     explain_dropped = report.get("explain_dropped")
+    if any(row["state"] == "monthly-budget-skipped" for row in report.get("passes", ())):
+        body.append("Monthly input-token allowance skipped one or more provider calls.")
     if explain_dropped:
         request = report.get("diagnostic_request")
         intro.append(f"Rejection details for request {request}." if request is not None else "Rejection details.")
@@ -567,7 +630,12 @@ def publish(address, head, report, *, project=None, state=None):
     # Paths come from the PR and titles/messages from the model: quote them as code
     # so the reviewer identity never posts a Markdown link or @mention for an attacker.
     header, body = body, []
-    findings = [finding_line(issue) for issue in report["findings"]]
+    withheld = withheld_identifiers(project.visibility) if project else ()
+    if severity_summary := severity.summary(report, withheld=withheld):
+        header.append(severity_summary)
+    findings = [finding_line(issue, withheld=withheld) for issue in report["findings"]]
+    verification = [verification_line(issue, position) for position, issue in enumerate(report["findings"], 1)
+                    if "verification_summary" in issue]
     # Keep the counts even when the comment needs to shorten its evidence.
     dropped_counts = Counter(item["reason"] for item in report.get("dropped", []))
     for reason, count in sorted(dropped_counts.items()):
@@ -608,6 +676,13 @@ def publish(address, head, report, *, project=None, state=None):
             body.append(f"- {fence(item['path'])}:{item['line']} — {detail}")
     if summarized:
         body.append(f"Scanner diagnostics also reported on the base: {summarized}.")
+    if advisory := report.get("pre_existing_advisories"):
+        body.append(f"Pre-existing scanner advisories: {len(advisory['items'])} (limit {advisory['cap']}).")
+        for item in advisory["items"]:
+            body.append(f"- {fence(item['path'], 120)}: {fence(item['rule'], 32)} at "
+                        f"base line {item['base']['line']} and head line {item['head']['line']}.")
+        for reason, count in sorted(advisory["omitted"].items()):
+            body.append(f"- Omitted due to {reason}: {count}.")
     if report.get("static_checks"):
         body.extend(["", *scanners.summary(report["static_checks"]), ""])
     if "qualgen" in report:
@@ -629,12 +704,18 @@ def publish(address, head, report, *, project=None, state=None):
         if tier == "regular" and findings and size_of(text) > FORGE_COMMENT_BYTES:
             before = comment_text(intro + coverage + extra + header + ["Some findings were shortened to fit the forge comment."])
             after = comment_text(body + outside + footer)
-            rows = bounded_findings(report["findings"], FORGE_COMMENT_BYTES - size_of(before + after))
+            rows = bounded_findings(report["findings"], FORGE_COMMENT_BYTES - size_of(before + after), withheld)
             if rows is not None:
                 text = before + "".join(rows) + after
         if size_of(text) > FORGE_COMMENT_BYTES:
             text = fit_tier_comment(intro + header, report["findings"], coverage, extra_coverage, outside, body, footer,
-                                    coverage_label=coverage_label)
+                                    coverage_label=coverage_label, withheld=withheld)
+        # Verification details use spare bytes after the original comment has been fitted.
+        spare = FORGE_COMMENT_BYTES - size_of(text)
+        label = "verification rows"
+        if verification and spare >= size_of(omission_notice(len(verification), label)):
+            ending = comment_text(footer)
+            text = text.removesuffix(ending) + fit_comment_rows(verification, spare, label) + ending
         return text
 
     text, options = render_publication(format_comment, report, FORGE_COMMENT_BYTES)
@@ -764,12 +845,18 @@ def parser():
                         "saved " + ", ".join(FINDINGS_SETTINGS.values()) + " setting for that tier)")
     p.add_argument("--tier", choices=list(TIERS), default="regular",
                    help="Review depth: mid and max add context beyond the patch at 2 and 10 times the token limit")
+    p.add_argument("--retry-interrupted", action="store_true",
+                   help="Permit one transient standalone retry when both regular attempts fit the original input budget")
+    p.add_argument("--pre-existing-advisories", action="store_true",
+                   help="Show bounded pre-existing scanner advisories with exact base/head evidence")
     p.add_argument("--estimate", action="store_true", help="Prepare the inputs and report cost estimate without calling the model")
     p.add_argument("--cache-dir", type=Path, default=Path(os.getenv("XDG_CACHE_HOME", Path.home()/".cache"))/"cursor-pr-review")
     p.add_argument("--post", action="store_true", help="Publish a head-bound summary with --change")
     p.add_argument("--sarif", type=Path, help="Also write the findings as a SARIF 2.1.0 log at this path")
     p.add_argument("--forge-status", action="store_true",
                    help="Report the review on the reviewed head as a GitHub check run or GitLab commit status")
+    p.add_argument("--inline-comments", action="store_true",
+                   help="With --post, also comment on the reviewed head's lines for each model finding")
     return p
 
 
@@ -793,7 +880,7 @@ def help_answer(args):
     if (not args.change or not args.post or args.visual or args.explain_dropped or args.tier != "regular" or args.max_findings is not None
             or args.sarif or args.estimate or args.path or args.head or args.go_report or args.go_analysis_producer
             or args.qualgen_store or args.max_input_tokens is not None or getattr(args, "forge_status", False)
-            or getattr(args, "expected_head", None) is not None):
+            or getattr(args, "expected_head", None) is not None or args.pre_existing_advisories):
         raise ReviewError("--help-comment answers a forge change with fixed text: it takes --change with --post "
                           "and no review option")
     if bool(args.queue) != bool(args.request):
@@ -819,6 +906,8 @@ def execute_review(args, verification_resources):
         raise ReviewError("--visual has no tiers and reports no findings: it takes neither --tier nor --max-findings")
     if args.visual and args.sarif:
         raise ReviewError("--visual reports no findings, so there is nothing to write with --sarif")
+    if args.visual and args.pre_existing_advisories:
+        raise ReviewError("--visual reports no findings, so it shows no --pre-existing-advisories")
     root = args.repo.resolve()
     expected_head = getattr(args, "expected_head", None)
     if expected_head is not None and (not args.change or not valid_sha(expected_head)):
@@ -878,7 +967,13 @@ def execute_review(args, verification_resources):
             all_files = classify_absent(checkout, change.head, all_files, base_root=root, base=patch_base,
                                         supplied_base=bool(change.patch_base))
             files = all_files[:len(files)]
-        checks = scan_files(checkout, change.head, files, base_root=root, base=patch_base)
+        advisory = None
+        proof = {}
+        if args.pre_existing_advisories:
+            cap = {"regular": 3, "mid": 4, "max": 6}[args.tier]
+            advisory = dict(cap=cap, items=[], omitted=Counter())
+            proof["advisories"] = advisory
+        checks = scan_files(checkout, change.head, files, base_root=root, base=patch_base, **proof)
         deadline = time.monotonic() + 180
         for tool, path in missing:
             remaining = deadline - time.monotonic()
@@ -1026,7 +1121,10 @@ def execute_review(args, verification_resources):
               "not_reviewable": not_reviewable, "checks": checks, "coverage": counts,
               "findings": [], "cursor_usage": None, "full_input_tokens": full, "degraded": degraded,
               "drift": drifted, "passes": passes, "context": list(context_fates.values()),
-              "verification": {"state": "not-needed"}, "delivered": planned_tier, "max_findings": caps[tier]}
+              "verification": {"state": "not-needed"}, "delivered": planned_tier, "max_findings": caps[tier],
+              "severity_counts": None}
+    if advisory is not None:
+        report["pre_existing_advisories"] = advisory
     if static:
         report["static_checks"] = [static[key] for key in sorted(static)]
     if backend == "cursor" and os.getenv("REVIEW_CURSOR_TEAM_ID"):
@@ -1043,14 +1141,22 @@ def execute_review(args, verification_resources):
     dropped_findings = []
     for row, pass_prompt, locations, blocks in plans:
         depth = "max" if row["name"] == "deep" else first_tier
-        answer, error = run_pass(row, pass_prompt, locations, args, change.identity, cap=cap, timeout=TIMEOUTS[depth])
+        pass_options = {"first_pass_keys": {engine.finding_key(issue) for issue in findings}} if depth == "max" else {}
+        if tier == "regular" and args.retry_interrupted and not args.request and args.expected_head is None:
+            pass_options.update(retry_head=lambda: current_retry_head(args, change.head),
+                                remaining=budget - report["estimated_input_tokens"])
+        old_size = row["estimated_input_tokens"]
+        answer, error = run_pass(row, pass_prompt, locations, args, change.identity, cap=cap,
+                                 timeout=TIMEOUTS[depth], **pass_options)
+        report["estimated_input_tokens"] += row["estimated_input_tokens"] - old_size
         if answer is None:
             last_error = error
             continue
         completed.append((row["name"], blocks))
         for path, lines in locations.items():
             if lines:
-                coverage.setdefault(path, set()).update(lines)
+                # Every pass uses the same whole-file anchors, including Git's no-newline markers.
+                coverage[path] = lines
         if depth == "max":
             deep_findings = answer["findings"]
         findings = merge_findings(findings, answer["findings"])
@@ -1070,7 +1176,7 @@ def execute_review(args, verification_resources):
         left = budget - report["estimated_input_tokens"]
         report["verification"] = {"state": "unavailable", "before": before}
         comparison = context.verification_comparison(root, checkout, patch_base, change.head)
-        check, size = fit_verification(findings, files, left, comparison, model=args.model)
+        check, size, summarized = fit_verification(findings, files, left, comparison, model=args.model)
         if check is not None:
             row = {"name": "verification", "estimated_input_tokens": size, "state": "planned"}
             passes.append(row)
@@ -1079,18 +1185,32 @@ def execute_review(args, verification_resources):
                                   cap=before, timeout=120, originals=findings)
             if verdict is not None:
                 findings = verdict["findings"]
+                if not summarized:
+                    # The status-only prompt asked for no rationale, so an unsolicited one is discarded.
+                    findings = [{key: value for key, value in finding.items() if key != "verification_summary"}
+                                for finding in findings]
+                # Older prepared publications lack this field and keep their original rendered key.
+                for finding in findings:
+                    if finding.get("verification_status") == "confirmed":
+                        finding.setdefault("verification_summary", None)
                 report["verification"] = {"state": "filtered", "before": before, "after": len(findings)}
         if report["verification"]["state"] == "unavailable":
             findings = [dict(finding, verification_status="unverified") for finding in findings]
+    if completed and not all_findings_dropped:
+        report["severity_counts"] = severity.counts(findings)
+    findings.sort(key=severity.rank)
     cap = caps[tier]
     if len(findings) > cap:
         report["omitted_findings"] = len(findings) - cap
-        deep_keys = {engine.finding_key(issue) for issue in deep_findings}
-        from_deep = [issue for issue in findings if engine.finding_key(issue) in deep_keys]
-        from_first = [issue for issue in findings if engine.finding_key(issue) not in deep_keys]
-        # A max cap below the mid cap can leave more deep findings than the cap allows.
-        from_deep = from_deep[:cap]
-        findings = from_first[:cap - len(from_deep)] + from_deep
+        deep_order = {}
+        for index, issue in enumerate(deep_findings):
+            deep_order.setdefault(engine.finding_key(issue), index)
+        # Prefer deep findings at the cap when their severity is equal, in the deep pass's own order,
+        # so that a repeat of a first-pass finding cannot displace a new one the deep pass ranked first.
+        ranked = sorted(findings, key=lambda issue: (severity.rank(issue),
+                                                     deep_order.get(engine.finding_key(issue), len(deep_order))))
+        selected_keys = {engine.finding_key(issue) for issue in ranked[:cap]}
+        findings = [issue for issue in findings if engine.finding_key(issue) in selected_keys]
     report.update(findings=findings, dropped=dropped_findings, cursor_usage=total_usage(passes),
                   cache_hit=bool(passes) and all(row["state"] == "cached" for row in passes),
                   cursor_invocations=sum(row["model_invocations"] for row in passes))
@@ -1107,12 +1227,14 @@ def execute_review(args, verification_resources):
         return dict(report, state="findings-dropped"), 2
     unverified = tier != "regular" and any(f.get("verification_status") == "unverified" for f in findings)
     lowered = ((has_text and report["delivered"] != tier) or report["verification"]["state"] == "unavailable" or unverified
-               or any(row["state"] == "failed" for row in passes))
+               or any(row["state"] in ("failed", "monthly-budget-skipped") for row in passes))
     incomplete = bool(omitted or any(c["state"] != "complete" for c in [*checks, *static.values()]))
     if degraded or lowered:
         report["state"] = "degraded"
     else:
         report["state"] = "partial" if incomplete else ("reviewed" if has_text else "empty")
+    if report["state"] == "empty":
+        report["severity_counts"] = severity.counts(())
     return report, 2 if incomplete or degraded or lowered else 0
 
 
@@ -1153,6 +1275,8 @@ def visual_review(args, change, files, all_files, checks, static, qualgen, drift
         answer, error = run_pass(row, prompt, anchors, args, change.identity, cap=MAX_FINDINGS, timeout=TIMEOUTS["regular"],
                                  parse=visual.parse_answer, version=visual.VERSION)
         report.update(cursor_invocations=row["model_invocations"], cursor_usage=row.get("model_usage"))
+        if row["state"] == "monthly-budget-skipped":
+            report["monthly_budget"] = row["budget_reason"]
         if answer is None:
             # The map and the deterministic evidence are kept even if the model failed.
             counts["failed"] = len(shown)
@@ -1202,6 +1326,7 @@ def run_request(args):
     # same name it would replace that review's findings, or pass for one that never ran.
     # The answer to /help is no review at all.
     report["forge_status"] = "skipped" if "map" in report or "help" in report else forge_status.outcome(args, report)
+    report.update(inline.outcome(args, report))
     return report, code
 
 
