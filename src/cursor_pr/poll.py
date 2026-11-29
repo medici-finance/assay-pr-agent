@@ -18,7 +18,7 @@ import time
 
 from .config import FINDINGS_SETTINGS, load_config
 from .shepherd_queue import ShepherdQueue
-from .shepherd_settings import SettingsUnavailable, locked_settings, read_settings
+from .shepherd_settings import SettingsUnavailable, locked_settings
 from .credentials import SETUP_INPUTS, forge_credentials
 from .discovery import poll_project
 from .manager import ConfigurationWatch
@@ -523,11 +523,13 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
             queue = jobs.shepherd = ShepherdQueue(jobs.shepherd_directory)
         if queue is not None:
             try:
-                settings = read_settings()
-                allowed = projects if settings is None else {
-                    key: replace(p, requesters=frozenset(i for i in p.requesters if settings.permits(i)))
-                    for key, p in projects.items()}
-                queue.reconcile(allowed)
+                # Hold the revision lock through the revocation, so a superseded revision cannot
+                # end an adoption that a revision accepted meanwhile still allows.
+                with locked_settings() as settings:
+                    allowed = projects if settings is None else {
+                        key: replace(p, requesters=frozenset(i for i in p.requesters if settings.permits(i)))
+                        for key, p in projects.items()}
+                    queue.reconcile(allowed)
                 pending = queue.pending_reviews()
             except SettingsUnavailable as err:
                 # Revocations in the bootstrap configuration still apply; private reviews stay paused.

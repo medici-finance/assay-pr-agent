@@ -137,6 +137,31 @@ class ShepherdIntakeTests(unittest.TestCase):
             self.poll([self.note(91, "/shepherd")])
         self.assertEqual(held, [True])
 
+    def test_revocation_holds_the_settings_revision_lock(self):
+        import fcntl
+        policy = self.path / "settings.json"
+        policy.write_text(json.dumps({"schema": 1, "revision": 1, "enabled": True}))
+        self.jobs.shepherd = self.queue
+        self.poll([self.note(91, "/shepherd")])
+        held = []
+        apply = self.queue.reconcile
+        def reconcile(*args):
+            descriptor = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held.append(False)
+            except BlockingIOError:
+                held.append(True)
+            finally:
+                os.close(descriptor)
+            return apply(*args)
+        with patch.dict(os.environ, SHEPHERD_STATE_DIR=str(self.path), SHEPHERD_SETTINGS_FILE=str(policy)), \
+             patch.object(self.queue, "reconcile", side_effect=reconcile), \
+             patch("cursor_pr.poll.run_review", return_value="reviewed"):
+            self.poll([])
+        self.assertEqual(held, [True])
+        self.assertEqual(self.queue.active(), [self.job])
+
     def test_command_intake_holds_the_settings_revision_lock(self):
         import fcntl
         policy = self.path / "settings.json"
