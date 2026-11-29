@@ -7,6 +7,7 @@ import sqlite3
 import time
 
 from .credentials import private_directory
+from .shepherd_client import PUSH_ABSENT, PUSH_UNKNOWN, recovery_receipt
 from .source import valid_sha
 
 
@@ -47,6 +48,9 @@ class ShepherdQueue:
                 CREATE TABLE IF NOT EXISTS handoff_evidence(project TEXT, number INTEGER, comment INTEGER,
                     obligation TEXT NOT NULL, watermark INTEGER NOT NULL, revision TEXT NOT NULL, policy TEXT NOT NULL,
                     state TEXT NOT NULL, expires REAL NOT NULL, result TEXT, PRIMARY KEY(project,number,comment));
+                CREATE TABLE IF NOT EXISTS handoff_recovery_receipts(project TEXT, number INTEGER, comment INTEGER,
+                    candidate TEXT, kind TEXT, delivery TEXT DEFAULT 'pending',
+                    PRIMARY KEY(project,number,comment,candidate,kind));
                 CREATE TABLE IF NOT EXISTS handoff_receipts(project TEXT, number INTEGER, comment INTEGER,
                     head TEXT, delivery TEXT DEFAULT 'pending', PRIMARY KEY(project,number,comment));
                 CREATE UNIQUE INDEX IF NOT EXISTS one_active ON runs(project,number) WHERE status='active';
@@ -208,6 +212,7 @@ class ShepherdQueue:
         # Confirm the push and queue its review in the same transaction: a review of the candidate
         # is accepted only once it is observed on the forge.
         self.settle_push(job, candidate)
+        self.supersede_receipt(self.connection, job, candidate, PUSH_ABSENT)
         review_pending = authorized and self.can_request_head(job, candidate)
         if review_pending:
             self.request_review(job, candidate)
@@ -227,7 +232,53 @@ class ShepherdQueue:
             JOIN handoff_runs h USING(project,number,comment) WHERE project=? AND holder=? AND delivery='pending'
             LIMIT 50""", (project, holder, project, holder)).fetchall()
 
+    def pending_recovery_receipts(self, project, holder):
+        # A separate listing: a worker that predates recovery receipts never asks for it, so it
+        # cannot mistake one for a terminal receipt.
+        self.expire_probes(project, time.time())
+        # The absence notice resolves the unknown one only when that notice is known to be
+        # posted. Its grant may have committed with no forge request after it.
+        return self.connection.execute("""SELECT number,comment,t.kind,
+                CASE WHEN t.kind=? THEN
+                    'Push outcome was unknown when automatic reconciliation ended for candidate `' || t.candidate ||
+                    '`. Maintainer inspection is required while the outcome remains unknown.'
+                WHEN EXISTS(SELECT 1 FROM handoff_recovery_receipts u WHERE u.project=t.project
+                    AND u.number=t.number AND u.comment=t.comment AND u.candidate=t.candidate
+                    AND u.kind=? AND u.delivery='delivered') THEN
+                    'The final probe report confirmed candidate `' || t.candidate ||
+                    '` was absent. This resolves the earlier unknown outcome.'
+                ELSE 'The final probe report confirmed candidate `' || t.candidate ||
+                    '` was absent after automatic reconciliation ended. If a notice reported this outcome '
+                    || 'as unknown, this supersedes it.' END,t.candidate
+            FROM handoff_recovery_receipts t JOIN handoff_runs h USING(project,number,comment)
+            WHERE project=? AND holder=? AND delivery IN ('pending','claimed')
+            LIMIT 50""", (PUSH_UNKNOWN, PUSH_UNKNOWN, project, holder)).fetchall()
+
+    def take_receipt(self, job, event):
+        if recovery_receipt(event) is None:
+            return self.set_delivery(job, event, "pending", "uncertain")
+        # A restarted worker may resume this claim. Only the later freshness grant may post.
+        return (self.set_delivery(job, event, "pending", "claimed")
+                or self.set_delivery(job, event, "claimed", "claimed"))
+
+    def receipt_current(self, job, event):
+        if (receipt := recovery_receipt(event)) is None:
+            return False
+        kind, candidate = receipt
+        # A successful claim can race a delayed final probe report before the forge request starts.
+        return self.connection.execute("""SELECT 1 FROM handoff_recovery_receipts r
+            JOIN pushes p USING(project,number,comment,candidate)
+            LEFT JOIN handoff_push_receipts l USING(project,number,comment,candidate)
+            WHERE r.project=? AND r.number=? AND r.comment=? AND r.candidate=? AND r.kind=? AND r.delivery IN ('claimed','uncertain')
+            AND ((r.kind=? AND p.confirmed=0) OR (r.kind=? AND p.confirmed=1 AND l.candidate IS NULL))""",
+                                       (*job, candidate, kind, PUSH_UNKNOWN, PUSH_ABSENT)).fetchone() is not None
+
     def set_delivery(self, job, event, old, new):
+        if (receipt := recovery_receipt(event)) is not None:
+            kind, candidate = receipt
+            return bool(self.connection.execute("""UPDATE handoff_recovery_receipts SET delivery=?
+                WHERE project=? AND number=? AND comment=? AND candidate=? AND kind=? AND delivery=?""",
+                                                (new, *job, candidate, kind, old)).rowcount)
         if event == "terminal":
             return bool(self.connection.execute("""UPDATE handoff_receipts SET delivery=?
                 WHERE project=? AND number=? AND comment=? AND delivery=?""", (new, *job, old)).rowcount)
@@ -389,13 +440,22 @@ class ShepherdQueue:
             return db.execute("""SELECT number,comment,candidate FROM pushes JOIN runs USING(project,number,comment)
                        WHERE project=? AND status!='active' AND confirmed=0""", (project,)).fetchall()
 
-    def pending_probes(self, project, holder):
-        now = time.time()
+    def expire_probes(self, project, now):
         self.connection.execute("""UPDATE handoff_rechecks SET disposition='needs-human'
             WHERE project=? AND attempts>=3 AND next_probe<=? AND disposition='pending'
             AND EXISTS(SELECT 1 FROM pushes p WHERE p.project=handoff_rechecks.project
                 AND p.number=handoff_rechecks.number AND p.comment=handoff_rechecks.comment
                 AND p.candidate=handoff_rechecks.candidate AND p.confirmed=0)""", (project, now))
+        # The ledger already has the exact candidate primary key. The worker's optional journal
+        # can be corrupt, missing or behind without losing the exhausted candidate's receipt.
+        self.connection.execute("""INSERT OR IGNORE INTO handoff_recovery_receipts
+            (project,number,comment,candidate,kind) SELECT project,number,comment,candidate,? FROM handoff_rechecks
+            JOIN pushes USING(project,number,comment,candidate)
+            WHERE project=? AND disposition='needs-human' AND confirmed=0""", (PUSH_UNKNOWN, project))
+
+    def pending_probes(self, project, holder):
+        now = time.time()
+        self.expire_probes(project, now)
         return self.connection.execute("""SELECT p.number,p.comment,p.candidate FROM pushes p
             JOIN runs r USING(project,number,comment) JOIN handoff_runs h USING(project,number,comment)
             LEFT JOIN handoff_rechecks t USING(project,number,comment,candidate)
@@ -424,10 +484,26 @@ class ShepherdQueue:
         if probes != (3,) or self.requester(job) is not None:
             return False
         self.settle_push(job, candidate)
+        # An unknown notice already claimed may have reached the forge. Record the authoritative
+        # negative outcome once, regardless of whether that notice's acknowledgement arrived.
+        self.connection.execute("""INSERT OR IGNORE INTO handoff_recovery_receipts
+            (project,number,comment,candidate,kind)
+            SELECT project,number,comment,candidate,? FROM handoff_recovery_receipts r
+            LEFT JOIN handoff_push_receipts l USING(project,number,comment,candidate)
+            WHERE r.project=? AND r.number=? AND r.comment=? AND r.candidate=? AND r.kind=?
+            AND r.delivery IN ('uncertain','delivered') AND l.candidate IS NULL""",
+                                (PUSH_ABSENT, *job, candidate, PUSH_UNKNOWN))
         return True
+
+    @staticmethod
+    def supersede_receipt(db, job, candidate, kind):
+        db.execute("""UPDATE handoff_recovery_receipts SET delivery='superseded'
+                   WHERE project=? AND number=? AND comment=? AND candidate=? AND kind=? AND delivery IN ('pending','claimed')""",
+                   (*job, candidate, kind))
 
     def settle_push(self, job, candidate):
         with self._db() as db:
+            self.supersede_receipt(db, job, candidate, PUSH_UNKNOWN)
             db.execute("""UPDATE handoff_rechecks SET disposition='settled' WHERE project=? AND number=?
                 AND comment=? AND candidate=?""", (*job, candidate))
             db.execute("UPDATE pushes SET confirmed=1 WHERE project=? AND number=? AND comment=? AND candidate=?",
