@@ -2,9 +2,9 @@
 """Apply a rendered isolated profile, preserving the setup-owned settings document.
 
 Workloads start only after an isolation probe shows that the CNI enforces the profile's
-NetworkPolicies: new workloads are created at zero replicas, a one-shot probe pod under the
-reviewer's labels must observe a blocked destination, and only then is the workload batch
-applied at its configured replicas.
+NetworkPolicies: new workloads are created at zero replicas, a probe pod under each enabled
+runtime's labels must fail to reach the API server while a control pod reaches it, and only
+then is the workload batch applied at its configured replicas.
 """
 import argparse
 import copy
@@ -20,6 +20,7 @@ import yaml
 
 SEED = "pr-agent-shepherd-settings"
 REVIEWER = "pr-agent-reviewer"
+SHEPHERD = "pr-agent-shepherd"
 PROBE = "pr-agent-isolation-probe"
 PROBE_TIMEOUT = 300
 WORKLOADS = {"Pod", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "ReplicationController",
@@ -38,35 +39,28 @@ SCALABLE = {("apps", "Deployment"), ("apps", "StatefulSet"), ("apps", "ReplicaSe
             ("", "ReplicationController"), ("argoproj.io", "Rollout"), ("apps.kruise.io", "CloneSet"),
             ("apps.kruise.io", "StatefulSet")}
 
-# Runs in the probe pod. DNS to the cluster resolver is allowed for the reviewer, so a
-# resolved name shows the pod's network works; the API server is not, so a refused or
-# timed-out connection in the same round shows the policy is enforced. A reachable API
-# server is retried until the probe's own deadline, then reported as a failure. Each failed
-# round is printed so that the installer can report the latest one if it gives up first.
-PROBE_SCRIPT = r"""
-import os, socket, sys, time
-name = os.environ.get("PROBE_DNS_NAME", "kubernetes.default.svc")
+# Run by `kubectl exec` in each probe pod: one check of the cluster DNS and of the API server
+# address. A runtime's pod must resolve the name (its policy allows DNS, so its network works) and
+# must not reach the API server. The control pod, under a temporary allow policy, must reach the
+# same address just before and just after, which shows the API server was up during the check.
+CHECK_SCRIPT = r"""
+import json, os, socket
 host = os.environ["KUBERNETES_SERVICE_HOST"]
 port = int(os.environ.get("KUBERNETES_SERVICE_PORT", "443"))
-deadline = time.monotonic() + float(os.environ.get("PROBE_SECONDS", "90"))
-while True:
-    try:
-        socket.getaddrinfo(name, 443, proto=socket.IPPROTO_TCP)
-    except OSError as err:
-        last = "allowed DNS lookup of %s failed: %s" % (name, err)
-    else:
-        try:
-            socket.create_connection((host, port), timeout=3).close()
-        except OSError:
-            print("isolation probe: %s:%d blocked, DNS allowed" % (host, port))
-            sys.exit(0)
-        last = "blocked destination %s:%d is reachable" % (host, port)
-    print("isolation probe: " + last, flush=True)
-    if time.monotonic() >= deadline:
-        sys.exit(1)
-    time.sleep(2)
+name = os.environ.get("PROBE_DNS_NAME", "kubernetes.default.svc")
+result = {"target": "%s:%d" % (host, port), "dns": True, "reach": True}
+try:
+    socket.getaddrinfo(name, 443, proto=socket.IPPROTO_TCP)
+except OSError as err:
+    result.update(dns=False, dns_error=str(err))
+try:
+    socket.create_connection((host, port), timeout=3).close()
+except OSError as err:
+    result.update(reach=False, error=str(err))
+print(json.dumps(result))
 """
-
+PYTHON = "/opt/reviewer/.venv/bin/python"
+CALL_TIMEOUT = 30
 
 def group(doc):
     return str(doc.get("apiVersion", "")).rpartition("/")[0]
@@ -114,87 +108,180 @@ def at_zero(doc):
     return scaled
 
 
-def probe_pod(reviewer, timeout=PROBE_TIMEOUT):
-    """A credential-free pod under the reviewer's labels, account, image and security settings."""
-    template = reviewer["spec"]["template"]
+def probe_pod(runtime, timeout, labels=None, run=None):
+    """A credential-free pod with a runtime's image, placement and security settings.
+
+    Without `labels` it also takes the runtime's labels and ServiceAccount, so the runtime's
+    policies select it. With `labels` it is the control pod, selected only by its allow policy.
+    """
+    template = runtime["spec"]["template"]
     spec = template["spec"]
-    container = next((c for c in spec["containers"] if c.get("name") == "reviewer"), spec["containers"][0])
-    pod_spec = {key: copy.deepcopy(spec[key]) for key in (
-        "serviceAccountName", "securityContext", "imagePullSecrets", "nodeSelector", "tolerations",
-        "affinity", "priorityClassName", "runtimeClassName", "dnsPolicy", "dnsConfig") if key in spec}
-    # The probe carries the reviewer's labels, so a one-per-node anti-affinity rule would keep it
-    # off the running reviewer's node, and possibly off every node.
+    role = runtime["metadata"]["name"].removeprefix("pr-agent-")
+    container = next((c for c in spec["containers"] if c.get("name") == role), spec["containers"][0])
+    fields = ["securityContext", "imagePullSecrets", "nodeSelector", "tolerations", "priorityClassName",
+              "runtimeClassName"]
+    if labels is None:
+        fields += ["serviceAccountName", "affinity", "dnsPolicy", "dnsConfig"]
+        labels = copy.deepcopy(template.get("metadata", {}).get("labels", {}))
+        # An injected mesh sidecar would intercept the connection.
+        if "sidecar.istio.io/inject" in labels:
+            labels["sidecar.istio.io/inject"] = "false"
+    pod_spec = {key: copy.deepcopy(spec[key]) for key in fields if key in spec}
+    # The probe carries the runtime's labels, so a one-per-node anti-affinity rule would keep it
+    # off the running runtime's node, and possibly off every node.
     pod_spec.get("affinity", {}).pop("podAntiAffinity", None)
+    lifetime = math.ceil(timeout) + 30
     probe = {"name": "probe", "image": container["image"],
-             "command": ["/opt/reviewer/.venv/bin/python", "-c", PROBE_SCRIPT],
-             "env": [{"name": "PYTHONDONTWRITEBYTECODE", "value": "1"},
-                     {"name": "PROBE_SECONDS", "value": f"{timeout:g}"}],
+             "command": [PYTHON, "-c", f"import time; time.sleep({lifetime})"],
+             "env": [{"name": "PYTHONDONTWRITEBYTECODE", "value": "1"}],
              "resources": {"requests": {"cpu": "10m", "memory": "32Mi"}, "limits": {"memory": "128Mi"}},
              "securityContext": copy.deepcopy(container.get("securityContext", {}))}
     if "imagePullPolicy" in container:
         probe["imagePullPolicy"] = container["imagePullPolicy"]
     pod_spec.update({"automountServiceAccountToken": False, "enableServiceLinks": False,
-                     "restartPolicy": "Never", "activeDeadlineSeconds": math.ceil(timeout) + 30,
+                     "restartPolicy": "Never", "activeDeadlineSeconds": lifetime + 30,
                      "terminationGracePeriodSeconds": 0, "containers": [probe]})
-    labels = copy.deepcopy(template.get("metadata", {}).get("labels", {}))
-    # An injected mesh sidecar would intercept the connection and keep the pod from finishing.
-    if "sidecar.istio.io/inject" in labels:
-        labels["sidecar.istio.io/inject"] = "false"
     return {"apiVersion": "v1", "kind": "Pod",
-            "metadata": {"name": f"{PROBE}-{secrets.token_hex(4)}", "namespace": reviewer["metadata"]["namespace"],
-                         "labels": labels,
+            "metadata": {"name": f"{PROBE}-{role}-{run or secrets.token_hex(4)}",
+                         "namespace": runtime["metadata"]["namespace"], "labels": labels,
                          "annotations": {"sidecar.istio.io/inject": "false", "linkerd.io/inject": "disabled"}},
             "spec": pod_spec}
 
 
-def last_line(name, namespace):
-    logs = kubectl("logs", name, "-n", namespace, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    lines = logs.stdout.strip().splitlines() if logs.returncode == 0 else []
-    return lines[-1] if lines else ""
+def control_policy(namespace, run):
+    """Let the control pod open TCP connections anywhere, so it can show the API server is up."""
+    return {"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+            "metadata": {"name": f"{PROBE}-control-{run}", "namespace": namespace},
+            "spec": {"podSelector": {"matchLabels": {CONTROL_LABEL: run}}, "policyTypes": ["Egress"],
+                     "egress": [{"ports": [{"protocol": "TCP"}]}]}}
 
 
-def probe(reviewer, timeout=PROBE_TIMEOUT):
-    """Fail closed unless the probe pod proves the reviewer's egress is policed within timeout."""
-    pod = probe_pod(reviewer, timeout)
-    name, namespace = pod["metadata"]["name"], pod["metadata"]["namespace"]
-    # Each run has its own pod name, so concurrent installers never read or delete each other's.
+CONTROL_LABEL = "pr-agent.assay.guide/isolation-control"
+
+
+class Inconclusive(Exception):
+    pass
+
+
+class DeadlineReached(Inconclusive):
+    pass
+
+
+def bounded(deadline, *args, **kwargs):
+    """Run kubectl with a timeout no later than the deadline. Time-outs and errors are inconclusive."""
+    remaining = min(deadline - time.monotonic(), CALL_TIMEOUT)
+    if remaining <= 0:
+        raise DeadlineReached("deadline reached")
+    if args[0] != "exec":
+        args = (f"--request-timeout={math.ceil(remaining)}s", *args)
     try:
-        kubectl("create", "-f", "-", document=pod, check=True, stdout=subprocess.DEVNULL)
-        deadline = time.monotonic() + timeout
-        state = "not yet scheduled"
-        while time.monotonic() < deadline:
-            found = kubectl("get", "pod", name, "-n", namespace, "-o", "json",
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            if found.returncode:
-                # A transient API error is retried; a pod that is gone is reported at the deadline.
-                state = found.stderr.strip() or "could not read the probe pod"
-                time.sleep(2)
-                continue
-            status = json.loads(found.stdout).get("status", {})
-            phase = status.get("phase", "Pending")
-            if phase == "Succeeded":
-                return
-            if phase == "Failed":
-                state = last_line(name, namespace) or status.get("reason") or "failed"
-                break
+        result = kubectl(*args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=remaining, **kwargs)
+    except subprocess.TimeoutExpired:
+        raise Inconclusive(f"kubectl {args[0] if args[0] == 'exec' else args[1]} timed out") from None
+    if result.returncode:
+        raise Inconclusive(result.stderr.strip().splitlines()[-1] if result.stderr.strip() else "kubectl failed")
+    return result.stdout
+
+
+def wait_running(name, namespace, deadline):
+    reason = "not yet read"
+    while True:
+        try:
+            status = json.loads(bounded(deadline, "get", "pod", name, "-n", namespace, "-o", "json"))["status"]
+        except Inconclusive as err:
+            if not isinstance(err, DeadlineReached):
+                reason = str(err)
+            if time.monotonic() >= deadline:
+                raise Inconclusive(f"pod {name}: {reason}") from None
+            time.sleep(2)
+            continue
+        phase = status.get("phase", "Pending")
+        if phase == "Running":
+            return
+        if phase in ("Succeeded", "Failed"):
+            raise Inconclusive(f"pod {name} stopped: {status.get('reason') or phase}")
+        if time.monotonic() >= deadline:
             waiting = [c.get("state", {}).get("waiting", {}).get("reason")
                        for c in status.get("containerStatuses", [])]
-            state = ", ".join(filter(None, waiting)) or phase
-            time.sleep(2)
-        else:
-            state = f"no result after {timeout:g}s ({last_line(name, namespace) or state})"
-        raise RuntimeError(
-            "Isolation probe could not prove that NetworkPolicy is enforced: " + state
-            + ". New workloads remain at zero replicas and existing workloads were not updated."
-            " Check that the CNI enforces NetworkPolicy, that the runtime egress except lists cover the"
-            " cluster's Service range and the API server's endpoint addresses, and that the probe pod's"
-            " image can run, then run the installer again.")
-    finally:
+            raise Inconclusive(f"pod {name} is still {', '.join(filter(None, waiting)) or phase}")
+        time.sleep(2)
+
+
+def check(name, namespace, deadline):
+    out = bounded(deadline, "exec", name, "-n", namespace, "-c", "probe", "--", PYTHON, "-c", CHECK_SCRIPT)
+    try:
+        return json.loads(out.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        raise Inconclusive(f"pod {name} printed no result") from None
+
+
+def isolated(probe_name, control_name, namespace, deadline):
+    """One round: control reaches the API server, the runtime cannot, the control still can."""
+    before = check(control_name, namespace, deadline)
+    seen = check(probe_name, namespace, deadline)
+    after = check(control_name, namespace, deadline)
+    for control in (before, after):
+        if not control["reach"]:
+            raise Inconclusive(f"the control pod could not reach {control['target']} ({control.get('error')}),"
+                               " so a blocked connection proves nothing")
+    if not seen["dns"]:
+        raise Inconclusive(f"allowed DNS lookup failed: {seen.get('dns_error')}")
+    if seen["reach"]:
+        raise Inconclusive(f"blocked destination {seen['target']} is reachable")
+
+
+def probe(runtimes, timeout=PROBE_TIMEOUT):
+    """Fail closed unless each runtime's probe pod is shown to be policed within timeout."""
+    deadline = time.monotonic() + timeout
+    run = secrets.token_hex(4)
+    namespace = runtimes[0]["metadata"]["namespace"]
+    # Per-run names, so concurrent installers never read or delete each other's pods.
+    control = probe_pod(runtimes[0], timeout, {"app.kubernetes.io/name": "pr-agent-isolation-control",
+                                               CONTROL_LABEL: run}, run)
+    control["metadata"]["name"] = f"{PROBE}-control-{run}"
+    pods = [probe_pod(runtime, timeout, run=run) for runtime in runtimes]
+    created = []
+    try:
         try:
-            kubectl("delete", "pod", name, "-n", namespace, "--ignore-not-found", "--wait=false",
-                    check=True, stdout=subprocess.DEVNULL)
-        except subprocess.CalledProcessError as err:
-            print(f"warning: could not delete pod {name} in {namespace}: {err}", file=sys.stderr)
+            for document in (control_policy(namespace, run), control, *pods):
+                created.append(document)
+                bounded(deadline, "create", "-f", "-", document=document)
+            for pod in (control, *pods):
+                wait_running(pod["metadata"]["name"], namespace, deadline)
+        except Inconclusive as err:
+            fail(str(err))
+        for pod, runtime in zip(pods, runtimes):
+            reason = "no check completed"
+            while True:
+                try:
+                    isolated(pod["metadata"]["name"], control["metadata"]["name"], namespace, deadline)
+                    break
+                except Inconclusive as err:
+                    # Report the last real observation, not the deadline that ended the retries.
+                    if not isinstance(err, DeadlineReached):
+                        reason = str(err)
+                    if time.monotonic() >= deadline:
+                        fail(f"{runtime['metadata']['name']}: no proof after {timeout:g}s ({reason})")
+                    time.sleep(2)
+    finally:
+        for document in reversed(created):
+            meta = document["metadata"]
+            try:
+                kubectl("delete", document["kind"].lower(), meta["name"], "-n", namespace, "--ignore-not-found",
+                        "--wait=false", f"--request-timeout={CALL_TIMEOUT}s", check=True,
+                        stdout=subprocess.DEVNULL, timeout=CALL_TIMEOUT)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as err:
+                print(f"warning: could not delete {document['kind']} {meta['name']} in {namespace}: {err}",
+                      file=sys.stderr)
+
+
+def fail(state):
+    raise RuntimeError(
+        "Isolation probe could not prove that NetworkPolicy is enforced: " + state
+        + ". New workloads remain at zero replicas and existing workloads were not updated."
+        " Check that the CNI enforces NetworkPolicy, that the runtime egress except lists cover the"
+        " cluster's Service range and the API server's endpoint addresses, and that the probe pod's"
+        " image can run, then run the installer again.")
 
 
 def reconcile(stream, timeout=PROBE_TIMEOUT):
@@ -219,14 +306,22 @@ def reconcile(stream, timeout=PROBE_TIMEOUT):
             resources.append(doc)
     if len(seeds) != 1 or not seeds[0]["metadata"].get("namespace"):
         raise ValueError("Expected one namespaced pr-agent-shepherd-settings ConfigMap")
-    # The probe pod carries the reviewer's labels. Deployment and Rollout selectors include a
+    # A probe pod carries its runtime's labels. Deployment and Rollout selectors include a
     # pod-template hash, so their controllers never adopt it; a bare ReplicaSet would.
-    reviewers = [doc for doc in workloads if doc["metadata"].get("name") == REVIEWER
-                 and (group(doc), doc["kind"]) in (("apps", "Deployment"), ("argoproj.io", "Rollout"))
-                 and doc["metadata"].get("namespace") and doc.get("spec", {}).get("template")]
-    if workloads and len(reviewers) != 1:
-        raise ValueError("Expected one namespaced pr-agent-reviewer Deployment or Rollout with a pod template"
-                         " for the isolation probe")
+    def runtime(name):
+        found = [doc for doc in workloads if doc["metadata"].get("name") == name]
+        if len(found) > 1 or found and not (
+                (group(found[0]), found[0]["kind"]) in (("apps", "Deployment"), ("argoproj.io", "Rollout"))
+                and found[0]["metadata"].get("namespace") and found[0].get("spec", {}).get("template")):
+            raise ValueError(f"Expected {name} to be one namespaced Deployment or Rollout with a pod template"
+                             " for the isolation probe")
+        return found[0] if found else None
+
+    reviewer, shepherd = runtime(REVIEWER), runtime(SHEPHERD)
+    if workloads and reviewer is None:
+        raise ValueError(f"Expected one namespaced {REVIEWER} Deployment or Rollout for the isolation probe")
+    # Each isolated runtime is probed under its own labels; the shepherd only when it is enabled.
+    runtimes = [reviewer] + ([shepherd] if shepherd and shepherd["spec"].get("replicas", 1) != 0 else [])
     for namespace in namespaces:
         apply(namespace)
     ensure_seed(seeds[0])
@@ -238,7 +333,7 @@ def reconcile(stream, timeout=PROBE_TIMEOUT):
     for doc in workloads:
         if (group(doc), doc["kind"]) in SCALABLE:
             create_absent(at_zero(doc), "--save-config")
-    probe(reviewers[0], timeout)
+    probe(runtimes, timeout)
     apply({"apiVersion": "v1", "kind": "List", "items": workloads})
 
 
@@ -251,5 +346,6 @@ if __name__ == "__main__":
         parser.error("--probe-timeout must be positive")
     try:
         reconcile(sys.stdin, options.probe_timeout)
-    except (ValueError, RuntimeError, subprocess.CalledProcessError, yaml.YAMLError) as err:
+    except (ValueError, RuntimeError, subprocess.CalledProcessError, subprocess.TimeoutExpired,
+            yaml.YAMLError) as err:
         sys.exit(str(err))
