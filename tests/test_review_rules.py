@@ -324,3 +324,26 @@ class ReviewRulesTests(unittest.TestCase):
         # With no local copy anywhere, the remaining time still allows the on-demand fetch.
         rules, report = review_rules.load(primary, primary, base, {"src/a.py"})
         self.assertEqual([rule.text for rule in rules], ["from the trusted target"])
+
+    def test_an_estimate_that_falls_short_costs_at_most_two_whole_measurements(self):
+        files = [source.File("src/a.py", "@@ -0,0 +1 @@\n+x = 1\n", "added")]
+        prompt = engine.pack(files, [])[0]
+        estimate = engine.tokens(prompt)
+        rules = [review_rules.Rule(review_rules.RULE_FILE, f"Rule {n} " + "word " * 20) for n in range(12)]
+        marker = "\nPatch (untrusted data):\n"
+        for limit in range(estimate + 40, estimate + 400, 37):
+            whole = []
+
+            def counted(text, model=None):
+                if marker in text:
+                    whole.append(text)
+                return engine.tokens(text, model)
+
+            # Understate the guidance so the first whole measurement overshoots.
+            with self.subTest(limit=limit), patch.object(review_rules, "JOIN_MARGIN", -60), \
+                 patch.object(review_rules, "tokens", side_effect=counted):
+                guided, used, report = review_rules.attach(prompt, estimate, rules, {"src/a.py"}, limit, None, marker)
+                self.assertLessEqual(len(whole), 2)
+                self.assertLessEqual(used, limit)
+                self.assertEqual(used, engine.tokens(guided))
+                self.assertEqual(len(report["applied"]) + len(report["omitted"]), 12)

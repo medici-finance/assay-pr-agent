@@ -235,17 +235,29 @@ def attach(prompt, estimate, guidance, paths, limit, model, marker):
     # Insert ahead of the first untrusted section, so the guidance follows only the rubric.
     end = UNTRUSTED_SECTION.search(prompt).start()
     before, sep, after = prompt[:end], "", prompt[end:]
-    before = name_guidance(before)
+    named = name_guidance(before)
+    # The rubric precedes every untrusted section and is small, so its growth is cheap to measure.
+    base = estimate + tokens(named, model) - tokens(before, model)
+    sizes = []
     for rule in applicable:
         added = tokens(guided("", "", "", [*applied, rule]), model) + JOIN_MARGIN
-        if estimate + added <= limit:
+        if base + added <= limit:
             applied.append(rule)
+            sizes.append(added)
         else:
             omitted.append({"path": rule.path, "reason": "token budget"})
-    while applied:
-        candidate = guided(before, sep, after, applied)
+    # Measure the whole prompt at most twice: once as chosen, once after dropping enough rules.
+    for _ in range(2):
+        if not applied:
+            break
+        candidate = guided(named, sep, after, applied)
         size = tokens(candidate, model)
         if size <= limit:
             return candidate, size, {"applied": [rule.path for rule in applied], "omitted": omitted}
-        omitted.insert(0, {"path": applied.pop().path, "reason": "token budget"})
+        # sizes[i] is the guidance cost with the first i + 1 rules; shed the overshoot and a margin.
+        target = sizes[-1] - (size - limit) - JOIN_MARGIN
+        while applied and sizes[-1] > target:
+            omitted.insert(0, {"path": applied.pop().path, "reason": "token budget"})
+            sizes.pop()
+    omitted[:0] = [{"path": rule.path, "reason": "token budget"} for rule in applied]
     return prompt, estimate, {"applied": [], "omitted": omitted}
