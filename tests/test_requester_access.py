@@ -101,6 +101,64 @@ class RequesterAccessTests(unittest.TestCase):
         for value in (awaiting, missing_expiry):
             self.assertFalse(self.allowed(self.gitlab, {**paths, f"{root}/members/all/42": (200, value)}))
 
+    def test_a_missing_account_or_membership_is_a_denial_and_other_failures_stay_unknown(self):
+        repo = {"id": 17, "full_name": "acme/app"}
+        pr = {"state": "open", "html_url": self.github.change_url(3), "base": {"repo": repo}, "head": {"repo": repo}}
+        github = {"/repos/acme/app/pulls/3": (200, pr)}
+        self.assertIs(self.allowed(self.github, {**github, "/user/42": (404, {})}), False)
+        self.assertIsNone(self.allowed(self.github, {**github, "/user/42": (500, {})}))
+        root = "/api/v4/projects/acme%2Fapp"
+        mr = {"state": "opened", "web_url": self.gitlab.change_url(3), "iid": 3,
+              "source_project_id": 17, "target_project_id": 17}
+        user = {"id": 42, "state": "active", "locked": False, "bot": False}
+        gitlab = {f"{root}/merge_requests/3": (200, mr), "/api/v4/users/42": (200, user)}
+        self.assertIs(self.allowed(self.gitlab, {**gitlab, "/api/v4/users/42": (404, {})}), False)
+        self.assertIs(self.allowed(self.gitlab, {**gitlab, f"{root}/members/all/42": (404, {})}), False)
+        for status in (403, 500):
+            with self.subTest(status=status):
+                self.assertIsNone(self.allowed(self.gitlab, {**gitlab, f"{root}/members/all/42": (status, {})}))
+        self.assertIsNone(self.allowed(self.gitlab, {f"{root}/merge_requests/3": (404, {})}))
+
+    def test_a_dispatched_writer_review_does_not_use_up_the_lookup_deadline(self):
+        jobs = Jobs(self.state)
+        for number in (3, 4):
+            jobs.enqueue(self.github.key, number, 80 + number, author=42)
+        current = 100
+        dispatched = []
+
+        def run(project, number, state):
+            nonlocal current
+            current += 600  # A review takes minutes; only the permission lookups share the deadline.
+            dispatched.append(number)
+            return "reviewed"
+
+        with patch.object(discovery, "open_changes", return_value=([], True)), \
+             patch.object(discovery.time, "monotonic", side_effect=lambda: current), \
+             patch("cursor_pr.poll.time.monotonic", side_effect=lambda: current), \
+             patch.object(requester_access, "allowed", return_value=True) as lookup:
+            cycle({self.github.key: self.github}, self.state, jobs,
+                  {self.github.key: datetime(2026, 1, 1, tzinfo=timezone.utc)}, run)
+        self.assertEqual(dispatched, [3, 4])
+        self.assertEqual(lookup.call_count, 2)
+
+    def test_a_writer_intake_failure_does_not_stop_queued_reviews(self):
+        numeric = project_from(dict(provider="github", url="https://github.com/acme/numeric",
+                                    checkout=str(self.state), requester_ids=[7]))
+        projects = {project.key: project for project in (self.github, numeric)}
+        since = {key: datetime(2026, 1, 1, tzinfo=timezone.utc) for key in projects}
+        jobs = Jobs(self.state)
+        jobs.enqueue(numeric.key, 5, 90, author=7)
+        runner = Mock(return_value="reviewed")
+        threads = {3: [self.review_note(self.github, 3, 42, 81)]}
+        with patch.object(discovery, "open_changes", return_value=([3], True)), \
+             patch.object(discovery, "comment_threads", return_value=(threads, True)), \
+             patch("cursor_pr.poll.admit_writer_reviews", side_effect=sqlite3.OperationalError("locked")), \
+             self.assertLogs("cursor_pr.poll", level="ERROR"):
+            cycle(projects, self.state, jobs, since, runner)
+        runner.assert_called_once()
+        self.assertEqual(runner.call_args.args[:2], (numeric, 5))
+        self.assertFalse(jobs.recorded(self.github.key, 3, 81))
+
     def test_revoked_queued_role_is_rechecked_before_invoking_runner(self):
         project = self.github
         since = datetime(2026, 1, 1, tzinfo=timezone.utc)

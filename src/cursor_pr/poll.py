@@ -598,8 +598,11 @@ def dispatch_writer_reviews(projects, state, jobs, waiting, runner, ack):
         if decision is False:
             dispatch_review(project, state, jobs, job, runner, ack, allowed=False)
         elif decision is True and time.monotonic() < deadline:
+            started = time.monotonic()
             if dispatch_review(project, state, jobs, job, runner, ack, allowed=True) == "queued":
                 retry.append(job)
+            # The deadline bounds permission lookups, not the reviews they authorize.
+            deadline += time.monotonic() - started
         else:
             retry.append(job)
     pending.update(dict.fromkeys(retry))
@@ -651,7 +654,12 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
     if idle is not None:
         log.info("Read the comments of %d open changes; %d quiet ones are due in a later cycle", *polled)
     if writer_candidates:
-        admit_writer_reviews(projects, jobs, writer_candidates, ack is not None)
+        try:
+            admit_writer_reviews(projects, jobs, writer_candidates, ack is not None)
+        except Exception:
+            # As in a project's poll, an intake failure leaves its requests for the next cycle
+            # and must not stop acknowledgements or the reviews already queued.
+            log.exception("Writer request intake failed; will retry next cycle")
     if ack is not None:
         ack.mark(projects)
     writer_waiting = {}

@@ -65,7 +65,10 @@ async def github_writer(client, project, number, author):
         return False
     if base.get("full_name", "").casefold() != project.slug.casefold():
         return False
-    account = await get(client, f"/user/{author}")
+    # The pull request read above proves the token can see the target, so a missing account is a denial.
+    account = await get(client, f"/user/{author}", missing_ok=True)
+    if account is None:
+        return False
     name = account.get("login")
     if (object_id(account) != author or account.get("type") != "User" or not isinstance(name, str)
             or name.casefold() == "ghost" or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}", name)):
@@ -90,12 +93,16 @@ async def gitlab_writer(client, project, number, author):
             or type(iid) is not int or iid != number or type(target) is not int or target < 1
             or type(source) is not int or source != target):
         return False
-    account = await get(client, f"/users/{author}")
+    # The merge request read above proves the token can see the target, so a missing account or
+    # membership is a denial rather than an unreliable read.
+    account = await get(client, f"/users/{author}", missing_ok=True)
+    if account is None:
+        return False
     if (object_id(account) != author or account.get("state") != "active" or account.get("bot") is not False
             or account.get("locked") is not False):
         return False
-    member = await get(client, f"{repo}/members/all/{author}")
-    if "expires_at" not in member or member.get("membership_state", "active") != "active":
+    member = await get(client, f"{repo}/members/all/{author}", missing_ok=True)
+    if member is None or "expires_at" not in member or member.get("membership_state", "active") != "active":
         return False
     expires = member["expires_at"]
     if expires is not None and date.fromisoformat(expires) <= datetime.now(timezone.utc).date():
