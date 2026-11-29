@@ -24,11 +24,18 @@ FROM golang:1.27.4-bookworm AS scanners
 ENV GOTOOLCHAIN=local CGO_ENABLED=0
 WORKDIR /src/scanners
 RUN go mod init assay-pr-agent/scanners \
-    && go get github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 \
-              github.com/google/osv-scanner/v2/cmd/osv-scanner@v2.7.1 \
+    && go get github.com/google/osv-scanner/v2/cmd/osv-scanner@v2.7.1 \
               golang.org/x/crypto@v0.59.0 go.opentelemetry.io/otel/trace@v1.47.0 \
-    && go build -trimpath -o /out/actionlint github.com/rhysd/actionlint/cmd/actionlint \
     && go build -trimpath -o /out/osv-scanner github.com/google/osv-scanner/v2/cmd/osv-scanner
+# Keep actionlint's YAML API version independent of the OSV scanner's module graph.
+ARG ACTIONLINT_COMMIT=914e7df21a07ef503a81201c76d2b11c789d3fca
+RUN git init -q /actionlint \
+    && git -C /actionlint fetch --depth=1 https://github.com/rhysd/actionlint.git "$ACTIONLINT_COMMIT" \
+    && test "$(git -C /actionlint rev-parse FETCH_HEAD)" = "$ACTIONLINT_COMMIT" \
+    && git -C /actionlint checkout --quiet --detach FETCH_HEAD \
+    && cd /actionlint \
+    && go get golang.org/x/crypto@v0.59.0 golang.org/x/net@v0.62.0 \
+    && go build -trimpath -o /out/actionlint ./cmd/actionlint
 
 FROM ghcr.io/astral-sh/uv:0.9.26 AS uv
 FROM registry.k8s.io/git-sync/git-sync:v4.8.1@sha256:6eabb33faf08810811756f364a8e2ec9a3a2622363352e469f7bef78cc2294f5 AS sync
@@ -78,6 +85,7 @@ RUN curl -fsSL --retry 3 https://github.com/hadolint/hadolint/releases/download/
 COPY --from=forge /out/pr-agent-forge /usr/local/bin/pr-agent-forge
 COPY --from=forge /out/qualgen /usr/local/bin/qualgen
 COPY --from=scanners /out/actionlint /out/osv-scanner /usr/local/bin/
+RUN actionlint --version && osv-scanner --version && qualgen --version
 COPY --from=sync /git-sync /usr/local/bin/git-sync
 COPY --from=models /usr/local/bin/node /usr/local/bin/node
 COPY --from=models /opt/model-clis /opt/model-clis
