@@ -3,6 +3,8 @@
 CI streams `k8s/` next to the tests.
 """
 import ipaddress
+import re
+import textwrap
 from pathlib import Path
 import shutil
 import subprocess
@@ -69,6 +71,9 @@ class LayaManifestTests(unittest.TestCase):
                 for d in yaml.safe_load_all((PRE_DNAT / name).read_text()) if d]
         [policy] = docs
         self.assertEqual(policy["kind"], "NetworkPolicy")
+        # A label a one-line delete (or an apply --prune -l) can find it by: the policy outlives
+        # the component and the Service unless it is removed explicitly.
+        self.assertEqual(policy["metadata"]["labels"], {"app.kubernetes.io/component": "laya-pre-dnat-egress"})
         spec = policy["spec"]
         self.assertEqual(spec["podSelector"], {"matchLabels": {"app.kubernetes.io/name": "pr-agent"}})
         self.assertEqual(spec["policyTypes"], ["Egress"])
@@ -139,6 +144,34 @@ class LayaManifestTests(unittest.TestCase):
         self.assertRegex(image.get("newTag", ""), r"^sha-[0-9a-f]{40}$")
         self.assertEqual(tag, image["newTag"], "a plain kubectl apply of deployment.yaml pins the same build")
         self.assertEqual(container["imagePullPolicy"], "IfNotPresent")
+
+    def test_the_readme_rollout_commands_run_as_written(self):
+        # The documented update, run in a copy of k8s/laya with stub kustomize and kubectl: it
+        # must parse as shell (no <placeholder> that sh reads as a redirection) and move the tag
+        # in deployment.yaml to the commit it names.
+        readme = (LAYA.parent / "README.md").read_text()
+        block = re.search(r"```sh\n(  cd k8s/laya\n.*?)  ```", readme, re.S)
+        self.assertIsNotNone(block, "rollout block not found in k8s/README.md")
+        script = textwrap.dedent(block.group(1))
+        self.assertNotIn("<", script, "a <placeholder> is a redirection in sh")
+        commit = re.search(r"^COMMIT=([0-9a-f]{40})\b", script, re.M)
+        self.assertIsNotNone(commit, "the block defines COMMIT=<40-hex sha> once")
+        self.assertEqual(script.count("COMMIT="), 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            shutil.copytree(LAYA, Path(tmp, "k8s", "laya"))
+            bin_dir = Path(tmp, "bin")
+            bin_dir.mkdir()
+            log = Path(tmp, "calls")
+            for tool in ("kustomize", "kubectl"):
+                stub = bin_dir / tool
+                stub.write_text('#!/bin/sh\necho "%s $*" >> %s\n' % (tool, log))
+                stub.chmod(0o755)
+            subprocess.run(["sh", "-ec", script], cwd=tmp, check=True,
+                           env={"PATH": "%s:/usr/bin:/bin" % bin_dir})
+            image = "ghcr.io/medici-finance/assay-pr-agent-laya:sha-" + commit.group(1)
+            self.assertIn(image, Path(tmp, "k8s", "laya", "deployment.yaml").read_text())
+            calls = log.read_text().splitlines()
+        self.assertEqual(calls, ["kustomize edit set image " + image, "kubectl apply -k ."])
 
     def test_pods_land_on_amd64_nodes_only(self):
         # The image is published for linux/amd64 only.

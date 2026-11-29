@@ -131,11 +131,12 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
 
   ```sh
   cd k8s/laya
+  COMMIT=8b707b896fc7076b7a67dab6454f27906b0d386d   # the full sha of the build to run
   # Set newTag in kustomization.yaml (kustomize edit needs the standalone
   # kustomize binary; editing the line by hand works too) and the same tag in
   # deployment.yaml, so a plain kubectl apply -f deployment.yaml stays in step:
-  kustomize edit set image ghcr.io/medici-finance/assay-pr-agent-laya:sha-<commit>
-  sed -i.bak 's|assay-pr-agent-laya:sha-[0-9a-f]*|assay-pr-agent-laya:sha-<commit>|' deployment.yaml && rm deployment.yaml.bak
+  kustomize edit set image "ghcr.io/medici-finance/assay-pr-agent-laya:sha-$COMMIT"
+  sed -i.bak "s|assay-pr-agent-laya:sha-[0-9a-f]*|assay-pr-agent-laya:sha-$COMMIT|" deployment.yaml && rm deployment.yaml.bak
   kubectl apply -k .
   ```
 - No authentication. The `laya` NetworkPolicy admits only pods of the
@@ -160,7 +161,19 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
   kubectl apply -k k8s/laya
   ```
 
-  Until the second pass the reviewer cannot reach laya on such a CNI. The
+  Until the second pass the reviewer cannot reach laya on such a CNI.
+
+  The policy outlives the address it names. A deleted Service's ClusterIP can
+  be handed to another Service, which this rule would then admit on 8080. A
+  later `kubectl apply -k` with the component turned off does not remove the
+  policy either. So delete it first, before you delete or recreate the `laya`
+  Service and before you disable the component:
+
+  ```sh
+  kubectl -n pr-agent delete networkpolicy -l app.kubernetes.io/component=laya-pre-dnat-egress
+  ```
+
+  Then look up the new address and enable the component again. The
   shipped placeholder (`SET-LAYA-CLUSTERIP/32`) is not an address, so
   enabling the component without filling it in fails at apply time. The base
   pins no address, so it applies on any Service range and over an existing
