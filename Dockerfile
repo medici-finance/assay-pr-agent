@@ -46,10 +46,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=git-build /git-root/usr/local/ /usr/local/
 RUN test "$(git --version)" = "git version ${GIT_VERSION}"
+# v1.0.96 is the first release whose `qualgen check` takes --json and --literal-paths
+# (medici-finance/assay#7845). The digest is that release's published checksums.txt line.
+ARG QUALGEN_VERSION=v1.0.96
 RUN curl --fail --silent --show-error --location --retry 3 \
-      https://github.com/medici-finance/assay/releases/download/v1.0.94/qualgen-linux-amd64 -o /usr/local/bin/qualgen \
-    && echo 'cc3cf51fb2ee2f03e9e704385b59ae4ea57757e6bd9b66e613fec2abd62ce01e  /usr/local/bin/qualgen' | sha256sum -c - \
-    && chmod 0755 /usr/local/bin/qualgen && qualgen --version
+      "https://github.com/medici-finance/assay/releases/download/${QUALGEN_VERSION}/qualgen-linux-amd64" -o /usr/local/bin/qualgen \
+    && echo '3a8e64ed24fb71e4693ccd9a1edbd37d0445d643b1678ab60afa956abd223ab9  /usr/local/bin/qualgen' | sha256sum -c - \
+    && chmod 0755 /usr/local/bin/qualgen && test "$(qualgen --version)" = "${QUALGEN_VERSION}" \
+    && qualgen check --help > /tmp/qualgen-check-help && grep -q -- '--json' /tmp/qualgen-check-help \
+    && grep -q -- '--literal-paths' /tmp/qualgen-check-help && rm /tmp/qualgen-check-help
 RUN curl -fsSL --retry 3 https://github.com/hadolint/hadolint/releases/download/v2.15.1/hadolint-linux-x86_64 -o /usr/local/bin/hadolint \
     && echo 'c7187db94eeeeca956519a6af171adc31453941a1e777961f6e680f697c8c507  /usr/local/bin/hadolint' | sha256sum -c - \
     && curl -fsSL --retry 3 https://github.com/zizmorcore/zizmor/releases/download/v1.33.1/zizmor-x86_64-unknown-linux-gnu.tar.gz -o /tmp/zizmor.tgz \
