@@ -18,7 +18,8 @@ import httpx
 from unidiff.errors import UnidiffParseError
 import yaml
 
-from . import context, drift, engine, history, monthly_budget, providers, receipt, sarif, scanners, severity
+from . import (context, drift, engine, history, monthly_budget, outcomes, providers, receipt, sarif, scanners,
+               setting_references, severity)
 from .scanners import fence
 from .login import auth_mode, login_directory
 from .setup import (locked, apply_saved_setup, load_provider_key, max_findings, max_input_tokens, state_dir,
@@ -689,6 +690,8 @@ def publish(address, head, report, *, project=None, state=None):
         body.extend(["", *history.summary(report["qualgen"]), ""])
     if "drift" in report:
         body.extend(["", *drift.summary(report["drift"]), ""])
+    if "setting_references" in report:
+        body.extend(setting_references.summary(report["setting_references"]))
     if not_reviewable := report.get("not_reviewable"):
         listed = ", ".join(fence(path, 200) for path in not_reviewable[:20])
         extra_files = len(not_reviewable) - 20
@@ -718,6 +721,7 @@ def publish(address, head, report, *, project=None, state=None):
             text = text.removesuffix(ending) + fit_comment_rows(verification, spare, label) + ending
         return text
 
+    # Ledger counts stay out of the comment: the ledger records this review only after the post.
     text, options = render_publication(format_comment, report, FORGE_COMMENT_BYTES)
     if size_of(text) > FORGE_COMMENT_BYTES:
         raise ReviewError("Review exceeded the forge comment limit")
@@ -924,6 +928,8 @@ def execute_review(args, verification_resources):
     if args.change:
         change = forge_change(args.change, args.expected_change_url, project=getattr(args, "forge_project", None),
                               with_description=True)
+        # The review takes its place in the change's history when it learns the head.
+        args.outcome_seen = time.time()
         if expected_head is not None and change.head != expected_head:
             raise ReviewError("Forge change moved from the requested head")
     else:
@@ -978,6 +984,8 @@ def execute_review(args, verification_resources):
             advisory = dict(cap=cap, items=[], omitted=Counter())
             proof["advisories"] = advisory
         checks = scan_files(checkout, change.head, files, base_root=root, base=patch_base, **proof)
+        settings = (None if args.visual or args.path else
+                    setting_references.scan(checkout, change.head, files, base_root=root, base=patch_base))
         deadline = time.monotonic() + 180
         for tool, path in missing:
             remaining = deadline - time.monotonic()
@@ -1131,6 +1139,8 @@ def execute_review(args, verification_resources):
         report["pre_existing_advisories"] = advisory
     if static:
         report["static_checks"] = [static[key] for key in sorted(static)]
+    if settings is not None:
+        report["setting_references"] = settings
     if backend == "cursor" and os.getenv("REVIEW_CURSOR_TEAM_ID"):
         report["cursor_team_id"] = os.environ["REVIEW_CURSOR_TEAM_ID"]
     if qualgen:
@@ -1243,6 +1253,11 @@ def execute_review(args, verification_resources):
         report["state"] = "partial" if incomplete else ("reviewed" if has_text else "empty")
     if report["state"] == "empty":
         report["severity_counts"] = severity.counts(())
+    if args.post and not args.explain_dropped and os.getenv("REVIEW_STATE_DIR"):
+        # Only successfully completed passes provide evidence about what was shown.
+        shown = {path: {line: rendered[path][1][line] for line in lines} for path, lines in coverage.items()}
+        complete = {path for path, lines in coverage.items() if set(lines) == rendered[path][1].keys() and path not in unavailable}
+        args.outcome_evidence = change.identity, change.head, findings, shown, complete
     return report, 2 if incomplete or degraded or lowered else 0
 
 
@@ -1297,7 +1312,22 @@ def visual_review(args, change, files, all_files, checks, static, qualgen, drift
 
 
 def run_request(args):
+    args.outcome_evidence = args.outcome_seen = None
     report, code = execute(args)
+    # Counts come only from this run's ledger commit after the post.
+    report.pop("outcomes", None)
+    if not os.getenv("REVIEW_STATE_DIR"):
+        report.pop("_outcome_plan", None)
+    elif args.post and args.outcome_evidence:
+        try:
+            # The plan reads no ledger. The ledger is touched only after the post.
+            report["_outcome_plan"] = outcomes.publication_plan(*args.outcome_evidence, seen=args.outcome_seen)
+        except Exception as err:  # Tracking is optional; no ledger failure may block publication.
+            print(f"cursor-review: finding ledger plan failed: {type(err).__name__}", file=sys.stderr)
+    return finish_request(args, report, code)
+
+
+def finish_request(args, report, code):
     if args.explain_dropped:
         report["explain_dropped"] = True
         if args.request:
@@ -1307,6 +1337,7 @@ def run_request(args):
         report["comment_request"] = True
     if args.request and args.post:
         prepare_publication(args, report, code)
+    outcome_plan = report.pop("_outcome_plan", None)
     backend = report["provider"]
     if backend != "cursor":
         report["model_invocations"] = report["cursor_invocations"]
@@ -1324,6 +1355,11 @@ def run_request(args):
         except (ReviewError, OSError, ValueError, subprocess.TimeoutExpired) as err:
             return dict(report, publication="failed", publication_error=str(err) or type(err).__name__), 2
         report["publication"] = "posted-or-already-present"
+        if outcome_plan is not None:
+            try:
+                report["outcomes"] = outcomes.commit(state_dir(), outcome_plan)
+            except Exception as err:  # The comment is already posted.
+                print(f"cursor-review: finding ledger update failed: {type(err).__name__}", file=sys.stderr)
     # The check says how a review for defects ended, and a visual review is none: posted under the
     # same name it would replace that review's findings, or pass for one that never ran.
     # The answer to /help is no review at all.
