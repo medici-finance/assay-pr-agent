@@ -54,9 +54,12 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download && go mod verify
 COPY *.go ./
+COPY calibration/ calibration/
+COPY cmd/ cmd/
 # The tests use a stub model and run with the module proxy turned off.
 RUN GOFLAGS=-mod=readonly GOPROXY=off go test ./... \
-    && CGO_ENABLED=1 go build -trimpath -o /out/laya-service .
+    && CGO_ENABLED=1 go build -trimpath -o /out/laya-service . \
+    && CGO_ENABLED=0 go build -trimpath -o /out/laya-calibrate ./cmd/laya-calibrate
 
 FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f
 ARG LAYA_COMMIT
@@ -73,6 +76,8 @@ COPY --from=export /checkpoint/tokenizer/ /opt/laya/checkpoint/tokenizer/
 COPY --from=export /onnx/ /opt/laya/onnx/
 COPY --from=export /laya/LICENSE /usr/share/doc/laya/LICENSE
 COPY --from=build /out/laya-service /usr/local/bin/laya-service
+# The calibration job (cmd/laya-calibrate) runs from this image too; see README.md.
+COPY --from=build /out/laya-calibrate /usr/local/bin/laya-calibrate
 ENV LAYA_ONNXRUNTIME_LIBRARY=/opt/laya/lib/libonnxruntime.so \
     LAYA_CHECKPOINT_DIR=/opt/laya/checkpoint \
     LAYA_ONNX_PATH=/opt/laya/onnx/laya.onnx \

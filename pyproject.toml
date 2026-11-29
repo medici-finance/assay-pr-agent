@@ -18,6 +18,7 @@ cursor-review-poll = "cursor_pr.poll:main"
 cursor-review-outcomes = "cursor_pr.outcome_cli:main"
 cursor-review = "cursor_pr.cli:main"
 cursor-review-usage = "cursor_pr.usage:main"
+cursor-review-laya-examples = "cursor_pr.laya_examples:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

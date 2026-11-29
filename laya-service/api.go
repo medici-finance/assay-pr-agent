@@ -13,6 +13,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/NandhaKishorM/laya/laya-go/schema"
+
+	"github.com/medici-finance/assay-pr-agent/laya-service/calibration"
 )
 
 // Question types this service accepts. yesno is laya's "noul".
@@ -50,6 +52,9 @@ var questionID = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
 type ClassifyRequest struct {
 	State     *string           `json:"state"`
 	Questions []RequestQuestion `json:"questions"`
+	// Calibrate false asks for the model's own probabilities even when a calibration is loaded;
+	// the calibration job asks this way, so it never fits on top of an earlier fit.
+	Calibrate *bool `json:"calibrate"`
 }
 
 // RequestQuestion is one question. Options are the answer labels: for a choice the options to pick
@@ -81,6 +86,7 @@ type question struct {
 	id     string
 	typ    string
 	labels []string // response labels, in option order; yesno: [yes, no]
+	spec   calibration.QuestionSpec
 }
 
 // parsedRequest is a validated request.
@@ -88,6 +94,7 @@ type parsedRequest struct {
 	state     string
 	questions []question
 	schema    schema.Questions
+	calibrate bool
 }
 
 // decodeRequest reads and validates one request body, which must already be bounded by the caller.
@@ -177,7 +184,7 @@ func validate(req *ClassifyRequest, lim Limits) (*parsedRequest, error) {
 	if len(req.Questions) > lim.MaxQuestions {
 		return nil, &RequestError{Status: 413, Message: fmt.Sprintf("at most %d questions per request", lim.MaxQuestions)}
 	}
-	out := &parsedRequest{state: state}
+	out := &parsedRequest{state: state, calibrate: req.Calibrate == nil || *req.Calibrate}
 	entries := make([]schema.Entry, 0, len(req.Questions))
 	seen := make(map[string]bool, len(req.Questions))
 	for i, rq := range req.Questions {
@@ -250,7 +257,8 @@ func buildQuestion(rq RequestQuestion, lim Limits) (question, schema.Question, e
 	if err := checkText("instructions", rq.Instructions, lim.MaxInstructionBytes); err != nil {
 		return question{}, schema.Question{}, err
 	}
-	q := question{id: rq.ID, typ: rq.Type}
+	q := question{id: rq.ID, typ: rq.Type, spec: calibration.QuestionSpec{
+		ID: rq.ID, Type: rq.Type, Instructions: rq.Instructions, Options: rq.Options, Descriptions: rq.Descriptions}}
 	var sq schema.Question
 	var err error
 	switch rq.Type {
@@ -359,6 +367,8 @@ type ResponseAnswer struct {
 	// confidence (normalised entropy for choice and score, max(p, 1-p) for yesno).
 	AnswerConfidence float64 `json:"answer_confidence"`
 	Confidence       float64 `json:"confidence"`
+	// Calibrated says whether the loaded calibration's temperature was applied to this answer.
+	Calibrated bool `json:"calibrated"`
 }
 
 // ResponseUsage reports what the model read.
@@ -381,13 +391,18 @@ type ClassifyResponse struct {
 	Answers []ResponseAnswer `json:"answers"`
 	Usage   ResponseUsage    `json:"usage"`
 	Model   ResponseModel    `json:"model"`
+	// Calibrated is true when every answer was calibrated. CalibrationVersion names the
+	// calibration applied to any of them, and is empty when none was.
+	Calibrated         bool   `json:"calibrated"`
+	CalibrationVersion string `json:"calibration_version,omitempty"`
 }
 
 func round4(x float64) float64 { return math.Round(x*1e4) / 1e4 }
 
-// buildResponse maps laya's prediction onto the questions of req, in request order.
-func buildResponse(req *parsedRequest, pred schema.Prediction, model ResponseModel) (*ClassifyResponse, error) {
-	resp := &ClassifyResponse{Model: model}
+// buildResponse maps laya's prediction onto the questions of req, in request order, and applies
+// cal (which may be nil) to the questions it has a temperature for unless req opted out.
+func buildResponse(req *parsedRequest, pred schema.Prediction, model ResponseModel, cal *calibration.File) (*ClassifyResponse, error) {
+	resp := &ClassifyResponse{Model: model, Calibrated: true}
 	for _, q := range req.questions {
 		ans, ok := pred.Answers.Get(q.id)
 		if !ok {
@@ -446,6 +461,11 @@ func buildResponse(req *parsedRequest, pred schema.Prediction, model ResponseMod
 				return nil, fmt.Errorf("question %q: model chose %q, which is not one of the options", q.id, a.Choice.Key())
 			}
 		}
+		if t, ok := cal.Lookup(q.spec); ok && req.calibrate {
+			probs = calibrate(&ra, probs, best, t)
+			resp.CalibrationVersion = cal.Version
+		}
+		resp.Calibrated = resp.Calibrated && ra.Calibrated
 		ra.Answer = q.labels[best]
 		ra.Probabilities = Probabilities{Labels: q.labels, P: probs}
 		resp.Answers = append(resp.Answers, ra)
@@ -459,6 +479,29 @@ func buildResponse(req *parsedRequest, pred schema.Prediction, model ResponseMod
 		TruncatedQuestions: append([]string{}, u.TruncatedQuestions...),
 	}
 	return resp, nil
+}
+
+// calibrate applies temperature t to an answer's probabilities and recomputes what derives from
+// them: the score, the answer's probability and laya's per-type confidence. The answer itself
+// stays: a temperature does not change which option is most probable.
+func calibrate(ra *ResponseAnswer, probs []float64, best int, t float64) []float64 {
+	q := calibration.Apply(probs, t)
+	out := make([]float64, len(q))
+	for i, v := range q {
+		out[i] = round4(v)
+	}
+	if ra.Score != nil {
+		s := 0.0
+		for i, v := range q {
+			s += float64(i) * v
+		}
+		s = round4(s)
+		ra.Score = &s
+	}
+	ra.AnswerConfidence = round4(q[best])
+	ra.Confidence = round4(calibration.Confidence(ra.Type == typeYesNo, q))
+	ra.Calibrated = true
+	return out
 }
 
 // checkOrder confirms that laya's probabilities are keyed in option order: the label itself for a
