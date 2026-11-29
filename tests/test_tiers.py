@@ -313,6 +313,17 @@ class TierTests(unittest.TestCase):
         self.assertNotIn("severity", report["findings"][-1])
         self.assertEqual(report["severity_counts"], dict(critical=0, high=1, medium=0, low=1, unknown=1))
 
+    def test_a_rating_differing_only_in_case_keeps_its_rank(self):
+        rows = [finding(41, "Minor") | {"severity": "low"}, finding(42, "Serious") | {"severity": " High"}]
+        self.answers(review=answer(*rows))
+        code, report = self.check("--max-findings", "1")
+        self.assertEqual((code, report["state"]), (0, "reviewed"))
+        self.assertEqual([(f["title"], f["severity"]) for f in report["findings"]], [("Serious", "high")])
+        self.assertEqual(report["severity_counts"], dict(critical=0, high=1, medium=0, low=0, unknown=0))
+        self.assertEqual(engine.finding({"relevant_file": "src/app.py", "start_line": 42, "end_line": 42,
+                                         "issue_header": "Serious", "issue_content": "Fix it.", "severity": "CRITICAL"},
+                                        {"src/app.py": {42}}, verification=True)[0]["severity"], "critical")
+
     def test_regular_and_mid_deduplicate_before_the_pass_cap(self):
         os.environ.update(REVIEW_MAX_FINDINGS="2", REVIEW_MAX_FINDINGS_MID="2")
         medium = finding(41, "Distinct") | {"severity": "medium"}

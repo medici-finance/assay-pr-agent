@@ -8,9 +8,15 @@ UNKNOWN = "unknown"
 RANKS = {name: index for index, name in enumerate((*LEVELS, UNKNOWN))}
 
 
+def normalized(level):
+    """The canonical rating for a model's answer, which may differ from the schema only in case or spacing."""
+    if isinstance(level, str) and (level := level.strip().lower()) in LEVELS:
+        return level
+    return UNKNOWN
+
+
 def value(finding):
-    level = finding.get("severity")
-    return level if isinstance(level, str) and level in LEVELS else UNKNOWN
+    return normalized(finding.get("severity"))
 
 
 def rank(finding):

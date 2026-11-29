@@ -585,8 +585,9 @@ def answer_finding(fields, loader, scalars):
                 return None
             item["verification_status"] = status.value
     level = fields.get("severity")
-    if isinstance(level, yaml.ScalarNode) and level.tag == YAML_TAG + "str" and level.value in severity.LEVELS:
-        item["severity"] = level.value
+    if (isinstance(level, yaml.ScalarNode) and level.tag == YAML_TAG + "str"
+            and (rating := severity.normalized(level.value)) != severity.UNKNOWN):
+        item["severity"] = rating
     quote = fields.get("relevant_code")
     if quote is not None and not (isinstance(quote, yaml.ScalarNode)
                                   and quote.tag == YAML_TAG + "null"
