@@ -430,3 +430,24 @@ class ReviewRulesTests(unittest.TestCase):
         self.assertEqual([rule.path for rule in rules], ["src/.assay-review.md"])
         self.assertEqual(report["omitted"], [{"path": ".assay-review.md", "reason": "could not read"}])
         self.assertTrue(report["timed_out"])
+
+    def test_a_long_name_at_one_depth_does_not_hide_a_shorter_sibling(self):
+        self.write("a/.assay-review.md", "first")
+        self.write("z/.assay-review.md", "last")
+        base = self.commit()
+        name = f"/{review_rules.RULE_FILE}"
+        short = len("a" + name) + 1
+        # Room for the root, a/ and z/, but not also for the middle name, which still fits on its own.
+        budget = len(review_rules.RULE_FILE) + 1 + 2 * short + 5
+        middle = "m" + "x" * (2 * short + 5 - len(name) - 2)
+        with patch.object(review_rules, "MAX_PATH_ARGUMENT_BYTES", budget):
+            rules, report = review_rules.load(self.root, self.root, base, {"a/x.py", f"{middle}/x.py", "z/x.py"})
+        self.assertEqual([rule.path for rule in rules], ["a/.assay-review.md", "z/.assay-review.md"])
+        self.assertTrue(report["tree_capped"])
+
+    def test_a_probe_killed_by_a_signal_is_not_kept(self):
+        self.addCleanup(review_rules.LAZY_FETCH_OPTION.clear)
+        review_rules.LAZY_FETCH_OPTION.clear()
+        with patch.object(review_rules.subprocess, "run", return_value=subprocess.CompletedProcess([], -9)):
+            self.assertFalse(review_rules.lazy_fetch_option_supported())
+        self.assertEqual(review_rules.LAZY_FETCH_OPTION, {})

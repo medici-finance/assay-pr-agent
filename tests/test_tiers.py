@@ -172,7 +172,7 @@ class TierTests(unittest.TestCase):
                                         for row in rows))
 
     def test_summary_says_when_guidance_could_not_be_read(self):
-        for state, reason in (("timed-out", "ran out of time"), ("base-unavailable", "could not list rule files")):
+        for state, reason in (("timed-out", "ran out of time"), ("base-unavailable", "could not be resolved or listed")):
             rows = cli.guidance_rows({"state": state, "passes": {}, "tree_capped": False, "omitted": [],
                                       "unread_matching_rules": 0})
             self.assertEqual(len(rows), 1)

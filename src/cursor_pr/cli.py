@@ -491,7 +491,7 @@ def fit_tier_comment(header, findings, coverage, extra_coverage, outside, detail
 
 
 GUIDANCE_UNAVAILABLE = {"timed-out": "the lookup ran out of time",
-                        "base-unavailable": "Git could not list rule files in the target commit"}
+                        "base-unavailable": "the target commit could not be resolved or listed"}
 
 
 def guidance_rows(rule_report):

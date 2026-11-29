@@ -69,8 +69,9 @@ def candidate_paths(paths):
                     if size > remaining:
                         # Deeper ancestors of this directory are longer still and cannot fit either.
                         continue
+                    # A shorter sibling may still fit; nothing deeper is named after this depth.
                     full = True
-                    break
+                    continue
                 named[name] = size
                 spent += size
             if end >= 0:
@@ -128,6 +129,8 @@ def lazy_fetch_option_supported():
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5).returncode
         except (OSError, subprocess.SubprocessError):
             return False
+        if status < 0:
+            return False  # Killed by a signal: no answer from Git.
         LAZY_FETCH_OPTION["supported"] = status == 0
     return LAZY_FETCH_OPTION["supported"]
 
