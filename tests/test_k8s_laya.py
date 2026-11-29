@@ -2,6 +2,7 @@
 
 CI streams `k8s/` next to the tests.
 """
+import ipaddress
 from pathlib import Path
 import unittest
 
@@ -41,13 +42,23 @@ class LayaManifestTests(unittest.TestCase):
         self.assertEqual(policy["ingress"], [{"from": [{"podSelector": {}}],
                                               "ports": [{"protocol": "TCP", "port": 8080}]}])
 
-    def test_the_reviewer_pods_may_reach_laya_and_nothing_else_is_added(self):
+    def test_the_reviewer_pods_may_reach_laya_before_and_after_service_dnat(self):
+        # Identity-based CNIs (Cilium, Calico) match the laya pods after Service DNAT; a CNI that
+        # evaluates egress before DNAT sees the ClusterIP, so the Service range is allowed too,
+        # on the laya port only.
         policy = self.policies["pr-agent-to-laya"]["spec"]
         self.assertEqual(policy["podSelector"], {"matchLabels": {"app.kubernetes.io/name": "pr-agent"}})
         self.assertEqual(policy["policyTypes"], ["Egress"])
-        self.assertEqual(policy["egress"], [{
-            "to": [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": "laya"}}}],
-            "ports": [{"protocol": "TCP", "port": 8080}]}])
+        [rule] = policy["egress"]
+        self.assertEqual(rule["ports"], [{"protocol": "TCP", "port": 8080}])
+        selectors = [to for to in rule["to"] if "podSelector" in to]
+        blocks = [to["ipBlock"] for to in rule["to"] if "ipBlock" in to]
+        self.assertEqual(selectors, [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": "laya"}}}])
+        self.assertEqual(len(blocks), 1, "one Service CIDR for the pre-DNAT case")
+        network = ipaddress.ip_network(blocks[0]["cidr"])
+        self.assertTrue(network.is_private, network)
+        self.assertGreaterEqual(network.prefixlen, 12, "no wider than a typical Service CIDR")
+        self.assertNotIn("except", blocks[0])
 
     def test_service_port_matches_the_container(self):
         container = self.deployment["spec"]["template"]["spec"]["containers"][0]
@@ -69,6 +80,19 @@ class LayaManifestTests(unittest.TestCase):
             self.assertEqual(container["livenessProbe"]["httpGet"]["path"], "/healthz")
             self.assertEqual(container["readinessProbe"]["httpGet"]["path"], "/readyz")
             self.assertIn("limits", container["resources"])
+
+    def test_the_image_is_pinned_to_an_immutable_reference(self):
+        # A moving tag such as :main leaves the pod template unchanged after a publish, so a
+        # reapply rolls nothing out. The Kustomization pins the published sha-<commit> tag.
+        container = self.deployment["spec"]["template"]["spec"]["containers"][0]
+        name, _, tag = container["image"].rpartition(":")
+        self.assertEqual(name, "ghcr.io/medici-finance/assay-pr-agent-laya")
+        kustomization = yaml.safe_load((LAYA / "kustomization.yaml").read_text())
+        [image] = kustomization["images"]
+        self.assertEqual(image["name"], name)
+        self.assertRegex(image.get("newTag", ""), r"^sha-[0-9a-f]{40}$")
+        self.assertEqual(tag, image["newTag"], "a plain kubectl apply of deployment.yaml pins the same build")
+        self.assertEqual(container["imagePullPolicy"], "IfNotPresent")
 
     def test_pods_land_on_amd64_nodes_only(self):
         # The image is published for linux/amd64 only.

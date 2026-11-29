@@ -120,16 +120,32 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
   -d '{"state":"cleanup() ignores the error from os.Remove","questions":[{"id":"severity","type":"choice","instructions":"How severe is this review finding?","options":["nit","low","medium","high"]}]}'
 ```
 
-- Image: `ghcr.io/medici-finance/assay-pr-agent-laya:main` (linux/amd64 only;
+- Image: `ghcr.io/medici-finance/assay-pr-agent-laya` (public; linux/amd64 only;
   the Deployment sets `nodeSelector: kubernetes.io/arch: amd64`), published by
   `.github/workflows/laya-container.yml` from `main` only. The weights, ONNX Runtime and the
   exported graph are in the image; the pod downloads nothing.
+- The Kustomization pins the image to an immutable `sha-<commit>` tag, so a
+  newer build is a changed pod template and applying it rolls the pod. To move
+  to a newer build, pick the commit's tag (every publish pushes
+  `sha-<full commit>` next to `main` and `latest`) and run:
+
+  ```sh
+  cd k8s/laya
+  kustomize edit set image ghcr.io/medici-finance/assay-pr-agent-laya:sha-<commit>
+  kubectl apply -k .
+  ```
+
+  Keep the tag in `deployment.yaml` the same, for a plain `kubectl apply -f`.
 - No authentication. The `laya` NetworkPolicy admits only pods of the
   `pr-agent` namespace, on port 8080, and denies all egress, DNS included.
   NetworkPolicy does not filter the kubelet's probes from the node.
 - `pr-agent-egress` blocks private ranges, which include the pod and Service
-  networks, so `pr-agent-to-laya` adds one egress rule for the `pr-agent` pods:
-  the `laya` pods on 8080. A client in another namespace (for example
+  networks, so `pr-agent-to-laya` adds one egress rule for the `pr-agent` pods,
+  on port 8080 only. It names laya two ways. A `podSelector` covers CNIs that
+  apply egress policy after Service DNAT (Cilium, Calico). An `ipBlock` with
+  the Service CIDR covers CNIs that see the ClusterIP before DNAT. The default
+  is `10.96.0.0/12`, the kubeadm default; set it to your cluster's
+  `--service-cluster-ip-range` (k3s uses `10.43.0.0/16`). A client in another namespace (for example
   `pr-agent-isolated`) needs a `namespaceSelector` entry in the `laya` ingress
   rule and an egress rule of its own.
 - Resources: requests 2 CPU and 3Gi, limits 4 CPU and 4Gi, with

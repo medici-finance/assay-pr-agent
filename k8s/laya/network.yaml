@@ -23,8 +23,16 @@ spec:
 ---
 # pr-agent-egress (../pr-agent.yaml) blocks private ranges, which include the
 # pod and Service CIDRs. This adds the one in-cluster destination the reviewer
-# may reach: the laya pods on their port. Policies are additive, so the rest of
+# may reach: laya on its port. Policies are additive, so the rest of
 # pr-agent-egress is unchanged.
+#
+# A connection to laya.pr-agent.svc is addressed to the Service's ClusterIP.
+# Identity-based CNIs (Cilium, Calico) apply egress policy after Service DNAT,
+# where the podSelector entry matches the laya pods. A CNI that applies it
+# before DNAT sees the ClusterIP instead, which the ipBlock entry admits: set it
+# to your cluster's Service CIDR (the kube-apiserver --service-cluster-ip-range;
+# 10.96.0.0/12 is the kubeadm default, k3s uses 10.43.0.0/16). Both entries are
+# limited to port 8080.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -40,6 +48,8 @@ spec:
         - podSelector:
             matchLabels:
               app.kubernetes.io/name: laya
+        - ipBlock:
+            cidr: 10.96.0.0/12
       ports:
         - protocol: TCP
           port: 8080
