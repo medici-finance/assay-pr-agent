@@ -141,17 +141,24 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
   NetworkPolicy does not filter the kubelet's probes from the node.
 - `pr-agent-egress` blocks private ranges, which include the pod and Service
   networks, so `pr-agent-to-laya` adds one egress rule for the `pr-agent` pods,
-  on port 8080 only. It names laya two ways. A `podSelector` covers CNIs that
-  apply egress policy after Service DNAT (Cilium, Calico). An `ipBlock` with
-  laya's own ClusterIP as a `/32` covers CNIs that see the ClusterIP before
-  DNAT. The Service pins that address (`clusterIP: 10.96.0.80`, inside the
-  kubeadm default `10.96.0.0/12`). If your `--service-cluster-ip-range`
-  differs (k3s: `10.43.0.0/16`), choose a free address in it and set it in
-  both `service.yaml` and `network.yaml`. The Service is refused at apply time
-  if the address is outside the range or already taken.
-  `clusterIP` cannot be changed on an existing Service, so on a cluster that
-  already runs laya, delete the `laya` Service once before applying
-  (`kubectl -n pr-agent delete svc laya`). A client in another namespace (for example
+  on port 8080 only. It names the `laya` pods by `podSelector`, which matches
+  on CNIs that apply egress policy after Service DNAT (Cilium, Calico). A CNI
+  that applies it before DNAT sees the Service's ClusterIP instead. For that
+  case enable the optional component `k8s/laya/components/pre-dnat-egress`. It
+  adds `pr-agent-to-laya-clusterip`, which admits that one address as a `/32`
+  on 8080. Set the address and the rule together:
+
+  ```sh
+  kubectl -n pr-agent get svc laya -o jsonpath='{.spec.clusterIP}'
+  # put it in k8s/laya/components/pre-dnat-egress/network.yaml (cidr: <ip>/32),
+  # uncomment the components entry in k8s/laya/kustomization.yaml, then:
+  kubectl apply -k k8s/laya
+  ```
+
+  The Service's address is left to the cluster, so the base applies on any
+  Service range and over an existing install. Recheck the address if the
+  Service is ever recreated.
+  A client in another namespace (for example
   `pr-agent-isolated`) needs a `namespaceSelector` entry in the `laya` ingress
   rule and an egress rule of its own.
 - Resources: requests 2 CPU and 3Gi, limits 4 CPU and 4Gi, with

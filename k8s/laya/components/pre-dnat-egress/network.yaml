@@ -1,0 +1,24 @@
+# Admits laya's own ClusterIP, as a /32, on its port only. Replace the address
+# with the one the cluster assigned to the laya Service:
+#   kubectl -n pr-agent get svc laya -o jsonpath='{.spec.clusterIP}'
+# 192.0.2.1 is a documentation address that matches nothing. Never widen this
+# to the Service range: that opens port 8080 on every Service in it.
+# Re-check the address if the Service is ever deleted and recreated.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: pr-agent-to-laya-clusterip
+  namespace: pr-agent
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: pr-agent
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 192.0.2.1/32
+      ports:
+        - protocol: TCP
+          port: 8080

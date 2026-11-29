@@ -11,6 +11,10 @@ namespace: pr-agent
 images:
   - name: ghcr.io/medici-finance/assay-pr-agent-laya
     newTag: sha-8b707b896fc7076b7a67dab6454f27906b0d386d
+# For a CNI that applies egress policy before Service DNAT, set the Service's
+# ClusterIP in components/pre-dnat-egress/network.yaml and uncomment:
+# components:
+#   - components/pre-dnat-egress
 resources:
   - deployment.yaml
   - service.yaml

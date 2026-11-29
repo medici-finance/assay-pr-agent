@@ -4,11 +4,15 @@ CI streams `k8s/` next to the tests.
 """
 import ipaddress
 from pathlib import Path
+import shutil
+import subprocess
+import tempfile
 import unittest
 
 import yaml
 
 LAYA = Path(__file__).resolve().parent.parent / "k8s" / "laya"
+PRE_DNAT = LAYA / "components" / "pre-dnat-egress"
 
 
 def documents():
@@ -42,24 +46,56 @@ class LayaManifestTests(unittest.TestCase):
         self.assertEqual(policy["ingress"], [{"from": [{"podSelector": {}}],
                                               "ports": [{"protocol": "TCP", "port": 8080}]}])
 
-    def test_the_reviewer_pods_may_reach_laya_before_and_after_service_dnat(self):
-        # Identity-based CNIs (Cilium, Calico) match the laya pods after Service DNAT; a CNI that
-        # evaluates egress before DNAT sees the ClusterIP, so laya's own pinned ClusterIP (a /32,
-        # never the whole Service range) is allowed too, on the laya port only.
+    def test_the_base_lets_the_reviewer_pods_reach_the_laya_pods_only(self):
+        # Identity-based CNIs (Cilium, Calico) match the laya pods after Service DNAT. The base
+        # names the pods only, and pins no ClusterIP: clusterIP is immutable on an existing
+        # Service and must lie in the cluster's own Service range.
         policy = self.policies["pr-agent-to-laya"]["spec"]
         self.assertEqual(policy["podSelector"], {"matchLabels": {"app.kubernetes.io/name": "pr-agent"}})
         self.assertEqual(policy["policyTypes"], ["Egress"])
-        [rule] = policy["egress"]
+        self.assertEqual(policy["egress"], [{
+            "to": [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": "laya"}}}],
+            "ports": [{"protocol": "TCP", "port": 8080}]}])
+        self.assertNotIn("clusterIP", self.service["spec"])
+
+    def test_the_pre_dnat_component_adds_one_clusterip_rule(self):
+        # For a CNI that applies egress before DNAT, the optional component admits laya's
+        # ClusterIP as a /32, on the laya port only; the operator fills in the address.
+        component = PRE_DNAT / "kustomization.yaml"
+        kustomization = yaml.safe_load(component.read_text())
+        self.assertEqual(kustomization["kind"], "Component")
+        self.assertEqual(kustomization["apiVersion"], "kustomize.config.k8s.io/v1alpha1")
+        docs = [d for name in kustomization["resources"]
+                for d in yaml.safe_load_all((PRE_DNAT / name).read_text()) if d]
+        [policy] = docs
+        self.assertEqual(policy["kind"], "NetworkPolicy")
+        spec = policy["spec"]
+        self.assertEqual(spec["podSelector"], {"matchLabels": {"app.kubernetes.io/name": "pr-agent"}})
+        self.assertEqual(spec["policyTypes"], ["Egress"])
+        [rule] = spec["egress"]
         self.assertEqual(rule["ports"], [{"protocol": "TCP", "port": 8080}])
-        selectors = [to for to in rule["to"] if "podSelector" in to]
-        blocks = [to["ipBlock"] for to in rule["to"] if "ipBlock" in to]
-        self.assertEqual(selectors, [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": "laya"}}}])
-        self.assertEqual(len(blocks), 1, "one address for the pre-DNAT case")
-        # Only laya's own ClusterIP, pinned on the Service: a Service-CIDR block would open
-        # port 8080 on every Service (and, post-DNAT, on any host) in that range.
-        cluster_ip = self.service["spec"]["clusterIP"]
-        self.assertTrue(ipaddress.ip_address(cluster_ip).is_private, cluster_ip)
-        self.assertEqual(blocks[0], {"cidr": cluster_ip + "/32"})
+        [to] = rule["to"]
+        self.assertEqual(list(to), ["ipBlock"])
+        self.assertEqual(ipaddress.ip_network(to["ipBlock"]["cidr"]).prefixlen, 32)
+        self.assertNotIn("except", to["ipBlock"])
+
+    @unittest.skipUnless(shutil.which("kubectl"), "kubectl renders the component")
+    def test_enabling_the_component_as_documented_renders_both_rules(self):
+        # The documented switch: uncomment the components entry in k8s/laya/kustomization.yaml.
+        with tempfile.TemporaryDirectory() as tmp:
+            copy = Path(tmp, "laya")
+            shutil.copytree(LAYA, copy)
+            text = (copy / "kustomization.yaml").read_text()
+            enabled = text.replace("# components:\n#   - components/pre-dnat-egress\n",
+                                   "components:\n  - components/pre-dnat-egress\n")
+            self.assertNotEqual(enabled, text, "the commented components entry is missing")
+            (copy / "kustomization.yaml").write_text(enabled)
+            rendered = subprocess.run(["kubectl", "kustomize", str(copy)],
+                                      check=True, capture_output=True, text=True).stdout
+        policies = {d["metadata"]["name"]: d for d in yaml.safe_load_all(rendered)
+                    if d and d["kind"] == "NetworkPolicy"}
+        self.assertEqual(set(policies), {"laya", "pr-agent-to-laya", "pr-agent-to-laya-clusterip"})
+        self.assertEqual(policies["pr-agent-to-laya-clusterip"]["metadata"]["namespace"], "pr-agent")
 
     def test_service_port_matches_the_container(self):
         container = self.deployment["spec"]["template"]["spec"]["containers"][0]

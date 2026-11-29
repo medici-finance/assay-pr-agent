@@ -1,0 +1,8 @@
+# Optional: for a CNI that applies egress policy before Service DNAT, where the
+# base podSelector rule never matches (the reviewer's packets are still
+# addressed to the ClusterIP). Set the address in network.yaml first, then
+# enable the component in ../../kustomization.yaml (see k8s/README.md).
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - network.yaml
