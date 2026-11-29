@@ -137,7 +137,34 @@ class ReviewUsageTests(unittest.TestCase):
 
     def test_partially_initialized_ledger_reads_as_empty(self):
         (self.state / usage.NAME).touch()
-        self.assertEqual(self.report()["repositories"], [])
+        output = self.report()
+        self.assertEqual(output["repositories"], [])
+        self.assertFalse(output["ledger_available"])
+
+    def test_initialized_empty_ledger_is_available(self):
+        self.observe(9, (self.project, 3, 81), "cursor")
+        output = self.report()
+        self.assertEqual(output["repositories"], [])
+        self.assertTrue(output["ledger_available"])
+
+    def test_result_refused_by_a_locked_ledger_settles_on_the_next_write(self):
+        request = (self.project, 3, 81)
+        self.observe(2, request, "codex")
+        with patch.object(usage, "ledger", side_effect=sqlite3.OperationalError("database is locked")):
+            self.observe(2, request, "codex", {"receipt": {"model_calls": 1, "usage": {"input": 88, "output": 2}},
+                                               "estimated_input_tokens": 70, "findings": [{"severity": "low"}]})
+        pending = list((self.state / usage.PENDING).iterdir())
+        self.assertEqual(len(pending), 1)
+        self.assertNotIn(b"secret", pending[0].read_bytes())
+        self.assertEqual(self.report()["repositories"][0]["providers"][0]["incomplete_attempts"], 1)
+        self.observe(4, (self.project, 5, 90), "cursor")
+        codex = next(row for row in self.report()["repositories"][0]["providers"] if row["provider"] == "codex")
+        self.assertEqual((codex["model_calls"], codex["incomplete_attempts"], codex["severity"]["low"]), (1, 0, 1))
+        self.assertEqual(list((self.state / usage.PENDING).iterdir()), [])
+
+    def test_deferred_result_with_an_unsafe_identity_is_not_written(self):
+        usage.defer(self.state, {"id": "../escape", "admitted": "2026-11-02"}, (self.project, 3, 81), "codex", "{}")
+        self.assertFalse((self.state / usage.PENDING).exists())
 
     def test_missing_ledger_is_reported_without_creating_a_file(self):
         output = self.report()

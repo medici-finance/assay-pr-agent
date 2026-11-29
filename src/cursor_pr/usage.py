@@ -14,6 +14,7 @@ from .receipt import usage_totals
 from .setup import state_dir
 
 NAME = "review-usage.sqlite3"
+PENDING = "review-usage-pending"
 TOKEN_FIELDS = ("input", "cached", "cache_write", "output")
 SEVERITIES = ("critical", "high", "medium", "low", "unknown")
 log = logging.getLogger(__name__)
@@ -36,13 +37,72 @@ def ledger(state):
         yield db
 
 
+def record(db, attempt, request, provider, admitted, result):
+    db.execute("INSERT OR IGNORE INTO review_attempts VALUES (?,?,?,?,?,?,NULL)",
+               (attempt, *request, provider, admitted))
+    db.execute("""UPDATE review_attempts SET result=?
+        WHERE attempt=? AND project=? AND number=? AND request=? AND provider=? AND result IS NULL""",
+               (result, attempt, *request, provider))
+
+
+def defer(state, attempt, request, provider, result):
+    """Keep a result the ledger refused so the next successful write can settle it."""
+    if not isinstance(attempt.get("id"), str) or len(attempt["id"]) != 32 or \
+            any(c not in "0123456789abcdef" for c in attempt["id"]):
+        return
+    directory = state / PENDING
+    directory.mkdir(mode=0o700, exist_ok=True)
+    if directory.is_symlink() or not directory.is_dir():
+        return
+    body = json.dumps(dict(attempt=attempt["id"], admitted=attempt["admitted"], request=list(request),
+                           provider=provider, result=result)).encode()
+    temporary = directory / (attempt["id"] + ".tmp")
+    fd = os.open(temporary, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    try:
+        os.write(fd, body)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(temporary, directory / (attempt["id"] + ".json"))
+
+
+def settle(state, db):
+    """Apply deferred results inside the caller's transaction; return the files to remove after commit."""
+    directory = state / PENDING
+    if directory.is_symlink() or not directory.is_dir():
+        return []
+    settled = []
+    for path in sorted(directory.glob("*.json")):
+        if path.is_symlink():
+            continue
+        try:
+            row = json.loads(path.read_text())
+            project, number, request = row["request"]
+            record(db, row["attempt"], (str(project), int(number), int(request)), str(row["provider"]),
+                   str(row["admitted"]), str(row["result"]))
+        except (OSError, ValueError, KeyError, TypeError):
+            log.warning("A deferred review usage result could not be read")
+            continue
+        settled.append(path)
+    return settled
+
+
+def write(state, statement):
+    settled = []
+    with ledger(state) as db:
+        statement(db)
+        settled = settle(state, db)
+    for path in settled:
+        path.unlink(missing_ok=True)
+
+
 def start(state, request, provider):
     """Give every execution its own identity and start date."""
     attempt = uuid.uuid4().hex
     now = datetime.now(timezone.utc).date().isoformat()
     try:
-        with ledger(state) as db:
-            db.execute("INSERT INTO review_attempts VALUES (?,?,?,?,?,?,NULL)", (attempt, *request, provider, now))
+        write(state, lambda db: db.execute("INSERT INTO review_attempts VALUES (?,?,?,?,?,?,NULL)",
+                                           (attempt, *request, provider, now)))
     except (OSError, sqlite3.Error):
         log.warning("Review usage admission could not be recorded")
     return {"id": attempt, "admitted": now}
@@ -69,27 +129,28 @@ def finish(state, request, provider, attempt, report):
     result = json.dumps(dict(calls=calls, estimate=estimated, tokens=billed, severity=findings,
                              cache_hit=report.get("cache_hit", False), missing_usage=missing_usage))
     try:
-        with ledger(state) as db:
-            db.execute("INSERT OR IGNORE INTO review_attempts VALUES (?,?,?,?,?,?,NULL)",
-                       (attempt["id"], *request, provider, attempt["admitted"]))
-            db.execute("""UPDATE review_attempts SET result=?
-                WHERE attempt=? AND project=? AND number=? AND request=? AND provider=? AND result IS NULL""",
-                       (result, attempt["id"], *request, provider))
+        write(state, lambda db: record(db, attempt["id"], request, provider, attempt["admitted"], result))
     except (OSError, sqlite3.Error):
-        # A local reporting failure must not block inference or publication.
-        log.warning("Review usage result could not be recorded")
+        # A local reporting failure must not block inference or publication. Keep the numbers for a later write.
+        try:
+            defer(state, attempt, request, provider, result)
+            log.warning("Review usage result was deferred until the ledger is writable")
+        except OSError:
+            log.warning("Review usage result could not be recorded")
 
 
 def rows(path, since, until):
+    """Return whether the ledger is initialized, and its attempts in the date range."""
     if not path.is_file() or path.is_symlink():
-        return
+        return False, []
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='review_attempts'").fetchone() is None:
-            return  # A process may have created the file and stopped before initializing its schema.
-        for project, number, request, provider, result in db.execute("""SELECT project,number,request,provider,result
-                FROM review_attempts WHERE admitted>=? AND admitted<? ORDER BY project,provider,number""",
-                (since.isoformat(), until.isoformat())):
-            yield project, number, request, provider, json.loads(result) if result else None
+            return False, []  # A process may have created the file and stopped before initializing its schema.
+        return True, [(project, number, request, provider, json.loads(result) if result else None)
+                      for project, number, request, provider, result in db.execute(
+                          """SELECT project,number,request,provider,result FROM review_attempts
+                          WHERE admitted>=? AND admitted<? ORDER BY project,provider,number""",
+                          (since.isoformat(), until.isoformat()))]
 
 
 def outcome_counts(state, changes):
@@ -122,7 +183,8 @@ def project_address(project):
 def report(state, since, until):
     """Group numeric receipts by project and provider, reporting partial coverage explicitly."""
     groups, changes, requests = defaultdict(dict), defaultdict(set), defaultdict(set)
-    for project, number, request, provider, value in rows(state / NAME, since, until):
+    available, attempts = rows(state / NAME, since, until)
+    for project, number, request, provider, value in attempts:
         row = groups[project].setdefault(provider, dict(
             request_ids=set(), changes=set(), model_calls=0, estimated_input_tokens=0, cache_hits=0,
             provider_tokens={}, provider_usage_missing=0, incomplete_attempts=0, severity=dict.fromkeys(SEVERITIES, 0),
@@ -152,9 +214,8 @@ def report(state, since, until):
             providers.append(dict(row, provider=name, changes=unique_changes, reviews=unique_reviews))
         repositories.append(dict(project=project, changes=len(scoped), reviews=len(requests[project]),
                                  providers=providers, confirmed_dispositions=outcome_counts(state, scoped)))
-    path = state / NAME
     return dict(since=since.isoformat(), until=until.isoformat(),
-                ledger_available=path.is_file() and not path.is_symlink(), repositories=repositories)
+                ledger_available=available, repositories=repositories)
 
 
 def main(argv=None):
