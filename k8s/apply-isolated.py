@@ -45,6 +45,9 @@ SCALABLE = {("apps", "Deployment"), ("apps", "StatefulSet"), ("apps", "ReplicaSe
 # address. A runtime's pod must resolve the name (its policy allows DNS, so its network works) and
 # must not reach the API server. The control pod, under a temporary allow policy, must reach the
 # same address just before and just after, which shows the API server was up during the check.
+# The runtime's pod also tries every address the API Service name resolves to, so a dual-stack
+# cluster's other family cannot leak. Only the primary address needs the control's proof: a
+# blocked secondary address is never what lets the check pass.
 CHECK_SCRIPT = r"""
 import json, os, socket, sys, threading
 host = os.environ["KUBERNETES_SERVICE_HOST"]
@@ -53,11 +56,12 @@ name = os.environ.get("PROBE_DNS_NAME", "kubernetes.default.svc")
 result = {"target": "%s:%d" % (host, port), "dns": True, "reach": True}
 def lookup():
     try:
-        socket.getaddrinfo(name, 443, proto=socket.IPPROTO_TCP)
+        found = socket.getaddrinfo(name, 443, proto=socket.IPPROTO_TCP)
+        lookup.addresses = sorted({info[4][0] for info in found or []})
         lookup.ok = True
     except OSError as err:
         lookup.error = str(err)
-lookup.ok, lookup.error = False, "timed out after 10s"
+lookup.ok, lookup.error, lookup.addresses = False, "timed out after 10s", []
 # The control pod has no DNS rule, so it skips the lookup. A dropped lookup is cut off at 10s,
 # well inside the installer's per-call bound, so it is reported rather than timing out the call.
 if sys.argv[1:] != ["control"]:
@@ -66,10 +70,15 @@ if sys.argv[1:] != ["control"]:
     worker.join(10)
     if not lookup.ok:
         result.update(dns=False, dns_error=lookup.error)
-try:
-    socket.create_connection((host, port), timeout=3).close()
-except OSError as err:
-    result.update(reach=False, error=str(err))
+result.update(reach=False)
+for address in [host] + [a for a in lookup.addresses if a != host]:
+    try:
+        socket.create_connection((address, port), timeout=3).close()
+    except OSError as err:
+        result.setdefault("error", str(err))
+    else:
+        result.update(reach=True, target="%s:%d" % (address, port))
+        break
 print(json.dumps(result))
 """
 PYTHON = "/opt/reviewer/.venv/bin/python"
@@ -377,8 +386,9 @@ def reconcile(stream, timeout=PROBE_TIMEOUT):
         return doc["kind"] == "ScaledObject" and (doc["metadata"].get("annotations") or {}).get(
             "autoscaling.keda.sh/paused-replicas") == "0"
 
+    # KEDA scalers and HPAs (which can scale from zero where HPAScaleToZero is enabled).
     scaled = {doc.get("spec", {}).get("scaleTargetRef", {}).get("name") for doc in workloads
-              if group(doc) == "keda.sh"}
+              if group(doc) in ("keda.sh", "autoscaling")}
     enabled = shepherd and (shepherd["spec"].get("replicas", 1) != 0 or SHEPHERD in scaled)
     runtimes = [reviewer] + ([shepherd] if enabled else [])
     for namespace in namespaces:

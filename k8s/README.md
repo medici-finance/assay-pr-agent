@@ -183,7 +183,7 @@ does not start workloads until it has seen the policies take effect:
    with `replicas: 0`. It does not touch workloads that already exist.
 2. It starts one probe pod for each isolated runtime it is about to run:
    the reviewer, and the shepherd when the overlay gives it replicas or a
-   KEDA scaler targets it. Both must be in the same namespace. Each
+   KEDA scaler or HPA targets it. Both must be in the same namespace. Each
    probe pod has its runtime's labels, ServiceAccount, image, node placement,
    DNS settings, runtime class and security settings, so that runtime's
    policies select it. The runtime's pod affinity and anti-affinity rules
@@ -199,14 +199,15 @@ does not start workloads until it has seen the policies take effect:
    lets only that pod open TCP connections. No pod has Secrets, volumes or a
    Kubernetes API token, and all of them opt out of Istio and Linkerd sidecars.
    A readiness probe that never runs keeps each pod out of Service
-   endpoints, so a Service that selects the reviewer's labels never sends
-   traffic to a probe pod.
+   endpoints, so a Service that selects the reviewer's labels does not send
+   traffic to a probe pod (unless it publishes not-ready addresses; see below).
 4. Using `kubectl exec`, it checks each runtime in rounds. In a round the
    control pod must reach the API server at `KUBERNETES_SERVICE_HOST`, then
    the runtime's pod must resolve `kubernetes.default.svc` through the
    cluster DNS within 10 seconds (its policy allows this) and must fail to
-   connect to that
-   address (its policy must block this), then the control pod must reach
+   connect to that address or to any other address the name resolves to,
+   such as a dual-stack cluster's second API Service IP (its policy must
+   block these), then the control pod must reach
    the API server again. The control pod skips the DNS lookup, which its
    policy does not allow. The control checks show the API server was up, so
    a refused connection during a control-plane restart is not taken as
@@ -235,7 +236,9 @@ rendered overlay. A ScaledObject you removed from the overlay stays live in
 the cluster (the helper never deletes), and its target is then treated as
 unscaled. Delete such a scaler before reconciling. The helper refuses a
 runtime that uses `hostNetwork` or a Multus secondary network, which the
-probe cannot vouch for. The message names the runtime and quotes the last real
+probe cannot vouch for. A Service that selects a runtime's labels and sets
+`publishNotReadyAddresses: true` lists probe pods as endpoints while the
+probe runs, so clients may briefly reach a pod that serves nothing. The message names the runtime and quotes the last real
 observation. If the control pod could not reach the API server, check that
 no cluster-wide policy blocks it. A reachable API server usually means the CNI does not enforce
 NetworkPolicy, or that the cluster's Service range or the API server's

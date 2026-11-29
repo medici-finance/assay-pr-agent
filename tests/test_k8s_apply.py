@@ -290,6 +290,15 @@ class ManualInstallTests(TestCase):
         control = installer.probe_pod(reviewer, 60, {"app.kubernetes.io/name": "pr-agent-isolation-control"})
         self.assertNotIn("serviceAccountName", control["spec"])
 
+    def test_an_hpa_targeting_the_shepherd_gets_it_probed(self):
+        hpa = {"apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler",
+               "metadata": {"name": "pr-agent-shepherd", "namespace": "pr-agent-isolated"},
+               "spec": {"scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment",
+                                           "name": "pr-agent-shepherd"}, "minReplicas": 0, "maxReplicas": 1}}
+        cluster = self.cluster(reach={"pr-agent-shepherd": True})
+        self.fail_install(cluster, self.rendered_objects() + [hpa], "pr-agent-shepherd: .*reachable")
+        self.assertNotIn(("HorizontalPodAutoscaler", "pr-agent-shepherd"), cluster["objects"])
+
     def test_horizontal_pod_autoscalers_wait_for_the_probe(self):
         hpa = {"apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler",
                "metadata": {"name": "pr-agent-reviewer", "namespace": "pr-agent-isolated"},
@@ -625,6 +634,21 @@ class CheckScriptTests(TestCase):
     def test_failed_dns_is_reported(self):
         result = self.check(self.closed_port(), name="probe.invalid")
         self.assertFalse(result["dns"])
+
+    def test_every_resolved_api_address_must_be_blocked(self):
+        # The primary address is blocked, but another address the name resolves to is reachable,
+        # as with a dual-stack cluster's second API Service IP.
+        with socket.socket() as server:
+            server.bind(("127.0.0.1", 0))
+            server.listen()
+            port = server.getsockname()[1]
+            env = {"KUBERNETES_SERVICE_HOST": "192.0.2.1", "KUBERNETES_SERVICE_PORT": str(port),
+                   "PROBE_DNS_NAME": "127.0.0.1", "PATH": os.environ.get("PATH", "")}
+            result = run([sys.executable, "-I", "-c", installer.CHECK_SCRIPT], env=env, capture_output=True,
+                         text=True, timeout=30)
+        result = json.loads(result.stdout)
+        self.assertTrue(result["reach"])
+        self.assertEqual(result["target"], f"127.0.0.1:{port}")
 
     def test_control_skips_the_dns_lookup(self):
         self.assertTrue(self.check(self.closed_port(), "probe.invalid", "control")["dns"])
