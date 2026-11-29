@@ -97,7 +97,7 @@ func probs(q schema.Question, ps []float64) schema.Probabilities {
 var testModel = ResponseModel{Name: "convaiinnovations/laya", Revision: "test"}
 
 func newTestServer(c Classifier, lim Limits) *Server {
-	s := NewServer(lim, 2*time.Second, 1, testModel)
+	s := NewServer(lim, 2*time.Second, 1, 4, testModel)
 	s.logf = func(string, ...any) {}
 	if c != nil {
 		s.SetClassifier(c)

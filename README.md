@@ -341,7 +341,7 @@ Set the GitHub Actions repository variable `CONTAINER_RUNNER` to a Docker-capabl
 
 [`laya-service/`](laya-service/README.md) is a separate image that serves the open-weight [Laya](https://github.com/NandhaKishorM/laya) decision model over HTTP: `POST /v1/classify` answers typed `choice`, `yesno` and `score` questions about a text with a probability per option, on CPU, inside the cluster. The weights are baked into the image at build time and the pod needs no egress; Laya's hosted API is not used. Nothing in the reviewer calls it yet. In the cluster other pods in the `pr-agent` namespace reach it at `http://laya.pr-agent.svc:8080/v1/classify`; see [`k8s/README.md`](k8s/README.md#laya-classification-service).
 
-GitHub publishes it to `ghcr.io/medici-finance/assay-pr-agent-laya` (`.github/workflows/laya-container.yml`, through `ci/publish-image.sh`) on pushes to `main` that change `laya-service/`, or on a manual run from `main`, with the same `sha-<commit>`, `main` and `latest` tags. Git tags and the GitLab pipeline do not build it.
+GitHub publishes it to `ghcr.io/medici-finance/assay-pr-agent-laya` (`.github/workflows/laya-container.yml`, through `ci/publish-image.sh`) on pushes to `main` that change `laya-service/`, or on a manual run from `main`, with the same `sha-<commit>`, `main` and `latest` tags. Before it pushes, `ci/smoke-laya.sh` starts the built image without a network, waits for `/readyz` and checks one classification. Git tags and the GitLab pipeline do not build it.
 
 ## Install
 

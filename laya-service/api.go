@@ -99,6 +99,10 @@ func decodeRequest(body io.Reader, lim Limits) (*parsedRequest, error) {
 	if int64(len(data)) > lim.MaxBodyBytes {
 		return nil, &RequestError{Status: 413, Message: fmt.Sprintf("request body is larger than %d bytes", lim.MaxBodyBytes)}
 	}
+	// encoding/json would replace invalid bytes in a string with U+FFFD and classify altered text.
+	if !utf8.Valid(data) {
+		return nil, badRequest("request body is not valid UTF-8")
+	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	var req ClassifyRequest

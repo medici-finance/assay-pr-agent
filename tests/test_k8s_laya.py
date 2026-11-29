@@ -70,6 +70,22 @@ class LayaManifestTests(unittest.TestCase):
             self.assertEqual(container["readinessProbe"]["httpGet"]["path"], "/readyz")
             self.assertIn("limits", container["resources"])
 
+    def test_grace_period_covers_the_drain_and_the_longest_request(self):
+        # laya-service/main.go: 5 s drain, then Shutdown waits for a request of up to
+        # 10 s body read + slot wait + inference (each LAYA_REQUEST_TIMEOUT_SECONDS) + 5 s.
+        pod = self.deployment["spec"]["template"]["spec"]
+        env = {e["name"]: e["value"] for e in pod["containers"][0]["env"]}
+        timeout = int(env.get("LAYA_REQUEST_TIMEOUT_SECONDS", "30"))
+        self.assertGreater(pod["terminationGracePeriodSeconds"], 5 + 10 + 2 * timeout + 5)
+
+    def test_a_model_load_that_never_finishes_restarts_the_pod(self):
+        # Liveness on /healthz passes while the model loads; the startup probe on /readyz bounds
+        # the load, and the kubelet restarts the container when it runs out.
+        container = self.deployment["spec"]["template"]["spec"]["containers"][0]
+        probe = container["startupProbe"]
+        self.assertEqual(probe["httpGet"]["path"], "/readyz")
+        self.assertLessEqual(probe["periodSeconds"] * probe["failureThreshold"], 300)
+
 
 if __name__ == "__main__":
     unittest.main()

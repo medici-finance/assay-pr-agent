@@ -5,6 +5,7 @@ on:
     paths:
       - 'laya-service/**'
       - 'ci/publish-image.sh'
+      - 'ci/smoke-laya.*'
       - '.github/workflows/laya-container.yml'
   workflow_dispatch:
 
@@ -31,6 +32,7 @@ jobs:
           REF_KIND: ${{ github.ref_type }}
           BUILD_CONTEXT: laya-service
           RUN_SUITE: '0'
+          SMOKE_TEST: ci/smoke-laya.sh
         run: |
           export DOCKER_CONFIG="$RUNNER_TEMP/docker-publish-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           mkdir -m 700 "$DOCKER_CONFIG"

@@ -137,10 +137,16 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
   requests and 2.4 GiB after the largest request the defaults admit. A short
   finding takes well under a second; eight questions over a state that fills
   the 512-token window took up to about 20 seconds. `LAYA_MAX_CONCURRENT=1`
-  runs one forward pass at a time; other requests wait up to
-  `LAYA_REQUEST_TIMEOUT_SECONDS` and then get `503`.
+  runs one forward pass at a time; up to `LAYA_MAX_QUEUE=4` more requests wait
+  up to `LAYA_REQUEST_TIMEOUT_SECONDS` for it, and any beyond that get `503`
+  at once.
 - `/healthz` (liveness) answers as soon as the process serves HTTP; `/readyz`
-  (readiness) once the model is loaded, about 3 seconds after start.
+  (readiness) once the model is loaded, about 3 seconds after start. A startup
+  probe on `/readyz` gives the load 2 minutes and restarts a container whose
+  load hangs.
+- `terminationGracePeriodSeconds: 90` covers the 5 s drain plus the longest
+  request (10 s body read, slot wait and inference at 30 s each) plus 5 s:
+  80 s. Raise it with `LAYA_REQUEST_TIMEOUT_SECONDS`.
 - Runs as UID 65532 with a read-only root filesystem, no capabilities and the
   `RuntimeDefault` seccomp profile, within the namespace's `restricted` Pod
   Security level. It needs no writable volume.
