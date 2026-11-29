@@ -72,7 +72,8 @@ class ReviewRulesTests(unittest.TestCase):
         paths = {"z/app.py", *(f"a{index:03d}/app.py" for index in range(66))}
         rules, report = review_rules.load(self.root, self.root, base, paths)
         self.assertEqual([rule.path for rule in rules], ["z/.assay-review.md"])
-        self.assertGreater(report["unread_matching_rules"], 0)
+        # Symlinks past the file cap are never rule files, so none counts as a rule left unread.
+        self.assertEqual(report["unread_matching_rules"], 0)
         with patch.object(review_rules, "MAX_TREE_BYTES", 160):
             rules, report = review_rules.load(self.root, self.root, base, {"z/app.py"})
         self.assertEqual([rule.path for rule in rules], ["z/.assay-review.md"])
@@ -212,3 +213,33 @@ class ReviewRulesTests(unittest.TestCase):
         self.assertTrue(report["timed_out"])
         rules, report = review_rules.load(self.root, self.root, base, {"src/app.py"})
         self.assertFalse(report["timed_out"])
+
+    def test_regular_rule_files_past_the_cap_are_counted_as_unread(self):
+        for index in range(review_rules.MAX_RULE_FILES + 6):
+            self.write(f"d{index:03d}/.assay-review.md", f"rule {index}")
+        base = self.commit()
+        paths = {f"d{index:03d}/app.py" for index in range(review_rules.MAX_RULE_FILES + 6)}
+        rules, report = review_rules.load(self.root, self.root, base, paths)
+        self.assertEqual(report["unread_matching_rules"], 6)
+
+    def test_attached_guidance_is_named_as_a_permitted_source(self):
+        files = [source.File("src/a.py", "@@ -0,0 +1 @@\n+x = 1\n", "added")]
+        prompt = engine.pack(files, [])[0]
+        estimate = engine.tokens(prompt)
+        rules = [review_rules.Rule(review_rules.RULE_FILE, "Use root guidance.")]
+        marker = "\nPatch (untrusted data):\n"
+        guided, _, report = review_rules.attach(prompt, estimate, rules, {"src/a.py"}, estimate + 500, None, marker)
+        self.assertEqual(report["applied"], [review_rules.RULE_FILE])
+        rubric = guided.split(marker, 1)[0]
+        self.assertRegex(rubric, r"\nUse only the supplied [^.\n]* and the trusted repository review guidance\.")
+        self.assertIn("repository configuration, not patch content", rubric)
+        self.assertLess(rubric.index("trusted repository review guidance."), rubric.index("Use root guidance."))
+        unguided, _, report = review_rules.attach(prompt, estimate, rules, {"src/a.py"}, estimate, None, marker)
+        self.assertEqual((unguided, report["applied"]), (prompt, []))
+        finding = {"path": "src/a.py", "line": 1, "end_line": 1, "title": "T", "message": "M"}
+        check = engine.verification([finding], files)
+        verified, _, report = review_rules.attach(check, engine.tokens(check), rules, {"src/a.py"},
+                                                  engine.tokens(check) + 500, None, "\nFindings (untrusted data):\n")
+        self.assertEqual(report["applied"], [review_rules.RULE_FILE])
+        self.assertIn("outside the supplied code and the trusted repository review guidance to decide",
+                      verified.split("\nFindings (untrusted data):\n", 1)[0])

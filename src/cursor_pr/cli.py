@@ -519,7 +519,7 @@ def guidance_rows(rule_report):
         body.append("Repository guidance discovery could not cover every reviewed path. Remaining paths are unknown.")
     if rule_report["omitted"] or rule_report["unread_matching_rules"]:
         body.append(f"Repository guidance files skipped: {len(rule_report['omitted'])}. "
-                    f"Matching paths left unchecked: {rule_report['unread_matching_rules']}.")
+                    f"Matching rule files left unread: {rule_report['unread_matching_rules']}.")
     return body
 
 
