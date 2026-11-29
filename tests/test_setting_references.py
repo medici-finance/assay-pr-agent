@@ -80,6 +80,17 @@ class SettingReferenceTests(unittest.TestCase):
         self.assertEqual((3, 1), (group["reference_count"], len(group["references"])))
         self.assertEqual([], setting_references.continuity(limited))
 
+    def test_head_search_limit_is_disclosed_beyond_the_listed_skips(self):
+        for index in range(12):
+            self.write(f"bad{index:02}.py", "def )\n")
+        self.write("zz_late.py", 'import os\nvalue = os.getenv("OLD_SETTING")\n')
+        head = self.commit("many unparsable files before the limit")
+        with patch.object(setting_references, "MAX_FILES", 13):
+            report = self.scan(head)
+        self.assertTrue(report["search_limited"])
+        self.assertNotIn("file or time limit reached", [row["reason"] for row in report["skipped_paths"]])
+        self.assertIn("head search stopped at its file or time limit", "\n".join(setting_references.summary(report)))
+
     def test_unsearched_competing_default_cannot_block_a_later_repair(self):
         self.write("zz_settings.py", 'import os\nos.environ.setdefault("OLD_SETTING", "worker")\n')
         head = self.commit("separate default outside the bounded search")

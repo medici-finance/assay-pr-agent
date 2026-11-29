@@ -371,6 +371,7 @@ def scan(root, head, files, *, base_root, base):
             body, reason, text = None, "submodule or non-regular source", ""
         elif result["checked"] + result["skipped"] >= MAX_FILES or time.monotonic() >= deadline:
             body, reason, text = None, "file or time limit reached", ""
+            result["search_limited"] = True
         else:
             body, reason, text = source_tree(root, oid.decode("ascii"), path, deadline)
         if body is None:
@@ -380,6 +381,7 @@ def scan(root, head, files, *, base_root, base):
             continue
         found = file_reads(body, olds, deadline)
         if found is None:
+            result["search_limited"] = True
             result["skipped"] += 1
             if len(result["skipped_paths"]) < 10:
                 result["skipped_paths"].append(dict(path=path, reason="file or time limit reached"))
@@ -487,6 +489,8 @@ def summary(result):
         rows.append(f"Examined {result['checked']} tracked Python files and skipped {result['skipped']} paths.")
     if "reason" in result:
         rows.append(f"Coverage incomplete ({result['reason']}).")
+    if result.get("search_limited"):
+        rows.append("Coverage incomplete. The head search stopped at its file or time limit.")
     if unavailable := result.get("unavailable_patches"):
         rows.append(f"Coverage incomplete. Could not inspect {unavailable} changed Python patches for "
                     "competing declarations.")
