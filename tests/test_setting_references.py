@@ -78,6 +78,44 @@ class SettingReferenceTests(unittest.TestCase):
         self.write("settings.py", 'import os\nos.environ.setdefault("NEW_SETTING", "on")\n')
         self.assertIsNone(self.scan(self.commit("also change default")))
 
+    def test_nested_and_ambiguous_imports_are_disclosed(self):
+        self.write("conditional.py", 'if True:\n    import os\nvalue = os.getenv("OLD_SETTING")\n')
+        self.write("inner.py", 'def read():\n    import os\n    return os.getenv("OLD_SETTING")\n')
+        self.write("replacement.py", 'import other as os\nvalue = os.getenv("OLD_SETTING")\n')
+        report = self.scan(self.commit("out-of-scope import conditions"))
+        self.assertEqual(["conditional.py", "inner.py", "replacement.py"],
+                         [row["path"] for row in report["skipped_paths"]])
+        self.assertEqual(3, report["groups"][0]["reference_count"])
+
+    def test_second_environment_default_leaves_references_ungrouped(self):
+        self.write("second.py", 'import os\nos.environ.setdefault("OLD_SETTING", "off")\n')
+        report = self.scan(self.commit("separate app still uses old setting"))
+        group, = report["groups"]
+        self.assertEqual((0, []), (group["reference_count"], group["references"]))
+        self.assertIn("another default", group["ambiguous"])
+        self.assertIn("Reads left ungrouped", "\n".join(setting_references.summary(report)))
+
+    def test_discovery_limits_finish_before_parsing_hunks(self):
+        limits = ("MAX_CHANGED_FILES", "MAX_PATCH_BYTES", "MAX_REQUEST_PATCH_BYTES", "SCAN_SECONDS")
+        for limit in limits:
+            with self.subTest(limit=limit), patch.object(setting_references, limit, 0), \
+                    patch.object(setting_references, "hunks") as hunks:
+                report = self.scan()
+                self.assertIn("limit", report["reason"])
+                self.assertEqual([], report["groups"])
+                hunks.assert_not_called()
+
+    def test_comment_location_is_self_contained_and_normalizes_withheld_text(self):
+        self.write("private\npath.py", 'import os\nvalue = os.getenv("OLD_SETTING")\n')
+        report = self.scan(self.commit("another reader"))
+        with patch.dict(os.environ, {"REVIEW_WITHHELD_IDENTIFIERS": "private path.py"}):
+            rows = setting_references.summary(report)
+        reader = next(row for row in rows if "a withheld identifier" in row)
+        self.assertIn("OLD_SETTING", reader)
+        self.assertIn("NEW_SETTING", reader)
+        self.assertNotIn("private path.py", "\n".join(rows))
+        self.assertTrue(reader.startswith("- "))
+
     def test_review_and_comment_expose_advisory_without_provider(self):
         argv = ["cursor-review", "--repo", str(self.root), "--base", self.base,
                 "--head", self.head, "--estimate"]

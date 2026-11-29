@@ -1,5 +1,6 @@
 """Group direct Python reads of a renamed environment setting in immutable source."""
 import ast
+from collections import Counter
 import hashlib
 import json
 import re
@@ -15,6 +16,9 @@ DECLARATION = re.compile(r"^\s*os\.environ\.setdefault\(\s*['\"]([A-Z_][A-Z0-9_]
 MODES = (b"100644", b"100755")
 MAX_BYTES = 128 * 1024
 MAX_FILES = 512
+MAX_CHANGED_FILES = 512
+MAX_PATCH_BYTES = 256 * 1024
+MAX_REQUEST_PATCH_BYTES = 1024 * 1024
 MAX_GROUPS = 8
 MAX_LOCATIONS = 32
 SCAN_SECONDS = 8
@@ -47,9 +51,19 @@ def source_tree(repo, oid, filename, deadline):
         symbols = symtable.symtable(text, filename, "exec")
     except (SyntaxError, UnicodeDecodeError, RecursionError, ValueError):
         return None, "Python source could not be parsed"
-    imports = [alias for node in tree.body if isinstance(node, ast.Import) for alias in node.names
-               if (alias.asname or alias.name.split(".", 1)[0]) == "os"]
-    if len(imports) != 1 or imports[0].name != "os":
+    top_level = {node for node in tree.body if isinstance(node, ast.Import)}
+    direct_imports = 0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if (alias.asname or alias.name.split(".", 1)[0]) == "os":
+                    if node not in top_level or alias.name != "os":
+                        return None, "os binding could not be established"
+                    direct_imports += 1
+        elif isinstance(node, ast.ImportFrom):
+            if any(alias.name == "*" or (alias.asname or alias.name) == "os" for alias in node.names):
+                return None, "os binding could not be established"
+    if not direct_imports:
         return (), ""
 
     pending = [symbols]
@@ -61,10 +75,6 @@ def source_tree(repo, oid, filename, deadline):
                     or (block is not symbols and symbol.is_imported())):
                 return None, "os binding could not be established"
         pending.extend(block.get_children())
-    if any(isinstance(node, ast.ImportFrom) and any(
-            alias.name == "*" or (alias.asname or alias.name) == "os" for alias in node.names)
-           for node in ast.walk(tree)):
-        return None, "os binding could not be established"
     return tree.body, ""
 
 
@@ -77,15 +87,25 @@ def literal(node):
     return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
 
 
-def default_at(body, key, line):
-    for node in body:
-        if not isinstance(node, ast.Expr) or node.lineno != line or node.end_lineno != line:
-            continue
+def declaration(node):
+    if isinstance(node, ast.Expr):
         call = node.value
         if (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
                 and call.func.attr == "setdefault" and os_attribute(call.func.value, "environ")
-                and len(call.args) == 2 and not call.keywords and literal(call.args[0]) == key):
-            return ast.dump(call.args[1])
+                and len(call.args) == 2 and not call.keywords):
+            if key := literal(call.args[0]):
+                return key, call.args[1]
+    return None
+
+
+def default_at(body, key, line):
+    for node in body:
+        if (getattr(node, "lineno", None) == line and node.end_lineno == line
+                and (definition := declaration(node)) and definition[0] == key):
+            try:
+                return ast.dump(definition[1])
+            except RecursionError:
+                return None
     return None
 
 
@@ -108,19 +128,31 @@ def direct_read(node):
 
 
 def scan(root, head, files, *, base_root, base):
+    deadline = time.monotonic() + SCAN_SECONDS
+    if len(files) > MAX_CHANGED_FILES:
+        return {"reason": "changed file limit reached before looking for possible renames", "groups": []}
     candidates = []
+    remaining_patch = MAX_REQUEST_PATCH_BYTES
     for file in files:
-        if (file.path.endswith(".py") and file.status in ("M", "modified") and file.patch
-                and not file.absent and "os.environ.setdefault(" in file.patch):
-            for before, after in replacements(file):
-                candidates.append((file.path, before, after))
-                if len(candidates) > MAX_GROUPS:
-                    return {"reason": "too many possible declaration renames", "groups": []}
+        if not (file.path.endswith(".py") and file.status in ("M", "modified") and file.patch and not file.absent):
+            continue
+        if time.monotonic() >= deadline:
+            return {"reason": "time limit reached while looking for possible renames", "groups": []}
+        patch_room = min(remaining_patch, MAX_PATCH_BYTES)
+        if (len(file.patch) > patch_room
+                or (patch_bytes := len(file.patch.encode("utf-8", errors="surrogatepass"))) > patch_room):
+            return {"reason": "patch size limit reached while looking for possible renames", "groups": []}
+        remaining_patch -= patch_bytes
+        if "os.environ.setdefault(" not in file.patch:
+            continue
+        for before, after in replacements(file):
+            candidates.append((file.path, before, after))
+            if len(candidates) > MAX_GROUPS:
+                return {"reason": "too many possible declaration renames", "groups": []}
     if not candidates:
         return None
     if not (valid_sha(base) and valid_sha(head)):
         return {"reason": "comparison commits unavailable", "groups": []}
-    deadline = time.monotonic() + SCAN_SECONDS
     groups = []
     for path, (old, old_line), (new, line) in candidates:
         before = declaration_blob(base_root, base, path, deadline)
@@ -144,6 +176,7 @@ def scan(root, head, files, *, base_root, base):
     result = dict(groups=groups, checked=0, skipped=0, skipped_paths=[])
     if listing is None or len(listing) > 1024 * 1024 or (listing and not listing.endswith(b"\0")):
         return dict(result, reason="head tree listing unavailable or above the size limit")
+    existing_keys = set()
     for row in listing.split(b"\0"):
         entry, _, raw_path = row.partition(b"\t")
         mode, _, oid = (entry.split(b" ") if entry else (b"", b"", b""))
@@ -164,6 +197,8 @@ def scan(root, head, files, *, base_root, base):
         result["checked"] += 1
         locations = {}
         for statement in body:
+            if definition := declaration(statement):
+                existing_keys.add(definition[0])
             for node in ast.walk(statement):
                 if key := direct_read(node):
                     locations.setdefault(key, set()).add(node.lineno)
@@ -172,6 +207,13 @@ def scan(root, head, files, *, base_root, base):
             group["reference_count"] += len(rows)
             left = MAX_LOCATIONS - len(group["references"])
             group["references"].extend(dict(path=path, line=line) for line in rows[:left])
+    claims = Counter(group["old"] for group in groups)
+    for group in groups:
+        old = group["old"]
+        if old in existing_keys or claims[old] > 1:
+            reason = ("another default for the old key remains" if old in existing_keys else
+                      "the old key has multiple rename candidates")
+            group.update(references=[], reference_count=0, ambiguous=reason)
     return result
 
 
@@ -184,15 +226,21 @@ def summary(result):
     for item in result.get("skipped_paths", ()):
         rows.append(f"- Skipped {shown_path(item['path'])} ({item['reason']}).")
     for group in result["groups"]:
-        count = group["reference_count"]
         location = f"{shown_path(group['declaration'])}:{group['line']}"
-        rows.append(f"- Possible rename at {location} from {shown_path(group['old'])} to "
-                    f"{shown_path(group['new'])}. Located {count} direct reads of the old name in the searched source.")
-        rows.extend(f"  - {shown_path(item['path'])}:{item['line']}" for item in group["references"])
+        old, new = shown_path(group["old"]), shown_path(group["new"])
+        rename = f"Possible rename from {old} to {new}"
+        if reason := group.get("ambiguous"):
+            rows.append(f"- {rename} at {location}. Reads left ungrouped because {reason}.")
+            continue
+        count = group["reference_count"]
+        rows.append(f"- {rename} at {location}. Located {count} direct reads of the old name in the searched source.")
+        rows.extend(f"- {rename}. Old-key read at {shown_path(item['path'])}:{item['line']}."
+                    for item in group["references"])
         if count > len(group["references"]):
-            rows.append(f"  - {count - len(group['references'])} additional locations omitted.")
+            rows.append(f"- {rename}. {count - len(group['references'])} additional read locations omitted.")
     return rows
 
 
 def shown_path(value):
-    return "a withheld identifier" if withheld(value) else fence(value, 200)
+    normalized = " ".join(value.splitlines())
+    return "a withheld identifier" if withheld(normalized) else fence(normalized, 200)
