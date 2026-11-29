@@ -10,6 +10,7 @@ import sqlite3
 import stat
 import sys
 import time
+from urllib.parse import urlsplit
 
 NAME = "outcomes.sqlite3"
 VERSION = 3
@@ -17,9 +18,43 @@ VERSION = 3
 LOCK_WAIT_SECONDS = 10
 
 
+DEFAULT_PORTS = {"https": 443, "http": 80}
+
+
+def canonical(address):
+    """One spelling for an address: lower-case scheme, host and path, no default port, no trailing slash.
+
+    GitHub owners and repositories and GitLab project paths are case-insensitive. An address that
+    cannot be read this way is returned unchanged.
+    """
+    try:
+        url = urlsplit(address)
+        port = url.port
+    except ValueError:
+        return address
+    if not url.scheme or not url.hostname or url.username or url.password or url.query or url.fragment:
+        return address
+    scheme = url.scheme.lower()
+    netloc = url.hostname if port in (None, DEFAULT_PORTS.get(scheme)) else f"{url.hostname}:{port}"
+    return f"{scheme}://{netloc}{url.path.rstrip('/').lower()}"
+
+
 def scope(address):
-    project, _, number = address.rpartition("/")
+    project, _, number = canonical(address).rpartition("/")
     return project, int(number)
+
+
+def resolve(db, project, number):
+    """The project key the ledger already uses for this change, else the canonical one.
+
+    Rows written before addresses were made canonical keep the spelling they were recorded under,
+    so a change keeps one history whichever spelling names it.
+    """
+    wanted = canonical(project)
+    recorded = sorted(name for name, in db.execute(
+        "SELECT project FROM reviewed_heads WHERE number=? UNION SELECT project FROM findings WHERE number=?",
+        (number, number)) if canonical(name) == wanted)
+    return wanted if not recorded or wanted in recorded else recorded[0]
 
 
 def digest(finding):
@@ -168,6 +203,7 @@ def publication_plan(address, head, findings, anchors, complete_paths, *, seen=N
 def apply(db, plan):
     """Record the plan's facts. Nothing derived from other sightings is stored."""
     project, number, head, rows = (plan[key] for key in ("project", "number", "head", "rows"))
+    project = resolve(db, project, number)
     seen = plan.get("seen")
     if not isinstance(seen, float) or not math.isfinite(seen):
         seen = time.time()

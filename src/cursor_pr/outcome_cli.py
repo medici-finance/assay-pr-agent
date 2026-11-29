@@ -18,11 +18,12 @@ from .source import valid_sha
 def change_url(value):
     try:
         url = urlsplit(value)
+        url.port  # An invalid port is refused here, not read as another change.
     except ValueError as exc:
         raise argparse.ArgumentTypeError("Use the canonical GitHub pull request or GitLab merge request URL") from exc
     if (url.scheme != "https" or not url.hostname or url.username or url.password or url.query or url.fragment
-            or not re.fullmatch(r"/[^/]+(?:/[^/]+)+/(?:pull|-/merge_requests)/[1-9][0-9]{0,18}", url.path)
-            or int(url.path.rsplit("/", 1)[-1]) > 2**63 - 1):
+            or not re.fullmatch(r"/[^/]+(?:/[^/]+)+/(?:pull|-/merge_requests)/[1-9][0-9]{0,18}/?", url.path)
+            or int(url.path.rstrip("/").rsplit("/", 1)[-1]) > 2**63 - 1):
         raise argparse.ArgumentTypeError("Use the canonical GitHub pull request or GitLab merge request URL")
     return value
 
@@ -55,7 +56,7 @@ def main(argv=None):
         state = args.state_dir.expanduser()
         if not args.disposition:
             with outcomes.ledger(state, persist=False) as db:
-                report = outcomes.finding_report(db, project, number)
+                report = outcomes.finding_report(db, outcomes.resolve(db, project, number), number)
         elif not (state / outcomes.NAME).exists():
             # A confirmation never creates a ledger: there is nothing to confirm.
             raise ValueError("Unknown finding for this change")
@@ -65,6 +66,7 @@ def main(argv=None):
                 pass
             at = datetime.fromtimestamp(time.time(), timezone.utc).isoformat()
             with outcomes.ledger(state, persist=True) as db:
+                project = outcomes.resolve(db, project, number)
                 outcomes.record_disposition(db, project, number, args.finding, args.head, args.disposition,
                                             args.by if args.by is not None else operator(), at)
                 # Read before the ledger commits on leaving, so a failed read records nothing.

@@ -184,7 +184,7 @@ def outcome_counts(state, changes):
             if db.execute("PRAGMA user_version").fetchone()[0] != outcomes.VERSION:
                 return None
             for address, number in changes:
-                for status, _ in outcomes.derive(db, address, number).values():
+                for status, _ in outcomes.derive(db, outcomes.resolve(db, address, number), number).values():
                     if status in counts:
                         counts[status] += 1
     except (OSError, sqlite3.Error):

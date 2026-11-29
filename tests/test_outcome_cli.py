@@ -230,6 +230,57 @@ class DispositionTests(unittest.TestCase):
                                                  "--disposition", "fixed"))
         self.assertEqual(self.run_cli()["findings"][0]["disposition"], "pending")
 
+    def test_an_equivalent_change_url_finds_the_recorded_findings(self):
+        self.post()
+        for change in ("https://GITHUB.COM/acme/app/pull/7", "https://github.com:443/acme/app/pull/7",
+                       "https://github.com/Acme/App/pull/7", "https://github.com/acme/app/pull/7/"):
+            with self.subTest(change=change):
+                finding, = self.run_cli(change=change)["findings"]
+        self.assertEqual(self.mark(finding, "fixed", change="HTTPS://github.com/ACME/app/pull/7")["accept_rate"], 100.0)
+        self.assertEqual(self.run_cli()["dispositions"]["accept_rate"], 100.0)
+
+    def test_a_change_recorded_under_another_spelling_keeps_one_history(self):
+        # Rows written before addresses were made canonical keep the form they were recorded under.
+        self.post()
+        with closing(sqlite3.connect(self.state / outcomes.NAME)) as db, db:
+            for table in ("findings", "reviewed_heads"):
+                db.execute(f"UPDATE {table} SET project='https://github.com/Acme/App/pull'")
+        finding, = self.run_cli()["findings"]
+        self.mark(finding, "fixed")
+        self.assertEqual(self.post(NEXT), {"open": 1, "repeated": 1})
+        current, = self.run_cli()["findings"]
+        self.assertEqual((current["head"], current["thread"]), (NEXT, finding["thread"]))
+        self.assertEqual(usage.outcome_counts(self.state, [("https://github.com/acme/app/pull", 7)]),
+                         {"open": 1, "repeated": 1})
+        with closing(sqlite3.connect(self.state / outcomes.NAME)) as db:
+            self.assertEqual({project for project, in db.execute(
+                "SELECT project FROM findings UNION SELECT project FROM reviewed_heads "
+                "UNION SELECT project FROM finding_dispositions")}, {"https://github.com/Acme/App/pull"})
+
+    def test_a_new_change_is_recorded_under_its_canonical_address(self):
+        outcomes.commit(self.state, outcomes.publication_plan(
+            "https://GitHub.com:443/Acme/App/pull/7/", FIRST, [FINDING], SOURCE, {"app.py"}))
+        with closing(sqlite3.connect(self.state / outcomes.NAME)) as db:
+            self.assertEqual(db.execute("SELECT DISTINCT project FROM findings").fetchall(),
+                             [("https://github.com/acme/app/pull",)])
+        self.assertEqual(len(self.run_cli()["findings"]), 1)
+
+    def test_another_port_or_an_invalid_one_is_a_different_or_refused_change(self):
+        self.post()
+        self.assertEqual(self.run_cli(change="https://github.com:8443/acme/app/pull/7")["findings"], [])
+        for change in ("https://github.com:99999/acme/app/pull/7", "https://github.com:x/acme/app/pull/7"):
+            with self.subTest(change=change):
+                self.assertIn("canonical GitHub pull request", self.refused(change=change))
+
+    def test_canonical_addresses(self):
+        for raw, expected in (("HTTPS://GitLab.Example:443/Team/Sub/App/-/merge_requests/",
+                               "https://gitlab.example/team/sub/app/-/merge_requests"),
+                              ("https://gitlab.example:8443/team/app/-/merge_requests",
+                               "https://gitlab.example:8443/team/app/-/merge_requests"),
+                              ("not a url", "not a url")):
+            with self.subTest(raw=raw):
+                self.assertEqual(outcomes.canonical(raw), expected)
+
 
 class ReviewReportTests(unittest.TestCase):
     def setUp(self):
