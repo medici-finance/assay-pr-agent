@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import signal
 import sqlite3
 import subprocess
@@ -875,6 +876,20 @@ def execute(args):
             args.cache_dir = cache_dir
 
 
+def best_effort_diagnostic(text):
+    """Write one short line to standard error only when that cannot hold up the review.
+
+    Unbuffered, so a failed flush is not tried again at exit. Skipped, not waited for, when standard
+    error is absent or closed, or is a pipe too full to take the line: a reader that is not draining
+    it must not keep the review from its passes or its report. A line no longer than PIPE_BUF goes
+    into a pipe that has room for it whole, without blocking."""
+    data = text.encode()
+    with suppress(OSError, ValueError, AttributeError):
+        fd = sys.stderr.fileno()
+        if len(data) <= select.PIPE_BUF and select.select([], [fd], [], 0)[1]:
+            os.write(fd, data)
+
+
 def help_answer(args):
     """The report of a /help request. Only the head is read from the forge, to bind the comment to it:
     no file, scanner, history, budget or provider takes part, and nothing of the change is reported."""
@@ -1141,12 +1156,9 @@ def execute_review(args, verification_resources):
         incomplete_estimate = degraded or unavailable or (has_text and planned_tier != tier)
         return dict(report, state="estimate"), 2 if incomplete_estimate else 0
 
-    if args.change and plans and sys.stderr is not None:
-        diagnostic = (f"cursor-review: {args.change} {tier} review plans {report['estimated_input_tokens']:,} estimated "
-                      f"input tokens with a cumulative limit of {budget:,}\n")
-        # Avoid buffering: a failed flush could retry again at process exit.
-        with suppress(OSError, ValueError):
-            os.write(sys.stderr.fileno(), diagnostic.encode())
+    if args.change and plans:
+        best_effort_diagnostic(f"cursor-review: {args.change} {tier} review plans {report['estimated_input_tokens']:,} "
+                               f"estimated input tokens with a cumulative limit of {budget:,}\n")
 
     completed, coverage, findings, deep_findings, last_error = [], {}, [], [], None
     dropped_findings = []

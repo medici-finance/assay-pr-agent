@@ -611,6 +611,20 @@ class NoticeTests(Offline):
             return db.execute("SELECT status FROM requests WHERE project=? AND number=? AND comment=?",
                               (project, number, comment)).fetchone()[0]
 
+    def test_failed_plain_review_notice_does_not_rename_the_request_after_its_frozen_depth(self):
+        # A plain /review on a project whose default is regular is queued as regular: the notice must
+        # not call the requester's /review a /review-regular, and names the explicit command only to retry.
+        jobs = Jobs(self.state)
+        jobs.enqueue(self.gh.key, 3, 81, tier="regular", acknowledge=True)
+        ack = Acknowledgement(jobs, self.state)
+        with patch.object(acknowledge, "run_forge", return_value=dict(headSha="a" * 40)), \
+                patch.object(acknowledge, "post_comment") as post, patch.object(acknowledge, "remove"):
+            ack.finished(self.gh, 3, 81, "failed")
+        body = post.call_args.args[3]
+        self.assertTrue(body.startswith("The review request " + self.gh.change_url(3) + "#issuecomment-81 "), body)
+        self.assertEqual(body.count("`/review-regular`"), 1)
+        self.assertIn("Post `/review-regular` to retry it.", body)
+
     def test_failed_review_posts_one_fixed_comment_on_the_current_head_and_nothing_else(self):
         jobs = Jobs(self.state)
         for project in (self.gh, self.gl):

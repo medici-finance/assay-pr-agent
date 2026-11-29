@@ -17,8 +17,10 @@ log = logging.getLogger(__name__)
 MARK = {"github": ("eyes", "content"), "gitlab": ("hourglass", "name")}
 # Names its request, so that a second request failing at the same head gets a notice of its own:
 # the helper posts a given text once per head.
-NOTICE = ("The `{command}` request {request} was not completed: the review could not be finished or "
-          "published. Post `{command}` again to retry it.\n")
+# The request is not named by the command: a plain /review was frozen at its project's depth, and
+# the retry names that depth so a changed default cannot change what is retried.
+NOTICE = ("The review request {request} was not completed: the review could not be finished or "
+          "published. Post `{command}` to retry it.\n")
 NOTE = {"github": "#issuecomment-", "gitlab": "#note_"}
 # A removal or a notice that failed is tried again after this long, then after twice as long each
 # time up to an hour, and given up after this many tries, about six hours in all. Each of the two

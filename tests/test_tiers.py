@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -129,6 +130,36 @@ class TierTests(unittest.TestCase):
                     self.assertEqual((report["tier"], report["max_input_tokens"]), (tier, 6000 * multiplier))
                     self.assertGreater(report["estimated_input_tokens"], 0)
         self.assertEqual(self.prompts(), [])
+
+    def test_planned_estimate_diagnostic_skips_a_full_stderr_pipe_instead_of_blocking(self):
+        read_end, write_end = os.pipe()
+        self.addCleanup(os.close, read_end)
+        os.set_blocking(write_end, False)
+        try:
+            while True:
+                os.write(write_end, b"x" * 4096)
+        except BlockingIOError:
+            pass
+        os.set_blocking(write_end, True)
+        full = os.fdopen(write_end, "w")
+        self.addCleanup(full.close)
+        done = threading.Event()
+
+        def write():
+            cli.best_effort_diagnostic("cursor-review: acme/app#3 regular review plans 10 estimated input tokens\n")
+            done.set()
+
+        with patch("sys.stderr", full):
+            writer = threading.Thread(target=write, daemon=True)
+            writer.start()
+            finished = done.wait(5)
+            if not finished:  # Unblock the writer so the suite can go on.
+                os.set_blocking(read_end, False)
+                with contextlib.suppress(BlockingIOError):
+                    while os.read(read_end, 65536):
+                        pass
+                writer.join(5)
+        self.assertTrue(finished, "the diagnostic blocked on a full standard error pipe")
 
     def test_closed_stderr_keeps_forge_review_stdout_valid_json(self):
         project = dict(provider="github", url="https://github.com/acme/app", checkout=str(self.root),
