@@ -241,7 +241,7 @@ class ProposedGuidanceTests(unittest.TestCase):
         self.assertIsNone(plain["receipt"]["advisory"])
         self.assertEqual(cli.receipt.advisory_line(report["receipt"]),
                          f"Advisory receipt: 1 call, {row['estimated_input_tokens']:,} estimated input tokens, "
-                         "included in the model calls and CLI totals above.")
+                         "included in the model calls and CLI totals of the receipt below.")
         self.assertEqual((report["state"], report["severity_counts"]), (plain["state"], plain["severity_counts"]))
 
     def test_no_trusted_guidance_on_the_target_skips_the_proposed_rules(self):
@@ -422,6 +422,8 @@ class ProposedGuidanceTests(unittest.TestCase):
         section = posts[0].split(f"<summary>{cli.PROPOSED_TITLE}</summary>", 1)[1].split("</details>", 1)[0]
         self.assertIn(cli.receipt.advisory_line(value), section)
         self.assertEqual(posts[0].count("Advisory receipt: 1 call"), 1)
+        # The decisive receipt, whose totals the line refers to, follows the section.
+        self.assertLess(posts[0].index("Advisory receipt: 1 call"), posts[0].index("Receipt: "))
         # Without room for the section, its receipt line is left out too and the decisive part is unchanged.
         self.assertEqual(cli.proposed_section(report["proposed_guidance"], 10, receipt_line="x"), "")
 

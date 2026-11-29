@@ -115,7 +115,7 @@ def advisory_line(receipt):
     if not extra:
         return None
     return (f"Advisory receipt: {extra['calls']} call{'s' if extra['calls'] != 1 else ''}, "
-            f"{extra['input_tokens']:,} estimated input tokens, included in the model calls and CLI totals above.")
+            f"{extra['input_tokens']:,} estimated input tokens, included in the model calls and CLI totals of the receipt below.")
 
 
 def render(receipt):
