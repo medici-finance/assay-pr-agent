@@ -1,5 +1,4 @@
 ARG GIT_VERSION=2.56.1
-ARG QUALGEN_VERSION=v1.0.96
 FROM golang:1.27.4-bookworm AS forge
 ENV GOTOOLCHAIN=local
 ARG ASSAY_FORGE_COMMIT=273d62d941b34d8249a1e1889d838a3fc8e5010f
@@ -11,14 +10,13 @@ COPY forge-helper /src/forge-helper
 RUN GOWORK=off go -C /assay/tools/desk get golang.org/x/crypto@v0.59.0 golang.org/x/net@v0.62.0 \
     && /src/forge-helper/build.sh /assay /out/pr-agent-forge
 # Rebuild qualgen v1.0.96 with patched Go dependencies and its versioned JSON interface.
-ARG QUALGEN_VERSION
-ARG ASSAY_QUALGEN_COMMIT=3d25f1e0856cbfa4a294235d5488fb1fbfb938cf
-RUN git -C /assay fetch --depth=1 https://github.com/medici-finance/assay.git "$ASSAY_QUALGEN_COMMIT" \
-    && test "$(git -C /assay rev-parse FETCH_HEAD)" = "$ASSAY_QUALGEN_COMMIT" \
-    && git -C /assay worktree add --detach /assay-qualgen "$ASSAY_QUALGEN_COMMIT" \
+RUN qualgen_commit=3d25f1e0856cbfa4a294235d5488fb1fbfb938cf \
+    && git -C /assay fetch --depth=1 https://github.com/medici-finance/assay.git "$qualgen_commit" \
+    && test "$(git -C /assay rev-parse FETCH_HEAD)" = "$qualgen_commit" \
+    && git -C /assay worktree add --detach /assay-qualgen "$qualgen_commit" \
     && GOWORK=off go -C /assay-qualgen/qualgen get golang.org/x/crypto@v0.59.0 golang.org/x/net@v0.62.0 \
     && GOWORK=off CGO_ENABLED=0 go -C /assay-qualgen/qualgen build -trimpath \
-       -ldflags="-X main.qualgenVersion=${QUALGEN_VERSION}" -o /out/qualgen .
+       -ldflags="-X main.qualgenVersion=v1.0.96" -o /out/qualgen .
 
 # The published binaries still embed affected Go versions or modules.
 FROM golang:1.27.4-bookworm AS scanners
@@ -85,9 +83,8 @@ RUN curl -fsSL --retry 3 https://github.com/hadolint/hadolint/releases/download/
 COPY --from=forge /out/pr-agent-forge /usr/local/bin/pr-agent-forge
 COPY --from=forge /out/qualgen /usr/local/bin/qualgen
 COPY --from=scanners /out/actionlint /out/osv-scanner /usr/local/bin/
-ARG QUALGEN_VERSION
 RUN actionlint --version && osv-scanner --version \
-    && test "$(qualgen --version)" = "${QUALGEN_VERSION}" \
+    && test "$(qualgen --version)" = "v1.0.96" \
     && qualgen check --help > /tmp/qualgen-check-help \
     && grep -q -- '--json' /tmp/qualgen-check-help \
     && grep -q -- '--literal-paths' /tmp/qualgen-check-help \
