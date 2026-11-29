@@ -22,7 +22,7 @@ from . import forge_status, providers
 from .credentials import private_file
 from .scanners import fence, safe_path
 from .setup import state_dir
-from .source import ReviewError, publication, run_forge
+from .source import ReviewError, publication, reviewer_token, run_forge
 
 log = logging.getLogger(__name__)
 # Caps for the two code spans; the summary comment carries each finding in full.
@@ -133,6 +133,37 @@ def settled(answer, rows):
     return outcomes
 
 
+def appended(path, offset, slug, number, head):
+    """The inline-comment records for this change and head appended to the audit file since offset."""
+    try:
+        with path.open("rb") as audit:
+            audit.seek(offset)
+            lines = audit.read().splitlines()
+    except OSError:
+        return []
+    records = []
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if (isinstance(record, dict) and record.get("operation") == "inline-comment" and record.get("number") == number
+                and record.get("head") == head and str(record.get("repository", "")).lower() == slug.lower()
+                and isinstance(record.get("key"), str) and KEY.fullmatch(record["key"])):
+            records.append(record)
+    return records
+
+
+def keep(outcomes, held, receipts, progress):
+    """Count the settled comments, then save a receipt for each that is on the forge."""
+    # Counted first: what the forge shows is posted, also if its receipt cannot be saved.
+    progress.posted += sum(o["result"] == "posted" for o in outcomes)
+    progress.refused += sum(o["result"] == "unplaceable" for o in outcomes)
+    landed = {o["key"] for o in outcomes if o["result"] in ("posted", "already-present")}
+    if landed - held:
+        private_file(receipts, "\n".join(sorted(held | landed)))
+
+
 def post(address, value, project, state, rows, progress):
     head, url = value["head"], value["source"]
     if not isinstance(head, str) or not SHA.fullmatch(head):
@@ -149,9 +180,14 @@ def post(address, value, project, state, rows, progress):
         fcntl.flock(lock, fcntl.LOCK_EX)
         # GitLab's library reads the account from the token itself.
         author = reviewer(project, address, value) if provider == "github" else 0
-        # A receipt says this account posted the comment: another App on the same state volume
-        # must not take it for its own. GitLab's account is read by the library, not here.
-        receipts = directory / (hashlib.sha256(json.dumps([project.key, number, head, author]).encode()).hexdigest() + ".receipts")
+        # A receipt says this account posted the comment: another account on the same state volume
+        # must not take it for its own. GitLab's account is read by the library, not here, so its
+        # receipts belong to the credential; a new token starts afresh, and the library's own
+        # marker then finds what it posted.
+        account = author if provider == "github" else hashlib.sha256(
+            ("gitlab-credential\0" + reviewer_token(provider, slug, project.checkout)).encode()).hexdigest()
+        receipts = directory / (hashlib.sha256(json.dumps([project.key, number, head, account]).encode()).hexdigest() + ".receipts")
+        audit = directory / "audit.jsonl"
         held = set(receipts.read_text().split()) if receipts.is_file() else set()
         policy = publication(project, number, head, "")
         while True:
@@ -161,8 +197,15 @@ def post(address, value, project, state, rows, progress):
                           Comments=[dict(Path=path, Line=line, Body=body) for path, line, body in rows])
             # The helper appends each audit record as the library makes it, so a helper stopped
             # partway, by the timeout or otherwise, still leaves the records of what it wrote.
-            answer = run_forge("review-comments", project, review=review, receipts=sorted(held),
-                               audit_file=directory / "audit.jsonl", timeout=TIMEOUT)
+            offset = audit.stat().st_size if audit.exists() else 0
+            try:
+                answer = run_forge("review-comments", project, review=review, receipts=sorted(held),
+                                   audit_file=audit, timeout=TIMEOUT)
+            except Exception:
+                # A helper stopped without an answer, by the timeout or otherwise, still appended a
+                # record of each comment it settled. Those are counted and given receipts.
+                keep([r for r in appended(audit, offset, slug, number, head) if r["result"] in RESULTS], held, receipts, progress)
+                raise
             # The library refuses the whole call, before any write, for one comment it will not
             # send, and names it. That finding is left out, so it costs only itself, and the rest
             # are sent again. The summary may have carried less of its text than the comment does.
@@ -175,12 +218,7 @@ def post(address, value, project, state, rows, progress):
             if not rows:
                 break
         outcomes = settled(answer, rows)
-        # Counted first: what the forge shows is posted, also if its receipt cannot be saved.
-        progress.posted += sum(o["result"] == "posted" for o in outcomes)
-        progress.refused += sum(o["result"] == "unplaceable" for o in outcomes)
-        landed = {o["key"] for o in outcomes if o["result"] in ("posted", "already-present")}
-        if landed - held:
-            private_file(receipts, "\n".join(sorted(held | landed)))
+        keep(outcomes, held, receipts, progress)
     error = answer.get("error")
     if error:
         try:

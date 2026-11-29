@@ -58,6 +58,8 @@ class InlineTests(unittest.TestCase):
                                            "REVIEW_WITHHELD_IDENTIFIERS": "Codename, other"}))
         os.environ.pop("REVIEW_INLINE_COMMENTS", None)
         self.lookup = self.start(patch.object(forge_status, "reviewer_token", return_value="fixture"))
+        # Only GitLab's receipts are scoped by the credential; the token itself goes nowhere.
+        self.credential = self.start(patch.object(inline, "reviewer_token", return_value="gitlab-fixture"))
         # A scanner finding that must never reach an inline comment.
         scanner = {"tool": "shellcheck", "path": "demo.py", "state": "complete",
                    "findings": [{"path": "demo.py", "rule": "SC2086", "line": 1, "message": "Quote it."}]}
@@ -218,6 +220,37 @@ class InlineTests(unittest.TestCase):
         with patch.dict(os.environ, {"REVIEW_FORGE_APP_ID": "86"}):
             self.exercise("github", "--post", "--inline-comments")
         self.assertEqual((self.calls[0]["review"]["AuthorID"], self.calls[0]["receipts"]), (77, []))
+
+    def test_gitlab_receipts_belong_to_the_credential(self):
+        self.exercise("gitlab", "--post", "--inline-comments")
+        self.calls = []
+        self.exercise("gitlab", "--post", "--inline-comments")
+        self.assertEqual(len(self.calls[0]["receipts"]), 2)
+        self.assertEqual(self.credential.call_args.args, ("gitlab", SLUG, self.root))
+        self.credential.return_value, self.calls = "another-account", []
+        self.exercise("gitlab", "--post", "--inline-comments")
+        self.assertEqual(self.calls[0]["receipts"], [])
+        for path in (self.state / "inline-publications").iterdir():
+            self.assertNotIn("fixture", path.name + (path.read_text() if path.is_file() else ""))
+
+    def test_a_helper_stopped_without_an_answer_counts_what_it_recorded(self):
+        def stalls(verb, project, *, review=None, receipts=None, audit_file=None, **kw):
+            if verb != "review-comments":
+                return {"headSha": HEAD}
+            first = review["Comments"][0]
+            other = {"operation": "inline-comment", "repository": "org/other", "number": 7, "head": HEAD,
+                     "result": "posted", "path": "x", "line": 1, "key": "1" * 24}
+            with audit_file.open("a") as kept:
+                kept.write(json.dumps(other | {"repository": SLUG, "head": "b" * 40}) + "\n" + json.dumps(other) + "\n{torn\n")
+                kept.write(json.dumps({"operation": "inline-comment", "repository": SLUG, "number": 7, "head": HEAD,
+                                       "result": "posted", "path": first["Path"], "line": first["Line"], "key": key(first)}) + "\n")
+            raise source.ReviewError("pr-agent-forge review-comments exited -9")
+        inline.run_forge.side_effect = stalls
+        with self.assertLogs(LOG, level="WARNING"):
+            report, code, _ = self.exercise("gitlab", "--post", "--inline-comments")
+        self.assertEqual((code, self.inline_keys(report)), (0, {"inline_publication": "failed", "inline_posted": 1, "inline_refused": 0}))
+        [receipts] = (self.state / "inline-publications").glob("*.receipts")
+        self.assertEqual(receipts.read_text().split(), [key(dict(Path="src/app.py", Line=3, Body=inline.comments({"findings": FINDINGS})[0][0][2]))])
 
     def test_a_receipt_that_cannot_be_saved_still_counts_what_was_posted(self):
         with patch.object(inline, "private_file", side_effect=OSError("No space left on device")), \
