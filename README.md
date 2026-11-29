@@ -405,6 +405,16 @@ Commit a `.assay-review.md` file at the repository root to give reviewers projec
 
 Finding and verification passes use applicable guidance within their existing token limits. Their instructions name it as a permitted source: trusted repository configuration, not patch content. Guidance preserves patch scope and leaves the tier's verification reserve available. It shares the remaining budget with optional verification context. The JSON `review_rules` field lists the immutable base, files found, omissions and the rules applied to each pass. A pass that ended without an answer marks its rules `not sent`. Posted summaries show which rules fit each pass and count the ones omitted for budget.
 
+### Changes to review policy
+
+Whatever judges a change has to come from outside it, so a change to the files that govern review is a finding of its own. When the reviewed patch touches one of these paths, the reviewer reports a `review-policy-change` finding without asking the model. A pattern without a slash matches that file name at any depth, and a pattern with a slash matches from the repository root:
+
+`.assay-review.md`, `AGENTS.md`, `CLAUDE.md`, `.claude/**`, `.github/workflows/**`, `CODEOWNERS`, `.gitlab-ci.yml`, `.shellcheckrc`, `.eslintrc*`, `.semgrepignore`, `osv-scanner.toml`, `.hadolint.yaml`, `.hadolint.yml`, `zizmor.yml`, `zizmor.yaml`, `actionlint.yaml`, `actionlint.yml` and `pytest.ini`.
+
+`REVIEW_POLICY_PATHS` replaces this list with comma-separated patterns, where `*` and `?` stay within one path segment and `**` spans any number of them. Set it to an empty value to turn the check off. A rename away from one of these paths also counts. A finding is `high` when the patch removes a line from the file, adds a line that reads as loosening a check (`ignore`, `skip`, `disable`, `allow`, `exclude`, `continue-on-error`, `pull_request_target` or `write-all`), renames the file away, or has no patch to read. Otherwise it is `medium`. It cites the first such head line. A removal cites the head line beside it and names the removed base line. A deleted file has no head line, so the finding names its first base line.
+
+These findings are in the JSON `policy_findings` field, the SARIF log under the `review-policy-change` rule, the check run's counts and annotations, the receipt and the posted summary, where up to eight are listed ahead of the model's findings. The model, the verifier and the findings cap never see them, so repository guidance cannot drop them. The rubric also tells the model that changes to review, CI, ownership and scanner policy are in scope, and the guidance header says guidance cannot exempt them.
+
 For a confirmed finding, the verifier can supply a short triggering condition and observable consequence. The reviewer checks the supporting quote against the cited head line before including the `verification_summary` in JSON. When the explanation fits in the posted comment, it names the finding by its displayed position and cites the head line. A new confirmed finding whose explanation is unavailable keeps its status and reports `verification_summary` as `null`.
 
 ### Retry an interrupted model session

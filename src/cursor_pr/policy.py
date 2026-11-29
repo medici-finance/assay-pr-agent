@@ -1,0 +1,138 @@
+"""Findings for changes to the files that govern how a change is checked.
+
+Whatever judges a change must come from outside it, so an edit to review, CI, ownership or scanner
+policy is a finding of its own. These findings are made from the patch alone: no model sees them,
+keeps them or drops them, and repository guidance cannot remove them.
+"""
+import os
+import re
+
+from . import severity
+from .source import ReviewError, hunks
+
+SETTING = "REVIEW_POLICY_PATHS"
+RULE = "review-policy-change"
+# A pattern without a slash matches a file name at any depth; one with a slash matches from the
+# repository root. `*` and `?` stay within one path segment, `**` spans any number of them.
+DEFAULTS = (
+    ".assay-review.md", "AGENTS.md", "CLAUDE.md", ".claude/**",
+    ".github/workflows/**", "CODEOWNERS", ".gitlab-ci.yml",
+    ".shellcheckrc", ".eslintrc*", ".semgrepignore", "osv-scanner.toml",
+    ".hadolint.yaml", ".hadolint.yml", "zizmor.yml", "zizmor.yaml", "actionlint.yaml", "actionlint.yml",
+    "pytest.ini",
+)
+# Added text that loosens a check. Any removed line counts as weakening on its own.
+WEAKENING = re.compile(r"\b(ignore|skip|disable|allow|exclude)|continue-on-error|pull_request_target|write-all",
+                       re.IGNORECASE)
+RUBRIC = ("Changes to files that control review, CI, ownership or scanner policy are in scope; "
+          "flag any that weaken checks.")
+REMOVED = ("removed", "deleted", "D")
+
+
+def patterns():
+    """The configured patterns, compiled. Unset means the defaults; set and blank turns the check off."""
+    value = os.environ.get(SETTING)
+    entries = DEFAULTS if value is None else [part.strip() for part in value.split(",") if part.strip()]
+    compiled = []
+    for entry in entries:
+        parts = entry.split("/")
+        if not entry.isprintable() or any(part in ("", ".", "..") for part in parts):
+            raise ReviewError(f"{SETTING} entries must be repository-relative glob patterns")
+        compiled.append(compile_glob(entry))
+    return compiled
+
+
+def compile_glob(pattern):
+    text = []
+    for index, part in enumerate(pattern.split("/")):
+        if part == "**":
+            text.append("(?:[^/]+/)*")
+            continue
+        segment = "".join("[^/]*" if char == "*" else "[^/]" if char == "?" else re.escape(char) for char in part)
+        text.append(segment + "/")
+    body = "".join(text)
+    body = body[:-1] if body.endswith("/") else body.removesuffix("(?:[^/]+/)*") + "(?:[^/]+/)*[^/]+"
+    prefix = "" if "/" in pattern else "(?:[^/]+/)*"
+    return re.compile(prefix + body)
+
+
+def matches(path, compiled):
+    return any(pattern.fullmatch(path) for pattern in compiled)
+
+
+def scan(file):
+    """(first weakening added line, first added line, first removed base line, head line beside it)."""
+    weakening = first_added = removed = beside = None
+    for hunk in hunks(file):
+        previous = None
+        pending = False
+        for row in hunk:
+            if row.is_removed:
+                if removed is None:
+                    removed, pending = row.source_line_no, True
+                    beside = previous
+            elif row.target_line_no is not None:
+                if pending:
+                    # Prefer the head line that now stands where the removed one was.
+                    beside, pending = row.target_line_no, False
+                previous = row.target_line_no
+                if row.is_added:
+                    first_added = first_added or row.target_line_no
+                    if weakening is None and WEAKENING.search(row.value):
+                        weakening = row.target_line_no
+    return weakening, first_added, removed, beside
+
+
+def finding(file, path, renamed_from=""):
+    detail, line, base = "", None, None
+    level = "medium"
+    lines = None
+    if file.patch and not file.patch_unavailable:
+        try:
+            lines = scan(file)
+        except ReviewError:
+            lines = None
+    if lines is None:
+        level = "high"
+        if file.status in REMOVED:
+            detail = "This change deletes it."
+        elif renamed_from:
+            detail = "It was renamed away from a policy path."
+        else:
+            detail = "Its patch is not available, so it could not be checked for weakened lines."
+    else:
+        weakening, first_added, removed, beside = lines
+        if removed is not None:
+            level, line, base = "high", beside, removed
+            detail = f"This change removes lines from it, starting at base line {removed}."
+        elif weakening is not None:
+            level, line = "high", weakening
+            detail = f"Head line {weakening} adds text that can loosen a check."
+        else:
+            line = first_added
+            detail = "This change adds or edits lines in it."
+        if renamed_from:
+            level = "high"
+            detail += " It was also renamed away from a policy path."
+    name = renamed_from or path
+    message = (f"{name} governs how changes are checked: review, CI, ownership or scanner policy. "
+               f"{detail} A change to it must be reviewed by a maintainer before it takes effect.")
+    row = {"path": path, "line": line, "end_line": line, "title": "Review policy file changed",
+           "message": message, "severity": level, "rule": RULE}
+    if base is not None:
+        row["base_line"] = base
+    return row
+
+
+def findings(files):
+    """One finding per changed file at or moved from a policy path, most severe first."""
+    compiled = patterns()
+    if not compiled:
+        return []
+    rows = []
+    for file in files:
+        if matches(file.path, compiled):
+            rows.append(finding(file, file.path))
+        elif file.previous and matches(file.previous, compiled):
+            rows.append(finding(file, file.path, renamed_from=file.previous))
+    return sorted(rows, key=severity.rank)
