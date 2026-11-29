@@ -1,4 +1,5 @@
 ARG GIT_VERSION=2.56.1
+ARG QUALGEN_VERSION=v1.0.96
 FROM golang:1.27.4-bookworm AS forge
 ENV GOTOOLCHAIN=local
 ARG ASSAY_FORGE_COMMIT=273d62d941b34d8249a1e1889d838a3fc8e5010f
@@ -7,17 +8,17 @@ RUN git init -q /assay \
     && test "$(git -C /assay rev-parse FETCH_HEAD)" = "$ASSAY_FORGE_COMMIT" \
     && git -C /assay checkout --quiet --detach FETCH_HEAD
 COPY forge-helper /src/forge-helper
-RUN cd /assay/tools/desk \
-    && GOWORK=off go get golang.org/x/crypto@v0.59.0 golang.org/x/net@v0.62.0 \
+RUN GOWORK=off go -C /assay/tools/desk get golang.org/x/crypto@v0.59.0 golang.org/x/net@v0.62.0 \
     && /src/forge-helper/build.sh /assay /out/pr-agent-forge
-# Rebuild the same qualgen release with patched Go dependencies.
-ARG ASSAY_QUALGEN_COMMIT=f0d2b32e9e8360d4b0d2bb2425d16ce6c20d1ad2
+# Rebuild qualgen v1.0.96 with patched Go dependencies and its versioned JSON interface.
+ARG QUALGEN_VERSION
+ARG ASSAY_QUALGEN_COMMIT=3d25f1e0856cbfa4a294235d5488fb1fbfb938cf
 RUN git -C /assay fetch --depth=1 https://github.com/medici-finance/assay.git "$ASSAY_QUALGEN_COMMIT" \
     && test "$(git -C /assay rev-parse FETCH_HEAD)" = "$ASSAY_QUALGEN_COMMIT" \
     && git -C /assay worktree add --detach /assay-qualgen "$ASSAY_QUALGEN_COMMIT" \
-    && cd /assay-qualgen/qualgen \
-    && GOWORK=off go get golang.org/x/crypto@v0.59.0 golang.org/x/net@v0.62.0 \
-    && GOWORK=off CGO_ENABLED=0 go build -trimpath -ldflags="-X main.qualgenVersion=v1.0.94" -o /out/qualgen .
+    && GOWORK=off go -C /assay-qualgen/qualgen get golang.org/x/crypto@v0.59.0 golang.org/x/net@v0.62.0 \
+    && GOWORK=off CGO_ENABLED=0 go -C /assay-qualgen/qualgen build -trimpath \
+       -ldflags="-X main.qualgenVersion=${QUALGEN_VERSION}" -o /out/qualgen .
 
 # The published binaries still embed affected Go versions or modules.
 FROM golang:1.27.4-bookworm AS scanners
@@ -33,9 +34,8 @@ RUN git init -q /actionlint \
     && git -C /actionlint fetch --depth=1 https://github.com/rhysd/actionlint.git "$ACTIONLINT_COMMIT" \
     && test "$(git -C /actionlint rev-parse FETCH_HEAD)" = "$ACTIONLINT_COMMIT" \
     && git -C /actionlint checkout --quiet --detach FETCH_HEAD \
-    && cd /actionlint \
-    && go get golang.org/x/crypto@v0.59.0 golang.org/x/net@v0.62.0 \
-    && go build -trimpath -o /out/actionlint ./cmd/actionlint
+    && go -C /actionlint get golang.org/x/crypto@v0.59.0 golang.org/x/net@v0.62.0 \
+    && go -C /actionlint build -trimpath -o /out/actionlint ./cmd/actionlint
 
 FROM ghcr.io/astral-sh/uv:0.9.26 AS uv
 FROM registry.k8s.io/git-sync/git-sync:v4.8.1@sha256:6eabb33faf08810811756f364a8e2ec9a3a2622363352e469f7bef78cc2294f5 AS sync
@@ -85,7 +85,13 @@ RUN curl -fsSL --retry 3 https://github.com/hadolint/hadolint/releases/download/
 COPY --from=forge /out/pr-agent-forge /usr/local/bin/pr-agent-forge
 COPY --from=forge /out/qualgen /usr/local/bin/qualgen
 COPY --from=scanners /out/actionlint /out/osv-scanner /usr/local/bin/
-RUN actionlint --version && osv-scanner --version && qualgen --version
+ARG QUALGEN_VERSION
+RUN actionlint --version && osv-scanner --version \
+    && test "$(qualgen --version)" = "${QUALGEN_VERSION}" \
+    && qualgen check --help > /tmp/qualgen-check-help \
+    && grep -q -- '--json' /tmp/qualgen-check-help \
+    && grep -q -- '--literal-paths' /tmp/qualgen-check-help \
+    && rm /tmp/qualgen-check-help
 COPY --from=sync /git-sync /usr/local/bin/git-sync
 COPY --from=models /usr/local/bin/node /usr/local/bin/node
 COPY --from=models /opt/model-clis /opt/model-clis
