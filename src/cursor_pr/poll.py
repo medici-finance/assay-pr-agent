@@ -337,6 +337,14 @@ class Jobs:
         """Settle a review the child did not settle itself, and return how the request ended."""
         recovered = None
         with closing(sqlite3.connect(self.path)) as db, db:
+            if status == "interrupted":
+                replay = db.execute("""UPDATE requests SET status='queued'
+                    WHERE project=? AND number=? AND comment=? AND status='started' AND attempts=1
+                    AND prepared IS NOT NULL AND fallback_head=head AND fallback_status IS NOT NULL""", job)
+                if replay.rowcount:
+                    log.warning("Review of %s #%d comment %d was queued to finish publishing its saved report", *job)
+                    return "queued"
+                status = "failed"
             # Parent-side rejection can also end an unstarted row.
             if not queued:
                 recovered = self.recover_published(db, job, confirmed=(published_head, status))
@@ -447,7 +455,7 @@ def run_review(project, number, state, tier="regular", comment=None, *, private_
     except ValueError:
         report = {}
     if not isinstance(report, dict) or "state" not in report:
-        return ("failed", None) if with_head else "failed"
+        return ("interrupted", None) if with_head else "failed"
     log.info("Review %s state=%s publication=%s provider=%s model_invocations=%s", address, report["state"],
              report.get("publication"), report.get("provider", "cursor"), report.get("model_invocations"))
     if report.get("publication") == "failed":

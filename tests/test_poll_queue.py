@@ -377,6 +377,26 @@ class QueueRestartTests(unittest.TestCase):
             jobs.finish(self.job, "failed")
         self.assertEqual(self.sql("SELECT status FROM requests"), [("failed",)])
 
+    def test_the_live_poller_requeues_pending_writes_once_after_a_worker_timeout(self):
+        jobs = Jobs(self.state)
+        jobs.enqueue(*self.job)
+        head = "a" * 40
+
+        def first_child(*args, **kwargs):
+            request = child_of(self.state, self.job)
+            cli.claim_head(request, head)
+            cli.save_prepared(request, {"head": head, "state": "reviewed"}, 0, True, None)
+            self.assertTrue(cli.remember_published_summary(request, head, "reviewed"))
+            return None
+
+        with patch.object(poll, "supervised", side_effect=first_child), self.assertLogs("cursor_pr.poll", level="WARNING"):
+            self.assertEqual(poll.dispatch_review(self.gh, self.state, jobs, self.job, None, None, allowed=True), "queued")
+        self.assertEqual(self.sql("SELECT status, attempts, head, prepared IS NOT NULL FROM requests"),
+                         [("queued", 1, head, 1)])
+        with patch.object(poll, "supervised", return_value=None), self.assertLogs("cursor_pr.poll", level="WARNING"):
+            self.assertEqual(poll.dispatch_review(self.gh, self.state, jobs, self.job, None, None, allowed=True), "reviewed")
+        self.assertEqual(self.sql("SELECT status, attempts, head, prepared FROM requests"), [("reviewed", 2, head, None)])
+
     def test_the_outcome_the_review_child_records_is_the_one_the_poller_keeps(self):
         for report in ({"state": "reviewed", "publication": "posted-or-already-present"}, {"state": "reviewed"},
                        {"state": "model-unavailable", "publication": "posted-or-already-present"},
