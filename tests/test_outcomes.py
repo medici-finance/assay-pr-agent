@@ -34,13 +34,13 @@ class OutcomeTests(unittest.TestCase):
         _, plan = outcomes.prepare(self.tmp, address, head, findings, shown, changed_paths)
         return outcomes.commit(self.tmp, plan)
 
-    def review(self, head, lines, answer, *flags, fail_post=False, repo=None, patch_text=None):
+    def review(self, head, lines, answer, *flags, fail_post=False, repo=None, patch_text=None, status="added"):
         posts = []
         if patch_text is None and lines:
             patch_text = "@@ -0,0 +1,%d @@\n" % len(lines) + "".join("+" + line + "\n" for line in lines)
         args = cli.parser().parse_args(["--change", "org/repo#7", "--repo", str(repo or self.tmp), "--cache-dir", str(self.tmp / "cache"),
                                         "--max-input-tokens", "6000", *flags])
-        files = [source.File("app.py", patch_text, "added")] if patch_text else []
+        files = [source.File("app.py", patch_text, status)] if patch_text else []
         def post(*args, **kwargs):
             if fail_post:
                 raise source.ReviewError("Head moved")
@@ -258,6 +258,23 @@ class OutcomeTests(unittest.TestCase):
         summary = self.record("b" * 40, [finding("a.py", 2, end=3)], edited)
         self.assertEqual((summary["fixed"], summary["repeated"], summary["open"]), (0, 1, 1))
 
+    def test_repeat_can_narrow_to_part_of_a_uniquely_located_citation(self):
+        shown = anchors({"a.py": ["before()", "send(", "    secret)", "after()"]})
+        self.record("a" * 40, [finding("a.py", 2, end=3)], shown)
+        summary = self.record("b" * 40, [finding("a.py", 3)], shown)
+        self.assertEqual((summary["unaddressed"], summary["repeated"], summary["open"]), (0, 1, 1))
+
+    def test_same_head_repeat_supersedes_a_gone_classification(self):
+        issue = finding("a.py", 2)
+        first = anchors({"a.py": ["before()", "suspect()", "after()"]})
+        split = {"a.py": {1: "before()", 2: "suspect()", 50: "after()"}}
+        self.record("a" * 40, [issue], first)
+        _, repeat = outcomes.prepare(self.tmp, CHANGE_URL, "b" * 40, [issue], split)
+        self.assertEqual(self.record("b" * 40, [], split)["gone"], 1)
+        self.assertEqual(outcomes.preview(self.tmp, repeat)["repeated"], 1)
+        summary = self.record("b" * 40, [issue], split)
+        self.assertEqual((summary["gone"], summary["repeated"], summary["open"]), (0, 1, 1))
+
     def test_warning_on_an_inserted_call_does_not_replace_the_original_warning(self):
         first = anchors({"a.py": ["before()", "log(secret_a)", "after()"]})
         edited = anchors({"a.py": ["before()", "log(secret_b)", "log(secret_a)", "after()"]})
@@ -414,6 +431,12 @@ class OutcomeTests(unittest.TestCase):
         third, body = self.review("c" * 40, ["x = 1", "y = (2)", "z = 3"], [finding("app.py", 3, "New")], "--post")
         self.assertEqual(third["outcomes"], {"fixed": 1, "unaddressed": 0, "gone": 0, "repeated": 0, "open": 1, "accept_rate": 100})
         self.assertIn("1 fixed and 0 left unchanged", body)
+
+    def test_a_deleted_file_retires_its_open_findings(self):
+        self.review("a" * 40, ["suspect()"], [finding("app.py", 1)], "--post")
+        report, _ = self.review("b" * 40, [], [], "--post", status="removed",
+                                patch_text="@@ -1 +0,0 @@\n-suspect()\n")
+        self.assertEqual((report["outcomes"]["gone"], report["outcomes"]["open"]), (1, 0))
 
     def test_nothing_is_tracked_without_a_state_directory_or_when_it_cannot_be_written(self):
         with patch.dict(os.environ, {"REVIEW_STATE_DIR": str(self.tmp / "missing")}):

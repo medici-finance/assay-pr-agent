@@ -147,7 +147,8 @@ def covers_bracketed_location(finding, prior, anchors):
     if len(matches) != 1:
         return False
     index = matches[0]
-    return first <= shown[index][0] and shown[index + len(quoted) - 1][0] <= last
+    old_first, old_last = shown[index][0], shown[index + len(quoted) - 1][0]
+    return (first <= old_first <= old_last <= last) or (old_first <= first <= last <= old_last)
 
 
 def repeated_at(path, start, old, prior, evidence, anchors):
@@ -209,7 +210,7 @@ def prepare(state, address, head, findings, anchors, changed_paths=None, complet
         unmatched = evidence.copy()
         earlier = db.execute("""SELECT head, path, start, digest, cited, status, later_head FROM findings
                              WHERE project=? AND number=? AND head<>?
-                             AND (status IN (?,?) OR (status='fixed' AND later_head=?)) ORDER BY rowid DESC""",
+                             AND (status IN (?,?) OR (status IN ('fixed', 'gone') AND later_head=?)) ORDER BY rowid DESC""",
                              (project, number, head, *OPEN, head)).fetchall()
         updates = []
         for previous, path, start, old, raw, status_before, later_before in earlier:
@@ -223,7 +224,7 @@ def prepare(state, address, head, findings, anchors, changed_paths=None, complet
             if repeated is not None and not reverted:
                 unmatched.pop(repeated)
                 status = "repeated"
-            elif status_before == "fixed" or (not reverted and complete_paths is not None and path not in complete_paths):
+            elif status_before not in OPEN or (not reverted and complete_paths is not None and path not in complete_paths):
                 continue
             elif reverted or not cited_lines:
                 status = "gone"
@@ -269,7 +270,7 @@ def apply(db, plan):
         db.execute("""UPDATE findings SET status=?, later_head=?
                       WHERE project=? AND number=? AND head=? AND path=? AND start=? AND digest=?
                       AND ((status=? AND later_head IS ?)
-                           OR (status IN ('unaddressed', 'fixed') AND later_head=? AND ?='repeated'))""",
+                           OR (status IN ('unaddressed', 'fixed', 'gone') AND later_head=? AND ?='repeated'))""",
                    (status, head, project, number, previous, path, start, old, status_before, later_before, head, status))
     for path, start, end, key, raw in rows:
         inserted = db.execute("INSERT OR IGNORE INTO findings VALUES (?,?,?,?,?,?,?,?,?,?)",
