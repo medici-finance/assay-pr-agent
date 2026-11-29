@@ -122,6 +122,16 @@ class ReviewRulesTests(unittest.TestCase):
         self.assertEqual([rule.path for rule in rules], [".assay-review.md"])
         self.assertTrue(report["tree_capped"])
 
+    def test_an_empty_rule_file_is_reported_and_a_timeout_is_not_a_missing_base(self):
+        self.write("src/.assay-review.md", " \n\t\n")
+        base = self.commit()
+        rules, report = review_rules.load(self.root, self.root, base, {"src/app.py"})
+        self.assertEqual(rules, [])
+        self.assertEqual(report["omitted"], [{"path": "src/.assay-review.md", "reason": "empty"}])
+        with patch.object(review_rules, "READ_SECONDS", 0):
+            rules, report = review_rules.load(self.root, self.root, base, {"src/app.py"})
+        self.assertEqual((rules, report["state"]), ([], "timed-out"))
+
     def test_missing_base_never_reads_checkout_or_resolves_a_branch(self):
         self.write(".assay-review.md", "untrusted")
         self.commit()

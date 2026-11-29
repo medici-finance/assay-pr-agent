@@ -97,6 +97,8 @@ def load(root, checkout, base, paths):
             report["tree_capped"] |= clipped
             break
     else:
+        if time.monotonic() >= deadline:
+            report["state"] = "timed-out"
         return [], report
 
     found, total = [], 0
@@ -129,6 +131,8 @@ def load(root, checkout, base, paths):
             if text.strip():
                 found.append(Rule(path, text))
                 total += len(data)
+            else:
+                report["omitted"].append({"path": path, "reason": "empty"})
     report["files"] = [rule.path for rule in found]
     report["unread_matching_rules"] = len(entries) - searched
     return found, report
