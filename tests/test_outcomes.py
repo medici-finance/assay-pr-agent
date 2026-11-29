@@ -305,6 +305,39 @@ class OutcomeTests(unittest.TestCase):
         summary = self.record("b" * 40, [finding("a.py", 1, end=7), finding("a.py", 6)], shown)
         self.assertEqual((summary["unaddressed"], summary["repeated"], summary["open"]), (0, 2, 2))
 
+    def test_an_overlapping_old_citation_cannot_claim_an_exact_repeat_or_its_retry(self):
+        shown = anchors({"a.py": ["before()", "prepare()", "send(secret_a)", "ping()",
+                                   "send(secret_b)", "after()"]})
+        precise = finding("a.py", 3)
+        self.record("a" * 40, [precise, finding("a.py", 2, end=5)], shown)
+        for _ in range(2):
+            summary = self.record("b" * 40, [precise], shown)
+            self.assertEqual((summary["unaddressed"], summary["repeated"], summary["open"]), (1, 1, 1))
+        with sqlite3.connect(self.tmp / outcomes.NAME) as db:
+            self.assertEqual(db.execute("SELECT start FROM findings WHERE status='repeated'").fetchall(), [(3,)])
+
+    def test_a_narrowed_repeat_can_match_a_unique_sequence_of_common_lines(self):
+        old_lines = ["before()", "setup(a)", "read()", "send()", "read()", "filter()", "send()", "after()"]
+        new_lines = old_lines.copy()
+        new_lines[1] = "setup(b)"
+        self.record("a" * 40, [finding("a.py", 2, end=7)], anchors({"a.py": old_lines}))
+        summary = self.record("b" * 40, [finding("a.py", 3, end=4)], anchors({"a.py": new_lines}))
+        self.assertEqual((summary["fixed"], summary["repeated"]), (0, 1))
+
+    def test_a_narrowed_quote_with_an_edited_blank_line_is_not_unchanged_source(self):
+        old_lines = ["before()", "setup(a)", 'text = """first', "", 'last"""', "send(text)", "after()"]
+        new_lines = ["before()", "setup(b)", 'text = """first', 'last"""', "send(text)", "after()"]
+        self.record("a" * 40, [finding("a.py", 2, end=6)], anchors({"a.py": old_lines}))
+        summary = self.record("b" * 40, [finding("a.py", 3, end=4)], anchors({"a.py": new_lines}))
+        self.assertEqual((summary["fixed"], summary["repeated"]), (1, 0))
+
+    def test_a_replacement_shorter_than_the_original_quote_needs_shared_source(self):
+        old_lines = ["before()", "log(secret_a)", "cleanup()", "finish()", "after()"]
+        new_lines = ["before()", "log(secret_b)", "after()"]
+        self.record("a" * 40, [finding("a.py", 2, end=4)], anchors({"a.py": old_lines}))
+        summary = self.record("b" * 40, [finding("a.py", 1, end=2)], anchors({"a.py": new_lines}))
+        self.assertEqual((summary["fixed"], summary["repeated"]), (1, 0))
+
     def test_same_head_repeat_supersedes_a_gone_classification(self):
         issue = finding("a.py", 2)
         first = anchors({"a.py": ["before()", "suspect()", "after()"]})

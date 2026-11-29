@@ -7,7 +7,6 @@ base) is `gone`, and does not count as fixed.
 """
 import hashlib
 import json
-from collections import Counter
 from contextlib import closing, contextmanager
 import fcntl
 import os
@@ -128,6 +127,14 @@ def disposition(prior, anchors, start):
     return "gone"
 
 
+def contains_unique_excerpt(lines, excerpt):
+    """Find a unique consecutive sequence of complete source lines, including overlaps."""
+    text = "\n" + "\n".join(lines) + "\n"
+    quote = "\n" + "\n".join(excerpt) + "\n"
+    index = text.find(quote)
+    return index >= 0 and text.find(quote, index + 1) < 0
+
+
 def matches_bracketed_location(finding, prior, anchors):
     """Use the source between both old neighbors to compare different citation ranges."""
     shown = shown_lines(anchors, exact=prior.get("exact", False))
@@ -151,23 +158,22 @@ def matches_bracketed_location(finding, prior, anchors):
         index = matches[0]
         old_first, old_last = region[index][0], region[index + len(quoted) - 1][0]
         return (first <= old_first <= old_last <= last) or (old_first <= first <= last <= old_last)
-    if shown[low - 1][0] <= first <= inside_first <= inside_last <= last <= shown[high][0]:
+    covers_region = shown[low - 1][0] <= first <= inside_first <= inside_last <= last <= shown[high][0]
+    if covers_region and len(region) >= len(quoted):
         return True
     if not inside_first <= first <= last <= inside_last:
         return False
-    # A narrower citation must itself match part of the old quote, even if other lines shifted.
-    # A unique line in both ranges lets us locate that part without guessing among identical lines.
-    narrowed = [line for number, line in region if first <= number <= last]
-    before, after = Counter(quoted), Counter(line for _, line in region)
-    for offset, line in enumerate(narrowed):
-        if before[line] == after[line] == 1:
-            start = quoted.index(line) - offset
-            return start >= 0 and quoted[start:start + len(narrowed)] == narrowed
-    return False
+    # Compare the entire excerpt, including whitespace between its nonblank lines.
+    narrowed = [(number, line) for number, line in region if first <= number <= last]
+    if "source" in prior:
+        excerpt = source_lines(narrowed, anchors)
+        return (contains_unique_excerpt(prior["source"], excerpt)
+                and contains_unique_excerpt(source_lines(region, anchors), excerpt))
+    excerpt = [line for _, line in narrowed]
+    return contains_unique_excerpt(quoted, excerpt) and contains_unique_excerpt([line for _, line in region], excerpt)
 
 
-def repeated_at(path, start, old, prior, evidence, anchors):
-    range_match = None
+def repeated_at(path, start, old, prior, evidence, anchors, *, exact_only):
     for index, (finding, key, current) in enumerate(evidence):
         if finding["path"] != path or key != old:
             continue
@@ -186,9 +192,27 @@ def repeated_at(path, start, old, prior, evidence, anchors):
         same_line = not any(old_context) and not prior["duplicates"] and not current["duplicates"] and finding["line"] == start
         if bracketed or (prior["lines"] == lines and not current["duplicates"] and (anchored or same_line)):
             return index
-        if range_match is None and lines and matches_bracketed_location(finding, prior, anchors):
-            range_match = index
-    return range_match
+        if not exact_only and lines and matches_bracketed_location(finding, prior, anchors):
+            return index
+    return None
+
+
+def match_repeats(earlier, evidence, anchors, changed_paths):
+    """Reserve directly matched findings before using evidence from a changed citation range."""
+    unmatched = evidence.copy()
+    matched = set()
+    for exact_only in (True, False):
+        for index, (_, path, start, old, prior, _, _) in enumerate(earlier):
+            if index in matched or not anchors.get(path) or (changed_paths is not None and path not in changed_paths):
+                continue
+            quoted = prior if isinstance(prior, list) else prior["lines"]
+            if not quoted:
+                continue
+            match = repeated_at(path, start, old, prior, unmatched, anchors[path], exact_only=exact_only)
+            if match is not None:
+                unmatched.pop(match)
+                matched.add(index)
+    return matched
 
 
 @contextmanager
@@ -223,22 +247,25 @@ def prepare(state, address, head, findings, anchors, changed_paths=None, complet
     number = int(number)
     with ledger(state, persist=False) as db:
         evidence = [(f, digest(f), cited(f, anchors)) for f in findings]
-        unmatched = evidence.copy()
         earlier = db.execute("""SELECT head, path, start, digest, cited, status, later_head FROM findings
                              WHERE project=? AND number=? AND head<>?
-                             AND (status IN (?,?) OR (status IN ('fixed', 'gone') AND later_head=?)) ORDER BY rowid DESC""",
+                             AND (status IN (?,?) OR (status IN ('fixed', 'gone', 'repeated') AND later_head=?))
+                             ORDER BY (status='repeated') DESC, rowid DESC""",
                              (project, number, head, *OPEN, head)).fetchall()
+        # Same-head repeats still consume their matching evidence, so a retry cannot reuse it.
+        earlier = [(previous, path, start, old, json.loads(raw), status, later)
+                   for previous, path, start, old, raw, status, later in earlier]
+        matched = match_repeats(earlier, evidence, anchors, changed_paths)
         updates = []
-        for previous, path, start, old, raw, status_before, later_before in earlier:
+        for index, (previous, path, start, old, prior, status_before, later_before) in enumerate(earlier):
+            if status_before == "repeated":
+                continue
             reverted = changed_paths is not None and path not in changed_paths
             # A present but unshown file might have been deselected or skipped for the budget.
             if not reverted and not anchors.get(path):
                 continue
-            prior = json.loads(raw)
             cited_lines = prior if isinstance(prior, list) else prior["lines"]
-            repeated = repeated_at(path, start, old, prior, unmatched, anchors.get(path, {})) if cited_lines else None
-            if repeated is not None and not reverted:
-                unmatched.pop(repeated)
+            if index in matched:
                 status = "repeated"
             elif status_before not in OPEN or (not reverted and complete_paths is not None and path not in complete_paths):
                 continue
