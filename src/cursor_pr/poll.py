@@ -419,6 +419,9 @@ def shepherd_reviews(queue, projects, state, pending):
         except Exception:
             log.exception("Shepherd review failed for %s #%d", key, number)
         queue.reviewed(job, head, result)
+        # At most one private inference per cycle. A candidate whose fresh read failed, or whose
+        # reservation was refused, did not take the slot, so a later candidate may.
+        return
 
 
 def supervised(argv, **options):
@@ -542,7 +545,7 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
             # runs this cycle. Other projects keep their command intake and their reviews.
             seen = {change for change in seen if change[0] != project.key}
             pending = [row for row in pending if row[0] != project.key]
-    pending = [row for row in pending if (row[0], row[1]) in seen][:1]
+    pending = [row for row in pending if (row[0], row[1]) in seen]
     if idle is not None:
         log.info("Read the comments of %d open changes; %d quiet ones are due in a later cycle", *polled)
     if ack is not None:

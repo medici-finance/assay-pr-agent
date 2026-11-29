@@ -479,3 +479,29 @@ class ShepherdIntakeTests(unittest.TestCase):
                        self.note(93, "/shepherd", createdAt=listed, updatedAt=listed)])
         self.assertEqual(self.queue.active(), [(self.project.key, 7, 93)])
         self.assertEqual(self.queue.usage((self.project.key, 7, 93)), (0, 0))
+
+    def test_github_command_in_the_activation_second_is_adopted(self):
+        with sqlite3.connect(self.queue.path) as db:
+            db.execute("UPDATE activations SET since=? WHERE project=?",
+                       ("2026-11-28T12:00:00.300000+00:00", self.project.key))
+        self.jobs.shepherd = self.queue
+        listed = "2026-11-28T12:00:00+00:00"  # GitHub comment times are whole seconds.
+        self.poll([self.note(91, "/shepherd", createdAt=listed, updatedAt=listed)])
+        self.assertEqual(self.queue.active(), [self.job])
+        earlier = "2026-11-28T11:59:59+00:00"
+        self.poll([self.note(92, "/shepherd stop", createdAt=earlier, updatedAt=earlier)])
+        self.assertEqual(self.queue.active(), [self.job])
+
+    def test_failed_fresh_read_of_the_oldest_review_lets_a_later_one_run(self):
+        self.queue_two_reviews()
+        threads = {7: [self.note(91, "/shepherd")],
+                   8: [self.note(95, "/shepherd", url=f"{self.project.change_url(8)}#issuecomment-95")]}
+        reads = [(threads, True), RuntimeError("forge down"), ({8: threads[8]}, True)]
+        with patch("cursor_pr.discovery.open_changes", return_value=([7, 8], True)), \
+             patch("cursor_pr.discovery.comment_threads", side_effect=reads), \
+             patch("cursor_pr.poll.run_review", return_value=dict(head="c"*40, state="reviewed", findings=[])) as run, \
+             self.assertLogs("cursor_pr.poll", level="ERROR"):
+            cycle({self.project.key: self.project}, self.path, self.jobs, {self.project.key: self.now-timedelta(days=1)})
+        run.assert_called_once()
+        self.assertEqual(run.call_args.kwargs["private_head"], "c" * 40)
+        self.assertIsNone(self.queue.review_result(self.job, self.head))

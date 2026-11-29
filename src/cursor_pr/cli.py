@@ -792,7 +792,8 @@ def help_answer(args):
     no file, scanner, history, budget or provider takes part, and nothing of the change is reported."""
     if (not args.change or not args.post or args.visual or args.explain_dropped or args.tier != "regular" or args.max_findings is not None
             or args.sarif or args.estimate or args.path or args.head or args.go_report or args.go_analysis_producer
-            or args.qualgen_store or args.max_input_tokens is not None or getattr(args, "forge_status", False)):
+            or args.qualgen_store or args.max_input_tokens is not None or getattr(args, "forge_status", False)
+            or getattr(args, "expected_head", None) is not None):
         raise ReviewError("--help-comment answers a forge change with fixed text: it takes --change with --post "
                           "and no review option")
     if bool(args.queue) != bool(args.request):

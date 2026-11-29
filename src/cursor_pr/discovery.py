@@ -181,11 +181,12 @@ SHEPHERD_COMMANDS = {"/shepherd", "/shepherd stop"}
 
 
 def shepherd_commands(queue, project, number, notes, since, complete):
-    # GitLab's conversation list gives whole seconds, while activation is stored to the microsecond.
-    # Screen the list at its own precision, so a command in the activation's second is not lost,
-    # then hold the single-note lookup, which has GitLab's full timestamp, to the exact activation.
-    # That full timestamp is also what the restart cutoff compares, against the exact end of a run.
-    listed = since.replace(microsecond=0) if project.provider == "gitlab" else since
+    # Both forges' conversation lists give whole seconds, while activation is stored to the microsecond.
+    # Screen the list at its own precision, so a command in the activation's second is not lost.
+    # On GitHub that second counts as after activation, as it has no finer time. On GitLab the
+    # single-note lookup, which has GitLab's full timestamp, is then held to the exact activation,
+    # and that full timestamp is also what the restart cutoff compares with the exact end of a run.
+    listed = since.replace(microsecond=0)
     candidates = [note for note in notes if is_request(project, number, note, listed, SHEPHERD_COMMANDS)]
     if not candidates:
         return False, complete
