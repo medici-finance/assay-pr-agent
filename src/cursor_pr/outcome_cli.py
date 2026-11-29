@@ -28,11 +28,17 @@ def change_url(value):
     return value
 
 
+def usable_name(name):
+    return bool(name.strip()) and len(name) <= 200 and name.isprintable()
+
+
 def operator():
     try:
-        return getpass.getuser()
+        name = getpass.getuser()
     except (OSError, KeyError):  # No login name and no account entry, as in some containers.
-        return f"uid {os.getuid()}"
+        name = ""
+    # The login name comes from the environment, so it is held to the same rule as --by.
+    return name if usable_name(name) else f"uid {os.getuid()}"
 
 
 def main(argv=None):
@@ -47,7 +53,7 @@ def main(argv=None):
     if args.disposition:
         if args.finding is None or not re.fullmatch(r"[0-9a-f]{24}", args.finding) or not valid_sha(args.head):
             parser.error("--disposition requires a finding ID and its recorded --head SHA")
-        if args.by is not None and (not args.by.strip() or len(args.by) > 200 or not args.by.isprintable()):
+        if args.by is not None and not usable_name(args.by):
             parser.error("--by takes a printable name of at most 200 characters")
     elif args.head is not None or args.finding is not None or args.by is not None:
         parser.error("--finding, --head and --by are used with --disposition")
@@ -64,8 +70,9 @@ def main(argv=None):
             # A writing open sets an unsupported ledger aside. Refuse it unchanged instead, as a listing does.
             with outcomes.ledger(state, persist=False):
                 pass
-            at = datetime.fromtimestamp(time.time(), timezone.utc).isoformat()
             with outcomes.ledger(state, persist=True) as db:
+                # Taken once the write lock is held, so the recorded times follow the order rows are added in.
+                at = datetime.fromtimestamp(time.time(), timezone.utc).isoformat()
                 project = outcomes.resolve(db, project, number)
                 outcomes.record_disposition(db, project, number, args.finding, args.head, args.disposition,
                                             args.by if args.by is not None else operator(), at)

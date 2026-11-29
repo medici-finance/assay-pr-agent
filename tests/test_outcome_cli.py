@@ -277,8 +277,36 @@ class DispositionTests(unittest.TestCase):
             with self.subTest(change=change):
                 self.assertIn("canonical GitHub pull request", self.refused(change=change))
 
+    def test_the_time_of_a_disposition_is_read_once_the_ledger_is_locked(self):
+        self.post()
+        finding, = self.run_cli()["findings"]
+        events, ledger = [], outcomes.ledger
+
+        def opened(state, *, persist):
+            events.append(f"ledger persist={persist}")
+            return ledger(state, persist=persist)
+
+        def now():
+            events.append("time")
+            return 1_700_000_000.0
+
+        with patch.object(outcomes, "ledger", side_effect=opened), patch.object(outcome_cli.time, "time", side_effect=now):
+            self.mark(finding, "fixed")
+        self.assertEqual(events, ["ledger persist=False", "ledger persist=True", "time"])
+
+    def test_an_unusable_account_name_falls_back_to_the_uid(self):
+        self.post()
+        finding, = self.run_cli()["findings"]
+        for name in ("", "a\nb", "x" * 201):
+            with self.subTest(name=name), patch.object(outcome_cli.getpass, "getuser", return_value=name):
+                self.mark(finding, "fixed")
+                listed, = self.run_cli()["findings"]
+                self.assertEqual(listed["recorded_by"], f"uid {os.getuid()}")
+
     def test_canonical_addresses(self):
-        for raw, expected in (("HTTPS://GitLab.Example:443/Team/Sub/App/-/merge_requests/",
+        for raw, expected in (("https://[FD00::1]:443/Team/App/-/merge_requests", "https://[fd00::1]/team/app/-/merge_requests"),
+                              ("https://[fd00::1]:8443/team/app/-/merge_requests",
+                               "https://[fd00::1]:8443/team/app/-/merge_requests"),("HTTPS://GitLab.Example:443/Team/Sub/App/-/merge_requests/",
                                "https://gitlab.example/team/sub/app/-/merge_requests"),
                               ("https://gitlab.example:8443/team/app/-/merge_requests",
                                "https://gitlab.example:8443/team/app/-/merge_requests"),

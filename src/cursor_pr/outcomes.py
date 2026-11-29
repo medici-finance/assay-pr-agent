@@ -35,7 +35,8 @@ def canonical(address):
     if not url.scheme or not url.hostname or url.username or url.password or url.query or url.fragment:
         return address
     scheme = url.scheme.lower()
-    netloc = url.hostname if port in (None, DEFAULT_PORTS.get(scheme)) else f"{url.hostname}:{port}"
+    host = f"[{url.hostname}]" if ":" in url.hostname else url.hostname  # An IPv6 literal keeps its brackets.
+    netloc = host if port in (None, DEFAULT_PORTS.get(scheme)) else f"{host}:{port}"
     return f"{scheme}://{netloc}{url.path.rstrip('/').lower()}"
 
 
