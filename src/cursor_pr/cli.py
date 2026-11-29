@@ -505,7 +505,7 @@ def tracked_summary(tracked):
             f"{tracked['repeated']} raised again. {tracked['open']} awaiting a later review."]
 
 
-def publish(address, head, report, *, project=None, state=None, outcome_snapshot=None):
+def publish(address, head, report, *, project=None, state=None):
     _, number = address.rsplit("#", 1)
     state = state if state is not None else state_dir()
     if "help" in report:
@@ -651,11 +651,11 @@ def publish(address, head, report, *, project=None, state=None, outcome_snapshot
 
     tracked = report.get("outcomes")
     text, options = render_publication(lambda lines: format_comment(lines, tracked), report, FORGE_COMMENT_BYTES)
-    if outcome_snapshot is not None and outcome_snapshot != tracked:
-        # Keep the prepared comment's identity even if later publications have changed its counts.
-        original, options = render_publication(lambda lines: format_comment(lines, outcome_snapshot),
-                                               report, FORGE_COMMENT_BYTES)
-        options.setdefault("dedupe_body", original)
+    if tracked_summary(tracked):
+        # The same review keeps its identity on a queued retry or when the model answer is reused.
+        # Finding rows may fit differently with a running total, so fit the identity without it.
+        stable, options = render_publication(lambda lines: format_comment(lines, None), report, FORGE_COMMENT_BYTES)
+        options.setdefault("dedupe_body", stable)
     if size_of(text) > FORGE_COMMENT_BYTES:
         raise ReviewError("Review exceeded the forge comment limit")
     post_comment(project, int(number), head, text, state, **options)
@@ -1182,7 +1182,6 @@ def visual_review(args, change, files, all_files, checks, static, qualgen, drift
 def run_request(args):
     args.outcome_evidence = None
     report, code = execute(args)
-    outcome_snapshot = report.get("outcomes", {}) if "_outcome_plan" in report else None
     with ExitStack() as resources:
         if args.post and (args.outcome_evidence or "_outcome_plan" in report):
             try:
@@ -1195,10 +1194,10 @@ def run_request(args):
             except (OSError, ValueError, KeyError, sqlite3.Error):
                 report.pop("_outcome_plan", None)  # A lock or ledger failure must not prevent publication.
                 report.pop("outcomes", None)
-        return finish_request(args, report, code, outcome_snapshot=outcome_snapshot)
+        return finish_request(args, report, code)
 
 
-def finish_request(args, report, code, *, outcome_snapshot=None):
+def finish_request(args, report, code):
     if args.explain_dropped:
         report["explain_dropped"] = True
         if args.request:
@@ -1224,7 +1223,7 @@ def finish_request(args, report, code, *, outcome_snapshot=None):
     if args.post:
         try:
             publish(args.change, report["head"], report, project=getattr(args, "forge_project", None),
-                    state=getattr(args, "forge_state", None), outcome_snapshot=outcome_snapshot)
+                    state=getattr(args, "forge_state", None))
         except (ReviewError, OSError, ValueError, subprocess.TimeoutExpired) as err:
             report.pop("outcomes", None)
             return dict(report, publication="failed", publication_error=str(err) or type(err).__name__), 2
