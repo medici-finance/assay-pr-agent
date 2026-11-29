@@ -254,8 +254,7 @@ print(json.dumps(dict(type='result',subtype='success',is_error=False,
                     with closing(sqlite3.connect(jobs.path)) as db:
                         self.assertEqual(db.execute("SELECT status, attempts, head FROM requests WHERE project=?",
                                                     (project.key,)).fetchall(), [("reviewed", 1, "a"*40)])
-                    jobs.set_tier(project.key, 3, 82, "dropped-regular")
-                    jobs.enqueue(project.key, 3, 82)
+                    jobs.enqueue(project.key, 3, 82, tier="dropped-regular")
                     request = jobs.next()
                     self.assertEqual(request, (project.key, 3, 82))
                     self.assertEqual(run_review(project, 3, self.state, jobs.tier(request), comment=82), "reviewed")
