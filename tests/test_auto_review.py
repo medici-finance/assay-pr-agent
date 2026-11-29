@@ -206,6 +206,28 @@ class AutomaticReviewTests(unittest.TestCase):
         self.assertEqual([file.path for file in result.files], ["change.py"])
         self.assertIn("+source = 1", result.files[0].patch)
 
+    def test_file_directory_transition_keeps_descendant_hunks_on_their_own_path(self):
+        self.history()
+        path = self.state / "config[old]"
+        path.write_text("before = 1\n")
+        self.git("add", "--", path.name)
+        self.git("commit", "-qm", "file")
+        base = self.git("rev-parse", "HEAD")
+        path.unlink()
+        path.mkdir()
+        child = path / "option.py"
+        child.write_text("after = 1\n")
+        self.git("add", "-A", "--", path.name)
+        self.git("commit", "-qm", "directory")
+        context = self.detail(headSha=self.git("rev-parse", "HEAD"))
+        change = automatic_git_change(self.state, self.state, context, base)
+        self.assertEqual([(file.path, file.status) for file in change.files],
+                         [(path.name, "D"), (f"{path.name}/{child.name}", "A")])
+        before, after = change.files
+        self.assertIn("-before = 1", before.patch)
+        self.assertNotIn("after = 1", before.patch)
+        self.assertIn("+after = 1", after.patch)
+
     def test_gigantic_source_blobs_are_rejected_before_diffing_them(self):
         base, _, _ = self.history()
         (self.state / "oversize.py").write_text("a" * 1024)

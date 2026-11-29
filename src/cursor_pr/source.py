@@ -435,7 +435,7 @@ def classify_absent(root, head, files, *, base_root, base, supplied_base=False):
             else f for f in files]
 
 
-def read_local_patches(read_git, base, head, *, inspect_blob=None):
+def read_local_patches(read_git, base, head, *, inspect_blob=None, pathspecs=None):
     from pr_agent.algo.git_patch_processing import to_hunk_only_patch
     flags = ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color"]
     names = read_git(*flags, "--name-status", "-z", base, head, "--").decode().split("\0")
@@ -448,7 +448,8 @@ def read_local_patches(read_git, base, head, *, inspect_blob=None):
                 inspect_blob(head, path)
     files = []
     for status, path in changes:
-        raw = read_git(*flags, "--unified=3", base, head, "--", path)
+        paths = pathspecs(path) if pathspecs is not None else (path,)
+        raw = read_git(*flags, "--unified=3", base, head, "--", *paths)
         known_no_text = False
         try:
             patch = to_hunk_only_patch(raw.decode("utf8"))
@@ -469,6 +470,13 @@ def local_change(root, base, head):
                   patch_base=base)
 
 
+def exact_file_pathspecs(path):
+    # Even a literal pathspec includes descendants when a file becomes a directory on one side.
+    # Keep the included name literal and quote glob metacharacters in the exclusion.
+    escaped = re.sub(r"([\\?*\[\]])", r"\\\1", path)
+    return f":(top,literal){path}", f":(top,exclude,glob){escaped}/**"
+
+
 def automatic_git_change(root, checkout, context, target):
     # A mutable change-files endpoint can return an inventory for a brief same-head retarget.
     # Read the patch by object IDs from the confirmed target and source instead.
@@ -482,14 +490,15 @@ def automatic_git_change(root, checkout, context, target):
 
     remaining_bytes = AUTOMATIC_GIT_TOTAL_BYTES
 
-    def read_git(*args):
+    def read_git(*args, literal=False):
         nonlocal remaining_bytes
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise ReviewError("Automatic review patch read exceeded its time limit")
         limit = min(AUTOMATIC_GIT_READ_BYTES, remaining_bytes)
+        options = ["--literal-pathspecs"] if literal else []
         output = command_prefix(
-            ["git", "--literal-pathspecs", "-C", str(checkout), "--no-replace-objects", *args],
+            ["git", *options, "-C", str(checkout), "--no-replace-objects", *args],
             limit + 1, env=child_env(env), timeout=remaining)
         if output is None:
             raise ReviewError("Automatic review patch read failed")
@@ -500,7 +509,7 @@ def automatic_git_change(root, checkout, context, target):
 
     def inspect_blob(revision, path):
         # Git can allocate the original and new blobs before emitting any patch bytes.
-        entry = read_git("ls-tree", "-l", "-z", "--full-tree", revision, "--", path)
+        entry = read_git("ls-tree", "-l", "-z", "--full-tree", revision, "--", path, literal=True)
         fields = entry.partition(b"\t")[0].split()
         if len(fields) == 4 and fields[1] == b"blob" and int(fields[3]) > AUTOMATIC_GIT_READ_BYTES:
             raise ReviewError("Automatic review source blob exceeded its byte limit")
@@ -514,7 +523,7 @@ def automatic_git_change(root, checkout, context, target):
     if len(bases) != 1 or not valid_sha(bases[0]):
         raise ReviewError("Automatic review could not establish a unique source/target merge base")
     base = bases[0]
-    files = read_local_patches(read_git, base, head, inspect_blob=inspect_blob)
+    files = read_local_patches(read_git, base, head, inspect_blob=inspect_blob, pathspecs=exact_file_pathspecs)
     return Change(head, files, context["url"], base=target, base_ref=context["baseRef"], patch_base=base,
                   title=bounded_text(context.get("title"), TITLE_LIMIT),
                   description=bounded_text(context.get("body"), DESCRIPTION_LIMIT),
