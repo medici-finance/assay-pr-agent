@@ -220,11 +220,44 @@ class ManualInstallTests(TestCase):
         submitted = [item["kind"] for call in apply.call_args_list for item in call.args[0].get("items", [])]
         self.assertNotIn("ScaledObject", submitted)
 
-    def test_probe_requires_one_reviewer_workload_before_writing(self):
-        objects = [doc for doc in self.rendered_objects() if doc["metadata"]["name"] != "pr-agent-reviewer"]
-        with patch.object(installer.subprocess, "run") as kubectl, self.assertRaisesRegex(ValueError, "reviewer"):
-            installer.reconcile(yaml.safe_dump_all(objects))
-        kubectl.assert_not_called()
+    def test_probe_requires_one_reviewer_deployment_before_writing(self):
+        missing = [doc for doc in self.rendered_objects() if doc["metadata"]["name"] != "pr-agent-reviewer"]
+        replicaset = self.rendered_objects()
+        for doc in replicaset:
+            if (doc["kind"], doc["metadata"]["name"]) == ("Deployment", "pr-agent-reviewer"):
+                doc["kind"] = "ReplicaSet"
+        for objects in (missing, replicaset):
+            with self.subTest(), patch.object(installer.subprocess, "run") as kubectl, \
+                    self.assertRaisesRegex(ValueError, "reviewer"):
+                installer.reconcile(yaml.safe_dump_all(objects))
+            kubectl.assert_not_called()
+
+    def test_probe_keeps_the_reviewer_dns_and_runtime_and_opts_out_of_mesh_sidecars(self):
+        reviewer = next(doc for doc in self.rendered_objects()
+                        if (doc["kind"], doc["metadata"]["name"]) == ("Deployment", "pr-agent-reviewer"))
+        template = reviewer["spec"]["template"]
+        template["metadata"]["labels"]["sidecar.istio.io/inject"] = "true"
+        template["spec"].update({"dnsPolicy": "None", "dnsConfig": {"nameservers": ["169.254.20.10"]},
+                                 "runtimeClassName": "gvisor"})
+        pod = installer.probe_pod(reviewer)
+        for field in ("dnsPolicy", "dnsConfig", "runtimeClassName"):
+            self.assertEqual(pod["spec"][field], template["spec"][field])
+        self.assertEqual(pod["metadata"]["labels"]["sidecar.istio.io/inject"], "false")
+        self.assertEqual(pod["metadata"]["annotations"]["sidecar.istio.io/inject"], "false")
+
+    def test_transient_status_errors_are_retried(self):
+        cluster = self.cluster()
+        fake, failures = cluster["kubectl"], [1]
+
+        def kubectl(args, **kwargs):
+            if args[1] == "get" and args[2] == "pod" and failures:
+                failures.pop()
+                return CompletedProcess(args, 1, stdout="", stderr="etcdserver: request timed out")
+            return fake(args, **kwargs)
+
+        cluster["kubectl"] = kubectl
+        self.install(cluster, self.rendered_objects())
+        self.assertEqual(cluster["events"][-1][0], "workloads")
 
     def test_failed_policy_apply_never_submits_workloads(self):
         objects = self.rendered_objects()

@@ -121,7 +121,7 @@ def probe_pod(reviewer, timeout=PROBE_TIMEOUT):
     container = next((c for c in spec["containers"] if c.get("name") == "reviewer"), spec["containers"][0])
     pod_spec = {key: copy.deepcopy(spec[key]) for key in (
         "serviceAccountName", "securityContext", "imagePullSecrets", "nodeSelector", "tolerations",
-        "affinity", "priorityClassName") if key in spec}
+        "affinity", "priorityClassName", "runtimeClassName", "dnsPolicy", "dnsConfig") if key in spec}
     # The probe carries the reviewer's labels, so a one-per-node anti-affinity rule would keep it
     # off the running reviewer's node, and possibly off every node.
     pod_spec.get("affinity", {}).pop("podAntiAffinity", None)
@@ -136,9 +136,14 @@ def probe_pod(reviewer, timeout=PROBE_TIMEOUT):
     pod_spec.update({"automountServiceAccountToken": False, "enableServiceLinks": False,
                      "restartPolicy": "Never", "activeDeadlineSeconds": math.ceil(timeout) + 30,
                      "terminationGracePeriodSeconds": 0, "containers": [probe]})
+    labels = copy.deepcopy(template.get("metadata", {}).get("labels", {}))
+    # An injected mesh sidecar would intercept the connection and keep the pod from finishing.
+    if "sidecar.istio.io/inject" in labels:
+        labels["sidecar.istio.io/inject"] = "false"
     return {"apiVersion": "v1", "kind": "Pod",
             "metadata": {"name": f"{PROBE}-{secrets.token_hex(4)}", "namespace": reviewer["metadata"]["namespace"],
-                         "labels": copy.deepcopy(template.get("metadata", {}).get("labels", {}))},
+                         "labels": labels,
+                         "annotations": {"sidecar.istio.io/inject": "false", "linkerd.io/inject": "disabled"}},
             "spec": pod_spec}
 
 
@@ -158,8 +163,14 @@ def probe(reviewer, timeout=PROBE_TIMEOUT):
         deadline = time.monotonic() + timeout
         state = "not yet scheduled"
         while time.monotonic() < deadline:
-            status = json.loads(kubectl("get", "pod", name, "-n", namespace, "-o", "json",
-                                        stdout=subprocess.PIPE, check=True).stdout).get("status", {})
+            found = kubectl("get", "pod", name, "-n", namespace, "-o", "json",
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            if found.returncode:
+                # A transient API error is retried; a pod that is gone is reported at the deadline.
+                state = found.stderr.strip() or "could not read the probe pod"
+                time.sleep(2)
+                continue
+            status = json.loads(found.stdout).get("status", {})
             phase = status.get("phase", "Pending")
             if phase == "Succeeded":
                 return
@@ -208,10 +219,14 @@ def reconcile(stream, timeout=PROBE_TIMEOUT):
             resources.append(doc)
     if len(seeds) != 1 or not seeds[0]["metadata"].get("namespace"):
         raise ValueError("Expected one namespaced pr-agent-shepherd-settings ConfigMap")
+    # The probe pod carries the reviewer's labels. Deployment and Rollout selectors include a
+    # pod-template hash, so their controllers never adopt it; a bare ReplicaSet would.
     reviewers = [doc for doc in workloads if doc["metadata"].get("name") == REVIEWER
+                 and (group(doc), doc["kind"]) in (("apps", "Deployment"), ("argoproj.io", "Rollout"))
                  and doc["metadata"].get("namespace") and doc.get("spec", {}).get("template")]
     if workloads and len(reviewers) != 1:
-        raise ValueError("Expected one namespaced pr-agent-reviewer workload with a pod template for the isolation probe")
+        raise ValueError("Expected one namespaced pr-agent-reviewer Deployment or Rollout with a pod template"
+                         " for the isolation probe")
     for namespace in namespaces:
         apply(namespace)
     ensure_seed(seeds[0])

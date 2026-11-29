@@ -183,9 +183,11 @@ does not start workloads until it has seen the policies take effect:
    with `replicas: 0`. It does not touch workloads that already exist.
 2. It starts a one-shot pod, `pr-agent-isolation-probe-<random>`, in the
    same namespace. The pod has the reviewer's labels, ServiceAccount, image,
-   node placement and security settings, so the same policies select it. The
+   node placement, DNS settings, runtime class and security settings, so the
+   same policies select it. It opts out of Istio and Linkerd sidecars. The
    reviewer's pod anti-affinity is left out, so the probe can share a node
-   with a running reviewer. It has no Secrets,
+   with a running reviewer. The reviewer must be a Deployment or an Argo
+   `Rollout`, whose controllers never adopt a pod that has no template hash. It has no Secrets,
    volumes or Kubernetes API token. The pod checks that it can resolve
    `kubernetes.default.svc` through the cluster DNS, which the policy allows.
    It then checks that a TCP connection to the API server address in
@@ -212,6 +214,15 @@ DNS lookup usually means the DNS rule does not match your resolver. Correct
 the cause and run the helper again. It runs the probe on every reconciliation,
 on one node, so it shows that policies are enforced for that pod; it cannot
 show it for every node.
+
+Only the built-in workload kinds and the custom resources the helper knows
+(Argo `Rollout`, Knative `Service`, OpenKruise workloads, KEDA scalers) wait
+for the probe. Any other resource that creates pods, such as a Flux
+`HelmRelease`, is applied with the prerequisites before the probe; keep such
+resources out of this overlay. The probe container requests 10m CPU and
+32 MiB of memory with a 128 MiB memory limit. If a ResourceQuota in the
+namespace requires other limits, give the namespace a LimitRange with
+defaults, or the probe pod is rejected and the helper stops.
 
 Flux applies the profile without this probe. For a first installation
 through Flux, keep the reviewer at `replicas: 0` in the overlay until you
