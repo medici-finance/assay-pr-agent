@@ -621,9 +621,17 @@ class NoticeTests(Offline):
                 patch.object(acknowledge, "post_comment") as post, patch.object(acknowledge, "remove"):
             ack.finished(self.gh, 3, 81, "failed")
         body = post.call_args.args[3]
-        self.assertTrue(body.startswith("The review request " + self.gh.change_url(3) + "#issuecomment-81 "), body)
+        self.assertTrue(body.startswith("The request " + self.gh.change_url(3) + "#issuecomment-81 "), body)
         self.assertEqual(body.count("`/review-regular`"), 1)
         self.assertIn("Post `/review-regular` to retry it.", body)
+        # Nor a /help request, which is no review, a review request.
+        jobs.enqueue(self.gh.key, 3, 82, tier="help", acknowledge=True)
+        with patch.object(acknowledge, "run_forge", return_value=dict(headSha="a" * 40)), \
+                patch.object(acknowledge, "post_comment") as post, patch.object(acknowledge, "remove"):
+            ack.finished(self.gh, 3, 82, "failed")
+        body = post.call_args.args[3]
+        self.assertNotIn("review", body.replace(self.gh.change_url(3), ""), body)
+        self.assertIn("Post `/help` to retry it.", body)
 
     def test_failed_review_posts_one_fixed_comment_on_the_current_head_and_nothing_else(self):
         jobs = Jobs(self.state)

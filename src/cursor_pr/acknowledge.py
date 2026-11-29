@@ -19,7 +19,7 @@ MARK = {"github": ("eyes", "content"), "gitlab": ("hourglass", "name")}
 # the helper posts a given text once per head.
 # The request is not named by the command: a plain /review was frozen at its project's depth, and
 # the retry names that depth so a changed default cannot change what is retried.
-NOTICE = ("The review request {request} was not completed: the review could not be finished or "
+NOTICE = ("The request {request} was not completed: its answer could not be finished or "
           "published. Post `{command}` to retry it.\n")
 NOTE = {"github": "#issuecomment-", "gitlab": "#note_"}
 # A removal or a notice that failed is tried again after this long, then after twice as long each
