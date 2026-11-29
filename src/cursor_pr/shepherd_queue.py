@@ -33,6 +33,10 @@ class ShepherdQueue:
                     actor INTEGER NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
                     tokens INTEGER NOT NULL DEFAULT 0, finished REAL, PRIMARY KEY(project,number,comment));
                 CREATE UNIQUE INDEX IF NOT EXISTS one_active ON runs(project,number) WHERE status='active';
+                CREATE TABLE IF NOT EXISTS outcomes(project TEXT, number INTEGER, comment INTEGER, reason TEXT,
+                    PRIMARY KEY(project,number,comment));
+                CREATE TABLE IF NOT EXISTS pushes(project TEXT, number INTEGER, comment INTEGER, head TEXT,
+                    candidate TEXT, confirmed INTEGER DEFAULT 0, PRIMARY KEY(project,number,comment,head));
                 CREATE TABLE IF NOT EXISTS reviews(project TEXT, number INTEGER, comment INTEGER, head TEXT,
                     status TEXT NOT NULL, result TEXT, PRIMARY KEY(project,number,comment,head));
                 CREATE TRIGGER IF NOT EXISTS settle_reviews AFTER UPDATE OF status ON runs
@@ -97,13 +101,16 @@ class ShepherdQueue:
                              job).fetchone()
             return row[0] if row else None
 
-    def finish(self, job, status):
+    def finish(self, job, status, *, reason=None):
         if status not in ("ready", "blocked", "failed"):
             raise ValueError("Unknown shepherd outcome")
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            return bool(db.execute("""UPDATE runs SET status=?,finished=? WHERE project=? AND number=?
-                    AND comment=? AND status='active'""", (status, time.time(), *job)).rowcount)
+            changed = db.execute("""UPDATE runs SET status=?,finished=? WHERE project=? AND number=?
+                    AND comment=? AND status='active'""", (status, time.time(), *job)).rowcount
+            if changed and reason is not None:
+                db.execute("INSERT INTO outcomes VALUES(?,?,?,?)", (*job, reason))
+            return bool(changed)
 
     def usage(self, job):
         with closing(sqlite3.connect(self.path)) as db:
@@ -116,6 +123,31 @@ class ShepherdQueue:
             return bool(db.execute("""UPDATE runs SET attempts=attempts+1,tokens=tokens+?
                 WHERE project=? AND number=? AND comment=? AND status='active' AND attempts<? AND tokens<=?""",
                                    (tokens, *job, attempt_limit, token_limit - tokens)).rowcount)
+
+    def admit_push(self, job, head, candidate):
+        """Admit an in-flight push atomically with respect to stop and requester revocation."""
+        if not valid_sha(head) or not valid_sha(candidate):
+            raise ValueError("Expected exact push revisions")
+        with closing(sqlite3.connect(self.path)) as db, db:
+            return bool(db.execute("""INSERT OR IGNORE INTO pushes(project,number,comment,head,candidate)
+                       SELECT project,number,comment,?,? FROM runs
+                       WHERE project=? AND number=? AND comment=? AND status='active'""",
+                       (head, candidate, *job)).rowcount)
+
+    def admitted(self, job, candidate):
+        with closing(sqlite3.connect(self.path)) as db:
+            return db.execute("SELECT 1 FROM pushes WHERE project=? AND number=? AND comment=? AND candidate=?",
+                              (*job, candidate)).fetchone() is not None
+
+    def inactive_pushes(self, project):
+        with closing(sqlite3.connect(self.path)) as db:
+            return db.execute("""SELECT number,comment,candidate FROM pushes JOIN runs USING(project,number,comment)
+                       WHERE project=? AND status!='active' AND confirmed=0""", (project,)).fetchall()
+
+    def settle_push(self, job, candidate):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE pushes SET confirmed=1 WHERE project=? AND number=? AND comment=? AND candidate=?",
+                       (*job, candidate))
 
     def request_review(self, job, head):
         if not valid_sha(head):
