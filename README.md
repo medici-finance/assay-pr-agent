@@ -396,6 +396,8 @@ Each tier's findings cap is a setting: `REVIEW_MAX_FINDINGS` for regular, `REVIE
 
 The first prompt of a mid or max review can use up to 1.75 times the configured limit. Max planning reserves half the configured limit for verification. Verification can use all remaining tier tokens once the review prompts are sized. The first call may run for 240 seconds, the deep pass for 480 and verification for 120. Every provider reads its prompt on standard input. The JSON includes `tier`, `delivered`, `base_input_tokens`, `passes`, `context` and `verification`. The `max_input_tokens` field is the tier’s whole budget. Any allowed requester can use any tier.
 
+For a confirmed finding, the verifier can supply a short triggering condition and observable consequence. The reviewer checks the supporting quote against the cited head line before including the `verification_summary` in JSON. When the explanation fits in the posted comment, it names the finding by its displayed position and cites the head line. A new confirmed finding whose explanation is unavailable keeps its status and reports `verification_summary` as `null`.
+
 ### Retry an interrupted model session
 
 Use `--retry-interrupted` on a standalone CLI review to allow a single automatic retry at regular depth. The retry uses the same prompt and source head. The reviewer allows it after the provider CLI reaches its own time limit, and only when both attempts fit the original input-token limit. It checks the source head again before retrying. Reported CLI errors end the attempt as usual.

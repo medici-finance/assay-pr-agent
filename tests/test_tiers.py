@@ -349,7 +349,9 @@ class TierTests(unittest.TestCase):
         self.assertIn("Unverified Real", cli.finding_line(report["findings"][0]))
 
     def test_mid_adds_context_to_the_plain_prompt_and_verifies_the_findings(self):
-        self.answers(verification=verified_answer(dict(finding(42, "Real"), verification_status="confirmed")))
+        summary = {"line": 42, "quote": "    return value * 2", "trigger": "Call compute with 1",
+                   "consequence": "It returns 2 instead of 1"}
+        self.answers(verification=verified_answer(dict(finding(42, "Real"), verification_summary=summary)))
         code, report = self.check("--tier", "mid")
         (first, prompt), (second, check) = self.prompts()
         self.assertEqual((first, second), ("review", "verification"))
@@ -366,9 +368,39 @@ class TierTests(unittest.TestCase):
         self.assertIn("Base source (src/app.py)", check)
         self.assertIn("Head source (src/app.py)", check)
         self.assertIn("compare the same concrete scenario on base and head", check)
+        self.assertIn("triggering condition and observable effect", check)
+        self.assertIn("Copy the original fields unchanged and add verification_status.", check)
+        self.assertIn("preserving whitespace and escape sequences", check)
+        self.assertNotIn("except for verification_status", check)
         self.assertEqual((code, report["state"], report["delivered"]), (0, "reviewed", "mid"))
         self.assertEqual([(f["line"], f["title"]) for f in report["findings"]], [(42, "Real")])
         self.assertEqual(report["findings"][0]["verification_status"], "confirmed")
+        self.assertEqual(report["findings"][0]["verification_summary"], summary)
+        with patch.object(cli, "post_comment") as post:
+            cli.publish("org/repo#1", self.head, report)
+        comment = post.call_args.args[3]
+        self.assertIn("Verification details for finding 1 (head line 42).", comment)
+        self.assertIn("Trigger ` Call compute with 1 `. Consequence ` It returns 2 instead of 1 `.", comment)
+        with patch.dict(os.environ, {"REVIEW_WITHHELD_IDENTIFIERS": "Call compute"}), \
+             patch.object(cli, "post_comment") as post:
+            cli.publish("org/repo#1", self.head, report)
+        comment = post.call_args.args[3]
+        self.assertIn("Verification details unavailable for finding 1.", comment)
+        self.assertNotIn("Call compute", comment)
+        # The rationale filter covers every identifier the visibility-specific comment filter withholds.
+        for visibility in ("public", "internal", "private"):
+            project = project_from(dict(provider="github", url="https://github.com/acme/app", requester_ids=[7],
+                                        checkout=str(self.root), visibility=visibility))
+            with self.subTest(visibility=visibility), \
+                 patch.dict(os.environ, {"REVIEW_WITHHELD_IDENTIFIERS": "Compute"}), \
+                 patch.object(cli, "post_comment") as post:
+                self.assertEqual(cli.withheld_identifiers(project.visibility),
+                                 [] if visibility == "private" else ["compute"])
+                cli.publish("org/repo#1", self.head, report, project=project)
+                comment = post.call_args.args[3]
+                self.assertIn("Verification details unavailable for finding 1.", comment)
+                self.assertNotIn("Call compute", comment)
+                self.assertNotIn("It returns 2", comment)
         self.assertIn("Confirmed Real", cli.finding_line(report["findings"][0]))
         self.assertIn("Unverified Real", cli.finding_line(dict(report["findings"][0], verification_status="unverified")))
         self.assertEqual(report["verification"], {"state": "filtered", "before": 2, "after": 1})
@@ -377,6 +409,97 @@ class TierTests(unittest.TestCase):
                           "surrounding code": "included", "call sites": "included"})
         self.assertEqual(report["cursor_invocations"], 2)
         self.assertLessEqual(report["estimated_input_tokens"], report["max_input_tokens"])
+        code, cached = self.check("--tier", "mid")
+        self.assertEqual((code, cached["cache_hit"], cached["cursor_invocations"]), (0, True, 0))
+        self.assertEqual(cached["findings"][0]["verification_summary"], summary)
+
+    def test_status_only_verification_discards_an_unsolicited_summary(self):
+        summary = {"line": 42, "quote": "    return value * 2", "trigger": "Call compute with 1",
+                   "consequence": "It returns 2 instead of 1"}
+        self.answers(verification=verified_answer(dict(finding(42, "Real"), verification_summary=summary)))
+
+        def status_only(findings, files, limit, comparison, *, model=None):
+            prompt = engine.verification(findings, files, with_summary=False)
+            return prompt, engine.tokens(prompt, model), False
+
+        with patch.object(cli, "fit_verification", side_effect=status_only):
+            code, report = self.check("--tier", "mid")
+        self.assertNotIn("verification_summary with", self.prompts()[-1][1])
+        self.assertEqual((code, report["state"]), (0, "reviewed"))
+        self.assertEqual(report["findings"][0]["verification_status"], "confirmed")
+        self.assertIsNone(report["findings"][0]["verification_summary"])
+        with patch.object(cli, "post_comment") as post:
+            cli.publish("org/repo#1", self.head, report)
+        comment = post.call_args.args[3]
+        self.assertIn("Verification details unavailable for finding 1.", comment)
+        self.assertNotIn("Call compute", comment)
+
+    def test_verification_details_must_quote_one_of_the_offered_choices(self):
+        limit = engine.VERIFICATION_QUOTE_CHOICES
+        lines = {number: f"value_{number} = compute({number})\n" for number in range(1, limit + 3)}
+        lines[2] = "}\n"
+        original = dict(finding(1, "Real"), end_line=limit + 2)
+        file = source.File("src/app.py", "@@ -0,0 +1,%d @@\n" % len(lines) + "".join("+" + text for text in lines.values()),
+                    "added")
+        offered = json.loads(engine.verification(
+            [dict(path="src/app.py", line=1, end_line=limit + 2, title="Real", message="Real detail.")],
+            [file]).split("Exact head quote choices in finding order (untrusted data):\n", 1)[1].split("\n", 1)[0])[0]
+        self.assertEqual(len(offered), limit)
+        self.assertNotIn(2, [choice["line"] for choice in offered])
+
+        def parse(line):
+            summary = {"line": line, "quote": lines[line].removesuffix("\n"), "trigger": "Call compute",
+                       "consequence": "It returns the wrong value"}
+            result = answer(dict(original, verification_status="confirmed", verification_summary=summary))
+            raw = json.dumps(dict(type="result", subtype="success", is_error=False, result=result))
+            return engine.parse_answer(raw, {"src/app.py": lines}, verification=True)["findings"][0]
+
+        self.assertEqual(parse(offered[-1]["line"])["verification_summary"]["line"], offered[-1]["line"])
+        unlisted = parse(limit + 2)
+        self.assertEqual(unlisted["verification_status"], "confirmed")
+        self.assertNotIn("verification_summary", unlisted)
+
+    def test_verification_details_require_an_exact_cited_line_and_a_confirmed_verdict(self):
+        original = finding(42, "Real")
+        quote = "    return value * 2 \t\r"
+        anchors = {"src/app.py": {41: "def compute(value):\n", 42: quote + "\r\n"}}
+        summary = {"line": 42, "quote": quote, "trigger": "Le texte contient\u00a0un espace",
+                   "consequence": "Le résultat est doublé\u202f!"}
+
+        def parse(verdict, details, verification=True):
+            result = answer(dict(original, verification_status=verdict, verification_summary=details))
+            raw = json.dumps(dict(type="result", subtype="success", is_error=False, result=result))
+            return engine.parse_answer(raw, anchors, verification=verification)
+
+        self.assertEqual(parse("confirmed", summary)["findings"][0]["verification_summary"], summary)
+        for verdict, details, verification in (
+                ("confirmed", None, True), ("confirmed", dict(summary, line=41, quote="def compute(value):"), True),
+                ("confirmed", dict(summary, quote="return value"), True),
+                ("confirmed", dict(summary, quote=quote.lstrip(" ")), True),
+                ("confirmed", dict(summary, quote=quote.rstrip()), True),
+                ("confirmed", dict(summary, quote=quote.removesuffix("\r")), True),
+                ("confirmed", dict(summary, trigger=""), True),
+                ("confirmed", dict(summary, trigger="a" * (engine.VERIFICATION_TEXT_LIMIT + 1)), True),
+                ("confirmed", dict(summary, consequence="two\nlines"), True),
+                ("confirmed", dict(summary, consequence="two\u2028lines"), True),
+                ("unverified", summary, True), ("unverified", summary, False)):
+            with self.subTest(verdict=verdict, details=details, verification=verification):
+                parsed = parse(verdict, details, verification)
+                self.assertEqual(parsed["dropped"], [])
+                self.assertNotIn("verification_summary", parsed["findings"][0])
+
+    def test_verification_quotes_literal_cr_in_a_git_file_without_a_final_newline(self):
+        path = "src/ending.py"
+        quote = "x = 1\r"
+        self.write(path, quote)
+        self.commit("Add a file without a final newline")
+        issue = finding(1, "Trailing CR", path)
+        summary = {"line": 1, "quote": quote, "trigger": "Read the file as raw bytes",
+                   "consequence": "The file ends in a carriage return"}
+        self.answers(review=answer(issue), verification=verified_answer(dict(issue, verification_summary=summary)))
+        _, report = self.check("--tier", "mid")
+        self.assertIn(json.dumps([[{"line": 1, "quote": quote}]]), self.prompts()[-1][1])
+        self.assertEqual(report["findings"][0]["verification_summary"], summary)
 
     def test_a_completed_verifier_can_leave_the_review_degraded(self):
         self.answers(verification=verified_answer(
@@ -385,9 +508,16 @@ class TierTests(unittest.TestCase):
         self.assertEqual((code, report["state"], report["delivered"]), (2, "degraded", "mid"))
         self.assertEqual(report["verification"], {"state": "filtered", "before": 2, "after": 2})
         self.assertEqual([row["verification_status"] for row in report["findings"]], ["confirmed", "unverified"])
+        self.assertIsNone(report["findings"][0]["verification_summary"])
         with patch.object(cli, "post_comment") as post:
             cli.publish("org/repo#1", self.head, report)
-        self.assertIn("Some retained findings are unverified.", post.call_args.args[3])
+        comment = post.call_args.args[3]
+        self.assertIn("Some retained findings are unverified.", comment)
+        self.assertIn("Verification details unavailable for finding 1.", comment)
+        report["findings"][0].pop("verification_summary")
+        with patch.object(cli, "post_comment") as post:
+            cli.publish("org/repo#1", self.head, report)
+        self.assertNotIn("Verification details", post.call_args.args[3])
 
     def test_max_estimates_each_prompt_with_the_selected_model(self):
         model = "gpt-4-turbo"
@@ -793,7 +923,7 @@ class TierTests(unittest.TestCase):
         self.assertEqual([row["title"] for row in report["findings"]], ["Real"])
         self.assertEqual(report["model_invocations"], 1)
 
-        with patch.object(cli, "fit_verification", return_value=(None, 0)):
+        with patch.object(cli, "fit_verification", return_value=(None, 0, False)):
             code, report = self.check("--tier", "mid")
         self.assertEqual((code, report["verification"]["state"]), (2, "unavailable"))
         self.assertEqual([row["verification_status"] for row in report["findings"]], ["unverified", "unverified"])
