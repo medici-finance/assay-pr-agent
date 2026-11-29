@@ -16,7 +16,7 @@ import (
 
 // githubInline answers the reads PublishReviewComments makes on a GitHub pull request,
 // with the head the pull request currently has, and records each review it is sent.
-func githubInline(t *testing.T, current string, reviews *[]map[string]any) {
+func githubInline(t *testing.T, current string, reviews *[]map[string]any, existing ...string) {
 	t.Helper()
 	defaultTransport := http.DefaultTransport
 	t.Cleanup(func() { http.DefaultTransport = defaultTransport })
@@ -32,7 +32,7 @@ func githubInline(t *testing.T, current string, reviews *[]map[string]any) {
 			return reply(200, `{"number":7,"state":"open","changed_files":1,"html_url":"https://github.com/org/repo/pull/7",`+
 				`"head":{"sha":"`+current+`"},"base":{"ref":"main","sha":"`+strings.Repeat("b", 40)+`"}}`)
 		case req.Method == http.MethodGet && path == "/repos/org/repo/pulls/7/comments":
-			return reply(200, `[]`)
+			return reply(200, "["+strings.Join(existing, ",")+"]")
 		case req.Method == http.MethodPost && path == "/repos/org/repo/pulls/7/reviews":
 			var sent map[string]any
 			if err := json.NewDecoder(req.Body).Decode(&sent); err != nil {

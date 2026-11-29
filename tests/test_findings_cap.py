@@ -38,6 +38,16 @@ class FindingsCapTests(unittest.TestCase):
 
 
 class CacheKeyTests(unittest.TestCase):
+    def test_deep_cache_depends_on_the_set_of_first_pass_findings(self):
+        one = ("app.py", 1, 1, "First", "First details.")
+        two = ("app.py", 2, 2, "Second", "Second details.")
+        with tempfile.TemporaryDirectory() as tmp, patch.object(engine, "invoke", return_value={"findings": []}) as call:
+            args = ("deep prompt", None, {}, Path(tmp), "same source")
+            self.assertFalse(engine.review(*args, first_pass_keys=(one, two))[1])
+            self.assertTrue(engine.review(*args, first_pass_keys=(two, one))[1])
+            self.assertFalse(engine.review(*args, first_pass_keys=(one,))[1])
+            self.assertEqual(call.call_count, 2)
+
     def test_a_cached_answer_from_the_previous_parser_is_reviewed_again(self):
         old_answer = {"findings": [{"path": "app.py", "line": 1, "end_line": 1,
                                     "title": "Old finding", "message": "Old details."}], "cursor_usage": None}
@@ -155,7 +165,7 @@ class UpperBoundCommentTests(unittest.TestCase):
         cap = cli.MAX_FINDINGS_LIMIT
         self.assertEqual(cap, 12)
         findings = [dict(path=wide * 300 + f"/{n}.py", line=99999, end_line=99999, title=wide * 2000,
-                         message=wide * 2000) for n in range(cap)]
+                         message=wide * 2000, severity="critical") for n in range(cap)]
         for tier in cli.TIERS:
             with self.subTest(tier=tier):
                 report = {"provider": "cursor", "state": "degraded", "tier": tier, "findings": findings,
@@ -168,12 +178,15 @@ class UpperBoundCommentTests(unittest.TestCase):
                                        "whole changed files", "call sites in context", "existing tests",
                                        "earlier comments")],
                           "passes": [{"name": "review", "state": "failed"}, {"name": "deep", "state": "failed"}],
-                          "verification": {"state": "filtered", "before": 24, "after": cap}, "omitted_findings": 12}
+                          "verification": {"state": "filtered", "before": 24, "after": cap}, "omitted_findings": 12,
+                          "severity_counts": dict(critical=cap, high=0, medium=0, low=0, unknown=0)}
                 with patch.object(cli, "post_comment") as post:
                     cli.publish("org/repo#1", "a" * 40, report)
                 comment = post.call_args.args[3]
                 self.assertLessEqual(len(comment.encode("utf-8")), cli.FORGE_COMMENT_BYTES)
                 self.assertEqual(comment.count(" — "), cap)
+                self.assertEqual(comment.count("[Critical] "), cap)
+                self.assertIn("Model severity counts: 12 critical", comment)
                 report.update(explain_dropped=True, dropped=[dict(path=wide * 300, line=99999, end_line=100000,
                     reason="quoted code does not match the cited lines", diff_markers=True)] * 5)
                 with patch.object(cli, "post_comment") as post:
