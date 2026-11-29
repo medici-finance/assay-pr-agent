@@ -52,7 +52,13 @@ def comments(value):
                 and isinstance(f["message"], str) and f["message"].strip()):
             left += 1
             continue
-        rows.append([f["path"], line, "\n\n".join(fence(part, cap) for part, cap in zip((f["title"], f["message"]), CAPS))])
+        row = [f["path"], line, "\n\n".join(fence(part, cap) for part, cap in zip((f["title"], f["message"]), CAPS))]
+        # Two findings can read the same on one line, for example when only their end lines differ
+        # or their titles share the capped prefix. The library refuses a review that repeats one.
+        if row in rows:
+            left += 1
+            continue
+        rows.append(row)
     return rows, left
 
 
@@ -104,14 +110,21 @@ def keep_audit(path, records):
 
 
 def settled(answer, rows):
-    """The helper's outcomes, checked against what was asked."""
+    """The helper's outcomes, checked against what was asked.
+
+    The library settles the comments it need not write before those it writes, so the outcomes
+    are matched to the comments by place, not by position.
+    """
     outcomes = answer.get("outcomes") if isinstance(answer, dict) else None
     if not isinstance(outcomes, list) or len(outcomes) > len(rows) or not isinstance(answer.get("audit"), list):
         raise ReviewError("Invalid inline comment publication answer")
-    for outcome, (path, line, _) in zip(outcomes, rows):
-        if (not isinstance(outcome, dict) or outcome.get("result") not in RESULTS or outcome.get("path") != path
-                or outcome.get("line") != line or not isinstance(outcome.get("key"), str) or not KEY.fullmatch(outcome["key"])):
+    asked = [(path, line) for path, line, _ in rows]
+    for outcome in outcomes:
+        place = (outcome.get("path"), outcome.get("line")) if isinstance(outcome, dict) else None
+        if (place not in asked or outcome.get("result") not in RESULTS or not isinstance(outcome.get("key"), str)
+                or not KEY.fullmatch(outcome["key"])):
             raise ReviewError("Invalid inline comment publication answer")
+        asked.remove(place)
     return outcomes
 
 

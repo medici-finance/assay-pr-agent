@@ -92,7 +92,9 @@ class InlineTests(unittest.TestCase):
         if self.answer is not None:
             return self.answer
         outcomes, audit = [], []
-        for comment in review["Comments"]:
+        # As the library does: what needs no write is settled first, then what it writes.
+        written = [c for c in review["Comments"] if key(c) not in receipts and self.results.get(c["Path"]) != "unplaceable"]
+        for comment in [c for c in review["Comments"] if c not in written] + written:
             result = "already-present" if key(comment) in receipts else self.results.get(comment["Path"], "posted")
             if result == "stop":
                 break
@@ -194,6 +196,23 @@ class InlineTests(unittest.TestCase):
         self.assertEqual(self.inline_keys(report), {"inline_publication": "failed", "inline_posted": 0, "inline_refused": 1})
         self.assertEqual([o["result"] for o in self.audit()][-2:], ["already-present", "unplaceable"])
 
+    def test_outcomes_out_of_input_order_are_matched_by_place(self):
+        # The first finding needs a write and the second does not, so the library answers for it first.
+        self.results = {"src/util.py": "unplaceable"}
+        with self.assertLogs(LOG, level="WARNING"):
+            report, *_ = self.exercise("gitlab", "--post", "--inline-comments")
+        self.assertEqual(self.inline_keys(report), {"inline_publication": "posted", "inline_posted": 1, "inline_refused": 1})
+        self.assertEqual(len(list((self.state / "inline-publications").glob("*.receipts"))), 1)
+
+    def test_findings_that_read_the_same_on_one_line_are_sent_once(self):
+        twin = dict(FINDINGS[0], end_line=5)
+        long = [dict(FINDINGS[1], title="T" * 300 + suffix) for suffix in ("a", "b")]
+        with self.assertLogs(LOG, level="WARNING") as logs:
+            report, *_ = self.exercise("github", "--post", "--inline-comments", findings=[FINDINGS[0], twin, *long])
+        self.assertEqual([c["Path"] for c in self.calls[0]["review"]["Comments"]], ["src/app.py", "src/util.py"])
+        self.assertEqual(self.inline_keys(report), {"inline_publication": "posted", "inline_posted": 2, "inline_refused": 2})
+        self.assertIn("2 posted, 2 refused", logs.output[0])
+
     def test_receipts_are_kept_and_handed_back_on_the_next_run(self):
         self.results = {"src/util.py": "unplaceable"}
         with self.assertLogs(LOG, level="WARNING"):
@@ -215,7 +234,7 @@ class InlineTests(unittest.TestCase):
         self.results = {"src/util.py": "unplaceable"}
         with self.assertLogs(LOG, level="WARNING"):
             self.exercise("gitlab", "--post", "--inline-comments")
-        self.assertEqual([(r["result"], r["path"]) for r in self.audit()], [("posted", "src/app.py"), ("unplaceable", "src/util.py")])
+        self.assertEqual([(r["result"], r["path"]) for r in self.audit()], [("unplaceable", "src/util.py"), ("posted", "src/app.py")])
         path = self.state / "inline-publications" / "audit.jsonl"
         self.assertEqual(oct(path.stat().st_mode & 0o777), "0o600")
         # A refusal is recorded too, and the file only grows.
@@ -225,7 +244,7 @@ class InlineTests(unittest.TestCase):
         with self.assertLogs(LOG, level="WARNING"):
             report, *_ = self.exercise("gitlab", "--post", "--inline-comments")
         self.assertEqual(report["inline_publication"], "failed")
-        self.assertEqual([r["result"] for r in self.audit()], ["posted", "unplaceable", "refused"])
+        self.assertEqual([r["result"] for r in self.audit()], ["unplaceable", "posted", "refused"])
         self.assertFalse(any("Validate" in line for line in path.read_text().splitlines()))
 
     def test_a_failed_write_keeps_the_summary_and_what_landed(self):
