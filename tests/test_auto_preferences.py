@@ -348,6 +348,29 @@ class AutomaticPreferenceTests(unittest.TestCase):
         self.assertEqual(0, self.tick([self.note("/review subscribe", 2)])[0])
         self.assertEqual(("stopped", 9), self.jobs.auto_preference(self.project, 3))
 
+    def test_github_preference_honors_the_persisted_fractional_activation_cutoff(self):
+        key = self.project.key
+        activated = self.since[key].replace(microsecond=400_000)
+        with closing(sqlite3.connect(self.jobs.path)) as db, db:
+            db.execute("UPDATE activations SET since=? WHERE project=?", (activated.isoformat(), key))
+        self.jobs = Jobs(self.state)
+        self.since[key] = self.jobs.activated(key)
+        self.assertEqual(activated, self.since[key])
+
+        same_second = activated.replace(microsecond=0)
+        earlier = same_second.isoformat()
+        later = (same_second + timedelta(seconds=1)).isoformat()
+        past = self.note("/review subscribe", 1, createdAt=earlier, updatedAt=earlier)
+        fresh = self.note("/review subscribe", 2, createdAt=later, updatedAt=later)
+
+        self.assertEqual((0, []), self.tick([past]))
+        self.assertFalse(self.jobs.recorded(key, 3, 1))
+        self.assertIsNone(self.jobs.auto_preference(self.project, 3))
+        called, receipts = self.tick([past, fresh])
+        self.assertEqual(1, called)
+        self.assertEqual(1, len(receipts))
+        self.assertEqual(("subscribed", 9), self.jobs.auto_preference(self.project, 3))
+
     def test_confirmed_close_cleans_preferences_and_does_not_replay_old_comment(self):
         subscribe = self.note("/review subscribe", 1)
         self.assertEqual(1, self.tick([subscribe])[0])

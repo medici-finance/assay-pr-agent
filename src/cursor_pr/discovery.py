@@ -274,7 +274,8 @@ def auto_preference_commands(project, number, notes, db, since, *, acknowledge=F
         if any(type(comment) is not int or not 0 < comment < 2**63 for comment in identifiers):
             return False, False
         auto_preferences.observe_boundary(db, project, number, max(identifiers, default=0))
-    listed = since.replace(microsecond=0)
+    # Only GitLab re-verifies the full note timestamp after accepting a rounded listing.
+    listed = since.replace(microsecond=0) if project.provider == "gitlab" else since
     candidates = [note for note in notes if is_request(project, number, note, listed, auto_preferences.COMMANDS)
                   and 0 < note["databaseId"] < 2**63]
     thread = project.key, number
