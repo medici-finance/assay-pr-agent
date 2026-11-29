@@ -294,6 +294,7 @@ class ReviewRulesTests(unittest.TestCase):
         # Every top-level ancestor is named before any deeper one.
         self.assertTrue(all(f"t{top:03d}/{review_rules.RULE_FILE}" in candidates for top in range(300)))
 
+    @unittest.skipUnless(review_rules.lazy_fetch_option_supported(), "Git lacks --no-lazy-fetch")
     def test_local_objects_in_any_checkout_are_read_before_a_lazy_fetch(self):
         self.write("src/.assay-review.md", "from the trusted target")
         base = self.commit()
@@ -357,8 +358,8 @@ class ReviewRulesTests(unittest.TestCase):
                                f"file://{self.root}", str(primary)])
         return primary
 
+    @unittest.skipUnless(review_rules.lazy_fetch_option_supported(), "Git lacks --no-lazy-fetch")
     def test_without_the_local_only_option_a_full_checkout_is_read_before_a_partial_clone(self):
-        self.assertTrue(review_rules.lazy_fetch_option_supported())
         self.write("src/.assay-review.md", "from the trusted target")
         base = self.commit()
         primary = self.partial_clone_of_root()
@@ -382,3 +383,15 @@ class ReviewRulesTests(unittest.TestCase):
             # A partial clone alone still reads, fetching on demand as the last resort.
             rules, report = review_rules.load(primary, primary, base, {"src/a.py"})
             self.assertEqual([rule.text for rule in rules], ["from the trusted target"])
+
+    def test_a_probe_that_could_not_run_is_not_kept(self):
+        self.addCleanup(review_rules.LAZY_FETCH_OPTION.clear)
+        review_rules.LAZY_FETCH_OPTION.clear()
+        with patch.object(review_rules.subprocess, "run", side_effect=OSError("no process slots")):
+            self.assertFalse(review_rules.lazy_fetch_option_supported())
+        self.assertEqual(review_rules.LAZY_FETCH_OPTION, {})
+        answered = subprocess.CompletedProcess([], 129)
+        with patch.object(review_rules.subprocess, "run", return_value=answered) as probe:
+            self.assertFalse(review_rules.lazy_fetch_option_supported())
+            self.assertFalse(review_rules.lazy_fetch_option_supported())
+        self.assertEqual(probe.call_count, 1)

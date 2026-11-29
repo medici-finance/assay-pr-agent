@@ -1,6 +1,5 @@
 """Review guidance read only from the immutable target commit."""
 from dataclasses import dataclass
-import functools
 import json
 import re
 import subprocess
@@ -112,14 +111,22 @@ LOCAL_ONLY = ("--no-lazy-fetch",)
 MAY_FETCH = ()
 
 
-@functools.cache
+LAZY_FETCH_OPTION = {}
+
+
 def lazy_fetch_option_supported():
-    """Git 2.45 and later accept --no-lazy-fetch; older Git rejects the option outright."""
-    try:
-        return subprocess.run(["git", *LOCAL_ONLY, "version"], env=child_env(), stdin=subprocess.DEVNULL,
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5).returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
+    """Whether this Git accepts --no-lazy-fetch; older Git rejects the option outright.
+
+    Only an answer from Git is kept for the process. A probe that could not run is tried again later.
+    """
+    if "supported" not in LAZY_FETCH_OPTION:
+        try:
+            status = subprocess.run(["git", *LOCAL_ONLY, "version"], env=child_env(), stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5).returncode
+        except (OSError, subprocess.SubprocessError):
+            return False
+        LAZY_FETCH_OPTION["supported"] = status == 0
+    return LAZY_FETCH_OPTION["supported"]
 
 
 def partial_clone(repo, deadline):
@@ -142,6 +149,7 @@ def read_plan(repositories, deadline):
 
     Without --no-lazy-fetch, a read in a partial clone may fetch. A checkout that is not a partial
     clone cannot fetch, so it is read first, and partial clones only after every such checkout.
+    Two partial clones are then read in turn, so the first may fetch before the second is asked.
     """
     if lazy_fetch_option_supported():
         return [(repo, LOCAL_ONLY) for repo in repositories] + [(repo, MAY_FETCH) for repo in repositories]
@@ -177,6 +185,7 @@ def load(root, checkout, base, paths):
         return [], report
     if not valid_sha(base):
         return [], report
+    lazy_fetch_option_supported()  # Probed before the lookup's own time budget starts.
     deadline = time.monotonic() + READ_SECONDS
     paths, report["tree_capped"] = candidate_paths(paths)
     repositories = tuple(dict.fromkeys((root, checkout)))
