@@ -240,6 +240,133 @@ class DispositionTests(unittest.TestCase):
         self.assertEqual(self.mark(finding, "fixed", change="HTTPS://github.com/ACME/app/pull/7")["accept_rate"], 100.0)
         self.assertEqual(self.run_cli()["dispositions"]["accept_rate"], 100.0)
 
+    def respell(self, spelling, head=None):
+        """Move rows to another project spelling, as a build before canonical addresses wrote them."""
+        where, values = ("", (spelling,)) if head is None else (" WHERE head=?", (spelling, head))
+        with closing(sqlite3.connect(self.state / outcomes.NAME)) as db, db:
+            for table in ("findings", "reviewed_heads"):
+                db.execute(f"UPDATE {table} SET project=?{where}", values)
+
+    def test_every_recorded_spelling_of_a_change_is_read_together(self):
+        other = dict(FINDING, line=4, end_line=4, title="Second")
+        self.post(findings=(FINDING,))
+        self.respell("https://github.com/Acme/App/pull", FIRST)
+        self.post(NEXT, findings=(other,))
+        self.respell("https://github.com/ACME/app/pull", NEXT)
+        report = self.run_cli()
+        self.assertEqual({row["title"] for row in report["findings"]}, {"First", "Second"})
+        self.assertEqual(report["outcomes"], {"open": 2, "repeated": 0})
+        self.assertEqual(usage.outcome_counts(self.state, [outcomes.scope(CHANGE)]), {"open": 2, "repeated": 0})
+        for row in report["findings"]:
+            self.mark(row, "fixed")
+        self.assertEqual(self.run_cli()["dispositions"], {"fixed": 2, "dismissed": 0, "pending": 0, "accept_rate": 100.0})
+
+    def test_a_repeat_links_across_recorded_spellings(self):
+        self.post()
+        self.respell("https://github.com/Acme/App/pull")
+        self.assertEqual(self.post(NEXT), {"open": 1, "repeated": 1})
+        self.respell("https://github.com/ACME/app/pull", NEXT)
+        self.assertEqual(self.run_cli()["outcomes"], {"open": 1, "repeated": 1})
+
+    def test_a_head_keeps_its_first_review_time_across_spellings(self):
+        first_seen = self.plan(FIRST)["seen"]
+        outcomes.commit(self.state, self.plan(NEXT, seen=first_seen + 1))
+        # A rerun of FIRST is written under the canonical key, with a later time of its own...
+        outcomes.commit(self.state, self.plan(FIRST, seen=first_seen + 2))
+        # ...but FIRST was first reviewed, finding nothing, under an older spelling before NEXT.
+        with closing(sqlite3.connect(self.state / outcomes.NAME)) as db, db:
+            db.execute("INSERT INTO reviewed_heads VALUES ('https://github.com/Acme/App/pull', 7, ?, ?)",
+                       (FIRST, first_seen))
+        current, = self.run_cli()["findings"]
+        self.assertEqual(current["head"], NEXT)
+
+    def test_a_tie_in_first_review_time_follows_the_row_that_gave_the_time(self):
+        with closing(sqlite3.connect(self.state / outcomes.NAME)) as db, db:
+            outcomes.create(db)
+            legacy = "https://github.com/Acme/App/pull"
+            db.execute("INSERT INTO reviewed_heads VALUES (?, 7, ?, 5.0)", (legacy, FIRST))
+            db.execute("INSERT INTO reviewed_heads VALUES ('https://github.com/acme/app/pull', 7, ?, 3.0)", (NEXT,))
+            db.execute("INSERT INTO reviewed_heads VALUES ('https://github.com/acme/app/pull', 7, ?, 3.0)", (FIRST,))
+        # Both heads were first reviewed at 3.0; NEXT's row was added first, so NEXT comes first.
+        for head in (FIRST, NEXT):
+            outcomes.commit(self.state, self.plan(head, seen=3.0))
+        current, = self.run_cli()["findings"]
+        self.assertEqual(current["head"], FIRST)
+
+    def test_installation_paths_that_differ_in_case_never_share_a_history(self):
+        upper, lower = ("https://gitlab.example/GitLab/team/app/-/merge_requests/3",
+                        "https://gitlab.example/gitlab/team/app/-/merge_requests/3")
+        outcomes.commit(self.state, outcomes.publication_plan(upper, FIRST, [FINDING], SOURCE, {"app.py"}))
+        # The same finding at a later head of the other installation's change is not its repeat.
+        tracked = outcomes.commit(self.state, outcomes.publication_plan(lower, NEXT, [FINDING], SOURCE, {"app.py"}))
+        self.assertEqual(tracked, {"open": 1, "repeated": 0})
+        for change, head in ((upper, FIRST), (lower, NEXT)):
+            with self.subTest(change=change):
+                report = self.run_cli(change=change)
+                self.assertEqual(([row["head"] for row in report["findings"]], report["outcomes"]),
+                                 ([head], {"open": 1, "repeated": 0}))
+
+    def test_one_sighting_with_different_citations_under_two_spellings_does_not_link(self):
+        self.post()
+        with closing(sqlite3.connect(self.state / outcomes.NAME)) as db, db:
+            (raw,), = db.execute("SELECT cited FROM findings").fetchall()
+            other = dict(json.loads(raw), source=["other()"])
+            db.execute("""INSERT INTO findings SELECT 'https://github.com/Acme/App/pull', number, head, path,
+                          start, "end", digest, ? FROM findings""", (json.dumps(other),))
+            db.execute("""INSERT INTO reviewed_heads SELECT 'https://github.com/Acme/App/pull', number, head, seen
+                          FROM reviewed_heads""")
+        # The two citations of one sighting disagree, so neither can identify a repeat.
+        self.assertEqual(self.post(NEXT), {"open": 2, "repeated": 0})
+
+    def test_a_change_never_writes_under_another_installations_key(self):
+        lower, upper = ("https://gitlab.example/gitlab/team/app/-/merge_requests/3",
+                        "https://gitlab.example/GitLab/team/app/-/merge_requests/3")
+        outcomes.commit(self.state, outcomes.publication_plan(lower, FIRST, [FINDING], SOURCE, {"app.py"}))
+        other = dict(FINDING, line=4, end_line=4, title="Second")
+        outcomes.commit(self.state, outcomes.publication_plan(upper, NEXT, [other], SOURCE, {"app.py"}))
+        with closing(sqlite3.connect(self.state / outcomes.NAME)) as db:
+            self.assertEqual(sorted(db.execute("SELECT project, head FROM findings")),
+                             [("https://gitlab.example/GitLab/team/app/-/merge_requests", NEXT),
+                              ("https://gitlab.example/gitlab/team/app/-/merge_requests", FIRST)])
+        self.assertEqual([row["title"] for row in self.run_cli(change=lower)["findings"]], ["First"])
+
+    def test_the_listing_shows_the_folded_citation_of_a_duplicated_sighting(self):
+        self.post()
+        with closing(sqlite3.connect(self.state / outcomes.NAME)) as db, db:
+            (raw,), = db.execute("SELECT cited FROM findings").fetchall()
+            db.execute("""INSERT INTO findings SELECT 'https://github.com/Acme/App/pull', number, head, path,
+                          start, "end", digest, ? FROM findings""", (json.dumps(dict(json.loads(raw), source=["other()"])),))
+        folded = outcomes.merge(json.loads(raw), dict(json.loads(raw), source=["other()"]))
+        with outcomes.ledger(self.state, persist=False) as db:
+            _, _, cited = outcomes.sightings(db, *outcomes.scope(CHANGE))
+        self.assertEqual([outcomes.loaded(raw) for raw in cited.values()], [json.loads(folded)])
+        self.assertTrue(json.loads(folded)["conflicted"])
+
+    def test_one_sighting_recorded_under_two_spellings_counts_once(self):
+        self.post()
+        with closing(sqlite3.connect(self.state / outcomes.NAME)) as db, db:
+            db.execute("""INSERT INTO findings SELECT 'https://github.com/Acme/App/pull', number, head, path,
+                          start, "end", digest, cited FROM findings""")
+            db.execute("""INSERT INTO reviewed_heads SELECT 'https://github.com/Acme/App/pull', number, head, seen
+                          FROM reviewed_heads""")
+        report = self.run_cli()
+        self.assertEqual((report["outcomes"], len(report["findings"])), ({"open": 1, "repeated": 0}, 1))
+
+    def test_gitlab_installation_paths_that_differ_in_case_stay_separate_changes(self):
+        upper, lower = ("https://gitlab.example/GitLab/team/app/-/merge_requests/3",
+                        "https://gitlab.example/gitlab/team/app/-/merge_requests/3")
+        outcomes.commit(self.state, outcomes.publication_plan(upper, FIRST, [FINDING], SOURCE, {"app.py"}))
+        self.assertEqual(self.run_cli(change=lower)["findings"], [])
+        listed, = self.run_cli(change="https://GITLAB.example/GitLab/Team/App/-/merge_requests/3")["findings"]
+        self.assertEqual(listed["title"], "First")
+
+    def test_route_names_are_compared_without_case(self):
+        self.post()
+        for change in ("https://github.com/acme/app/PULL/7", "https://github.com/acme/app/Pull/7/"):
+            with self.subTest(change=change):
+                self.assertEqual(len(self.run_cli(change=change)["findings"]), 1)
+        self.assertEqual(self.run_cli(change="https://gitlab.example/team/app/-/MERGE_REQUESTS/7")["findings"], [])
+
     def test_a_change_recorded_under_another_spelling_keeps_one_history(self):
         # Rows written before addresses were made canonical keep the form they were recorded under.
         self.post()
@@ -307,8 +434,13 @@ class DispositionTests(unittest.TestCase):
     def test_canonical_addresses(self):
         for raw, expected in (("https://[FD00::1]:443/Team/App/-/merge_requests", "https://[fd00::1]/team/app/-/merge_requests"),
                               ("https://[fd00::1]:8443/team/app/-/merge_requests",
-                               "https://[fd00::1]:8443/team/app/-/merge_requests"),("HTTPS://GitLab.Example:443/Team/Sub/App/-/merge_requests/",
-                               "https://gitlab.example/team/sub/app/-/merge_requests"),
+                               "https://[fd00::1]:8443/team/app/-/merge_requests"),
+                              # An installation path before the project keeps its case; GitLab can tell those apart.
+                              ("HTTPS://GitLab.Example:443/Team/Sub/App/-/merge_requests/",
+                               "https://gitlab.example/Team/sub/app/-/merge_requests"),
+                              ("https://github.com/Acme/App/PULL/7", "https://github.com/acme/app/pull/7"),
+                              ("https://gitlab.example/Git/Lab/Team/App/-/MERGE_REQUESTS",
+                               "https://gitlab.example/Git/Lab/team/app/-/merge_requests"),
                               ("https://gitlab.example:8443/team/app/-/merge_requests",
                                "https://gitlab.example:8443/team/app/-/merge_requests"),
                               ("not a url", "not a url")):
