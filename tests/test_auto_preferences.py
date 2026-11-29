@@ -14,7 +14,7 @@ import httpx
 from cursor_pr import auto_preferences, cli, context
 from cursor_pr.config import AutoReview, project_from
 from cursor_pr.discovery import poll_project
-from cursor_pr.poll import Jobs, cycle
+from cursor_pr.poll import Jobs, cycle, verify_deferred_preferences
 from cursor_pr.source import ReviewError
 
 
@@ -237,6 +237,34 @@ class AutomaticPreferenceTests(unittest.TestCase):
     def test_stop_created_during_prepublication_identity_read(self):
         self.check_stop_during_snapshot(3, inferred=True)
 
+    def test_stop_created_after_status_suppresses_inline_publication(self):
+        project, base, head, args = self.child_args()
+        notes = []
+
+        def status(options, report, *, before_post):
+            before_post()
+            notes.append(self.note("/review unsubscribe", 2))
+            return "posted"
+
+        def inline(options, report, *, before_post):
+            with self.assertRaisesRegex(ReviewError, "Automatic review has been disabled"):
+                before_post()
+            return {"inline_publication": "stale"}
+
+        with patch("cursor_pr.cli.automatic_snapshot", return_value=(self.change(project, head), base)), \
+                patch("cursor_pr.discovery.comment_threads", return_value=({3: notes}, True)), \
+                patch("cursor_pr.cli.review", return_value=(dict(findings=[], dropped=[]), False)), \
+                patch("cursor_pr.cli.publish") as summary, \
+                patch("cursor_pr.cli.forge_status.outcome", side_effect=status) as check, \
+                patch("cursor_pr.cli.inline.outcome", side_effect=inline) as comments:
+            report, code = cli.run_request(args)
+        self.assertEqual((0, "posted-or-already-present", "posted", "stale"),
+                         (code, report["publication"], report["forge_status"], report["inline_publication"]))
+        summary.assert_called_once()
+        check.assert_called_once()
+        comments.assert_called_once()
+        self.assertEqual(("stopped", 9), self.jobs.auto_preference(project, 3))
+
     def test_subscription_does_not_override_project_or_change_boundaries(self):
         subscribe = self.note("/review subscribe", 1)
         for changes in ({"draft": True}, {"sourceRepoId": 99}, {"baseRef": "other"}, {"authorId": 99}):
@@ -386,6 +414,34 @@ class AutomaticPreferenceTests(unittest.TestCase):
             cycle(projects, self.state, self.jobs, self.since, runner=manual)
         captured.assert_called_once()
         self.assertEqual(("stopped", 9), self.jobs.auto_preference(gitlab, 3))
+
+    def test_deferred_verification_rotates_after_a_thread_consumes_the_budget(self):
+        projects = {
+            project.key: project
+            for project in (
+                project_from(dict(provider="gitlab", url=f"https://gitlab.com/acme/{name}",
+                                  checkout=str(self.state), requester_ids=[9]))
+                for name in ("first", "second")
+            )
+        }
+        first, second = projects
+        since = {key: self.jobs.activated(key) for key in projects}
+        deferred = [(first, 3, []), (first, 4, []), (second, 3, [])]
+        now = 0
+        visited = []
+
+        def verify(project, number, notes, db, active_since, *, deadline, **_):
+            nonlocal now
+            visited.append((project.key, number))
+            if (project.key, number) == (first, 3):
+                now = deadline
+
+        with patch("cursor_pr.poll.time.monotonic", side_effect=lambda: now), \
+                patch("cursor_pr.poll.auto_preference_commands", side_effect=verify):
+            verify_deferred_preferences(projects, self.jobs, since, deferred, lambda: False)
+            self.assertEqual([(first, 3)], visited)
+            verify_deferred_preferences(projects, self.jobs, since, list(reversed(deferred)), lambda: False)
+        self.assertEqual([(first, 3), (first, 4), (second, 3), (first, 3)], visited)
 
     def test_earlier_comments_keep_discussion_that_uses_a_receipt_heading(self):
         receipt = auto_preferences.receipt(12, "subscribed", "on-push", True)

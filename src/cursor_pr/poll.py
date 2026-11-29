@@ -7,6 +7,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 import json
 import logging
+from operator import itemgetter
 import os
 from pathlib import Path
 import selectors
@@ -65,6 +66,7 @@ class Jobs:
         self.read = {}
         self.automatic_cursor = {}
         self.automatic_project_cursor = ""
+        self.deferred_preference_cursor = ("", 0)
         settled = []
         with closing(sqlite3.connect(self.path)) as db, db:
             # One transaction for the schema and the recovery: sqlite3 opens none for DDL by itself,
@@ -638,10 +640,14 @@ def verify_deferred_preferences(projects, jobs, since, deferred, setup_changed, 
     # GitLab must verify each command with a separate authenticated request. Finish ordinary and
     # shepherd work before doing these optional reads, and share a short budget across projects.
     deadline = time.monotonic() + 5
+    thread_key = itemgetter(0, 1)
+    ordered = sorted(deferred, key=thread_key)
+    offset = bisect_right(ordered, jobs.deferred_preference_cursor, key=thread_key)
     with closing(sqlite3.connect(jobs.path)) as db:
-        for key, number, notes in deferred:
+        for key, number, notes in ordered[offset:] + ordered[:offset]:
             if setup_changed() or time.monotonic() >= deadline:
                 break
+            jobs.deferred_preference_cursor = key, number
             try:
                 auto_preference_commands(projects[key], number, notes, db, since[key],
                                          acknowledge=acknowledge, deadline=deadline)
