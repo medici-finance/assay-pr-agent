@@ -151,18 +151,15 @@ def provider_attempts(report):
     for row in passes:
         if not row.get("model_invocations"):
             continue
-        sample = usage_totals(row.get("model_usage"))
-        complete = {"input", "output"} <= sample.keys()
-        retry = row.get("retry") or {}
-        if not retry:
-            attempts.append((row["estimated_input_tokens"], complete))
-        elif not retry.get("second_invocations"):
-            attempts.append((row["estimated_input_tokens"], complete and retry["first_usage_reported"]))
-        else:
-            # The pass usage is the sum of both attempts, so each must have reported its own.
-            first = row["estimated_input_tokens"] // 2
-            attempts += [(first, complete and retry["first_usage_reported"]),
-                         (row["estimated_input_tokens"] - first, complete and retry["second_usage_reported"])]
+        recorded = [entry for entry in (row.get("retry") or {}).get("attempts", ()) if entry["model_invocations"]]
+        if not recorded:
+            sample = usage_totals(row.get("model_usage"))
+            attempts.append((row["estimated_input_tokens"], {"input", "output"} <= sample.keys()))
+            continue
+        # The pass estimate holds one equal reservation per attempt that called the provider, and
+        # the pass usage is their sum, so each attempt is judged by the usage it reported itself.
+        share = row["estimated_input_tokens"] // len(recorded)
+        attempts += [(share, entry["usage_complete"]) for entry in recorded]
     return attempts
 
 
@@ -289,7 +286,9 @@ def report(state, since, until):
         repositories.append(dict(project=project, changes=len(scoped), reviews=len(requests[project]),
                                  providers=providers, confirmed_dispositions=outcome_counts(state, scoped)))
     pending = state / PENDING
-    deferred = 0 if pending.is_symlink() or not pending.is_dir() else sum(1 for _ in pending.glob("*.json"))
+    # A `.tmp` file is a deferral interrupted before its rename: counted so it is not lost from view.
+    deferred = 0 if pending.is_symlink() or not pending.is_dir() else \
+        sum(1 for path in pending.iterdir() if path.suffix in (".json", ".tmp"))
     # Deferred results are not dated in this report until a later review writes them to the ledger.
     return dict(since=since.isoformat(), until=until.isoformat(), ledger_available=available,
                 deferred_results=deferred, repositories=repositories)

@@ -261,6 +261,16 @@ class ReviewUsageTests(unittest.TestCase):
         self.assertEqual((value["calls"], value["estimate"], value["missing_usage"]), (2, 100, False))
         self.assertEqual(value["tokens"], {"input": 25, "output": 3})
 
+    def test_retry_after_a_partially_reported_call_is_missing_usage(self):
+        value = self.summarize(self.retried_pass(("failed", 1, {"input_tokens": 10}),
+                                                 ("called", 1, {"input_tokens": 15, "output_tokens": 2})))
+        self.assertEqual((value["calls"], value["estimate"], value["missing_usage"]), (2, 100, True))
+
+    def test_interrupted_deferral_is_counted(self):
+        (self.state / usage.PENDING).mkdir()
+        (self.state / usage.PENDING / ("a" * 32 + ".tmp")).write_text("{")
+        self.assertEqual(self.report()["deferred_results"], 1)
+
     def test_retry_answered_from_cache_reserves_only_the_first_attempt(self):
         value = self.summarize(self.retried_pass(("failed", 1, {"input_tokens": 10, "output_tokens": 1}),
                                                  ("cached", 0, None)))

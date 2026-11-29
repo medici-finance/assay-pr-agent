@@ -291,6 +291,11 @@ def run_attempt(row, prompt, anchors, args, source, *, cap, timeout, originals=N
     return answer, None, False
 
 
+def attempt_record(row):
+    totals = receipt.usage_totals(row.get("model_usage"))
+    return {"model_invocations": row["model_invocations"], "usage_complete": {"input", "output"} <= totals.keys()}
+
+
 def run_pass(row, prompt, anchors, args, source, *, cap, timeout, originals=None, retry_head=None, remaining=0, **options):
     answer, error, interrupted = run_attempt(
         row, prompt, anchors, args, source, cap=cap, timeout=timeout, originals=originals, **options)
@@ -299,6 +304,8 @@ def run_pass(row, prompt, anchors, args, source, *, cap, timeout, originals=None
     cost = row["estimated_input_tokens"]
     decision = retry_head() if cost <= remaining else "budget-unavailable"
     row["retry"] = {"state": decision, "first_usage_reported": "model_usage" in row}
+    # Per provider attempt: whether it called the provider and reported both input and output.
+    attempts = [attempt_record(row)]
     if decision != "admitted":
         return answer, error
 
@@ -306,7 +313,7 @@ def run_pass(row, prompt, anchors, args, source, *, cap, timeout, originals=None
     second = {"estimated_input_tokens": cost}
     retried, retry_error, _ = run_attempt(second, prompt, anchors, args, source, cap=cap, timeout=timeout, **options)
     row["retry"].update(state=second["state"], second_usage_reported="model_usage" in second,
-                        second_invocations=second["model_invocations"])
+                        attempts=[*attempts, attempt_record(second)])
     if second["state"] == "monthly-budget-skipped":
         # Nothing was reserved or called, so the pass keeps its first estimate and the timeout error.
         row["budget_reason"] = second["budget_reason"]
