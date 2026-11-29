@@ -2,6 +2,8 @@ import hashlib
 import json
 import os
 import re
+import subprocess
+import sys
 import tempfile
 import unittest
 from importlib.resources import files
@@ -183,6 +185,13 @@ class VendoredTests(unittest.TestCase):
         self.assertEqual(patch.one_line("a\u2029b\n"), r"a\u2029b")
         self.assertEqual(patch.one_line("a b\n"), "a b")
         self.assertEqual(patch.one_line(r"a\u2028b" + "\n"), r"a\\u2028b")
+
+    def test_a_long_backslash_run_without_an_escape_is_quick_to_render(self):
+        subprocess.run([sys.executable, "-c", """
+from cursor_pr.vendor.patch import one_line
+line = chr(92) * 40000 + 'x'
+assert one_line(line) == line
+"""], check=True, timeout=5)
 
     def test_the_encoding_is_pr_agent_s_choice(self):
         self.assertEqual([encoding(name).name for name in ("gpt-4", "gpt-4o", "gpt-4.1", "claude-sonnet-4-5", "unknown")],

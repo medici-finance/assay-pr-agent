@@ -10,8 +10,8 @@ import re
 _SEPARATORS = "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
 _ESCAPES = {char: f"\\u{ord(char):04x}" for char in _SEPARATORS}
 _BREAKS = str.maketrans(_ESCAPES)
-# Double any backslashes already in front of a separator or its escape to keep them distinct.
-_SLASHES = re.compile(r"\\+(?=[" + re.escape(_SEPARATORS) + "]|"
+# Start at the first backslash of a run so a failed lookahead cannot rescan its suffixes.
+_SLASHES = re.compile(r"(?<!\\)\\+(?=[" + re.escape(_SEPARATORS) + "]|"
                       + "|".join(value[1:] for value in _ESCAPES.values()) + ")")
 _HUNK = re.compile(r"^@@", re.M)
 
