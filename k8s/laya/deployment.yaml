@@ -1,0 +1,90 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: laya
+  labels:
+    app.kubernetes.io/name: laya
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: laya
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: laya
+    spec:
+      automountServiceAccountToken: false
+      # The image is published for linux/amd64 only.
+      nodeSelector:
+        kubernetes.io/arch: amd64
+      enableServiceLinks: false
+      # A 5 s drain, then Shutdown waits for the longest request: 10 s body read + slot
+      # wait + inference (each LAYA_REQUEST_TIMEOUT_SECONDS) + 5 s. At 30 s that is
+      # 5 + 10 + 30 + 30 + 5 = 80 s. Raise it with the timeout.
+      terminationGracePeriodSeconds: 90
+      # imagePullSecrets:
+      #   - name: ghcr-pull
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: laya
+          # Weights, ONNX Runtime and the exported graph are in the image; the pod needs no egress.
+          image: ghcr.io/medici-finance/assay-pr-agent-laya:main
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            # ONNX Runtime threads for one forward pass. One below the CPU limit leaves the
+            # HTTP server (and so the probes) CPU while a pass runs.
+            - name: LAYA_THREADS
+              value: "3"
+            # Forward passes at once. Each one uses LAYA_THREADS threads; more waiting
+            # requests queue for up to the request timeout and then get 503.
+            - name: LAYA_MAX_CONCURRENT
+              value: "1"
+            # Requests allowed to wait for a slot; more get 503 before their body is read.
+            - name: LAYA_MAX_QUEUE
+              value: "4"
+            - name: LAYA_REQUEST_TIMEOUT_SECONDS
+              value: "30"
+          resources:
+            requests:
+              cpu: "2"
+              memory: 3Gi
+            limits:
+              cpu: "4"
+              memory: 4Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          # Liveness passes while the model loads; this bounds the load to 2 minutes
+          # (about 3 s measured) and restarts a container whose load hangs.
+          startupProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 24
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
