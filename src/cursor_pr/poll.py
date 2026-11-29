@@ -96,7 +96,8 @@ class Jobs:
             db.execute(auto_preferences.CLOSURES)
             db.execute(auto_preferences.UNVERIFIED)
             db.execute(self.TIERS)
-            # An automatic dispatch may already have spent tokens. Never replay it after a restart.
+            # End an interrupted automatic dispatch. Discovery may queue it again only if it
+            # never recorded a potential model call or summary write in the attempt history.
             db.execute("""UPDATE requests SET status='failed', prepared=NULL
                 WHERE comment=0 AND status='started'""")
             db.execute("""CREATE TABLE IF NOT EXISTS activations (
@@ -352,6 +353,8 @@ def review_options(project, state, tier, private_budget=None):
         argv.extend(["--max-findings", os.environ[FINDINGS_SETTINGS[tier]]])
     if os.getenv("REVIEW_MODEL"):
         argv.extend(["--model", os.environ["REVIEW_MODEL"]])
+    if not visual and os.getenv("REVIEW_PRE_EXISTING_ADVISORIES") == "1":
+        argv.append("--pre-existing-advisories")
     if visual:
         argv.append("--visual")
     elif tier != "regular":
@@ -390,7 +393,8 @@ def run_review(project, number, state, tier="regular", comment=None, *, private_
     policy = project.auto_review
     env["REVIEW_FORGE_PROJECT"] = json.dumps(dict(provider=project.provider, url=project.url,
         managed=project.managed, checkout=str(project.checkout), requester_ids=sorted(project.requesters),
-        visibility=project.visibility, gitlab_base=project.url.removesuffix("/" + project.slug),
+        visibility=project.visibility, monthly_input_tokens=project.monthly_input_tokens,
+        gitlab_base=project.url.removesuffix("/" + project.slug),
         auto_review=dict(mode=policy.mode, contributors=sorted(policy.contributors),
                          target_branches=sorted(policy.target_branches))))
     for key in ("REVIEW_PROJECTS", *SETUP_INPUTS):

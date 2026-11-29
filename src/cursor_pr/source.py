@@ -296,6 +296,13 @@ def automatic_snapshot(address, expected_url, project, expected_head):
             target = row["commit"]["id"] if row.get("name") == branch else None
         except (httpx.HTTPError, ValueError, KeyError, AttributeError, TypeError) as err:
             raise ReviewError("Could not read the automatic review target branch") from err
+        # The MR and its target branch require separate reads. Confirm the MR was still
+        # eligible for that exact comparison after the branch lookup.
+        _, current = open_change(address, expected_url, project, automatic=True)
+        if (not eligible_automatic_context(project, numbers[0], current)
+                or any(context.get(key) != current.get(key) for key in
+                       ("headSha", "baseRef", "authorId", "sourceRepoId", "targetRepoId"))):
+            raise ReviewError("Automatic review eligibility changed during the target lookup")
     if not valid_sha(target):
         raise ReviewError("Automatic review target has no immutable revision")
     return context, target
@@ -435,9 +442,11 @@ def classify_absent(root, head, files, *, base_root, base, supplied_base=False):
             else f for f in files]
 
 
-def read_local_patches(read_git, base, head, *, inspect_blob=None, pathspecs=None):
+def read_local_patches(read_git, base, head, *, inspect_blob=None, pathspecs=None, force_text=False):
     from pr_agent.algo.git_patch_processing import to_hunk_only_patch
     flags = ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color"]
+    if force_text:
+        flags.extend(("--text", "--ignore-submodules=none", "--submodule=short"))
     names = read_git(*flags, "--name-status", "-z", base, head, "--").decode().split("\0")
     changes = list(zip(names[0:-1:2], names[1::2], strict=True))
     if inspect_blob is not None:
@@ -452,8 +461,12 @@ def read_local_patches(read_git, base, head, *, inspect_blob=None, pathspecs=Non
         raw = read_git(*flags, "--unified=3", base, head, "--", *paths)
         known_no_text = False
         try:
-            patch = to_hunk_only_patch(raw.decode("utf8"))
-            known_no_text = not patch
+            if force_text and b"\0" in raw:
+                # A forced binary diff has no usable UTF-8 text coverage.
+                patch = ""
+            else:
+                patch = to_hunk_only_patch(raw.decode("utf8"))
+                known_no_text = not patch
         except UnicodeDecodeError:
             # A textual diff in another encoding is incomplete coverage.
             patch = ""
@@ -523,7 +536,8 @@ def automatic_git_change(root, checkout, context, target):
     if len(bases) != 1 or not valid_sha(bases[0]):
         raise ReviewError("Automatic review could not establish a unique source/target merge base")
     base = bases[0]
-    files = read_local_patches(read_git, base, head, inspect_blob=inspect_blob, pathspecs=exact_file_pathspecs)
+    files = read_local_patches(read_git, base, head, inspect_blob=inspect_blob,
+                              pathspecs=exact_file_pathspecs, force_text=True)
     return Change(head, files, context["url"], base=target, base_ref=context["baseRef"], patch_base=base,
                   title=bounded_text(context.get("title"), TITLE_LIMIT),
                   description=bounded_text(context.get("body"), DESCRIPTION_LIMIT),

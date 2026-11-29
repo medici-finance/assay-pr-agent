@@ -19,7 +19,7 @@ import httpx
 from unidiff.errors import UnidiffParseError
 import yaml
 
-from . import auto_preferences, context, drift, engine, history, providers, receipt, sarif, scanners
+from . import auto_preferences, context, drift, engine, history, monthly_budget, providers, receipt, sarif, scanners
 from .scanners import fence
 from .login import auth_mode, login_directory
 from .setup import (locked, apply_saved_setup, load_provider_key, max_findings, max_input_tokens, state_dir,
@@ -264,14 +264,41 @@ def with_context(files, checks, packed, estimated, dropped, limit, cap, names, r
 
 def run_pass(row, prompt, anchors, args, source, *, cap, timeout, originals=None, **options):
     """Run one pass and record billing data only for fresh provider calls."""
-    if getattr(args, "automatic_review_snapshot", None) is not None:
-        check_automatic_commands(args)
     before = engine.started
     if args.explain_dropped and originals is None:
         options["explain_dropped"] = True
+    automatic = getattr(args, "automatic_review_snapshot", None)
+    project = getattr(args, "forge_project", None)
+    monthly = project is not None and (project.monthly_input_tokens is not None or monthly_budget.ENV in os.environ)
+    if monthly or automatic is not None:
+        def reserve_input():
+            reserved = False
+            if automatic is not None:
+                if getattr(args, "automatic_review_denied", False):
+                    raise ReviewError("Automatic review eligibility changed")
+                args.automatic_review_denied = True
+                check_automatic_commands(args)
+                confirm_automatic_snapshot(args, automatic)
+                reserved = reserve_automatic_attempt(args, args.expected_head)
+                args.automatic_review_denied = False
+            if monthly:
+                state = getattr(args, "forge_state", None) or state_dir().resolve()
+                try:
+                    monthly_budget.reserve_project(state, project, row["estimated_input_tokens"])
+                except monthly_budget.Exhausted:
+                    # No debit or provider call was possible. A later eligible summary
+                    # can take its own reservation, while an earlier effect stays recorded.
+                    if reserved:
+                        release_unspent_automatic_attempt(args)
+                    raise
+
+        options["reserve_input"] = reserve_input
     try:
         answer, cached = review(prompt, args.model, anchors, args.cache_dir, source,
                                 limit=cap, timeout=timeout, originals=originals, **options)
+    except monthly_budget.Denied as err:
+        row.update(state="monthly-budget-skipped", model_invocations=0, budget_reason=str(err))
+        return None, str(err)
     except CursorFailure as err:
         row.update(state="failed", model_invocations=engine.started - before)
         if row["model_invocations"] and err.usage is not None:
@@ -534,6 +561,8 @@ def publish(address, head, report, *, project=None, state=None):
     intro, body = body, []
     tier = report.get("tier", "regular")
     explain_dropped = report.get("explain_dropped")
+    if any(row["state"] == "monthly-budget-skipped" for row in report.get("passes", ())):
+        body.append("Monthly input-token allowance skipped one or more provider calls.")
     if explain_dropped:
         request = report.get("diagnostic_request")
         intro.append(f"Rejection details for request {request}." if request is not None else "Rejection details.")
@@ -611,6 +640,13 @@ def publish(address, head, report, *, project=None, state=None):
             body.append(f"- {fence(item['path'])}:{item['line']} — {detail}")
     if summarized:
         body.append(f"Scanner diagnostics also reported on the base: {summarized}.")
+    if advisory := report.get("pre_existing_advisories"):
+        body.append(f"Pre-existing scanner advisories: {len(advisory['items'])} (limit {advisory['cap']}).")
+        for item in advisory["items"]:
+            body.append(f"- {fence(item['path'], 120)}: {fence(item['rule'], 32)} at "
+                        f"base line {item['base']['line']} and head line {item['head']['line']}.")
+        for reason, count in sorted(advisory["omitted"].items()):
+            body.append(f"- Omitted due to {reason}: {count}.")
     if report.get("static_checks"):
         body.extend(["", *scanners.summary(report["static_checks"]), ""])
     if "qualgen" in report:
@@ -696,21 +732,58 @@ def claim_head(args, head):
             if row[0] and row[0] != head:
                 raise ReviewError(f"Change is at {head}, not at {row[0]}, the head of its interrupted start")
             project, number, comment = request_row(args)
-            if comment == 0:
-                forge_project = args.forge_project
-                mode = auto_preferences.mode(db, forge_project, number)
-                once = mode == "once-when-ready"
-                if (mode == "manual" or row[0] != head
-                        or not db.execute("""INSERT OR IGNORE INTO automatic_review_attempts
-                            SELECT ?1, ?2, ?3 WHERE NOT ?4 OR NOT EXISTS (
-                                SELECT 1 FROM automatic_review_attempts WHERE project=?1 AND number=?2)""",
-                            (project, number, head, once)).rowcount):
-                    raise ReviewError("Automatic review was disabled or already attempted")
+            if comment == 0 and row[0] != head:
+                raise ReviewError("Automatic review has no queued source head")
             db.execute("UPDATE requests SET head=? WHERE project=? AND number=? AND comment=?",
                        (head, project, number, comment))
             return row[1]
     except sqlite3.Error as err:
         raise ReviewError(f"Review queue: {err}") from err
+
+
+def reserve_automatic_attempt(args, head):
+    """Commit the automatic review's exact head just before its first model call or summary."""
+    project, number, comment = request_row(args)
+    attempt = project, number, head
+    if comment != 0 or not getattr(args, "own_row", False):
+        raise ReviewError("Automatic review was disabled or did not own its queued request")
+    try:
+        with open_queue(args) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            mode = auto_preferences.mode(db, args.forge_project, number)
+            if mode == "manual":
+                raise ReviewError("Automatic review was disabled before reservation")
+            if getattr(args, "automatic_attempt_reserved", None) == attempt:
+                return False
+            inserted = db.execute("""INSERT OR IGNORE INTO automatic_review_attempts
+                SELECT ?1, ?2, ?3 WHERE EXISTS (
+                    SELECT 1 FROM requests WHERE project=?1 AND number=?2 AND comment=0
+                    AND head=?3 AND status='started')
+                AND (NOT ?4 OR NOT EXISTS (
+                    SELECT 1 FROM automatic_review_attempts WHERE project=?1 AND number=?2))""",
+                (*attempt, mode == "once-when-ready"))
+            if not inserted.rowcount:
+                raise ReviewError("Automatic review is no longer running or was already attempted")
+    except sqlite3.Error as err:
+        raise ReviewError(f"Review queue: {err}") from err
+    args.automatic_attempt_reserved = attempt
+    return True
+
+
+def release_unspent_automatic_attempt(args):
+    attempt = args.automatic_attempt_reserved
+    try:
+        with open_queue(args) as db, db:
+            deleted = db.execute("""DELETE FROM automatic_review_attempts
+                WHERE project=?1 AND number=?2 AND head=?3
+                AND EXISTS (SELECT 1 FROM requests WHERE project=?1 AND number=?2 AND comment=0
+                    AND head=?3 AND status='started')""", attempt)
+        if deleted.rowcount:
+            args.automatic_attempt_reserved = None
+    except sqlite3.Error:
+        # Keep the attempt if release cannot be confirmed. The original allowance
+        # finding must still reach the report.
+        pass
 
 
 def prepare_publication(args, report, code):
@@ -778,6 +851,8 @@ def parser():
                         "saved " + ", ".join(FINDINGS_SETTINGS.values()) + " setting for that tier)")
     p.add_argument("--tier", choices=list(TIERS), default="regular",
                    help="Review depth: mid and max add context beyond the patch at 2 and 10 times the token limit")
+    p.add_argument("--pre-existing-advisories", action="store_true",
+                   help="Show bounded pre-existing scanner advisories with exact base/head evidence")
     p.add_argument("--estimate", action="store_true", help="Prepare the inputs and report cost estimate without calling the model")
     p.add_argument("--cache-dir", type=Path, default=Path(os.getenv("XDG_CACHE_HOME", Path.home()/".cache"))/"cursor-pr-review")
     p.add_argument("--post", action="store_true", help="Publish a head-bound summary with --change")
@@ -809,7 +884,7 @@ def help_answer(args):
     if (not args.change or not args.post or args.visual or args.explain_dropped or args.tier != "regular" or args.max_findings is not None
             or args.sarif or args.estimate or args.path or args.head or args.go_report or args.go_analysis_producer
             or args.qualgen_store or args.max_input_tokens is not None or getattr(args, "forge_status", False)
-            or getattr(args, "expected_head", None) is not None):
+            or getattr(args, "expected_head", None) is not None or args.pre_existing_advisories):
         raise ReviewError("--help-comment answers a forge change with fixed text: it takes --change with --post "
                           "and no review option")
     if bool(args.queue) != bool(args.request):
@@ -878,6 +953,8 @@ def execute_review(args, verification_resources):
         raise ReviewError("--visual has no tiers and reports no findings: it takes neither --tier nor --max-findings")
     if args.visual and args.sarif:
         raise ReviewError("--visual reports no findings, so there is nothing to write with --sarif")
+    if args.visual and args.pre_existing_advisories:
+        raise ReviewError("--visual reports no findings, so it shows no --pre-existing-advisories")
     root = args.repo.resolve()
     expected_head = getattr(args, "expected_head", None)
     if expected_head is not None and (not args.change or not valid_sha(expected_head)):
@@ -886,7 +963,7 @@ def execute_review(args, verification_resources):
         raise ReviewError("--expected-change-url requires --change")
     if args.go_analysis_producer and not args.expected_change_url:
         raise ReviewError("--go-analysis-producer requires --expected-change-url")
-    automatic_checkout = None
+    automatic_checkout, base_checkout = None, root
     if args.change:
         project = getattr(args, "forge_project", None)
         if args.request and request_row(args)[2] == 0:
@@ -897,8 +974,9 @@ def execute_review(args, verification_resources):
                                                expected_head)
             automatic_checkout = verification_resources.enter_context(scan_checkout(
                 root, project, number, expected_head, full_history=True))
-            with target_checkout(root, automatic_checkout, project, first["baseRef"], target) as base_checkout:
-                change = automatic_git_change(base_checkout, automatic_checkout, first, target)
+            base_checkout = verification_resources.enter_context(
+                target_checkout(root, automatic_checkout, project, first["baseRef"], target))
+            change = automatic_git_change(base_checkout, automatic_checkout, first, target)
             args.automatic_review_snapshot = first, target
             confirm_automatic_snapshot(args, args.automatic_review_snapshot)
         else:
@@ -947,12 +1025,18 @@ def execute_review(args, verification_resources):
             checkout = resources.enter_context(scan_checkout(root, project, number, change.head))
             if hasattr(args, "sarif_resources"):
                 args.sarif_checkout = checkout
-        patch_base = drift.patch_base(root, checkout, change)
+        patch_base = drift.patch_base(base_checkout, checkout, change)
         if args.change:
-            all_files = classify_absent(checkout, change.head, all_files, base_root=root, base=patch_base,
+            all_files = classify_absent(checkout, change.head, all_files, base_root=base_checkout, base=patch_base,
                                         supplied_base=bool(change.patch_base))
             files = all_files[:len(files)]
-        checks = scan_files(checkout, change.head, files, base_root=root, base=patch_base)
+        advisory = None
+        proof = {}
+        if args.pre_existing_advisories:
+            cap = {"regular": 3, "mid": 4, "max": 6}[args.tier]
+            advisory = dict(cap=cap, items=[], omitted=Counter())
+            proof["advisories"] = advisory
+        checks = scan_files(checkout, change.head, files, base_root=base_checkout, base=patch_base, **proof)
         deadline = time.monotonic() + 180
         for tool, path in missing:
             remaining = deadline - time.monotonic()
@@ -962,7 +1046,10 @@ def execute_review(args, verification_resources):
             else:
                 static[tool, path] = {"tool": tool, "path": path, "source": "local", "state": "could-not-check",
                                       "findings": [], "reason": "static check time budget exhausted"}
-        if args.change:
+        if automatic_checkout is not None:
+            drifted = drift.check(base_checkout, change.head, change.base, files,
+                                  head_repo=None if checkout == base_checkout else checkout)
+        elif args.change:
             drifted = drift.forge(root, checkout, change, bool(project), files)
         else:
             drifted = drift.check(root, change.head, drift_base, files)
@@ -974,7 +1061,7 @@ def execute_review(args, verification_resources):
             except (ReviewError, OSError, ValueError, KeyError, TypeError, AttributeError,
                     subprocess.TimeoutExpired, httpx.HTTPError):
                 notes = None
-        raw = context.gather(args.tier, root, checkout, change, files, drifted, notes)
+        raw = context.gather(args.tier, base_checkout, checkout, change, files, drifted, notes)
     go = None
     if args.go_report:
         go = go_report(args.go_report, change.head)
@@ -1101,6 +1188,8 @@ def execute_review(args, verification_resources):
               "findings": [], "cursor_usage": None, "full_input_tokens": full, "degraded": degraded,
               "drift": drifted, "passes": passes, "context": list(context_fates.values()),
               "verification": {"state": "not-needed"}, "delivered": planned_tier, "max_findings": caps[tier]}
+    if advisory is not None:
+        report["pre_existing_advisories"] = advisory
     if static:
         report["static_checks"] = [static[key] for key in sorted(static)]
     if backend == "cursor" and os.getenv("REVIEW_CURSOR_TEAM_ID"):
@@ -1143,7 +1232,7 @@ def execute_review(args, verification_resources):
         before = len(findings)
         left = budget - report["estimated_input_tokens"]
         report["verification"] = {"state": "unavailable", "before": before}
-        comparison = context.verification_comparison(root, checkout, patch_base, change.head)
+        comparison = context.verification_comparison(base_checkout, checkout, patch_base, change.head)
         check, size = fit_verification(findings, files, left, comparison, model=args.model)
         if check is not None:
             row = {"name": "verification", "estimated_input_tokens": size, "state": "planned"}
@@ -1181,7 +1270,7 @@ def execute_review(args, verification_resources):
         return dict(report, state="findings-dropped"), 2
     unverified = tier != "regular" and any(f.get("verification_status") == "unverified" for f in findings)
     lowered = ((has_text and report["delivered"] != tier) or report["verification"]["state"] == "unavailable" or unverified
-               or any(row["state"] == "failed" for row in passes))
+               or any(row["state"] in ("failed", "monthly-budget-skipped") for row in passes))
     incomplete = bool(omitted or any(c["state"] != "complete" for c in [*checks, *static.values()]))
     if degraded or lowered:
         report["state"] = "degraded"
@@ -1227,6 +1316,8 @@ def visual_review(args, change, files, all_files, checks, static, qualgen, drift
         answer, error = run_pass(row, prompt, anchors, args, change.identity, cap=MAX_FINDINGS, timeout=TIMEOUTS["regular"],
                                  parse=visual.parse_answer, version=visual.VERSION)
         report.update(cursor_invocations=row["model_invocations"], cursor_usage=row.get("model_usage"))
+        if row["state"] == "monthly-budget-skipped":
+            report["monthly_budget"] = row["budget_reason"]
         if answer is None:
             # The map and the deterministic evidence are kept even if the model failed.
             counts["failed"] = len(shown)
@@ -1264,7 +1355,10 @@ def run_request(args):
     if args.post:
         try:
             if before_post is not None:
+                if getattr(args, "automatic_review_denied", False):
+                    raise ReviewError("Automatic review eligibility changed before inference")
                 before_post()
+                reserve_automatic_attempt(args, report["head"])
             publish(args.change, report["head"], report, project=getattr(args, "forge_project", None),
                     state=getattr(args, "forge_state", None))
         except (ReviewError, OSError, ValueError, subprocess.TimeoutExpired) as err:

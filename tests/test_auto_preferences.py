@@ -50,6 +50,7 @@ class AutomaticPreferenceTests(unittest.TestCase):
         args = SimpleNamespace(forge_project=project, own_row=True, queue=self.jobs.path,
                                request=(project.key, str(number), str(comment)))
         cli.claim_head(args, automatic_pin)
+        cli.reserve_automatic_attempt(args, automatic_pin)
         return "reviewed"
 
     def tick(self, notes=(), *, head=HEAD, project=None, fresh=None, live_changes=None, runner=None):
@@ -115,8 +116,9 @@ class AutomaticPreferenceTests(unittest.TestCase):
             auto_preferences.record(db, project, 3, 2, "auto-unsubscribe", 9, 20)
         args = SimpleNamespace(forge_project=project, own_row=True, queue=self.jobs.path, request=job,
                                change=f"{project.slug}#3", expected_change_url=project.change_url(3), expected_head=HEAD)
+        cli.claim_head(args, HEAD)
         with self.assertRaisesRegex(ReviewError, "Automatic review was disabled"):
-            cli.claim_head(args, HEAD)
+            cli.reserve_automatic_attempt(args, HEAD)
         self.assertFalse(self.jobs.automatic_spent(project.key, 3))
         with patch("cursor_pr.cli.automatic_snapshot") as snapshot:
             with self.assertRaisesRegex(ReviewError, "Automatic review has been disabled"):
@@ -140,7 +142,7 @@ class AutomaticPreferenceTests(unittest.TestCase):
         args = cli.parser().parse_args(["--repo", str(self.state), "--change", f"{project.slug}#3",
                                         "--expected-change-url", project.change_url(3), "--expected-head", head,
                                         "--queue", str(self.jobs.path), "--request", job[0], str(job[1]), str(job[2]),
-                                        "--post", "--max-input-tokens", "6000"])
+                                        "--cache-dir", str(self.state / "cache"), "--post", "--max-input-tokens", "6000"])
         args.own_row, args.forge_project, args.forge_state = True, project, self.state
         return project, base, head, args
 
@@ -175,11 +177,11 @@ class AutomaticPreferenceTests(unittest.TestCase):
 
         def inference(*_, **__):
             notes.append(self.note("/review unsubscribe", 2))
-            return dict(findings=[], dropped=[], cursor_usage={"input_tokens": 30}), False
+            return dict(findings=[], dropped=[], cursor_usage={"input_tokens": 30})
 
         with patch("cursor_pr.cli.automatic_snapshot", return_value=(self.change(project, head), base)), \
                 patch("cursor_pr.discovery.comment_threads", return_value=({3: notes}, True)), \
-                patch("cursor_pr.cli.review", side_effect=inference) as model, \
+                patch("cursor_pr.engine.invoke", side_effect=inference) as model, \
                 patch("cursor_pr.cli.publish") as publish, patch("cursor_pr.cli.forge_status.outcome") as status, \
                 patch("cursor_pr.cli.inline.outcome") as inline:
             report, code = cli.run_request(args)
@@ -216,7 +218,7 @@ class AutomaticPreferenceTests(unittest.TestCase):
 
         with patch("cursor_pr.cli.automatic_snapshot", side_effect=snapshot), \
                 patch("cursor_pr.discovery.comment_threads", return_value=({3: notes}, True)), \
-                patch("cursor_pr.cli.review", return_value=(dict(findings=[], dropped=[]), False)) as model, \
+                patch("cursor_pr.engine.invoke", return_value=dict(findings=[], dropped=[])) as model, \
                 patch("cursor_pr.cli.publish") as publish:
             if inferred:
                 report, code = cli.run_request(args)
@@ -235,7 +237,7 @@ class AutomaticPreferenceTests(unittest.TestCase):
         self.check_stop_during_snapshot(2, inferred=False)
 
     def test_stop_created_during_prepublication_identity_read(self):
-        self.check_stop_during_snapshot(3, inferred=True)
+        self.check_stop_during_snapshot(4, inferred=True)
 
     def test_target_moved_during_prepublication_command_refresh(self):
         project, base, head, args = self.child_args()
@@ -247,19 +249,44 @@ class AutomaticPreferenceTests(unittest.TestCase):
 
         def comments(*_, **__):
             nonlocal target
-            if len(reads) == 3:  # The command read between the publication identity checks.
+            if len(reads) == 4:  # The command read between the publication identity checks.
                 target = NEXT
             return {3: []}, True
 
         with patch("cursor_pr.cli.automatic_snapshot", side_effect=snapshot), \
                 patch("cursor_pr.discovery.comment_threads", side_effect=comments), \
-                patch("cursor_pr.cli.review", return_value=(dict(findings=[], dropped=[]), False)) as model, \
+                patch("cursor_pr.engine.invoke", return_value=dict(findings=[], dropped=[])) as model, \
                 patch("cursor_pr.cli.publish") as publish:
             report, code = cli.run_request(args)
         self.assertEqual(("failed", 2), (report["publication"], code))
         self.assertIn("Automatic review eligibility changed", report["publication_error"])
         self.assertTrue(self.jobs.automatic_spent(project.key, 3))
         model.assert_called_once()
+        publish.assert_not_called()
+
+    def test_stop_committed_during_inference_snapshot_prevents_monthly_debit(self):
+        project, base, head, args = self.child_args()
+        args.forge_project = replace(project, monthly_input_tokens=5000)
+        reads = []
+
+        def snapshot(*_, **__):
+            reads.append(None)
+            if len(reads) == 3:
+                with closing(sqlite3.connect(self.jobs.path)) as db:
+                    auto_preferences.record(db, project, 3, 2, "auto-unsubscribe", 9, 20)
+            return self.change(project, head), base
+
+        with patch("cursor_pr.cli.automatic_snapshot", side_effect=snapshot), \
+                patch("cursor_pr.discovery.comment_threads", return_value=({3: []}, True)), \
+                patch("cursor_pr.cli.monthly_budget.reserve_project") as monthly, \
+                patch("cursor_pr.engine.invoke") as model, patch("cursor_pr.cli.publish") as publish:
+            report, code = cli.run_request(args)
+        self.assertEqual(("failed", 2), (report["publication"], code))
+        self.assertIn("eligibility changed before inference", report["publication_error"])
+        self.assertFalse(self.jobs.automatic_spent(project.key, 3))
+        self.assertEqual(("stopped", 9), self.jobs.auto_preference(project, 3))
+        monthly.assert_not_called()
+        model.assert_not_called()
         publish.assert_not_called()
 
     def test_stop_created_after_status_suppresses_inline_publication(self):
@@ -278,7 +305,7 @@ class AutomaticPreferenceTests(unittest.TestCase):
 
         with patch("cursor_pr.cli.automatic_snapshot", return_value=(self.change(project, head), base)), \
                 patch("cursor_pr.discovery.comment_threads", return_value=({3: notes}, True)), \
-                patch("cursor_pr.cli.review", return_value=(dict(findings=[], dropped=[]), False)), \
+                patch("cursor_pr.engine.invoke", return_value=dict(findings=[], dropped=[])), \
                 patch("cursor_pr.cli.publish") as summary, \
                 patch("cursor_pr.cli.forge_status.outcome", side_effect=status) as check, \
                 patch("cursor_pr.cli.inline.outcome", side_effect=inline) as comments:
