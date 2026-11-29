@@ -5,7 +5,7 @@ import re
 import time
 
 from .engine import tokens
-from .source import blob_prefix, command_prefix, valid_sha
+from .source import command_prefix, valid_sha
 
 RULE_FILE = ".assay-review.md"
 MAX_RULE_FILES = 64
@@ -31,14 +31,15 @@ class Rule:
 def candidate_paths(paths):
     """Search only exact ancestor paths, with bounded Git arguments and no recursive tree scan.
 
-    Shallow ancestors come first across all paths, so a few deep paths cannot use up the argument
-    budget before a short ancestor of another path is named.
+    Ancestors are named one depth at a time across all reviewed directories, so a few deep paths
+    cannot use up the argument budget before a short ancestor of another path is named. Collection
+    stops once the budget is spent, so the work is bounded by it rather than by how deep paths go.
     """
     candidates = {RULE_FILE}
     remaining = MAX_PATH_ARGUMENT_BYTES - len(RULE_FILE) - 1
     unknown = False
-    ancestors = {}
-    for path in sorted(paths):
+    directories = set()
+    for path in paths:
         parts = path.split("/")
         if "\x00" in path or any(part in ("", ".", "..") for part in parts):
             continue
@@ -48,34 +49,46 @@ def candidate_paths(paths):
             # Its ancestors cannot be named in a UTF-8 pathspec, so their rules are unknown.
             unknown = True
             continue
-        prefix = ""
-        for depth, part in enumerate(parts[:-1], 1):
-            prefix += part + "/"
-            name = prefix + RULE_FILE
-            size = len(name.encode("utf-8")) + 1
-            if size > remaining:
-                # Deeper ancestors of this path are longer still and cannot fit either.
-                unknown = True
-                break
-            ancestors.setdefault(name, (depth, size))
-    for name, (_, size) in sorted(ancestors.items(), key=lambda item: (item[1][0], item[0])):
-        if size > remaining:
-            unknown = True
-            continue
-        candidates.add(name)
-        remaining -= size
+        if len(parts) > 1:
+            directories.add(path.rpartition("/")[0])
+    # Each entry is a directory and where its next, one-deeper ancestor ends.
+    level = [(directory, directory.find("/")) for directory in sorted(directories)]
+    while level:
+        named, deeper, spent, full = {}, [], 0, False
+        for directory, end in level:
+            prefix = directory if end < 0 else directory[:end]
+            name = prefix + "/" + RULE_FILE
+            if name not in named:
+                size = len(name.encode("utf-8")) + 1
+                if size > remaining - spent:
+                    unknown = True
+                    if size > remaining:
+                        # Deeper ancestors of this directory are longer still and cannot fit either.
+                        continue
+                    full = True
+                    break
+                named[name] = size
+                spent += size
+            if end >= 0:
+                deeper.append((directory, directory.find("/", end + 1)))
+        candidates.update(named)
+        remaining -= spent
+        if full:
+            break
+        level = deeper
     return candidates, unknown
 
 
-def candidate_entries(repo, base, candidates, deadline):
+def candidate_entries(repo, base, candidates, deadline, lazy):
+    """The matching tree entries and whether the listing was clipped, or None when unavailable."""
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        return None, False
-    arguments = ["git", "--no-replace-objects", "--literal-pathspecs", "-C", str(repo), "ls-tree", "-z",
-                 "--full-tree", base + "^{commit}", "--", *sorted(candidates)]
+        return None
+    arguments = ["git", *LAZY_OPTIONS[lazy], "--no-replace-objects", "--literal-pathspecs", "-C", str(repo),
+                 "ls-tree", "-z", "--full-tree", base + "^{commit}", "--", *sorted(candidates)]
     tree = command_prefix(arguments, MAX_TREE_BYTES + 1, timeout=remaining)
     if tree is None:
-        return None, False
+        return None
     entries = []
     for entry in tree[:MAX_TREE_BYTES].split(b"\0")[:-1]:
         metadata, _, path = entry.partition(b"\t")
@@ -87,7 +100,32 @@ def candidate_entries(repo, base, candidates, deadline):
             mode, _, oid = metadata.split()
             entries.append((name, mode, oid))
     # Keep missing or non-regular candidates from consuming a regular file slot.
-    return sorted(entries, key=lambda item: (item[1] not in REGULAR_MODES, item[0].count("/"), item[0])), len(tree) > MAX_TREE_BYTES
+    ordered = sorted(entries, key=lambda item: (item[1] not in REGULAR_MODES, item[0].count("/"), item[0]))
+    return ordered, len(tree) > MAX_TREE_BYTES
+
+
+# A partial clone fetches a missing object on demand, which can stall. Every checkout is first
+# asked for objects it already holds; only then may one fetch, with whatever time is left.
+LAZY_OPTIONS = {False: ("--no-lazy-fetch",), True: ()}
+
+
+def read_blob(repo, oid, deadline, lazy):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return None
+    command = ["git", *LAZY_OPTIONS[lazy], "--no-replace-objects", "--literal-pathspecs", "-C", str(repo),
+               "cat-file", "blob", oid]
+    return command_prefix(command, MAX_FILE_BYTES + 1, timeout=remaining)
+
+
+def first_read(repositories, attempt):
+    """Try every checkout without fetching, then every checkout with fetching allowed."""
+    for lazy in (False, True):
+        for repo in repositories:
+            result = attempt(repo, lazy)
+            if result is not None:
+                return repo, result
+    return None, None
 
 
 def load(root, checkout, base, paths):
@@ -102,15 +140,14 @@ def load(root, checkout, base, paths):
     deadline = time.monotonic() + READ_SECONDS
     paths, report["tree_capped"] = candidate_paths(paths)
     repositories = tuple(dict.fromkeys((root, checkout)))
-    for repo in repositories:
-        entries, clipped = candidate_entries(repo, base, paths, deadline)
-        if entries is not None:
-            report["tree_capped"] |= clipped
-            break
-    else:
+    repo, listed = first_read(repositories, lambda repo, lazy: candidate_entries(repo, base, paths, deadline, lazy))
+    if listed is None:
         if time.monotonic() >= deadline:
             report["state"] = "timed-out"
         return [], report
+    entries, clipped = listed
+    report["tree_capped"] |= clipped
+    readers = tuple(dict.fromkeys((repo, *repositories)))
 
     found, total = [], 0
     report["state"] = "available"
@@ -122,11 +159,7 @@ def load(root, checkout, base, paths):
         if mode not in REGULAR_MODES:
             report["omitted"].append({"path": path, "reason": "not a regular file"})
             continue
-        data = None
-        for candidate_checkout in dict.fromkeys((repo, *repositories)):
-            data = blob_prefix(candidate_checkout, oid.decode("ascii"), MAX_FILE_BYTES + 1, deadline)
-            if data is not None:
-                break
+        _, data = first_read(readers, lambda reader, lazy: read_blob(reader, oid.decode("ascii"), deadline, lazy))
         if data is None:
             report["omitted"].append({"path": path, "reason": "could not read"})
         elif len(data) > MAX_FILE_BYTES or total + len(data) > MAX_TOTAL_BYTES:

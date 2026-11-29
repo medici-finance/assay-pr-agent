@@ -1,6 +1,7 @@
 import subprocess
 from types import SimpleNamespace
 import tempfile
+import tracemalloc
 import time
 import unittest
 from pathlib import Path
@@ -87,12 +88,12 @@ class ReviewRulesTests(unittest.TestCase):
         rules, report = review_rules.load(absent, self.root, base, {"src/a.py"})
         self.assertEqual([rule.text for rule in rules], ["from the trusted target"])
         self.assertEqual(report["state"], "available")
-        read = review_rules.blob_prefix
+        read = review_rules.read_blob
 
         def blob(repo, *args):
             return None if repo == self.root else read(self.root, *args)
 
-        with patch.object(review_rules, "blob_prefix", side_effect=blob):
+        with patch.object(review_rules, "read_blob", side_effect=blob):
             rules, report = review_rules.load(self.root, absent, base, {"src/a.py"})
         self.assertEqual([rule.text for rule in rules], ["from the trusted target"])
 
@@ -207,7 +208,7 @@ class ReviewRulesTests(unittest.TestCase):
             return None
 
         with patch.object(review_rules, "time", SimpleNamespace(monotonic=lambda: now[0])), \
-             patch.object(review_rules, "blob_prefix", side_effect=slow):
+             patch.object(review_rules, "read_blob", side_effect=slow):
             rules, report = review_rules.load(self.root, self.root, base, {"src/app.py"})
         self.assertEqual(rules, [])
         self.assertEqual(report["state"], "available")
@@ -263,17 +264,63 @@ class ReviewRulesTests(unittest.TestCase):
         self.write("b/.assay-review.md", "second")
         base = self.commit()
         now = [0]
-        read = review_rules.blob_prefix
+        read = review_rules.read_blob
 
-        def last_read(repo, spec, limit, deadline):
-            data = read(repo, spec, limit, time.monotonic() + 5)
+        def last_read(repo, oid, deadline, lazy):
+            data = read(repo, oid, deadline, lazy)
             now[0] = review_rules.READ_SECONDS + 1
             return data
 
         with patch.object(review_rules, "MAX_RULE_FILES", 1), \
              patch.object(review_rules, "time", SimpleNamespace(monotonic=lambda: now[0])), \
-             patch.object(review_rules, "blob_prefix", side_effect=last_read):
+             patch.object(review_rules, "read_blob", side_effect=last_read):
             rules, report = review_rules.load(self.root, self.root, base, {"a/x.py", "b/x.py"})
         self.assertEqual(len(rules), 1)
         self.assertEqual(report["unread_matching_rules"], 1)
         self.assertFalse(report["timed_out"])
+
+    def test_candidate_collection_is_bounded_by_the_argument_budget(self):
+        paths = {f"t{top:03d}/" + "/".join(f"{top:03d}x{depth:03d}" + "d" * 12 for depth in range(150)) + "/a.py"
+                 for top in range(300)}
+        tracemalloc.start()
+        try:
+            candidates, unknown = review_rules.candidate_paths(paths)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertTrue(unknown)
+        self.assertLess(peak, 8 * 1024 * 1024)
+        self.assertLessEqual(sum(len(name.encode()) + 1 for name in candidates), review_rules.MAX_PATH_ARGUMENT_BYTES)
+        # Every top-level ancestor is named before any deeper one.
+        self.assertTrue(all(f"t{top:03d}/{review_rules.RULE_FILE}" in candidates for top in range(300)))
+
+    def test_local_objects_in_any_checkout_are_read_before_a_lazy_fetch(self):
+        self.write("src/.assay-review.md", "from the trusted target")
+        base = self.commit()
+        self.git("config", "uploadpack.allowFilter", "true")
+        clones = tempfile.TemporaryDirectory()
+        self.addCleanup(clones.cleanup)
+        primary = Path(clones.name) / "partial"
+        subprocess.check_call(["git", "clone", "-q", "--no-checkout", "--filter=blob:none",
+                               f"file://{self.root}", str(primary)])
+        oid = self.git("rev-parse", f"{base}:src/.assay-review.md")
+        missing = subprocess.run(["git", "-C", str(primary), "rev-list", "--missing=print", "--objects", base],
+                                 capture_output=True, text=True, check=True).stdout
+        self.assertIn("?" + oid, missing)
+        calls = []
+        run = review_rules.command_prefix
+
+        def recorded(args, limit, **options):
+            calls.append(args)
+            return run(args, limit, **options)
+
+        with patch.object(review_rules, "command_prefix", side_effect=recorded):
+            rules, report = review_rules.load(primary, self.root, base, {"src/a.py"})
+        self.assertEqual([rule.text for rule in rules], ["from the trusted target"])
+        reads = [args for args in calls if "cat-file" in args]
+        self.assertTrue(reads)
+        self.assertTrue(all("--no-lazy-fetch" in args for args in reads), reads)
+        self.assertEqual(reads[-1][reads[-1].index("-C") + 1], str(self.root))
+        # With no local copy anywhere, the remaining time still allows the on-demand fetch.
+        rules, report = review_rules.load(primary, primary, base, {"src/a.py"})
+        self.assertEqual([rule.text for rule in rules], ["from the trusted target"])
