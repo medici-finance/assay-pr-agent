@@ -137,7 +137,9 @@ class TierTests(unittest.TestCase):
         self.assertIn("Unverified Real", cli.finding_line(report["findings"][0]))
 
     def test_mid_adds_context_to_the_plain_prompt_and_verifies_the_findings(self):
-        self.answers(verification=verified_answer(dict(finding(42, "Real"), verification_status="confirmed")))
+        summary = {"line": 42, "quote": "    return value * 2", "trigger": "Call compute with 1",
+                   "consequence": "It returns 2 instead of 1"}
+        self.answers(verification=verified_answer(dict(finding(42, "Real"), verification_summary=summary)))
         code, report = self.check("--tier", "mid")
         (first, prompt), (second, check) = self.prompts()
         self.assertEqual((first, second), ("review", "verification"))
@@ -154,9 +156,23 @@ class TierTests(unittest.TestCase):
         self.assertIn("Base source (src/app.py)", check)
         self.assertIn("Head source (src/app.py)", check)
         self.assertIn("compare the same concrete scenario on base and head", check)
+        self.assertIn("triggering condition and observable effect", check)
         self.assertEqual((code, report["state"], report["delivered"]), (0, "reviewed", "mid"))
         self.assertEqual([(f["line"], f["title"]) for f in report["findings"]], [(42, "Real")])
         self.assertEqual(report["findings"][0]["verification_status"], "confirmed")
+        expected = dict(summary, quote="return value * 2")
+        self.assertEqual(report["findings"][0]["verification_summary"], expected)
+        with patch.object(cli, "post_comment") as post:
+            cli.publish("org/repo#1", self.head, report)
+        comment = post.call_args.args[3]
+        self.assertIn("Verification details for ` Real ` at ` src/app.py `:42.", comment)
+        self.assertIn("Trigger ` Call compute with 1 `. Consequence ` It returns 2 instead of 1 `.", comment)
+        with patch.dict(os.environ, {"REVIEW_WITHHELD_IDENTIFIERS": "Call compute"}), \
+             patch.object(cli, "post_comment") as post:
+            cli.publish("org/repo#1", self.head, report)
+        comment = post.call_args.args[3]
+        self.assertIn("Verification details unavailable for ` Real ` at ` src/app.py `:42.", comment)
+        self.assertNotIn("Call compute", comment)
         self.assertIn("Confirmed Real", cli.finding_line(report["findings"][0]))
         self.assertIn("Unverified Real", cli.finding_line(dict(report["findings"][0], verification_status="unverified")))
         self.assertEqual(report["verification"], {"state": "filtered", "before": 2, "after": 1})
@@ -165,6 +181,28 @@ class TierTests(unittest.TestCase):
                           "surrounding code": "included", "call sites": "included"})
         self.assertEqual(report["cursor_invocations"], 2)
         self.assertLessEqual(report["estimated_input_tokens"], report["max_input_tokens"])
+        code, cached = self.check("--tier", "mid")
+        self.assertEqual((code, cached["cache_hit"], cached["cursor_invocations"]), (0, True, 0))
+        self.assertEqual(cached["findings"][0]["verification_summary"], expected)
+
+    def test_verification_details_require_an_exact_cited_line_and_a_confirmed_verdict(self):
+        original = finding(42, "Real")
+        anchors = {"src/app.py": {41: "def compute(value):\n", 42: "    return value * 2\n"}}
+        summary = {"line": 42, "quote": "return value * 2", "trigger": "The caller expects its input back",
+                   "consequence": "The return value is doubled"}
+        for verdict, details, verification in (
+                ("confirmed", None, True), ("confirmed", dict(summary, line=41, quote="def compute(value):"), True),
+                ("confirmed", dict(summary, quote="return value"), True),
+                ("confirmed", dict(summary, trigger=""), True),
+                ("confirmed", dict(summary, trigger="a" * (engine.VERIFICATION_TEXT_LIMIT + 1)), True),
+                ("confirmed", dict(summary, consequence="two\nlines"), True),
+                ("unverified", summary, True), ("unverified", summary, False)):
+            with self.subTest(verdict=verdict, details=details, verification=verification):
+                result = answer(dict(original, verification_status=verdict, verification_summary=details))
+                raw = json.dumps(dict(type="result", subtype="success", is_error=False, result=result))
+                parsed = engine.parse_answer(raw, anchors, verification=verification)
+                self.assertEqual(parsed["dropped"], [])
+                self.assertNotIn("verification_summary", parsed["findings"][0])
 
     def test_a_completed_verifier_can_leave_the_review_degraded(self):
         self.answers(verification=verified_answer(
@@ -175,7 +213,9 @@ class TierTests(unittest.TestCase):
         self.assertEqual([row["verification_status"] for row in report["findings"]], ["confirmed", "unverified"])
         with patch.object(cli, "post_comment") as post:
             cli.publish("org/repo#1", self.head, report)
-        self.assertIn("Some retained findings are unverified.", post.call_args.args[3])
+        comment = post.call_args.args[3]
+        self.assertIn("Some retained findings are unverified.", comment)
+        self.assertIn("Verification details unavailable for ` Real ` at ` src/app.py `:42.", comment)
 
     def test_max_estimates_each_prompt_with_the_selected_model(self):
         model = "gpt-4-turbo"

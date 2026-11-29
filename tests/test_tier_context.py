@@ -115,7 +115,7 @@ class TierContextTests(unittest.TestCase):
         finding = dict(path="app.py", line=1, end_line=1, title="Example", message="Example defect")
 
         def comparison(file, start, end, radius):
-            return [f"Source excerpt radius {radius} " + "context " * (radius * 8)]
+            return [f"Source excerpt radius {radius} " + "context " * (radius * 64)]
 
         patch_only = engine.verification([finding], [file], radius=15)
         variants = {radius: engine.verification([finding], [file], radius=15, comparison=comparison,
@@ -127,6 +127,19 @@ class TierContextTests(unittest.TestCase):
                 prompt, size = engine.fit_verification([finding], [file], limit, comparison)
                 self.assertEqual((prompt, size), (expected, limit))
                 self.assertIn("16  line_16()", prompt)
+
+    def test_verification_without_a_summary_still_fits_at_the_original_limit(self):
+        file = File("app.py", "@@ -1 +1 @@\n-old()\n+new()\n", "modified")
+        finding = dict(path="app.py", line=1, end_line=1, title="Example", message="Example defect")
+        def comparison(*args):
+            return ["one source excerpt"]
+
+        for excerpt in (None, comparison):
+            with self.subTest(excerpt=excerpt):
+                original = engine.verification([finding], [file], comparison=excerpt, with_summary=False)
+                limit = engine.tokens(original)
+                self.assertEqual(engine.fit_verification([finding], [file], limit, comparison), (original, limit))
+                self.assertNotIn("verification_summary", original)
 
     def test_verification_keeps_the_old_lines_of_a_replacement_at_the_start_of_a_hunk(self):
         issue = dict(path="app.py", line=11, end_line=11, title="Changed behavior", message="Check the replacement.")

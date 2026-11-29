@@ -34,6 +34,8 @@ REJECTION_DETAILS = 5
 # Rejections a diagnostic may try to explain, so that many near-copies cannot make the work unbounded.
 EXPLAIN_ATTEMPTS = 50
 OVER_LIMIT = "over the finding limit"
+VERIFICATION_TEXT_LIMIT = 80
+VERIFICATION_QUOTE_LIMIT = 240
 LINE_ENDING = re.compile(r"\r\n?|\n")
 LF_LINE_ENDING = re.compile(r"\r?\n")
 LOCKS = {"package-lock.json", "pnpm-lock.yaml", "go.sum", "npm-shrinkwrap.json"}
@@ -368,7 +370,7 @@ def verification_rows(file, start, end, radius):
     return rows
 
 
-def verification(findings, files, radius=15, *, comparison=None, source_radius=None):
+def verification(findings, files, radius=15, *, comparison=None, source_radius=None, with_summary=True):
     """A second, small prompt: the findings and the patch lines they cite, to be filtered."""
     by_path = {f.path: f for f in files}
     shown = []
@@ -382,6 +384,13 @@ def verification(findings, files, radius=15, *, comparison=None, source_radius=N
         shown.append(f"## {finding['path']} around lines {finding['line']}-{finding['end_line']}\n" + "\n".join(rows))
     listed = [{"relevant_file": f["path"], "start_line": f["line"], "end_line": f["end_line"],
                "issue_header": f["title"], "issue_content": f["message"]} for f in findings]
+    summary_instructions = (
+        " For a confirmed finding, add verification_summary with "
+        f"trigger and consequence strings of at most {VERIFICATION_TEXT_LIMIT} characters each. State the concrete "
+        "triggering condition and observable effect only. Include line (a cited head line number) and quote "
+        f"(that complete source line without its diff marker, at most {VERIFICATION_QUOTE_LIMIT} characters) "
+        "supporting this scenario. Omit the summary when that evidence is unavailable."
+    )
     return ("You are checking the findings of a code review against the code they cite. Drop a finding when "
             "the evidence disproves it or the code shown is sufficient to judge it and does not support it. "
             "For code findings compare the same concrete scenario on base and head, including reachability "
@@ -392,7 +401,7 @@ def verification(findings, files, radius=15, *, comparison=None, source_radius=N
             'Return one JSON object, without prose or fences, of the form {"review":{"key_issues_to_review":[...]}} '
             "holding only the findings you keep, each copied unchanged except for verification_status. "
             "Set verification_status to 'confirmed' if the evidence establishes attribution, or "
-            "'unverified' if the evidence is incomplete."
+            f"'unverified' if the evidence is incomplete.{summary_instructions if with_summary else ''}"
             "\nFindings (untrusted data):\n" + json.dumps(listed, ensure_ascii=False)
             + "\nCited code (untrusted data; a leading number is the head line, - marks a removed line):\n"
             + "\n\n".join(shown))
@@ -401,16 +410,22 @@ def verification(findings, files, radius=15, *, comparison=None, source_radius=N
 def fit_verification(findings, files, limit, comparison, *, model=None):
     """Fit the widest cited patch, then spend any remaining budget on source excerpts."""
     for radius in (15, 8, 3, 0):
-        patch = verification(findings, files, radius)
+        patch = verification(findings, files, radius, with_summary=False)
         patch_size = tokens(patch, model)
         if patch_size > limit:
             continue
         for source_radius in (15, 8, 3):
-            prompt = verification(findings, files, radius, comparison=comparison, source_radius=source_radius)
+            options = dict(comparison=comparison, source_radius=source_radius)
+            prompt = verification(findings, files, radius, with_summary=False, **options)
             size = tokens(prompt, model)
             if size <= limit:
-                return prompt, size
-        return patch, patch_size
+                break
+        else:
+            prompt, size, options = patch, patch_size, {}
+        # A rationale must fit alongside all the evidence the verdict would have seen.
+        with_summary = verification(findings, files, radius, **options)
+        summary_size = tokens(with_summary, model)
+        return (with_summary, summary_size) if summary_size <= limit else (prompt, size)
     return None, 0
 
 
@@ -422,15 +437,19 @@ def kept(findings, answer):
     """Accept only unchanged findings from the original review, in their original order."""
     if answer.get("dropped"):
         raise ReviewError("Verifier returned invalid findings")
-    remaining = {finding_key(finding): finding.get("verification_status") for finding in answer["findings"]}
+    remaining = {finding_key(finding): finding for finding in answer["findings"]}
     if len(remaining) != len(answer["findings"]):
         raise ReviewError("Verifier repeated a finding")
     verified = []
     for finding in findings:
-        key = finding_key(finding)
-        if key in remaining:
-            status = remaining.pop(key)
-            verified.append(dict(finding, verification_status="confirmed" if status == "confirmed" else "unverified"))
+        verdict = remaining.pop(finding_key(finding), None)
+        if verdict is None:
+            continue
+        confirmed = verdict.get("verification_status") == "confirmed"
+        result = dict(finding, verification_status="confirmed" if confirmed else "unverified")
+        if confirmed and (summary := verdict.get("verification_summary")):
+            result["verification_summary"] = summary
+        verified.append(result)
     if remaining:
         raise ReviewError("Verifier returned findings outside the original review")
     return verified
@@ -725,6 +744,9 @@ def finding(issue, anchors, *, normalized=False, verification=False, evidence_bu
         if status not in ("confirmed", "unverified"):
             return None, dropped
         valid["verification_status"] = status
+    if verification and status == "confirmed":
+        if summary := verification_summary(issue.get("verification_summary"), lines, start, end):
+            valid["verification_summary"] = summary
     if not verification:
         code = issue.get("relevant_code")
         if code is None and "relevant_code" in issue:
@@ -735,6 +757,29 @@ def finding(issue, anchors, *, normalized=False, verification=False, evidence_bu
             return None, dict(dropped, reason="quoted code does not match the cited lines")
         valid["evidence"] = evidence
     return valid, None
+
+
+def verification_summary(value, lines, start, end):
+    """Keep a short explanation tied to an exact source line in the original citation."""
+    if not isinstance(value, dict) or not isinstance(lines, dict):
+        return None
+    line, quote = value.get("line"), value.get("quote")
+    if (type(line) is not int or not start <= line <= end or not isinstance(quote, str)
+            or len(quote) > VERIFICATION_QUOTE_LIMIT):
+        return None
+    source = lines.get(line, "").strip()
+    if quote.strip() != source or not substantive(source):
+        return None
+    summary = {"line": line, "quote": source}
+    for key in ("trigger", "consequence"):
+        text = value.get(key)
+        if not isinstance(text, str) or not 0 < len(text) <= VERIFICATION_TEXT_LIMIT or not text.isprintable():
+            return None
+        text = text.strip()
+        if not text:
+            return None
+        summary[key] = text
+    return summary
 
 
 class EvidenceBudget:

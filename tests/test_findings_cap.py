@@ -156,9 +156,12 @@ class UpperBoundCommentTests(unittest.TestCase):
         self.assertEqual(cap, 12)
         findings = [dict(path=wide * 300 + f"/{n}.py", line=99999, end_line=99999, title=wide * 2000,
                          message=wide * 2000) for n in range(cap)]
+        summary = {"line": 99999, "quote": "example()", "trigger": wide * 80, "consequence": wide * 80}
+        verified = [dict(row, verification_status="confirmed", verification_summary=summary) for row in findings]
         for tier in cli.TIERS:
             with self.subTest(tier=tier):
-                report = {"provider": "cursor", "state": "degraded", "tier": tier, "findings": findings,
+                tier_findings = findings if tier == "regular" else verified
+                report = {"provider": "cursor", "state": "degraded", "tier": tier, "findings": tier_findings,
                           "checks": [], "omitted": [wide * 300] * 5, "degraded": [wide * 300] * 60,
                           "full_input_tokens": 999999, "max_input_tokens": 60000, "prompt_limit": 105000,
                           "base_input_tokens": 6000, "estimated_input_tokens": 59999, "max_findings": cap,
@@ -174,6 +177,8 @@ class UpperBoundCommentTests(unittest.TestCase):
                 comment = post.call_args.args[3]
                 self.assertLessEqual(len(comment.encode("utf-8")), cli.FORGE_COMMENT_BYTES)
                 self.assertEqual(comment.count(" — "), cap)
+                if tier != "regular":
+                    self.assertIn("verification, check and history rows omitted from this comment", comment)
                 report.update(explain_dropped=True, dropped=[dict(path=wide * 300, line=99999, end_line=100000,
                     reason="quoted code does not match the cited lines", diff_markers=True)] * 5)
                 with patch.object(cli, "post_comment") as post:

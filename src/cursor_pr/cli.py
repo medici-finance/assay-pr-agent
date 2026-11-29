@@ -329,6 +329,16 @@ def finding_line(issue, *, compact=False, shorten_path=False, clip=None):
     return f"- {fence(path)}:{issue['line']} — {title}. {message}" + (" (shortened)" if clip else "")
 
 
+def verification_line(issue):
+    title = fence(issue["title"], 60)
+    path = fence(issue["path"], 100)
+    summary = issue.get("verification_summary")
+    if summary and not any(scanners.withheld(summary[key]) for key in ("trigger", "consequence")):
+        return (f"- Verification details for {title} at {path}:{summary['line']}. "
+                f"Trigger {fence(summary['trigger'])}. Consequence {fence(summary['consequence'])}.")
+    return f"- Verification details unavailable for {title} at {path}:{issue['line']}."
+
+
 def size_of(text):
     return len(text.encode("utf-8"))
 
@@ -397,7 +407,8 @@ def fit_comment_rows(rows, allowance, label, *, already_omitted=0):
     return "".join(included) + omission_notice(omitted, label)
 
 
-def fit_tier_comment(header, findings, coverage, extra_coverage, outside, details, footer, *, coverage_label):
+def fit_tier_comment(header, findings, coverage, extra_coverage, outside, details, footer, *, coverage_label,
+                     evidence_label):
     """Keep finding summaries and coverage before spending space on optional evidence."""
     body = comment_text(header + ["Some review details were shortened to fit the forge comment."])
     end = comment_text(footer)
@@ -409,7 +420,6 @@ def fit_tier_comment(header, findings, coverage, extra_coverage, outside, detail
              for full, short in zip(exact, abbreviated, strict=True)]
     space -= sum(len(row.encode("utf-8")) for row in model)
 
-    evidence_label = "check and history rows"
     outside_label = "files outside review coverage"
     evidence_notice = len(omission_notice(len(details), evidence_label).encode("utf-8"))
     outside_notice = len(omission_notice(len(outside), outside_label).encode("utf-8"))
@@ -568,6 +578,8 @@ def publish(address, head, report, *, project=None, state=None):
     # so the reviewer identity never posts a Markdown link or @mention for an attacker.
     header, body = body, []
     findings = [finding_line(issue) for issue in report["findings"]]
+    verification = [verification_line(issue) for issue in report["findings"]
+                    if issue.get("verification_status") == "confirmed"]
     # Keep the counts even when the comment needs to shorten its evidence.
     dropped_counts = Counter(item["reason"] for item in report.get("dropped", []))
     for reason, count in sorted(dropped_counts.items()):
@@ -624,17 +636,19 @@ def publish(address, head, report, *, project=None, state=None):
     extra = [f"- {extra_label}: {extra_coverage} more files"] if extra_coverage else []
     def format_comment(lines):
         footer = receipt.footer(lines)
-        text = comment_text(intro + coverage + extra + header + findings + body + outside + footer)
+        details = verification + body
+        text = comment_text(intro + coverage + extra + header + findings + details + outside + footer)
         # The forge helper refuses a body over 16 KiB: shorten rather than lose the whole comment.
         if tier == "regular" and findings and size_of(text) > FORGE_COMMENT_BYTES:
             before = comment_text(intro + coverage + extra + header + ["Some findings were shortened to fit the forge comment."])
-            after = comment_text(body + outside + footer)
+            after = comment_text(details + outside + footer)
             rows = bounded_findings(report["findings"], FORGE_COMMENT_BYTES - size_of(before + after))
             if rows is not None:
                 text = before + "".join(rows) + after
         if size_of(text) > FORGE_COMMENT_BYTES:
-            text = fit_tier_comment(intro + header, report["findings"], coverage, extra_coverage, outside, body, footer,
-                                    coverage_label=coverage_label)
+            evidence_label = "verification, check and history rows" if verification else "check and history rows"
+            text = fit_tier_comment(intro + header, report["findings"], coverage, extra_coverage, outside, details,
+                                    footer, coverage_label=coverage_label, evidence_label=evidence_label)
         return text
 
     text, options = render_publication(format_comment, report, FORGE_COMMENT_BYTES)
@@ -1049,7 +1063,7 @@ def execute_review(args, verification_resources):
         completed.append((row["name"], blocks))
         for path, lines in locations.items():
             if lines:
-                coverage.setdefault(path, set()).update(lines)
+                coverage.setdefault(path, {}).update(lines)
         if depth == "max":
             deep_findings = answer["findings"]
         findings = merge_findings(findings, answer["findings"])
