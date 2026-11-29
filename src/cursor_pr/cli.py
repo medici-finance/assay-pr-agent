@@ -18,7 +18,7 @@ import httpx
 from unidiff.errors import UnidiffParseError
 import yaml
 
-from . import context, drift, engine, history, providers, receipt, sarif, scanners
+from . import context, drift, engine, history, providers, receipt, sarif, scanners, severity
 from .scanners import fence
 from .login import auth_mode, login_directory
 from .setup import (locked, apply_saved_setup, load_provider_key, max_findings, max_input_tokens, state_dir,
@@ -326,7 +326,8 @@ def finding_line(issue, *, compact=False, shorten_path=False, clip=None):
     title_text = prefix + issue["title"]
     title = fence(title_text, 60 if compact else None)
     message = fence(issue["message"], COMPACT_FINDING_MESSAGE if compact else clip)
-    return f"- {fence(path)}:{issue['line']} — {title}. {message}" + (" (shortened)" if clip else "")
+    return (f"- {fence(path)}:{issue['line']} — {severity.label(issue)}{title}. {message}"
+            + (" (shortened)" if clip else ""))
 
 
 def size_of(text):
@@ -567,6 +568,8 @@ def publish(address, head, report, *, project=None, state=None):
     # Paths come from the PR and titles/messages from the model: quote them as code
     # so the reviewer identity never posts a Markdown link or @mention for an attacker.
     header, body = body, []
+    if severity_summary := severity.summary(report):
+        header.append(severity_summary)
     findings = [finding_line(issue) for issue in report["findings"]]
     # Keep the counts even when the comment needs to shorten its evidence.
     dropped_counts = Counter(item["reason"] for item in report.get("dropped", []))
@@ -1025,7 +1028,8 @@ def execute_review(args, verification_resources):
               "not_reviewable": not_reviewable, "checks": checks, "coverage": counts,
               "findings": [], "cursor_usage": None, "full_input_tokens": full, "degraded": degraded,
               "drift": drifted, "passes": passes, "context": list(context_fates.values()),
-              "verification": {"state": "not-needed"}, "delivered": planned_tier, "max_findings": caps[tier]}
+              "verification": {"state": "not-needed"}, "delivered": planned_tier, "max_findings": caps[tier],
+              "severity_counts": None}
     if static:
         report["static_checks"] = [static[key] for key in sorted(static)]
     if backend == "cursor" and os.getenv("REVIEW_CURSOR_TEAM_ID"):
@@ -1042,7 +1046,9 @@ def execute_review(args, verification_resources):
     dropped_findings = []
     for row, pass_prompt, locations, blocks in plans:
         depth = "max" if row["name"] == "deep" else first_tier
-        answer, error = run_pass(row, pass_prompt, locations, args, change.identity, cap=cap, timeout=TIMEOUTS[depth])
+        pass_options = {"first_pass_keys": {engine.finding_key(issue) for issue in findings}} if depth == "max" else {}
+        answer, error = run_pass(row, pass_prompt, locations, args, change.identity, cap=cap,
+                                 timeout=TIMEOUTS[depth], **pass_options)
         if answer is None:
             last_error = error
             continue
@@ -1081,15 +1087,17 @@ def execute_review(args, verification_resources):
                 report["verification"] = {"state": "filtered", "before": before, "after": len(findings)}
         if report["verification"]["state"] == "unavailable":
             findings = [dict(finding, verification_status="unverified") for finding in findings]
+    if completed and not all_findings_dropped:
+        report["severity_counts"] = severity.counts(findings)
+    findings.sort(key=severity.rank)
     cap = caps[tier]
     if len(findings) > cap:
         report["omitted_findings"] = len(findings) - cap
         deep_keys = {engine.finding_key(issue) for issue in deep_findings}
-        from_deep = [issue for issue in findings if engine.finding_key(issue) in deep_keys]
-        from_first = [issue for issue in findings if engine.finding_key(issue) not in deep_keys]
-        # A max cap below the mid cap can leave more deep findings than the cap allows.
-        from_deep = from_deep[:cap]
-        findings = from_first[:cap - len(from_deep)] + from_deep
+        # Prefer deep findings at the cap when their severity is equal.
+        ranked = sorted(findings, key=lambda issue: (severity.rank(issue), engine.finding_key(issue) not in deep_keys))
+        selected_keys = {engine.finding_key(issue) for issue in ranked[:cap]}
+        findings = [issue for issue in findings if engine.finding_key(issue) in selected_keys]
     report.update(findings=findings, dropped=dropped_findings, cursor_usage=total_usage(passes),
                   cache_hit=bool(passes) and all(row["state"] == "cached" for row in passes),
                   cursor_invocations=sum(row["model_invocations"] for row in passes))
@@ -1112,6 +1120,8 @@ def execute_review(args, verification_resources):
         report["state"] = "degraded"
     else:
         report["state"] = "partial" if incomplete else ("reviewed" if has_text else "empty")
+    if report["state"] == "empty":
+        report["severity_counts"] = severity.counts(())
     return report, 2 if incomplete or degraded or lowered else 0
 
 

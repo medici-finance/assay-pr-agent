@@ -38,6 +38,16 @@ class FindingsCapTests(unittest.TestCase):
 
 
 class CacheKeyTests(unittest.TestCase):
+    def test_deep_cache_depends_on_the_set_of_first_pass_findings(self):
+        one = ("app.py", 1, 1, "First", "First details.")
+        two = ("app.py", 2, 2, "Second", "Second details.")
+        with tempfile.TemporaryDirectory() as tmp, patch.object(engine, "invoke", return_value={"findings": []}) as call:
+            args = ("deep prompt", None, {}, Path(tmp), "same source")
+            self.assertFalse(engine.review(*args, first_pass_keys=(one, two))[1])
+            self.assertTrue(engine.review(*args, first_pass_keys=(two, one))[1])
+            self.assertFalse(engine.review(*args, first_pass_keys=(one,))[1])
+            self.assertEqual(call.call_count, 2)
+
     def test_a_cached_answer_from_the_previous_parser_is_reviewed_again(self):
         old_answer = {"findings": [{"path": "app.py", "line": 1, "end_line": 1,
                                     "title": "Old finding", "message": "Old details."}], "cursor_usage": None}

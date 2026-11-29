@@ -8,6 +8,7 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
+from . import severity
 from .gitlab_tls import client_options
 from .scanners import fence, safe_path
 from .source import ReviewError, check_publication, reviewer_token
@@ -19,6 +20,7 @@ ANNOTATIONS = 50
 DESCRIPTION = 255
 CONFLICT_PAUSES = (1, 2)
 COMPLETE = ("reviewed", "empty")
+ANNOTATION_LEVELS = {"critical": "failure", "high": "failure", "medium": "warning", "low": "notice"}
 SENTENCES = {
     "reviewed": "The review completed.",
     "empty": "The review completed. The change has no files to review.",
@@ -64,19 +66,21 @@ def facts(value):
               tally(sum(len(c["findings"]) for c in checks), "static and scanner finding"),
               tally(sum(c["state"] != "complete" for c in checks), "check that could not run"),
               tally(len(value["omitted"]), "path outside the review")]
-    return (f"{state}: {counts[0]}",
-            SENTENCES.get(state, "See the change for the result.") + " " + " · ".join(counts), head)
+    sentence = SENTENCES.get(state, "See the change for the result.")
+    detail = " ".join(filter(None, (sentence, severity.summary(value), " · ".join(counts))))
+    return f"{state}: {counts[0]}", detail, head
 
 
 def annotations(value):
     rows = []
-    for f in value["findings"]:
+    for f in sorted(value["findings"], key=severity.rank):
         line, end, title, message = f["line"], f.get("end_line"), f["title"], f["message"]
         if not (safe_path(f["path"]) and type(line) is int and line > 0
                 and isinstance(title, str) and title.strip() and isinstance(message, str) and message.strip()):
             continue
         rows.append({"path": f["path"], "start_line": line, "end_line": end if type(end) is int and end >= line else line,
-                     "annotation_level": "warning", "message": f"{fence(title, 255)}. {fence(message, 700)}"})
+                     "annotation_level": ANNOTATION_LEVELS.get(severity.value(f), "warning"),
+                     "message": f"{severity.label(f)}{fence(title, 255)}. {fence(message, 700)}"})
     # GitHub renders annotations as Markdown, so each untrusted value sits in its own code span.
     return rows[:ANNOTATIONS]
 

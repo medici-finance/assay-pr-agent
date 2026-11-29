@@ -95,6 +95,20 @@ class ForgeStatusPayloadTests(unittest.TestCase):
         status = forge_status.gitlab(value, SITES["gitlab"], title, detail)
         self.assertLessEqual(len(status["description"]), 255)
 
+    def test_severity_is_visible_without_changing_check_conclusion(self):
+        totals = dict(critical=1, high=0, medium=1, low=1, unknown=1)
+        value = review(findings=[finding(), finding(severity="low"), finding(severity="medium"),
+                                 finding(severity="critical")]) | {"severity_counts": totals}
+        title, detail, head = forge_status.facts(value)
+        run = forge_status.github(value, "", title, detail, head)
+        self.assertEqual(run["conclusion"], "success")
+        self.assertEqual([row["annotation_level"] for row in run["output"]["annotations"]],
+                         ["failure", "warning", "notice", "warning"])
+        self.assertTrue(run["output"]["annotations"][0]["message"].startswith("[Critical] "))
+        counts = "Model severity counts: 1 critical, 0 high, 1 medium, 1 low, 1 unknown."
+        self.assertIn(counts, run["output"]["summary"])
+        self.assertIn(counts, forge_status.gitlab(value, "", title, detail)["description"])
+
     def test_at_most_fifty_annotations(self):
         value = review("reviewed", [finding(line=n, end_line=n) for n in range(1, 61)])
         title, detail, head = forge_status.facts(value)
