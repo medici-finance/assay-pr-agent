@@ -7,7 +7,6 @@ import re
 import symtable
 import time
 
-from unidiff import PatchSet
 from unidiff.errors import UnidiffParseError
 
 from .scanners import fence, withheld
@@ -149,11 +148,17 @@ def default_at(body, key, line):
     return None
 
 
-def declaration_blob(root, revision, path, deadline):
+def file_body(root, revision, path, deadline):
     entry = blob_entry(root, revision, path, deadline).split()
     if len(entry) != 3 or entry[0] not in MODES:
         return None
     return source_tree(root, entry[2].decode("ascii"), path, deadline)[0]
+
+
+def default_key(node):
+    if environ_method(node, "setdefault"):
+        return literal(call_argument(node))
+    return None
 
 
 def subscript_argument(node):
@@ -181,6 +186,8 @@ def scan(root, head, files, *, base_root, base):
     discovery = dict(groups=[], unpaired_hunks=0, unpaired_locations=[])
     candidates = []
     ambiguous_keys = set()
+    changed_paths = set()
+    unknown = 0
     changed_files = 0
     remaining_patch = MAX_REQUEST_PATCH_BYTES
     for file in files:
@@ -192,6 +199,11 @@ def scan(root, head, files, *, base_root, base):
             return dict(discovery, reason="changed Python file limit reached while looking for possible renames")
         if time.monotonic() >= deadline:
             return dict(discovery, reason="time limit reached while looking for possible renames")
+        old_path = file.previous if file.status in RENAMED else file.path
+        if old_path:
+            changed_paths.add(old_path)
+        else:
+            unknown += 1
         if not file.patch or file.absent:
             discovery["unavailable_patches"] = discovery.get("unavailable_patches", 0) + 1
             continue
@@ -222,13 +234,24 @@ def scan(root, head, files, *, base_root, base):
         return discovery if discovery["unpaired_hunks"] else None
     if not (valid_sha(base) and valid_sha(head)):
         return dict(discovery, reason="comparison commits unavailable")
+    old_bodies = {}
+    old_defaults = Counter()
+    for path in sorted(changed_paths):
+        body = file_body(base_root, base, path, deadline)
+        if body is None and base_root != root:
+            body = file_body(root, base, path, deadline)
+        old_bodies[path] = body
+        if body is not None:
+            old_defaults.update(key for statement in body for node in ast.walk(statement)
+                                if (key := default_key(node)))
+    unknown += sum(body is None for body in old_bodies.values())
+    if unknown:
+        discovery["unavailable_old_sources"] = unknown
     groups = []
     seen = set()
     for path, (old, old_line), (new, line) in candidates:
-        before = declaration_blob(base_root, base, path, deadline)
-        if before is None and base_root != root:
-            before = declaration_blob(root, base, path, deadline)
-        after = declaration_blob(root, head, path, deadline)
+        before = old_bodies[path]
+        after = file_body(root, head, path, deadline)
         if before is None or after is None:
             return dict(discovery, reason="could not inspect possible declaration rename")
         default = default_at(before, old, old_line)
@@ -243,9 +266,9 @@ def scan(root, head, files, *, base_root, base):
                                references=[], reference_count=0))
     if not groups:
         return discovery if discovery["unpaired_hunks"] else None
-    if discovery.get("unavailable_patches"):
+    if unknown:
         for group in groups:
-            group["ambiguous"] = "unavailable Python patches may contain competing declarations"
+            group["ambiguous"] = "unavailable old Python sources may contain competing declarations"
         return dict(discovery, groups=groups)
 
     listing = command_prefix(["git", "--no-replace-objects", "-C", str(root),
@@ -276,7 +299,7 @@ def scan(root, head, files, *, base_root, base):
         locations = {}
         for statement in body:
             for node in ast.walk(statement):
-                if environ_method(node, "setdefault") and (key := literal(call_argument(node))):
+                if key := default_key(node):
                     existing_keys.add(key)
                 if read := direct_read(node):
                     key, start, end = read
@@ -293,7 +316,7 @@ def scan(root, head, files, *, base_root, base):
     claims = Counter(group["old"] for group in groups)
     for group in groups:
         old = group["old"]
-        if old in existing_keys or claims[old] > 1 or old in ambiguous_keys:
+        if old in existing_keys or old_defaults[old] > 1 or claims[old] > 1 or old in ambiguous_keys:
             reason = ("another default for the old key remains" if old in existing_keys else
                       "the old key has competing declaration changes")
             group.update(references=[], reference_count=0, ambiguous=reason)
@@ -302,7 +325,7 @@ def scan(root, head, files, *, base_root, base):
 
 def continuity(result):
     """Retain bounded current locations without turning a scope advisory into repair authority."""
-    if result.get("reason") or result.get("skipped") or result.get("unavailable_patches"):
+    if result.get("reason") or result.get("skipped") or result.get("unavailable_old_sources"):
         # A skipped file may declare this same key for a separate consumer. Keep visible
         # advisory coverage, without using it as evidence that a repair failed to resolve this group.
         return []
@@ -318,41 +341,26 @@ def continuity(result):
             if size <= remaining:
                 remaining -= size
                 locations.append(ref)
-        declaration = group["declaration"]
-        size = len(json.dumps(declaration))
-        if size <= remaining:
-            remaining -= size
-        else:
-            declaration = None
         groups.append(dict(id=group["id"], old=group["old"], new=group["new"], references=locations,
-                           declaration=declaration, declaration_line=group["line"], reference_count=count,
-                           incomplete=bool(len(locations) < count or declaration is None or result.get("unpaired_hunks"))))
+                           reference_count=count,
+                           incomplete=bool(len(locations) < count or result.get("unpaired_hunks"))))
     return groups
 
 
-def touched_groups(groups, patch):
-    """Link a repair to exact old-side lines that the validated patch actually changes."""
-    if not groups:
+def resolved_groups(groups, root, before, after, path):
+    """Link a repair to literal lookups that actually disappeared from its edited file."""
+    if not groups or not path.endswith(".py"):
         return set()
-    try:
-        changes = PatchSet(patch.decode("utf-8"))
-    except (UnicodeDecodeError, UnidiffParseError, ValueError):
-        return set()
-    removed = {}
-    for change in changes:
-        for hunk in change:
-            retained = Counter(row.value for row in hunk if row.is_added)
-            for row in hunk:
-                if not row.is_removed:
-                    continue
-                if retained[row.value]:
-                    retained[row.value] -= 1
-                else:
-                    removed.setdefault(change.path, set()).add(row.source_line_no)
-    return {group["id"] for group in groups
-            if (group.get("declaration_line") in removed.get(group.get("declaration"), ())
-                or any(ref["line"] <= line <= ref.get("end_line", ref["line"])
-                       for ref in group["references"] for line in removed.get(ref["path"], ())))}
+    deadline = time.monotonic() + SCAN_SECONDS
+    counts = []
+    for revision in (before, after):
+        body = file_body(root, revision, path, deadline)
+        if body is None:
+            return set()
+        counts.append(Counter(read[0] for statement in body for node in ast.walk(statement)
+                              if (read := direct_read(node))))
+    old, new = counts
+    return {group["id"] for group in groups if old[group["old"]] > new[group["old"]]}
 
 
 def repeated_notice(groups):
@@ -387,6 +395,8 @@ def summary(result):
     if unavailable := result.get("unavailable_patches"):
         rows.append(f"Coverage incomplete. Could not inspect {unavailable} changed Python patches for "
                     "competing declarations.")
+    if unavailable := result.get("unavailable_old_sources"):
+        rows.append(f"Coverage incomplete. Could not inspect {unavailable} old Python sources for competing declarations.")
     if unpaired := result.get("unpaired_hunks"):
         rows.append(f"Coverage incomplete. Could not pair changed declarations in {unpaired} Python hunks.")
         rows.extend(f"- Unpaired setting declarations near {shown_path(item['path'])}:{item['line']}."

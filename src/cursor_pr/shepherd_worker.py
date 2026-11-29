@@ -16,7 +16,7 @@ import time
 import httpx
 
 from . import gitlab_tls
-from .setting_references import repeated_notice, touched_groups
+from .setting_references import repeated_notice, resolved_groups
 from .config import load_config
 from .credentials import private_directory, durable_private_file, validate_token
 from .setup import max_input_tokens, state_dir
@@ -213,8 +213,9 @@ class Worker:
                         self.save(job, record)
                     commit = repo.repair_commit(snap.head, result.patch)
                     kind = "repair"
+                    resolved = resolved_groups(groups, repo.repo, snap.head, commit, result.path)
                     update = {"repaired_feedback": feedback_keys,
-                              "repaired_setting_groups": sorted(known_groups | touched_groups(groups, result.patch))}
+                              "repaired_setting_groups": sorted(known_groups | resolved)}
                 self.check(job, snap)
                 prepared = dict(record, candidate=commit, kind=kind, unprepared=record, **update)
                 prepared.pop("inference_head", None)

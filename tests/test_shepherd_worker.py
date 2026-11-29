@@ -39,6 +39,31 @@ class WorkerTests(unittest.TestCase):
     def record(self):
         return json.loads(self.worker.path(self.job).read_text())
 
+    def setting_repair(self, before, after):
+        root = self.root / "objects"
+        root.mkdir()
+
+        def git(*args):
+            return subprocess.check_output(
+                ["git", "-c", "user.name=Test", "-c", "user.email=test@example.org", *args], cwd=root).strip()
+
+        git("init", "-q")
+        path = root / "src/service.py"
+        path.parent.mkdir()
+        path.write_text(before)
+        git("add", "src/service.py")
+        git("commit", "-qm", "before repair")
+        original = git("rev-parse", "HEAD").decode()
+        path.write_text(after)
+        git("add", "src/service.py")
+        git("commit", "-qm", "after repair")
+        candidate = git("rev-parse", "HEAD").decode()
+        self.snap = replace(self.snap, head=original)
+        self.forge.snapshot.return_value = self.snap
+        self.repo.repo = root
+        self.repo.repair_commit.return_value = candidate
+        return candidate, git("diff", original, candidate) + b"\n"
+
     def test_ci_wait_then_independent_review_then_ready(self):
         self.forge.snapshot.return_value = replace(self.snap, pending=True)
         self.worker.process(self.job)
@@ -89,19 +114,19 @@ class WorkerTests(unittest.TestCase):
     def test_repeat_setting_group_keeps_shifted_locations_and_hands_off_without_another_edit(self, propose):
         group = dict(id="c" * 64, old="OLD_SETTING", new="NEW_SETTING", incomplete=False,
                      reference_count=3, references=[dict(path="src/service.py", line=line) for line in (3, 4, 5)])
+        before = 'import os\n\nos.getenv("OLD_SETTING")\nos.getenv("OLD_SETTING")\nos.getenv("OLD_SETTING")\n'
+        new, patch_bytes = self.setting_repair(before, before.replace("OLD_SETTING", "NEW_SETTING", 1))
         self.reviewed(self.snap.head, ["wrong result"], setting_groups=[group])
-        self.repo.repair_commit.return_value = new = "d" * 40
 
         def repair(*args, reserve, **kwargs):
             self.assertTrue(reserve(340))
-            return Mock(status="proposed", patch=b"--- a/src/service.py\n+++ b/src/service.py\n"
-                        b"@@ -3,1 +3,1 @@\n-old lookup\n+repaired lookup\n")
+            return Mock(status="proposed", path="src/service.py", patch=patch_bytes)
 
         propose.side_effect = repair
         self.worker.process(self.job)
         self.repo.push.assert_called_once()
-        shifted = dict(group, new="new_setting", incomplete=True,
-                       references=[dict(path="src/service.py", line=line) for line in (12, 13, 14)])
+        shifted = dict(group, new="new_setting", incomplete=True, reference_count=2,
+                       references=[dict(path="src/service.py", line=line) for line in (12, 13)])
         self.forge.snapshot.return_value = replace(self.snap, head=new)
         self.reviewed(new, ["remaining issue"], setting_groups=[shifted])
         self.worker.process(self.job)
@@ -113,19 +138,16 @@ class WorkerTests(unittest.TestCase):
         propose.assert_called_once()
 
     @patch("cursor_pr.shepherd_worker.propose")
-    def test_unrelated_repair_keeps_a_setting_advisory_advisory(self, propose):
+    def test_unrelated_same_line_repair_does_not_claim_a_setting_group(self, propose):
         group = dict(id="c" * 64, old="OLD_SETTING", new="NEW_SETTING", incomplete=False,
                      reference_count=1, references=[dict(path="src/service.py", line=3)])
+        before = 'import os\n\nvalue = lookup(os.getenv("OLD_SETTING"), timeout=0)\n'
+        new, patch_bytes = self.setting_repair(before, before.replace("timeout=0", "timeout=30"))
         self.reviewed(self.snap.head, ["unrelated wrong result"], setting_groups=[group])
-        self.repo.repair_commit.return_value = new = "d" * 40
-        # The renderer may replace a block that contains unmodified lines alongside the actual edit.
-        patch_bytes = (b"--- a/src/service.py\n+++ b/src/service.py\n"
-                       b"@@ -3,2 +3,2 @@\n-old lookup\n-unrelated wrong result\n"
-                       b"+old lookup\n+fixed unrelated result\n")
 
         def repair(*args, reserve, **kwargs):
             self.assertTrue(reserve(340))
-            return Mock(status="proposed", patch=patch_bytes)
+            return Mock(status="proposed", path="src/service.py", patch=patch_bytes)
 
         propose.side_effect = repair
         self.worker.process(self.job)

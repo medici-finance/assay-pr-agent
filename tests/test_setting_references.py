@@ -121,14 +121,16 @@ class SettingReferenceTests(unittest.TestCase):
         refs = report["groups"][0]["references"]
         self.assertEqual([2, 3, 4], [ref["line"] for ref in refs if ref["path"] == "extra.py"])
 
-    def test_literal_only_repair_matches_multiline_key_span(self):
+    def test_multiline_key_span_and_literal_only_repair(self):
         self.write("extra.py", 'import os\nvalue = os.getenv(\n    "OLD_"\n    "SETTING",\n)\n')
         head = self.commit("read with a multiline key")
         group, = setting_references.continuity(self.scan(head))
         self.assertIn({"path": "extra.py", "line": 3, "end_line": 4}, group["references"])
         self.assertIn({"path": "app.py", "line": 2}, group["references"])
-        repair = b"--- a/extra.py\n+++ b/extra.py\n@@ -4 +4 @@\n-    \"SETTING\",\n+    \"OTHER\",\n"
-        self.assertEqual({group["id"]}, setting_references.touched_groups([group], repair))
+        self.write("extra.py", 'import os\nvalue = os.getenv(\n    "OLD_"\n    "OTHER",\n)\n')
+        repaired = self.commit("replace the second part of the key")
+        self.assertEqual({group["id"]},
+                         setting_references.resolved_groups([group], self.root, head, repaired, "extra.py"))
 
     def test_discovery_limits_finish_before_parsing_hunks(self):
         limits = ("MAX_CHANGED_FILES", "MAX_PATCH_BYTES", "MAX_REQUEST_PATCH_BYTES", "SCAN_SECONDS")
@@ -238,6 +240,19 @@ class SettingReferenceTests(unittest.TestCase):
         self.assertTrue(all("ambiguous" in group for group in report["groups"]))
         self.assertEqual([], setting_references.continuity(report))
 
+    def test_removed_assigned_declaration_is_still_a_competitor(self):
+        self.write("settings.py", 'import os\nos.environ.setdefault("OLD_SETTING", "off")\n')
+        self.write("worker.py", 'import os\nif enabled:\n    value = os.environ.setdefault(\n'
+                   '        key="OLD_SETTING", value="worker")\n')
+        self.base = self.commit("another app declares the same key in an assignment")
+        self.write("settings.py", 'import os\nos.environ.setdefault("NEW_SETTING", "off")\n')
+        (self.root / "worker.py").unlink()
+        report = self.scan(self.commit("remove the other app declaration"))
+        group, = report["groups"]
+        self.assertIn("competing declaration changes", group["ambiguous"])
+        self.assertEqual([], group["references"])
+        self.assertEqual([], setting_references.continuity(report))
+
     def test_unavailable_old_side_leaves_possible_competing_declarations_unknown(self):
         self.write("settings.py", 'import os\nos.environ.setdefault("OLD_SETTING", "off")\n')
         self.write("other.py", 'import os\nos.environ.setdefault("OLD_SETTING", "worker")\n')
@@ -254,11 +269,17 @@ class SettingReferenceTests(unittest.TestCase):
                                                  base_root=self.root, base=self.base)
                 group, = report["groups"]
                 self.assertEqual(1, report["unavailable_patches"])
-                self.assertIn("competing declarations", group["ambiguous"])
+                self.assertIn("competing declaration changes", group["ambiguous"])
                 self.assertEqual([], group["references"])
                 self.assertEqual([], setting_references.continuity(report))
                 self.assertIn("Could not inspect 1 changed Python patches",
                               "\n".join(setting_references.summary(report)))
+        unknown = File("worker.py", "", "renamed", absent=True, previous="missing.py")
+        report = setting_references.scan(self.root, head, [modified, unknown], base_root=self.root, base=self.base)
+        group, = report["groups"]
+        self.assertEqual(1, report["unavailable_old_sources"])
+        self.assertIn("unavailable old Python sources", group["ambiguous"])
+        self.assertEqual([], setting_references.continuity(report))
 
     def test_comment_location_is_self_contained_and_normalizes_withheld_text(self):
         self.write("private\npath.py", 'import os\nvalue = os.getenv("OLD_SETTING")\n')
