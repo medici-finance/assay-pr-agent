@@ -1,7 +1,7 @@
 ARG GIT_VERSION=2.56.1
 FROM golang:1.27.4-bookworm AS forge
 ENV GOTOOLCHAIN=local
-ARG ASSAY_FORGE_COMMIT=273d62d941b34d8249a1e1889d838a3fc8e5010f
+ARG ASSAY_FORGE_COMMIT=3d25f1e0856cbfa4a294235d5488fb1fbfb938cf
 RUN git init -q /assay \
     && git -C /assay fetch --depth=1 https://github.com/medici-finance/assay.git "$ASSAY_FORGE_COMMIT" \
     && test "$(git -C /assay rev-parse FETCH_HEAD)" = "$ASSAY_FORGE_COMMIT" \
@@ -100,7 +100,7 @@ COPY src ./src
 RUN python -m pip uninstall --yes pip \
     && uv sync --frozen --no-dev --no-editable \
     && useradd --create-home --uid 10001 reviewer \
-    && install -d -m 700 -o reviewer -g reviewer /state /repos /model-auth
+    && install -d -m 700 -o reviewer -g reviewer /state /repos /model-auth /var/lib/assay-ledger /var/lib/assay-journal
 # The root filesystem is read-only at runtime, so XDG caches default to the
 # /tmp mount rather than $HOME/.cache. The poller passes --cache-dir /state/cache
 # for its own reviews; this covers a hand-run `cursor-review` in the container.
