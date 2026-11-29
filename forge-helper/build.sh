@@ -37,8 +37,8 @@ func main() {
     }
 }
 GO
-host_os=$(go env GOHOSTOS)
-host_arch=$(go env GOHOSTARCH)
+host_os=$(GOWORK=off go env GOHOSTOS)
+host_arch=$(GOWORK=off go env GOHOSTARCH)
 ASSAY_INLINE_ORIGINAL="$assay/$inline_source" ASSAY_INLINE_REPLACEMENT="$workspace/$inline_source" \
     GOOS="$host_os" GOARCH="$host_arch" CGO_ENABLED=0 GOWORK=off \
     go run "$workspace/write-overlay.go" > "$workspace/overlay.json"
