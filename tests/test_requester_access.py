@@ -927,6 +927,25 @@ class RequesterAccessTests(unittest.TestCase):
             states = dict(db.execute("SELECT comment, status FROM requests").fetchall())
         self.assertEqual(states, {81: "reviewed", 82: "failed"})
 
+    def test_a_dispatch_after_gitlab_note_reads_gets_its_own_role_read(self):
+        project = self.gitlab
+        since = {project.key: datetime(2026, 1, 1, tzinfo=timezone.utc)}
+        jobs = Jobs(self.state)
+        jobs.enqueue(project.key, 3, 81, author=42)
+        runner = Mock(return_value="reviewed")
+        # Write access is revoked while the note is being verified.
+        with patch.object(discovery, "open_changes", return_value=([3], True)), \
+             patch.object(discovery, "comment_threads", return_value=({3: [self.review_note(project, 3, 42, 82)]}, True)), \
+             patch.object(discovery, "verified_gitlab_note", side_effect=lambda *_, seconds: dict(id=82)), \
+             patch.object(requester_access, "allowed", side_effect=[True, False]) as access, \
+             self.assertLogs("cursor_pr.poll", level="WARNING"):
+            cycle({project.key: project}, self.state, jobs, since, runner)
+        self.assertEqual(access.call_count, 2)
+        runner.assert_not_called()
+        with sqlite3.connect(jobs.path) as db:
+            states = dict(db.execute("SELECT comment, status FROM requests").fetchall())
+        self.assertEqual(states, {81: "failed", 82: "failed"})
+
     def test_a_further_queued_request_waits_when_its_read_is_unavailable(self):
         since = {self.github.key: datetime(2026, 1, 1, tzinfo=timezone.utc)}
         jobs = Jobs(self.state)

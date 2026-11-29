@@ -350,6 +350,7 @@ def writer_reads(jobs, intake, acknowledge, queued=(), dispatch=None):
             decision = requester_access.allowed(project, number, author)
             settled = decision is not None
             gitlab = project.provider == "gitlab"
+            noted = False  # Whether a note read ran after the role read.
             # Within the group, notes are served by when each was last read, new ones from their arrival.
             ordered = sorted(comments, key=lambda comment: order[key + (comment,)]) if gitlab else list(comments)
             for comment in ordered:
@@ -363,17 +364,18 @@ def writer_reads(jobs, intake, acknowledge, queued=(), dispatch=None):
                             settled = False
                             continue
                         reads += NOTE_REQUESTS
+                        noted = True
                         order[note_key] = jobs.next_read_turn()
                     if record_review(project, jobs, number, comments[comment], acknowledge, bounded=True) is None:
                         settled = False
                     else:
                         order.pop(note_key, None)
             if decision is not None and dispatch is not None:
-                passed = False
+                # Note reads after the role read can take minutes, as can a review dispatched on a passed
+                # read, so a dispatch after either gets its own read, or waits for the next cycle.
+                stale = noted
                 for job in jobs.queued_for(project.key, number, author):
-                    if passed:
-                        # A review dispatched on a passed read can run for minutes, so each further one
-                        # gets its own read, or waits for the next cycle.
+                    if stale:
                         if reads + ROLE_REQUESTS > REQUESTS_PER_CYCLE:
                             settled = False
                             break
@@ -383,7 +385,7 @@ def writer_reads(jobs, intake, acknowledge, queued=(), dispatch=None):
                             settled = False
                             break
                     dispatch(project, job, decision)
-                    passed = decision is True
+                    stale = decision is True
             if settled:
                 del order[key]
         except Exception:
