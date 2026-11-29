@@ -411,6 +411,32 @@ class RequesterAccessTests(unittest.TestCase):
                     createdAt="2026-07-01T00:00:00+00:00", updatedAt="2026-07-01T00:00:00+00:00",
                     url=project.change_url(number) + f"#issuecomment-{comment}")
 
+    def test_failing_gitlab_note_reads_after_a_passed_role_check_do_not_starve_later_authors(self):
+        project = self.gitlab
+        since = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        notes = [self.review_note(project, 3, author, comment) for author, comment in [(41, 81), (42, 82)]]
+        jobs = Jobs(self.state)
+
+        def note_read(project, number, note, *, deadline=None):
+            if note["authorId"] == 41:
+                raise httpx.ConnectError("note read failed")
+            return dict(id=note["databaseId"])
+
+        with patch.object(discovery, "open_changes", return_value=([3], True)), \
+             patch.object(discovery, "comment_threads", return_value=({3: notes}, True)), \
+             patch.object(discovery, "ROLE_LOOKUPS_PER_PROJECT", 1), \
+             patch.object(discovery, "verified_gitlab_note", side_effect=note_read), \
+             patch.object(requester_access, "allowed", return_value=True) as lookup, \
+             self.assertLogs("cursor_pr.discovery", level="ERROR"):
+            discovery.poll_project(project, jobs, since)
+            self.assertFalse(jobs.recorded(project.key, 3, 81))
+            self.assertFalse(jobs.recorded(project.key, 3, 82))
+            discovery.poll_project(project, jobs, since)
+        self.assertEqual([call.args[2] for call in lookup.call_args_list], [41, 42])
+        self.assertTrue(jobs.recorded(project.key, 3, 82))
+        self.assertFalse(jobs.recorded(project.key, 3, 81))
+        self.assertEqual(jobs.role_pending[project.key], ((3, 41, 81),))
+
     def test_unresolved_permission_reads_do_not_starve_other_authors(self):
         project = self.github
         since = datetime(2026, 1, 1, tzinfo=timezone.utc)
