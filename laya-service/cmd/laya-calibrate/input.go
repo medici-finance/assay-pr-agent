@@ -1,0 +1,241 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/url"
+	"os"
+	"regexp"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/medici-finance/assay-pr-agent/laya-service/calibration"
+)
+
+var errHelp = errors.New("help")
+
+type options struct {
+	examples, questions, out string
+	endpoint                 string
+	concurrency, retries     int
+	timeout                  time.Duration
+	holdout                  float64
+	seed                     uint64
+	minPerLabel              int
+	minNLLGain               float64
+	maxExamples              int
+	allowPartial             bool
+}
+
+// Defaults, stated in the README. 25 per option is the least that leaves a few of each in the
+// held-out split at 30%; it is a floor against fitting noise, not a guarantee of a good fit.
+const (
+	defaultEndpoint    = "http://laya.pr-agent.svc:8080"
+	defaultConcurrency = 2
+	defaultRetries     = 5
+	defaultTimeout     = 90 * time.Second
+	defaultHoldout     = 0.3
+	defaultSeed        = 1
+	defaultMinPerLabel = 25
+	defaultMaxExamples = 20000
+	// maxRetryAfter caps a server's Retry-After, so a bad header cannot park the job for hours.
+	maxRetryAfter = 60 * time.Second
+	// maxStateBytes is the service's default state limit.
+	maxStateBytes = 64 << 10
+)
+
+func parseFlags(args []string, stderr io.Writer) (options, error) {
+	fs := flag.NewFlagSet("laya-calibrate", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var o options
+	endpoint := os.Getenv("LAYA_ENDPOINT")
+	if endpoint == "" {
+		endpoint = defaultEndpoint
+	}
+	fs.StringVar(&o.examples, "examples", "", "labelled examples, JSONL (required)")
+	fs.StringVar(&o.questions, "questions", "", "the questions the examples answer, a JSON array of request questions (required)")
+	fs.StringVar(&o.out, "out", "", "where to write the calibration file (required)")
+	fs.StringVar(&o.endpoint, "endpoint", endpoint, "laya-service base URL (default $LAYA_ENDPOINT, else "+defaultEndpoint+")")
+	fs.IntVar(&o.concurrency, "concurrency", defaultConcurrency, "requests in flight at once")
+	fs.IntVar(&o.retries, "retries", defaultRetries, "retries per example after a 503, a 5xx or a connection error")
+	fs.DurationVar(&o.timeout, "timeout", defaultTimeout, "timeout of one request")
+	fs.Float64Var(&o.holdout, "holdout", defaultHoldout, "share of each option's examples held out to check the fit, in (0, 1)")
+	fs.Uint64Var(&o.seed, "seed", defaultSeed, "seed of the held-out split")
+	fs.IntVar(&o.minPerLabel, "min-per-label", defaultMinPerLabel, "refuse a question with fewer examples than this of any option")
+	fs.Float64Var(&o.minNLLGain, "min-nll-gain", 0, "refuse a question whose held-out NLL falls by less than this (0: refuse only when it rises)")
+	fs.IntVar(&o.maxExamples, "max-examples", defaultMaxExamples, "refuse an examples file with more lines than this")
+	fs.BoolVar(&o.allowPartial, "allow-partial", false, "write the questions that pass even when others are refused")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return o, errHelp
+		}
+		return o, err
+	}
+	switch {
+	case fs.NArg() > 0:
+		return o, fmt.Errorf("unexpected argument %q", fs.Arg(0))
+	case o.examples == "" || o.questions == "" || o.out == "":
+		return o, errors.New("--examples, --questions and --out are required")
+	case o.concurrency < 1 || o.concurrency > 16:
+		return o, errors.New("--concurrency must be 1 to 16")
+	case o.retries < 0:
+		return o, errors.New("--retries must not be negative")
+	case o.timeout <= 0:
+		return o, errors.New("--timeout must be positive")
+	case !(o.holdout > 0 && o.holdout < 1):
+		return o, errors.New("--holdout must be between 0 and 1")
+	case o.minPerLabel < 2:
+		return o, errors.New("--min-per-label must be at least 2, so each split holds one")
+	case o.minNLLGain < 0:
+		return o, errors.New("--min-nll-gain must not be negative")
+	case o.maxExamples < 1:
+		return o, errors.New("--max-examples must be positive")
+	}
+	u, err := url.Parse(o.endpoint)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return o, fmt.Errorf("--endpoint %q is not an http(s) URL", o.endpoint)
+	}
+	o.endpoint = strings.TrimRight(o.endpoint, "/")
+	return o, nil
+}
+
+var questionID = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
+
+// readQuestions reads the questions file: a JSON array of request questions. It returns them by
+// id and the SHA-256 of the file.
+func readQuestions(path string) (map[string]calibration.QuestionSpec, string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, "", err
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	var list []calibration.QuestionSpec
+	if err := dec.Decode(&list); err != nil {
+		return nil, "", fmt.Errorf("invalid JSON: %v", err)
+	}
+	if len(list) == 0 {
+		return nil, "", errors.New("no questions")
+	}
+	out := make(map[string]calibration.QuestionSpec, len(list))
+	for i, q := range list {
+		if !questionID.MatchString(q.ID) {
+			return nil, "", fmt.Errorf("[%d]: id %q must match %s", i, q.ID, questionID)
+		}
+		if _, dup := out[q.ID]; dup {
+			return nil, "", fmt.Errorf("[%d]: duplicate id %q", i, q.ID)
+		}
+		switch q.Type {
+		case "choice", "score":
+			if len(q.Options) < 2 {
+				return nil, "", fmt.Errorf("question %q needs at least 2 options", q.ID)
+			}
+		case "yesno":
+			if len(q.Options) != 0 && len(q.Options) != 2 {
+				return nil, "", fmt.Errorf("question %q: a yesno question takes no options or two labels", q.ID)
+			}
+		default:
+			return nil, "", fmt.Errorf("question %q: type must be choice, yesno or score", q.ID)
+		}
+		if strings.TrimSpace(q.Instructions) == "" {
+			return nil, "", fmt.Errorf("question %q has no instructions", q.ID)
+		}
+		seen := map[string]bool{}
+		for _, l := range q.Labels() {
+			if seen[l] {
+				return nil, "", fmt.Errorf("question %q: duplicate option %q", q.ID, l)
+			}
+			seen[l] = true
+		}
+		out[q.ID] = q
+	}
+	sum := sha256.Sum256(data)
+	return out, hex.EncodeToString(sum[:]), nil
+}
+
+// record is one line of the examples file.
+type record struct {
+	Text     string `json:"text"`
+	Question string `json:"question"`
+	Label    string `json:"label"`
+	Source   string `json:"source"`
+	// Evidence is how the exporter arrived at the label; carried for the report, not fitted on.
+	Evidence string `json:"evidence,omitempty"`
+}
+
+// example is one record with its option index and, once collected, the service's probabilities.
+type example struct {
+	record
+	line  int
+	label int
+	probs []float64
+}
+
+// readExamples reads the JSONL examples file. Every line must parse and name a known question
+// and one of its options; the first that does not stops the run, since a fit on silently
+// dropped data would not be the fit the file describes. Blank lines are skipped.
+func readExamples(path string, questions map[string]calibration.QuestionSpec, max int) ([]*example, string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	sc := bufio.NewScanner(io.TeeReader(f, h))
+	sc.Buffer(make([]byte, 0, 64<<10), 4*maxStateBytes)
+	var out []*example
+	n := 0
+	for sc.Scan() {
+		n++
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		if len(out) >= max {
+			return nil, "", fmt.Errorf("more than %d examples (raise --max-examples)", max)
+		}
+		dec := json.NewDecoder(bytes.NewReader(line))
+		dec.DisallowUnknownFields()
+		var r record
+		if err := dec.Decode(&r); err != nil {
+			return nil, "", fmt.Errorf("line %d: %v", n, err)
+		}
+		q, ok := questions[r.Question]
+		if !ok {
+			return nil, "", fmt.Errorf("line %d: question %q is not in the questions file", n, r.Question)
+		}
+		idx := -1
+		for i, l := range q.Labels() {
+			if l == r.Label {
+				idx = i
+			}
+		}
+		if idx < 0 {
+			return nil, "", fmt.Errorf("line %d: label %q is not an option of %q (%s)", n, r.Label, r.Question, strings.Join(q.Labels(), ", "))
+		}
+		switch {
+		case strings.TrimSpace(r.Text) == "":
+			return nil, "", fmt.Errorf("line %d: text is empty", n)
+		case len(r.Text) > maxStateBytes:
+			return nil, "", fmt.Errorf("line %d: text is longer than %d bytes", n, maxStateBytes)
+		case !utf8.ValidString(r.Text):
+			return nil, "", fmt.Errorf("line %d: text is not valid UTF-8", n)
+		}
+		out = append(out, &example{record: r, line: n, label: idx})
+	}
+	if err := sc.Err(); err != nil {
+		return nil, "", fmt.Errorf("line %d: %v", n+1, err)
+	}
+	if len(out) == 0 {
+		return nil, "", errors.New("no examples")
+	}
+	return out, hex.EncodeToString(h.Sum(nil)), nil
+}

@@ -9,7 +9,7 @@ The model runs in the process, on ONNX Runtime's CPU provider. Nothing is sent t
 API or anywhere else: the weights are in the image and the pod needs no network egress.
 
 It is meant to give the reviewer an optional second opinion, for example the severity of a
-finding. This directory is only the service; nothing in the reviewer calls it yet.
+finding. This directory is only the service and its calibration job; nothing in the reviewer calls it yet.
 
 ## API
 
@@ -51,7 +51,8 @@ curl -s http://laya.pr-agent.svc:8080/v1/classify -H 'Content-Type: application/
   ],
   "usage": {"input_tokens": 190, "state_tokens": 24, "state_tokens_dropped": 0,
             "truncated": false, "truncated_questions": []},
-  "model": {"name": "convaiinnovations/laya", "revision": "55cf4c4ebb4ebe31b2550e8bdf3bd21b99753851"}
+  "model": {"name": "convaiinnovations/laya", "revision": "55cf4c4ebb4ebe31b2550e8bdf3bd21b99753851"},
+  "calibrated": false
 }
 ```
 
@@ -60,6 +61,8 @@ curl -s http://laya.pr-agent.svc:8080/v1/classify -H 'Content-Type: application/
 Request fields:
 
 - `state` (string, required): the text every question is answered against.
+- `calibrate` (bool, optional, default `true`): `false` returns the model's own probabilities even
+  when a calibration is loaded. The calibration job asks this way.
 - `questions` (list, required, 1 to 8): each with
   - `id`: 1 to 64 characters from `A-Z a-z 0-9 _ . -`, unique in the request;
   - `type`: `choice` (pick one option), `yesno` (does the statement in `instructions` hold) or
@@ -79,7 +82,12 @@ per option, in option order, each rounded to four decimals (they need not sum ex
 levels. `answer_confidence` is the probability of `answer`; `confidence` is Laya's per-type
 confidence (normalised entropy for choice and score, `max(p, 1-p)` for yesno). The two are on
 different scales. Laya notes the shipped checkpoints are over-confident until temperatures are fitted
-on held-out data, so treat the numbers as a ranking signal, not a calibrated probability.
+on held-out data, so without a calibration (below) treat the numbers as a ranking signal, not a
+calibrated probability.
+
+`calibrated` (per answer) says whether a fitted temperature was applied to that answer;
+`calibrated` at the top is true when every answer was, and `calibration_version` names the
+calibration applied, absent when none was.
 
 `usage.truncated` says whether the model read less than the whole state. The English checkpoint
 reads 512 tokens per question, part of which the question and its options take; a longer state is
@@ -129,7 +137,166 @@ Environment variables; the image sets the paths.
 | `LAYA_MAX_QUESTIONS` | `8` | Questions per request. |
 | `LAYA_QUESTIONS_PER_PASS` | `4` | Questions per forward pass; a request with more runs several passes. Bounds memory (see below). |
 | `LAYA_MAX_OPTIONS` | `32` | Options per question. |
+| `LAYA_CALIBRATION` | unset | Path of a calibration file (below). Unset: no calibration. |
 | `LAYA_CHECKPOINT_DIR`, `LAYA_ONNX_PATH`, `LAYA_ONNXRUNTIME_LIBRARY` | set by the image | Checkpoint (config and tokenizer), exported graph, ONNX Runtime library. |
+| `LAYA_MODEL_NAME`, `LAYA_MODEL_REVISION` | set by the image | The checkpoint reported in each response, and checked against a calibration file. |
+
+## Calibration
+
+Laya's authors say the shipped checkpoints are over-confident: an answer at 0.95 is right less
+often than 95% of the time. A calibration fixes that for this deployment, fitted on what happened
+to the reviewer's own findings. It is three parts, each run separately:
+
+1. `cursor-review-laya-examples` (in the reviewer, `src/cursor_pr/laya_examples.py`) exports
+   labelled examples from the reviewer's finding ledger.
+2. `laya-calibrate` (`cmd/laya-calibrate`, shipped in this image) asks the running service for
+   each example's probabilities and fits one temperature per question.
+3. The service loads the result with `LAYA_CALIBRATION` and applies it.
+
+### Temperature scaling
+
+Each question gets one number `T`, and an answer's probabilities become `softmax(log(p) / T)`.
+`T > 1` softens an over-confident model, `T < 1` sharpens an under-confident one, and the most
+probable option never changes, so neither does the answer or the accuracy.
+
+The service sees laya's probabilities, not its logits, but this is the same thing: laya returns
+`softmax(z / T0)`, `T0` being the checkpoint's own temperature, so `log p` is `z / T0` plus a
+constant softmax ignores, and the result is `softmax(z / (T0 * T))`. Laya rounds probabilities to
+four decimals; one rounded to 0 is read as `0.00005`, the most it can have been. The job fits on
+the same rounded numbers through the same code (`calibration/`), so what it fits is what the
+service needs.
+
+A temperature belongs to a question as much as to the model: the same text asked differently
+gives different probabilities. The file therefore records a digest of each question (type,
+instructions, labels and descriptions; not the id), and the service applies a temperature only
+to a request question with the same id and the same digest. Any other question is answered
+uncalibrated, and says so.
+
+### The examples
+
+JSONL, one example per line:
+
+```json
+{"text": "Unchecked error\n\nos.Remove can fail, so a failed delete is reported as success.", "question": "real", "label": "real", "source": "https://github.com/org/repo/pull/7#8a7ce0eb8ef8557d5ca1ea73", "evidence": "ledger:repeated-then-gone"}
+```
+
+`text` is what the model reads, `question` an id from the questions file, `label` one of its
+options, `source` where the example came from (kept for tracing, not sent to the model),
+`evidence` how the label was reached (optional, reported, not fitted on). Unknown fields are
+refused, as is a line naming an unknown question or label: a fit on silently dropped data would
+not be the fit the file describes.
+
+`cursor-review-laya-examples` writes them from the outcomes ledger (`outcomes.sqlite3` in the
+reviewer's state directory). It opens the ledger read-only in one deferred transaction and reads
+it through `outcomes.derive()`, so it sees the same threads the reviewer reports. One example per
+finding thread (a finding and its linked repeats), question `real`:
+
+| What happened to the thread | Label | `evidence` | Strength |
+| --- | --- | --- | --- |
+| An operator recorded `fixed` at the thread's latest sighting | `real` | `disposition:fixed` | Recorded |
+| An operator recorded `dismissed` at the thread's latest sighting | `nit` | `disposition:dismissed` | Recorded |
+| Raised at two or more heads, then absent from a later reviewed head | `real` | `ledger:repeated-then-gone` | Derived |
+| Raised at three or more heads, still open at the change's last reviewed head, and that review is at least 14 days old | `nit` | `ledger:ignored` | Derived, weakest |
+| Anything else: raised once and gone, or still open on a live change | none | | |
+
+Dispositions come from the `finding_dispositions` table that #91 adds; when the ledger has no
+such table, every label is derived, and the command says so. A disposition recorded at an
+earlier head than the thread's latest sighting is stale (the finding came back) and is not used.
+`--confirmed-only` uses recorded dispositions alone.
+
+The derived labels are guesses about the author's behaviour, not judgements of the finding. A
+finding that disappears may have been fixed, or reworded by the reviewer so it no longer links;
+one the author left at three heads may be a nit, or a real defect the author ignored. Raised once
+and gone is left out because the reviewer may simply not have raised it again. Without
+dispositions, `ledger:ignored` is the only source of `nit`, so expect the job to refuse until
+there are enough of them or dispositions are recorded.
+
+The text is the finding as the reviewer posted it: its title, and its message when the ledger
+kept it (the merged ledger keeps the title only; #91 adds the message). No reviewed source code
+goes in unless `--with-cited-line` adds the first line the finding cited. An example is left out
+when its text holds what the reviewer refuses to publish, by the same check (`scanners.withheld`):
+a `REVIEW_WITHHELD_IDENTIFIERS` entry, the name of a private repository, or a personal-data shape.
+It is also left out when its source names a withheld identifier. A private repository's own
+findings are kept under their change's address: the file stays in the cluster, and an example has
+to say where it came from. The private repositories are read from the project configuration, as
+the reviewer reads them, unless `REVIEW_PRIVATE_REPOSITORIES` is set; with neither, the command
+stops rather than check against an empty list.
+
+```sh
+cursor-review-laya-examples --out examples.jsonl        # reads $REVIEW_STATE_DIR
+```
+
+### The fit
+
+```sh
+laya-calibrate --examples examples.jsonl --questions questions.json --out calibration.json \
+  --endpoint http://laya.pr-agent.svc:8080
+```
+
+`questions.json` is a JSON array of request questions (the one the CronJob uses is in
+`k8s/laya/calibration-job.yaml`). The job sends each example to `/v1/classify` with
+`"calibrate": false`, at most `--concurrency` (default 2) at once. A 503 is retried after its
+`Retry-After` (capped at 60 s), a 5xx or a connection error after 1, 2, 4, ... s, up to
+`--retries` (default 5) times; any other error, a 4xx, or answers from two model revisions stop
+the run.
+
+Each question's examples are split per option into a training part and a held-out part
+(`--holdout`, default 0.3, at least one held out per option), ordered by a hash of `--seed`
+(default 1), the source and the text, so the same examples give the same split whatever their
+order. `T` is the value in [0.1, 10] that minimises the training NLL, found by golden-section
+search on `log T` (the NLL is convex in `1/T`, so there is one minimum). The report gives, for
+the training and the held-out part, before and after: NLL, ECE (15 equal-width bins), Brier
+score and accuracy.
+
+The job refuses (exit 2, nothing written) when, for any question:
+
+- an option has fewer than `--min-per-label` examples (default 25: few enough to start with, and
+  at the 30% split still leaves several of each option held out), or
+- the held-out NLL does not fall by at least `--min-nll-gain` (default 0: refuse when it rises).
+
+`--allow-partial` writes the questions that pass when others do not. Exit 1 is any other error.
+
+The file (`format: laya-service-calibration/v1`) holds a `version` (creation time and the start
+of the data hash), the creation time, the model name and revision the service reported, the
+SHA-256 of the examples and the questions files, the example count, the seed and split, and per
+question the type, labels, question digest, temperature, the example counts per option and every
+metric. Unknown fields are refused when it is read.
+
+### Loading
+
+With `LAYA_CALIBRATION` set, the service reads the file once at start. It does not use the file,
+logs why and answers uncalibrated when the file is missing or invalid, a temperature is outside
+[0.1, 10], or the file was fitted for another model name or revision than `LAYA_MODEL_NAME` and
+`LAYA_MODEL_REVISION` (and when the revision is `unknown`, since then nothing can be checked).
+A calibration fitted on one checkpoint would make another's numbers worse, not better. A new file
+takes effect on the next restart.
+
+In Kubernetes, `k8s/laya/calibration-job.yaml` is the job, suspended until there are examples:
+
+```sh
+kubectl apply -n pr-agent -f k8s/laya/calibration-job.yaml
+# Put the examples on the job's volume, through a short-lived pod that mounts it.
+kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- cursor-review-laya-examples > examples.jsonl
+kubectl -n pr-agent run laya-calibration-files --restart=Never --image=busybox:1.37 \
+  --overrides='{"spec":{"securityContext":{"runAsNonRoot":true,"runAsUser":65532,"fsGroup":65532,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"files","image":"busybox:1.37","command":["sleep","3600"],"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}},"volumeMounts":[{"name":"data","mountPath":"/data"}]}],"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"laya-calibration"}}]}}'
+kubectl -n pr-agent exec -i laya-calibration-files -- sh -c 'cat > /data/examples.jsonl' < examples.jsonl
+kubectl -n pr-agent delete pod laya-calibration-files
+# Fit, read the report, and install the result if it is good.
+kubectl -n pr-agent create job --from=cronjob/laya-calibrate laya-calibrate-now
+kubectl -n pr-agent logs -f job/laya-calibrate-now
+# (fetch /data/calibration.json through the same kind of pod, then)
+kubectl -n pr-agent create configmap laya-calibration --from-file=calibration.json \
+  --dry-run=client -o yaml | kubectl apply -f -
+kubectl -n pr-agent rollout restart deploy/laya
+```
+
+The job writes a file rather than the ConfigMap itself. Writing a ConfigMap would need a
+ServiceAccount token, a Role and a route to the API server; without them the job can change
+nothing outside its volume, and its network policy lets it reach the laya pods on 8080 and nothing
+else, not even DNS (it finds the Service through the `LAYA_SERVICE_HOST` and `LAYA_SERVICE_PORT`
+variables Kubernetes sets). A new calibration changes every number the service returns, so a
+person reading the metrics before it goes live is wanted anyway, and it takes a restart, which is
+an operator's act.
 
 ## How it is built
 
@@ -141,8 +308,9 @@ Environment variables; the image sets the paths.
    then runs laya's own `scripts/export_onnx.py` offline. The export checks the graph against
    PyTorch at batch 1, 2 and 3. ONNX Runtime's shared library is taken from the hash-pinned
    `onnxruntime` wheel.
-2. **build**: runs `go test` with the module proxy off and builds the binary with cgo.
-3. **runtime**: `gcr.io/distroless/cc-debian12:nonroot`, digest-pinned, with the binary, the
+2. **build**: runs `go test` with the module proxy off and builds the service with cgo and the
+   calibration job (`laya-calibrate`) without.
+3. **runtime**: `gcr.io/distroless/cc-debian12:nonroot`, digest-pinned, with the two binaries, the
    library, the graph, the checkpoint config and the tokenizer. It runs as UID 65532.
 
 | Pin | Value |
@@ -169,10 +337,11 @@ docker run --rm --read-only --cap-drop ALL --network none -p 8080:8080 laya-serv
 ## Tests
 
 ```sh
-cd laya-service && go test ./...
+cd laya-service && go test -race ./...
 ```
 
-The tests use a stub model and need neither the weights nor ONNX Runtime nor the network (once the
+The tests use a stub model and, for the calibration job, a stub service (`httptest`) over
+synthetic over-confident data, from which the fit must recover the temperature. Neither needs the weights nor ONNX Runtime nor the network (once the
 module cache holds the dependencies; the image build runs them with `GOPROXY=off`).
 
 ## Licence

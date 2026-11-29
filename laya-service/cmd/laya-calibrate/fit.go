@@ -1,0 +1,204 @@
+package main
+
+import (
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/medici-finance/assay-pr-agent/laya-service/calibration"
+)
+
+// split divides one question's examples into training and held-out sets, per option, so each
+// option is represented in both. Within an option the order is by a hash of the seed, the source
+// and the text, so the split depends on the seed and the examples, not on the file's line order.
+// Each option holds out ceil(fraction * n) examples, at least one and at most n - 1.
+func split(examples []*example, nOptions int, fraction float64, seed uint64) (train, holdout []*example) {
+	byLabel := make([][]*example, nOptions)
+	for _, ex := range examples {
+		byLabel[ex.label] = append(byLabel[ex.label], ex)
+	}
+	key := func(ex *example) [32]byte {
+		h := sha256.New()
+		var s [8]byte
+		binary.BigEndian.PutUint64(s[:], seed)
+		h.Write(s[:])
+		b, _ := json.Marshal([]string{ex.Source, ex.Text})
+		h.Write(b)
+		var out [32]byte
+		copy(out[:], h.Sum(nil))
+		return out
+	}
+	for _, group := range byLabel {
+		if len(group) == 0 {
+			continue
+		}
+		keys := make(map[*example][32]byte, len(group))
+		for _, ex := range group {
+			keys[ex] = key(ex)
+		}
+		// Examples with the same source and text are interchangeable, so a tie may fall either way.
+		sort.Slice(group, func(i, j int) bool {
+			a, b := keys[group[i]], keys[group[j]]
+			return string(a[:]) < string(b[:])
+		})
+		n := int(math.Ceil(fraction * float64(len(group))))
+		n = max(1, min(n, len(group)-1))
+		if len(group) == 1 {
+			n = 0
+		}
+		holdout = append(holdout, group[:n]...)
+		train = append(train, group[n:]...)
+	}
+	return train, holdout
+}
+
+func toExamples(xs []*example) []calibration.Example {
+	out := make([]calibration.Example, len(xs))
+	for i, x := range xs {
+		out[i] = calibration.Example{P: x.probs, Label: x.label}
+	}
+	return out
+}
+
+// fit fits each question that has examples, and returns the calibration of those that pass with
+// the reasons the others were refused. It returns a nil calibration when none passes.
+func fit(examples []*example, questions map[string]calibration.QuestionSpec, o options, model calibration.Model,
+	dataHash, questionsHash string, now time.Time) (*calibration.File, []string) {
+	byQuestion := map[string][]*example{}
+	for _, ex := range examples {
+		byQuestion[ex.Question] = append(byQuestion[ex.Question], ex)
+	}
+	cal := &calibration.File{
+		Format:          calibration.Format,
+		Version:         now.Format("20060102T150405Z") + "-" + dataHash[:12],
+		Created:         now.Format(time.RFC3339),
+		Model:           model,
+		DataSHA256:      dataHash,
+		QuestionsSHA256: questionsHash,
+		ExampleCount:    len(examples),
+		Seed:            o.seed,
+		HoldoutFraction: o.holdout,
+		Questions:       map[string]calibration.QuestionCalibration{},
+	}
+	var problems []string
+	ids := make([]string, 0, len(byQuestion))
+	for id := range byQuestion {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		q, xs := questions[id], byQuestion[id]
+		labels := q.Labels()
+		perLabel := map[string]int{}
+		for _, l := range labels {
+			perLabel[l] = 0
+		}
+		for _, ex := range xs {
+			perLabel[labels[ex.label]]++
+		}
+		var short []string
+		for _, l := range labels {
+			if perLabel[l] < o.minPerLabel {
+				short = append(short, fmt.Sprintf("%q has %d", l, perLabel[l]))
+			}
+		}
+		if len(short) > 0 {
+			problems = append(problems, fmt.Sprintf("%s: too few examples (at least %d of each option needed): %s",
+				id, o.minPerLabel, strings.Join(short, ", ")))
+			continue
+		}
+		train, holdout := split(xs, len(labels), o.holdout, o.seed)
+		tr, ho := toExamples(train), toExamples(holdout)
+		t, err := calibration.Fit(tr)
+		if err != nil {
+			problems = append(problems, fmt.Sprintf("%s: %v", id, err))
+			continue
+		}
+		t = round6(t) // the value written is the value measured
+		qc := calibration.QuestionCalibration{
+			Type: q.Type, Options: labels, SpecSHA256: q.Digest(), Temperature: t,
+			AtBound:  calibration.AtBound(t),
+			Examples: calibration.Split{Train: len(train), Holdout: len(holdout), PerLabel: perLabel},
+			Train:    calibration.Comparison{Before: calibration.Measure(tr, 1), After: calibration.Measure(tr, t)},
+			Holdout:  calibration.Comparison{Before: calibration.Measure(ho, 1), After: calibration.Measure(ho, t)},
+		}
+		before, after := qc.Holdout.Before.NLL, qc.Holdout.After.NLL
+		if after > before-o.minNLLGain {
+			problems = append(problems, fmt.Sprintf("%s: held-out NLL %.4f -> %.4f at T=%.3f does not improve by at least %g",
+				id, before, after, t, o.minNLLGain))
+			continue
+		}
+		cal.Questions[id] = qc
+	}
+	if len(cal.Questions) == 0 {
+		return nil, problems
+	}
+	return cal, problems
+}
+
+func round6(x float64) float64 { return math.Round(x*1e6) / 1e6 }
+
+func writeReport(w io.Writer, cal *calibration.File, problems []string) {
+	if cal != nil {
+		fmt.Fprintf(w, "calibration %s for %s@%s from %d examples\n", cal.Version, cal.Model.Name, cal.Model.Revision, cal.ExampleCount)
+		ids := make([]string, 0, len(cal.Questions))
+		for id := range cal.Questions {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		for _, id := range ids {
+			q := cal.Questions[id]
+			bound := ""
+			if q.AtBound {
+				bound = " (at the end of the search range)"
+			}
+			fmt.Fprintf(w, "%s: T=%.3f%s, train %d, held out %d\n", id, q.Temperature, bound, q.Examples.Train, q.Examples.Holdout)
+			for _, row := range []struct {
+				name string
+				m    calibration.Metrics
+			}{{"held out, before", q.Holdout.Before}, {"held out, after ", q.Holdout.After}} {
+				fmt.Fprintf(w, "  %s  NLL %.4f  ECE %.4f  Brier %.4f  accuracy %.4f\n", row.name, row.m.NLL, row.m.ECE, row.m.Brier, row.m.Accuracy)
+			}
+		}
+	}
+	for _, p := range problems {
+		fmt.Fprintf(w, "refused %s\n", p)
+	}
+}
+
+// writeFile writes the calibration next to path and renames it into place, so a reader never
+// sees half a file.
+func writeFile(path string, cal *calibration.File) error {
+	if err := cal.Validate(); err != nil {
+		return fmt.Errorf("the calibration does not validate: %v", err)
+	}
+	data, err := json.MarshalIndent(cal, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".laya-calibration-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.Write(append(data, '\n')); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
+}

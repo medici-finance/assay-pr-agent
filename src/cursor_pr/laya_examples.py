@@ -1,0 +1,221 @@
+"""Export labelled examples for laya-calibrate from what happened to the reviewer's own findings.
+
+Reads the outcomes ledger (outcomes.sqlite3) read-only, in one deferred transaction, through
+outcomes.derive(). Writes JSONL, one example per finding thread:
+
+    {"text": ..., "question": "real", "label": "real" | "nit", "source": ..., "evidence": ...}
+
+The text is the finding as it was posted (title, and message where the ledger kept it), never
+the reviewed source, unless --with-cited-line adds the line the finding cited. An example is
+left out when its text holds what the reviewer would refuse to publish (scanners.withheld: a
+withheld identifier, a private repository's name, a personal-data shape) or its source names a
+withheld identifier. A private repository's own findings are kept: the examples stay in the
+cluster, and the source must name the change they came from.
+"""
+import argparse
+from collections import Counter, defaultdict
+from contextlib import closing
+import fcntl
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import time
+
+from . import outcomes, scanners
+from .config import project_from
+from .setup import active_bundle, locked, state_dir
+from .source import withheld_identifiers
+
+QUESTION = "real"
+REAL, NIT = "real", "nit"
+DISPOSITIONS = "finding_dispositions"
+# A finding raised at this many heads, never fixed, on a change quiet for this long, is taken
+# as one the author chose to leave: the weakest label, and the only negative without dispositions.
+IGNORED_MIN_HEADS = 3
+SETTLED_DAYS = 14
+
+
+def open_read_only(state):
+    database = state / outcomes.NAME
+    if database.is_symlink() or not database.is_file():
+        raise OSError(f"No finding ledger at {database}")
+    db = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        # One snapshot for every change read: a review committing meanwhile is either all in or all out.
+        db.execute("BEGIN DEFERRED")
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version != outcomes.VERSION:
+            raise OSError(f"The finding ledger is version {version}; this build reads version {outcomes.VERSION}")
+    except BaseException:
+        db.close()
+        raise
+    return db
+
+
+def has_dispositions(db):
+    columns = {row[1] for row in db.execute(f"PRAGMA table_info({DISPOSITIONS})")}
+    return {"project", "number", "thread", "head", "disposition"} <= columns
+
+
+def threads(db, project, number):
+    """{thread: [(seen, head, path, start, end, digest, cited)]} for one change, oldest first."""
+    seen = dict(db.execute("SELECT head, seen FROM reviewed_heads WHERE project=? AND number=?", (project, number)))
+    cited = {row[:5]: row[5] for row in db.execute(
+        'SELECT head, path, start, "end", digest, cited FROM findings WHERE project=? AND number=?', (project, number))}
+    out = defaultdict(list)
+    for identity, (_, thread) in outcomes.derive(db, project, number).items():
+        out[thread].append((seen.get(identity[0], 0.0), *identity, cited.get(identity)))
+    for sightings in out.values():
+        sightings.sort(key=lambda s: s[0])
+    return out, max(seen.values(), default=0.0)
+
+
+def label(sightings, latest_seen, disposition, now, *, derived):
+    """(label, evidence) for one thread, or (None, reason) when it gives no label."""
+    last_seen, last_head = sightings[-1][0], sightings[-1][1]
+    if disposition is not None:
+        head, value = disposition
+        if head == last_head:
+            return (REAL, "disposition:fixed") if value == "fixed" else (NIT, "disposition:dismissed")
+        if not derived:
+            return None, "stale-disposition"
+    if not derived:
+        return None, "no-disposition"
+    gone = last_seen < latest_seen
+    if gone and len(sightings) >= 2:
+        return REAL, "ledger:repeated-then-gone"
+    if (not gone and len(sightings) >= IGNORED_MIN_HEADS
+            and now - latest_seen >= SETTLED_DAYS * 86400):
+        return NIT, "ledger:ignored"
+    return None, "unlabelled"
+
+
+def text_of(raw, with_cited_line):
+    cited = outcomes.loaded(raw)
+    if not isinstance(cited, dict) or not isinstance(cited.get("title"), str):
+        return None, False
+    parts = [cited["title"].strip()]
+    message = cited.get("message")
+    has_message = isinstance(message, str) and bool(message.strip())
+    if has_message:
+        parts.append(message.strip())
+    source = cited.get("source")
+    if with_cited_line and isinstance(source, list) and source and isinstance(source[0], str) and source[0].strip():
+        parts.append("Cited line: " + source[0].strip())
+    return "\n\n".join(p for p in parts if p), has_message
+
+
+def export(state, *, derived=True, with_cited_line=False, now=None):
+    """The examples as JSONL lines, and the counts for the summary."""
+    now = time.time() if now is None else now
+    counts, lines = Counter(), []
+    with closing(open_read_only(state)) as db:
+        dispositions = {}
+        counts["dispositions_table"] = int(has_dispositions(db))
+        if counts["dispositions_table"]:
+            for project, number, thread, head, value in db.execute(
+                    f"SELECT project, number, thread, head, disposition FROM {DISPOSITIONS}"):
+                if value in ("fixed", "dismissed"):
+                    dispositions[project, number, thread] = (head, value)
+        changes = db.execute("SELECT DISTINCT project, number FROM findings ORDER BY project, number").fetchall()
+        for project, number in changes:
+            by_thread, latest_seen = threads(db, project, number)
+            for thread in sorted(by_thread):
+                sightings = by_thread[thread]
+                result, evidence = label(sightings, latest_seen, dispositions.get((project, number, thread)), now,
+                                         derived=derived)
+                if result is None:
+                    counts["skipped:" + evidence] += 1
+                    continue
+                text, has_message = text_of(sightings[-1][-1], with_cited_line)
+                if not text:
+                    counts["skipped:unreadable"] += 1
+                    continue
+                source = f"{project}/{number}#{thread}"
+                if scanners.withheld(text) or any(name in source.lower() for name in withheld_identifiers()):
+                    counts["skipped:withheld"] += 1
+                    continue
+                lines.append(json.dumps({"text": text, "question": QUESTION, "label": result, "source": source,
+                                         "evidence": evidence}, ensure_ascii=False) + "\n")
+                counts[evidence] += 1
+                counts["label:" + result] += 1
+                counts["without_message"] += not has_message
+        db.rollback()
+    return lines, counts
+
+
+def summary(counts, derived):
+    lines = []
+    if not counts["dispositions_table"]:
+        lines.append("No disposition table in the ledger: every label is derived from the sightings alone, "
+                     "which is weaker than a recorded fixed or dismissed.")
+    if not derived:
+        lines.append("Only recorded dispositions are used (--confirmed-only).")
+    lines.append("Examples: " + ", ".join(f"{counts['label:' + name]} {name}" for name in (REAL, NIT)) + ".")
+    for key in sorted(counts):
+        if ":" in key and not key.startswith("label:"):
+            lines.append(f"  {key}: {counts[key]}")
+    if counts["without_message"]:
+        lines.append(f"{counts['without_message']} examples carry the finding title only: "
+                     "the ledger did not keep their message.")
+    return "\n".join(lines)
+
+
+def configured_rows(state):
+    """The configured project rows, read as the reviewer reads them, without writing anything."""
+    if "REVIEW_PROJECTS" in os.environ:
+        return json.loads(os.environ["REVIEW_PROJECTS"])
+    if active_bundle(state) is not None:
+        with locked(state, fcntl.LOCK_SH):
+            return json.loads((active_bundle(state) / "settings.json").read_text())["projects"]
+    for name in ("projects.json", "hooks.json"):
+        if (state / name).is_file():
+            return json.loads((state / name).read_text())["projects"]
+    raise OSError("No project configuration to read the private repositories from; set REVIEW_PRIVATE_REPOSITORIES")
+
+
+def load_private_repositories(state):
+    """Set REVIEW_PRIVATE_REPOSITORIES as the reviewer does at run time, unless the environment sets it."""
+    if "REVIEW_PRIVATE_REPOSITORIES" in os.environ:
+        return
+    try:
+        projects = [project_from(row) for row in configured_rows(state)]
+    except (KeyError, TypeError, ValueError) as err:
+        raise OSError(f"Cannot read the project configuration: {err}") from err
+    os.environ["REVIEW_PRIVATE_REPOSITORIES"] = ",".join(p.slug for p in projects if p.visibility == "private")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="cursor-review-laya-examples",
+        description="Export labelled examples for laya-calibrate from the finding ledger, read-only.")
+    parser.add_argument("--state", type=Path, default=None, help="state directory (default: REVIEW_STATE_DIR)")
+    parser.add_argument("--out", type=Path, default=None, help="write here (mode 0600) instead of standard output")
+    parser.add_argument("--confirmed-only", action="store_true",
+                        help="use recorded dispositions only, no labels derived from the sightings")
+    parser.add_argument("--with-cited-line", action="store_true",
+                        help="append the first line the finding cited, which is reviewed source code")
+    args = parser.parse_args(argv)
+    state = (args.state or state_dir()).resolve()
+    derived = not args.confirmed_only
+    try:
+        load_private_repositories(state)
+        # Read everything before writing anything, so a failed read leaves an earlier export intact.
+        lines, counts = export(state, derived=derived, with_cited_line=args.with_cited_line)
+        if args.out is None:
+            sys.stdout.writelines(lines)
+        else:
+            fd = os.open(args.out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as out:
+                out.writelines(lines)
+    except (OSError, sqlite3.Error) as err:
+        print(f"cursor-review-laya-examples: {err}", file=sys.stderr)
+        return 1
+    print(summary(counts, derived), file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,429 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"math/rand/v2"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/medici-finance/assay-pr-agent/laya-service/calibration"
+)
+
+const questionsJSON = `[{"id": "real", "type": "yesno",
+  "instructions": "Is this review finding a real defect the author should fix?",
+  "options": ["real", "nit"]}]`
+
+// fakeLaya answers /v1/classify for the "real" question from a table of text -> p(real), as
+// laya-service shapes its response. hook, when set, may answer a request itself.
+type fakeLaya struct {
+	mu       sync.Mutex
+	pReal    map[string]float64
+	calls    atomic.Int64
+	inFlight atomic.Int64
+	maxIn    atomic.Int64
+	revision func(n int64) string
+	hook     func(w http.ResponseWriter, n int64) bool
+	ignore   bool // report calibrated: true, as a service without calibrate:false would
+}
+
+func (f *fakeLaya) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	n := f.calls.Add(1)
+	in := f.inFlight.Add(1)
+	defer f.inFlight.Add(-1)
+	for {
+		m := f.maxIn.Load()
+		if in <= m || f.maxIn.CompareAndSwap(m, in) {
+			break
+		}
+	}
+	time.Sleep(time.Millisecond)
+	if f.hook != nil && f.hook(w, n) {
+		return
+	}
+	var req struct {
+		State     string                     `json:"state"`
+		Questions []calibration.QuestionSpec `json:"questions"`
+		Calibrate *bool                      `json:"calibrate"`
+	}
+	if r.URL.Path != "/v1/classify" || r.Header.Get("Content-Type") != "application/json" {
+		http.Error(w, "bad route", 404)
+		return
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Calibrate == nil || *req.Calibrate {
+		w.WriteHeader(400)
+		fmt.Fprint(w, `{"error":"calibrate must be false"}`)
+		return
+	}
+	f.mu.Lock()
+	p, ok := f.pReal[req.State]
+	f.mu.Unlock()
+	if !ok || len(req.Questions) != 1 {
+		w.WriteHeader(400)
+		fmt.Fprint(w, `{"error":"unknown state"}`)
+		return
+	}
+	rev := "rev-1"
+	if f.revision != nil {
+		rev = f.revision(n)
+	}
+	q := req.Questions[0]
+	fmt.Fprintf(w, `{"answers":[{"id":%q,"type":"yesno","answer":"real","probabilities":{"real":%v,"nit":%v},"calibrated":%t}],
+	  "usage":{},"model":{"name":"convaiinnovations/laya","revision":%q},"calibrated":%t}`,
+		q.ID, p, math.Round((1-p)*1e4)/1e4, f.ignore, rev, f.ignore)
+}
+
+// synthetic writes n examples whose labels follow sigmoid(z) while the fake service reports
+// sigmoid(3z), rounded to four decimals: a model over-confident by a factor of three.
+func synthetic(t *testing.T, dir string, n int, seed uint64) (examples string, fake *fakeLaya) {
+	t.Helper()
+	r := rand.New(rand.NewPCG(seed, 11))
+	fake = &fakeLaya{pReal: map[string]float64{}}
+	var b bytes.Buffer
+	for i := range n {
+		z := r.NormFloat64() * 1.3
+		label := "nit"
+		if r.Float64() < 1/(1+math.Exp(-z)) {
+			label = "real"
+		}
+		text := fmt.Sprintf("Finding %d: cleanup() ignores the error from os.Remove.", i)
+		fake.pReal[text] = math.Round(1e4/(1+math.Exp(-3*z))) / 1e4
+		line, _ := json.Marshal(record{Text: text, Question: "real", Label: label, Source: fmt.Sprintf("acme/app#%d/t%d", i%40, i)})
+		b.Write(append(line, '\n'))
+	}
+	examples = filepath.Join(dir, "examples.jsonl")
+	if err := os.WriteFile(examples, b.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return examples, fake
+}
+
+type harness struct {
+	dir, examples, questions, out string
+	fake                          *fakeLaya
+	srv                           *httptest.Server
+	slept                         []time.Duration
+	mu                            sync.Mutex
+}
+
+func newHarness(t *testing.T, n int) *harness {
+	t.Helper()
+	h := &harness{dir: t.TempDir()}
+	h.examples, h.fake = synthetic(t, h.dir, n, 1)
+	h.questions = filepath.Join(h.dir, "questions.json")
+	if err := os.WriteFile(h.questions, []byte(questionsJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.out = filepath.Join(h.dir, "calibration.json")
+	h.srv = httptest.NewServer(h.fake)
+	t.Cleanup(h.srv.Close)
+	return h
+}
+
+func (h *harness) run(t *testing.T, extra ...string) (int, string, string) {
+	t.Helper()
+	args := append([]string{"--examples", h.examples, "--questions", h.questions, "--out", h.out,
+		"--endpoint", h.srv.URL, "--concurrency", "3"}, extra...)
+	var stdout, stderr bytes.Buffer
+	now := func() time.Time { return time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC) }
+	sleep := func(ctx context.Context, d time.Duration) error {
+		h.mu.Lock()
+		h.slept = append(h.slept, d)
+		h.mu.Unlock()
+		return nil
+	}
+	code := run(context.Background(), args, &stdout, &stderr, env{now: now, sleep: sleep})
+	return code, stdout.String(), stderr.String()
+}
+
+func readOut(t *testing.T, path string) *calibration.File {
+	t.Helper()
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	cal, err := calibration.Read(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cal
+}
+
+func TestFitsAnOverconfidentServiceAndWritesAValidFile(t *testing.T) {
+	h := newHarness(t, 1500)
+	code, stdout, stderr := h.run(t)
+	if code != exitOK {
+		t.Fatalf("exit %d\n%s\n%s", code, stdout, stderr)
+	}
+	cal := readOut(t, h.out)
+	q := cal.Questions["real"]
+	if q.Temperature < 2.2 || q.Temperature > 4 {
+		t.Errorf("T = %v, want about 3 (> 1: the service is over-confident)", q.Temperature)
+	}
+	if !(q.Holdout.After.NLL < q.Holdout.Before.NLL) || !(q.Holdout.After.ECE < q.Holdout.Before.ECE) {
+		t.Errorf("held-out metrics did not improve: %+v", q.Holdout)
+	}
+	if q.Examples.Train+q.Examples.Holdout != 1500 || q.Examples.PerLabel["real"]+q.Examples.PerLabel["nit"] != 1500 {
+		t.Errorf("examples: %+v", q.Examples)
+	}
+	if ratio := float64(q.Examples.Holdout) / 1500; ratio < 0.29 || ratio > 0.31 {
+		t.Errorf("held out %v of the examples, want 0.3", ratio)
+	}
+	if cal.Model.Revision != "rev-1" || cal.ExampleCount != 1500 || cal.Created != "2026-11-29T12:00:00Z" ||
+		!strings.HasPrefix(cal.Version, "20261129T120000Z-") || len(cal.DataSHA256) != 64 || len(cal.QuestionsSHA256) != 64 {
+		t.Errorf("file header: %+v", cal)
+	}
+	var specs []calibration.QuestionSpec
+	_ = json.Unmarshal([]byte(questionsJSON), &specs)
+	if got, ok := cal.Lookup(specs[0]); !ok || got != q.Temperature {
+		t.Errorf("the service would not find the temperature for the question it was fitted on")
+	}
+	if !strings.Contains(stdout, "real: T=") || !strings.Contains(stdout, "held out, after") {
+		t.Errorf("report: %s", stdout)
+	}
+	if m := h.fake.maxIn.Load(); m > 3 {
+		t.Errorf("%d requests in flight, more than --concurrency 3", m)
+	}
+}
+
+func TestTheFitDoesNotDependOnLineOrder(t *testing.T) {
+	h := newHarness(t, 400)
+	if code, _, stderr := h.run(t, "--min-per-label", "10"); code != exitOK {
+		t.Fatal(stderr)
+	}
+	first := readOut(t, h.out).Questions["real"]
+	data, _ := os.ReadFile(h.examples)
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	for i, j := 0, len(lines)-1; i < j; i, j = i+1, j-1 {
+		lines[i], lines[j] = lines[j], lines[i]
+	}
+	reversed := filepath.Join(h.dir, "reversed.jsonl")
+	_ = os.WriteFile(reversed, []byte(strings.Join(lines, "\n")+"\n"), 0o600)
+	h.examples = reversed
+	if code, _, stderr := h.run(t, "--min-per-label", "10"); code != exitOK {
+		t.Fatal(stderr)
+	}
+	second := readOut(t, h.out).Questions["real"]
+	if first.Temperature != second.Temperature || first.Holdout != second.Holdout {
+		t.Errorf("reordering the lines changed the fit: T %v vs %v, held out %+v vs %+v",
+			first.Temperature, second.Temperature, first.Holdout, second.Holdout)
+	}
+	if code, _, _ := h.run(t, "--min-per-label", "10", "--seed", "2"); code != exitOK {
+		t.Fatal("seed 2 failed")
+	}
+}
+
+func TestRefusesTooFewExamplesOfAnOption(t *testing.T) {
+	h := newHarness(t, 60)
+	code, stdout, _ := h.run(t, "--min-per-label", "40")
+	if code != exitRefused {
+		t.Fatalf("exit %d, want %d", code, exitRefused)
+	}
+	if !strings.Contains(stdout, "too few examples") {
+		t.Errorf("report does not say why: %s", stdout)
+	}
+	if _, err := os.Stat(h.out); !os.IsNotExist(err) {
+		t.Errorf("a refused run wrote %s", h.out)
+	}
+}
+
+func TestRefusesAFitThatDoesNotImproveTheHeldOutNLL(t *testing.T) {
+	h := newHarness(t, 300)
+	code, stdout, _ := h.run(t, "--min-per-label", "10", "--min-nll-gain", "5")
+	if code != exitRefused || !strings.Contains(stdout, "held-out NLL") {
+		t.Fatalf("exit %d: %s", code, stdout)
+	}
+	if _, err := os.Stat(h.out); !os.IsNotExist(err) {
+		t.Errorf("a refused run wrote %s", h.out)
+	}
+}
+
+func TestPartialFitsNeedAllowPartial(t *testing.T) {
+	h := newHarness(t, 300)
+	// A second question with no examples of one option.
+	qs := `[` + strings.TrimSuffix(strings.TrimPrefix(questionsJSON, "["), "]") +
+		`, {"id": "severity", "type": "choice", "instructions": "How severe?", "options": ["low", "high"]}]`
+	_ = os.WriteFile(h.questions, []byte(qs), 0o600)
+	f, _ := os.OpenFile(h.examples, os.O_APPEND|os.O_WRONLY, 0)
+	for i := range 30 {
+		text := fmt.Sprintf("severity %d", i)
+		h.fake.pReal[text] = 0.9
+		fmt.Fprintf(f, `{"text":%q,"question":"severity","label":"low","source":"s"}`+"\n", text)
+	}
+	f.Close()
+	// The fake answers with real/nit labels; answer severity with its own.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			State     string                     `json:"state"`
+			Questions []calibration.QuestionSpec `json:"questions"`
+		}
+		body, _ := readAll(r)
+		_ = json.Unmarshal(body, &req)
+		if req.Questions[0].ID == "severity" {
+			fmt.Fprint(w, `{"answers":[{"id":"severity","probabilities":{"low":0.9,"high":0.1},"calibrated":false}],
+			  "model":{"name":"convaiinnovations/laya","revision":"rev-1"},"calibrated":false}`)
+			return
+		}
+		r.Body = readCloser(body)
+		h.fake.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	h.srv = srv
+	if code, stdout, _ := h.run(t, "--min-per-label", "10"); code != exitRefused || !strings.Contains(stdout, `severity: too few examples`) {
+		t.Fatalf("exit %d: %s", code, stdout)
+	}
+	if code, _, stderr := h.run(t, "--min-per-label", "10", "--allow-partial"); code != exitOK {
+		t.Fatalf("exit %d: %s", code, stderr)
+	}
+	if cal := readOut(t, h.out); len(cal.Questions) != 1 || cal.Questions["real"].Temperature == 0 {
+		t.Errorf("questions: %+v", cal.Questions)
+	}
+}
+
+func TestRetriesA503AfterItsRetryAfter(t *testing.T) {
+	h := newHarness(t, 400)
+	h.fake.hook = func(w http.ResponseWriter, n int64) bool {
+		if n <= 2 {
+			w.Header().Set("Retry-After", "7")
+			w.WriteHeader(503)
+			fmt.Fprint(w, `{"error":"busy"}`)
+			return true
+		}
+		if n == 3 {
+			w.WriteHeader(500)
+			return true
+		}
+		return false
+	}
+	code, stdout, stderr := h.run(t, "--min-per-label", "10", "--concurrency", "1")
+	if code != exitOK {
+		t.Fatalf("exit %d: %s%s", code, stdout, stderr)
+	}
+	want := []time.Duration{7 * time.Second, 7 * time.Second, 4 * time.Second}
+	if fmt.Sprint(h.slept) != fmt.Sprint(want) {
+		t.Errorf("slept %v, want %v (Retry-After twice, then the third backoff step)", h.slept, want)
+	}
+}
+
+func TestGivesUpAfterTheRetries(t *testing.T) {
+	h := newHarness(t, 50)
+	h.fake.hook = func(w http.ResponseWriter, n int64) bool {
+		w.Header().Set("Retry-After", "100000")
+		w.WriteHeader(503)
+		return true
+	}
+	code, _, stderr := h.run(t, "--retries", "2", "--concurrency", "1")
+	if code != exitError || !strings.Contains(stderr, "503") {
+		t.Fatalf("exit %d: %s", code, stderr)
+	}
+	if fmt.Sprint(h.slept) != fmt.Sprint([]time.Duration{maxRetryAfter, maxRetryAfter}) {
+		t.Errorf("slept %v; Retry-After must be capped at %v", h.slept, maxRetryAfter)
+	}
+}
+
+func TestA4xxStopsTheRunWithoutRetrying(t *testing.T) {
+	h := newHarness(t, 50)
+	h.fake.hook = func(w http.ResponseWriter, n int64) bool {
+		w.WriteHeader(413)
+		fmt.Fprint(w, `{"error":"state is larger than 65536 bytes"}`)
+		return true
+	}
+	code, _, stderr := h.run(t, "--concurrency", "1")
+	if code != exitError || !strings.Contains(stderr, "413: state is larger") || len(h.slept) != 0 {
+		t.Fatalf("exit %d slept %v: %s", code, h.slept, stderr)
+	}
+	if n := h.fake.calls.Load(); n > 2 {
+		t.Errorf("%d requests after a 4xx", n)
+	}
+}
+
+func TestRefusesAServiceThatChangesModelOrCalibrates(t *testing.T) {
+	h := newHarness(t, 100)
+	h.fake.revision = func(n int64) string { return "rev-" + strconv.FormatInt(1+n/50, 10) }
+	if code, _, stderr := h.run(t, "--concurrency", "1"); code != exitError || !strings.Contains(stderr, "the service changed") {
+		t.Errorf("model change: exit %d: %s", code, stderr)
+	}
+	h.fake.revision = nil
+	h.fake.ignore = true
+	if code, _, stderr := h.run(t, "--concurrency", "1"); code != exitError || !strings.Contains(stderr, "calibrated an answer") {
+		t.Errorf("calibrated answer: exit %d: %s", code, stderr)
+	}
+}
+
+func TestRejectsBadInput(t *testing.T) {
+	h := newHarness(t, 10)
+	cases := map[string]string{
+		"unknown question": `{"text":"t","question":"severity","label":"real","source":"s"}`,
+		"unknown label":    `{"text":"t","question":"real","label":"maybe","source":"s"}`,
+		"empty text":       `{"text":" ","question":"real","label":"real","source":"s"}`,
+		"unknown field":    `{"text":"t","question":"real","label":"real","source":"s","code":"x"}`,
+		"not json":         `text`,
+	}
+	for name, line := range cases {
+		_ = os.WriteFile(h.examples, []byte(line+"\n"), 0o600)
+		if code, _, stderr := h.run(t); code != exitError || !strings.Contains(stderr, "line 1") {
+			t.Errorf("%s: exit %d: %s", name, code, stderr)
+		}
+	}
+	for name, args := range map[string][]string{
+		"holdout":  {"--holdout", "1"},
+		"endpoint": {"--endpoint", "laya:8080"},
+		"min":      {"--min-per-label", "1"},
+	} {
+		if code, _, _ := h.run(t, args...); code != exitError {
+			t.Errorf("%s: exit %d", name, code)
+		}
+	}
+	if code := run(context.Background(), nil, &bytes.Buffer{}, &bytes.Buffer{}, env{now: time.Now, sleep: sleepCtx}); code != exitError {
+		t.Errorf("no flags: exit %d", code)
+	}
+}
+
+func TestSplitHoldsOutEachOption(t *testing.T) {
+	var xs []*example
+	for i := range 10 {
+		xs = append(xs, &example{record: record{Text: fmt.Sprint(i)}, line: i, label: i % 2})
+	}
+	xs = append(xs, &example{record: record{Text: "lonely"}, label: 2})
+	train, holdout := split(xs, 3, 0.3, 1)
+	count := func(set []*example, label int) (n int) {
+		for _, x := range set {
+			if x.label == label {
+				n++
+			}
+		}
+		return
+	}
+	for label := range 2 {
+		if count(holdout, label) != 2 || count(train, label) != 3 {
+			t.Errorf("label %d: %d held out, %d trained", label, count(holdout, label), count(train, label))
+		}
+	}
+	if count(train, 2) != 1 || count(holdout, 2) != 0 {
+		t.Error("a single example of an option must train, not be held out")
+	}
+}
+
+func readAll(r *http.Request) ([]byte, error) {
+	var b bytes.Buffer
+	_, err := b.ReadFrom(r.Body)
+	return b.Bytes(), err
+}
+
+type nopCloser struct{ *bytes.Reader }
+
+func (nopCloser) Close() error { return nil }
+
+func readCloser(b []byte) nopCloser { return nopCloser{bytes.NewReader(b)} }

@@ -371,7 +371,7 @@ func TestBuildResponseRejectsMismatchedAnswers(t *testing.T) {
 		"wrong n":   {Answers: schema.Answers{{ID: "a", Answer: &schema.ChoiceAnswer{Probabilities: schema.Probabilities{{P: 1}}}}}},
 		"wrong typ": {Answers: schema.Answers{{ID: "a", Answer: &schema.NoulAnswer{Noul: 0.5}}}},
 	} {
-		if _, err := buildResponse(req, pred, testModel); err == nil {
+		if _, err := buildResponse(req, pred, testModel, nil); err == nil {
 			t.Errorf("%s: no error", name)
 		}
 	}
@@ -492,7 +492,7 @@ func TestBuildResponseRejectsReorderedProbabilities(t *testing.T) {
 	}
 	swapped := schema.Probabilities{{Label: schema.Text("y"), P: 0.9}, {Label: schema.Text("x"), P: 0.1}}
 	pred := schema.Prediction{Answers: schema.Answers{{ID: "a", Answer: &schema.ChoiceAnswer{Probabilities: swapped}}}}
-	if _, err := buildResponse(req, pred, testModel); err == nil {
+	if _, err := buildResponse(req, pred, testModel, nil); err == nil {
 		t.Error("probabilities in another order than the options were accepted")
 	}
 }
@@ -506,7 +506,7 @@ func TestChoiceAnswerIsLayasPick(t *testing.T) {
 	}
 	tied := schema.Probabilities{{Label: schema.Text("x"), P: 0.5}, {Label: schema.Text("y"), P: 0.5}}
 	pred := schema.Prediction{Answers: schema.Answers{{ID: "a", Answer: &schema.ChoiceAnswer{Choice: schema.Text("y"), Probabilities: tied}}}}
-	resp, err := buildResponse(req, pred, testModel)
+	resp, err := buildResponse(req, pred, testModel, nil)
 	if err != nil || resp.Answers[0].Answer != "y" {
 		t.Errorf("tie after rounding: got %+v, %v; want laya's pick y", resp, err)
 	}

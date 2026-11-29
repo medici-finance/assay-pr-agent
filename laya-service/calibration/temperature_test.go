@@ -1,0 +1,167 @@
+package calibration
+
+import (
+	"math"
+	"math/rand/v2"
+	"testing"
+)
+
+func round4(x float64) float64 { return math.Round(x*1e4) / 1e4 }
+
+// overconfident returns n examples of k options whose labels follow softmax(z) while the
+// reported probabilities are softmax(sharpen * z), rounded to four decimals as laya rounds
+// them: a model over-confident by a factor of sharpen.
+func overconfident(n, k int, sharpen float64, seed uint64) []Example {
+	r := rand.New(rand.NewPCG(seed, 7))
+	out := make([]Example, n)
+	for i := range out {
+		z := make([]float64, k)
+		for j := range z {
+			z[j] = r.NormFloat64() * 1.2
+		}
+		truth := Apply(expAll(z), 1)
+		u, label := r.Float64(), k-1
+		for j, acc := 0, 0.0; j < k; j++ {
+			acc += truth[j]
+			if u < acc {
+				label = j
+				break
+			}
+		}
+		for j := range z {
+			z[j] *= sharpen
+		}
+		p := Apply(expAll(z), 1)
+		for j := range p {
+			p[j] = round4(p[j])
+		}
+		out[i] = Example{P: p, Label: label}
+	}
+	return out
+}
+
+func expAll(z []float64) []float64 {
+	peak := math.Inf(-1)
+	for _, v := range z {
+		peak = math.Max(peak, v)
+	}
+	out := make([]float64, len(z))
+	for i, v := range z {
+		out[i] = math.Exp(v - peak)
+	}
+	return out
+}
+
+func TestFitRecoversTheTemperatureOfAnOverconfidentModel(t *testing.T) {
+	for _, k := range []int{2, 4} {
+		ex := overconfident(4000, k, 3, 1)
+		got, err := Fit(ex)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got < 2.5 || got > 3.5 {
+			t.Errorf("k=%d: fitted T=%.3f, want about 3", k, got)
+		}
+		before, after := Measure(ex, 1), Measure(ex, got)
+		if !(after.NLL < before.NLL) || !(after.ECE < before.ECE) || !(after.Brier < before.Brier) {
+			t.Errorf("k=%d: no improvement: before %+v after %+v", k, before, after)
+		}
+		if before.Accuracy != after.Accuracy {
+			t.Errorf("k=%d: a temperature changed the accuracy: %v -> %v", k, before.Accuracy, after.Accuracy)
+		}
+	}
+}
+
+func TestFitLeavesACalibratedModelNearOne(t *testing.T) {
+	got, err := Fit(overconfident(4000, 3, 1, 2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got < 0.85 || got > 1.15 {
+		t.Errorf("fitted T=%.3f for a calibrated model, want about 1", got)
+	}
+}
+
+func TestFitFindsAnUnderconfidentModel(t *testing.T) {
+	got, err := Fit(overconfident(4000, 2, 0.5, 3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got > 0.65 || got < 0.4 {
+		t.Errorf("fitted T=%.3f, want about 0.5", got)
+	}
+}
+
+func TestFitStopsAtTheRangeWhenEveryAnswerIsRight(t *testing.T) {
+	ex := []Example{{P: []float64{0.9, 0.1}, Label: 0}, {P: []float64{0.2, 0.8}, Label: 1}}
+	got, err := Fit(ex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != MinTemperature || !AtBound(got) {
+		t.Errorf("T=%v, want the lower bound %v", got, MinTemperature)
+	}
+}
+
+func TestFitRefusesNoExamplesAndABadLabel(t *testing.T) {
+	if _, err := Fit(nil); err != ErrNoExamples {
+		t.Errorf("err = %v", err)
+	}
+	if _, err := Fit([]Example{{P: []float64{0.5, 0.5}, Label: 2}}); err == nil {
+		t.Error("a label outside the options was accepted")
+	}
+}
+
+func TestApplyIsTemperatureScalingOfTheLogits(t *testing.T) {
+	z := []float64{2, -1, 0.5}
+	p := Apply(expAll(z), 1)
+	got := Apply(p, 2)
+	want := Apply(expAll([]float64{1, -0.5, 0.25}), 1)
+	for i := range want {
+		if math.Abs(got[i]-want[i]) > 1e-12 {
+			t.Fatalf("Apply(softmax(z), 2) = %v, want softmax(z/2) = %v", got, want)
+		}
+	}
+	// T = 1 changes nothing above the floor; a rounded zero is read as the floor.
+	same := Apply([]float64{0.25, 0.75}, 1)
+	if math.Abs(same[0]-0.25) > 1e-12 {
+		t.Errorf("Apply(p, 1) = %v", same)
+	}
+	zero := Apply([]float64{0, 1}, 2)
+	if zero[0] <= 0 || math.IsNaN(zero[0]) {
+		t.Errorf("a zero probability gave %v", zero)
+	}
+}
+
+func TestMeasureFigures(t *testing.T) {
+	ex := []Example{{P: []float64{0.8, 0.2}, Label: 0}, {P: []float64{0.6, 0.4}, Label: 1}}
+	m := Measure(ex, 1)
+	near := func(name string, got, want float64) {
+		if math.Abs(got-want) > 1e-9 {
+			t.Errorf("%s = %v, want %v", name, got, want)
+		}
+	}
+	near("NLL", m.NLL, -(math.Log(0.8)+math.Log(0.4))/2)
+	near("Brier", m.Brier, ((0.04+0.04)+(0.36+0.36))/2)
+	near("Accuracy", m.Accuracy, 0.5)
+	// Bins: 0.8 -> bin 12 (hit), 0.6 -> bin 9 (miss): |1-0.8|/2 + |0-0.6|/2.
+	near("ECE", m.ECE, 0.1+0.3)
+	if m.N != 2 {
+		t.Errorf("N = %d", m.N)
+	}
+	if (Measure(nil, 1) != Metrics{}) {
+		t.Error("no examples should measure zero")
+	}
+}
+
+func TestConfidenceMatchesLaya(t *testing.T) {
+	if got := Confidence(true, []float64{0.3, 0.7}); got != 0.7 {
+		t.Errorf("yesno confidence %v", got)
+	}
+	if got := Confidence(false, []float64{0.5, 0.5}); math.Abs(got) > 1e-12 {
+		t.Errorf("uniform choice confidence %v", got)
+	}
+	if got := Confidence(false, []float64{1, 0}); math.Abs(got-1) > 1e-9 {
+		t.Errorf("certain choice confidence %v", got)
+	}
+}

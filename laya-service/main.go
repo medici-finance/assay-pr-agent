@@ -19,6 +19,8 @@ import (
 	"github.com/NandhaKishorM/laya/laya-go/agent"
 	"github.com/NandhaKishorM/laya/laya-go/onnx"
 	"github.com/NandhaKishorM/laya/laya-go/schema"
+
+	"github.com/medici-finance/assay-pr-agent/laya-service/calibration"
 )
 
 // drainDelay is how long the server keeps accepting after SIGTERM, with /readyz failing.
@@ -34,6 +36,8 @@ type config struct {
 	timeout    time.Duration
 	limits     Limits
 	model      ResponseModel
+	// calibration is the path of an optional calibration file; empty for none.
+	calibration string
 }
 
 func envString(name, def string) string {
@@ -65,10 +69,11 @@ func envPositive(name string, def int) (int, error) {
 
 func loadConfig() (config, error) {
 	c := config{
-		addr:       envString("LAYA_LISTEN", ":8080"),
-		checkpoint: envString("LAYA_CHECKPOINT_DIR", "/opt/laya/checkpoint"),
-		graph:      envString("LAYA_ONNX_PATH", "/opt/laya/onnx/laya.onnx"),
-		limits:     DefaultLimits,
+		addr:        envString("LAYA_LISTEN", ":8080"),
+		checkpoint:  envString("LAYA_CHECKPOINT_DIR", "/opt/laya/checkpoint"),
+		graph:       envString("LAYA_ONNX_PATH", "/opt/laya/onnx/laya.onnx"),
+		limits:      DefaultLimits,
+		calibration: os.Getenv("LAYA_CALIBRATION"),
 		model: ResponseModel{
 			Name:     envString("LAYA_MODEL_NAME", "convaiinnovations/laya"),
 			Revision: envString("LAYA_MODEL_REVISION", "unknown"),
@@ -108,6 +113,33 @@ func loadConfig() (config, error) {
 	return c, errors.Join(errs...)
 }
 
+// loadCalibration reads the calibration file at path for model. It returns nil, and says why,
+// when the file cannot be used: missing, unreadable, invalid, or fitted for another model or
+// revision. The service then answers as it would with no file. A calibration is fitted on one
+// checkpoint's probabilities, so applying it to another would make the numbers worse than none.
+func loadCalibration(path string, model ResponseModel) (*calibration.File, string) {
+	if path == "" {
+		return nil, ""
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Sprintf("calibration %s not loaded: %v", path, err)
+	}
+	defer f.Close()
+	cal, err := calibration.Read(f)
+	if err != nil {
+		return nil, fmt.Sprintf("calibration %s not loaded: %v", path, err)
+	}
+	if model.Revision == "" || model.Revision == "unknown" {
+		return nil, fmt.Sprintf("calibration %s not loaded: the model revision is unknown (set LAYA_MODEL_REVISION), so the file cannot be checked against it", path)
+	}
+	if cal.Model.Name != model.Name || cal.Model.Revision != model.Revision {
+		return nil, fmt.Sprintf("calibration %s not loaded: it was fitted for %s@%s, this service runs %s@%s",
+			path, cal.Model.Name, cal.Model.Revision, model.Name, model.Revision)
+	}
+	return cal, fmt.Sprintf("calibration %s loaded: version %s, %d questions", path, cal.Version, len(cal.Questions))
+}
+
 // laya adapts *agent.Agent to Classifier.
 type laya struct {
 	a       *agent.Agent
@@ -142,6 +174,11 @@ func main() {
 		log.Fatalf("configuration: %v", err)
 	}
 	srv := NewServer(c.limits, c.timeout, c.concurrent, c.model)
+	cal, note := loadCalibration(c.calibration, c.model)
+	if note != "" {
+		log.Print(note)
+	}
+	srv.SetCalibration(cal)
 	httpServer := &http.Server{
 		Addr:              c.addr,
 		Handler:           srv.Handler(),
