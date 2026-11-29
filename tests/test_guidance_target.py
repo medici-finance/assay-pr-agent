@@ -183,5 +183,24 @@ class GuidanceTargetTests(unittest.TestCase):
             with self.subTest(failure=failure), patch.object(guidance_target, "reviewer_token", side_effect=failure):
                 self.assertIsNone(guidance_target.forge_default_branch(self.forge("github")))
 
+    def test_a_base_beyond_a_shallow_history_is_unknown(self):
+        source = self.root / "source"
+        source.mkdir()
+
+        def git(cwd, *args):
+            return subprocess.check_output(["git", "-c", "user.name=T", "-c", "user.email=t@example.org", *args],
+                                           cwd=cwd, text=True).strip()
+
+        git(source, "init", "-qb", "main")
+        for message in ("one", "two", "three"):
+            git(source, "commit", "-q", "--allow-empty", "-m", message)
+        first = git(source, "rev-list", "--max-parents=0", "HEAD")
+        clone = self.root / "clone"
+        subprocess.check_call(["git", "clone", "-q", "--depth=1", f"file://{source}", str(clone)])
+        args = SimpleNamespace(change=None, ci=False, base="main")
+        self.assertEqual(guidance_target.withheld(args, SimpleNamespace(base=first), clone),
+                         guidance_target.UNKNOWN)
+
+
 if __name__ == "__main__":
     unittest.main()

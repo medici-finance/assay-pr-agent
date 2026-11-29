@@ -128,7 +128,19 @@ def on_history(root, commit, tip):
     commits = listed.stdout.decode("ascii", "replace").split()
     if commit in commits[:FIRST_PARENT_LIMIT]:
         return True
-    return None if len(commits) > FIRST_PARENT_LIMIT else False
+    if len(commits) > FIRST_PARENT_LIMIT or shallow(root):
+        return None  # The listing stopped before the whole history, so the commit may lie beyond it.
+    return False
+
+
+def shallow(root):
+    """Whether the checkout's history is cut off. Any failure counts as cut off."""
+    try:
+        result = subprocess.run(["git", "-C", str(root), "rev-parse", "--is-shallow-repository"], env=child_env(),
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=READ_SECONDS)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return result.returncode != 0 or result.stdout.strip() != b"false"
 
 
 def ci_target_tip():
