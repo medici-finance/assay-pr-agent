@@ -464,6 +464,26 @@ Every review compares the change with the tip of its base, using local Git objec
 
 Local reviews use the requested base. GitHub CI uses the event’s base SHA. GitLab CI reports drift when it supplies a target-branch SHA. A forge review resolves the forge's base branch name as `origin/<branch>` or a local branch in the checkout. A managed checkout has neither, so its synced `HEAD` is reported as a default-branch comparison when the target ref is unavailable. For a managed project the reviewer now fetches every reviewed head, 50 commits deep, into a temporary directory; before, it fetched one commit and only when a scanner needed the source. A change whose branch point is more than 50 commits behind its head, or whose base or head is not available locally, reports `Base drift could not be checked`. That does not change the review state or exit code.
 
+### Sibling configuration advisories
+
+When a forge review changes a root-level JSON Schema, the reviewer can flag an incompatible pair.
+One change removes a top-level property from `config.schema.json` or deletes the file. The other
+adds an exact relative `$ref` to that property in a separate root-level `*.schema.json` file with a
+simple ASCII filename. Supported references include `config.schema.json#/properties/region` and
+the equivalent `./config.schema.json#/properties/region` at the root or in a direct property schema.
+The property must still exist on the consuming head. If both changes edit the schema containing
+the reference, the comparison discloses that it omitted the possible interaction.
+
+The check supports explicitly declared Draft 7, 2019-09 and 2020-12 schemas. Alternate base URIs,
+schema renames, Draft 7 local root indirection through other subschemas, and nested reference sites
+are outside its scope. The reviewer refetches both
+diff inventories and checks up to six open changes from the same repository and target using the
+current target as their common preimage. Forks and existing commit stacks are excluded. Each
+forge request is time-limited, and the sibling API check has a 15-second deadline after the existing
+reviewer credential is available. The JSON `sibling_contracts` field and the advisory give both head
+SHAs and exact JSON pointers. Diverged or moved snapshots, unavailable reads and reached limits
+are disclosed. This advisory uses no model tokens and does not affect the review verdict.
+
 ### GitHub Actions and GitLab CI
 
 To run the CLI explicitly in a PR or MR pipeline, use the pipeline event's commit references. This command invokes a review. Use the polling service above for comment-only operation:

@@ -18,7 +18,7 @@ import httpx
 from unidiff.errors import UnidiffParseError
 import yaml
 
-from . import context, drift, engine, history, providers, receipt, sarif, scanners
+from . import context, contracts, drift, engine, history, providers, receipt, sarif, scanners
 from .scanners import fence
 from .login import auth_mode, login_directory
 from .setup import (locked, apply_saved_setup, load_provider_key, max_findings, max_input_tokens, state_dir,
@@ -443,6 +443,9 @@ def evidence(report):
         body.extend(["", *history.summary(report["qualgen"]), ""])
     if "drift" in report:
         body.extend(["", *drift.summary(report["drift"]), ""])
+    if "sibling_contracts" in report:
+        if rows := contracts.summary(report["sibling_contracts"]):
+            body.extend(["", *rows, ""])
     return body
 
 
@@ -614,6 +617,9 @@ def publish(address, head, report, *, project=None, state=None):
         body.extend(["", *history.summary(report["qualgen"]), ""])
     if "drift" in report:
         body.extend(["", *drift.summary(report["drift"]), ""])
+    if "sibling_contracts" in report:
+        if rows := contracts.summary(report["sibling_contracts"]):
+            body.extend(["", *rows, ""])
     if not_reviewable := report.get("not_reviewable"):
         listed = ", ".join(fence(path, 200) for path in not_reviewable[:20])
         extra_files = len(not_reviewable) - 20
@@ -832,6 +838,8 @@ def execute_review(args, verification_resources):
                               with_description=True)
         if expected_head is not None and change.head != expected_head:
             raise ReviewError("Forge change moved from the requested head")
+        args.compare_contracts = any(contracts.eligible(file.path) and (not args.path or file.path in args.path)
+                                     for file in change.files)
     else:
         base, head = ci_refs() if args.ci else (args.base, args.head or "HEAD")
         change = local_change(root, base, head)
@@ -1174,6 +1182,11 @@ def run_request(args):
         report["comment_request"] = True
     if args.request and args.post:
         prepare_publication(args, report, code)
+    # Sibling heads can move independently while a model runs or between publication retries.
+    if (getattr(args, "compare_contracts", False) and not args.estimate and not args.explain_dropped
+            and (project := getattr(args, "forge_project", None)) is not None):
+        number = int(args.change.rsplit("#", 1)[1])
+        report["sibling_contracts"] = contracts.check(project, number, report["head"], args.path)
     backend = report["provider"]
     if backend != "cursor":
         report["model_invocations"] = report["cursor_invocations"]
