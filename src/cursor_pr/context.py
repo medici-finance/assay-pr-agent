@@ -11,6 +11,7 @@ import subprocess
 import threading
 
 from .discovery import COMMANDS, help_text
+from .auto_preferences import RECEIPT_HEADING
 from .drift import git
 from .engine import estimate_models, rank, token_counts
 from .providers import LABELS
@@ -319,7 +320,7 @@ def earlier_comments(notes):
     rows = [note["body"].strip() for note in notes if isinstance(note.get("body"), str)]
     # Not the commands, and not what the reviewer itself answered them with.
     # A comment that only starts like /visual-review or /help is discussion, as it is to the poller.
-    rows = [body for body in rows if body and not body.startswith("/review") and body not in COMMANDS
+    rows = [body for body in rows if body and not body.startswith(("/review", RECEIPT_HEADING)) and body not in COMMANDS
             and not is_review_summary(body)]
     return "\n\n".join(f"## Comment {index}\n{body[:1500]}" for index, body in enumerate(rows[-10:], 1))
 

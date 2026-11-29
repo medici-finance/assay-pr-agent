@@ -90,7 +90,8 @@ class AutomaticReviewTests(unittest.TestCase):
             cli.claim_head(args, head)
             return "reviewed"
 
-        with patch("cursor_pr.poll.poll_project"), patch("cursor_pr.poll.run_review", side_effect=child) as review:
+        with patch("cursor_pr.poll.poll_project"), patch("cursor_pr.poll.refresh_auto_preferences", return_value=True), \
+                patch("cursor_pr.poll.run_review", side_effect=child) as review:
             cycle({project.key: project}, self.state, self.jobs, self.since, setup_changed=setup_changed)
             return review.mock_calls
 
@@ -108,7 +109,8 @@ class AutomaticReviewTests(unittest.TestCase):
             self.publication_calls = summary.call_count, status.call_count, inline.call_count
             return stdout.getvalue()
 
-        with patch("cursor_pr.poll.poll_project"), patch("cursor_pr.poll.supervised", side_effect=supervised):
+        with patch("cursor_pr.poll.poll_project"), patch("cursor_pr.poll.refresh_auto_preferences", return_value=True), \
+                patch("cursor_pr.poll.supervised", side_effect=supervised):
             cycle({project.key: project}, self.state, self.jobs, self.since)
         return stdout.getvalue(), stderr.getvalue()
 
@@ -259,6 +261,7 @@ class AutomaticReviewTests(unittest.TestCase):
 
         with patch("cursor_pr.poll.poll_project", side_effect=intake), \
              patch("cursor_pr.poll.discover_automatic", side_effect=discovery), \
+             patch("cursor_pr.poll.refresh_auto_preferences", return_value=True), \
              patch("cursor_pr.poll.run_review", side_effect=child):
             cycle({self.project.key: self.project}, self.state, self.jobs, self.since, runner=manual)
             self.assertEqual(events, ["manual", "discovery", 3])

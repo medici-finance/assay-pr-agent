@@ -11,6 +11,7 @@ from urllib.parse import quote
 import httpx
 
 from .gitlab_tls import client_options
+from . import auto_preferences
 from .providers import ATTRIBUTION
 from .shepherd_settings import SettingsUnavailable, locked_settings
 from .source import ReviewError, eligible_automatic_context, reviewer_token, run_forge
@@ -24,6 +25,7 @@ log = logging.getLogger(__name__)
 DROPPED_COMMANDS = {"regular": "/review-dropped", "mid": "/review-dropped mid", "max": "/review-dropped max"}
 COMMANDS = {"/review": "regular", "/review-mid": "mid", "/review-max": "max", "/visual-review": "visual",
             **{command: "dropped-" + tier for tier, command in DROPPED_COMMANDS.items()},
+            **auto_preferences.COMMANDS,
             "/help": "help"}
 # What the /help comment says of each kind. The facts are the README's: keep the two in step.
 HELP = {
@@ -39,6 +41,9 @@ HELP = {
                        "says why each rejected finding failed the checks. It costs what /review costs.",
     "dropped-mid": "The same diagnostic rerun at the mid tier, at the cost of /review-mid.",
     "dropped-max": "The same diagnostic rerun at the max tier, at the cost of /review-max.",
+    "auto-subscribe": "Subscribes this change to automatic review within project policy. The command calls no model.",
+    "auto-unsubscribe": "Stops automatic reviews on this change. The command calls no model.",
+    "auto-status": "Shows this change's automatic review setting. The command calls no model.",
     "help": "Posts this list. It calls no model.",
 }
 HELP_HEADING = "Assay PR Agent commands"
@@ -81,16 +86,19 @@ def discover_automatic(project, numbers, jobs, *, deadline=None):
     offset = bisect_right(numbers, jobs.automatic_cursor.get(project.key, 0))
     order = numbers[offset:] + numbers[:offset]
     deadline = time.monotonic() + 10 if deadline is None else deadline
-    once = project.auto_review.mode == "once-when-ready"
     for number in order[:16]:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
         jobs.automatic_cursor[project.key] = number
+        mode = auto_preferences.effective(project, jobs.auto_preference(project, number))
+        if mode == "manual":
+            continue
+        once = mode == "once-when-ready"
         if once and jobs.automatic_spent(project.key, number):
             continue
         try:
-            head = automatic_head(project, number, timeout=min(5, remaining))
+            head = automatic_head(auto_preferences.as_project(project, mode), number, timeout=min(5, remaining))
         except Exception:
             log.exception("Could not verify automatic review eligibility for %s #%d", project.key, number)
             continue
@@ -98,8 +106,8 @@ def discover_automatic(project, numbers, jobs, *, deadline=None):
             jobs.enqueue_automatic(project.key, number, head, once=once)
 
 
-def comment_threads(project, numbers, *, verb="comments"):
-    result = run_forge(verb, project, numbers=numbers, timeout=120)
+def comment_threads(project, numbers, *, verb="comments", timeout=120):
+    result = run_forge(verb, project, numbers=numbers, timeout=timeout)
     threads = {}
     for row in result["items"]:
         number = row["number"]
@@ -184,13 +192,13 @@ def context_comments(project, number):
             and author["id"] in project.requesters and not author.get("bot")]
 
 
-def verified_gitlab_note(project, number, note):
+def verified_gitlab_note(project, number, note, *, timeout=15):
     """GitLab's own copy of a listed command note, or None unless it is a public, unedited note by the same human."""
     # The list adapter omits note visibility and rounds GitLab timestamps to
     # seconds. Check both on this single candidate before a public response.
     notes_url, token = gitlab_notes(project, number)
     url = f"{notes_url}/{note['databaseId']}"
-    response = httpx.get(url, headers={"PRIVATE-TOKEN": token}, follow_redirects=False, timeout=15, **client_options())
+    response = httpx.get(url, headers={"PRIVATE-TOKEN": token}, follow_redirects=False, timeout=timeout, **client_options())
     if response.status_code == 404:
         return None
     response.raise_for_status()
@@ -207,9 +215,9 @@ def public_gitlab_request(project, number, note):
     return verified_gitlab_note(project, number, note) is not None
 
 
-def exact_gitlab_time(project, number, note, since):
+def exact_gitlab_time(project, number, note, since, *, timeout=15):
     """The verified note's full-precision creation time, or None if it is not public or predates since."""
-    latest = verified_gitlab_note(project, number, note)
+    latest = verified_gitlab_note(project, number, note, timeout=timeout)
     if latest is None:
         return None
     try:
@@ -217,6 +225,48 @@ def exact_gitlab_time(project, number, note, since):
     except (TypeError, ValueError):
         return None
     return created.timestamp() if created.tzinfo is not None and created >= since else None
+
+
+def auto_preference_commands(project, number, notes, jobs, since, *, acknowledge=False, deadline=None):
+    changed = False
+    verified = True
+    listed = since.replace(microsecond=0)
+    for note in notes:
+        if not is_request(project, number, note, listed, auto_preferences.COMMANDS):
+            continue
+        comment = note["databaseId"]
+        if not 0 < comment < 2**63 or jobs.recorded(project.key, number, comment):
+            continue
+        if project.provider == "gitlab":
+            timeout = 15 if deadline is None else min(15, deadline - time.monotonic())
+            if timeout <= 0:
+                return changed, False
+            try:
+                created = exact_gitlab_time(project, number, note, since, timeout=timeout)
+            except (OSError, ValueError, ReviewError, httpx.HTTPError):
+                log.exception("Could not verify automatic review command for %s #%d", project.key, number)
+                verified = False
+                continue
+            if created is None:
+                jobs.enqueue(project.key, number, comment, "ignored")
+                continue
+        else:
+            created = datetime.fromisoformat(note["createdAt"]).timestamp()
+        kind = auto_preferences.COMMANDS[note["body"].strip()]
+        changed |= jobs.record_auto_preference(project, number, comment, kind, note["authorId"], created,
+                                               acknowledge=acknowledge)
+    return changed, verified
+
+
+def refresh_auto_preferences(project, number, jobs, since, *, acknowledge=False):
+    # The previous poll may have waited behind manual jobs. Check the change again before allowing
+    # its automatic review to proceed, even when its last scheduled thread read was complete.
+    deadline = time.monotonic() + 5
+    notes = comment_threads(project, [number], timeout=5)[0].get(number)
+    if notes is None:
+        return False
+    return auto_preference_commands(project, number, notes, jobs, since,
+                                    acknowledge=acknowledge, deadline=deadline)[1]
 
 
 SHEPHERD_COMMANDS = {"/shepherd", "/shepherd stop"}
@@ -289,6 +339,7 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
     numbers, listing_complete = open_changes(project)
     waiting = (jobs.waiting(project.key, numbers, time.time(), idle[1], listing_complete)
                if idle is not None else set())
+    waiting.difference_update(jobs.subscribed_changes(project, numbers, listing_complete))
     review_numbers = set(review_numbers)
     waiting.difference_update(review_numbers)
     handoff_failed = False
@@ -317,6 +368,10 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
         read += len(threads)
         active = set()
         for number, notes in threads.items():
+            changed, verified = auto_preference_commands(project, number, notes, jobs, since,
+                                                          acknowledge=ack is not None)
+            if changed or not verified:
+                active.add(number)
             if shepherd is not None:
                 try:
                     # Completeness is per change: a returned thread was read completely even when
@@ -334,6 +389,9 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
             for note in notes:
                 if not is_request(project, number, note, since):
                     continue
+                tier = COMMANDS[note["body"].strip()]
+                if tier in auto_preferences.KINDS:
+                    continue
                 comment = note["databaseId"]
                 if jobs.recorded(project.key, number, comment):
                     continue
@@ -347,7 +405,6 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
                     if not public:
                         jobs.enqueue(project.key, number, comment, "ignored")
                         continue
-                tier = COMMANDS[note["body"].strip()]
                 if tier != "regular":
                     jobs.set_tier(project.key, number, comment, tier)
                 # Marked by the cycle once the reading is done, within a time budget: see Acknowledgement.mark.
@@ -360,8 +417,9 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
             jobs.observed(project.key, [(number, *signature(notes), number in active)
                                         for number, notes in threads.items() if complete or number in active],
                           time.time(), *idle)
-    if automatic_numbers is not None and project.auto_review.mode != "manual":
-        automatic_numbers[project.key] = open_numbers
+    if automatic_numbers is not None and auto_preferences.permitted(project):
+        automatic_numbers[project.key] = (open_numbers if project.auto_review.mode != "manual"
+                                          else jobs.subscribed_changes(project, open_numbers, False))
     if handoff_failed:
         # Public requests from this read have been recorded. A discovered stop may still
         # be uncommitted, so the caller must defer this project's private inference until the next read.

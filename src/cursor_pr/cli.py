@@ -18,7 +18,7 @@ import httpx
 from unidiff.errors import UnidiffParseError
 import yaml
 
-from . import context, drift, engine, history, providers, receipt, sarif, scanners
+from . import auto_preferences, context, drift, engine, history, providers, receipt, sarif, scanners
 from .scanners import fence
 from .login import auth_mode, login_directory
 from .setup import (locked, apply_saved_setup, load_provider_key, max_findings, max_input_tokens, state_dir,
@@ -694,8 +694,10 @@ def claim_head(args, head):
                 raise ReviewError(f"Change is at {head}, not at {row[0]}, the head of its interrupted start")
             project, number, comment = request_row(args)
             if comment == 0:
-                once = args.forge_project.auto_review.mode == "once-when-ready"
-                if (args.forge_project.auto_review.mode == "manual" or row[0] != head
+                forge_project = args.forge_project
+                mode = auto_preferences.effective(forge_project, auto_preferences.read(db, forge_project, number))
+                once = mode == "once-when-ready"
+                if (mode == "manual" or row[0] != head
                         or not db.execute("""INSERT OR IGNORE INTO automatic_review_attempts
                             SELECT ?1, ?2, ?3 WHERE NOT ?4 OR NOT EXISTS (
                                 SELECT 1 FROM automatic_review_attempts WHERE project=?1 AND number=?2)""",
@@ -819,9 +821,23 @@ def help_answer(args):
             "help": sorted(COMMANDS), "findings": [], "cursor_invocations": 0, "cursor_usage": None}, 0
 
 
+def automatic_project(args):
+    project = args.forge_project
+    _, number, _ = request_row(args)
+    try:
+        with open_queue(args) as db:
+            preference = auto_preferences.read(db, project, number)
+    except sqlite3.Error as err:
+        raise ReviewError(f"Review queue: {err}") from err
+    mode = auto_preferences.effective(project, preference)
+    if mode == "manual":
+        raise ReviewError("Automatic review has been disabled for this change")
+    return auto_preferences.as_project(project, mode)
+
+
 def confirm_automatic_snapshot(args, snapshot):
     first, target = snapshot
-    current, current_target = automatic_snapshot(args.change, args.expected_change_url, args.forge_project,
+    current, current_target = automatic_snapshot(args.change, args.expected_change_url, automatic_project(args),
                                                   args.expected_head)
     if current_target != target or any(first.get(key) != current.get(key) for key in
             ("baseRef", "authorId", "sourceRepoId", "targetRepoId")):
@@ -853,8 +869,9 @@ def execute_review(args, verification_resources):
         if args.request and request_row(args)[2] == 0:
             if not getattr(args, "own_row", False) or not args.post or expected_head is None:
                 raise ReviewError("Automatic review requires a verified queue row and exact head")
-            first, target = automatic_snapshot(args.change, args.expected_change_url, project, expected_head)
             number = args.change.rsplit("#", 1)[1]
+            first, target = automatic_snapshot(args.change, args.expected_change_url, automatic_project(args),
+                                               expected_head)
             automatic_checkout = verification_resources.enter_context(scan_checkout(
                 root, project, number, expected_head, full_history=True))
             with target_checkout(root, automatic_checkout, project, first["baseRef"], target) as base_checkout:

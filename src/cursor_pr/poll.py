@@ -21,10 +21,11 @@ from .config import FINDINGS_SETTINGS, load_config
 from .shepherd_queue import ShepherdQueue
 from .shepherd_settings import SettingsUnavailable, locked_settings
 from .credentials import SETUP_INPUTS, forge_credentials
-from .discovery import discover_automatic, poll_project, refresh_shepherd_commands
+from .discovery import discover_automatic, poll_project, refresh_auto_preferences, refresh_shepherd_commands
 from .manager import ConfigurationWatch
 from .login import auth_mode, ensure_session, login_directory
-from . import acknowledge, buildinfo, history, setup, providers
+from .source import open_change, post_comment
+from . import acknowledge, auto_preferences, buildinfo, history, setup, providers
 
 log = logging.getLogger(__name__)
 
@@ -88,6 +89,7 @@ class Jobs:
             db.execute("""CREATE TABLE IF NOT EXISTS automatic_review_attempts (
                 project TEXT NOT NULL, number INTEGER NOT NULL, head TEXT NOT NULL,
                 PRIMARY KEY(project, number, head))""")
+            db.execute(auto_preferences.SCHEMA)
             # An automatic dispatch may already have spent tokens. Never replay it after a restart.
             db.execute("""UPDATE requests SET status='failed', prepared=NULL
                 WHERE comment=0 AND status='started'""")
@@ -151,6 +153,43 @@ class Jobs:
         with closing(sqlite3.connect(self.path)) as db:
             return db.execute("SELECT 1 FROM automatic_review_attempts WHERE project=? AND number=?",
                               (project, number)).fetchone() is not None
+
+    def auto_preference(self, project, number):
+        with closing(sqlite3.connect(self.path)) as db:
+            return auto_preferences.read(db, project, number)
+
+    def subscribed_changes(self, project, numbers, complete):
+        open_numbers = set(numbers)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            preferences = db.execute("""SELECT number, preference, actor FROM automatic_review_preferences
+                                      WHERE project=?""", (project.key,)).fetchall()
+            if complete:
+                db.executemany("DELETE FROM automatic_review_preferences WHERE project=? AND number=?",
+                               [(project.key, number) for number, _, _ in preferences if number not in open_numbers])
+        return {number for number, preference, actor in preferences
+                if number in open_numbers and preference == "subscribed" and actor in project.requesters}
+
+    def record_auto_preference(self, project, number, comment, kind, actor, created, *, acknowledge=False):
+        """Store a command and its preference together. An earlier command cannot undo a later one."""
+        with closing(sqlite3.connect(self.path)) as db, db:
+            job = project.key, number, comment
+            if not db.execute("""INSERT OR IGNORE INTO requests (project, number, comment, status)
+                VALUES (?, ?, ?, 'queued')""", job).rowcount:
+                return False
+            db.execute(self.TIERS)
+            db.execute("INSERT INTO tiers VALUES (?,?,?,?)", (*job, kind))
+            if acknowledge:
+                db.execute("INSERT INTO acknowledgements (project, number, comment) VALUES (?,?,?)", job)
+            preference = {"auto-unsubscribe": "stopped", "auto-subscribe": "subscribed"}.get(kind)
+            if preference == "stopped" or (preference == "subscribed" and auto_preferences.permitted(project)):
+                db.execute("""INSERT INTO automatic_review_preferences VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(project, number) DO UPDATE SET
+                        preference=excluded.preference, actor=excluded.actor,
+                        created=excluded.created, comment=excluded.comment
+                    WHERE (excluded.created, excluded.comment) >
+                          (automatic_review_preferences.created, automatic_review_preferences.comment)""",
+                           (project.key, number, preference, actor, created, comment))
+            return True
 
     def enqueue_automatic(self, project, number, head, *, once):
         # Zero identifies the automatic slot. Actual comments are positive and native check IDs use
@@ -562,7 +601,7 @@ def read_all(descriptor, seconds):
     return None
 
 
-def run_automatic(projects, automatic_numbers, state, jobs, setup_changed):
+def run_automatic(projects, automatic_numbers, state, jobs, since, setup_changed, *, acknowledge=False):
     # The scan has one time budget across projects, then the next cycle starts after the last
     # visited project. A large roster cannot delay queued manual reviews or shepherd commands.
     keys = sorted(automatic_numbers)
@@ -582,13 +621,33 @@ def run_automatic(projects, automatic_numbers, state, jobs, setup_changed):
     status = "ignored"
     try:
         project = projects.get(key)
-        if project is not None and project.auto_review.mode != "manual" and not setup_changed():
+        if (project is not None and not setup_changed()
+                and auto_preferences.effective(project, jobs.auto_preference(project, number)) != "manual"
+                and refresh_auto_preferences(project, number, jobs, since[key], acknowledge=acknowledge)
+                and not setup_changed()
+                and auto_preferences.effective(project, jobs.auto_preference(project, number)) != "manual"):
             tier = getattr(project, "default_tier", "regular")
             status = run_review(project, number, state, tier, comment, automatic_pin=jobs.automatic_pin(job))
     except Exception:
         status = "failed"
         log.exception("Automatic review failed for %s #%d", key, number)
     jobs.finish(job, status)
+
+
+def answer_auto_preference(project, state, jobs, number, comment):
+    address = f"{project.slug}#{number}"
+    _, change = open_change(address, project.change_url(number), project)
+    preference = jobs.auto_preference(project, number)
+    name = preference[0] if preference else "project default"
+    mode = auto_preferences.effective(project, preference)
+    lines = [f"{auto_preferences.RECEIPT_HEADING}{comment}", "", f"Change preference is {name}.",
+             f"Effective scheduling is `{mode}`."]
+    if not auto_preferences.permitted(project):
+        lines.append("The project needs explicit contributor and target branch allowlists to enable subscriptions.")
+    else:
+        lines.append("The project’s contributor, target, readiness, and same-repository rules still apply.")
+    post_comment(project, number, change["headSha"], "\n".join(lines) + "\n", state)
+    return "reviewed"
 
 
 def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None, *, setup_changed=lambda: False):
@@ -622,7 +681,7 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None, *, set
     for project in projects.values():
         try:
             numbers = {row[1] for row in pending if row[0] == project.key}
-            options = {"automatic_numbers": automatic_numbers} if project.auto_review.mode != "manual" else {}
+            options = {"automatic_numbers": automatic_numbers} if auto_preferences.permitted(project) else {}
             counts = poll_project(project, jobs, since[project.key], ack, idle, shepherd=queue,
                                   review_numbers=numbers, seen=seen, **options)
             if idle is not None:
@@ -646,9 +705,12 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None, *, set
                 ack.starting(projects[key], number, comment)
             try:
                 tier = jobs.tier(job)
-                extra = () if tier == "regular" else (tier,)
-                status = (runner(projects[key], number, state, *extra) if runner
-                          else run_review(projects[key], number, state, tier, comment))
+                if tier in auto_preferences.KINDS:
+                    status = answer_auto_preference(projects[key], state, jobs, number, comment)
+                else:
+                    extra = () if tier == "regular" else (tier,)
+                    status = (runner(projects[key], number, state, *extra) if runner
+                              else run_review(projects[key], number, state, tier, comment))
             except Exception:
                 log.exception("Review failed for %s #%d comment %d", key, number, comment)
         # The row, not the report, says how it ended: the child settles it before its report can fail.
@@ -664,8 +726,8 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None, *, set
         except (sqlite3.Error, OSError, SettingsUnavailable):
             log.exception("Shepherd review queue unavailable; will retry next cycle")
     # At most one automatic review can delay the next cycle's commands.
-    if any(project.auto_review.mode != "manual" for project in projects.values()):
-        run_automatic(projects, automatic_numbers, state, jobs, setup_changed)
+    if any(auto_preferences.permitted(project) for project in projects.values()):
+        run_automatic(projects, automatic_numbers, state, jobs, since, setup_changed, acknowledge=ack is not None)
 
 
 @contextmanager
