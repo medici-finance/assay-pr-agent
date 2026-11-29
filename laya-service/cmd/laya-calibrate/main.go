@@ -97,7 +97,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, e env) in
 	}
 	if err := writeFile(opts.out, cal); err != nil {
 		fmt.Fprintf(stderr, "laya-calibrate: writing %s: %v\n", opts.out, err)
-		return exitError
+		return exitInvalid // a retry would collect everything again to fail the same way
 	}
 	fmt.Fprintf(stderr, "laya-calibrate: wrote %s (version %s)\n", opts.out, cal.Version)
 	return exitOK

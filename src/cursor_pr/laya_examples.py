@@ -21,6 +21,7 @@ import os
 from pathlib import Path
 import sqlite3
 import sys
+import tempfile
 import time
 
 from . import outcomes, scanners
@@ -81,8 +82,9 @@ def label(sightings, latest_seen, disposition, now, *, derived):
         head, value = disposition
         if head == last_head:
             return (REAL, "disposition:fixed") if value == "fixed" else (NIT, "disposition:dismissed")
-        if not derived:
-            return None, "stale-disposition"
+        # The finding came back after a person judged it: neither that judgement nor a guess
+        # from the sightings is safe, so the thread gives no example.
+        return None, "stale-disposition"
     if not derived:
         return None, "no-disposition"
     gone = last_seen < latest_seen
@@ -194,11 +196,13 @@ def load_private_repositories(state):
 def write_private(path, text):
     """Write text to path, mode 0600, through a temporary file renamed into place."""
     data = text.encode("utf-8")
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)  # mode 0600
+    temporary = Path(name)
     try:
         with os.fdopen(fd, "wb") as out:
             out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)

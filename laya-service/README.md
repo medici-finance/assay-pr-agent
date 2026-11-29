@@ -201,7 +201,7 @@ finding thread (a finding and its linked repeats), question `real`:
 
 Dispositions come from the `finding_dispositions` table that #91 adds; when the ledger has no
 such table, every label is derived, and the command says so. A disposition recorded at an
-earlier head than the thread's latest sighting is stale (the finding came back) and is not used.
+earlier head than the thread's latest sighting is stale (the finding came back): the thread then gives no example at all, since neither the person's earlier judgement nor a guess from the sightings is safe.
 `--confirmed-only` uses recorded dispositions alone.
 
 The derived labels are guesses about the author's behaviour, not judgements of the finding. A

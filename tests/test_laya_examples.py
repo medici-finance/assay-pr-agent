@@ -113,9 +113,10 @@ class LayaExamplesTests(unittest.TestCase):
         # A finding raised again after its confirmation needs a fresh one.
         self.review("c", [finding()])
         self.review("d", [])
-        examples, _ = self.export()
-        self.assertIn(("real", "ledger:repeated-then-gone"),
-                      [(e["label"], e["evidence"]) for e in examples if e["source"].startswith(CHANGE)])
+        examples, counts = self.export()
+        # The dismissal is stale, and the sightings may not overrule it: no example.
+        self.assertEqual([e for e in examples if e["source"].startswith(CHANGE)], [])
+        self.assertEqual(counts["skipped:stale-disposition"], 1)
         examples, counts = self.export(derived=False)
         self.assertEqual([e["evidence"] for e in examples], ["disposition:fixed"])
         self.assertEqual(counts["skipped:stale-disposition"], 1)
