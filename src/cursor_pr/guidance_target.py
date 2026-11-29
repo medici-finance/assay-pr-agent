@@ -11,6 +11,7 @@ from urllib.parse import quote
 
 import httpx
 
+from . import review_rules
 from .gitlab_tls import client_options
 from .source import child_env, reviewer_token, valid_sha
 
@@ -175,7 +176,8 @@ def ci_target_tip(root, target):
         if name == ref and valid_sha(commit):
             # A shallow checkout cannot list the whole first-parent history anyway, so nothing is fetched.
             if not has_commit(root, commit) and not shallow(root):
-                git_output(root, "fetch", "-q", "--no-tags", "--no-write-fetch-head", "origin", ref, env=quiet)
+                git_output(root, "-c", "maintenance.auto=false", "-c", "gc.auto=0", "fetch", "-q", "--no-tags",
+                           "--no-write-fetch-head", "--recurse-submodules=no", "origin", ref, env=quiet)
             # Once the remote has answered, its tip is the only authority: an older local ref could
             # still name a commit the branch was force-pushed away from.
             return (commit, True) if has_commit(root, commit) else (None, False)
@@ -186,7 +188,9 @@ def ci_target_tip(root, target):
 
 
 def has_commit(root, commit):
-    return git_output(root, "cat-file", "-e", commit + "^{commit}") is not None
+    """Whether the commit is here already. Asking never fetches it into a partial clone."""
+    local = review_rules.LOCAL_ONLY if review_rules.lazy_fetch_option_supported() else ()
+    return git_output(root, *local, "cat-file", "-e", commit + "^{commit}", env={"GIT_NO_LAZY_FETCH": "1"}) is not None
 
 
 def branch_name_valid(root, name):

@@ -252,6 +252,7 @@ class GuidanceTargetTests(unittest.TestCase):
                     self.assertEqual(guidance_target.ci_target_tip(clone, name), (None, False))
             # A checkout without an origin remote never reads a path named origin from the head's tree.
             git(clone, "remote", "remove", "origin")
+            git(clone, "update-ref", "refs/remotes/origin/main", on_main)
             self.assertEqual(guidance_target.ci_target_tip(clone, "main"), (None, False))
         # Only a GitLab merge request pipeline asks the remote.
         with patch.dict(os.environ, {"PATH": os.environ["PATH"]}, clear=True):
@@ -281,14 +282,15 @@ class GuidanceTargetTests(unittest.TestCase):
         run = guidance_target.git_output
 
         def no_fetch(root, *args, **options):
-            return None if args[:1] == ("fetch",) else run(root, *args, **options)
+            return None if "fetch" in args else run(root, *args, **options)
 
         # As in a shallow checkout or a failed transfer, the new tip cannot be fetched.
         with patch.dict(os.environ, gitlab, clear=True), patch.object(guidance_target, "git_output", side_effect=no_fetch):
             self.assertEqual(guidance_target.ci_target_tip(clone, "main"), (None, False))
             self.assertEqual(guidance_target.withheld(ci, SimpleNamespace(base=dropped), clone),
                              guidance_target.UNKNOWN)
-        # A remote with no such branch is an answer too: no fallback to the tracking ref.
+        # A remote with no such branch is an answer too: a leftover tracking ref for it is not used.
+        git(clone, "update-ref", "refs/remotes/origin/gone", dropped)
         with patch.dict(os.environ, gitlab, clear=True):
             self.assertEqual(guidance_target.ci_target_tip(clone, "gone"), (None, False))
 
