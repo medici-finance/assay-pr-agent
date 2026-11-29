@@ -90,6 +90,10 @@ type Metrics struct {
 	N int `json:"n"`
 }
 
+// tieTolerance is how far apart two options of a calibrated average may be and still count as
+// the tie laya broke: the rounding unit of its probabilities.
+const tieTolerance = 1e-4
+
 // ECEBins is the number of confidence bins ECE uses.
 const ECEBins = 15
 
@@ -116,7 +120,9 @@ func Measure(examples []Example, t float64) Metrics {
 			// With Orders, a temperature can change which option the averaged answer favours
 			// (with three or more options), so the pick is the caller's, the most probable
 			// option of the calibrated average, and the answer given only breaks a tie.
-			if len(e.Orders) == 0 || q[e.Answer] >= q[best] {
+			// A raw tie moves by up to the rounding of each order once each is renormalised,
+			// so the answer given wins within that.
+			if len(e.Orders) == 0 || q[e.Answer] >= q[best]-tieTolerance {
 				best = e.Answer
 			}
 		}

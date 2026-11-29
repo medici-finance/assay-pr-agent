@@ -344,7 +344,7 @@ kubectl apply -n pr-agent -f k8s/laya/calibration-job.yaml
 (umask 077; kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- cursor-review-laya-examples > examples.jsonl)
 kubectl -n pr-agent run laya-calibration-files --restart=Never --image=busybox:1.37 \
   --overrides='{"spec":{"securityContext":{"runAsNonRoot":true,"runAsUser":65532,"fsGroup":65532,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"files","image":"busybox:1.37","command":["sleep","3600"],"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}},"volumeMounts":[{"name":"data","mountPath":"/data"}]}],"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"laya-calibration"}}]}}'
-kubectl -n pr-agent exec -i laya-calibration-files -- sh -c 'umask 077 && cat > /data/examples.jsonl.tmp && mv -f /data/examples.jsonl.tmp /data/examples.jsonl' < examples.jsonl
+n=$(wc -c < examples.jsonl); kubectl -n pr-agent exec -i laya-calibration-files -- sh -c "umask 077 && cat > /data/examples.jsonl.tmp && test \$(wc -c < /data/examples.jsonl.tmp) -eq $n && mv -f /data/examples.jsonl.tmp /data/examples.jsonl" < examples.jsonl
 kubectl -n pr-agent delete pod laya-calibration-files
 # Fit, read the report, and install the result if it is good.
 kubectl -n pr-agent create job --from=cronjob/laya-calibrate laya-calibrate-now

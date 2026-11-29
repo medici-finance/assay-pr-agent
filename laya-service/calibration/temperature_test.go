@@ -206,3 +206,13 @@ func TestWithOrdersTheJudgedAnswerIsTheCallersPick(t *testing.T) {
 		t.Errorf("accuracy %v at T=1, where the pick is the answered a", m.Accuracy)
 	}
 }
+
+func TestARawTieKeepsTheServicesPickAfterCalibratingEachOrder(t *testing.T) {
+	// Each order's rounded probabilities sum to 1.0001 and 0.9999; their raw average ties at
+	// 0.5/0.5, and laya answered a. Renormalising each order moves the tie by about 1e-6.
+	orders := [][]float64{{0.5064, 0.4937}, {0.4936, 0.5063}}
+	ex := Example{P: []float64{0.5, 0.5}, Orders: orders, Label: 0, Answer: 0, Answered: true}
+	if m := Measure([]Example{ex}, 1); m.Accuracy != 1 {
+		t.Errorf("accuracy %v; a tie of rounded probabilities is the service's pick", m.Accuracy)
+	}
+}

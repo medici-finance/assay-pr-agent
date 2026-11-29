@@ -399,6 +399,9 @@ class ReadmeTests(unittest.TestCase):
         self.assertIn("umask 077", line)
         self.assertIn("examples.jsonl.tmp", line)
         self.assertIn("mv ", line)
+        # A short upload must not replace a good file: the byte count is checked before the move.
+        self.assertIn("wc -c", line)
+        self.assertLess(line.index("wc -c"), line.index("mv "))
 
 
 if __name__ == "__main__":

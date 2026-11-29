@@ -875,7 +875,7 @@ func TestALongEvidenceIsRefused(t *testing.T) {
 	h := newHarness(t, 10)
 	line, _ := json.Marshal(record{Text: "t", Question: "real", Label: "real", Source: "s", Evidence: strings.Repeat("e", 65)})
 	_ = os.WriteFile(h.examples, append(line, '\n'), 0o600)
-	if code, _, stderr := h.run(t); code != exitInvalid || !strings.Contains(stderr, "evidence") {
+	if code, _, stderr := h.run(t); code != exitInvalid || !strings.Contains(stderr, "evidence is longer than 64 bytes") {
 		t.Errorf("exit %d: %s", code, stderr)
 	}
 }
