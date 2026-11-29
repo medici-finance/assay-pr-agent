@@ -498,6 +498,16 @@ class TierTests(unittest.TestCase):
         self.assertEqual((code, cached["cache_hit"], cached["model_invocations"]), (0, True, 0))
         self.assertEqual(cached["findings"], report["findings"])
 
+    def test_max_deep_repeat_does_not_displace_an_equally_severe_new_finding(self):
+        os.environ.update(REVIEW_MAX_FINDINGS_MID="1", REVIEW_MAX_FINDINGS_MAX="1")
+        first = finding(41, "First") | {"severity": "medium"}
+        new = finding(42, "New") | {"severity": "medium"}
+        self.answers(review=answer(first), deep=answer(new, first),
+                     verification=verified_answer(first, new))
+        code, report = self.check("--tier", "max")
+        self.assertEqual((code, report["state"], report["omitted_findings"]), (0, "reviewed", 1))
+        self.assertEqual([f["title"] for f in report["findings"]], ["New"])
+
     def test_max_keeps_a_reassessment_even_if_excess_new_findings_rank_higher(self):
         os.environ.update(REVIEW_MAX_FINDINGS_MID="1", REVIEW_MAX_FINDINGS_MAX="2")
         first = finding(41, "First") | {"severity": "low"}

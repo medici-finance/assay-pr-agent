@@ -1106,9 +1106,13 @@ def execute_review(args, verification_resources):
     cap = caps[tier]
     if len(findings) > cap:
         report["omitted_findings"] = len(findings) - cap
-        deep_keys = {engine.finding_key(issue) for issue in deep_findings}
-        # Prefer deep findings at the cap when their severity is equal.
-        ranked = sorted(findings, key=lambda issue: (severity.rank(issue), engine.finding_key(issue) not in deep_keys))
+        deep_order = {}
+        for index, issue in enumerate(deep_findings):
+            deep_order.setdefault(engine.finding_key(issue), index)
+        # Prefer deep findings at the cap when their severity is equal, in the deep pass's own order,
+        # so that a repeat of a first-pass finding cannot displace a new one the deep pass ranked first.
+        ranked = sorted(findings, key=lambda issue: (severity.rank(issue),
+                                                     deep_order.get(engine.finding_key(issue), len(deep_order))))
         selected_keys = {engine.finding_key(issue) for issue in ranked[:cap]}
         findings = [issue for issue in findings if engine.finding_key(issue) in selected_keys]
     report.update(findings=findings, dropped=dropped_findings, cursor_usage=total_usage(passes),
