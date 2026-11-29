@@ -18,9 +18,26 @@ type reviewComments struct {
 	Error    string                      `json:"error,omitempty"`
 }
 
-// openAudit opens the file each audit record is appended to; tests replace it.
+// openAudit opens the file each audit record is appended to; tests replace it. A record
+// an earlier run could only write in part, on a full disk, is ended first, so that the
+// records after it still read as lines of their own.
 var openAudit = func(path string) (io.WriteCloser, error) {
-	return os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
+	file, err := os.OpenFile(path, os.O_RDWR|os.O_APPEND|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	info, err := file.Stat()
+	if err == nil && info.Size() > 0 {
+		last := make([]byte, 1)
+		if _, err = file.ReadAt(last, info.Size()-1); err == nil && last[0] != '\n' {
+			_, err = file.Write([]byte("\n"))
+		}
+	}
+	if err != nil {
+		file.Close()
+		return nil, err
+	}
+	return file, nil
 }
 
 // auditStop unwinds the library's run when a record cannot be kept, so that it makes no
@@ -52,9 +69,17 @@ func publishReviewComments(client *forgechange.Client, review forgechange.Inline
 			if _, stopped := recovered.(auditStop); !stopped {
 				panic(recovered)
 			}
-			// What the library settled before the stop is in the audit records it made.
+			// The library's outcomes are lost with its run, but what it settled before the
+			// stop is in the records it made, the one that could not be kept included.
 			out = reviewComments{Outcomes: []forgechange.InlineOutcome{}, Audit: *audit,
 				Error: "cannot write the inline comment audit file"}
+			for _, record := range *audit {
+				switch record.Result {
+				case forgechange.ResultPosted, forgechange.ResultPresent, forgechange.ResultUnplaceable:
+					out.Outcomes = append(out.Outcomes, forgechange.InlineOutcome{Key: record.Key, Path: record.Path,
+						Line: record.Line, Result: record.Result, ForgeID: record.ForgeID})
+				}
+			}
 		}
 	}()
 	review.Comments = slices.Clone(review.Comments)

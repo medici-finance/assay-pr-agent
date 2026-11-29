@@ -162,10 +162,38 @@ func TestReviewCommentsStopsWhenAnAuditRecordCannotBeKept(t *testing.T) {
 	// comment that needs a write is not written.
 	held := forgechange.InlineCommentKey(head, forgechange.InlineComment{Path: "a.go", Line: 3, Body: "`first`"})
 	out := decodeReview(t, reviewRequest(head, []string{held}, filepath.Join(t.TempDir(), "audit.jsonl")))
-	if out.Error != "cannot write the inline comment audit file" || len(out.Outcomes) != 0 || len(reviews) != 0 {
+	if out.Error != "cannot write the inline comment audit file" || len(reviews) != 0 {
 		t.Fatalf("a write followed an audit record that could not be kept: %+v, %d reviews", out, len(reviews))
+	}
+	// What was settled before the stop still comes back as an outcome.
+	if len(out.Outcomes) != 1 || out.Outcomes[0].Key != held || out.Outcomes[0].Result != forgechange.ResultPresent ||
+		out.Outcomes[0].Path != "a.go" || out.Outcomes[0].Line != 3 {
+		t.Fatalf("unexpected outcomes %+v", out.Outcomes)
 	}
 	if len(out.Audit) != 1 || out.Audit[0].Result != forgechange.ResultPresent {
 		t.Fatalf("unexpected audit records %+v", out.Audit)
+	}
+}
+
+func TestAuditFileEndsARecordLeftInPart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	for _, earlier := range []string{"", "{\"whole\":true}\n", "{\"torn\":"} {
+		if err := os.WriteFile(path, []byte(earlier), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		file, err := openAudit(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var audit []forgechange.AuditRecord
+		auditSink(file, &audit)(forgechange.AuditRecord{Result: forgechange.ResultPosted})
+		file.Close()
+		written, _ := os.ReadFile(path)
+		lines := strings.Split(strings.TrimSuffix(string(written), "\n"), "\n")
+		var last forgechange.AuditRecord
+		if err := json.Unmarshal([]byte(lines[len(lines)-1]), &last); err != nil || last.Result != forgechange.ResultPosted ||
+			!strings.HasPrefix(string(written), earlier) || strings.Contains(string(written), "\n\n") {
+			t.Fatalf("after %q the file reads %q", earlier, written)
+		}
 	}
 }
