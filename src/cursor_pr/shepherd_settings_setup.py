@@ -11,7 +11,7 @@ import ssl
 
 import httpx
 
-from .shepherd_settings import MAX_BYTES, document, parse
+from .shepherd_settings import MAX_BYTES, MAX_REVISION, document, parse
 
 NAME = "pr-agent-shepherd-settings"
 KEY = "settings.json"
@@ -78,8 +78,12 @@ class Store:
             raise Conflict
         # A missing or invalid stored document counts as revision 0, so a repair cannot skip the step.
         stored = 0 if current["settings"] is None else current["settings"]["revision"]
-        if not stored < proposed.revision <= stored + MAX_REVISION_STEP:
-            raise RevisionRefused(f"Supply a revision from {stored + 1} to {stored + MAX_REVISION_STEP}. "
+        highest = min(stored + MAX_REVISION_STEP, MAX_REVISION - 1)
+        if highest <= stored:
+            raise RevisionRefused(f"The stored revision {stored} is the highest allowed. Reset the "
+                                  "runtime checkpoints as the setup guide describes.")
+        if not stored < proposed.revision <= highest:
+            raise RevisionRefused(f"Supply a revision from {stored + 1} to {highest}. "
                                   f"One save may raise the stored revision {stored} by at most "
                                   f"{MAX_REVISION_STEP}.")
         # Include the GET precondition in the write. A second operator may have saved since get().

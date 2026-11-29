@@ -365,8 +365,13 @@ most 1,000 (`MAX_REVISION_STEP`). The editor refuses any other revision with
 HTTP 400, names the allowed range and leaves the ConfigMap unchanged. The step
 keeps routine edits far below the revision ceiling of 2^64 - 1. After restoring
 an older ConfigMap, use the current resourceVersion and save until the revision
-exceeds both runtime checkpoints. If the checkpoints are more than 1,000 ahead,
-this takes several saves, and the runtimes stay paused until the last one. If GET
+exceeds both runtime checkpoints. A checkpoint is at most the last revision you
+saved before the restore. Its exact value is the `revision` in that role's
+`shepherd-settings.checkpoint`. If the checkpoints are more than 1,000 ahead,
+this takes several saves. Each role stays paused until a save passes its own
+checkpoint, and then uses that save, so the two roles can resume at different
+saves. Give every stepping save the settings you intend, or `"enabled": false`
+until the last one. If GET
 returns `"settings": null`, the ConfigMap contains a missing or invalid settings
 document. The editor treats it as revision 0. Supply the returned resourceVersion
 and a complete, valid document, then step up the same way past the last revision
@@ -402,17 +407,22 @@ without `SHEPHERD_SETTINGS_FILE` retain their existing setup flow.
 
 A ConfigMap changed outside the editor, for example with `kubectl edit`, is not
 held to the step. If a runtime accepted a revision near the ceiling, the editor
-cannot save a higher one. Reset the checkpoints to recover. This drops rollback
-protection until each role accepts the new revision, so keep both roles stopped
-until the last step.
+cannot save a higher one. Reset the checkpoints to recover. Keep both roles
+stopped until the last step. The reset also permanently drops rollback
+protection against every settings copy made before it. A ConfigMap backup, a
+GitOps manifest or an old edit buffer with a revision above the new one counts
+as an advance and would be accepted. Delete or renumber those copies, or reset
+to a revision above all of them.
 
 1. Scale `pr-agent-reviewer` and `pr-agent-shepherd` to zero replicas.
 2. Replace the settings with a valid document at a low revision. The editor
-   refuses a lower revision, so use `kubectl`:
+   refuses a lower revision, so use `kubectl`. The patch also removes a
+   `binaryData` copy of the key, which Kubernetes would otherwise reject as a
+   duplicate:
 
    ```sh
    kubectl -n pr-agent-isolated patch configmap pr-agent-shepherd-settings --type merge \
-     -p '{"data":{"settings.json":"{\"schema\":1,\"revision\":1,\"enabled\":false}"}}'
+     -p '{"data":{"settings.json":"{\"schema\":1,\"revision\":1,\"enabled\":false}"},"binaryData":{"settings.json":null}}'
    ```
 
 3. From a maintenance Pod that mounts each role's volume, delete

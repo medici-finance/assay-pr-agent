@@ -139,6 +139,18 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(store.request.call_args.args, ("PATCH",))
         self.assertEqual(json.loads(store.request.call_args.kwargs["json"]["data"][KEY])["revision"], 1040)
 
+    def test_refusal_near_the_ceiling_names_only_saveable_revisions(self):
+        with patch.dict(os.environ, self.cluster):
+            store = Store()
+        for stored, message in ((2**64 - 3, "from 18446744073709551614 to 18446744073709551615. "),
+                                (2**64 - 1, "is the highest allowed. Reset the runtime checkpoints")):
+            with self.subTest(stored=stored):
+                store.request = Mock(return_value={"metadata": {"resourceVersion": "3"},
+                                                   "data": {KEY: json.dumps(self.seed | {"revision": stored})}})
+                with self.assertRaisesRegex(RevisionRefused, message):
+                    store.put({"resourceVersion": "3", "settings": self.seed | {"revision": stored}})
+                self.assertEqual([call.args for call in store.request.call_args_list], [("GET",)])
+
     def test_repairing_an_invalid_document_counts_from_revision_zero(self):
         with patch.dict(os.environ, self.cluster):
             store = Store()
