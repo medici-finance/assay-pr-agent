@@ -244,14 +244,15 @@ class GuidanceTargetTests(unittest.TestCase):
             self.assertIsNone(guidance_target.withheld(ci, SimpleNamespace(base=on_main), clone))
             self.assertEqual(guidance_target.withheld(ci, SimpleNamespace(base=side), clone),
                              guidance_target.UNKNOWN)
+            git(clone, "remote", "set-url", "origin", f"file://{source}")
+            # Only the name check can refuse these: the clone has a working origin and a main branch.
+            self.assertEqual(guidance_target.ci_target_tip(clone, "main")[1], True)
+            for name in ("--upload-pack=x", "@{-1}", "a..b"):
+                with self.subTest(name=name):
+                    self.assertEqual(guidance_target.ci_target_tip(clone, name), (None, False))
             # A checkout without an origin remote never reads a path named origin from the head's tree.
             git(clone, "remote", "remove", "origin")
             self.assertEqual(guidance_target.ci_target_tip(clone, "main"), (None, False))
-
-        detached = dict(gitlab, GITHUB_ACTIONS="", PATH=os.environ["PATH"])
-        for name in ("--upload-pack=x", "@{-1}", "a..b"):
-            with self.subTest(name=name), patch.dict(os.environ, detached, clear=True):
-                self.assertEqual(guidance_target.ci_target_tip(clone, name), (None, False))
         # Only a GitLab merge request pipeline asks the remote.
         with patch.dict(os.environ, {"PATH": os.environ["PATH"]}, clear=True):
             self.assertEqual(guidance_target.ci_target_tip(clone, "main"), (None, False))

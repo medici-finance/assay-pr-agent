@@ -172,9 +172,12 @@ def ci_target_tip(root, target):
     for line in (listed or "").splitlines():
         commit, _, name = line.partition("\t")
         if name == ref and valid_sha(commit):
-            if not has_commit(root, commit):
+            # A shallow checkout cannot list the whole first-parent history anyway, so nothing is fetched.
+            if not has_commit(root, commit) and not shallow(root):
                 git_output(root, "fetch", "-q", "--no-tags", "--no-write-fetch-head", "origin", ref, env=quiet)
-            return (commit, True) if has_commit(root, commit) else (None, False)
+            if has_commit(root, commit):
+                return commit, True
+            break
     tracked = git_output(root, "rev-parse", "-q", "--verify", f"refs/remotes/origin/{target}^{{commit}}")
     return (tracked.strip(), False) if tracked and valid_sha(tracked.strip()) else (None, False)
 
