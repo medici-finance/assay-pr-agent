@@ -198,6 +198,17 @@ class ReviewUsageTests(unittest.TestCase):
         publish.assert_called_once()
         self.assertIsNotNone(self.prepared())
 
+    def test_an_invalid_provider_setting_does_not_undo_the_claim(self):
+        args = self.started()
+
+        def unset():
+            raise ValueError("Choose cursor, claude, or codex")
+
+        self.assertIsNone(cli.claim_head(args, "a" * 40, provider=unset))
+        self.assertFalse(hasattr(args, "usage_attempt"))
+        with closing(sqlite3.connect(self.queue)) as db:
+            self.assertEqual(db.execute("SELECT head FROM requests").fetchone()[0], "a" * 40)
+
     def test_a_usage_table_lost_mid_run_does_not_block_the_publication(self):
         args = self.started()
         cli.claim_head(args, "a" * 40, provider=lambda: "codex")
