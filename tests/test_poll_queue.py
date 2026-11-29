@@ -486,6 +486,26 @@ class QueueRestartTests(unittest.TestCase):
                 marker_key = hashlib.sha256(json.dumps([self.gh.key, 3, replacement, f"Summary at {replacement}"]).encode())
                 self.assertTrue((self.state / "publications" / (marker_key.hexdigest() + ".posted")).is_file())
 
+    def test_poller_keeps_the_confirmed_replacement_report_when_child_cannot_save_it(self):
+        original, replacement = "a" * 40, "b" * 40
+        jobs = Jobs(self.state)
+        jobs.enqueue(*self.job, tier="mid")
+
+        def child(*args, **options):
+            request = child_of(self.state, self.job)
+            cli.claim_head(request, original)
+            self.assertTrue(cli.remember_published_summary(request, original, "reviewed"))
+            self.assertTrue(cli.retarget_request(request, original, replacement))
+            # The replacement published, but both local checkpoint paths and child settlement failed.
+            return json.dumps(dict(head=replacement, state="partial", publication="posted-or-already-present")).encode()
+
+        with patch.object(poll, "poll_project"), patch.object(poll, "supervised", side_effect=child) as run:
+            cycle({self.gh.key: self.gh}, self.state, jobs, {self.gh.key: None})
+        self.assertIn("mid", run.call_args.args[0])
+        self.assertEqual(self.sql("SELECT status, attempts, head, prepared, fallback_head, fallback_status FROM requests"),
+                         [("partial", 2, replacement, None, None, None)])
+        self.assertIsNone(jobs.next())
+
     def test_replacement_failure_is_logged_without_losing_the_published_outcome(self):
         original, replacement = "a" * 40, "b" * 40
         report = dict(state="reviewed", publication="posted-or-already-present", head=original,

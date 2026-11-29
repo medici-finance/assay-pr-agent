@@ -22,7 +22,7 @@ from .shepherd_settings import SettingsUnavailable, locked_settings
 from .credentials import SETUP_INPUTS, forge_credentials
 from .discovery import poll_project, refresh_shepherd_commands, retry_command
 from .manager import ConfigurationWatch
-from .source import receipt_state, replacement_receipt
+from .source import receipt_state, replacement_receipt, valid_sha
 from .login import auth_mode, ensure_session, login_directory
 from . import acknowledge, buildinfo, history, setup, providers
 
@@ -265,7 +265,7 @@ class Jobs:
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("DELETE FROM acknowledgements WHERE project=? AND number=? AND comment=?", job)
 
-    def recover_published(self, db, job):
+    def recover_published(self, db, job, *, confirmed=None):
         row = db.execute("""SELECT head, attempts, fallback_head, fallback_status FROM requests
             WHERE project=? AND number=? AND comment=? AND status='started'""", job).fetchone()
         if row is None:
@@ -273,6 +273,8 @@ class Jobs:
         head, attempts, original, original_state = row
         receipt = replacement_receipt(self.path.parent, job, head)
         state = receipt_state(receipt) if attempts == 2 else None
+        if confirmed is not None and confirmed[0] == head:
+            state = confirmed[1]
         if state is None:
             head, state = original, original_state
         if state is None:
@@ -288,20 +290,21 @@ class Jobs:
         except OSError as err:
             log.warning("Could not remove the settled replacement receipt (%s)", type(err).__name__)
 
-    def finish(self, job, status):
+    def finish(self, job, status, *, published_head=None):
         """Settle a review the child did not settle itself, and return how the request ended."""
         recovered = None
         with closing(sqlite3.connect(self.path)) as db, db:
             # The review child settles its own row. This is for a review that did not get that far.
-            recovered = self.recover_published(db, job)
+            recovered = self.recover_published(db, job, confirmed=(published_head, status))
             db.execute("""UPDATE requests SET status=?, prepared=NULL, fallback_head=NULL, fallback_status=NULL
                 WHERE project=? AND number=? AND comment=? AND status='started'""", (status, *job))
             row = db.execute("SELECT status, attempts FROM requests WHERE project=? AND number=? AND comment=?",
                              job).fetchone()
         if recovered:
             self.clear_receipt(recovered[2])
-            log.warning("Review of %s #%d comment %d was interrupted during replacement; kept its published summary at %s",
-                        *job, recovered[1])
+            if recovered[1] != published_head:
+                log.warning("Review of %s #%d comment %d was interrupted during replacement; kept its published summary at %s",
+                            *job, recovered[1])
         elif row and row[0] == "failed" and row[1] > 1:
             # The head may have moved on since the first start, or the retry failed like the first did.
             log.warning("Review of %s #%d comment %d was not completed by its retry; a new %s retries it",
@@ -347,7 +350,8 @@ def review_options(project, state, tier, private_budget=None):
     return argv
 
 
-def run_review(project, number, state, tier="regular", comment=None, *, private_head=None, private_budget=None):
+def run_review(project, number, state, tier="regular", comment=None, *, private_head=None, private_budget=None,
+               with_head=False):
     address = f"{project.slug}#{number}"
     argv = [sys.executable, "-I", "-m", "cursor_pr.cli", "--repo", str(project.checkout),
             "--change", address, "--expected-change-url", project.change_url(number),
@@ -388,11 +392,12 @@ def run_review(project, number, state, tier="regular", comment=None, *, private_
         return private_result(stdout, private_head)
     if stdout is None:
         log.warning("Review %s did not end within %d seconds and was stopped", address, REVIEW_SECONDS + STOP_SECONDS)
-        return "failed"
     try:
-        report = json.loads(stdout)
+        report = json.loads(stdout or b"{}")
     except ValueError:
-        return "failed"
+        report = {}
+    if not isinstance(report, dict) or "state" not in report:
+        return ("failed", None) if with_head else "failed"
     log.info("Review %s state=%s publication=%s provider=%s model_invocations=%s", address, report["state"],
              report.get("publication"), report.get("provider", "cursor"), report.get("model_invocations"))
     if report.get("publication") == "failed":
@@ -401,7 +406,10 @@ def run_review(project, number, state, tier="regular", comment=None, *, private_
     if failure := report.get("replacement_failure"):
         log.warning("Review %s kept its published summary at %s after the replacement at %s failed: %r",
                     address, report["head"], failure["head"], failure["reason"])
-    return report["state"] if report.get("publication") == "posted-or-already-present" else "failed"
+    published = report.get("publication") == "posted-or-already-present"
+    status = report["state"] if published else "failed"
+    head = report.get("head") if published else None
+    return (status, head if valid_sha(head) else None) if with_head else status
 
 
 def private_result(stdout, head):
@@ -623,19 +631,21 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
         ack.mark(projects)
     while job := jobs.next():
         key, number, comment = job
-        status = "failed"
+        status, published_head = "failed", None
         if key in projects:
             if ack is not None:
                 ack.starting(projects[key], number, comment)
             try:
                 tier = jobs.tier(job)
                 extra = () if tier == "regular" else (tier,)
-                status = (runner(projects[key], number, state, *extra) if runner
-                          else run_review(projects[key], number, state, tier, comment))
+                if runner:
+                    status = runner(projects[key], number, state, *extra)
+                else:
+                    status, published_head = run_review(projects[key], number, state, tier, comment, with_head=True)
             except Exception:
                 log.exception("Review failed for %s #%d comment %d", key, number, comment)
-        # The row, not the report, says how it ended: the child settles it before its report can fail.
-        status = jobs.finish(job, status)
+        # The child settles the row before printing. If its write failed, keep the confirmed report's head.
+        status = jobs.finish(job, status, published_head=published_head)
         if ack is not None and key in projects:
             ack.finished(projects[key], number, comment, status)
     if queue is not None:
