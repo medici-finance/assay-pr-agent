@@ -927,7 +927,7 @@ class RequesterAccessTests(unittest.TestCase):
             states = dict(db.execute("SELECT comment, status FROM requests").fetchall())
         self.assertEqual(states, {81: "reviewed", 82: "failed"})
 
-    def test_a_request_recorded_by_a_gitlab_note_read_is_dispatched_on_its_own_read(self):
+    def test_a_gitlab_note_after_a_review_is_recorded_on_a_later_read(self):
         project = self.gitlab
         since = {project.key: datetime(2026, 1, 1, tzinfo=timezone.utc)}
         jobs = Jobs(self.state)
@@ -939,23 +939,23 @@ class RequesterAccessTests(unittest.TestCase):
             reads.append(("note", runner.call_count))
             return dict(id=82)
 
-        # Write access is revoked after the first read; note reads can take minutes.
+        # Write access is revoked while the first review runs.
+        note = self.review_note(project, 3, 42, 82)
         with patch.object(discovery, "open_changes", return_value=([3], True)), \
-             patch.object(discovery, "comment_threads", side_effect=[({3: [self.review_note(project, 3, 42, 82)]}, True),
-                                                                    ({3: []}, True)]), \
+             patch.object(discovery, "comment_threads", return_value=({3: [note]}, True)), \
              patch.object(discovery, "verified_gitlab_note", side_effect=note_read), \
-             patch.object(requester_access, "allowed", side_effect=[True, False]) as access, \
-             self.assertLogs("cursor_pr.poll", level="WARNING"):
+             patch.object(requester_access, "allowed", side_effect=[True, False]) as access:
             cycle({project.key: project}, self.state, jobs, since, runner)
-            # The queued request ran on the role read, before the note read; the new one waits.
-            self.assertEqual(reads, [("note", 1)])
-            runner.assert_called_once()
+            # The queued request ran on the role read; the new note waits for a read taken after it.
+            self.assertEqual(reads, [])
+            self.assertFalse(jobs.recorded(project.key, 3, 82))
             cycle({project.key: project}, self.state, jobs, since, runner)
         self.assertEqual(access.call_count, 2)
         runner.assert_called_once()
+        self.assertEqual(reads, [])
         with sqlite3.connect(jobs.path) as db:
             states = dict(db.execute("SELECT comment, status FROM requests").fetchall())
-        self.assertEqual(states, {81: "reviewed", 82: "failed"})
+        self.assertEqual(states, {81: "reviewed", 82: "ignored"})
 
     def test_a_further_queued_request_waits_when_its_read_is_unavailable(self):
         since = {self.github.key: datetime(2026, 1, 1, tzinfo=timezone.utc)}

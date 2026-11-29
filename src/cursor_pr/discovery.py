@@ -18,7 +18,7 @@ from .shepherd_settings import SettingsUnavailable, locked_settings
 from .source import ReviewError, reviewer_token, run_forge
 
 log = logging.getLogger(__name__)
-# Forge reads for writer requests per cycle, for intake and queued requests together.
+# Forge API requests for writer requests per cycle, for intake and queued requests together.
 REQUESTS_PER_CYCLE = 48
 # The most forge API requests each kind of check can send. A role check reads the change, the account
 # and the role; a missing change reads its project instead and stops there. Author recovery reads the
@@ -354,7 +354,7 @@ def writer_reads(jobs, intake, acknowledge, queued=(), dispatch=None):
             def dispatch_queued():
                 # A review dispatched on a passed read can run for minutes, so each further dispatch gets
                 # its own read, or waits for the next cycle.
-                nonlocal decision, reads, settled
+                nonlocal decision, reads, settled, ran
                 passed = False
                 for job in jobs.queued_for(project.key, number, author):
                     if passed:
@@ -368,9 +368,11 @@ def writer_reads(jobs, intake, acknowledge, queued=(), dispatch=None):
                             return
                     dispatch(project, job, decision)
                     passed = decision is True
+                    ran = ran or passed
 
             # GitLab note reads can take minutes, so queued requests are dispatched on the role read first;
             # a request a note read records here is dispatched on a fresh read next cycle.
+            ran = False  # Whether a review ran on a passed read, after which that read is out of date.
             if gitlab and decision is not None and dispatch is not None:
                 dispatch_queued()
             # Within the group, notes are served by when each was last read, new ones from their arrival.
@@ -381,6 +383,9 @@ def writer_reads(jobs, intake, acknowledge, queued=(), dispatch=None):
                     jobs.enqueue(project.key, number, comment, "ignored")
                     order.pop(note_key, None)
                 elif decision is True:
+                    if ran:
+                        settled = False  # Recorded on a fresh read next cycle.
+                        continue
                     if gitlab:
                         if reads + NOTE_REQUESTS > REQUESTS_PER_CYCLE:
                             settled = False
