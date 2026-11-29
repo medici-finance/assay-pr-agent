@@ -102,7 +102,7 @@ def diagnostic(row, line, message=None):
             row.get("code"), row.get("kind"), row["message"] if message is None else message)
 
 
-def baseline_matches(file, rows, head, base, tool, args, deadline):
+def baseline_matches(file, rows, head, base, tool, args, deadline, *, locations=None, omissions=None):
     """Find equivalent tool diagnostics at unchanged locations on the base."""
     if time.monotonic() >= deadline:
         return set()
@@ -142,6 +142,8 @@ def baseline_matches(file, rows, head, base, tool, args, deadline):
                 return set()
             previous[diagnostic(row, row["line"])] += 1
     except (ReviewError, UnidiffParseError, ValueError, TypeError, KeyError, OSError, subprocess.TimeoutExpired):
+        if omissions is not None:
+            omissions["baseline comparison unavailable"] += 1
         return set()
     matched = set()
     for index, key in enumerate(candidates):
@@ -150,10 +152,39 @@ def baseline_matches(file, rows, head, base, tool, args, deadline):
         if previous[key]:
             previous[key] -= 1
             matched.add(index)
+            if locations is not None:
+                locations[index] = key[0]
     return matched
 
 
-def scan_files(root, head, files, *, base_root=None, base=""):
+def baseline_proofs(report, findings, rows, locations, source, base, head):
+    lines = source.split(b"\n")
+    for index, old in locations.items():
+        finding = findings[index]
+        first = finding["line"]
+        end = rows[index].get("endLine", first)
+        count = end - first + 1
+        if len(report["items"]) >= report["cap"]:
+            report["omitted"]["advisory limit"] += 1
+            continue
+        if count > 8:
+            report["omitted"]["evidence limit"] += 1
+            continue
+        excerpt = b"\n".join(lines[first - 1:end])
+        if len(excerpt) > 640 or b"\x00" in excerpt:
+            report["omitted"]["evidence limit"] += 1
+            continue
+        try:
+            text = excerpt.decode("utf-8")
+        except UnicodeDecodeError:
+            report["omitted"]["non-UTF-8 evidence"] += 1
+            continue
+        report["items"].append(dict(path=finding["path"], rule=finding["rule"], message=finding["message"],
+                                    base=dict(commit=base, line=old, end_line=old + count - 1),
+                                    head=dict(commit=head, line=first, end_line=end), exact_source=text))
+
+
+def scan_files(root, head, files, *, base_root=None, base="", advisories=None):
     checks = []
     baseline_remaining = BASE_SCAN_SECONDS
     for file in files:
@@ -174,16 +205,26 @@ def scan_files(root, head, files, *, base_root=None, base=""):
             if content is None:
                 raise ReviewError("immutable source unavailable")
             rows = scan_blob(tool, args, content)
-            matched = set()
-            if rows and base and file.patch and file.status in ("modified", "M") and baseline_remaining > 0:
+            matched, locations = set(), {} if advisories is not None else None
+            comparable = rows and file.patch and file.status in ("modified", "M")
+            if comparable and base and baseline_remaining > 0:
                 started = time.monotonic()
                 deadline = started + baseline_remaining
                 old = blob(base_root if base_root is not None else root, base, file.path, deadline=deadline)
                 if old is None and base_root is not None and base_root != root:
                     old = blob(root, base, file.path, deadline=deadline)
                 if old is not None:
-                    matched = baseline_matches(file, rows, content, old, tool, args, deadline)
+                    matched = baseline_matches(file, rows, content, old, tool, args, deadline, locations=locations,
+                                               omissions=advisories["omitted"] if advisories is not None else None)
+                if advisories is not None:
+                    if old is None:
+                        advisories["omitted"]["unavailable base source"] += 1
+                    elif time.monotonic() >= deadline:
+                        advisories["omitted"]["baseline scan time limit"] += 1
                 baseline_remaining -= time.monotonic() - started
+            elif comparable and advisories is not None:
+                reason = "baseline scan time limit" if base else "unavailable base revision"
+                advisories["omitted"][reason] += 1
             if tool == "shellcheck":
                 findings = [{"path": path, "rule": f"SC{r['code']}", "line": r["line"],
                              "message": r["message"]} for r in rows]
@@ -194,6 +235,8 @@ def scan_files(root, head, files, *, base_root=None, base=""):
                 result["existing_findings"] = len(matched)
                 for index in matched:
                     findings[index]["baseline_match"] = True
+            if locations:
+                baseline_proofs(advisories, findings, rows, locations, content, base, head)
             result.update(state="complete", findings=findings)
         except (ReviewError, ValueError, TypeError, KeyError, OSError, subprocess.TimeoutExpired):
             result["reason"] = "immutable source unavailable or scanner failed"

@@ -126,6 +126,43 @@ class ReviewTest(unittest.TestCase):
         self.assertEqual([row["line"] for row in report["checks"][0]["findings"]], [3, 4])
         self.assertNotIn("existing_findings", report["checks"][0])
 
+    def test_opt_in_advisory_separates_identical_base_issue_from_a_new_regression(self):
+        script = self.root / "example.sh"
+        script.write_text("#!/bin/sh\n# Shift the existing diagnostic.\necho $argument\necho $new\n")
+        self.git("add", "example.sh")
+        self.git("commit", "-qm", "Introduce another unquoted argument")
+        head = self.git("rev-parse", "HEAD")
+        old = dict(code=2086, column=6, endColumn=8, level="info", message="Quote the argument.", line=2, endLine=2)
+        current = [dict(old, line=3, endLine=3), dict(old, line=4, endLine=4)]
+
+        def estimate(*options, old_results=(old,)):
+            with patch.object(checks.shutil, "which", return_value="/scanner"), \
+                 patch.object(checks, "scan_blob", side_effect=[current, old_results]), \
+                 patch.object(engine, "invoke") as invoke:
+                code, report = self.check("--base", self.head, "--estimate", *options)
+                self.assertEqual(code, 0)
+                invoke.assert_not_called()
+                return report
+
+        original = estimate()
+        result = estimate("--pre-existing-advisories")
+        self.assertEqual(original["estimated_input_tokens"], result["estimated_input_tokens"])
+        self.assertEqual(original["checks"], result["checks"])
+        lane = result["pre_existing_advisories"]
+        self.assertEqual(lane["omitted"], {})
+        item, = lane["items"]
+        self.assertEqual(item["exact_source"], "echo $argument")
+        self.assertEqual(item["base"], {"commit": self.head, "line": 2, "end_line": 2})
+        self.assertEqual(item["head"], {"commit": head, "line": 3, "end_line": 3})
+        self.assertFalse(result["checks"][0]["findings"][1].get("baseline_match"))
+        with patch.object(cli, "post_comment") as post:
+            cli.publish("example/repo#1", head, result)
+        self.assertIn("Pre-existing scanner advisories: 1", post.call_args.args[3])
+        self.assertIn("at base line 2 and head line 3", post.call_args.args[3])
+        self.assertNotIn("echo $argument", post.call_args.args[3])
+        unavailable = estimate("--pre-existing-advisories", old_results=source.ReviewError("base check failed"))
+        self.assertEqual(unavailable["pre_existing_advisories"]["omitted"], {"baseline comparison unavailable": 1})
+
     def test_baseline_budget_excludes_time_spent_scanning_head(self):
         diff = "@@ -1 +1,2 @@\n+#!/bin/sh\n echo $value\n"
         files = [source.File(path, diff, "modified") for path in ("first.sh", "second.sh")]

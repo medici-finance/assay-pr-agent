@@ -378,6 +378,12 @@ Each tier's findings cap is a setting: `REVIEW_MAX_FINDINGS` for regular, `REVIE
 
 The first prompt of a mid or max review can use up to 1.75 times the configured limit. Max planning reserves half the configured limit for verification. Verification can use all remaining tier tokens once the review prompts are sized. The first call may run for 240 seconds, the deep pass for 480 and verification for 120. Every provider reads its prompt on standard input. The JSON includes `tier`, `delivered`, `base_input_tokens`, `passes`, `context` and `verification`. The `max_input_tokens` field is the tier’s whole budget. Any allowed requester can use any tier.
 
+### Pre-existing scanner advisories
+
+Set `REVIEW_PRE_EXISTING_ADVISORIES=1` in the poller, or use `--pre-existing-advisories` for a command-line review. ShellCheck and actionlint can report an unchanged diagnostic as a separate advisory when the same finding and exact source range are present on the immutable base and head. The JSON includes both locations and the identical excerpt. The forge summary shows the locations and scanner rule without adding source snippets to the comment.
+
+The separate regular, mid, and max advisory caps are 3, 4 and 6. An unavailable comparison, exhausted scanner time limit, or oversized exact excerpt is disclosed in the advisory section. These checks use zero additional model tokens and leave patch findings, status conclusions, and shepherd readiness unchanged.
+
 ### Static analysis
 
 ShellCheck and actionlint run on the reviewed head’s Git blobs in a temporary directory. The runner uses stdin and the tool defaults. To avoid duplicate shell findings, actionlint’s embedded ShellCheck integration is disabled. Standalone ShellCheck covers changed `.sh` and `.bash` files. If a forge head is absent locally, an applicable scanner reports `could-not-check`. For modified files with an available immutable base, the same tool checks the base blob when a head finding maps to unchanged source. The JSON and model evidence keep the head diagnostics and mark matches with `baseline_match`. A complete review groups matches that were shown to the model. The comment lists each match the model could not see. A matched warning can still lead to a model finding if the patch changes its reachability or impact. A failed or unavailable comparison leaves each head diagnostic visible on its own. The extra scan uses local runtime only.
