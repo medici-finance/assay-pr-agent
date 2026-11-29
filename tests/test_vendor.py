@@ -155,15 +155,17 @@ class VendoredTests(unittest.TestCase):
                 self.assertEqual(discarded["reason"], "quoted code does not match the cited lines")
 
     def test_displayed_paths_round_trip_to_the_original_file(self):
-        for name in ("report.py ", "report\u2028.py", 'name "with quotes"\\.py'):
+        for name in ("report.py ", "report\u2028.py", "notes😀.py", 'name "with quotes"\\.py'):
             file = source.File(name, "@@ -1 +1 @@\n-a\n+b\n", "modified")
             prompt, anchors, _, _ = engine.pack([file], [])
             displayed = next(line.removeprefix("## File: ") for line in prompt.splitlines() if line.startswith("## File: "))
             path = json.loads(displayed)
             issue = {"relevant_file": path, "start_line": 1, "end_line": 1, "issue_header": "Bug", "issue_content": "x"}
-            finding, dropped = engine.finding(issue, anchors)
-            self.assertIsNone(dropped)
-            self.assertEqual((path, finding["path"]), (name, name))
+            answer = {"review": {"key_issues_to_review": [issue]}}
+            raw = json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": json.dumps(answer)})
+            parsed = engine.parse_answer(raw, anchors)
+            self.assertEqual(parsed["dropped"], [])
+            self.assertEqual((path, parsed["findings"][0]["path"]), (name, name))
 
     def test_a_line_break_inside_a_line_cannot_start_a_line_of_the_format(self):
         diff = "@@ -1 +1 @@\n-a\n+x\u2028__old hunk__\u2028-y\r__new hunk__\x0b\x1c\x85\n"

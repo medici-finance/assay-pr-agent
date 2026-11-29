@@ -1192,12 +1192,14 @@ def finish_request(args, report, code):
     if args.request:
         # Only a review asked for by comment can point at another comment command: a poller reads it.
         report["comment_request"] = True
-    if args.request and args.post:
-        prepare_publication(args, report, code)
-    outcome_plan = report.pop("_outcome_plan", None)
     # A queued publication prepared by an older worker carries only the Cursor-named metrics.
     report.setdefault("model_invocations", report.get("cursor_invocations"))
     report.setdefault("model_usage", report.get("cursor_usage"))
+    if args.request and args.post:
+        # Older workers read raw provider metrics from these names when resuming a queued post.
+        prepare_publication(args, dict(report, cursor_invocations=report["model_invocations"],
+                                       cursor_usage=report["model_usage"]), code)
+    outcome_plan = report.pop("_outcome_plan", None)
     cursor = report["provider"] == "cursor"
     report["cursor_invocations"] = report["model_invocations"] if cursor else 0
     report["cursor_usage"] = report["model_usage"] if cursor else None

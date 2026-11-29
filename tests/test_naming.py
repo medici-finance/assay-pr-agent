@@ -41,6 +41,19 @@ class ProviderNeutralNamesTests(unittest.TestCase):
         report = self.review("cursor", team="42")
         self.assertEqual(report["cursor_team_id"], "42")
 
+    def test_prepared_queue_retains_raw_metrics_for_an_older_worker(self):
+        args = cli.parser().parse_args([
+            "--change", "org/repo#1", "--post", "--queue", "/tmp/queue", "--request", "org/repo", "1", "2",
+        ])
+        result = {"provider": "codex", "head": "a" * 40, "state": "reviewed",
+                  "model_invocations": 1, "model_usage": {"input_tokens": 5}}
+        with patch.object(cli, "prepare_publication") as prepare, patch.object(cli, "publish"), \
+             patch.object(cli.receipt, "build", return_value={}):
+            report, _ = cli.finish_request(args, result, 0)
+        queued = prepare.call_args.args[1]
+        self.assertEqual((queued["cursor_invocations"], queued["cursor_usage"]), (1, {"input_tokens": 5}))
+        self.assertEqual((report["cursor_invocations"], report["cursor_usage"]), (0, None))
+
 
 if __name__ == "__main__":
     unittest.main()
