@@ -183,48 +183,61 @@ class LayaManifestTests(unittest.TestCase):
             calls = log.read_text().splitlines()
         self.assertEqual(calls, ["kubectl apply -k ."])
 
-    def test_the_readme_rollout_stops_when_a_file_does_not_change(self):
-        # If either substitution ever stops matching, the block must not apply: kubectl apply -k
-        # would roll out whatever tag kustomization.yaml still holds. Pasted into an interactive
-        # shell there is no set -e, so the guard has to stand on its own (run with plain sh).
+    def rollout(self, tmp, edit=None, commit=None):
+        """Run the README rollout block in a copy of k8s/laya with a stub kubectl, under plain sh
+        (as pasted into an interactive shell: no set -e). Returns the run, the kubectl calls and
+        the file contents before and after."""
         readme = (LAYA.parent / "README.md").read_text()
         script = textwrap.dedent(re.search(r"```sh\n(  cd k8s/laya\n.*?)  ```", readme, re.S).group(1))
+        documented = re.search(r"^COMMIT=([0-9a-f]{40})", script, re.M).group(1)
+        script = script.replace(documented, commit)
+        laya = Path(tmp, "k8s", "laya")
+        shutil.copytree(LAYA, laya)
+        if edit:
+            edit(laya)
+        names = ("kustomization.yaml", "deployment.yaml")
+        before = {n: (laya / n).read_text() for n in names}
+        bin_dir = Path(tmp, "bin")
+        bin_dir.mkdir()
+        log = Path(tmp, "calls")
+        (bin_dir / "kubectl").write_text('#!/bin/sh\necho "kubectl $*" >> %s\n' % log)
+        (bin_dir / "kubectl").chmod(0o755)
+        run = subprocess.run(["sh", "-c", script], cwd=tmp, capture_output=True, text=True,
+                             env={"PATH": "%s:/usr/bin:/bin" % bin_dir})
+        after = {n: (laya / n).read_text() for n in names}
+        leftovers = sorted(p.name for p in laya.glob("*.bak"))
+        return run, (log.read_text().splitlines() if log.exists() else []), before, after, leftovers
+
+    def test_the_readme_rollout_stops_when_a_file_does_not_change(self):
+        # If either substitution ever stops matching, the block must not apply (kubectl apply -k
+        # would roll out whatever tag kustomization.yaml holds), must say so, must put both files
+        # back as they were and must end non-zero. The target is a sha other than the pinned one,
+        # so the file that did match really changed before the guard restored it.
+        target = "0123456789abcdef0123456789abcdef01234567"
         for name in ("deployment.yaml", "kustomization.yaml"):
+            def unpin(laya, name=name):
+                path = laya / name
+                path.write_text(re.sub(r"sha-[0-9a-f]{40}", "main", path.read_text()))
             with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
-                shutil.copytree(LAYA, Path(tmp, "k8s", "laya"))
-                target = Path(tmp, "k8s", "laya", name)
-                target.write_text(re.sub(r"sha-[0-9a-f]{40}", "main", target.read_text()))
-                bin_dir = Path(tmp, "bin")
-                bin_dir.mkdir()
-                log = Path(tmp, "calls")
-                (bin_dir / "kubectl").write_text('#!/bin/sh\necho "kubectl $*" >> %s\n' % log)
-                (bin_dir / "kubectl").chmod(0o755)
-                subprocess.run(["sh", "-c", script], cwd=tmp, capture_output=True,
-                               env={"PATH": "%s:/usr/bin:/bin" % bin_dir})
-                self.assertFalse(log.exists(), "kubectl apply ran with %s unchanged" % name)
-                # The block did reach the guard: the other file moved to the new build.
-                other = {"deployment.yaml": "kustomization.yaml",
-                         "kustomization.yaml": "deployment.yaml"}[name]
-                commit = re.search(r"^COMMIT=([0-9a-f]{40})", script, re.M).group(1)
-                self.assertIn("sha-" + commit, Path(tmp, "k8s", "laya", other).read_text())
+                run, calls, before, after, leftovers = self.rollout(tmp, unpin, target)
+                self.assertEqual(calls, [], "kubectl apply ran with %s unchanged" % name)
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn("nothing applied", run.stderr)
+                self.assertEqual(after, before, "both files restored from the .bak copies")
+                self.assertEqual(leftovers, [])
 
     def test_the_readme_rollout_refuses_a_short_or_uppercase_sha(self):
         # Every publish pushes sha-<full lowercase commit>; any other spelling names a tag that
         # does not exist, and the rollout would stall in ImagePullBackOff.
-        readme = (LAYA.parent / "README.md").read_text()
-        script = textwrap.dedent(re.search(r"```sh\n(  cd k8s/laya\n.*?)  ```", readme, re.S).group(1))
-        commit = re.search(r"^COMMIT=([0-9a-f]{40})", script, re.M).group(1)
+        commit = "0123456789abcdef0123456789abcdef01234567"
         for bad in (commit[:7], commit.upper(), commit + "0"):
             with self.subTest(bad), tempfile.TemporaryDirectory() as tmp:
-                shutil.copytree(LAYA, Path(tmp, "k8s", "laya"))
-                bin_dir = Path(tmp, "bin")
-                bin_dir.mkdir()
-                log = Path(tmp, "calls")
-                (bin_dir / "kubectl").write_text('#!/bin/sh\necho "kubectl $*" >> %s\n' % log)
-                (bin_dir / "kubectl").chmod(0o755)
-                subprocess.run(["sh", "-c", script.replace(commit, bad)], cwd=tmp, capture_output=True,
-                               env={"PATH": "%s:/usr/bin:/bin" % bin_dir})
-                self.assertFalse(log.exists(), "kubectl apply ran for COMMIT=%s" % bad)
+                run, calls, before, after, leftovers = self.rollout(tmp, commit=bad)
+                self.assertEqual(calls, [], "kubectl apply ran for COMMIT=%s" % bad)
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn("full 40-character lowercase sha", run.stderr)
+                self.assertEqual(after, before)
+                self.assertEqual(leftovers, [])
 
     def test_pods_land_on_amd64_nodes_only(self):
         # The image is published for linux/amd64 only.

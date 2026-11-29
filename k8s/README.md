@@ -133,16 +133,25 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
   cd k8s/laya
   COMMIT=8b707b896fc7076b7a67dab6454f27906b0d386d   # the full sha of the build to run
   # Only a full lowercase sha names a published tag (sha- and 40 hex digits). Set the same tag in
-  # kustomization.yaml (what apply -k deploys) and deployment.yaml (for kubectl apply -f),
-  # and apply only if both files now end in it (sed exits 0 even when it matched nothing):
+  # kustomization.yaml (what apply -k deploys) and deployment.yaml (for kubectl apply -f).
+  # sed exits 0 even when it matched nothing, so check both files before applying; if either
+  # did not change, put both back from the .bak copies. Every failure ends non-zero.
   if printf '%s\n' "$COMMIT" | grep -Eqx '[0-9a-f]{40}'; then
-    sed -i.bak "s|newTag: sha-[0-9A-Za-z]*|newTag: sha-$COMMIT|" kustomization.yaml && rm kustomization.yaml.bak
-    sed -i.bak "s|assay-pr-agent-laya:sha-[0-9A-Za-z]*|assay-pr-agent-laya:sha-$COMMIT|" deployment.yaml && rm deployment.yaml.bak
-    grep -q "newTag: sha-$COMMIT\$" kustomization.yaml &&
-      grep -q "assay-pr-agent-laya:sha-$COMMIT\$" deployment.yaml &&
+    sed -i.bak "s|newTag: sha-[0-9A-Za-z]*|newTag: sha-$COMMIT|" kustomization.yaml
+    sed -i.bak "s|assay-pr-agent-laya:sha-[0-9A-Za-z]*|assay-pr-agent-laya:sha-$COMMIT|" deployment.yaml
+    if grep -q "newTag: sha-$COMMIT\$" kustomization.yaml &&
+       grep -q "assay-pr-agent-laya:sha-$COMMIT\$" deployment.yaml; then
+      rm kustomization.yaml.bak deployment.yaml.bak
       kubectl apply -k .
+    else
+      mv kustomization.yaml.bak kustomization.yaml
+      mv deployment.yaml.bak deployment.yaml
+      echo "the tag did not change in both files; restored them, nothing applied" >&2
+      false
+    fi
   else
     echo "COMMIT must be the full 40-character lowercase sha" >&2
+    false
   fi
   ```
 - No authentication. The `laya` NetworkPolicy admits only pods of the
