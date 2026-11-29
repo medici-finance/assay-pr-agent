@@ -3,6 +3,7 @@ import http.client
 from http.server import HTTPServer
 import json
 import os
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -298,6 +299,23 @@ class SettingsTests(unittest.TestCase):
         settings["requester_ids"] += [2, 3, 4]
         with self.assertRaises(ValueError):
             store.put(body)
+
+    def test_short_request_body_is_refused_before_saving(self):
+        body = json.dumps({"resourceVersion": "3", "settings": self.seed | {"revision": 2}}).encode()
+        with HTTPServer(("127.0.0.1", 0), Handler) as server, patch.object(Handler, "log_message"):
+            server.store = Mock()
+            thread = Thread(target=server.handle_request)
+            thread.start()
+            with socket.create_connection(server.server_address, timeout=3) as conn:
+                conn.sendall(b"PUT /settings HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+                             b"Content-Length: %d\r\n\r\n%s" % (len(body) + 10, body))
+                conn.shutdown(socket.SHUT_WR)
+                with conn.makefile("rb") as stream:
+                    response = stream.read()
+            thread.join(3)
+        self.assertTrue(response.startswith(b"HTTP/1.0 400"), response[:40])
+        self.assertIn(b"Incomplete settings request", response)
+        server.store.put.assert_not_called()
 
     def test_port_forward_http_refuses_browser_origins_and_handles_save_conflicts(self):
         with HTTPServer(("127.0.0.1", 0), Handler) as server:

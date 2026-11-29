@@ -125,7 +125,10 @@ class Handler(BaseHTTPRequestHandler):
                 size = int(self.headers.get("Content-Length", "-1"))
                 if not 0 < size <= MAX_REQUEST_BYTES:
                     return self.respond(413, {"error": "Missing or oversized settings"})
-                body = self.server.store.put(document(self.rfile.read(size), limit=MAX_REQUEST_BYTES))
+                raw = self.rfile.read(size)
+                if len(raw) != size:  # The client closed before sending its announced body.
+                    return self.respond(400, {"error": "Incomplete settings request"})
+                body = self.server.store.put(document(raw, limit=MAX_REQUEST_BYTES))
             else:
                 body = self.server.store.get()
         except Conflict:
