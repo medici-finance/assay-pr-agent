@@ -18,8 +18,8 @@ import httpx
 from unidiff.errors import UnidiffParseError
 import yaml
 
-from . import (context, drift, engine, history, monthly_budget, outcomes, providers, receipt, sarif, scanners,
-               setting_references, severity, usage)
+from . import (context, drift, engine, history, monthly_budget, outcomes, providers, receipt, requester_access, sarif,
+               scanners, setting_references, severity, usage)
 from .scanners import fence
 from .login import auth_mode, login_directory
 from .setup import (locked, apply_saved_setup, load_provider_key, max_findings, max_input_tokens, state_dir,
@@ -264,6 +264,7 @@ def with_context(files, checks, packed, estimated, dropped, limit, cap, names, r
 
 def run_attempt(row, prompt, anchors, args, source, *, cap, timeout, originals=None, **options):
     """Run one pass and record billing data only for fresh provider calls."""
+    confirm_queued_writer(args)
     before = engine.started
     if args.explain_dropped and originals is None:
         options["explain_dropped"] = True
@@ -748,6 +749,10 @@ class Stopped(SystemExit):
     pass
 
 
+class WriterRecheckDeferred(ReviewError):
+    """The first unpaid writer permission check was inconclusive and the request is back in the queue."""
+
+
 # Set once the supervisor has asked this review to stop.
 stopping = False
 
@@ -799,6 +804,33 @@ def claim_head(args, head, provider=None):
             return row[1]
     except sqlite3.Error as err:
         raise ReviewError(f"Review queue: {err}") from err
+
+
+def confirm_queued_writer(args):
+    project = getattr(args, "forge_project", None)
+    if not getattr(args, "request", None) or project is None or project.requester_policy != requester_access.FORGE_WRITE:
+        return
+    job = request_row(args)
+    with open_queue(args) as db:
+        row = db.execute("""SELECT requester FROM requests WHERE project=? AND number=? AND comment=?
+            AND status='started'""", job).fetchone()
+    decision = requester_access.allowed(project, job[1], row[0]) if row is not None else False
+    if decision is True:
+        # Once a pass has been authorized, it may have reserved tokens even if it produced no result.
+        args.writer_pass_authorized = True
+        return
+    if (decision is None and job[2] > 0 and getattr(args, "own_row", False)
+            and not getattr(args, "writer_pass_authorized", False)):
+        with open_queue(args) as db, db:
+            # A prior interrupted start can also have spent. Restore the attempt counter only on
+            # this process's first definitely unpaid start, and record the deferral across restarts.
+            deferred = db.execute("""UPDATE requests SET status='queued', attempts=attempts-1,
+                writer_recheck_deferred=1 WHERE project=? AND number=? AND comment=? AND status='started'
+                AND requester=? AND attempts=1 AND head!='' AND prepared IS NULL AND writer_recheck_deferred=0""",
+                                  (*job, row[0])).rowcount
+        if deferred:
+            raise WriterRecheckDeferred("The requester's permission check was unavailable. The request was queued again.")
+    raise ReviewError("The requester could not be authorized before inference")
 
 
 def prepare_publication(args, report, code, *, publication=True):
@@ -1485,6 +1517,9 @@ def main():
                 return status
         print(json.dumps(report, ensure_ascii=True, indent=2), flush=True)
         return status
+    except WriterRecheckDeferred as err:
+        print(f"cursor-review: {err}", file=sys.stderr)
+        return 2
     except (ReviewError, OSError, ValueError, TypeError, KeyError, AttributeError,
             UnidiffParseError, yaml.YAMLError, subprocess.TimeoutExpired) as err:
         if stopping:
