@@ -697,7 +697,7 @@ def claim_head(args, head):
             project, number, comment = request_row(args)
             if comment == 0:
                 forge_project = args.forge_project
-                mode = auto_preferences.effective(forge_project, auto_preferences.read(db, forge_project, number))
+                mode = auto_preferences.mode(db, forge_project, number)
                 once = mode == "once-when-ready"
                 if (mode == "manual" or row[0] != head
                         or not db.execute("""INSERT OR IGNORE INTO automatic_review_attempts
@@ -828,10 +828,9 @@ def automatic_project(args):
     _, number, _ = request_row(args)
     try:
         with open_queue(args) as db:
-            preference = auto_preferences.read(db, project, number)
+            mode = auto_preferences.mode(db, project, number)
     except sqlite3.Error as err:
         raise ReviewError(f"Review queue: {err}") from err
-    mode = auto_preferences.effective(project, preference)
     if mode == "manual":
         raise ReviewError("Automatic review has been disabled for this change")
     return auto_preferences.as_project(project, mode)

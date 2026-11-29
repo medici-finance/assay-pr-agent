@@ -21,7 +21,8 @@ from .config import FINDINGS_SETTINGS, load_config
 from .shepherd_queue import ShepherdQueue
 from .shepherd_settings import SettingsUnavailable, locked_settings
 from .credentials import SETUP_INPUTS, forge_credentials
-from .discovery import discover_automatic, poll_project, refresh_auto_preferences, refresh_shepherd_commands
+from .discovery import (auto_preference_commands, discover_automatic, poll_project, refresh_auto_preferences,
+                        refresh_shepherd_commands)
 from .manager import ConfigurationWatch
 from .login import auth_mode, ensure_session, login_directory
 from .source import open_change, post_comment
@@ -160,6 +161,10 @@ class Jobs:
     def auto_preference(self, project, number):
         with closing(sqlite3.connect(self.path)) as db:
             return auto_preferences.read(db, project, number)
+
+    def auto_mode(self, project, number):
+        with closing(sqlite3.connect(self.path)) as db:
+            return auto_preferences.mode(db, project, number)
 
     def subscribed_changes(self, project, numbers, complete=None):
         open_numbers = set(numbers)
@@ -592,7 +597,11 @@ def run_automatic(projects, automatic_numbers, state, jobs, since, setup_changed
             break
         jobs.automatic_project_cursor = key
         try:
-            discover_automatic(projects[key], automatic_numbers[key], jobs, deadline=deadline)
+            project = projects[key]
+            numbers = automatic_numbers[key]
+            if project.auto_review.mode == "manual":
+                numbers = jobs.subscribed_changes(project, numbers)
+            discover_automatic(project, numbers, jobs, deadline=deadline)
         except (OSError, sqlite3.Error):
             log.exception("Automatic review discovery failed for %s", key)
     if setup_changed() or not (job := jobs.next(automatic=True)):
@@ -601,12 +610,10 @@ def run_automatic(projects, automatic_numbers, state, jobs, since, setup_changed
     status = "ignored"
     try:
         project = projects.get(key)
-        if (project is not None and not setup_changed()
-                and auto_preferences.effective(project, jobs.auto_preference(project, number)) != "manual"):
+        if project is not None and not setup_changed() and jobs.auto_mode(project, number) != "manual":
             with closing(sqlite3.connect(jobs.path)) as db:
                 verified = refresh_auto_preferences(project, number, db, since[key], acknowledge=acknowledge)
-            if (verified and not setup_changed()
-                    and auto_preferences.effective(project, jobs.auto_preference(project, number)) != "manual"):
+            if verified and not setup_changed() and jobs.auto_mode(project, number) != "manual":
                 tier = getattr(project, "default_tier", "regular")
                 status = run_review(project, number, state, tier, comment, automatic_pin=jobs.automatic_pin(job))
     except Exception:
@@ -620,11 +627,26 @@ def answer_auto_preference(project, state, jobs, number, comment, kind):
     _, change = open_change(address, project.change_url(number), project)
     preference = jobs.auto_preference(project, number)
     name = preference[0] if preference else "project default"
-    mode = auto_preferences.effective(project, preference)
+    mode = jobs.auto_mode(project, number)
     retry = auto_preferences.RETRY_COMMANDS.get(kind)
     text = auto_preferences.receipt(comment, name, mode, auto_preferences.permitted(project), retry=retry)
     post_comment(project, number, change["headSha"], text, state)
     return "undecided" if retry else "reviewed"
+
+
+def verify_deferred_preferences(projects, jobs, since, deferred, setup_changed, *, acknowledge=False):
+    # GitLab must verify each command with a separate authenticated request. Finish ordinary and
+    # shepherd work before doing these optional reads, and share a short budget across projects.
+    deadline = time.monotonic() + 5
+    with closing(sqlite3.connect(jobs.path)) as db:
+        for key, number, notes in deferred:
+            if setup_changed() or time.monotonic() >= deadline:
+                break
+            try:
+                auto_preference_commands(projects[key], number, notes, db, since[key],
+                                         acknowledge=acknowledge, deadline=deadline)
+            except (OSError, sqlite3.Error):
+                log.exception("Automatic review preference verification failed for %s #%d", key, number)
 
 
 def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None, *, setup_changed=lambda: False):
@@ -655,12 +677,14 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None, *, set
     polled = [0, 0]
     seen = set()
     automatic_numbers = {}
+    deferred_preferences = []
     for project in projects.values():
         try:
             numbers = {row[1] for row in pending if row[0] == project.key}
             options = {"automatic_numbers": automatic_numbers} if auto_preferences.permitted(project) else {}
             counts = poll_project(project, jobs, since[project.key], ack, idle, shepherd=queue,
-                                  review_numbers=numbers, seen=seen, **options)
+                                  review_numbers=numbers, seen=seen, deferred_preferences=deferred_preferences,
+                                  **options)
             if idle is not None:
                 polled = [total + count for total, count in zip(polled, counts)]
         except Exception:
@@ -703,6 +727,9 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None, *, set
         except (sqlite3.Error, OSError, SettingsUnavailable):
             log.exception("Shepherd review queue unavailable; will retry next cycle")
     # At most one automatic review can delay the next cycle's commands.
+    if deferred_preferences:
+        verify_deferred_preferences(projects, jobs, since, deferred_preferences, setup_changed,
+                                    acknowledge=ack is not None)
     if any(auto_preferences.permitted(project) for project in projects.values()):
         run_automatic(projects, automatic_numbers, state, jobs, since, setup_changed, acknowledge=ack is not None)
 

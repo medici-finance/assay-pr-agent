@@ -1,7 +1,6 @@
 """Per-change automatic review preferences and their project policy ceiling."""
 from dataclasses import replace
 from datetime import datetime
-import time
 
 COMMANDS = {"/review subscribe": "auto-subscribe", "/review unsubscribe": "auto-unsubscribe",
             "/review status": "auto-status"}
@@ -16,7 +15,8 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS automatic_review_preferences (
     actor INTEGER NOT NULL, created REAL NOT NULL, comment INTEGER NOT NULL,
     PRIMARY KEY(project, number))"""
 CLOSURES = """CREATE TABLE IF NOT EXISTS automatic_review_conversations (
-    project TEXT NOT NULL, number INTEGER NOT NULL, is_open INTEGER NOT NULL, closed_at REAL NOT NULL DEFAULT 0,
+    project TEXT NOT NULL, number INTEGER NOT NULL, is_open INTEGER NOT NULL,
+    needs_boundary INTEGER NOT NULL DEFAULT 0, note_high_water INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(project, number))"""
 UNVERIFIED = """CREATE TABLE IF NOT EXISTS automatic_review_unverified (
     project TEXT NOT NULL, number INTEGER NOT NULL, comment INTEGER NOT NULL,
@@ -24,8 +24,8 @@ UNVERIFIED = """CREATE TABLE IF NOT EXISTS automatic_review_unverified (
 
 
 def retry_line(command):
-    return (f"The command is undecided after closure. Post `{command}` again once the forge reports "
-            "a timestamp later than the time the poller observed closure.")
+    return (f"The command is undecided after closure. Post `{command}` again after the reopened "
+            "conversation has been checked.")
 
 
 def receipt(comment, preference, mode, allowed, *, retry=None):
@@ -60,6 +60,25 @@ def read(db, project, number):
                          WHERE project=? AND number=?""", (project.key, number)).fetchone()
 
 
+def boundary_pending(db, project, number):
+    row = db.execute("""SELECT needs_boundary FROM automatic_review_conversations
+                        WHERE project=? AND number=?""", (project.key, number)).fetchone()
+    return bool(row and row[0])
+
+
+def observe_boundary(db, project, number, high_water):
+    with db:
+        db.execute("""UPDATE automatic_review_conversations SET note_high_water=max(note_high_water, ?)
+                      WHERE project=? AND number=? AND is_open=1 AND needs_boundary=1""",
+                   (high_water, project.key, number))
+
+
+def seal_boundary(db, project, number):
+    with db:
+        db.execute("""UPDATE automatic_review_conversations SET needs_boundary=0
+                      WHERE project=? AND number=? AND is_open=1 AND needs_boundary=1""", (project.key, number))
+
+
 def activation(db, project):
     row = db.execute("SELECT since FROM activations WHERE project=?", (project.key,)).fetchone()
     return datetime.fromisoformat(row[0]) if row else None
@@ -86,11 +105,10 @@ def record(db, project, number, comment, kind, actor, created, *, acknowledge=Fa
     with db:
         db.execute("BEGIN IMMEDIATE")
         job = project.key, number, comment
-        cutoff = db.execute("""SELECT closed_at FROM automatic_review_conversations
-                               WHERE project=? AND number=?""", job[:2]).fetchone()
-        # A trusted note timestamp and the poller's local closure observation can fall in
-        # the same second or use different clocks. Leave ambiguous commands undecided.
-        undecided = cutoff and created <= cutoff[0] and kind in ("auto-subscribe", "auto-unsubscribe")
+        boundary = db.execute("""SELECT note_high_water FROM automatic_review_conversations
+                                 WHERE project=? AND number=?""", job[:2]).fetchone()
+        # A command present at the reopening boundary could have preceded the close.
+        undecided = boundary and comment <= boundary[0] and kind in ("auto-subscribe", "auto-unsubscribe")
         if undecided:
             kind = "auto-retry-" + kind.removeprefix("auto-")
         if not db.execute("""INSERT OR IGNORE INTO requests (project, number, comment, status)
@@ -107,8 +125,11 @@ def record(db, project, number, comment, kind, actor, created, *, acknowledge=Fa
                 ON CONFLICT(project, number) DO UPDATE SET
                     preference=excluded.preference, actor=excluded.actor,
                     created=excluded.created, comment=excluded.comment
-                WHERE (excluded.created, excluded.comment) >
-                      (automatic_review_preferences.created, automatic_review_preferences.comment)""",
+                WHERE CASE WHEN 'undecided' IN (excluded.preference, automatic_review_preferences.preference)
+                    THEN excluded.comment > automatic_review_preferences.comment
+                    ELSE (excluded.created, excluded.comment) >
+                         (automatic_review_preferences.created, automatic_review_preferences.comment)
+                    END""",
                        (project.key, number, preference, actor, created, comment))
         return True
 
@@ -124,9 +145,8 @@ def reconcile_open(db, project, numbers, complete):
                        [(project.key, number) for number in numbers - previous])
         if complete:
             closed = [(project.key, number) for number in previous - numbers]
-            cutoff = time.time()
-            db.executemany("""UPDATE automatic_review_conversations SET is_open=0, closed_at=max(closed_at, ?)
-                              WHERE project=? AND number=?""", [(cutoff, *job) for job in closed])
+            db.executemany("""UPDATE automatic_review_conversations SET is_open=0, needs_boundary=1
+                              WHERE project=? AND number=?""", closed)
             db.executemany("DELETE FROM automatic_review_preferences WHERE project=? AND number=?", closed)
             # These commands were observed during a known, now-closed conversation. Their
             # ordering is established independently of either clock or timestamp resolution.
@@ -144,6 +164,14 @@ def effective(project, preference):
     if preference and preference[0] == "subscribed" and preference[1] in project.requesters:
         return "on-push"
     return "manual"
+
+
+def mode(db, project, number):
+    row = db.execute("""SELECT is_open, needs_boundary FROM automatic_review_conversations
+                        WHERE project=? AND number=?""", (project.key, number)).fetchone()
+    if row and (not row[0] or row[1]):
+        return "manual"
+    return effective(project, read(db, project, number))
 
 
 def as_project(project, mode):

@@ -293,9 +293,7 @@ class AutomaticPreferenceTests(unittest.TestCase):
         with patch("cursor_pr.discovery.exact_gitlab_time", side_effect=httpx.ConnectError("fixture")):
             self.assertEqual((0, []), self.tick([old], project=project))
         self.assertFalse(self.jobs.recorded(project.key, 3, 1))
-        with patch("cursor_pr.discovery.open_changes", return_value=([], True)), \
-                patch("cursor_pr.auto_preferences.time.time", return_value=activated + 0.5):
-            # The clock is behind the forge. Prior observation establishes the note's ordering.
+        with patch("cursor_pr.discovery.open_changes", return_value=([], True)):
             poll_project(project, self.jobs, self.since[project.key])
         self.jobs = Jobs(self.state)
         with patch("cursor_pr.discovery.exact_gitlab_time", return_value=activated + 1):
@@ -309,8 +307,7 @@ class AutomaticPreferenceTests(unittest.TestCase):
         self.assertEqual((0, []), self.tick())
         activation = self.since[self.project.key].replace(microsecond=0)
         second = activation + timedelta(seconds=10)
-        with patch("cursor_pr.discovery.open_changes", return_value=([], True)), \
-                patch("cursor_pr.auto_preferences.time.time", return_value=second.timestamp() + 0.2):
+        with patch("cursor_pr.discovery.open_changes", return_value=([], True)):
             poll_project(self.project, self.jobs, self.since[self.project.key])
         timestamp = second.isoformat()
         subscribe = self.note("/review subscribe", 1, createdAt=timestamp, updatedAt=timestamp)
@@ -327,18 +324,68 @@ class AutomaticPreferenceTests(unittest.TestCase):
 
     def test_uncertain_unsubscribe_pauses_automatic_project_until_a_newer_command(self):
         self.tick()
-        cutoff = self.since[self.project.key].timestamp() + 5
-        with patch("cursor_pr.discovery.open_changes", return_value=([], True)), \
-                patch("cursor_pr.auto_preferences.time.time", return_value=cutoff):
+        with patch("cursor_pr.discovery.open_changes", return_value=([], True)):
             poll_project(self.project, self.jobs, self.since[self.project.key])
         project = replace(self.project, auto_review=replace(self.project.auto_review, mode="on-push"))
-        stop = self.note("/review unsubscribe", 1)
+        stop = self.note("/review unsubscribe", 1, at=3600)
         called, receipts = self.tick([stop], project=project)
         self.assertEqual(0, called)
         self.assertIn("Effective scheduling is `manual`.", receipts[0])
         self.assertIn("Post `/review unsubscribe` again", receipts[0])
         self.assertEqual(0, self.tick([stop, self.note("/review unsubscribe", 2, at=10)], project=project)[0])
         self.assertEqual(("stopped", 9), self.jobs.auto_preference(project, 3))
+
+    def test_unseen_stale_subscription_with_fast_forge_clock_is_undecided(self):
+        self.tick()
+        with patch("cursor_pr.discovery.open_changes", return_value=([], True)):
+            poll_project(self.project, self.jobs, self.since[self.project.key])
+        stale = self.note("/review subscribe", 1, at=3600)
+        called, receipts = self.tick([stale])
+        self.assertEqual(0, called)
+        self.assertIsNone(self.jobs.auto_preference(self.project, 3))
+        self.assertIn("undecided after closure", receipts[0])
+        fresh = self.note("/review subscribe", 2, at=10)
+        self.assertEqual(1, self.tick([stale, fresh])[0])
+
+    def test_automatic_waits_for_an_established_reopen_boundary(self):
+        self.tick()
+        with patch("cursor_pr.discovery.open_changes", return_value=([], True)):
+            poll_project(self.project, self.jobs, self.since[self.project.key])
+        project = replace(self.project, auto_review=replace(self.project.auto_review, mode="on-push"))
+        self.assertEqual((0, []), self.tick(False, project=project))
+        self.assertEqual("manual", self.jobs.auto_mode(project, 3))
+        self.jobs = Jobs(self.state)
+        self.assertEqual(1, self.tick(project=project)[0])
+
+    def test_manual_review_dispatch_completes_before_deferred_gitlab_verification(self):
+        gitlab = project_from(dict(provider="gitlab", url="https://gitlab.com/acme/api", checkout=str(self.state),
+            requester_ids=[9], auto_review=dict(mode="manual", contributors=[7], target_branches=["main"])))
+        self.since[gitlab.key] = self.jobs.activated(gitlab.key)
+        projects = {project.key: project for project in (gitlab, self.project)}
+        notes = {
+            gitlab.key: [self.note("/review unsubscribe", 1, project=gitlab),
+                         self.note("/review", 2, project=gitlab)],
+            self.project.key: [self.note("/review", 1)],
+        }
+        dispatch = []
+
+        def manual(project, *args):
+            dispatch.append(project.key)
+            return "reviewed"
+
+        def verify(project, number, note, since, *, timeout):
+            self.assertEqual([gitlab.key, self.project.key], dispatch)
+            self.assertGreater(timeout, 0)
+            self.assertLessEqual(timeout, 5)
+            return since.timestamp() + 1
+
+        with patch("cursor_pr.discovery.open_changes", return_value=([3], True)), \
+                patch("cursor_pr.discovery.comment_threads", side_effect=lambda project, *_: ({3: notes[project.key]}, True)), \
+                patch("cursor_pr.discovery.public_gitlab_request", return_value=True), \
+                patch("cursor_pr.discovery.exact_gitlab_time", side_effect=verify) as captured:
+            cycle(projects, self.state, self.jobs, self.since, runner=manual)
+        captured.assert_called_once()
+        self.assertEqual(("stopped", 9), self.jobs.auto_preference(gitlab, 3))
 
     def test_earlier_comments_keep_discussion_that_uses_a_receipt_heading(self):
         receipt = auto_preferences.receipt(12, "subscribed", "on-push", True)

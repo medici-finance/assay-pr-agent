@@ -92,7 +92,7 @@ def discover_automatic(project, numbers, jobs, *, deadline=None):
         if remaining <= 0:
             break
         jobs.automatic_cursor[project.key] = number
-        mode = auto_preferences.effective(project, jobs.auto_preference(project, number))
+        mode = jobs.auto_mode(project, number)
         if mode == "manual":
             continue
         once = mode == "once-when-ready"
@@ -231,6 +231,12 @@ def exact_gitlab_time(project, number, note, since, *, timeout=15):
 def auto_preference_commands(project, number, notes, db, since, *, acknowledge=False, deadline=None):
     changed = False
     verified = True
+    reopening = auto_preferences.boundary_pending(db, project, number)
+    if reopening:
+        identifiers = [note.get("databaseId") for note in notes]
+        if any(type(comment) is not int or not 0 < comment < 2**63 for comment in identifiers):
+            return False, False
+        auto_preferences.observe_boundary(db, project, number, max(identifiers, default=0))
     listed = since.replace(microsecond=0)
     for note in notes:
         if deadline is not None and time.monotonic() >= deadline:
@@ -260,6 +266,8 @@ def auto_preference_commands(project, number, notes, db, since, *, acknowledge=F
         kind = auto_preferences.COMMANDS[note["body"].strip()]
         changed |= auto_preferences.record(db, project, number, comment, kind, note["authorId"], created,
                                            acknowledge=acknowledge)
+    if reopening and verified and (deadline is None or time.monotonic() < deadline):
+        auto_preferences.seal_boundary(db, project, number)
     return changed, verified
 
 
@@ -333,7 +341,7 @@ def refresh_shepherd_commands(queue, project, number):
 
 
 def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, review_numbers=(), seen=None,
-                 automatic_numbers=None):
+                 automatic_numbers=None, deferred_preferences=None):
     """Read new requests; return how many open changes were read and how many were left for a later cycle.
 
     idle is (poll interval, cap). A change whose complete read found nothing new waits twice as long
@@ -375,10 +383,19 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
         active = set()
         for number, notes in threads.items():
             with closing(sqlite3.connect(jobs.path)) as db:
-                changed, verified = auto_preference_commands(project, number, notes, db, since,
-                                                              acknowledge=ack is not None)
-            if changed or not verified:
-                active.add(number)
+                if project.provider == "gitlab" and deferred_preferences is not None:
+                    if (auto_preferences.boundary_pending(db, project, number)
+                            or any(is_request(project, number, note, since.replace(microsecond=0),
+                                              auto_preferences.COMMANDS) and 0 < note["databaseId"] < 2**63
+                                   and not auto_preferences.recorded(db, project, number, note["databaseId"])
+                                   for note in notes)):
+                        deferred_preferences.append((project.key, number, notes))
+                        active.add(number)
+                else:
+                    changed, verified = auto_preference_commands(project, number, notes, db, since,
+                                                                  acknowledge=ack is not None)
+                    if changed or not verified:
+                        active.add(number)
             if shepherd is not None:
                 try:
                     # Completeness is per change: a returned thread was read completely even when
@@ -425,8 +442,7 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
                                         for number, notes in threads.items() if complete or number in active],
                           time.time(), *idle)
     if automatic_numbers is not None and auto_preferences.permitted(project):
-        automatic_numbers[project.key] = (open_numbers if project.auto_review.mode != "manual"
-                                          else jobs.subscribed_changes(project, open_numbers))
+        automatic_numbers[project.key] = open_numbers
     if handoff_failed:
         # Public requests from this read have been recorded. A discovered stop may still
         # be uncommitted, so the caller must defer this project's private inference until the next read.

@@ -210,7 +210,7 @@ Authorized requesters can post `/review subscribe`, `/review unsubscribe`, or `/
 
 An automatic review refreshes its commands before recording the attempt, before each review pass, and before publishing. A stop found during a pass prevents further passes and publication. A provider request already in progress may finish and use tokens.
 
-After a confirmed close, the poller leaves a command undecided if its forge timestamp could put it before the closure. This can happen just after a reopen when the forge reports whole seconds or its clock differs from the poller's. The reply names the command to repost once the forge reports a time later than the closure observation. An undecided unsubscribe pauses automatic reviews until a newer confirmed command.
+After a confirmed close, automatic reviews wait for a complete, verified read of the reopened conversation. Any preference command already present in that read could have preceded closure. The reply names the command to repost after the conversation has been checked. An undecided unsubscribe pauses automatic reviews until a newer confirmed command. GitLab preference checks run after ordinary review and shepherd work, so their replies can arrive on the next poll.
 
 ### Diagnose dropped findings
 
