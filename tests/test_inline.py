@@ -77,7 +77,7 @@ class InlineTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
         return patcher.start()
 
-    def forge(self, verb, project, *, numbers=(), review=None, receipts=None, timeout=45):
+    def forge(self, verb, project, *, numbers=(), review=None, receipts=None, audit_file=None, timeout=45):
         self.assertIs(project, self.project)
         self.events.append("forge:" + verb)
         if verb == "change":
@@ -85,11 +85,15 @@ class InlineTests(unittest.TestCase):
             return {"url": SITES["github"], "state": "open", "headSha": self.head}
         self.assertEqual((verb, list(numbers), timeout), ("review-comments", [], inline.TIMEOUT))
         self.calls.append(dict(review=review, receipts=receipts))
+        self.assertEqual(audit_file, self.state / "inline-publications" / "audit.jsonl")
         # The caller holds its lock for this change and head while the library writes.
         lock = hashlib.sha256(json.dumps([project.key, 7, HEAD]).encode()).hexdigest()
         with (self.state / "inline-publications" / (lock + ".lock")).open("a") as competing, self.assertRaises(BlockingIOError):
             fcntl.flock(competing, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if self.answer is not None:
+            if isinstance(self.answer, dict) and isinstance(self.answer.get("audit"), list):
+                with audit_file.open("a") as kept:
+                    kept.writelines(json.dumps(record) + "\n" for record in self.answer["audit"])
             return self.answer
         outcomes, audit = [], []
         # As the library does: what needs no write is settled first, then what it writes.
@@ -103,6 +107,9 @@ class InlineTests(unittest.TestCase):
             audit.append({"operation": "inline-comment", "repository": SLUG, "number": 7, "head": HEAD,
                           "result": result, "path": comment["Path"], "line": comment["Line"], "key": key(comment)})
         answer = {"outcomes": outcomes, "audit": audit}
+        # The helper appends each record to the file as the library makes it.
+        with audit_file.open("a") as kept:
+            kept.writelines(json.dumps(record) + "\n" for record in audit)
         if self.library_error:
             answer["error"] = self.library_error
         return answer
@@ -189,6 +196,12 @@ class InlineTests(unittest.TestCase):
         # A finding that cannot name a line in the diff is never sent.
         self.assertEqual([c["Path"] for c in self.calls[0]["review"]["Comments"]], ["src/app.py", "src/util.py"])
         self.assertEqual(logs.output, ["WARNING:cursor_pr.inline:Inline comments for org/project#7: 1 posted, 4 refused by the forge or left out"])
+        # Findings none of which can be placed are not a run that was off.
+        self.calls = []
+        with self.assertLogs(LOG, level="WARNING"):
+            report, *_ = self.exercise("gitlab", "--post", "--inline-comments", findings=UNPLACEABLE, cache=self.root / "bad-cache")
+        self.assertEqual((self.inline_keys(report), self.calls),
+                         ({"inline_publication": "failed", "inline_posted": 0, "inline_refused": 3}, []))
         # Nothing placed by this run is not a publication, also when the rest was already there.
         self.results = {"src/app.py": "unplaceable", "src/util.py": "unplaceable"}
         with self.assertLogs(LOG, level="WARNING"):
@@ -230,13 +243,11 @@ class InlineTests(unittest.TestCase):
         receipts = list((self.state / "inline-publications").glob("*.receipts"))
         self.assertEqual([oct(p.stat().st_mode & 0o777) for p in receipts], ["0o600"])
 
-    def test_the_library_audit_records_are_kept(self):
+    def test_the_helper_is_told_where_to_keep_the_audit_records(self):
         self.results = {"src/util.py": "unplaceable"}
         with self.assertLogs(LOG, level="WARNING"):
             self.exercise("gitlab", "--post", "--inline-comments")
         self.assertEqual([(r["result"], r["path"]) for r in self.audit()], [("unplaceable", "src/util.py"), ("posted", "src/app.py")])
-        path = self.state / "inline-publications" / "audit.jsonl"
-        self.assertEqual(oct(path.stat().st_mode & 0o777), "0o600")
         # A refusal is recorded too, and the file only grows.
         self.library_error, self.results = "reviewed head differs from current head", {"src/app.py": "stop"}
         self.answer = {"outcomes": [], "audit": [{"operation": "inline-comment", "result": "refused", "path": "src/app.py"}],
@@ -245,7 +256,6 @@ class InlineTests(unittest.TestCase):
             report, *_ = self.exercise("gitlab", "--post", "--inline-comments")
         self.assertEqual(report["inline_publication"], "failed")
         self.assertEqual([r["result"] for r in self.audit()], ["unplaceable", "posted", "refused"])
-        self.assertFalse(any("Validate" in line for line in path.read_text().splitlines()))
 
     def test_a_failed_write_keeps_the_summary_and_what_landed(self):
         self.results, self.library_error = {"src/util.py": "stop"}, "post inline review: HTTP 502"
@@ -355,16 +365,17 @@ class InlineTests(unittest.TestCase):
         review = dict(Number=7, Head=HEAD, Comments=[dict(Path="a.py", Line=1, Body="`x`")])
         with patch.object(source, "reviewer_token", return_value="fixture"), \
              patch.object(source, "run", return_value=b'{"outcomes": [], "audit": []}') as run:
-            self.assertEqual(source.run_forge("review-comments", project, review=review, receipts={"k"}, timeout=9),
+            self.assertEqual(source.run_forge("review-comments", project, review=review, receipts={"k"},
+                                              audit_file=self.root / "audit.jsonl", timeout=9),
                              {"outcomes": [], "audit": []})
         sent = json.loads(run.call_args.kwargs["data"])
-        self.assertEqual((run.call_args.args[0], sent["Review"], sent["Receipts"], run.call_args.kwargs["timeout"]),
-                         (["pr-agent-forge", "review-comments"], review, ["k"], 9))
+        self.assertEqual((run.call_args.args[0], sent["Review"], sent["Receipts"], sent["AuditFile"], run.call_args.kwargs["timeout"]),
+                         (["pr-agent-forge", "review-comments"], review, ["k"], str(self.root / "audit.jsonl"), 9))
         self.assertNotIn("Publication", sent)
         # Other verbs send neither, which the helper's strict decoder would not mind but need not see.
         with patch.object(source, "reviewer_token", return_value="fixture"), patch.object(source, "run", return_value=b"{}") as run:
             source.run_forge("change", project, numbers=[7])
-        self.assertFalse({"Review", "Receipts"} & set(json.loads(run.call_args.kwargs["data"])))
+        self.assertFalse({"Review", "Receipts", "AuditFile"} & set(json.loads(run.call_args.kwargs["data"])))
 
     def test_the_poller_child_inherits_the_environment_variable(self):
         from cursor_pr.poll import run_review

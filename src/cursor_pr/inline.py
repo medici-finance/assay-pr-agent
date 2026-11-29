@@ -4,7 +4,8 @@ The write goes through the forge helper's review-comments verb, which calls Assa
 forgechange.PublishReviewComments: the head check before each write, the visibility and
 content checks of the summary comment, the duplicate marker and the audit record are the
 library's. This module chooses what to post, names the reviewer identity GitHub needs,
-keeps the receipts and the audit records, and reports the outcome.
+keeps the receipts, names the file the helper appends the library's audit records to,
+and reports the outcome.
 """
 from dataclasses import dataclass
 import fcntl
@@ -100,15 +101,6 @@ def reviewer(project, address, value):
     raise ReviewError("Could not identify the reviewer identity on the change")
 
 
-def keep_audit(path, records):
-    """Append the library's audit records, one JSON line each. They never quote a body."""
-    lines = "".join(json.dumps(record, sort_keys=True) + "\n" for record in records if isinstance(record, dict))
-    if lines:
-        descriptor = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-        with os.fdopen(descriptor, "a", encoding="utf-8") as audit:
-            audit.write(lines)
-
-
 def settled(answer, rows):
     """The helper's outcomes, checked against what was asked.
 
@@ -151,9 +143,10 @@ def post(address, value, project, state, rows, progress):
                       HumanLogins=policy["HumanLogins"], PrivateRepositories=policy["PrivateRepositories"],
                       WithheldIdentifiers=policy["WithheldIdentifiers"],
                       Comments=[dict(Path=path, Line=line, Body=body) for path, line, body in rows])
-        answer = run_forge("review-comments", project, review=review, receipts=sorted(held), timeout=TIMEOUT)
-        if isinstance(answer, dict) and isinstance(answer.get("audit"), list):
-            keep_audit(directory / "audit.jsonl", answer["audit"])
+        # The helper appends each audit record as the library makes it, so a helper stopped
+        # partway, by the timeout or otherwise, still leaves the records of what it wrote.
+        answer = run_forge("review-comments", project, review=review, receipts=sorted(held),
+                           audit_file=directory / "audit.jsonl", timeout=TIMEOUT)
         outcomes = settled(answer, rows)
         landed = {o["key"] for o in outcomes if o["result"] in ("posted", "already-present")}
         if landed - held:
@@ -182,7 +175,8 @@ def outcome(args, value):
     progress = Progress()
     try:
         rows, progress.refused = comments(value)
-        result = "skipped"
+        # Findings none of which could be placed are not a run that was off.
+        result = "failed" if progress.refused else "skipped"
         if rows:
             state = getattr(args, "forge_state", None) or state_dir()
             result = post(args.change, value, getattr(args, "forge_project", None), state, rows, progress)

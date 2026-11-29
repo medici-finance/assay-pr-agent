@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -43,9 +45,10 @@ func githubInline(t *testing.T, current string, reviews *[]map[string]any) {
 	})
 }
 
-func reviewRequest(head string, receipts []string) []byte {
+func reviewRequest(head string, receipts []string, auditFile string) []byte {
 	payload, _ := json.Marshal(map[string]any{
-		"Forge": "github", "ProjectURL": "https://github.com/org/repo", "Repository": "org/repo", "Token": "fixture",
+		"AuditFile": auditFile,
+		"Forge":     "github", "ProjectURL": "https://github.com/org/repo", "Repository": "org/repo", "Token": "fixture",
 		"Review": map[string]any{"Number": 7, "Head": head, "MaxVisibility": "private", "AuthorID": 4242,
 			"HumanLogins": []string{}, "PrivateRepositories": []string{""}, "WithheldIdentifiers": []string{},
 			"Comments": []map[string]any{
@@ -74,8 +77,12 @@ func TestReviewCommentsPublishesThroughTheLibraryWithReceipts(t *testing.T) {
 	head := strings.Repeat("a", 40)
 	var reviews []map[string]any
 	githubInline(t, head, &reviews)
+	auditFile := filepath.Join(t.TempDir(), "audit.jsonl")
+	if err := os.WriteFile(auditFile, []byte("{\"earlier\":true}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	held := forgechange.InlineCommentKey(head, forgechange.InlineComment{Path: "a.go", Line: 3, Body: "`first`"})
-	out := decodeReview(t, reviewRequest(head, []string{held}))
+	out := decodeReview(t, reviewRequest(head, []string{held}, auditFile))
 	if out.Error != "" || len(out.Outcomes) != 2 {
 		t.Fatalf("unexpected answer %+v", out)
 	}
@@ -96,13 +103,33 @@ func TestReviewCommentsPublishesThroughTheLibraryWithReceipts(t *testing.T) {
 		out.Audit[1].Repository != "org/repo" || out.Audit[1].Head != head {
 		t.Fatalf("unexpected audit records %+v", out.Audit)
 	}
+	written, err := os.ReadFile(auditFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(written)), "\n")
+	if len(lines) != 3 || lines[0] != `{"earlier":true}` || !strings.Contains(lines[2], `"result":"posted"`) ||
+		strings.Contains(string(written), "second") {
+		t.Fatalf("the audit file was not appended record by record: %s", written)
+	}
+}
+
+func TestReviewCommentsNeedsAnAuditFile(t *testing.T) {
+	var reviews []map[string]any
+	githubInline(t, strings.Repeat("a", 40), &reviews)
+	for _, path := range []string{"", "audit.jsonl", filepath.Join(t.TempDir(), "missing", "audit.jsonl")} {
+		err := run([]string{"review-comments"}, bytes.NewReader(reviewRequest(strings.Repeat("a", 40), nil, path)), io.Discard)
+		if err == nil || len(reviews) != 0 {
+			t.Fatalf("published without an audit file at %q: %v", path, err)
+		}
+	}
 }
 
 func TestReviewCommentsReturnsTheRefusalWithItsAudit(t *testing.T) {
 	head := strings.Repeat("a", 40)
 	var reviews []map[string]any
 	githubInline(t, strings.Repeat("c", 40), &reviews)
-	out := decodeReview(t, reviewRequest(head, nil))
+	out := decodeReview(t, reviewRequest(head, nil, filepath.Join(t.TempDir(), "audit.jsonl")))
 	if !strings.Contains(out.Error, "differs from current head") || len(out.Outcomes) != 0 || len(reviews) != 0 {
 		t.Fatalf("a moved head was not refused before any write: %+v, %d reviews", out, len(reviews))
 	}
@@ -112,7 +139,7 @@ func TestReviewCommentsReturnsTheRefusalWithItsAudit(t *testing.T) {
 }
 
 func TestReviewCommentsKeepsUnknownFieldsOut(t *testing.T) {
-	input := bytes.Replace(reviewRequest(strings.Repeat("a", 40), nil), []byte(`"Line":3`), []byte(`"Line":3,"Side":"LEFT"`), 1)
+	input := bytes.Replace(reviewRequest(strings.Repeat("a", 40), nil, filepath.Join(t.TempDir(), "audit.jsonl")), []byte(`"Line":3`), []byte(`"Line":3,"Side":"LEFT"`), 1)
 	if err := run([]string{"review-comments"}, bytes.NewReader(input), io.Discard); err == nil || err.Error() != "invalid forge request" {
 		t.Fatalf("an unknown comment field was accepted: %v", err)
 	}
