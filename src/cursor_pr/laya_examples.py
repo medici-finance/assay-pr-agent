@@ -20,6 +20,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import stat
 import sys
 import tempfile
 import time
@@ -193,12 +194,33 @@ def load_private_repositories(state):
     os.environ["REVIEW_PRIVATE_REPOSITORIES"] = ",".join(p.slug for p in projects if p.visibility == "private")
 
 
+def check_out(out, state):
+    """Refuse an output path that is the ledger or one of its sidecar files, however it is named."""
+    database = state / outcomes.NAME
+    guarded = [database, *(database.with_name(database.name + suffix) for suffix in ("-journal", "-wal", "-shm", ".lock"))]
+    real = Path(os.path.realpath(out))
+    for path in guarded:
+        same = real == Path(os.path.realpath(path))
+        try:
+            same = same or os.path.samefile(out, path)  # also a hard link
+        except OSError:
+            pass
+        if same:
+            raise OSError(f"--out {out} is the finding ledger's {path.name}; it would be replaced")
+
+
 def write_private(path, text):
-    """Write text to path, mode 0600, through a temporary file renamed into place."""
+    """Write text to path through a temporary file renamed into place: mode 0600, or an existing
+    file's stricter mode."""
     data = text.encode("utf-8")
+    try:
+        mode = stat.S_IMODE(os.stat(path).st_mode) & 0o600
+    except FileNotFoundError:
+        mode = 0o600
     fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)  # mode 0600
     temporary = Path(name)
     try:
+        os.fchmod(fd, mode)
         with os.fdopen(fd, "wb") as out:
             out.write(data)
             out.flush()
@@ -222,6 +244,8 @@ def main(argv=None):
     state = (args.state or state_dir()).resolve()
     derived = not args.confirmed_only
     try:
+        if args.out is not None:
+            check_out(args.out, state)
         load_private_repositories(state)
         # Read everything before writing anything, so a failed read leaves an earlier export intact.
         lines, counts = export(state, derived=derived, with_cited_line=args.with_cited_line)

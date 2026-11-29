@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"net/url"
 	"os"
 	"regexp"
@@ -90,12 +91,13 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 		return o, errors.New("--retries must not be negative")
 	case o.timeout <= 0:
 		return o, errors.New("--timeout must be positive")
-	case !(o.holdout > 0 && o.holdout < 1):
+	case math.IsNaN(o.holdout) || !(o.holdout > 0 && o.holdout < 1):
 		return o, errors.New("--holdout must be between 0 and 1")
 	case o.minPerLabel < 2:
 		return o, errors.New("--min-per-label must be at least 2, so each split holds one")
-	case o.minNLLGain < 0:
-		return o, errors.New("--min-nll-gain must not be negative")
+	case math.IsNaN(o.minNLLGain) || math.IsInf(o.minNLLGain, 0) || o.minNLLGain < 0:
+		// NaN would make every comparison with it false and so pass any fit.
+		return o, errors.New("--min-nll-gain must be a finite number, 0 or more")
 	case o.maxExamples < 1:
 		return o, errors.New("--max-examples must be positive")
 	}
@@ -104,7 +106,23 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 		return o, fmt.Errorf("--endpoint %q is not an http(s) URL", o.endpoint)
 	}
 	o.endpoint = strings.TrimRight(o.endpoint, "/")
+	for _, in := range []string{o.examples, o.questions} {
+		if sameFile(o.out, in) {
+			return o, fmt.Errorf("--out %s is the input %s; the run removes and replaces --out", o.out, in)
+		}
+	}
 	return o, nil
+}
+
+// sameFile reports whether out names the file in does, by path or through a symbolic or hard
+// link. An out that does not exist yet is no input.
+func sameFile(out, in string) bool {
+	a, err := os.Stat(out)
+	if err != nil {
+		return false
+	}
+	b, err := os.Stat(in)
+	return err == nil && os.SameFile(a, b)
 }
 
 var questionID = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)

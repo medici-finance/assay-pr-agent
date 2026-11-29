@@ -224,6 +224,29 @@ class LayaExamplesTests(unittest.TestCase):
         self.assertIn("version", err.getvalue())
         self.assertEqual(out.read_text(), "earlier export\n")
 
+    def test_out_may_not_be_the_ledger(self):
+        self.gone("Finding", CHANGE)
+        database = self.state / outcomes.NAME
+        before = database.read_bytes()
+        os.symlink(database, self.state / "link.jsonl")
+        os.link(database, self.state / "hard.jsonl")
+        for out in (database, self.state / "link.jsonl", self.state / "hard.jsonl",
+                    self.state / "." / outcomes.NAME, self.state / f"{outcomes.NAME}-journal"):
+            with redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(laya_examples.main(["--out", str(out)]), 1, out)
+            self.assertIn("ledger", err.getvalue())
+            self.assertEqual(database.read_bytes(), before)
+
+    def test_an_existing_stricter_mode_is_kept(self):
+        self.gone("Finding", CHANGE)
+        out = self.state / "examples.jsonl"
+        out.write_text("")
+        out.chmod(0o400)
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(laya_examples.main(["--out", str(out)]), 0)
+        self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o400)
+        self.assertEqual(len(out.read_text().splitlines()), 1)
+
     def test_main_writes_a_private_file_and_a_summary(self):
         self.review("a", [finding()])
         self.review("b", [finding()])

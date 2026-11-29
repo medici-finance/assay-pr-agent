@@ -529,3 +529,84 @@ func TestAFailedRunLeavesNoEarlierFile(t *testing.T) {
 		t.Error("the earlier file survived a failed run")
 	}
 }
+
+func TestRefusesAnOutputThatIsAnInput(t *testing.T) {
+	h := newHarness(t, 50)
+	link := filepath.Join(h.dir, "link.jsonl")
+	if err := os.Symlink(h.examples, link); err != nil {
+		t.Fatal(err)
+	}
+	hard := filepath.Join(h.dir, "hard.json")
+	if err := os.Link(h.questions, hard); err != nil {
+		t.Fatal(err)
+	}
+	for name, out := range map[string]string{
+		"examples": h.examples, "questions": h.questions, "symlink": link, "hard link": hard,
+		"unclean": filepath.Join(h.dir, ".", "examples.jsonl"),
+	} {
+		h.out = out
+		code, _, stderr := h.run(t)
+		if code != exitInvalid || !strings.Contains(stderr, "--out") {
+			t.Errorf("%s: exit %d: %s", name, code, stderr)
+		}
+		for _, in := range []string{h.examples, h.questions} {
+			if _, err := os.Stat(in); err != nil {
+				t.Fatalf("%s: input %s is gone: %v", name, in, err)
+			}
+		}
+	}
+	if n := h.fake.calls.Load(); n != 0 {
+		t.Errorf("%d requests before the refusal", n)
+	}
+}
+
+func TestAQuestionWithNoExamplesIsRefused(t *testing.T) {
+	h := newHarness(t, 300)
+	qs := `[` + strings.TrimSuffix(strings.TrimPrefix(questionsJSON, "["), "]") +
+		`, {"id": "severity", "type": "choice", "instructions": "How severe?", "options": ["low", "high"]}]`
+	_ = os.WriteFile(h.questions, []byte(qs), 0o600)
+	if code, stdout, _ := h.run(t, "--min-per-label", "10"); code != exitRefused || !strings.Contains(stdout, `severity: too few examples`) {
+		t.Fatalf("exit %d: %s", code, stdout)
+	}
+	if code, _, stderr := h.run(t, "--min-per-label", "10", "--allow-partial"); code != exitOK {
+		t.Fatalf("--allow-partial: exit %d: %s", code, stderr)
+	}
+}
+
+func TestRejectsNonFiniteThresholds(t *testing.T) {
+	h := newHarness(t, 10)
+	for _, args := range [][]string{
+		{"--min-nll-gain", "NaN"}, {"--min-nll-gain", "+Inf"}, {"--min-nll-gain", "-0.1"},
+		{"--holdout", "NaN"}, {"--holdout", "Inf"},
+	} {
+		if code, _, _ := h.run(t, args...); code != exitInvalid {
+			t.Errorf("%v: exit %d", args, code)
+		}
+	}
+}
+
+func TestTheFileCountsEachLabelSource(t *testing.T) {
+	h := newHarness(t, 400)
+	data, _ := os.ReadFile(h.examples)
+	var b strings.Builder
+	for i, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		var r record
+		_ = json.Unmarshal([]byte(line), &r)
+		if i%4 == 0 {
+			r.Evidence = "disposition:fixed"
+		} else if i%4 == 1 {
+			r.Evidence = "ledger:repeated-then-gone"
+		}
+		out, _ := json.Marshal(r)
+		b.Write(append(out, '\n'))
+	}
+	_ = os.WriteFile(h.examples, []byte(b.String()), 0o600)
+	if code, _, stderr := h.run(t, "--min-per-label", "10"); code != exitOK {
+		t.Fatal(stderr)
+	}
+	got := readOut(t, h.out).Questions["real"].Evidence
+	want := map[string]int{"disposition:fixed": 100, "ledger:repeated-then-gone": 100, "unspecified": 200}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("evidence %v, want %v", got, want)
+	}
+}

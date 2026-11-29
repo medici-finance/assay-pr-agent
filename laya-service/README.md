@@ -229,6 +229,11 @@ stops rather than check against an empty list.
 cursor-review-laya-examples --out examples.jsonl        # reads $REVIEW_STATE_DIR
 ```
 
+The examples hold finding text and change addresses from private repositories, so `--out` writes
+mode 0600 (or keeps an existing file's stricter mode), through a temporary file renamed into place.
+It refuses a path that is the ledger or one of its sidecar files, by any name, symbolic or hard
+link included. Standard output gets no such care: redirect it under `umask 077`, as below.
+
 ### The fit
 
 ```sh
@@ -253,9 +258,11 @@ the training and the held-out part, before and after: NLL, ECE (15 equal-width b
 score and accuracy.
 
 The job removes an earlier file at `--out` before it asks the service anything, so a file there
-is always the last run's result. It refuses (exit 2, nothing written) when, for any question:
+is always the last run's result; it refuses (exit 3) an `--out` that is the examples or the
+questions file, by any name. `--holdout` and `--min-nll-gain` must be finite. It refuses (exit 2,
+nothing written) when, for any question in the questions file:
 
-- an option has fewer than `--min-per-label` examples (default 25: few enough to start with, and
+- it has no examples, or an option has fewer than `--min-per-label` examples (default 25: few enough to start with, and
   at the 30% split still leaves several of each option held out), or
 - the split leaves an option with no example on one side (its examples repeat too few texts), or
 - the held-out NLL does not fall by at least `--min-nll-gain` (default 0: refuse when it rises).
@@ -265,8 +272,9 @@ is always the last run's result. It refuses (exit 2, nothing written) when, for 
 The file (`format: laya-service-calibration/v1`) holds a `version` (creation time and the start
 of the data hash), the creation time, the model name and revision the service reported, the
 SHA-256 of the examples and the questions files, the example count, the seed and split, and per
-question the type, labels, question digest, temperature, the example counts per option and every
-metric. Unknown fields are refused when it is read.
+question the type, labels, question digest, temperature, the example counts per option, the
+count of examples by label source (their `evidence`, `unspecified` when absent, so a fit on derived
+labels says so) and every metric. The report prints the same counts. Unknown fields are refused when it is read.
 
 ### Loading
 
@@ -282,7 +290,7 @@ In Kubernetes, `k8s/laya/calibration-job.yaml` is the job, suspended until there
 ```sh
 kubectl apply -n pr-agent -f k8s/laya/calibration-job.yaml
 # Put the examples on the job's volume, through a short-lived pod that mounts it.
-kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- cursor-review-laya-examples > examples.jsonl
+(umask 077; kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- cursor-review-laya-examples > examples.jsonl)
 kubectl -n pr-agent run laya-calibration-files --restart=Never --image=busybox:1.37 \
   --overrides='{"spec":{"securityContext":{"runAsNonRoot":true,"runAsUser":65532,"fsGroup":65532,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"files","image":"busybox:1.37","command":["sleep","3600"],"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}},"volumeMounts":[{"name":"data","mountPath":"/data"}]}],"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"laya-calibration"}}]}}'
 kubectl -n pr-agent exec -i laya-calibration-files -- sh -c 'cat > /data/examples.jsonl' < examples.jsonl

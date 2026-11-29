@@ -86,7 +86,11 @@ func toExamples(xs []*example) []calibration.Example {
 // the reasons the others were refused. It returns a nil calibration when none passes.
 func fit(examples []*example, questions map[string]calibration.QuestionSpec, o options, model calibration.Model,
 	dataHash, questionsHash string, now time.Time) (*calibration.File, []string) {
+	// Every configured question, examples or not: one with none is refused like one with too few.
 	byQuestion := map[string][]*example{}
+	for id := range questions {
+		byQuestion[id] = nil
+	}
 	for _, ex := range examples {
 		byQuestion[ex.Question] = append(byQuestion[ex.Question], ex)
 	}
@@ -111,12 +115,17 @@ func fit(examples []*example, questions map[string]calibration.QuestionSpec, o o
 	for _, id := range ids {
 		q, xs := questions[id], byQuestion[id]
 		labels := q.Labels()
-		perLabel := map[string]int{}
+		perLabel, evidence := map[string]int{}, map[string]int{}
 		for _, l := range labels {
 			perLabel[l] = 0
 		}
 		for _, ex := range xs {
 			perLabel[labels[ex.label]]++
+			source := ex.Evidence
+			if source == "" {
+				source = "unspecified"
+			}
+			evidence[source]++
 		}
 		var short []string
 		for _, l := range labels {
@@ -146,6 +155,7 @@ func fit(examples []*example, questions map[string]calibration.QuestionSpec, o o
 			Type: q.Type, Options: labels, SpecSHA256: q.Digest(), Temperature: t,
 			AtBound:  calibration.AtBound(t),
 			Examples: calibration.Split{Train: len(train), Holdout: len(holdout), PerLabel: perLabel},
+			Evidence: evidence,
 			Train:    calibration.Comparison{Before: calibration.Measure(tr, 1), After: calibration.Measure(tr, t)},
 			Holdout:  calibration.Comparison{Before: calibration.Measure(ho, 1), After: calibration.Measure(ho, t)},
 		}
@@ -199,6 +209,11 @@ func writeReport(w io.Writer, cal *calibration.File, problems []string) {
 				bound = " (at the end of the search range)"
 			}
 			fmt.Fprintf(w, "%s: T=%.3f%s, train %d, held out %d\n", id, q.Temperature, bound, q.Examples.Train, q.Examples.Holdout)
+			var sources []string
+			for _, s := range sortedKeys(q.Evidence) {
+				sources = append(sources, fmt.Sprintf("%s %d", s, q.Evidence[s]))
+			}
+			fmt.Fprintf(w, "  labels from: %s\n", strings.Join(sources, ", "))
 			for _, row := range []struct {
 				name string
 				m    calibration.Metrics
@@ -243,4 +258,13 @@ func writeFile(path string, cal *calibration.File) error {
 		return err
 	}
 	return os.Rename(tmp.Name(), path)
+}
+
+func sortedKeys(m map[string]int) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }

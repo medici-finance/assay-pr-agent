@@ -80,10 +80,13 @@ type QuestionCalibration struct {
 	SpecSHA256  string   `json:"spec_sha256"`
 	Temperature float64  `json:"temperature"`
 	// AtBound is set when the fit stopped at an end of [MinTemperature, MaxTemperature].
-	AtBound  bool       `json:"at_bound,omitempty"`
-	Examples Split      `json:"examples"`
-	Train    Comparison `json:"train"`
-	Holdout  Comparison `json:"holdout"`
+	AtBound  bool  `json:"at_bound,omitempty"`
+	Examples Split `json:"examples"`
+	// Evidence counts the examples by how their label was reached (the examples' "evidence",
+	// "unspecified" when they give none), so a fit on derived labels reads as one.
+	Evidence map[string]int `json:"evidence,omitempty"`
+	Train    Comparison     `json:"train"`
+	Holdout  Comparison     `json:"holdout"`
 }
 
 // File is a calibration: one temperature per question id, for one model revision.
