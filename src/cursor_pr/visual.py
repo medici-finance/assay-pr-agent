@@ -349,7 +349,7 @@ def parse_answer(raw, anchors):
         if not title or not why:
             raise ReviewError("Empty review finding")
         flags.append({"path": path, "line": start, "end_line": end, "severity": severity, "title": title, "why": why})
-    return {"visual": {"summary": summary.strip(), "changes": cards, "hotspots": flags}, "cursor_usage": usage}
+    return {"visual": {"summary": summary.strip(), "changes": cards, "hotspots": flags}, "model_usage": usage}
 
 
 KIND, BAR, PATH, FILE_BAR = 13, 24, 46, 16

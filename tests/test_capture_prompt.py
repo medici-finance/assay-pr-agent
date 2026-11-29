@@ -94,7 +94,7 @@ class CapturePromptTest(unittest.TestCase):
         self.assertEqual(self.written(result).parent.stat().st_mode & 0o777, 0o700)
         self.assertEqual(self.left(), [["anchors.json", "prompt.txt"]])
         self.assertIn("You are PR-Reviewer", prompt)
-        self.assertIn("## File: 'example.py'", prompt)
+        self.assertIn('## File: "example.py"', prompt)
         self.assertIn("sum(row['amount'] for row in rows)", prompt)
         anchors = json.loads(self.written(result, "anchors").read_text())
         self.assertEqual(anchors, {"example.py": [1, 2]})
