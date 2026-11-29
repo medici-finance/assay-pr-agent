@@ -254,7 +254,16 @@ zero when the probe fails. The helper refuses a
 runtime that uses `hostNetwork` or a Multus secondary network, which the
 probe cannot vouch for. A Service that selects a runtime's labels and sets
 `publishNotReadyAddresses: true` lists probe pods as endpoints while the
-probe runs, so clients may briefly reach a pod that serves nothing. The message names the runtime and quotes the last real
+probe runs, so clients may briefly reach a pod that serves nothing. If a
+running reviewer has a required pod anti-affinity rule against its own
+labels and there is no other eligible node, the scheduler keeps the probe
+pod Pending and the helper fails closed with that reason. Relax the rule or
+add a node before reconciling. Each check tries its targets one after
+another with a 3-second connect timeout, inside a 30-second limit per
+`kubectl exec`. On a CNI that drops packets, a cluster with more than about
+eight API backend addresses can exceed that limit, and the probe then fails
+closed. A workload that an autoscaler or a Rollout
+`workloadRef` targets is created only after the probe, even when it is new. The message names the runtime and quotes the last real
 observation. If the control pod could not reach the API server, check that
 no cluster-wide policy blocks it. A reachable API server usually means the CNI does not enforce
 NetworkPolicy, or that the cluster's Service range or the API server's

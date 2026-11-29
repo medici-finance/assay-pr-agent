@@ -163,6 +163,10 @@ def probe_pod(runtime, timeout, labels=None, run=None):
     if labels is None:
         fields += ["serviceAccountName", "affinity", "dnsPolicy", "dnsConfig"]
         labels = copy.deepcopy(template.get("metadata", {}).get("labels", {}))
+        # The runtime's pods also carry their controller's template-hash label, which a policy
+        # may select on. A value no ReplicaSet uses keeps the probe from being adopted.
+        hash_label = "rollouts-pod-template-hash" if runtime["kind"] == "Rollout" else "pod-template-hash"
+        labels.setdefault(hash_label, "isolation-probe")
         # An injected mesh sidecar would intercept the connection.
         if "sidecar.istio.io/inject" in labels:
             labels["sidecar.istio.io/inject"] = "false"
@@ -440,7 +444,9 @@ def reconcile(stream, timeout=PROBE_TIMEOUT):
     if not workloads:
         return
     for doc in workloads:
-        if (group(doc), doc["kind"]) in SCALABLE:
+        # An autoscaler that is still live could scale a recreated target up at once, so a
+        # target of one is created only with the workload batch, after the probe.
+        if (group(doc), doc["kind"]) in SCALABLE and doc["metadata"]["name"] not in scaled:
             create_absent(at_zero(doc), "--save-config")
     # Scaling a workload down, or pausing its KEDA scaler at zero, starts no pod, so it is applied
     # before the probe. A failed probe then still stops a worker the overlay is taking offline.

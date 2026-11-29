@@ -346,6 +346,16 @@ class ManualInstallTests(TestCase):
         shepherd = cluster["objects"]["Deployment", "pr-agent-shepherd"]
         self.assertNotIn("annotations", shepherd["spec"]["template"]["metadata"])
 
+    def test_a_missing_autoscaled_target_is_not_recreated_before_the_probe(self):
+        scaler = {"apiVersion": "keda.sh/v1alpha1", "kind": "ScaledObject",
+                  "metadata": {"name": "shepherd", "namespace": "pr-agent-isolated"},
+                  "spec": {"scaleTargetRef": {"name": "pr-agent-shepherd"}}}
+        cluster = self.cluster(reach={"pr-agent-reviewer": True})
+        with self.assertRaises(RuntimeError):
+            self.install(cluster, self.rendered_objects() + [scaler], clock=count(0, 1).__next__, timeout=20)
+        self.assertNotIn(("Deployment", "pr-agent-shepherd"), cluster["objects"])
+        self.assertIn(("Deployment", "pr-agent-reviewer"), cluster["objects"])
+
     def test_horizontal_pod_autoscalers_wait_for_the_probe(self):
         hpa = {"apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler",
                "metadata": {"name": "pr-agent-reviewer", "namespace": "pr-agent-isolated"},
@@ -504,7 +514,8 @@ class ManualInstallTests(TestCase):
         self.install(cluster, objects)
         pods = {pod["metadata"]["labels"]["app.kubernetes.io/name"]: pod for pod in cluster["pods"].values()}
         probe, control = pods["pr-agent-reviewer"], pods["pr-agent-isolation-control"]
-        self.assertEqual(probe["metadata"]["labels"], reviewer["metadata"]["labels"])
+        self.assertEqual(probe["metadata"]["labels"],
+                         {**reviewer["metadata"]["labels"], "pod-template-hash": "isolation-probe"})
         self.assertEqual(probe["spec"]["serviceAccountName"], reviewer["spec"]["serviceAccountName"])
         # The control pod is selected by the runtime policies' default deny and its own allow only.
         self.assertNotIn("serviceAccountName", control["spec"])
