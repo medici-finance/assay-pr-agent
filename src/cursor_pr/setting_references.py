@@ -260,6 +260,9 @@ def scan(root, head, files, *, base_root, base):
         if file.status not in (*MODIFIED, *RENAMED, "D", "removed", "deleted"):
             # A copy or type change may replace an old declaration this scan cannot compare.
             unknown += 1
+            if "setdefault" in (file.patch or ""):
+                unparsed += 1
+                discovery["unavailable_patches"] = discovery.get("unavailable_patches", 0) + 1
             continue
         old_path = file.previous if file.status in RENAMED else file.path
         if old_path:
@@ -344,6 +347,10 @@ def scan(root, head, files, *, base_root, base):
             group["ambiguous"] = "unavailable old Python sources may contain competing declarations"
         return dict(discovery, groups=groups)
 
+    if time.monotonic() >= deadline:
+        for group in groups:
+            group["ambiguous"] = "the time limit was reached before old-key reads were searched"
+        return dict(discovery, groups=groups, reason="time limit reached before the head tree was listed")
     listing = command_prefix(["git", "--no-replace-objects", "-C", str(root),
                               "ls-tree", "-r", "-z", "--full-tree", head],
                              1024 * 1024 + 1, timeout=max(0, deadline - time.monotonic()))

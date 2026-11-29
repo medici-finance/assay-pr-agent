@@ -326,6 +326,33 @@ class SettingReferenceTests(unittest.TestCase):
         self.assertIn({"path": "deep.py", "reason": "Python source could not be parsed"}, report["skipped_paths"])
         self.assertEqual(3, report["groups"][0]["reference_count"])
 
+    def test_declaration_change_in_an_uncompared_status_is_disclosed(self):
+        change = local_change(self.root, self.base, self.head)
+        copied = [replace(file, status="copied") for file in change.files]
+        report = setting_references.scan(self.root, self.head, copied, base_root=self.root, base=self.base)
+        self.assertEqual(([], 1), (report["groups"], report["unavailable_patches"]))
+        self.assertIn("Could not inspect 1 changed Python patches", "\n".join(setting_references.summary(report)))
+
+    def test_deadline_spent_on_old_sources_is_reported_before_the_tree_listing(self):
+        real, original = time.monotonic, setting_references.file_body
+        state = {"calls": 0}
+
+        def body(*args):
+            result = original(*args)
+            state["calls"] += 1
+            return result
+
+        clock = type("Clock", (), {"monotonic": staticmethod(
+            lambda: real() + (1000 if state["calls"] >= 2 else 0))})
+        with patch.object(setting_references, "time", clock), \
+                patch.object(setting_references, "file_body", side_effect=body), \
+                patch.object(setting_references, "command_prefix") as listing:
+            report = self.scan()
+        listing.assert_not_called()
+        self.assertIn("time limit", report["reason"])
+        self.assertIn("time limit", report["groups"][0]["ambiguous"])
+        self.assertNotIn("Located 0", "\n".join(setting_references.summary(report)))
+
     def test_dotted_os_import_binds_os_for_the_search(self):
         self.write("dotted.py", 'import os.path\nvalue = os.getenv("OLD_SETTING")\n')
         self.write("both.py", 'import os, os.path\nvalue = os.environ["OLD_SETTING"]\n')
