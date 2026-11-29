@@ -548,6 +548,49 @@ class RequesterAccessTests(unittest.TestCase):
         self.assertTrue(jobs.recorded(project.key, 3, 83))
         self.assertEqual(lookup.call_count, 1)
 
+    def test_persistently_unknown_checks_cannot_hold_back_a_new_request(self):
+        project = self.github
+        since = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        jobs = Jobs(self.state)
+        first = [self.review_note(project, 3, 41, 81)]
+        later = [*first, self.review_note(project, 3, 43, 83)]
+        with patch.object(discovery, "open_changes", return_value=([3], True)), \
+             patch.object(discovery, "comment_threads", side_effect=[({3: first}, True), ({3: later}, True),
+                                                                    ({3: later}, True)]), \
+             patch.object(discovery, "ROLE_LOOKUPS_PER_PROJECT", 1), \
+             patch.object(requester_access, "allowed",
+                          side_effect=lambda project, number, author: None if author == 41 else True) as lookup:
+            discovery.poll_project(project, jobs, since)
+            discovery.poll_project(project, jobs, since)
+            self.assertTrue(jobs.recorded(project.key, 3, 83))
+            discovery.poll_project(project, jobs, since)
+        # The retried request is still tried again once the new one is settled.
+        self.assertEqual([call.args[2] for call in lookup.call_args_list], [41, 43, 41])
+        self.assertFalse(jobs.recorded(project.key, 3, 81))
+
+    def test_a_token_refresh_does_not_use_up_the_permission_read_time(self):
+        repo = {"id": 17, "full_name": "acme/app"}
+        pr = {"state": "open", "html_url": self.github.change_url(3), "base": {"repo": repo}, "head": {"repo": repo}}
+        user = {"id": 42, "type": "User", "login": "writer"}
+        paths = {"/repos/acme/app/pulls/3": (200, pr), "/user/42": (200, user),
+                 "/repos/acme/app/collaborators/writer/permission": (200, {"permission": "write", "user": user})}
+        current = 100.0
+
+        def refresh(*args, deadline):
+            nonlocal current
+            self.assertEqual(deadline, current + requester_access.TOKEN_SECONDS)
+            current += requester_access.REQUEST_SECONDS + 1  # A mint that waited on another process's lock.
+            return "test-token"
+
+        original = httpx.AsyncClient
+        with patch.object(requester_access.httpx, "AsyncClient",
+                          side_effect=lambda **kwargs: original(transport=httpx.MockTransport(
+                              lambda request: httpx.Response(*paths[request.url.raw_path.decode()][:1],
+                                                             json=paths[request.url.raw_path.decode()][1])), **kwargs)), \
+             patch.object(requester_access, "reviewer_token", side_effect=refresh), \
+             patch.object(requester_access.time, "monotonic", side_effect=lambda: current):
+            self.assertIs(requester_access.allowed(self.github, 3, 42), True)
+
     def test_allowlist_intake_keeps_the_author_for_a_later_switch_to_forge_write(self):
         allowlist = project_from(dict(provider="github", url=self.github.url, checkout=str(self.state),
                                       requester_ids=[42]))
@@ -637,7 +680,7 @@ class RequesterAccessTests(unittest.TestCase):
         self.assertEqual([call.args[2] for call in lookup.call_args_list], [41, 42])
         self.assertTrue(jobs.recorded(project.key, 3, 82))
         self.assertFalse(jobs.recorded(project.key, 3, 81))
-        self.assertEqual(jobs.role_pending[project.key], ((3, 41, 81),))
+        self.assertEqual(jobs.role_pending[project.key], ((), ((3, 41, 81),)))
 
     def test_unresolved_permission_reads_do_not_starve_other_authors(self):
         project = self.github

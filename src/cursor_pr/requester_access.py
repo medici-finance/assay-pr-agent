@@ -20,6 +20,8 @@ MAX_METADATA_BYTES = 512 * 1024
 # accommodate 12-byte JSON escape pairs per character and leave room for MR metadata.
 MAX_GITLAB_MR_BYTES = 16 * 1024 * 1024
 REQUEST_SECONDS = 5
+# A token refresh or a credential lock held by another process gets its own time, not the reads'.
+TOKEN_SECONDS = 15
 
 
 def unique_fields(pairs):
@@ -154,22 +156,24 @@ async def gitlab_comment_author(client, project, number, comment):
 
 def forge_call(project, github, gitlab, *args):
     """Run one bounded read on the target forge: its value, False when it cannot apply, None when unreliable."""
-    deadline = time.monotonic() + REQUEST_SECONDS
     try:
+        token_deadline = time.monotonic() + TOKEN_SECONDS
         if project.provider == "github":
             if project.url != "https://github.com/" + project.slug:
                 return False
             base, check = "https://api.github.com", github
             headers = {"Authorization": "Bearer " + reviewer_token("github", project.slug, project.checkout,
-                                                                   deadline=deadline),
+                                                                   deadline=token_deadline),
                        "Accept": "application/vnd.github+json"}
             options = {}
         else:
             base = project.url.removesuffix("/" + project.slug) + "/api/v4"
             if base != os.getenv("GITLAB_API_BASE", "").rstrip("/"):
                 return False
-            headers = {"PRIVATE-TOKEN": reviewer_token("gitlab", project.slug, project.checkout, deadline=deadline)}
+            headers = {"PRIVATE-TOKEN": reviewer_token("gitlab", project.slug, project.checkout,
+                                                       deadline=token_deadline)}
             options, check = client_options(), gitlab
+        deadline = time.monotonic() + REQUEST_SECONDS
         result = asyncio.run(permission(base, headers, options, deadline, check, project, *args))
         return result if time.monotonic() < deadline else None
     except (httpx.HTTPError, ReviewError, OSError, subprocess.SubprocessError, ValueError,

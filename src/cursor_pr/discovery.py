@@ -283,19 +283,24 @@ def record_review(project, jobs, number, note, acknowledge, *, bounded=False):
 
 
 def record_writer_reviews(project, jobs, candidates, acknowledge):
-    # Keep earlier untried notes at the front even when new changes are listed first.
-    # Retried notes go to the end. Each poll looks up at most ROLE_LOOKUPS_PER_PROJECT identities
-    # and reads at most NOTE_READS_PER_PROJECT GitLab notes; the rest wait in order for the next poll.
-    pending = dict.fromkeys(key for key in jobs.role_pending.get(project.key, ()) if key in candidates)
-    pending.update(dict.fromkeys(candidates))
-    checked, retry, lookups, reads = {}, [], 0, 0
-    for key in list(pending):
+    # Notes not reached yet keep the front, new notes come next, and notes whose check or read was
+    # unavailable go last, so neither new requests nor retries can hold back the others for good.
+    # Each poll looks up at most ROLE_LOOKUPS_PER_PROJECT identities and reads at most
+    # NOTE_READS_PER_PROJECT GitLab notes; the rest wait in this order for the next poll.
+    waiting, retried = jobs.role_pending.get(project.key, ((), ()))
+    known = {*waiting, *retried}
+    order = [key for key in waiting if key in candidates] + [key for key in candidates if key not in known]
+    order += [key for key in retried if key in candidates]
+    retried = set(retried)
+    checked, skipped, retry, lookups, reads = {}, [], [], 0, 0
+    for key in order:
         number, author, comment = key
         identity = number, author
         if identity not in checked:
             if jobs.role_cached(project.key, number, author):
                 checked[identity] = True
             elif lookups >= ROLE_LOOKUPS_PER_PROJECT:
+                (retry if key in retried else skipped).append(key)
                 continue
             else:
                 lookups += 1
@@ -304,16 +309,15 @@ def record_writer_reviews(project, jobs, candidates, acknowledge):
         decision = checked[identity]
         if decision is True and project.provider == "gitlab":
             if reads >= NOTE_READS_PER_PROJECT:
+                (retry if key in retried else skipped).append(key)
                 continue
             reads += 1
-        pending.pop(key)
         if decision is False:
             jobs.enqueue(project.key, number, comment, "ignored")
         elif decision is not True or record_review(
                 project, jobs, number, candidates[key], acknowledge, bounded=True) is None:
             retry.append(key)
-    pending.update(dict.fromkeys(retry))
-    jobs.role_pending[project.key] = tuple(pending)
+    jobs.role_pending[project.key] = tuple(skipped), tuple(retry)
 
 
 def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, review_numbers=(), seen=None):
