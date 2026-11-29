@@ -220,6 +220,16 @@ class SummaryScannerTests(unittest.TestCase):
         self.assertIn("OSV-FIXTURE-9 fixturelib 1.0.0", crowded)
         self.assertNotIn("word", crowded)
 
+    def test_a_refused_name_across_the_clipping_limit_is_checked_before_the_clip(self):
+        text = "a" * 290 + " project-nightjar was affected"
+        report = {"results": [{"source": {"path": str(self.root / LOCK)}, "packages": [{
+            "package": {"name": "fixturelib", "version": "1.0.0"},
+            "vulnerabilities": [{"id": "OSV-FIXTURE-8", "summary": text}]}]}]}
+        with patch.dict(os.environ, {"REVIEW_WITHHELD_IDENTIFIERS": "project-nightjar"}):
+            rows = [row for rows in scanners.native_report("osv-scanner", report).values() for row in rows]
+        self.assertEqual(len(rows), 1)
+        self.assertNotIn("advisory_summary", rows[0])
+
     def test_a_description_naming_a_withheld_identifier_or_private_repository_is_left_out(self):
         def row(text):
             advisory = [{"line": None, "rule": "OSV-FIXTURE-7", "message": "fixturelib 1.0.0", "advisory_summary": text}]

@@ -119,7 +119,11 @@ def native_report(tool, value):
                     for field in ("summary", "details"):
                         value = vuln.get(field)
                         if isinstance(value, str) and (text := " ".join(value.split(maxsplit=ADVISORY_SUMMARY_LIMIT))):
-                            if len(text) > ADVISORY_SUMMARY_LIMIT:
+                            # Checked whole, before clipping: a refused name cut at the limit would no
+                            # longer match, and its prefix would be published.
+                            if withheld(text):
+                                text = ""
+                            elif len(text) > ADVISORY_SUMMARY_LIMIT:
                                 text = text[:ADVISORY_SUMMARY_LIMIT - 1].rstrip() + "…"
                             break
                     add(path, vuln["id"], f"{package['name']} {package['version']}", advisory_summary=text)
