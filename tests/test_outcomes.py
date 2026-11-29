@@ -1,3 +1,4 @@
+import json
 import os
 import sqlite3
 import tempfile
@@ -30,7 +31,8 @@ class OutcomeTests(unittest.TestCase):
         self.addCleanup(environment.stop)
 
     def record(self, head, findings, shown, address=CHANGE_URL, changed_paths=None):
-        return outcomes.record(self.tmp, address, head, findings, shown, changed_paths)
+        _, plan = outcomes.prepare(self.tmp, address, head, findings, shown, changed_paths)
+        return outcomes.commit(self.tmp, plan)
 
     def review(self, head, lines, answer, *flags, fail_post=False, repo=None, patch_text=None):
         posts = []
@@ -62,7 +64,7 @@ class OutcomeTests(unittest.TestCase):
                                finding("c.py", 1, "Skipped")],
                     anchors({"a.py": ["x = 1", "y = 2"], "b.py": ["z = 3"], "c.py": ["q = 4"]}))
         # "Other" is raised again; "Possible Bug" is not and its line changed; b.py is unchanged; c.py is out of scope.
-        later = self.record("b" * 40, [finding("a.py", 2, "Other")], anchors({"a.py": ["x = 1", "y = (2)"], "b.py": ["z = 3"]}))
+        later = self.record("b" * 40, [finding("a.py", 1, "Other")], anchors({"a.py": ["x = 1", "y = (2)"], "b.py": ["z = 3"]}))
         self.assertEqual(later, {"fixed": 1, "unaddressed": 1, "gone": 0, "repeated": 1, "open": 2, "accept_rate": 50})
 
     def test_the_same_head_and_another_change_resolve_nothing(self):
@@ -97,7 +99,7 @@ class OutcomeTests(unittest.TestCase):
         later, body = self.review("b" * 40, [], [], "--post")
         self.assertEqual((later["state"], later["outcomes"]["fixed"], later["outcomes"]["gone"]), ("empty", 0, 1))
         self.assertIsNone(later["outcomes"]["accept_rate"])
-        self.assertIn("0 fixed and 0 left unchanged at a later review (accept rate not available); "
+        self.assertIn("0 fixed and 0 left unchanged at a later review (accept rate not available). "
                       "1 gone from the change with no sign of a fix", body)
 
     def test_a_hunk_that_left_the_diff_is_gone_not_fixed(self):
@@ -163,6 +165,50 @@ class OutcomeTests(unittest.TestCase):
         later = self.record("b" * 40, [], anchors({"a.py": ["before()", 'x = "a b"']}))
         self.assertEqual((later["fixed"], later["unaddressed"]), (1, 0))
 
+    def test_indenting_the_cited_code_is_a_change(self):
+        self.record("a" * 40, [finding("a.py", 2)], anchors({"a.py": ["if allowed:", "suspect()"]}))
+        later = self.record("b" * 40, [], anchors({"a.py": ["if allowed:", "    suspect()"]}))
+        self.assertEqual((later["fixed"], later["unaddressed"]), (1, 0))
+
+    def test_cited_lines_cannot_match_across_unshown_lines(self):
+        self.record("a" * 40, [finding("a.py", 1, end=2)], {"a.py": {1: "first()", 2: "last()"}})
+        later = self.record("b" * 40, [], {"a.py": {4: "first()", 90: "last()"}})
+        self.assertEqual((later["gone"], later["unaddressed"]), (1, 0))
+
+    def test_same_message_at_an_unrelated_location_does_not_resolve_as_repeated(self):
+        self.record("a" * 40, [finding("a.py", 2)], {"a.py": {1: "first()", 2: "old_call()"}})
+        later = self.record("b" * 40, [finding("a.py", 30)], {"a.py": {
+            1: "first()", 2: "fixed_call()", 29: "second()", 30: "new_call()",
+        }})
+        self.assertEqual((later["fixed"], later["repeated"], later["open"]), (1, 0, 1))
+
+    def test_prepared_retry_does_not_overwrite_a_newer_outcome(self):
+        previous = anchors({"a.py": ["before()", "suspect()"]})
+        fixed = anchors({"a.py": ["before()", "fixed()"]})
+        self.record("a" * 40, [finding("a.py", 2)], previous)
+        _, plan = outcomes.prepare(self.tmp, CHANGE_URL, "b" * 40, [], previous)
+        self.assertEqual(self.record("c" * 40, [], fixed)["fixed"], 1)
+        retry = outcomes.commit(self.tmp, json.loads(json.dumps(plan)))
+        self.assertEqual((retry["fixed"], retry["unaddressed"]), (1, 0))
+
+    def test_prepared_publication_commits_outcomes_on_retry(self):
+        head = "a" * 40
+        tracked, plan = outcomes.prepare(
+            self.tmp, CHANGE_URL, head, [finding("a.py", 1)], anchors({"a.py": ["suspect()"]}),
+        )
+        prepared = json.dumps({"provider": "cursor", "state": "reviewed", "head": head, "cursor_invocations": 1,
+                               "cursor_usage": None, "outcomes": tracked, "_outcome_plan": plan})
+        args = cli.parser().parse_args(["--change", "org/repo#7", "--post"])
+        with patch.object(cli, "execute", side_effect=lambda args: (json.loads(prepared), 0)), \
+             patch.object(cli.receipt, "build", return_value={}), \
+             patch.object(cli, "publish", side_effect=[source.ReviewError("Head moved"), None]):
+            failed, _ = cli.run_request(args)
+            self.assertNotIn("outcomes", failed)
+            self.assertFalse((self.tmp / outcomes.NAME).exists())
+            posted, _ = cli.run_request(args)
+        self.assertEqual(posted["outcomes"]["open"], 1)
+        self.assertNotIn("_outcome_plan", posted)
+
     def test_blank_cited_lines_do_not_count_as_a_change(self):
         self.record("a" * 40, [finding("a.py", 1, end=2)], anchors({"a.py": ["", "y = 2"]}))
         later = self.record("b" * 40, [], anchors({"a.py": ["y = 2"]}))
@@ -174,7 +220,7 @@ class OutcomeTests(unittest.TestCase):
         second, body = self.review("b" * 40, ["x = 1", "y = (2)"], [], "--post")
         self.assertEqual((second["state"], second["outcomes"]["accept_rate"]), ("reviewed", 100))
         self.assertIn("Tracked findings for this change: 1 fixed and 0 left unchanged at a later review "
-                      "(accept rate 100%); 0 gone from the change with no sign of a fix; 0 raised again; "
+                      "(accept rate 100%). 0 gone from the change with no sign of a fix. 0 raised again. "
                       "0 awaiting a later review.", body)
         # A different patch, so the model is asked again rather than the cached answer reused.
         third, body = self.review("c" * 40, ["x = 1", "y = (2)", "z = 3"], [finding("app.py", 3, "New")], "--post")
@@ -189,7 +235,7 @@ class OutcomeTests(unittest.TestCase):
         report, _ = self.review("c" * 40, ["x = 2"], [finding("app.py", 1)])
         self.assertNotIn("outcomes", report)
         self.assertFalse((self.tmp / outcomes.NAME).exists())
-        with patch.object(outcomes, "record", side_effect=OSError("read-only")):
+        with patch.object(outcomes, "prepare", side_effect=OSError("read-only")):
             report, _ = self.review("b" * 40, ["x = 1"], [finding("app.py", 1)], "--post")
         self.assertEqual((report["state"], "outcomes" in report), ("reviewed", False))
 
@@ -200,7 +246,7 @@ class OutcomeTests(unittest.TestCase):
         self.review("b" * 40, ["x = 1"], [finding("app.py", 1)], "--post")
         failed, _ = self.review("c" * 40, ["x = 2"], [], "--post", fail_post=True)
         self.assertNotIn("outcomes", failed)
-        observed = outcomes.record(self.tmp, CHANGE_URL, "b" * 40, [], {}, persist=False)
+        observed, _ = outcomes.prepare(self.tmp, CHANGE_URL, "b" * 40, [], {})
         self.assertEqual((observed["open"], observed["fixed"]), (1, 0))
 
 

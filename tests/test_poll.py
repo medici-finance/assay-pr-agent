@@ -1,5 +1,7 @@
+from contextlib import closing
 import json
 import os
+import sqlite3
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -39,15 +41,17 @@ class PollTests(unittest.TestCase):
                 self.assertFalse(is_request(self.gh, 3, self.note | change, self.since))
         self.assertFalse(is_request(self.gh, 3, self.note, datetime(2027, 1, 1, tzinfo=timezone.utc)))
 
-    def test_queued_survives_restart_and_started_is_never_reissued(self):
+    def test_queued_and_interrupted_reviews_survive_a_restart(self):
         jobs = Jobs(self.state)
         since = jobs.activated(self.gh.key)
         jobs.enqueue(self.gh.key, 1, 10)
         jobs.enqueue(self.gh.key, 2, 11)
-        self.assertEqual(jobs.next(), (self.gh.key, 1, 10))
-        restarted = Jobs(self.state)
+        self.assertEqual(jobs.next(), (self.gh.key, 1, 10))  # The poller stops before this review finishes.
+        with self.assertLogs("cursor_pr.poll", level="WARNING"):
+            restarted = Jobs(self.state)
         self.assertEqual(restarted.activated(self.gh.key), since)
         restarted.enqueue(self.gh.key, 1, 10)
+        self.assertEqual(restarted.next(), (self.gh.key, 1, 10))
         self.assertEqual(restarted.next(), (self.gh.key, 2, 11))
         self.assertIsNone(restarted.next())
 
@@ -129,16 +133,41 @@ class PollTests(unittest.TestCase):
     def test_worker_passes_configured_ci_producer_to_review(self):
         from dataclasses import replace
         for project, producer in ((self.gh, "go.yml"), (self.gl, "go-lint")):
-            with patch("cursor_pr.poll.subprocess.run") as run:
-                run.return_value.stdout = b'{"state":"reviewed","publication":"posted-or-already-present"}'
+            with patch("cursor_pr.poll.supervised") as run:
+                run.return_value = b'{"state":"reviewed","publication":"posted-or-already-present"}'
                 self.assertEqual(run_review(replace(project, go_analysis=producer), 3, self.state), "reviewed")
                 argv = run.call_args.args[0]
                 self.assertEqual(argv[argv.index("--go-analysis-producer")+1], producer)
                 self.assertEqual(argv[argv.index("--expected-change-url")+1], project.change_url(3))
 
+    def test_diagnostics_use_the_same_request_checks_and_keep_the_tier(self):
+        job = Jobs(self.state)
+        notes = [self.note | {"body": "/review-dropped mid"},
+                 self.note | {"body": "/review-dropped", "authorId": 8},
+                 self.note | {"body": "/review-dropped max", "authorType": "Bot"}]
+        for project in (self.gh, self.gl):
+            with self.subTest(project=project.provider), \
+                 patch("cursor_pr.discovery.open_changes", return_value=([3], True)), \
+                 patch("cursor_pr.discovery.comment_threads", return_value=({3: notes}, True)), \
+                 patch("cursor_pr.discovery.public_gitlab_request", return_value=project == self.gh), \
+                 patch("cursor_pr.poll.supervised") as run, \
+                 patch.dict(os.environ, {"REVIEW_MAX_INPUT_TOKENS": "4000", "REVIEW_MAX_FINDINGS_MID": "3"}):
+                run.return_value = b'{"state":"findings-dropped","publication":"posted-or-already-present"}'
+                cycle({project.key: project}, self.state, job, {project.key: self.since})
+                if project == self.gl:
+                    run.assert_not_called()
+                    continue
+                run.assert_called_once()
+                argv = run.call_args.args[0]
+                self.assertIn("--explain-dropped", argv)
+                self.assertEqual(argv[argv.index("--tier") + 1], "mid")
+                self.assertEqual(argv[argv.index("--max-input-tokens") + 1], "4000")
+                self.assertEqual(argv[argv.index("--max-findings") + 1], "3")
+                self.assertEqual(job.tier((project.key, 3, 81)), "dropped-mid")
+
     def test_publication_failure_reason_is_logged(self):
-        with patch("cursor_pr.poll.subprocess.run") as run:
-            run.return_value.stdout = json.dumps({
+        with patch("cursor_pr.poll.supervised") as run:
+            run.return_value = json.dumps({
                 "state": "reviewed", "publication": "failed",
                 "publication_error": "pr-agent-forge comment exited 1: publication scope changed"}).encode()
             with self.assertLogs("cursor_pr.poll", level="WARNING") as logs:
@@ -217,12 +246,27 @@ print(json.dumps(dict(type='result',subtype='success',is_error=False,
                     with patch.dict(os.environ, {"REVIEW_QUALGEN_INTERVAL_SECONDS": "0"}):
                         self.assertEqual(run_review(project,3,self.state),"reviewed")
                     # Advisories are part of the prompt, so enabling Qualgen changes the cache key: one more call.
-                    self.assertEqual(run_review(project,3,self.state),"reviewed")
+                    # Started from the queue this time: the real child keeps its request's row.
+                    jobs = Jobs(self.state)
+                    jobs.enqueue(project.key, 3, 81)
+                    self.assertEqual(jobs.next(), (project.key, 3, 81))
+                    self.assertEqual(run_review(project,3,self.state,comment=81),"reviewed")
+                    with closing(sqlite3.connect(jobs.path)) as db:
+                        self.assertEqual(db.execute("SELECT status, attempts, head FROM requests WHERE project=?",
+                                                    (project.key,)).fetchall(), [("reviewed", 1, "a"*40)])
+                    jobs.set_tier(project.key, 3, 82, "dropped-regular")
+                    jobs.enqueue(project.key, 3, 82)
+                    request = jobs.next()
+                    self.assertEqual(request, (project.key, 3, 82))
+                    self.assertEqual(run_review(project, 3, self.state, jobs.tier(request), comment=82), "reviewed")
                     with patch.dict(os.environ,{"REVIEW_MAX_INPUT_TOKENS":"1"}):
                         self.assertEqual(run_review(project,3,self.state),"over-budget")
             with patch.dict(os.environ,{"FIXTURE_CHANGE":self.gl.change_url(3),"FIXTURE_SLUG":self.gh.slug}):
                 self.assertEqual(run_review(self.gh,3,self.state),"failed")
-        self.assertEqual(posts.read_text().count("historically coupled to partner.py"), 4)
-        self.assertEqual(calls.read_text().splitlines(),["called"] * 4)
+        self.assertEqual(posts.read_text().count("historically coupled to partner.py"), 6)
+        self.assertEqual(calls.read_text().splitlines(),["called"] * 6)
+        self.assertEqual(posts.read_text().count("Rejection details for request 82."), 2)
+        self.assertEqual(posts.read_text().count("No findings failed the citation or quote checks in this rerun."), 2)
         self.assertEqual(posts.read_text().count("Skipped Cursor"),2)
-        self.assertEqual(posts.read_text().count("[PR-Agent](https://github.com/the-pr-agent/pr-agent)"),6)
+        self.assertEqual(posts.read_text().count("Review by [Assay PR Agent](https://pr-agent.assay.guide/)."), 8)
+        self.assertNotIn("the-pr-agent", posts.read_text())
