@@ -475,7 +475,7 @@ class TierTests(unittest.TestCase):
                 attempts.append(args)
                 if len(attempts) == 1:
                     engine.started += 1
-                    raise engine.CursorFailure("provider timed out", interrupted=True)
+                    raise engine.ModelFailure("provider timed out", interrupted=True)
                 if isinstance(second, Exception):
                     raise second
                 return second
@@ -559,15 +559,15 @@ class TierTests(unittest.TestCase):
                 self.assertFalse((state / "monthly-review-budget.sqlite3").exists())
                 refused, code = check()
                 self.assertEqual((code, refused["passes"][0]["state"]), (2, "monthly-budget-skipped"))
-                self.assertEqual(refused["cursor_invocations"], 0)
+                self.assertEqual(refused["model_invocations"], 0)
             with patch.dict(os.environ, {"REVIEW_MONTHLY_INPUT_TOKENS": str(estimate["estimated_input_tokens"])}):
                 allowed, code = check()
-                self.assertEqual((code, allowed["cursor_invocations"]), (0, 1))
+                self.assertEqual((code, allowed["model_invocations"]), (0, 1))
                 cached, code = check()
-                self.assertEqual((code, cached["cache_hit"], cached["cursor_invocations"]), (0, True, 0))
+                self.assertEqual((code, cached["cache_hit"], cached["model_invocations"]), (0, True, 0))
                 with patch.dict(os.environ, {"REVIEW_MONTHLY_INPUT_TOKENS": ""}):
                     cached, code = check()
-                    self.assertEqual((code, cached["cache_hit"], cached["cursor_invocations"]), (0, True, 0))
+                    self.assertEqual((code, cached["cache_hit"], cached["model_invocations"]), (0, True, 0))
                 self.write("src/app.py", "def compute(value):\n    return value + 1\n")
                 self.commit("Moved")
                 get_change.return_value = source.local_change(self.root, "main", "HEAD")
