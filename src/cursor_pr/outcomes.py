@@ -3,15 +3,11 @@ import hashlib
 import json
 from collections import Counter, defaultdict
 from contextlib import closing, contextmanager
-import fcntl
 import os
 import sqlite3
 import stat
-import time
 
 NAME = "outcomes.sqlite3"
-# A stalled holder of a change's lock must not hold up another publication for it.
-LOCK_WAIT_SECONDS = 10
 
 
 def scope(address):
@@ -90,7 +86,7 @@ def ledger(state, *, persist):
             os.fchmod(fd, 0o600)
         finally:
             os.close(fd)
-    # A preview for the first post does not create a database file.
+    # A read without persist does not create a database file.
     with closing(sqlite3.connect(database if persist or database.exists() else ":memory:")) as db:
         db.execute("BEGIN IMMEDIATE")
         version = db.execute("PRAGMA user_version").fetchone()[0]
@@ -127,12 +123,6 @@ def publication_plan(address, head, findings, anchors, complete_paths):
     return dict(project=project, number=number, head=head, rows=rows)
 
 
-def prepare(state, address, head, findings, anchors, complete_paths):
-    """Prepare a plan and preview its counts without writing to the ledger."""
-    plan = publication_plan(address, head, findings, anchors, complete_paths)
-    return preview(state, plan), plan
-
-
 def apply(db, plan):
     if isinstance(plan, (tuple, list)):
         # Preserve sightings from an older queued comment and discard its inferred outcomes.
@@ -148,12 +138,13 @@ def apply(db, plan):
                          (project, number, head)).fetchall()
     # One identity is one sighting, even if the review repeated a finding.
     new = list({tuple(row[:4]): row for row in rows if tuple(row[:4]) not in recorded}.values())
-    # Same-head evidence is used only at the latest recorded head. Stronger evidence at an
-    # older head would compete with newer sightings or close one of them.
-    latest = db.execute("SELECT head FROM findings WHERE project=? AND number=? ORDER BY rowid DESC LIMIT 1",
-                        (project, number)).fetchone() == (head,)
+    # Linking runs only forward: at a new head or at the head first recorded last. A review of an
+    # earlier head, as after a force-reset, records its sightings but never links or upgrades.
+    latest = db.execute("""SELECT head FROM findings WHERE project=? AND number=?
+                        GROUP BY head ORDER BY MIN(rowid) DESC LIMIT 1""", (project, number)).fetchone()
+    forward = not recorded or latest == (head,)
 
-    for path, start, end, key, raw in rows if latest else ():
+    for path, start, end, key, raw in rows if forward else ():
         identity = (path, start, end, key)
         if identity not in recorded:
             continue
@@ -187,7 +178,7 @@ def apply(db, plan):
             rechecked[identity] = stored[0]
     added.update(rechecked)
     # Recompute from the ledger on a queued retry. The stored plan contains the original sightings.
-    links = matches(earlier, new + [(*identity, raw) for identity, raw in rechecked.items()])
+    links = matches(earlier, new + [(*identity, raw) for identity, raw in rechecked.items()]) if forward else []
 
     for previous, target in links:
         if target not in added:
@@ -210,35 +201,6 @@ def apply(db, plan):
     return counts
 
 
-def preview(state, plan):
-    with ledger(state, persist=False) as db:
-        return apply(db, plan)
-
-
 def commit(state, plan):
     with ledger(state, persist=True) as db:
         return apply(db, plan)
-
-
-@contextmanager
-def publication_lock(state, address):
-    """Serialize outcome previews with publication for a single forge change."""
-    locks = state / "outcome-locks"
-    locks.mkdir(mode=0o700, exist_ok=True)
-    key = hashlib.sha256(address.encode()).hexdigest()
-    lock = os.open(locks / key, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-    try:
-        if not stat.S_ISREG(os.fstat(lock).st_mode):
-            raise OSError("The finding ledger lock must be a regular file")
-        deadline = time.monotonic() + LOCK_WAIT_SECONDS
-        while True:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("The finding ledger is busy for this change") from None
-                time.sleep(0.05)
-        yield
-    finally:
-        os.close(lock)

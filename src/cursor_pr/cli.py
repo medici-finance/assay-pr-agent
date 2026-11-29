@@ -1300,26 +1300,13 @@ def run_request(args):
     report.pop("outcomes", None)
     if not os.getenv("REVIEW_STATE_DIR"):
         report.pop("_outcome_plan", None)
-    with ExitStack() as resources:
-        if args.post and (args.outcome_evidence or "_outcome_plan" in report):
-            locked = False
-            try:
-                state = state_dir()
-                if not state.is_dir():
-                    raise FileNotFoundError("The review state directory does not exist")
-                if args.outcome_evidence:
-                    report["_outcome_plan"] = outcomes.publication_plan(*args.outcome_evidence)
-                resources.enter_context(outcomes.publication_lock(state, report["source"]))
-                locked = True
-                # Check the ledger under the lock. The preview's counts are not recorded yet.
-                outcomes.preview(state, report["_outcome_plan"])
-            except Exception as err:  # Tracking is optional; no ledger failure may block publication.
-                if not locked and not isinstance(err, TimeoutError):
-                    # A busy lock skips only the preview. Other failures mean the state is unusable.
-                    report.pop("_outcome_plan", None)
-                # A captured sighting can still be committed if SQLite recovers after the preview.
-                print(f"cursor-review: finding ledger preview failed: {type(err).__name__}", file=sys.stderr)
-        return finish_request(args, report, code)
+    elif args.post and args.outcome_evidence:
+        try:
+            # The plan reads no ledger. The ledger is touched only after the post.
+            report["_outcome_plan"] = outcomes.publication_plan(*args.outcome_evidence)
+        except Exception as err:  # Tracking is optional; no ledger failure may block publication.
+            print(f"cursor-review: finding ledger plan failed: {type(err).__name__}", file=sys.stderr)
+    return finish_request(args, report, code)
 
 
 def finish_request(args, report, code):
@@ -1348,14 +1335,12 @@ def finish_request(args, report, code):
             publish(args.change, report["head"], report, project=getattr(args, "forge_project", None),
                     state=getattr(args, "forge_state", None))
         except (ReviewError, OSError, ValueError, subprocess.TimeoutExpired) as err:
-            report.pop("outcomes", None)
             return dict(report, publication="failed", publication_error=str(err) or type(err).__name__), 2
         report["publication"] = "posted-or-already-present"
         if outcome_plan is not None:
             try:
                 report["outcomes"] = outcomes.commit(state_dir(), outcome_plan)
             except Exception as err:  # The comment is already posted.
-                report.pop("outcomes", None)
                 print(f"cursor-review: finding ledger update failed: {type(err).__name__}", file=sys.stderr)
     # The check says how a review for defects ended, and a visual review is none: posted under the
     # same name it would replace that review's findings, or pass for one that never ran.

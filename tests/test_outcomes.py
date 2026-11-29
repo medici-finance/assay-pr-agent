@@ -1,4 +1,3 @@
-import hashlib
 import json
 import os
 import sqlite3
@@ -32,8 +31,25 @@ class OutcomeTests(unittest.TestCase):
         self.addCleanup(environment.stop)
 
     def record(self, head, findings, shown, address=CHANGE_URL, complete=None):
-        _, plan = outcomes.prepare(self.tmp, address, head, findings, shown, set(shown) if complete is None else complete)
+        plan = outcomes.publication_plan(address, head, findings, shown, set(shown) if complete is None else complete)
         return outcomes.commit(self.tmp, plan)
+
+    def post_args(self):
+        """Patch a one-finding review at a new head and return --post arguments for it."""
+        head = "d" * 40
+        lines = ["before()", "suspect()", "after()"]
+        patch_text = "@@ -0,0 +1,3 @@\n" + "".join("+" + line + "\n" for line in lines)
+        files = [source.File("app.py", patch_text, "added")]
+        for target in (patch.object(cli, "forge_change", return_value=source.Change(head, files, CHANGE_URL)),
+                       patch.object(cli, "scan_files", return_value=[]),
+                       patch.object(engine, "invoke", return_value={"findings": [finding("app.py", 2)], "dropped": [],
+                                                                     "cursor_usage": None}),
+                       patch.object(cli.drift, "forge", return_value={"state": "could-not-check", "behind": None,
+                                                                       "both": [], "references": []})):
+            target.start()
+            self.addCleanup(target.stop)
+        return cli.parser().parse_args(["--change", "org/repo#7", "--repo", str(self.tmp), "--cache-dir",
+                                        str(self.tmp / "cache"), "--max-input-tokens", "6000", "--post"])
 
     def review(self, head, lines, answer, *flags, fail_post=False, repo=None, patch_text=None, status="added"):
         posts = []
@@ -108,7 +124,7 @@ class OutcomeTests(unittest.TestCase):
         self.assertEqual(self.record("a", [finding("a.py", 2, end=3)], shown), {"open": 2, "repeated": 0})
         self.assertEqual(self.record("b", [finding("a.py", 2, end=3)], shown), {"open": 2, "repeated": 1})
 
-    def test_preview_and_commit_refuse_a_symlinked_database(self):
+    def test_the_ledger_refuses_a_symlinked_database(self):
         original = self.tmp / "original.db"
         original.touch()
         (self.tmp / outcomes.NAME).symlink_to(original)
@@ -118,20 +134,12 @@ class OutcomeTests(unittest.TestCase):
                     self.fail("Opened the target of a symlink")
         self.assertEqual(original.stat().st_size, 0)
 
-    def test_preview_and_commit_refuse_a_fifo_instead_of_a_database(self):
+    def test_the_ledger_refuses_a_fifo_instead_of_a_database(self):
         os.mkfifo(self.tmp / outcomes.NAME)
         for persist in (False, True):
             with self.subTest(persist=persist), self.assertRaisesRegex(OSError, "regular database file"):
                 with outcomes.ledger(self.tmp, persist=persist):
                     self.fail("Opened a FIFO as a database")
-
-    def test_publication_raises_instead_of_waiting_on_a_fifo_lock_path(self):
-        with outcomes.publication_lock(self.tmp, CHANGE_URL):
-            lock, = (self.tmp / "outcome-locks").iterdir()
-        lock.unlink()
-        os.mkfifo(lock)
-        with self.assertRaises(OSError), outcomes.publication_lock(self.tmp, CHANGE_URL):
-            self.fail("Acquired a FIFO as a lock")
 
     def test_an_edit_and_a_narrower_citation_both_leave_the_original_open(self):
         shown = anchors({"a.py": ["before()", "connect()", "send(secret)", "after()"]})
@@ -195,6 +203,18 @@ class OutcomeTests(unittest.TestCase):
                              [("a", "open"), ("b", "open")])
         # The older head's evidence stays partial, so a later head still has one candidate.
         self.assertEqual(self.record("c", [issue], shown), {"open": 2, "repeated": 1})
+
+    def test_a_review_of_an_earlier_head_records_but_never_links(self):
+        shown = anchors({"a.py": ["suspect()"]})
+        issue = finding("a.py", 1)
+        self.record("a", [finding("a.py", 1, title="Other")], shown)
+        self.record("b", [issue], shown)
+        # After a force-reset to a, a sighting first recorded at the newer b stays open.
+        self.assertEqual(self.record("a", [issue], shown), {"open": 3, "repeated": 0})
+        # Both open sightings now match a later head, so it is ambiguous and stays unlinked.
+        self.assertEqual(self.record("c", [issue], shown), {"open": 4, "repeated": 0})
+        with sqlite3.connect(self.tmp / outcomes.NAME) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM findings WHERE status='repeated'").fetchone(), (0,))
 
     def test_a_complete_same_head_review_can_fill_an_unshown_line(self):
         issue = finding("a.py", 1, end=3)
@@ -267,22 +287,20 @@ class OutcomeTests(unittest.TestCase):
         self.assertEqual(outcomes.commit(self.tmp, old), {"open": 1, "repeated": 0})
         self.assertEqual(outcomes.commit(self.tmp, old), {"open": 1, "repeated": 0})
 
-    def test_preview_is_recomputed_against_sightings_published_before_retry(self):
+    def test_a_queued_plan_is_applied_against_the_ledger_at_commit(self):
         shown = anchors({"a.py": ["suspect()"]})
         issue = finding("a.py", 1)
         self.record("a", [issue], shown)
-        tracked, plan = outcomes.prepare(self.tmp, CHANGE_URL, "b", [], {}, set())
-        self.assertEqual(tracked, {"open": 1, "repeated": 0})
+        plan = outcomes.publication_plan(CHANGE_URL, "b", [], {}, set())
         self.record("b", [issue], shown)
-        self.assertEqual(outcomes.preview(self.tmp, plan), {"open": 1, "repeated": 1})
         self.assertEqual(outcomes.commit(self.tmp, plan), {"open": 1, "repeated": 1})
 
     def test_a_prepared_publication_can_be_retried_without_recording_twice(self):
         head = "a" * 40
-        tracked, plan = outcomes.prepare(self.tmp, CHANGE_URL, head, [finding("a.py", 1)],
+        plan = outcomes.publication_plan(CHANGE_URL, head, [finding("a.py", 1)],
                                          anchors({"a.py": ["suspect()"]}), {"a.py"})
         prepared = json.dumps({"provider": "cursor", "source": CHANGE_URL, "state": "reviewed", "head": head,
-                               "cursor_invocations": 1, "cursor_usage": None, "outcomes": tracked, "_outcome_plan": plan})
+                               "cursor_invocations": 1, "cursor_usage": None, "_outcome_plan": plan})
         args = cli.parser().parse_args(["--change", "org/repo#7", "--post"])
         with patch.object(cli, "execute", side_effect=lambda args: (json.loads(prepared), 0)), \
              patch.object(cli.receipt, "build", return_value={}), \
@@ -296,40 +314,40 @@ class OutcomeTests(unittest.TestCase):
         self.assertEqual(rerun["outcomes"], posted["outcomes"])
         self.assertNotIn("_outcome_plan", posted)
 
-    def test_a_transient_preview_error_does_not_discard_a_prepared_plan(self):
+    def test_a_prepared_plan_is_committed_after_the_post(self):
         head = "a" * 40
-        tracked, plan = outcomes.prepare(self.tmp, CHANGE_URL, head, [finding("a.py", 1)],
+        plan = outcomes.publication_plan(CHANGE_URL, head, [finding("a.py", 1)],
                                          anchors({"a.py": ["suspect()"]}), {"a.py"})
         report = {"provider": "cursor", "source": CHANGE_URL, "state": "reviewed", "head": head,
-                  "cursor_invocations": 1, "cursor_usage": None, "outcomes": tracked, "_outcome_plan": plan}
+                  "cursor_invocations": 1, "cursor_usage": None, "_outcome_plan": plan}
         args = cli.parser().parse_args(["--change", "org/repo#7", "--post"])
         with patch.object(cli, "execute", return_value=(report, 0)), \
-             patch.object(outcomes, "preview", side_effect=sqlite3.OperationalError("database is locked")), \
              patch.object(cli.receipt, "build", return_value={}), patch.object(cli, "publish"):
             posted, code = cli.run_request(args)
         self.assertEqual(code, 0)
         self.assertEqual(posted["outcomes"], {"open": 1, "repeated": 0})
 
-    def test_a_fresh_review_commits_its_sighting_after_a_transient_preview_error(self):
-        ledger = outcomes.ledger
+    def test_the_ledger_is_touched_only_after_the_post(self):
+        events, ledger = [], outcomes.ledger
 
-        def briefly_busy(state, *, persist):
-            if not persist:
-                raise sqlite3.OperationalError("database is locked")
-            return ledger(state, persist=True)
+        def opened(state, *, persist):
+            events.append("ledger")
+            return ledger(state, persist=persist)
 
-        with patch.object(outcomes, "ledger", side_effect=briefly_busy):
-            report, body = self.review("a" * 40, ["suspect()"], [finding("app.py", 1)], "--post")
-        self.assertIn("Possible Bug", body)
-        self.assertNotIn("Tracked findings", body)
-        self.assertEqual((report["outcomes"]["open"], report["outcomes"]["repeated"]), (1, 0))
+        def post(*args, **kwargs):
+            events.append("post")
+
+        with patch.object(outcomes, "ledger", side_effect=opened), patch.object(cli, "post_comment", side_effect=post):
+            report, code = cli.run_request(self.post_args())
+        self.assertEqual(events, ["post", "ledger"])
+        self.assertEqual(report["outcomes"], {"open": 1, "repeated": 0})
 
     def test_a_prepared_review_does_not_track_after_the_state_directory_is_cleared(self):
         head = "a" * 40
-        tracked, plan = outcomes.prepare(self.tmp, CHANGE_URL, head, [finding("a.py", 1)],
+        plan = outcomes.publication_plan(CHANGE_URL, head, [finding("a.py", 1)],
                                          anchors({"a.py": ["suspect()"]}), {"a.py"})
         report = {"provider": "cursor", "source": CHANGE_URL, "state": "reviewed", "head": head,
-                  "cursor_invocations": 1, "cursor_usage": None, "outcomes": tracked, "_outcome_plan": plan}
+                  "cursor_invocations": 1, "cursor_usage": None, "_outcome_plan": plan}
         args = cli.parser().parse_args(["--change", "org/repo#7", "--post"])
         with patch.dict(os.environ, {"REVIEW_STATE_DIR": ""}), patch.object(cli, "state_dir", return_value=self.tmp), \
              patch.object(cli, "execute", return_value=(report, 0)), patch.object(cli.receipt, "build", return_value={}), \
@@ -442,27 +460,32 @@ class OutcomeTests(unittest.TestCase):
             self.review("a" * 40, ["suspect()"], [finding("app.py", 1)], "--post")
         self.assertNotIn("outcomes", seen[0])
 
-    def test_a_stalled_lock_holder_does_not_delay_publication_indefinitely(self):
-        import fcntl
+    def test_a_busy_ledger_does_not_delay_the_post(self):
         import threading
+        import time
 
-        locks = self.tmp / "outcome-locks"
-        locks.mkdir(mode=0o700)
-        held = os.open(locks / hashlib.sha256(CHANGE_URL.encode()).hexdigest(), os.O_CREAT | os.O_WRONLY, 0o600)
-        self.addCleanup(os.close, held)
-        fcntl.flock(held, fcntl.LOCK_EX)
-        result = []
-        with patch.object(outcomes, "LOCK_WAIT_SECONDS", 0.2):
-            worker = threading.Thread(daemon=True, target=lambda: result.append(
-                self.review("a" * 40, ["suspect()"], [finding("app.py", 1)], "--post")))
-            worker.start()
-            worker.join(10)
-        self.assertFalse(worker.is_alive(), "publication waited on the held ledger lock")
-        report, body = result[0]
+        self.record("z", [finding("z.py", 1)], anchors({"z.py": ["other()"]}))
+        writer = sqlite3.connect(self.tmp / outcomes.NAME)
+        self.addCleanup(writer.close)
+        writer.execute("BEGIN IMMEDIATE")
+        posted, result = [], []
+
+        def post(*args, **kwargs):
+            posted.append(time.monotonic())
+
+        def run():
+            with patch.object(cli, "post_comment", side_effect=post):
+                result.append(cli.run_request(self.post_args()))
+
+        started = time.monotonic()
+        worker = threading.Thread(daemon=True, target=run)
+        worker.start()
+        worker.join(30)
+        self.assertFalse(worker.is_alive())
+        self.assertLess(posted[0] - started, 3, "the post waited on the ledger")
+        report, _ = result[0]
         self.assertEqual(report["publication"], "posted-or-already-present")
-        self.assertIn("Possible Bug", body)
-        # A busy lock skips only the preview. The posted sighting is still committed.
-        self.assertEqual(report["outcomes"], {"open": 1, "repeated": 0})
+        self.assertNotIn("outcomes", report)
 
     def test_missing_or_unwritable_state_does_not_prevent_publication(self):
         with patch.dict(os.environ, {"REVIEW_STATE_DIR": str(self.tmp / "missing")}):
@@ -471,7 +494,7 @@ class OutcomeTests(unittest.TestCase):
         report, _ = self.review("c" * 40, ["x = 2"], [finding("app.py", 1)])
         self.assertNotIn("outcomes", report)
         self.assertFalse((self.tmp / outcomes.NAME).exists())
-        with patch.object(outcomes, "publication_lock", side_effect=OSError("read-only")):
+        with patch.object(outcomes, "ledger", side_effect=OSError("read-only")):
             report, _ = self.review("b" * 40, ["x = 1"], [finding("app.py", 1)], "--post")
         self.assertEqual((report["state"], "outcomes" in report), ("reviewed", False))
 
@@ -483,7 +506,7 @@ class OutcomeTests(unittest.TestCase):
         self.review("b" * 40, ["suspect()"], [issue], "--post")
         failed, _ = self.review("c" * 40, ["suspect()"], [issue], "--post", fail_post=True)
         self.assertNotIn("outcomes", failed)
-        observed, _ = outcomes.prepare(self.tmp, CHANGE_URL, "c" * 40, [], {}, set())
+        observed = outcomes.commit(self.tmp, outcomes.publication_plan(CHANGE_URL, "c" * 40, [], {}, set()))
         self.assertEqual(observed, {"open": 1, "repeated": 0})
 
 
