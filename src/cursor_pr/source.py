@@ -24,6 +24,10 @@ class ReviewError(Exception):
     pass
 
 
+class ForgeCommentError(ReviewError):
+    """The forge comment operation failed before confirming publication."""
+
+
 def child_env(env=None):
     """Environment for git, the forge helper and scanners: never the model provider's key."""
     return {k: v for k, v in (os.environ if env is None else env).items()
@@ -226,7 +230,10 @@ def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy
                 except (OSError, RuntimeError) as err:
                     log.warning("Could not link the replacement receipt (%s)", type(err).__name__)
 
-        run_forge("comment", project, publication=publication(project, number, head, body, posted))
+        try:
+            run_forge("comment", project, publication=publication(project, number, head, body, posted))
+        except (ReviewError, subprocess.TimeoutExpired, json.JSONDecodeError) as err:
+            raise ForgeCommentError(str(err) or type(err).__name__) from err
         if marker is not None:
             try:
                 # One atomic marker both confirms this request and deduplicates the exact summary.
@@ -253,9 +260,7 @@ def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy
                 # Older workers check for the file. New workers also verify which fitted body it records.
                 private_file(legacy, keys[0])
         except OSError as err:
-            if recovery is None:
-                raise
-            log.warning("Replacement summary is confirmed, but its legacy marker could not be saved (%s)",
+            log.warning("Summary is confirmed, but a deduplication marker could not be saved (%s)",
                         type(err).__name__)
 
 

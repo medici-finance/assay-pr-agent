@@ -34,8 +34,8 @@ from . import forge_status, inline
 from .discovery import COMMANDS, DROPPED_COMMANDS, context_comments, help_text
 from .engine import (MAX_FINDINGS, ModelFailure, fit_verification, merge_findings, pack, prompt_advisories, rank,
                      render_sections, review, token_counts, tokens, visible_advisories)
-from .source import (ReviewError, ci_refs, classify_absent, commit, forge_change, local_change, open_change, post_comment,
-                     receipt_state, replacement_receipt, valid_sha, withheld_identifiers)
+from .source import (ForgeCommentError, ReviewError, ci_refs, classify_absent, commit, forge_change, local_change,
+                     open_change, post_comment, receipt_state, replacement_receipt, valid_sha, withheld_identifiers)
 from . import guidance_target, visual
 
 
@@ -891,13 +891,14 @@ def remember_published_summary(args, head, state, *, attempt=1):
         return False
 
 
-def retarget_request(args, previous, head):
+def retarget_request(args, previous, head, *, summary_posted=False):
     """Use the request's remaining attempt to replace its head and discard its prepared report."""
     try:
         with open_queue(args) as db, db:
             updated = db.execute("""UPDATE requests SET head=?, prepared=NULL, attempts=attempts+1
-                WHERE project=? AND number=? AND comment=? AND status='started' AND head=? AND attempts=1""",
-                                 (head, *request_row(args), previous))
+                WHERE project=? AND number=? AND comment=? AND status='started' AND head=? AND attempts=1
+                AND (NOT ? OR (fallback_head=head AND fallback_status IS NOT NULL))""",
+                                 (head, *request_row(args), previous, summary_posted))
             return updated.rowcount == 1
     except sqlite3.Error as err:
         raise ReviewError(f"Review queue: {err}") from err
@@ -1526,15 +1527,19 @@ def has_review_result(report):
     return report["state"] in ("reviewed", "empty", "degraded", "partial")
 
 
+def replacement_allowed(args):
+    return inline.requested(args) and args.expected_head is None and not args.help_comment and not args.visual
+
+
 def run_request(args):
     report, code = review_and_publish(args)
-    if not inline.requested(args) or args.expected_head is not None or args.help_comment or args.visual:
+    if not replacement_allowed(args):
         return report, code
     original_published = report.get("publication") == "posted-or-already-present"
     if original_published:
-        interrupted = report.get("inline_publication") in ("failed", "stale")
+        interrupted = report.get("inline_publication") == "stale" or report.get("inline_publication_interrupted")
     else:
-        interrupted = report.get("publication_failure_stage") == "summary"
+        interrupted = report.get("publication_failure_stage") == "forge"
     if not interrupted:
         return report, code
 
@@ -1542,8 +1547,6 @@ def run_request(args):
     # confirms a different SHA. The forge still checks the SHA of every write independently.
     previous = report["head"]
     keep_original = original_published and has_review_result(report)
-    if args.request and original_published and not remember_published_summary(args, previous, report["state"]):
-        return report, code
     try:
         _, live = open_change(args.change, args.expected_change_url, getattr(args, "forge_project", None))
         head = live["headSha"]
@@ -1555,7 +1558,7 @@ def run_request(args):
     original_checkout = getattr(args, "sarif_checkout", args.repo)
     fresh = None
     try:
-        if args.request and not retarget_request(args, previous, head):
+        if args.request and not retarget_request(args, previous, head, summary_posted=original_published):
             return report, code
         args.expected_head = head
         args.usage_attempt = None  # The replacement has its own usage record, if admission succeeds.
@@ -1581,7 +1584,10 @@ def run_request(args):
     # Keep the first attempt's report, exit code and SARIF source when no replacement report can take over.
     if args.sarif:
         args.sarif_checkout = original_checkout
-    result = dict(report, replacement_failure={"head": head, "reason": reason})
+    failure = {"head": head, "reason": reason}
+    if fresh is not None and "publication_failure_stage" in fresh:
+        failure["publication_failure_stage"] = fresh["publication_failure_stage"]
+    result = dict(report, replacement_failure=failure)
     return (account_review_attempts(result, fresh) if fresh is not None else result), code
 
 
@@ -1652,12 +1658,15 @@ def finish_request(args, report, code, *, replacement=False):
                     state=getattr(args, "forge_state", None), **options)
         except (ReviewError, OSError, ValueError, subprocess.TimeoutExpired) as err:
             return dict(report, publication="failed", publication_error=str(err) or type(err).__name__,
-                        publication_failure_stage="summary"), 2
+                        publication_failure_stage="forge" if isinstance(err, ForgeCommentError) else "summary"), 2
         report["publication"] = "posted-or-already-present"
-        if (replacement and args.request and receipt_state(args.replacement_receipt) != report["state"]
-                and not remember_published_summary(args, report["head"], report["state"], attempt=2)):
-            # Give the child a chance to settle the confirmed result before any more forge waits.
-            return dict(report, forge_status="skipped", inline_publication="skipped"), code
+        if args.request and (replacement or replacement_allowed(args)):
+            # Record the confirmed result before optional work. A readable link alone cannot show
+            # that its directory was synced, so try the queue checkpoint even with a receipt.
+            recorded = remember_published_summary(args, report["head"], report["state"],
+                                                 attempt=2 if replacement else 1)
+            if replacement and not recorded and receipt_state(args.replacement_receipt) != report["state"]:
+                return dict(report, forge_status="skipped", inline_publication="skipped"), code
         if outcome_plan is not None:
             try:
                 report["outcomes"] = outcomes.commit(state_dir(), outcome_plan)

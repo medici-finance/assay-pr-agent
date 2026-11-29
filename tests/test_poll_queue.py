@@ -415,8 +415,9 @@ class QueueRestartTests(unittest.TestCase):
                 self.assertEqual(jobs.next(), job)
                 args = child_of(self.state, job)
                 cli.claim_head(args, original)
+                self.assertFalse(cli.retarget_request(args, original, replacement, summary_posted=True))
                 self.assertTrue(cli.remember_published_summary(args, original, "reviewed"))
-                self.assertTrue(cli.retarget_request(args, original, replacement))
+                self.assertTrue(cli.retarget_request(args, original, replacement, summary_posted=True))
                 with self.assertLogs("cursor_pr.poll", level="WARNING") as logged:
                     if restart:
                         jobs = Jobs(self.state)
@@ -433,12 +434,13 @@ class QueueRestartTests(unittest.TestCase):
         write_receipt, write_marker = source.durable_private_file, source.private_file
         cases = ((81, True, "receipt", "partial"), (82, False, "inline", "partial"), (83, True, "marker", "partial"),
                  (84, True, "inline", "over-budget"), (85, True, None, "model-unavailable"),
-                 (86, False, None, "over-budget"))
+                 (86, False, None, "over-budget"), (87, True, "original-inline", "partial"),
+                 (88, True, "lost-receipt", "partial"))
         for comment, original_posted, interrupted_at, replacement_state in cases:
             with self.subTest(original_posted=original_posted, interrupted_at=interrupted_at, state=replacement_state):
                 job = (self.gh.key, 3, comment)
                 jobs.enqueue(*job)
-                self.assertEqual(jobs.next(), job)
+                self.assertEqual(jobs.next(job), job)
                 args = cli.parser().parse_args(["--change", f"{self.gh.slug}#3", "--post", "--inline-comments",
                                                "--queue", str(jobs.path), "--request", self.gh.key, "3", str(comment)])
                 args.own_row = True
@@ -455,7 +457,7 @@ class QueueRestartTests(unittest.TestCase):
 
                 def publish(address, head, report, **options):
                     if head == original and not original_posted:
-                        raise ReviewError("head moved before the first summary")
+                        raise source.ForgeCommentError("head moved before the first summary")
                     body = replacement_body if head == replacement else f"Summary at {head}"
                     source.post_comment(self.gh, 3, head, body, self.state, recovery=options.get("recovery"),
                                         legacy_dedupe_body=legacy_body if head == replacement else None)
@@ -472,9 +474,13 @@ class QueueRestartTests(unittest.TestCase):
 
                 def inline_outcome(review_args, report):
                     if report["head"] == replacement:
+                        if interrupted_at == "lost-receipt":
+                            review_args.replacement_receipt.unlink()
                         if interrupted_at:
                             raise cli.Stopped("interrupted after replacement publication")
                         return {"inline_publication": "skipped"}
+                    if interrupted_at == "original-inline":
+                        raise cli.Stopped("interrupted while posting original inline comments")
                     return {"inline_publication": "stale"}
 
                 expect_stop = self.assertRaises(cli.Stopped) if interrupted_at else nullcontext()
@@ -489,6 +495,12 @@ class QueueRestartTests(unittest.TestCase):
                      patch.object(cli, "open_change", return_value=([3], {"headSha": replacement})), \
                      expect_stop:
                     report, code = cli.run_request(args)
+                if interrupted_at == "original-inline":
+                    self.assertEqual([call.args[1] for call in summaries.call_args_list], [original])
+                    jobs, _ = self.restart()
+                    self.assertEqual(self.sql("SELECT head, status, attempts FROM requests WHERE comment=?", comment),
+                                     [(original, "reviewed", 1)])
+                    continue
                 self.assertEqual([call.args[1] for call in summaries.call_args_list], [original, replacement])
                 keep_original = original_posted and replacement_state != "partial"
                 final_head, final_state = (original, "reviewed") if keep_original else (replacement, replacement_state)

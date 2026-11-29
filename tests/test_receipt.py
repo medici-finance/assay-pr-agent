@@ -339,6 +339,14 @@ class ReceiptTests(unittest.TestCase):
             source.post_comment(project, 1, head, "Replacement summary", state)
         self.assertEqual([call.kwargs["publication"]["AlreadyPosted"] for call in forge.call_args_list], [False, True])
 
+    def test_a_marker_write_failure_preserves_the_forges_acknowledgement(self):
+        project = SimpleNamespace(key="github/org/repo", visibility="private")
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge") as forge, \
+             patch.object(source, "private_file", side_effect=OSError("marker write failed")), \
+             self.assertLogs("cursor_pr.source", level="WARNING"):
+            source.post_comment(project, 1, "a" * 40, "Summary", Path(tmp))
+        forge.assert_called_once()
+
     def test_replacement_can_publish_when_the_receipt_link_is_unavailable(self):
         project = SimpleNamespace(key="github/org/repo", visibility="private")
         head = "a" * 40

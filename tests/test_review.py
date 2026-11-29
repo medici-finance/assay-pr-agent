@@ -376,13 +376,15 @@ class ReviewTest(unittest.TestCase):
         revised = self.git("rev-parse", "HEAD")
         self.assertEqual(self.git("merge-base", self.head, revised), self.base)
 
-        for when in ("model", "inline", "inline-timeout", "twice", "pinned",
+        for when in ("model", "inline", "inline-timeout", "inline-unplaceable", "summary-local-failure", "twice", "pinned",
                      "retry-post-failed", "retry-read-failed", "retry-unpublished-read-failed",
                      "retry-queue-failed", "writer-revoked"):
             with self.subTest(when=when):
                 self.git("push", "-q", "--force", str(remote), f"{self.head}:{ref}")
                 state = self.root / when
                 state.mkdir()
+                if when == "summary-local-failure":
+                    (state / "publications").touch()
                 project = project_from(dict(provider="github", url=f"https://github.com/org/{when}",
                                             checkout=str(self.root), requester_ids=[1],
                                             requester_policy="forge-write" if when == "writer-revoked" else "allowlist"))
@@ -409,7 +411,8 @@ class ReviewTest(unittest.TestCase):
                     "retry-queue-failed": "queue unavailable before replacement publication",
                     "writer-revoked": "The requester could not be authorized before inference",
                 }.get(when)
-                push_at_inline = not unpublished and (when in ("inline", "inline-timeout") or retry_failure is not None)
+                push_at_inline = not unpublished and (
+                    when in ("inline", "inline-timeout", "inline-unplaceable") or retry_failure is not None)
 
                 def head():
                     return self.git(f"--git-dir={remote}", "rev-parse", ref)
@@ -438,6 +441,10 @@ class ReviewTest(unittest.TestCase):
                             force_push()
                             if when == "inline-timeout":
                                 raise subprocess.TimeoutExpired("fixture forge helper", 1)
+                            if when == "inline-unplaceable":
+                                [comment] = review["Comments"]
+                                return dict(outcomes=[dict(key="a" * 24, path=comment["Path"], line=comment["Line"],
+                                                           result="unplaceable")], audit=[])
                         if review["Head"] != head():
                             return dict(outcomes=[], audit=[], error="reviewed head differs from current head")
                         [comment] = review["Comments"]
@@ -480,7 +487,8 @@ class ReviewTest(unittest.TestCase):
                     report, code = cli.run_request(args)
                 if when == "writer-revoked":
                     self.assertEqual([entry.args for entry in allowed.call_args_list], [(project, 1, 1)] * 2)
-                calls = 1 if read_failed or when in ("pinned", "writer-revoked") else 2
+                unchanged_report = when in ("inline-unplaceable", "summary-local-failure")
+                calls = 1 if read_failed or unchanged_report or when in ("pinned", "writer-revoked") else 2
                 usage = {"input_tokens": 11, "output_tokens": 2} if calls == 1 else {"input_tokens": 28, "output_tokens": 5}
                 self.assertEqual((report["model_invocations"], report["model_usage"]), (calls, usage))
                 self.assertEqual((report["cursor_invocations"], report["cursor_usage"]), (calls, usage))
@@ -494,6 +502,16 @@ class ReviewTest(unittest.TestCase):
                     self.assertFalse(ledger.exists())
                 cli.settle(args, cli.review_outcome(report), head=report["head"])
                 attempts, final_head, status = (1, self.head, "failed") if when == "pinned" else (2, revised, "reviewed")
+                if unchanged_report:
+                    attempts, final_head = 1, self.head
+                    if when == "inline-unplaceable":
+                        self.assertEqual((code, report["inline_publication"], report["inline_refused"]), (0, "failed", 1))
+                        self.assertEqual([sha for sha, _ in summaries], [self.head])
+                    else:
+                        status = "failed"
+                        self.assertEqual((code, report["publication_failure_stage"], summaries), (2, "summary", []))
+                    self.assertNotIn("superseded_head", report)
+                    self.assertEqual(notes, [])
                 if when == "twice":
                     status = "failed"
                 if retry_failure:
@@ -506,13 +524,18 @@ class ReviewTest(unittest.TestCase):
                     else:
                         self.assertEqual((code, report["head"], report["publication"], report["inline_publication"]),
                                          (0, self.head, "posted-or-already-present", "stale"))
-                    self.assertEqual(report["replacement_failure"], dict(head=revised, reason=retry_failure))
+                    failure = dict(head=revised, reason=retry_failure)
+                    if when == "retry-queue-failed":
+                        failure["publication_failure_stage"] = "queue"
+                    elif when == "retry-post-failed":
+                        failure["publication_failure_stage"] = "forge"
+                    self.assertEqual(report["replacement_failure"], failure)
                     self.assertEqual([sha for sha, _ in summaries], [] if unpublished else [self.head])
                     self.assertEqual(notes, [])
                 with contextlib.closing(sqlite3.connect(jobs.path)) as db:
                     self.assertEqual(db.execute("SELECT status, attempts, head, prepared FROM requests").fetchone(),
                                      (status, attempts, final_head, None))
-                if retry_failure:
+                if retry_failure or unchanged_report:
                     continue
                 if when in ("pinned", "twice"):
                     self.assertEqual((code, report["head"], report["publication"]), (2, final_head, "failed"))
