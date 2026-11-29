@@ -176,8 +176,8 @@ class OutcomeTests(unittest.TestCase):
         shown = anchors({"a.py": ["suspect()"]})
         issue = finding("a.py", 1)
         self.record("a", [issue], shown, complete=set())
-        self.record("b", [issue], shown, complete=set())
         self.record("a", [issue], shown)
+        self.record("b", [issue], shown, complete=set())
         self.record("b", [issue], shown)
         self.assertEqual(self.record("c", [issue], shown, complete=set()), {"open": 2, "repeated": 1})
         self.assertEqual(self.record("c", [issue], shown), {"open": 1, "repeated": 2})
@@ -193,6 +193,8 @@ class OutcomeTests(unittest.TestCase):
         with sqlite3.connect(self.tmp / outcomes.NAME) as db:
             self.assertEqual(db.execute("SELECT head, status FROM findings ORDER BY head").fetchall(),
                              [("a", "open"), ("b", "open")])
+        # The older head's evidence stays partial, so a later head still has one candidate.
+        self.assertEqual(self.record("c", [issue], shown), {"open": 2, "repeated": 1})
 
     def test_a_complete_same_head_review_can_fill_an_unshown_line(self):
         issue = finding("a.py", 1, end=3)
