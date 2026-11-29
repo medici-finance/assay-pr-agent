@@ -490,25 +490,26 @@ header file that only you can read, and pass that file to curl:
 
 ```sh
 umask 077
-rm -f editor-auth  # A new file, so an older one's mode or a symlink cannot apply.
+EDITOR_DIR="$(mktemp -d)"  # A new private directory (mode 0700) at an unpredictable path.
 printf 'Authorization: Bearer %s\n' "$(kubectl -n pr-agent-isolated exec deployment/pr-agent-setup -- \
-  cat /run/pr-agent-setup/editor-token)" > editor-auth
+  cat /run/pr-agent-setup/editor-token)" > "$EDITOR_DIR/auth"
 ```
 
-After the setup Pod restarts, read the token again. Delete `editor-auth`
-when you are done.
+Only you can enter `$EDITOR_DIR`, so another user on the host cannot swap the
+file or read the token. After the setup Pod restarts, read the token again.
+Remove the directory when you are done: `rm -rf "$EDITOR_DIR"`.
 
 For example, lower the cumulative input budget to 12,000 tokens. The read
 returns the settings and the Kubernetes resource version used for the save.
 
 ```sh
-curl -fsS -H @editor-auth http://127.0.0.1:8765/settings > current.json
+curl -fsS -H @"$EDITOR_DIR/auth" http://127.0.0.1:8765/settings > current.json
 python3 -c 'import json, sys
 body = json.load(sys.stdin)
 body["settings"]["revision"] += 1  # exact integer arithmetic, unlike jq doubles
 body["settings"]["max_total_tokens"] = 12000
 json.dump(body, sys.stdout)' < current.json > next.json
-curl --fail-with-body -X PUT -H @editor-auth -H 'Content-Type: application/json' \
+curl --fail-with-body -X PUT -H @"$EDITOR_DIR/auth" -H 'Content-Type: application/json' \
   --data-binary @next.json http://127.0.0.1:8765/settings
 ```
 
