@@ -140,7 +140,8 @@ def ledger(state, *, persist):
     if not persist:
         # A read takes no write lock, so it never holds up a commit, and it writes nothing.
         if database.exists():
-            with closing(sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True)) as db:
+            # Not read-only: SQLite must be able to roll back a journal a crashed writer left behind.
+            with closing(sqlite3.connect(database)) as db:
                 version = db.execute("PRAGMA user_version").fetchone()[0]
                 if version == VERSION:
                     yield db
@@ -218,7 +219,7 @@ def merge(prior, current):
     if not (isinstance(prior, dict) and isinstance(current, dict)) or not complete(current) or prior.get("conflicted"):
         return None
     if not complete(prior):
-        return json.dumps(current) if not prior.get("source") or prior["source"] == current["source"] else None
+        return json.dumps(current)
     if all(prior.get(key) == current.get(key) for key in ("source", "unique", "context", "anchored")):
         return None
     return json.dumps(dict(prior, unique=False, conflicted=True))

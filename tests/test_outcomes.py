@@ -344,6 +344,14 @@ class OutcomeTests(unittest.TestCase):
         self.record("a", [issue], anchors({"a.py": ["suspect()", "suspect()"]}))
         self.assertEqual(self.record("b", [issue], anchors({"a.py": ["suspect()", "other()"]})), {"open": 2, "repeated": 0})
 
+    def test_partial_and_complete_reruns_agree_in_either_order(self):
+        issue = finding("a.py", 1)
+        partial = outcomes.citation(issue, {1: "old()"}, False)
+        whole = outcomes.citation(issue, {1: "suspect()", 2: "other()"}, True)
+        merged = outcomes.merge(partial, whole)
+        self.assertEqual(json.loads(merged), whole)
+        self.assertIsNone(outcomes.merge(whole, partial))
+
     def test_a_partial_rerun_never_changes_complete_evidence(self):
         issue = finding("a.py", 1)
         shown = anchors({"a.py": ["suspect()", "other()"]})
