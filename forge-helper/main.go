@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
 
 	"github.com/medici-finance/assay/tools/desk/forgechange"
@@ -22,6 +23,11 @@ type request struct {
 	AppID, InstallationID, PrivateKey                    string
 	Numbers                                              []int
 	Publication                                          forgechange.Publication
+	Review                                               forgechange.InlineReview
+	Receipts                                             []string
+	// AuditFile receives each review-comments audit record as a JSON line when the library
+	// makes it, so a helper killed partway still leaves the records of what it wrote.
+	AuditFile string
 }
 
 type thread struct {
@@ -59,10 +65,33 @@ func execute(verb string, in request) (any, error) {
 		}
 		transport.Transport = capture
 	}
-	client, err := forgechange.New(forgechange.Config{
+	var audit []forgechange.AuditRecord
+	var stop *auditStop
+	var file auditFile
+	if verb == "review-comments" {
+		if transport == nil {
+			transport = &http.Client{Transport: http.DefaultTransport}
+		}
+		stop = &auditStop{next: transport.Transport}
+		transport.Transport = stop
+	}
+	cfg := forgechange.Config{
 		Forge: in.Forge, ProjectURL: in.ProjectURL, Repository: in.Repository,
 		Token: in.Token, GitLabLoopback: in.GitLabLoopback, HTTPClient: transport,
-	})
+	}
+	if verb == "review-comments" {
+		if !filepath.IsAbs(in.AuditFile) {
+			return nil, errors.New("inline comments need an absolute audit file")
+		}
+		var err error
+		file, err = openAudit(in.AuditFile)
+		if err != nil {
+			return nil, errors.New("cannot open the inline comment audit file")
+		}
+		defer file.Close()
+		cfg.Audit = auditSink(file, &audit, stop)
+	}
+	client, err := forgechange.New(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -123,6 +152,8 @@ func execute(verb string, in request) (any, error) {
 	case "comment":
 		err := client.PublishComment(in.Publication)
 		return nil, err
+	case "review-comments":
+		return publishReviewComments(client, in.Repository, in.Review, in.Receipts, file, &audit, stop), nil
 	default:
 		return nil, errors.New("unknown forge operation")
 	}

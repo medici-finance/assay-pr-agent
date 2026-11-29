@@ -1,0 +1,35 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: handoff-ingress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: pr-agent-reviewer
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: pr-agent-shepherd
+      ports:
+        - protocol: TCP
+          port: 8443
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: handoff-egress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: pr-agent-shepherd
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: pr-agent-reviewer
+      ports:
+        - protocol: TCP
+          port: 8443
