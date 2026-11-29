@@ -231,6 +231,27 @@ class TierTests(unittest.TestCase):
         self.assertEqual((code, cached["cache_hit"], cached["cursor_invocations"]), (0, True, 0))
         self.assertEqual(cached["findings"][0]["verification_summary"], summary)
 
+    def test_status_only_verification_discards_an_unsolicited_summary(self):
+        summary = {"line": 42, "quote": "    return value * 2", "trigger": "Call compute with 1",
+                   "consequence": "It returns 2 instead of 1"}
+        self.answers(verification=verified_answer(dict(finding(42, "Real"), verification_summary=summary)))
+
+        def status_only(findings, files, limit, comparison, *, model=None):
+            prompt = engine.verification(findings, files, with_summary=False)
+            return prompt, engine.tokens(prompt, model), False
+
+        with patch.object(cli, "fit_verification", side_effect=status_only):
+            code, report = self.check("--tier", "mid")
+        self.assertNotIn("verification_summary with", self.prompts()[-1][1])
+        self.assertEqual((code, report["state"]), (0, "reviewed"))
+        self.assertEqual(report["findings"][0]["verification_status"], "confirmed")
+        self.assertIsNone(report["findings"][0]["verification_summary"])
+        with patch.object(cli, "post_comment") as post:
+            cli.publish("org/repo#1", self.head, report)
+        comment = post.call_args.args[3]
+        self.assertIn("Verification details unavailable for finding 1.", comment)
+        self.assertNotIn("Call compute", comment)
+
     def test_verification_details_require_an_exact_cited_line_and_a_confirmed_verdict(self):
         original = finding(42, "Real")
         quote = "    return value * 2 \t\r"
@@ -579,7 +600,7 @@ class TierTests(unittest.TestCase):
         self.assertEqual([row["title"] for row in report["findings"]], ["Real"])
         self.assertEqual(report["model_invocations"], 1)
 
-        with patch.object(cli, "fit_verification", return_value=(None, 0)):
+        with patch.object(cli, "fit_verification", return_value=(None, 0, False)):
             code, report = self.check("--tier", "mid")
         self.assertEqual((code, report["verification"]["state"]), (2, "unavailable"))
         self.assertEqual([row["verification_status"] for row in report["findings"]], ["unverified", "unverified"])

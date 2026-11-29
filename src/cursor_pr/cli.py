@@ -1097,7 +1097,7 @@ def execute_review(args, verification_resources):
         left = budget - report["estimated_input_tokens"]
         report["verification"] = {"state": "unavailable", "before": before}
         comparison = context.verification_comparison(root, checkout, patch_base, change.head)
-        check, size = fit_verification(findings, files, left, comparison, model=args.model)
+        check, size, summarized = fit_verification(findings, files, left, comparison, model=args.model)
         if check is not None:
             row = {"name": "verification", "estimated_input_tokens": size, "state": "planned"}
             passes.append(row)
@@ -1106,6 +1106,10 @@ def execute_review(args, verification_resources):
                                   cap=before, timeout=120, originals=findings)
             if verdict is not None:
                 findings = verdict["findings"]
+                if not summarized:
+                    # The status-only prompt asked for no rationale, so an unsolicited one is discarded.
+                    findings = [{key: value for key, value in finding.items() if key != "verification_summary"}
+                                for finding in findings]
                 # Older prepared publications lack this field and keep their original rendered key.
                 for finding in findings:
                     if finding.get("verification_status") == "confirmed":

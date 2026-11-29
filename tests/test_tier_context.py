@@ -125,8 +125,9 @@ class TierContextTests(unittest.TestCase):
         for expected in (variants[8], variants[3], patch_only):
             with self.subTest(expected=expected.splitlines()[-1]):
                 limit = engine.tokens(expected)
-                prompt, size = engine.fit_verification([finding], [file], limit, comparison)
+                prompt, size, summarized = engine.fit_verification([finding], [file], limit, comparison)
                 self.assertEqual((prompt, size), (expected, limit))
+                self.assertTrue(summarized)
                 self.assertIn("16  line_16()", prompt)
 
     def test_verification_without_a_summary_still_fits_at_the_original_limit(self):
@@ -139,7 +140,8 @@ class TierContextTests(unittest.TestCase):
             with self.subTest(excerpt=excerpt):
                 original = engine.verification([finding], [file], comparison=excerpt, with_summary=False)
                 limit = engine.tokens(original)
-                self.assertEqual(engine.fit_verification([finding], [file], limit, comparison), (original, limit))
+                self.assertEqual(engine.fit_verification([finding], [file], limit, comparison),
+                                 (original, limit, False))
                 self.assertNotIn("verification_summary", original)
 
     def test_verification_preserves_cited_whitespace_when_asking_for_an_exact_quote(self):

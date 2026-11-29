@@ -435,7 +435,9 @@ def verification(findings, files, radius=15, *, comparison=None, source_radius=N
 
 
 def fit_verification(findings, files, limit, comparison, *, model=None):
-    """Fit the widest cited patch, then spend any remaining budget on source excerpts."""
+    """Fit the widest cited patch, then spend any remaining budget on source excerpts.
+
+    Return the prompt, its size and whether it asks for verification summaries."""
     for radius in (15, 8, 3, 0):
         patch = verification(findings, files, radius, with_summary=False)
         patch_size = tokens(patch, model)
@@ -452,8 +454,8 @@ def fit_verification(findings, files, limit, comparison, *, model=None):
         # A rationale must fit alongside all the evidence the verdict would have seen.
         with_summary = verification(findings, files, radius, **options)
         summary_size = tokens(with_summary, model)
-        return (with_summary, summary_size) if summary_size <= limit else (prompt, size)
-    return None, 0
+        return (with_summary, summary_size, True) if summary_size <= limit else (prompt, size, False)
+    return None, 0, False
 
 
 def finding_key(finding):
