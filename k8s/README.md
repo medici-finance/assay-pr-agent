@@ -120,16 +120,45 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
   -d '{"state":"cleanup() ignores the error from os.Remove","questions":[{"id":"severity","type":"choice","instructions":"How severe is this review finding?","options":["nit","low","medium","high"]}]}'
 ```
 
-- Image: `ghcr.io/medici-finance/assay-pr-agent-laya:main` (linux/amd64 only;
+- Image: `ghcr.io/medici-finance/assay-pr-agent-laya` (public; linux/amd64 only;
   the Deployment sets `nodeSelector: kubernetes.io/arch: amd64`), published by
   `.github/workflows/laya-container.yml` from `main` only. The weights, ONNX Runtime and the
   exported graph are in the image; the pod downloads nothing.
+- The Kustomization pins the image to an immutable `sha-<commit>` tag, so a
+  newer build is a changed pod template and applying it rolls the pod. To move
+  to a newer build, take the full sha of its commit (every publish pushes
+  `sha-<full commit>` next to `main` and `latest`) and set it in the
+  `images:` entry with kustomize, then apply. kustomize edits that one
+  structured field, so there is nothing to keep in step by hand. Run it from
+  the repository root, like the other commands here, and replace the sha with
+  the build you want:
+
+  ```sh
+  (cd k8s/laya && kustomize edit set image ghcr.io/medici-finance/assay-pr-agent-laya:sha-8b707b896fc7076b7a67dab6454f27906b0d386d)
+  kubectl apply -k k8s/laya
+  ```
+
+  `kustomize edit` needs the standalone `kustomize` binary. Without it, change
+  `newTag` in `kustomization.yaml` by hand. Apply this directory with
+  `kubectl apply -k`. `deployment.yaml` on its own carries the tag
+  `set-by-kustomization`, which is never published, so an `apply -f` fails
+  visibly with `ImagePullBackOff` instead of running a stale image.
 - No authentication. The `laya` NetworkPolicy admits only pods of the
   `pr-agent` namespace, on port 8080, and denies all egress, DNS included.
   NetworkPolicy does not filter the kubelet's probes from the node.
 - `pr-agent-egress` blocks private ranges, which include the pod and Service
-  networks, so `pr-agent-to-laya` adds one egress rule for the `pr-agent` pods:
-  the `laya` pods on 8080. A client in another namespace (for example
+  networks, so `pr-agent-to-laya` adds one egress rule for the `pr-agent` pods,
+  on port 8080 only. It names the `laya` pods by `podSelector`, which matches
+  on CNIs that apply egress policy after Service DNAT (Cilium, Calico). A CNI
+  that applies it before DNAT sees the Service's ClusterIP instead, and this
+  example ships no rule for that. A rule for a ClusterIP outlives the Service.
+  If the Service is deleted and its address is reused by another Service, the
+  reviewer pods could reach that Service on 8080. On such a CNI, add your own
+  egress rule for the `pr-agent` pods: an `ipBlock` of the laya Service's
+  ClusterIP (`/32`, or `/128` for IPv6), on TCP 8080 only. Keep it outside
+  this directory, and remove it before you delete or recreate the Service.
+  Cilium, which the production cluster runs, does not need it.
+  A client in another namespace (for example
   `pr-agent-isolated`) needs a `namespaceSelector` entry in the `laya` ingress
   rule and an egress rule of its own.
 - Resources: requests 2 CPU and 3Gi, limits 4 CPU and 4Gi, with

@@ -2,12 +2,26 @@
 
 CI streams `k8s/` next to the tests.
 """
+import ipaddress
+import re
+import textwrap
 from pathlib import Path
+import shutil
+import subprocess
+import tempfile
 import unittest
 
 import yaml
 
 LAYA = Path(__file__).resolve().parent.parent / "k8s" / "laya"
+IMAGE = "ghcr.io/medici-finance/assay-pr-agent-laya"
+
+
+def laya_section(readme):
+    """The "## Laya classification service" section of k8s/README.md, to the next ## or the end."""
+    start = readme.index("## Laya classification service")
+    end = readme.find("\n## ", start + 1)
+    return readme[start:] if end < 0 else readme[start:end]
 # Applied on its own, after the service: not in kustomization.yaml.
 OPTIONAL = {"calibration-job.yaml"}
 
@@ -44,13 +58,30 @@ class LayaManifestTests(unittest.TestCase):
         self.assertEqual(policy["ingress"], [{"from": [{"podSelector": {}}],
                                               "ports": [{"protocol": "TCP", "port": 8080}]}])
 
-    def test_the_reviewer_pods_may_reach_laya_and_nothing_else_is_added(self):
+    def test_the_base_lets_the_reviewer_pods_reach_the_laya_pods_only(self):
+        # Identity-based CNIs (Cilium, Calico) match the laya pods after Service DNAT. The base
+        # names the pods only, and pins no ClusterIP: clusterIP is immutable on an existing
+        # Service and must lie in the cluster's own Service range.
         policy = self.policies["pr-agent-to-laya"]["spec"]
         self.assertEqual(policy["podSelector"], {"matchLabels": {"app.kubernetes.io/name": "pr-agent"}})
         self.assertEqual(policy["policyTypes"], ["Egress"])
         self.assertEqual(policy["egress"], [{
             "to": [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": "laya"}}}],
             "ports": [{"protocol": "TCP", "port": 8080}]}])
+        self.assertNotIn("clusterIP", self.service["spec"])
+
+    def test_no_shipped_rule_names_a_cluster_ip(self):
+        # An ipBlock for laya's ClusterIP outlives the Service: once the address is reused by
+        # another Service, the reviewer pods could reach that one on 8080. Nothing shipped here
+        # carries such a rule; k8s/README.md leaves it to an operator whose CNI needs it.
+        self.assertFalse((LAYA / "components").exists())
+        for path in LAYA.rglob("*.yaml"):
+            self.assertNotIn("ipBlock", path.read_text(), path)
+        kustomization = yaml.safe_load((LAYA / "kustomization.yaml").read_text())
+        self.assertNotIn("components", kustomization)
+        section = laya_section((LAYA.parent / "README.md").read_text())
+        self.assertIn("before DNAT", section)
+        self.assertIn("remove it before you delete", section)
 
     def test_service_port_matches_the_container(self):
         container = self.deployment["spec"]["template"]["spec"]["containers"][0]
@@ -73,6 +104,68 @@ class LayaManifestTests(unittest.TestCase):
             self.assertEqual(container["readinessProbe"]["httpGet"]["path"], "/readyz")
             self.assertIn("limits", container["resources"])
 
+    def test_the_image_is_pinned_in_one_place_by_kustomize(self):
+        # The Kustomization's images: entry is the only pin: kustomize sets the structured field
+        # (never a comment), and a moving tag such as :main would leave the pod template
+        # unchanged after a publish, so a reapply would roll nothing out.
+        container = self.deployment["spec"]["template"]["spec"]["containers"][0]
+        # deployment.yaml carries a tag that is never published, so an apply -f instead of -k
+        # fails visibly (ImagePullBackOff) rather than running a cached :latest.
+        self.assertEqual(container["image"], IMAGE + ":set-by-kustomization")
+        self.assertEqual(container["imagePullPolicy"], "IfNotPresent")
+        kustomization = yaml.safe_load((LAYA / "kustomization.yaml").read_text())
+        [image] = kustomization["images"]
+        self.assertEqual(image["name"], IMAGE)
+        self.assertRegex(image.get("newTag", ""), r"^sha-[0-9a-f]{40}$")
+
+    @unittest.skipUnless(shutil.which("kubectl"), "kubectl renders the Kustomization")
+    def test_the_rendered_deployment_runs_the_pinned_build(self):
+        rendered = subprocess.run(["kubectl", "kustomize", str(LAYA)], check=True,
+                                  capture_output=True, text=True).stdout
+        [deployment] = [d for d in yaml.safe_load_all(rendered) if d and d["kind"] == "Deployment"]
+        tag = yaml.safe_load((LAYA / "kustomization.yaml").read_text())["images"][0]["newTag"]
+        self.assertEqual(deployment["spec"]["template"]["spec"]["containers"][0]["image"],
+                         "%s:%s" % (IMAGE, tag))
+
+    def test_the_readme_rollout_uses_kustomize_not_text_edits(self):
+        readme = (LAYA.parent / "README.md").read_text()
+        block = re.search(r"```sh\n(  \(cd k8s/laya && kustomize edit .*?)  ```", readme, re.S)
+        self.assertIsNotNone(block, "rollout block not found in k8s/README.md")
+        lines = textwrap.dedent(block.group(1)).splitlines()
+        # Run from the repository root and stay there, like every other block in the section.
+        self.assertRegex(lines[0], r"^\(cd k8s/laya && kustomize edit set image %s:sha-[0-9a-f]{40}\)$"
+                         % re.escape(IMAGE))
+        self.assertEqual(lines[1:], ["kubectl apply -k k8s/laya"])
+        section = laya_section(readme)
+        for block in re.findall(r"```sh\n(.*?)```", section, re.S):
+            self.assertNotRegex(block, r"\bsed\b|\.bak\b", "text edits of the manifests in a pasted block")
+
+    @unittest.skipUnless(shutil.which("kustomize"), "the standalone kustomize binary edits the pin")
+    def test_the_readme_kustomize_edit_moves_the_pin(self):
+        readme = (LAYA.parent / "README.md").read_text()
+        match = re.search(r"^  \(cd k8s/laya && (kustomize edit set image [^)\s]+)\)$", readme, re.M)
+        self.assertIsNotNone(match, "the documented kustomize edit line is missing from k8s/README.md")
+        edit = match.group(1).split()
+        target = "sha-0123456789abcdef0123456789abcdef01234567"
+        edit[-1] = "%s:%s" % (IMAGE, target)
+        with tempfile.TemporaryDirectory() as tmp:
+            copy = Path(tmp, "laya")
+            shutil.copytree(LAYA, copy)
+            subprocess.run(edit, cwd=copy, check=True, capture_output=True)
+            text = (copy / "kustomization.yaml").read_text()
+        [image] = yaml.safe_load(text)["images"]
+        self.assertEqual(image, {"name": IMAGE, "newTag": target})
+
+    def test_the_laya_shell_blocks_carry_no_comments(self):
+        # zsh, by default, does not treat # as a comment at the prompt: a pasted COMMIT=<sha> # ...
+        # line runs a command named #, and a trailing comment becomes extra arguments.
+        readme = (LAYA.parent / "README.md").read_text()
+        section = laya_section(readme)
+        blocks = re.findall(r"```sh\n(.*?)```", section, re.S)
+        self.assertGreaterEqual(len(blocks), 3)
+        for block in blocks:
+            for line in textwrap.dedent(block).splitlines():
+                self.assertNotRegex(line, r"(^|\s)#", "comment in a pasted shell block: %r" % line)
     def test_the_service_mounts_an_optional_calibration(self):
         pod = self.deployment["spec"]["template"]["spec"]
         (container,) = pod["containers"]
