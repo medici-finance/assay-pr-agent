@@ -112,7 +112,13 @@ func Measure(examples []Example, t float64) Metrics {
 			}
 		}
 		if e.Answered && e.Answer >= 0 && e.Answer < len(q) {
-			best = e.Answer
+			// The service's own pick: on a tie of rounded probabilities it is laya's choice.
+			// With Orders, a temperature can change which option the averaged answer favours
+			// (with three or more options), so the pick is the caller's, the most probable
+			// option of the calibrated average, and the answer given only breaks a tie.
+			if len(e.Orders) == 0 || q[e.Answer] >= q[best] {
+				best = e.Answer
+			}
 		}
 		for i, v := range q {
 			d := v

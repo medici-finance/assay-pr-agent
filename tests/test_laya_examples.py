@@ -98,6 +98,20 @@ class LayaExamplesTests(unittest.TestCase):
         self.assertEqual(len(examples), 1)
         self.assertTrue(examples[0]["source"].startswith(project + "/"))
 
+    def test_a_change_recorded_only_under_an_old_spelling_is_exported(self):
+        self.review("a", [finding()])
+        self.review("b", [finding()])
+        self.review("c", [])
+        self.dispose(CHANGE, "fixed")
+        project, _ = outcomes.scope(CHANGE)
+        legacy = project.replace("https://github.com", "https://GitHub.com:443")
+        with closing(sqlite3.connect(self.state / outcomes.NAME)) as db:
+            for table in ("findings", "reviewed_heads", "finding_dispositions"):
+                db.execute(f"UPDATE {table} SET project=?", (legacy,))
+            db.commit()
+        examples, _ = self.export()
+        self.assertEqual([(e["label"], e["evidence"]) for e in examples], [("defect", "disposition:fixed")])
+
     def test_still_open_is_skipped_until_the_change_settles_then_ignored_is_nit(self):
         for head in "abc":
             self.review(head, [finding()])

@@ -189,3 +189,20 @@ func TestMeasureScalesEachOrderThenAverages(t *testing.T) {
 		t.Fatalf("the test does not tell the two calculations apart: %v vs %v", got, want)
 	}
 }
+
+func TestWithOrdersTheJudgedAnswerIsTheCallersPick(t *testing.T) {
+	// One order sharply favours a, the other mildly favours b over c: the raw average picks a,
+	// but after a large temperature the calibrated average picks c, which is what a caller reads.
+	orders := [][]float64{{0.97, 0.01, 0.02}, {0.0, 0.55, 0.45}}
+	ex := Example{P: []float64{0.485, 0.28, 0.235}, Orders: orders, Label: 2, Answer: 0, Answered: true}
+	q := ex.Calibrated(10)
+	if !(q[2] > q[0] && q[2] > q[1]) {
+		t.Fatalf("the test does not reach a changed pick: %v", q)
+	}
+	if m := Measure([]Example{ex}, 10); m.Accuracy != 1 {
+		t.Errorf("accuracy %v; the caller's pick at T=10 is c, the right option", m.Accuracy)
+	}
+	if m := Measure([]Example{ex}, 1); m.Accuracy != 0 {
+		t.Errorf("accuracy %v at T=1, where the pick is the answered a", m.Accuracy)
+	}
+}
