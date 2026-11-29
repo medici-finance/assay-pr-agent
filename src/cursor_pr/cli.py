@@ -18,7 +18,7 @@ import httpx
 from unidiff.errors import UnidiffParseError
 import yaml
 
-from . import context, drift, engine, history, monthly_budget, providers, receipt, sarif, scanners, severity, usage
+from . import context, drift, engine, history, monthly_budget, providers, receipt, sarif, scanners, setting_references, severity, usage
 from .scanners import fence
 from .login import auth_mode, login_directory
 from .setup import (locked, apply_saved_setup, load_provider_key, max_findings, max_input_tokens, state_dir,
@@ -697,6 +697,8 @@ def publish(address, head, report, *, project=None, state=None):
         body.extend(["", *history.summary(report["qualgen"]), ""])
     if "drift" in report:
         body.extend(["", *drift.summary(report["drift"]), ""])
+    if "setting_references" in report:
+        body.extend(setting_references.summary(report["setting_references"]))
     if not_reviewable := report.get("not_reviewable"):
         listed = ", ".join(fence(path, 200) for path in not_reviewable[:20])
         extra_files = len(not_reviewable) - 20
@@ -1000,6 +1002,8 @@ def execute_review(args, verification_resources):
             advisory = dict(cap=cap, items=[], omitted=Counter())
             proof["advisories"] = advisory
         checks = scan_files(checkout, change.head, files, base_root=root, base=patch_base, **proof)
+        settings = (None if args.visual or args.path else
+                    setting_references.scan(checkout, change.head, files, base_root=root, base=patch_base))
         deadline = time.monotonic() + 180
         for tool, path in missing:
             remaining = deadline - time.monotonic()
@@ -1153,6 +1157,8 @@ def execute_review(args, verification_resources):
         report["pre_existing_advisories"] = advisory
     if static:
         report["static_checks"] = [static[key] for key in sorted(static)]
+    if settings is not None:
+        report["setting_references"] = settings
     if backend == "cursor" and os.getenv("REVIEW_CURSOR_TEAM_ID"):
         report["cursor_team_id"] = os.environ["REVIEW_CURSOR_TEAM_ID"]
     if qualgen:
