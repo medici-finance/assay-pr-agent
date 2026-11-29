@@ -214,6 +214,47 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(json.loads(self.worker.path(other).read_text())["state"], "blocked")
 
     @patch("cursor_pr.shepherd_worker.propose")
+    def test_stale_forge_head_after_own_push_waits(self, propose):
+        self.reviewed(self.snap.head, ["wrong result"])
+        new = self.repo.repair_commit.return_value = "c"*40
+        propose.return_value = Mock(status="proposed", patch=b"patch")
+        self.worker.process(self.job)
+        self.repo.push.assert_called_once()
+        # The forge still reports the replaced head for a moment.
+        self.worker.process(self.job)
+        self.assertEqual(self.queue.active(), [self.job])
+        self.forge.snapshot.return_value = replace(self.snap, head=new)
+        self.reviewed(new)
+        self.worker.process(self.job)
+        self.assertEqual(self.record()["state"], "ready")
+        self.assertNotIn("previous", self.record())
+
+    @patch("cursor_pr.shepherd_worker.propose")
+    def test_reset_to_the_replaced_head_after_confirmation_is_another_writer(self, propose):
+        self.reviewed(self.snap.head, ["wrong result"])
+        new = self.repo.repair_commit.return_value = "c"*40
+        propose.return_value = Mock(status="proposed", patch=b"patch")
+        self.worker.process(self.job)
+        self.forge.snapshot.return_value = replace(self.snap, head=new)
+        self.worker.process(self.job)
+        self.forge.snapshot.return_value = self.snap
+        self.worker.process(self.job)
+        self.assertEqual(self.record()["state"], "blocked")
+
+    @patch("cursor_pr.shepherd_worker.propose")
+    def test_unchanged_pipeline_report_does_not_mark_new_job_failure_as_repeat(self, propose):
+        new = self.repo.repair_commit.return_value = "c"*40
+        propose.return_value = Mock(status="proposed", patch=b"patch")
+        report = "Failed test cases: Suite/test_x"
+        self.forge.snapshot.return_value = replace(self.snap, evidence=(report,), ci_identities=("job-a",))
+        self.reviewed(self.snap.head)
+        self.worker.process(self.job)
+        self.forge.snapshot.return_value = replace(self.snap, head=new, evidence=(report,), ci_identities=("job-b",))
+        self.reviewed(new)
+        self.worker.process(self.job)
+        self.assertEqual(propose.call_count, 2)
+
+    @patch("cursor_pr.shepherd_worker.propose")
     def test_persistent_subset_is_a_handoff(self, propose):
         new = self.repo.repair_commit.return_value = "c"*40
         propose.return_value = Mock(status="proposed", patch=b"patch")
