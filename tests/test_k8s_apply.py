@@ -234,6 +234,25 @@ class ManualInstallTests(TestCase):
         self.assertEqual(cluster["objects"]["ScaledObject", "shepherd"], scaler)
         self.assertEqual(cluster["objects"]["Deployment", "pr-agent-reviewer"]["spec"]["replicas"], 1)
 
+    def test_a_workload_with_a_live_scaler_waits_for_the_probe(self):
+        # A scaler named after its target, as KEDA users often do, is not mistaken for the runtime.
+        scaler = {"apiVersion": "keda.sh/v1alpha1", "kind": "ScaledObject",
+                  "metadata": {"name": "pr-agent-shepherd", "namespace": "pr-agent-isolated"},
+                  "spec": {"scaleTargetRef": {"name": "pr-agent-shepherd"}}}
+        objects = self.rendered_objects() + [scaler]
+        cluster = self.cluster()
+        self.install(cluster, objects)
+        cluster["events"].clear()
+        cluster["reach"]["pr-agent-reviewer"] = True
+        for doc in objects:
+            if (doc["kind"], doc["metadata"]["name"]) == ("Deployment", "pr-agent-shepherd"):
+                doc["spec"]["template"]["metadata"]["annotations"] = {"site/revision": "2"}
+        with self.assertRaises(RuntimeError):
+            self.install(cluster, objects, clock=count(0, 1).__next__, timeout=20)
+        shepherd = cluster["objects"]["Deployment", "pr-agent-shepherd"]
+        self.assertNotIn("annotations", shepherd["spec"]["template"]["metadata"])
+        self.assertIn(("workloads", {"pr-agent-setup": 0}), cluster["events"])
+
     def test_a_timed_out_call_does_not_hide_an_earlier_observation(self):
         cluster = self.cluster(dns={"pr-agent-reviewer": False})
         fake, checks = cluster["kubectl"], []

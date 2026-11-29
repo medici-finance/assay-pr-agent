@@ -338,7 +338,8 @@ def reconcile(stream, timeout=PROBE_TIMEOUT):
     # A probe pod carries its runtime's labels. Deployment and Rollout selectors include a
     # pod-template hash, so their controllers never adopt it; a bare ReplicaSet would.
     def runtime(name):
-        found = [doc for doc in workloads if doc["metadata"].get("name") == name]
+        # A KEDA scaler is often named after its target, so it is not a candidate.
+        found = [doc for doc in workloads if doc["metadata"].get("name") == name and group(doc) != "keda.sh"]
         if len(found) > 1 or found and not (
                 (group(found[0]), found[0]["kind"]) in (("apps", "Deployment"), ("argoproj.io", "Rollout"))
                 and found[0]["metadata"].get("namespace") and found[0].get("spec", {}).get("template")):
@@ -353,8 +354,13 @@ def reconcile(stream, timeout=PROBE_TIMEOUT):
         raise ValueError(f"Expected {SHEPHERD} in the same namespace as {REVIEWER}")
     # Each isolated runtime is probed under its own labels; the shepherd only when it is enabled,
     # by its replica count or by an autoscaler that could start it.
+    def paused(doc):
+        return doc["metadata"].get("annotations", {}).get("autoscaling.keda.sh/paused-replicas") == "0"
+
     scaled = {doc.get("spec", {}).get("scaleTargetRef", {}).get("name") for doc in workloads
               if group(doc) == "keda.sh"}
+    live = {doc.get("spec", {}).get("scaleTargetRef", {}).get("name") for doc in workloads
+            if group(doc) == "keda.sh" and not paused(doc)}
     enabled = shepherd and (shepherd["spec"].get("replicas", 1) != 0 or SHEPHERD in scaled)
     runtimes = [reviewer] + ([shepherd] if enabled else [])
     for namespace in namespaces:
@@ -370,10 +376,11 @@ def reconcile(stream, timeout=PROBE_TIMEOUT):
             create_absent(at_zero(doc), "--save-config")
     # Scaling a workload down, or pausing its KEDA scaler at zero, starts no pod, so it is applied
     # before the probe. A failed probe then still stops a worker the overlay is taking offline.
+    # A workload that a live scaler targets is left out: the scaler would start its new template.
     quiesce = [doc for doc in workloads
                if (group(doc), doc["kind"]) in SCALABLE and doc.get("spec", {}).get("replicas", 1) == 0
-               or group(doc) == "keda.sh" and doc["metadata"].get("annotations", {}).get(
-                   "autoscaling.keda.sh/paused-replicas") == "0"]
+               and doc["metadata"]["name"] not in live
+               or group(doc) == "keda.sh" and paused(doc)]
     if quiesce:
         apply({"apiVersion": "v1", "kind": "List", "items": quiesce})
     probe(runtimes, timeout)
