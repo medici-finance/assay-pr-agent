@@ -1,5 +1,6 @@
 from contextlib import closing
 from datetime import date, datetime, timezone
+import json
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -210,6 +211,45 @@ class ReviewUsageTests(unittest.TestCase):
             db.execute("INSERT INTO review_attempts VALUES ('b', ?, 3, 83, 'codex', '2026-11-02', 'None')", (self.project,))
         row = self.report()["repositories"][0]["providers"][0]
         self.assertEqual((row["reviews"], row["incomplete_attempts"]), (3, 3))
+
+    def retried_pass(self, *attempts):
+        """A pass row exactly as cli.run_pass records an interrupted attempt and its retry."""
+        outcomes = iter(attempts)
+
+        def attempt(row, *_, **__):
+            state, invocations, usage_sample = next(outcomes)
+            row.update(state=state, model_invocations=invocations)
+            if usage_sample is not None:
+                row["model_usage"] = usage_sample
+            return ({"findings": []}, None, False) if state != "failed" else (None, "timed out", True)
+
+        row = {"estimated_input_tokens": 50}
+        with patch.object(cli, "run_attempt", side_effect=attempt):
+            cli.run_pass(row, "prompt", {}, None, None, cap=1, timeout=1, retry_head=lambda: "admitted", remaining=100)
+        return row
+
+    def summarize(self, row):
+        report = {"passes": [row], "findings": [], "model_invocations": row["model_invocations"],
+                  "model_usage": row.get("model_usage"), "cursor_invocations": 0, "checks": [],
+                  "estimated_input_tokens": row["estimated_input_tokens"], "max_input_tokens": 1000, "cache_hit": False, "state": "reviewed"}
+        report["receipt"] = cli.receipt.build(report)
+        return json.loads(usage.summary(report))
+
+    def test_retry_after_an_unreported_call_is_accounted_per_attempt(self):
+        both = {"input_tokens": 15, "output_tokens": 2}
+        value = self.summarize(self.retried_pass(("failed", 1, None), ("called", 1, both)))
+        self.assertEqual((value["calls"], value["estimate"], value["missing_usage"]), (2, 100, True))
+
+    def test_retry_with_both_attempts_reported_has_complete_usage(self):
+        value = self.summarize(self.retried_pass(("failed", 1, {"input_tokens": 10, "output_tokens": 1}),
+                                                 ("called", 1, {"input_tokens": 15, "output_tokens": 2})))
+        self.assertEqual((value["calls"], value["estimate"], value["missing_usage"]), (2, 100, False))
+        self.assertEqual(value["tokens"], {"input": 25, "output": 3})
+
+    def test_retry_answered_from_cache_reserves_only_the_first_attempt(self):
+        value = self.summarize(self.retried_pass(("failed", 1, {"input_tokens": 10, "output_tokens": 1}),
+                                                 ("cached", 0, None)))
+        self.assertEqual((value["calls"], value["estimate"], value["missing_usage"]), (1, 50, False))
 
     def test_unexpected_report_shape_does_not_block_publication(self):
         request = (self.project, 3, 81)

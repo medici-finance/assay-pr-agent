@@ -305,7 +305,8 @@ def run_pass(row, prompt, anchors, args, source, *, cap, timeout, originals=None
     # The second attempt reserves its own prompt against any monthly allowance.
     second = {"estimated_input_tokens": cost}
     retried, retry_error, _ = run_attempt(second, prompt, anchors, args, source, cap=cap, timeout=timeout, **options)
-    row["retry"].update(state=second["state"], second_usage_reported="model_usage" in second)
+    row["retry"].update(state=second["state"], second_usage_reported="model_usage" in second,
+                        second_invocations=second["model_invocations"])
     if second["state"] == "monthly-budget-skipped":
         # Nothing was reserved or called, so the pass keeps its first estimate and the timeout error.
         row["budget_reason"] = second["budget_reason"]

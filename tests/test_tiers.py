@@ -124,7 +124,7 @@ class TierTests(unittest.TestCase):
         self.assertEqual(len(attempts), 2)
         self.assertEqual(attempts[0], attempts[1])
         self.assertEqual(report["passes"][0]["retry"], {
-            "state": "called", "first_usage_reported": True, "second_usage_reported": True,
+            "state": "called", "first_usage_reported": True, "second_usage_reported": True, "second_invocations": 1,
         })
         self.assertEqual(report["estimated_input_tokens"], 2 * repeated["estimated_input_tokens"])
         self.assertLessEqual(report["estimated_input_tokens"], report["max_input_tokens"])

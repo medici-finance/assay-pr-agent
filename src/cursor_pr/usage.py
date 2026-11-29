@@ -135,24 +135,48 @@ def start(state, request, provider):
     return {"id": attempt, "admitted": now}
 
 
+def provider_attempts(report):
+    """(reserved estimate, usage reported) for each attempt that started a provider call.
+
+    A pass retried after an interruption records both attempts in its `retry` record and its
+    estimate already holds both reservations; any other pass is one attempt."""
+    passes = report.get("passes")
+    if not passes:
+        sample = usage_totals(report.get("model_usage"))
+        return [(report["estimated_input_tokens"], {"input", "output"} <= sample.keys())]
+    attempts = []
+    for row in passes:
+        if not row.get("model_invocations"):
+            continue
+        sample = usage_totals(row.get("model_usage"))
+        complete = {"input", "output"} <= sample.keys()
+        retry = row.get("retry") or {}
+        if not retry:
+            attempts.append((row["estimated_input_tokens"], complete))
+        elif not retry.get("second_invocations"):
+            attempts.append((row["estimated_input_tokens"], complete and retry["first_usage_reported"]))
+        else:
+            # The pass usage is the sum of both attempts, so each must have reported its own.
+            first = row["estimated_input_tokens"] // 2
+            attempts += [(first, complete and retry["first_usage_reported"]),
+                         (row["estimated_input_tokens"] - first, complete and retry["second_usage_reported"])]
+    return attempts
+
+
 def summary(report):
     """Numeric metadata only: no patch, source, model text or credential."""
     calls = report["receipt"]["model_calls"]
-    passes = report.get("passes")
-    if calls == 0:
-        estimated = 0
-    elif passes:
-        estimated = sum(row["estimated_input_tokens"] for row in passes if row.get("model_invocations"))
-    else:
-        estimated = report["estimated_input_tokens"]
+    attempts = provider_attempts(report) if calls else []
+    if calls and not attempts:
+        # Calls outside any recorded pass have no estimate of their own; their usage is the receipt's.
+        attempts = [(0, {"input", "output"} <= report["receipt"]["usage"].keys())]
+    estimated = sum(estimate for estimate, _ in attempts)
     findings = Counter()
     for row in report["findings"]:
         severity = row.get("severity")
         findings[severity if severity in SEVERITIES else "unknown"] += 1
     billed = report["receipt"]["usage"]
-    measured = [usage_totals(row.get("model_usage")) for row in passes or () if row.get("model_invocations")]
-    missing_usage = calls is None or any(
-        not {"input", "output"} <= sample.keys() for sample in measured or ([billed] if calls else []))
+    missing_usage = calls is None or not all(reported for _, reported in attempts)
     return json.dumps(dict(calls=calls, estimate=estimated, tokens=billed, severity=findings,
                            cache_hit=report.get("cache_hit", False), missing_usage=missing_usage))
 
