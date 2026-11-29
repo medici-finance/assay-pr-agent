@@ -24,7 +24,7 @@ from .discovery import poll_project, refresh_shepherd_commands, retry_command
 from .manager import ConfigurationWatch
 from .source import receipt_state, replacement_receipt, valid_sha
 from .login import auth_mode, ensure_session, login_directory
-from . import acknowledge, buildinfo, history, setup, providers
+from . import acknowledge, buildinfo, history, setting_references, setup, providers
 
 log = logging.getLogger(__name__)
 
@@ -447,9 +447,12 @@ def private_result(stdout, head):
             bounded.append(finding)
             remaining -= size
         omitted = report.get("omitted_findings", 0) + len(findings) - len(bounded)
+        context = {}
+        if groups := setting_references.continuity(report.get("setting_references", {})):
+            context["setting_groups"] = groups
         if omitted:
-            return dict(head=head, state=incomplete(state), findings=bounded, omitted_findings=omitted)
-        return dict(head=head, state=state, findings=findings)
+            return dict(head=head, state=incomplete(state), findings=bounded, omitted_findings=omitted, **context)
+        return dict(head=head, state=state, findings=findings, **context)
     except (AttributeError, KeyError, IndexError, TypeError, ValueError):
         return failed
 
