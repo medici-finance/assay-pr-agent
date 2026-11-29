@@ -220,6 +220,17 @@ class SummaryScannerTests(unittest.TestCase):
         self.assertIn("OSV-FIXTURE-9 fixturelib 1.0.0", crowded)
         self.assertNotIn("word", crowded)
 
+    def test_a_description_naming_a_withheld_identifier_or_private_repository_is_left_out(self):
+        def row(text):
+            advisory = [{"line": None, "rule": "OSV-FIXTURE-7", "message": "fixturelib 1.0.0", "advisory_summary": text}]
+            return scanners.summary([scanners.completed("osv-scanner", LOCK, "local", advisory)])[2]
+        settings = {"REVIEW_WITHHELD_IDENTIFIERS": "Project-Nightjar, ", "REVIEW_PRIVATE_REPOSITORIES": "acme/secret-repo"}
+        with patch.dict(os.environ, settings):
+            for text in ("Seen first in project-nightjar builds", "Fixed in ACME/Secret-Repo#4"):
+                with self.subTest(text=text):
+                    self.assertTrue(row(text).endswith("OSV-FIXTURE-7 fixturelib 1.0.0 `"), row(text))
+            self.assertIn("— Incomplete validation", row("Incomplete validation"))
+
     def files_sorted(self):
         return sorted(self.files, key=lambda item:item.path)
 

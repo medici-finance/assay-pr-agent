@@ -240,13 +240,25 @@ def fence(value, limit=None):
     return f"{marks} {text} {marks}"
 
 
+def withheld(text):
+    """Whether text names what the forge helper refuses to publish on an internal or public project.
+
+    The same settings the helper is given: a description that names one would make it refuse the
+    whole comment, so the description is left out instead.
+    """
+    names = [*os.getenv("REVIEW_WITHHELD_IDENTIFIERS", "").split(","),
+             *os.getenv("REVIEW_PRIVATE_REPOSITORIES", "").split(",")]
+    lowered = text.lower()
+    return any(name.strip() and name.strip().lower() in lowered for name in names)
+
+
 def with_description(finding, text):
     """An advisory row with its description in the room the row cap leaves, cut visibly if it must be.
 
     The advisory ID, package and version come first and are never shortened for the description.
     """
     room = ROW_LIMIT - len(finding) - len(" — ")
-    if not text or room < 2:
+    if not text or room < 2 or withheld(text):
         return finding
     if len(text) > room:
         text = text[:room - 1].rstrip() + "…"
