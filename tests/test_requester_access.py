@@ -63,16 +63,17 @@ class RequesterAccessTests(unittest.TestCase):
             "/repos/acme/app/collaborators/writer/permission": (200, {"permission": "write", "user": user}),
         }
         self.assertTrue(self.allowed(self.github, paths))
-        for result in ((404, {}), (200, {})):
-            self.assertIsNone(self.allowed(self.github, {**paths, "/repos/acme/app/collaborators/writer/permission": result}))
+        # An unreliable read withholds authorization for a later poll; only a real denial is False.
+        for result in ((404, {}), (301, {}), (403, {}), (200, {})):
+            with self.subTest(result=result):
+                self.assertIsNone(self.allowed(self.github, {**paths, "/repos/acme/app/collaborators/writer/permission": result}))
         for result in ((200, {"permission": "read", "user": user}),
                        (200, {"permission": "write", "user": dict(user, id=16)}),
-                       (200, {"permission": "write", "user": dict(user, type="Bot")}),
-                       (301, {}), (403, {}), (200, {})):
+                       (200, {"permission": "write", "user": dict(user, type="Bot")})):
             with self.subTest(result=result):
-                self.assertFalse(self.allowed(self.github, {**paths, "/repos/acme/app/collaborators/writer/permission": result}))
+                self.assertIs(self.allowed(self.github, {**paths, "/repos/acme/app/collaborators/writer/permission": result}), False)
         fork = dict(pr, head={"repo": {"id": 18, "full_name": "writer/app"}})
-        self.assertFalse(self.allowed(self.github, {"/repos/acme/app/pulls/3": (200, fork)}))
+        self.assertIs(self.allowed(self.github, {"/repos/acme/app/pulls/3": (200, fork)}), False)
 
     def test_gitlab_requires_active_human_and_effective_write_membership(self):
         root = "/api/v4/projects/acme%2Fapp"
@@ -93,13 +94,13 @@ class RequesterAccessTests(unittest.TestCase):
             f"{root}/members/all/42": dict(member, expires_at="2020-01-01"),
         }
         for path, value in cases.items():
-            self.assertFalse(self.allowed(self.gitlab, {**paths, path: (200, value)}))
+            self.assertIs(self.allowed(self.gitlab, {**paths, path: (200, value)}), False)
         for level in (20, 25, "30", None):
-            self.assertFalse(self.allowed(self.gitlab, {**paths, f"{root}/members/all/42": (200, dict(member, access_level=level))}))
+            self.assertIs(self.allowed(self.gitlab, {**paths, f"{root}/members/all/42": (200, dict(member, access_level=level))}), False)
         awaiting = dict(member, membership_state="awaiting")
         missing_expiry = {key: value for key, value in member.items() if key != "expires_at"}
         for value in (awaiting, missing_expiry):
-            self.assertFalse(self.allowed(self.gitlab, {**paths, f"{root}/members/all/42": (200, value)}))
+            self.assertIs(self.allowed(self.gitlab, {**paths, f"{root}/members/all/42": (200, value)}), False)
 
     def test_a_missing_account_or_membership_is_a_denial_and_other_failures_stay_unknown(self):
         repo = {"id": 17, "full_name": "acme/app"}
