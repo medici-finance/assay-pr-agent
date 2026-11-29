@@ -312,14 +312,19 @@ class ShepherdQueue:
                                        (project, holder, now)).fetchall()
 
     def reserve_probe(self, job, candidate):
+        """Reserve the next forge probe; return its number (1-3), or 0 when none is left or due."""
         now = time.time()
-        return bool(self.connection.execute("""INSERT INTO handoff_rechecks
+        reserved = bool(self.connection.execute("""INSERT INTO handoff_rechecks
             SELECT p.project,p.number,p.comment,p.candidate,1,?,'pending' FROM pushes p
             JOIN runs r USING(project,number,comment) WHERE p.project=? AND p.number=? AND p.comment=?
             AND p.candidate=? AND p.confirmed=0 AND r.status!='active'
             ON CONFLICT(project,number,comment,candidate) DO UPDATE
             SET attempts=attempts+1,next_probe=excluded.next_probe
             WHERE attempts<3 AND next_probe<=?""", (now+60, *job, candidate, now)).rowcount)
+        if not reserved:
+            return 0
+        return self.connection.execute("""SELECT attempts FROM handoff_rechecks WHERE project=? AND number=?
+            AND comment=? AND candidate=?""", (*job, candidate)).fetchone()[0]
 
     def settle_absent(self, job, candidate):
         probes = self.connection.execute("""SELECT attempts FROM handoff_rechecks

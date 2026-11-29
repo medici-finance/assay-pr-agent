@@ -560,7 +560,7 @@ class HandoffTests(unittest.TestCase):
         runtime = self.runtime()
         self.assertTrue(self.worker.admit_push(self.job, self.head, self.next, kind="merge"))
         self.queue.commands(*self.job[:2], [(12, 17, "/shepherd stop")])
-        runtime.save(self.job, {"commits": [], "candidate": self.next, "kind": "merge", "negative_reads": 2, "probes": 2})
+        runtime.save(self.job, {"commits": [], "candidate": self.next, "kind": "merge", "negative_reads": 2})
         self.forge.last_change_head.return_value = "d"*40
         self.forge.contains_commit.return_value = present
         for seen in (1000, 1060):
@@ -579,8 +579,17 @@ class HandoffTests(unittest.TestCase):
             with patch("cursor_pr.shepherd_queue.time.time", return_value=seen), self.assertNoLogs(level="ERROR"):
                 runtime.reconcile_inactive()
         path = runtime.observation_path(self.job, self.next)
-        self.assertTrue(path.with_suffix(".reported").is_file() or path.exists())
+        self.assertTrue(path.with_suffix(".reported").is_file())
         self.assertEqual(self.queue.inactive_pushes(self.project), [])
+
+    def test_ledger_numbers_each_reserved_probe(self):
+        self.assertTrue(self.worker.admit_push(self.job, self.head, self.next, kind="merge"))
+        self.queue.commands(*self.job[:2], [(12, 17, "/shepherd stop")])
+        for attempt in range(3):
+            with patch("cursor_pr.shepherd_queue.time.time", return_value=1000 + attempt * 60):
+                self.assertEqual(self.worker.reserve_probe(self.job, self.next), attempt + 1)
+        with patch("cursor_pr.shepherd_queue.time.time", return_value=2000):
+            self.assertEqual(self.worker.reserve_probe(self.job, self.next), 0)
 
     def test_final_positive_observation_replays_after_restart_and_reports_undo_without_forge_probe(self):
         runtime, path = self.final_probe(True)
