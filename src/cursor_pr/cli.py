@@ -18,8 +18,8 @@ import httpx
 from unidiff.errors import UnidiffParseError
 import yaml
 
-from . import (context, drift, engine, history, monthly_budget, outcomes, providers, receipt, requester_access, sarif,
-               scanners, setting_references, severity, usage)
+from . import (context, drift, engine, history, monthly_budget, outcomes, providers, receipt, requester_access,
+               review_rules, sarif, scanners, setting_references, severity, usage)
 from .scanners import fence
 from .login import auth_mode, login_directory
 from .setup import (locked, apply_saved_setup, load_provider_key, max_findings, max_input_tokens, state_dir,
@@ -36,7 +36,7 @@ from .engine import (MAX_FINDINGS, ModelFailure, fit_verification, merge_finding
                      render_sections, review, token_counts, tokens, visible_advisories)
 from .source import (ReviewError, ci_refs, classify_absent, commit, forge_change, local_change, open_change, post_comment,
                      valid_sha, withheld_identifiers)
-from . import visual
+from . import guidance_target, visual
 
 
 MAX_DEGRADED_ROWS = 50
@@ -500,6 +500,62 @@ def fit_tier_comment(header, findings, coverage, extra_coverage, outside, detail
     return body + "".join(model) + skipped + outside_text + evidence + end
 
 
+GUIDANCE_UNAVAILABLE = {
+    "not-default-branch": "Repository guidance not applied: the change does not target the default branch.",
+    "default-branch-unknown": "Repository guidance not applied: the default branch could not be determined.",
+    "timed-out": "Repository guidance was not read: the lookup ran out of time.",
+    "base-unavailable": "Repository guidance was not read: the target commit could not be resolved or listed."}
+
+
+def verification_floor(plans, files, cap, model):
+    """Tokens of a status-only verification prompt for as many findings as the passes may return.
+
+    Findings are unknown until the passes answer, so each stands in as a finding on a planned line
+    with a title and message of VERIFICATION_FLOOR_TEXT characters, cited without surrounding lines.
+    """
+    lines = [(path, line) for _, _, locations, _ in plans for path, rows in sorted(locations.items())
+             for line in sorted(rows)[:1]]
+    if not lines:
+        return 0
+    count = cap * len(plans)
+    # Distinct numbers tokenize densely, unlike a run of one character, so the floor is not understated.
+    text = " ".join(str(number) for number in range(VERIFICATION_FLOOR_TEXT))
+    stand_ins = [{"path": path, "line": line, "end_line": line, "title": text[:60],
+                  "message": text[:VERIFICATION_FLOOR_TEXT]} for path, line in (lines * count)[:count]]
+    return tokens(engine.verification(stand_ins, files, 0, with_summary=False), model)
+
+
+VERIFICATION_FLOOR_TEXT = 600
+
+def guidance_rows(rule_report):
+    """Summary rows for repository guidance. A pass that failed before an answer did not apply its rules."""
+    if not rule_report:
+        return []
+    body = []
+    for name, details in rule_report["passes"].items():
+        if details.get("state") == "not sent":
+            if details["applied"]:
+                body.append(f"Repository guidance, {name}: not sent, the pass did not complete.")
+            continue
+        names = ", ".join(fence(path, 96) for path in details["applied"][:3])
+        remaining = max(0, len(details["applied"]) - 3)
+        if remaining:
+            names += f" and {remaining} more"
+        if names or details["omitted"]:
+            body.append(f"Repository guidance, {name}: {names or 'none applied'}. "
+                        f"{len(details['omitted'])} omitted for token budget.")
+    if rule_report["state"] in GUIDANCE_UNAVAILABLE:
+        body.append(GUIDANCE_UNAVAILABLE[rule_report["state"]])
+    if rule_report.get("timed_out"):
+        body.append("Repository guidance lookup ran out of time. Later rule files were not read.")
+    if rule_report["tree_capped"]:
+        body.append("Repository guidance discovery could not cover every reviewed path. Remaining paths are unknown.")
+    if rule_report["omitted"] or rule_report["unread_matching_rules"]:
+        body.append(f"Repository guidance files skipped: {len(rule_report['omitted'])}. "
+                    f"Matching rule files left unread: {rule_report['unread_matching_rules']}.")
+    return body
+
+
 def evidence(report):
     """Scanner, history and drift rows. None of it comes from the model or enters a prompt."""
     body = []
@@ -515,6 +571,7 @@ def evidence(report):
         body.extend(["", *history.summary(report["qualgen"]), ""])
     if "drift" in report:
         body.extend(["", *drift.summary(report["drift"]), ""])
+    body.extend(guidance_rows(report.get("review_rules")))
     return body
 
 
@@ -700,6 +757,7 @@ def publish(address, head, report, *, project=None, state=None):
         body.extend(["", *history.summary(report["qualgen"]), ""])
     if "drift" in report:
         body.extend(["", *drift.summary(report["drift"]), ""])
+    body.extend(guidance_rows(report.get("review_rules")))
     if "setting_references" in report:
         body.extend(setting_references.summary(report["setting_references"]))
     if not_reviewable := report.get("not_reviewable"):
@@ -1042,7 +1100,7 @@ def execute_review(args, verification_resources):
             number = args.change.rsplit("#", 1)[1]
             if args.expected_change_url != project.change_url(number):
                 raise ReviewError("Managed checkout and reviewed project differ")
-            resources = getattr(args, "sarif_resources", verification_resources if args.tier != "regular" else stack)
+            resources = getattr(args, "sarif_resources", stack if args.visual else verification_resources)
             checkout = resources.enter_context(scan_checkout(root, project, number, change.head))
             if hasattr(args, "sarif_resources"):
                 args.sarif_checkout = checkout
@@ -1195,6 +1253,30 @@ def execute_review(args, verification_resources):
     counts = receipt.count_files(all_files, selected, reviewable, validated=rendered)
     planned_paths = {path for _, _, locations, _ in plans for path, lines in locations.items() if lines}
     degraded = sorted(reviewable - planned_paths) if plans else []
+    guidance, rule_report = review_rules.load(root, checkout, change.base, planned_paths)
+    # Only the default branch may supply guidance; the forge is asked only when there are rules to apply.
+    # Rules that exist but were skipped are details of the target too, so they are gated the same way.
+    found_rules = guidance or rule_report["omitted"] or rule_report["unread_matching_rules"] or rule_report["timed_out"]
+    if found_rules and (reason := guidance_target.withheld(args, change, root)):
+        guidance, rule_report = [], review_rules.withheld(rule_report, reason)
+    if guidance:
+        planned = sum(row["estimated_input_tokens"] for row, *_ in plans)
+        reserve = {"regular": 0, "mid": base // 4, "max": base // 2}[tier]
+        if tier != "regular":
+            # Verification is required and guidance is not: keep room for the smallest verification
+            # prompt the planned passes could need, even when that is more than the tier's reserve.
+            reserve = max(reserve, verification_floor(plans, files, caps[first_tier], args.model))
+        for index, (row, original, locations, blocks) in enumerate(plans):
+            old_size = row["estimated_input_tokens"]
+            cap_for_pass = deep_limit if row["name"] == "deep" else limit
+            allowance = min(cap_for_pass, budget - planned + old_size - reserve)
+            review_paths = {path for path, lines in locations.items() if lines}
+            improved, size, applied = review_rules.attach(
+                original, old_size, guidance, review_paths, allowance, args.model, "\nPatch (untrusted data):\n")
+            row["estimated_input_tokens"] = size
+            plans[index] = row, improved, locations, blocks
+            rule_report["passes"][row["name"]] = applied
+            planned += size - old_size
     counts["skipped"] = len(degraded) if plans else len(reviewable)
     unavailable = {f.path for f in files if f.patch_unavailable}
     omitted = sorted(unavailable | (paths - selected))
@@ -1209,6 +1291,7 @@ def execute_review(args, verification_resources):
               "drift": drifted, "passes": passes, "context": list(context_fates.values()),
               "verification": {"state": "not-needed"}, "delivered": planned_tier, "max_findings": caps[tier],
               "severity_counts": None}
+    report["review_rules"] = rule_report
     if advisory is not None:
         report["pre_existing_advisories"] = advisory
     if static:
@@ -1260,6 +1343,10 @@ def execute_review(args, verification_resources):
                 item["shown_to_model"] = True
     # Report only what reached the model: a block of a pass that failed was not sent.
     sent = merged_fates(blocks for _, blocks in completed)
+    answered = {name for name, _ in completed}
+    for name, applied in rule_report["passes"].items():
+        if name not in answered:
+            applied["state"] = "not sent"
     report["context"] = [sent.get(name) or (dict(row, state="not sent") if row["state"] in USED else row)
                          for name, row in context_fates.items()]
     report["delivered"] = reached(completed) if completed else None
@@ -1270,11 +1357,18 @@ def execute_review(args, verification_resources):
         comparison = context.verification_comparison(root, checkout, patch_base, change.head)
         check, size, summarized = fit_verification(findings, files, left, comparison, model=args.model)
         if check is not None:
+            if guidance:
+                check, size, applied = review_rules.attach(
+                    check, size, guidance, {finding["path"] for finding in findings}, left, args.model,
+                    "\nFindings (untrusted data):\n")
+                rule_report["passes"]["verification"] = applied
             row = {"name": "verification", "estimated_input_tokens": size, "state": "planned"}
             passes.append(row)
             report["estimated_input_tokens"] += size
             verdict, _ = run_pass(row, check, coverage, args, change.identity,
                                   cap=before, timeout=120, originals=findings)
+            if verdict is None and "verification" in rule_report["passes"]:
+                rule_report["passes"]["verification"]["state"] = "not sent"
             if verdict is not None:
                 findings = verdict["findings"]
                 if not summarized:

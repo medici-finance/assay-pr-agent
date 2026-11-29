@@ -1,0 +1,9 @@
+# Export-stage dependencies of laya's scripts/export_onnx.py (laya itself is installed --no-deps).
+torch==2.14.0
+transformers
+safetensors
+huggingface_hub
+numpy
+onnx
+onnxruntime
+onnxscript
