@@ -121,11 +121,11 @@ def is_request(project, number, note, since, commands=COMMANDS):
     return note.get("authorType") in (None, "", "User")
 
 
-def gitlab_notes(project, number):
+def gitlab_notes(project, number, *, deadline=None):
     base = os.environ.get("GITLAB_API_BASE", "").rstrip("/")
     if base != project.url.removesuffix("/" + project.slug) + "/api/v4":
         raise ReviewError("GITLAB_API_BASE must match the project's HTTPS instance /api/v4")
-    token = reviewer_token("gitlab", project.slug, project.checkout)
+    token = reviewer_token("gitlab", project.slug, project.checkout, deadline=deadline)
     return f"{base}/projects/{quote(project.slug, safe='')}/merge_requests/{number}/notes", token
 
 
@@ -163,7 +163,9 @@ def verified_gitlab_note(project, number, note, *, seconds=None):
     """GitLab's own copy of a listed command note, or None unless it is a public, unedited note by the same human."""
     # The list adapter omits note visibility and rounds GitLab timestamps to
     # seconds. Check both on this single candidate before a public response.
-    notes_url, token = gitlab_notes(project, number)
+    # A bounded read also bounds its token wait, as a role check does.
+    notes_url, token = gitlab_notes(
+        project, number, deadline=None if seconds is None else time.monotonic() + requester_access.TOKEN_SECONDS)
     url = f"{notes_url}/{note['databaseId']}"
     if seconds is None:
         response = httpx.get(url, headers={"PRIVATE-TOKEN": token}, follow_redirects=False, timeout=15, **client_options())

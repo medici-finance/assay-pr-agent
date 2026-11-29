@@ -616,8 +616,9 @@ class RequesterAccessTests(unittest.TestCase):
         note = self.review_note(project, 3, 42, 81)
         current = 100.0
 
-        def notes(project, number):
+        def notes(project, number, *, deadline):
             nonlocal current
+            self.assertEqual(deadline, current + requester_access.TOKEN_SECONDS)  # The token wait is bounded too.
             current += discovery.NOTE_SECONDS + 1  # The token read waited on another process's lock.
             return "https://gitlab.example/api/v4/projects/acme%2Fapp/merge_requests/3/notes", "test-token"
 
