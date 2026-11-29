@@ -379,7 +379,11 @@ either runtime accepted. Only the editor enforces the step. A runtime accepts an
 higher revision, because a role that was stopped or lagging must accept the total
 of the saves it missed. Setup listens on loopback and accepts JSON writes only through
 the operator port-forward. The namespace Role limits the Kubernetes PATCH to
-the seeded ConfigMap. The revision is a positive increasing integer. Schema
+the seeded ConfigMap. Known limit: the editor serves one request at a time, so a slow
+or stalled upload from one port-forward makes other editor requests wait until
+it finishes or the connection drops. Uploads are capped at 128 KiB and hold no
+lock while they stall, and anyone who can cause this already has port-forward
+access and can write any setting. The revision is a positive increasing integer. Schema
 1 requires `enabled` and accepts optional `max_input_tokens` (per model
 invocation), `max_total_tokens` (per adoption), `max_attempts` (one to five)
 and `requester_ids` (numeric IDs allowed to start a shepherd job). The
