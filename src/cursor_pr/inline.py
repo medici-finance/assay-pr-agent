@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import re
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
@@ -66,19 +67,29 @@ def comments(value):
 
 
 def github_comments(client, headers, endpoint):
-    """Read complete pages without trusting a server-supplied URL for the next request."""
-    for page in range(1, PAGES + 1):
+    """The change's comments, newest page first, up to PAGES pages.
+
+    The summary is among the newest comments, so a long conversation must not push it past the
+    pages read. Only the page number is taken from the last-page link; each request is built here.
+    """
+    def read(page):
         response = client.get(endpoint, params={"page": page, "per_page": 100}, headers=headers)
         response.raise_for_status()
         rows = response.json()
         if not isinstance(rows, list):
             raise ReviewError("Invalid GitHub comment list")
-        yield from (row for row in rows if isinstance(row, dict))
-        # A short page that names no next one is the last. So is the last page this reads, when
-        # full and naming none: exactly PAGES pages of comments is all of them, not too many.
-        if "next" not in response.links and (len(rows) < 100 or page == PAGES):
-            return
-    raise ReviewError("Too many GitHub comments to check for the reviewer identity")
+        return [row for row in rows if isinstance(row, dict)], response
+
+    rows, response = read(1)
+    link = (response.links.get("last") or {}).get("url", "")
+    last = parse_qs(urlsplit(link).query).get("page", ["1"])[-1]
+    if not re.fullmatch(r"[1-9][0-9]{0,6}", last):
+        raise ReviewError("Invalid GitHub comment list")
+    last = int(last)
+    for page in range(last, max(last - PAGES, 0), -1):
+        yield from rows if page == 1 else read(page)[0]
+    if last > PAGES:
+        raise ReviewError("Too many GitHub comments to check for the reviewer identity")
 
 
 def reviewer(project, address, value):
@@ -133,12 +144,14 @@ def post(address, value, project, state, rows, progress):
     directory = state / "inline-publications"
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     key = hashlib.sha256(json.dumps([project.key, number, head]).encode()).hexdigest()
-    receipts = directory / (key + ".receipts")
     # The library takes the receipt lookup as the caller's to serialize.
     with (directory / (key + ".lock")).open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         # GitLab's library reads the account from the token itself.
         author = reviewer(project, address, value) if provider == "github" else 0
+        # A receipt says this account posted the comment: another App on the same state volume
+        # must not take it for its own. GitLab's account is read by the library, not here.
+        receipts = directory / (hashlib.sha256(json.dumps([project.key, number, head, author]).encode()).hexdigest() + ".receipts")
         held = set(receipts.read_text().split()) if receipts.is_file() else set()
         policy = publication(project, number, head, "")
         while True:
@@ -162,11 +175,12 @@ def post(address, value, project, state, rows, progress):
             if not rows:
                 break
         outcomes = settled(answer, rows)
+        # Counted first: what the forge shows is posted, also if its receipt cannot be saved.
+        progress.posted += sum(o["result"] == "posted" for o in outcomes)
+        progress.refused += sum(o["result"] == "unplaceable" for o in outcomes)
         landed = {o["key"] for o in outcomes if o["result"] in ("posted", "already-present")}
         if landed - held:
             private_file(receipts, "\n".join(sorted(held | landed)))
-    progress.posted += sum(o["result"] == "posted" for o in outcomes)
-    progress.refused += sum(o["result"] == "unplaceable" for o in outcomes)
     error = answer.get("error")
     if error:
         try:

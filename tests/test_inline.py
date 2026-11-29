@@ -123,8 +123,14 @@ class InlineTests(unittest.TestCase):
         self.events.append("http:" + request.method + " " + str(request.url))
         if self.error:
             raise self.error
-        self.assertEqual((request.method, str(request.url), request.headers["Authorization"]), ("GET", SUMMARIES, "Bearer fixture"))
-        return httpx.Response(self.status, json=self.comments)
+        page = int(request.url.params["page"])
+        self.assertEqual((request.method, str(request.url), request.headers["Authorization"]),
+                         ("GET", SUMMARIES.replace("?page=1", f"?page={page}"), "Bearer fixture"))
+        pages = getattr(self, "summary_pages", None)
+        if pages is None:
+            return httpx.Response(self.status, json=self.comments)
+        last = {"Link": f'<{SUMMARIES.replace("?page=1", f"?page={max(pages)}")}>; rel="last"'}
+        return httpx.Response(200, json=pages.get(page, []), headers=last)
 
     def exercise(self, provider, *options, findings=FINDINGS, model=None, desk_error=None, cache=None):
         files = [source.File("demo.py", "@@ -0,0 +1 @@\n+x = 1\n", "added")]
@@ -190,6 +196,35 @@ class InlineTests(unittest.TestCase):
         with patch.dict(os.environ, {"REVIEW_FORGE_APP_ID": "x"}), self.assertLogs(LOG, level="WARNING"):
             self.assertEqual(self.exercise("github", "--post", "--inline-comments")[0]["inline_publication"], "failed")
         self.assertEqual(self.calls, [])
+
+    def test_a_long_conversation_is_read_from_its_newest_page(self):
+        filler = [summary(author=7, kind="User")] * 100
+        self.summary_pages = {n: filler for n in range(1, 25)} | {25: [summary()]}
+        self.assertEqual(self.exercise("github", "--post", "--inline-comments")[0]["inline_publication"], "posted")
+        # The first page names the last; the newest page holds the summary, so the read stops there.
+        self.assertEqual([int(r.url.params["page"]) for r in self.requests], [1, 25])
+        self.assertEqual(self.calls[0]["review"]["AuthorID"], ME)
+        # A summary older than the pages read is not found, and nothing is sent.
+        self.summary_pages, self.requests, self.calls = {n: filler for n in range(1, 26)} | {3: [summary()]}, [], []
+        with self.assertLogs(LOG, level="WARNING") as logs:
+            report, *_ = self.exercise("github", "--post", "--inline-comments")
+        self.assertEqual((report["inline_publication"], self.calls), ("failed", []))
+        self.assertIn("Too many GitHub comments", logs.output[0])
+        self.assertEqual([int(r.url.params["page"]) for r in self.requests], [1, *range(25, 5, -1)])
+
+    def test_receipts_belong_to_the_account_that_posted(self):
+        self.exercise("github", "--post", "--inline-comments")
+        self.comments, self.calls = [summary(author=77, app=86)], []
+        with patch.dict(os.environ, {"REVIEW_FORGE_APP_ID": "86"}):
+            self.exercise("github", "--post", "--inline-comments")
+        self.assertEqual((self.calls[0]["review"]["AuthorID"], self.calls[0]["receipts"]), (77, []))
+
+    def test_a_receipt_that_cannot_be_saved_still_counts_what_was_posted(self):
+        with patch.object(inline, "private_file", side_effect=OSError("No space left on device")), \
+             self.assertLogs(LOG, level="WARNING") as logs:
+            report, code, _ = self.exercise("github", "--post", "--inline-comments")
+        self.assertEqual((code, self.inline_keys(report)), (0, {"inline_publication": "failed", "inline_posted": 2, "inline_refused": 0}))
+        self.assertIn("stopped (OSError)", logs.output[0])
 
     def test_unplaceable_and_left_out_findings_are_counted(self):
         self.results = {"src/util.py": "unplaceable"}

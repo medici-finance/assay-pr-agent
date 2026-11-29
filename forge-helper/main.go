@@ -70,26 +70,16 @@ func execute(verb string, in request) (any, error) {
 		Forge: in.Forge, ProjectURL: in.ProjectURL, Repository: in.Repository,
 		Token: in.Token, GitLabLoopback: in.GitLabLoopback, HTTPClient: transport,
 	}
-	var auditErr error
 	if verb == "review-comments" {
 		if !filepath.IsAbs(in.AuditFile) {
 			return nil, errors.New("inline comments need an absolute audit file")
 		}
-		file, err := os.OpenFile(in.AuditFile, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
+		file, err := openAudit(in.AuditFile)
 		if err != nil {
 			return nil, errors.New("cannot open the inline comment audit file")
 		}
 		defer file.Close()
-		cfg.Audit = func(record forgechange.AuditRecord) {
-			audit = append(audit, record)
-			line, err := json.Marshal(record)
-			if err == nil {
-				_, err = file.Write(append(line, '\n'))
-			}
-			if err != nil && auditErr == nil {
-				auditErr = errors.New("cannot write the inline comment audit file")
-			}
-		}
+		cfg.Audit = auditSink(file, &audit)
 	}
 	client, err := forgechange.New(cfg)
 	if err != nil {
@@ -153,11 +143,7 @@ func execute(verb string, in request) (any, error) {
 		err := client.PublishComment(in.Publication)
 		return nil, err
 	case "review-comments":
-		out := publishReviewComments(client, in.Review, in.Receipts, &audit)
-		if auditErr != nil && out.Error == "" {
-			out.Error = auditErr.Error()
-		}
-		return out, nil
+		return publishReviewComments(client, in.Review, in.Receipts, &audit), nil
 	default:
 		return nil, errors.New("unknown forge operation")
 	}

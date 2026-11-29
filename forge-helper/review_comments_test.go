@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -142,5 +143,29 @@ func TestReviewCommentsKeepsUnknownFieldsOut(t *testing.T) {
 	input := bytes.Replace(reviewRequest(strings.Repeat("a", 40), nil, filepath.Join(t.TempDir(), "audit.jsonl")), []byte(`"Line":3`), []byte(`"Line":3,"Side":"LEFT"`), 1)
 	if err := run([]string{"review-comments"}, bytes.NewReader(input), io.Discard); err == nil || err.Error() != "invalid forge request" {
 		t.Fatalf("an unknown comment field was accepted: %v", err)
+	}
+}
+
+type brokenAudit struct{}
+
+func (brokenAudit) Write([]byte) (int, error) { return 0, errors.New("no space left on device") }
+func (brokenAudit) Close() error              { return nil }
+
+func TestReviewCommentsStopsWhenAnAuditRecordCannotBeKept(t *testing.T) {
+	head := strings.Repeat("a", 40)
+	var reviews []map[string]any
+	githubInline(t, head, &reviews)
+	opened := openAudit
+	t.Cleanup(func() { openAudit = opened })
+	openAudit = func(string) (io.WriteCloser, error) { return brokenAudit{}, nil }
+	// The held receipt settles first, without a write; its record cannot be kept, so the
+	// comment that needs a write is not written.
+	held := forgechange.InlineCommentKey(head, forgechange.InlineComment{Path: "a.go", Line: 3, Body: "`first`"})
+	out := decodeReview(t, reviewRequest(head, []string{held}, filepath.Join(t.TempDir(), "audit.jsonl")))
+	if out.Error != "cannot write the inline comment audit file" || len(out.Outcomes) != 0 || len(reviews) != 0 {
+		t.Fatalf("a write followed an audit record that could not be kept: %+v, %d reviews", out, len(reviews))
+	}
+	if len(out.Audit) != 1 || out.Audit[0].Result != forgechange.ResultPresent {
+		t.Fatalf("unexpected audit records %+v", out.Audit)
 	}
 }
