@@ -237,6 +237,31 @@ class AutomaticPreferenceTests(unittest.TestCase):
     def test_stop_created_during_prepublication_identity_read(self):
         self.check_stop_during_snapshot(3, inferred=True)
 
+    def test_target_moved_during_prepublication_command_refresh(self):
+        project, base, head, args = self.child_args()
+        target, reads = base, []
+
+        def snapshot(*_, **__):
+            reads.append(None)
+            return self.change(project, head), target
+
+        def comments(*_, **__):
+            nonlocal target
+            if len(reads) == 3:  # The command read between the publication identity checks.
+                target = NEXT
+            return {3: []}, True
+
+        with patch("cursor_pr.cli.automatic_snapshot", side_effect=snapshot), \
+                patch("cursor_pr.discovery.comment_threads", side_effect=comments), \
+                patch("cursor_pr.cli.review", return_value=(dict(findings=[], dropped=[]), False)) as model, \
+                patch("cursor_pr.cli.publish") as publish:
+            report, code = cli.run_request(args)
+        self.assertEqual(("failed", 2), (report["publication"], code))
+        self.assertIn("Automatic review eligibility changed", report["publication_error"])
+        self.assertTrue(self.jobs.automatic_spent(project.key, 3))
+        model.assert_called_once()
+        publish.assert_not_called()
+
     def test_stop_created_after_status_suppresses_inline_publication(self):
         project, base, head, args = self.child_args()
         notes = []

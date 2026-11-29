@@ -100,7 +100,7 @@ class AutomaticReviewTests(unittest.TestCase):
 
         def supervised(args, *, cwd, env):
             with patch.dict(os.environ, env, clear=True), patch("sys.argv", ["cursor-review", *args[4:]]), \
-                 patch("cursor_pr.source.run_forge", side_effect=[first, last, publication or last]), \
+                 patch("cursor_pr.source.run_forge", side_effect=[first, last, publication or last, publication or last]), \
                  patch("cursor_pr.cli.refresh_auto_preferences", return_value=True), \
                  patch("cursor_pr.cli.publish") as summary, \
                  patch("cursor_pr.cli.forge_status.outcome", return_value="skipped") as status, \

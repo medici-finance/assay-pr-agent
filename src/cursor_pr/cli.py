@@ -862,6 +862,9 @@ def confirm_automatic_snapshot(args, snapshot):
 def confirm_automatic_publication(args, snapshot):
     confirm_automatic_snapshot(args, snapshot)
     check_automatic_commands(args)
+    # Verifying GitLab command notes can take several requests. Recheck the source and
+    # target after that read and before writing the evidence for the original comparison.
+    confirm_automatic_snapshot(args, snapshot)
 
 
 def execute_review(args, verification_resources):

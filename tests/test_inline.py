@@ -160,12 +160,13 @@ class InlineTests(unittest.TestCase):
         return report, code, desk.call_count
 
     def test_automatic_gate_runs_for_each_inline_write_and_keeps_the_posted_summary(self):
-        verdicts = [None, None, source.ReviewError("Automatic review eligibility changed")]
+        allowed = [None, None]
+        verdicts = allowed * 2 + [source.ReviewError("Automatic review eligibility changed")]
         with patch.object(cli, "confirm_automatic_snapshot", side_effect=verdicts) as guard, \
              patch.object(cli, "check_automatic_commands") as commands, \
              self.assertLogs(LOG, level="WARNING"):
             report, code, _ = self.exercise("github", "--post", "--inline-comments", automatic=True)
-        self.assertEqual(guard.call_count, 3)  # Summary, first inline comment, refused second inline comment.
+        self.assertEqual(guard.call_count, 5)  # Two checks each for summary and first inline, then refusal.
         self.assertEqual(commands.call_count, 3)  # Review pass and the two authorized publications.
         self.assertEqual(len(self.calls), 1)
         self.assertEqual(len(self.calls[0]["review"]["Comments"]), 1)
