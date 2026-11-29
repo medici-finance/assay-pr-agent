@@ -43,8 +43,8 @@ class NativeRerunTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             native_rerun.authenticate(body + b" ", signature, secret)
         request = self.request(native_rerun.authenticate(body, signature, secret))
-        self.assertTrue(native_rerun.enqueue(self.state, request))
-        self.assertFalse(native_rerun.enqueue(self.state, request))
+        self.assertEqual(native_rerun.enqueue(self.state, request), "queued")
+        self.assertIn("recorded rerun", native_rerun.enqueue(self.state, request))
         self.assertEqual(self.jobs.next(), self.job)
         args = cli.parser().parse_args(["--change", "acme/repo#3", "--queue", str(self.jobs.path), "--request",
                                         self.project.key, "3", "-82"])
@@ -75,7 +75,7 @@ class NativeRerunTests(unittest.TestCase):
 
     def test_failed_check_rerun_dispatches_through_the_normal_head_bound_runner(self):
         item = self.request(dict(self.payload(), check_run=dict(self.payload()["check_run"], conclusion="failure")))
-        self.assertTrue(native_rerun.enqueue(self.state, item))
+        self.assertEqual(native_rerun.enqueue(self.state, item), "queued")
         ack = Mock()
         since = {self.project.key: datetime(2026, 1, 1, tzinfo=timezone.utc)}
         outcome = json.dumps(dict(state="reviewed", publication="posted-or-already-present")).encode()
@@ -98,3 +98,11 @@ class NativeRerunTests(unittest.TestCase):
         payload["repository"]["full_name"] = "Acme/Repo"
         payload["check_run"]["details_url"] = "https://github.com/Acme/Repo/pull/3"
         self.assertEqual(self.request(payload)[:2], (self.project.key, 3))
+
+    def test_failed_rerun_is_distinguished_without_reopening_a_signed_delivery(self):
+        item = self.request()
+        self.assertEqual(native_rerun.enqueue(self.state, item), "queued")
+        self.assertEqual(self.jobs.next(), self.job)
+        self.jobs.finish(self.job, "failed")
+        self.assertIn("use /review", native_rerun.enqueue(self.state, item))
+        self.assertIsNone(self.jobs.next())

@@ -588,6 +588,9 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
                     extra = () if tier == "regular" else (tier,)
                     status = (runner(project, number, state, *extra) if runner is not None and comment > 0
                               else run_review(project, number, state, tier, comment))
+                else:
+                    log.warning("Native check rerun %d for %s #%d no longer has an authorized requester or installation",
+                                -comment, key, number)
             except Exception:
                 log.exception("Review failed for %s #%d request %d", key, number, comment)
         # The row, not the report, says how it ended: the child settles it before its report can fail.

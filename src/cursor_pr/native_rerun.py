@@ -81,8 +81,12 @@ def enqueue(state, item):
             VALUES (?,?,?,'queued',?)""", (project, number, comment, head))
         if inserted.rowcount:
             db.execute("INSERT INTO native_reruns VALUES (?,?,?,?,?,?)", (project, number, comment, actor, app, installation))
-            return True
-    return False
+            return "queued"
+        row = db.execute("SELECT status FROM requests WHERE project=? AND number=? AND comment=?",
+                         (project, number, comment)).fetchone()
+        if row and row[0] == "failed":
+            return "the previous rerun failed; use /review to request a fresh review"
+        return "this check already has a recorded rerun"
 
 
 def still_authorized(database, project, job):
@@ -117,7 +121,7 @@ def main(argv=None):
         apply_saved_setup(args.state_dir, sync_only=True)
         projects = load_config(args.state_dir)
         item = request(payload, projects, *configured_scope())
-        print("queued" if enqueue(args.state_dir, item) else "already queued")
+        print(enqueue(args.state_dir, item))
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, sqlite3.Error):
         parser.exit(2, "GitHub rerun could not be authenticated, associated with a review, or queued.\n")
     return 0
