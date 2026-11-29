@@ -104,8 +104,13 @@ def diagnostic(row, line, message=None):
 
 def baseline_matches(file, rows, head, base, tool, args, deadline, *, locations=None, omissions=None):
     """Find equivalent tool diagnostics at unchanged locations on the base."""
-    if time.monotonic() >= deadline:
+    def expired():
+        if omissions is not None:
+            omissions["baseline scan time limit"] += 1
         return set()
+
+    if time.monotonic() >= deadline:
+        return expired()
     try:
         patch = hunks(file)
         old_lines, head_lines = base.split(b"\n"), head.split(b"\n")
@@ -121,7 +126,7 @@ def baseline_matches(file, rows, head, base, tool, args, deadline, *, locations=
         candidates = []
         for row in rows:
             if time.monotonic() >= deadline:
-                return set()
+                return expired()
             line, end = row["line"], row.get("endLine", row["line"])
             old = base_line(patch, line)
             old_end = old if end == line else base_line(patch, end)
@@ -134,20 +139,25 @@ def baseline_matches(file, rows, head, base, tool, args, deadline, *, locations=
             else:
                 candidates.append(None)
         remaining = deadline - time.monotonic()
-        if not any(candidates) or remaining <= 0:
+        if not any(candidates):
             return set()
+        if remaining <= 0:
+            return expired()
         previous = Counter()
         for row in scan_blob(tool, args, base, min(20, remaining)):
             if time.monotonic() >= deadline:
-                return set()
+                return expired()
             previous[diagnostic(row, row["line"])] += 1
     except (ReviewError, UnidiffParseError, ValueError, TypeError, KeyError, OSError, subprocess.TimeoutExpired):
-        if omissions is not None and time.monotonic() < deadline:
+        if time.monotonic() >= deadline:
+            return expired()
+        if omissions is not None:
             omissions["baseline comparison unavailable"] += 1
         return set()
     matched = set()
     for index, key in enumerate(candidates):
         if time.monotonic() >= deadline:
+            expired()
             break
         if previous[key]:
             previous[key] -= 1
@@ -190,6 +200,8 @@ def scan_files(root, head, files, *, base_root=None, base="", advisories=None):
     for file in files:
         path = file.path
         if file.status in ("removed", "deleted", "D") or file.absent:
+            if advisories is not None and file.patch_unavailable and file.status in ("modified", "M") and scanner(path):
+                advisories["omitted"]["unavailable patch"] += 1
             continue
         command = scanner(path)
         if not command:
@@ -206,8 +218,8 @@ def scan_files(root, head, files, *, base_root=None, base="", advisories=None):
                 raise ReviewError("immutable source unavailable")
             rows = scan_blob(tool, args, content)
             matched, locations = set(), {} if advisories is not None else None
-            comparable = rows and file.patch and file.status in ("modified", "M")
-            if comparable and base and baseline_remaining > 0:
+            comparable = rows and file.status in ("modified", "M")
+            if comparable and file.patch and base and baseline_remaining > 0:
                 started = time.monotonic()
                 deadline = started + baseline_remaining
                 old = blob(base_root if base_root is not None else root, base, file.path, deadline=deadline)
@@ -216,14 +228,13 @@ def scan_files(root, head, files, *, base_root=None, base="", advisories=None):
                 if old is not None:
                     matched = baseline_matches(file, rows, content, old, tool, args, deadline, locations=locations,
                                                omissions=advisories["omitted"] if advisories is not None else None)
-                if advisories is not None:
-                    if old is None:
-                        advisories["omitted"]["unavailable base source"] += 1
-                    elif time.monotonic() >= deadline:
-                        advisories["omitted"]["baseline scan time limit"] += 1
+                if advisories is not None and old is None:
+                    reason = "baseline scan time limit" if time.monotonic() >= deadline else "unavailable base source"
+                    advisories["omitted"][reason] += 1
                 baseline_remaining -= time.monotonic() - started
             elif comparable and advisories is not None:
-                reason = "baseline scan time limit" if base else "unavailable base revision"
+                reason = ("unavailable patch" if not file.patch else
+                          "unavailable base revision" if not base else "baseline scan time limit")
                 advisories["omitted"][reason] += 1
             if tool == "shellcheck":
                 findings = [{"path": path, "rule": f"SC{r['code']}", "line": r["line"],

@@ -184,6 +184,16 @@ class ReviewTest(unittest.TestCase):
             checks.scan_files(self.root, "head", [file], base="base", advisories=result)
         self.assertEqual(result["omitted"], {"baseline scan time limit": 1})
 
+    def test_omitted_patch_is_reported_even_if_head_scanner_can_run(self):
+        selected = [source.File("script.sh", "", "modified", absent=absent) for absent in (True, False)]
+        for file in selected:
+            result = {"items": [], "cap": 3, "omitted": cli.Counter()}
+            with patch.object(checks.shutil, "which", return_value="/scanner"), \
+                 patch.object(checks, "blob", return_value=b"echo $value\n"), \
+                 patch.object(checks, "scan_blob", return_value=[{"code": 2086, "line": 1, "message": "Quote."}]):
+                checks.scan_files(self.root, "head", [file], base="base", advisories=result)
+            self.assertEqual(result["omitted"], {"unavailable patch": 1})
+
     def test_baseline_budget_excludes_time_spent_scanning_head(self):
         diff = "@@ -1 +1,2 @@\n+#!/bin/sh\n echo $value\n"
         files = [source.File(path, diff, "modified") for path in ("first.sh", "second.sh")]
