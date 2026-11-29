@@ -29,6 +29,8 @@ CAPS = (255, 2000)
 PAGES = 20
 SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 KEY = re.compile(r"[0-9a-f]{24}")
+# How the library names the one comment it refused a whole call for, before any write.
+REFUSED = re.compile(r"inline comment ([1-9][0-9]*): ")
 RESULTS = ("posted", "already-present", "unplaceable")
 # A run reads the head before each write and may post each comment as a review of its own.
 TIMEOUT = 180
@@ -139,14 +141,25 @@ def post(address, value, project, state, rows, progress):
         author = reviewer(project, address, value) if provider == "github" else 0
         held = set(receipts.read_text().split()) if receipts.is_file() else set()
         policy = publication(project, number, head, "")
-        review = dict(Number=number, Head=head, MaxVisibility=policy["MaxVisibility"], AuthorID=author,
-                      HumanLogins=policy["HumanLogins"], PrivateRepositories=policy["PrivateRepositories"],
-                      WithheldIdentifiers=policy["WithheldIdentifiers"],
-                      Comments=[dict(Path=path, Line=line, Body=body) for path, line, body in rows])
-        # The helper appends each audit record as the library makes it, so a helper stopped
-        # partway, by the timeout or otherwise, still leaves the records of what it wrote.
-        answer = run_forge("review-comments", project, review=review, receipts=sorted(held),
-                           audit_file=directory / "audit.jsonl", timeout=TIMEOUT)
+        while True:
+            review = dict(Number=number, Head=head, MaxVisibility=policy["MaxVisibility"], AuthorID=author,
+                          HumanLogins=policy["HumanLogins"], PrivateRepositories=policy["PrivateRepositories"],
+                          WithheldIdentifiers=policy["WithheldIdentifiers"],
+                          Comments=[dict(Path=path, Line=line, Body=body) for path, line, body in rows])
+            # The helper appends each audit record as the library makes it, so a helper stopped
+            # partway, by the timeout or otherwise, still leaves the records of what it wrote.
+            answer = run_forge("review-comments", project, review=review, receipts=sorted(held),
+                               audit_file=directory / "audit.jsonl", timeout=TIMEOUT)
+            # The library refuses the whole call, before any write, for one comment it will not
+            # send, and names it. That finding is left out, so it costs only itself, and the rest
+            # are sent again. The summary may have carried less of its text than the comment does.
+            refused = REFUSED.match(str(answer.get("error") or "")) if isinstance(answer, dict) else None
+            if not (refused and answer.get("outcomes") == [] and len(rows) > 1 and 1 <= int(refused[1]) <= len(rows)):
+                break
+            # The library's reason can name what it found in the text, so it is not logged.
+            log.warning("Inline comment %s for %s was refused by the publication checks and left out", refused[1], address)
+            rows = rows[:int(refused[1]) - 1] + rows[int(refused[1]):]
+            progress.refused += 1
         outcomes = settled(answer, rows)
         landed = {o["key"] for o in outcomes if o["result"] in ("posted", "already-present")}
         if landed - held:

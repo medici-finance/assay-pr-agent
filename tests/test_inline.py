@@ -90,6 +90,10 @@ class InlineTests(unittest.TestCase):
         lock = hashlib.sha256(json.dumps([project.key, 7, HEAD]).encode()).hexdigest()
         with (self.state / "inline-publications" / (lock + ".lock")).open("a") as competing, self.assertRaises(BlockingIOError):
             fcntl.flock(competing, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for index, comment in enumerate(review["Comments"], 1):
+            # As the library refuses a whole call for one body its outbound checks turn away.
+            if "codename" in comment["Body"].lower():
+                return {"outcomes": [], "audit": [], "error": f"inline comment {index}: comment names a withheld identifier codename"}
         if self.answer is not None:
             if isinstance(self.answer, dict) and isinstance(self.answer.get("audit"), list):
                 with audit_file.open("a") as kept:
@@ -225,6 +229,21 @@ class InlineTests(unittest.TestCase):
         self.assertEqual([c["Path"] for c in self.calls[0]["review"]["Comments"]], ["src/app.py", "src/util.py"])
         self.assertEqual(self.inline_keys(report), {"inline_publication": "posted", "inline_posted": 2, "inline_refused": 2})
         self.assertIn("2 posted, 2 refused", logs.output[0])
+
+    def test_a_comment_the_library_refuses_is_left_out_and_the_rest_sent(self):
+        secret = dict(FINDINGS[0], line=5, message="Long text. " * 30 + "Ask Codename.")
+        with self.assertLogs(LOG, level="WARNING") as logs:
+            report, *_ = self.exercise("github", "--post", "--inline-comments", findings=[FINDINGS[0], secret, FINDINGS[1]])
+        self.assertEqual([len(c["review"]["Comments"]) for c in self.calls], [3, 2])
+        self.assertEqual([c["Line"] for c in self.calls[1]["review"]["Comments"]], [3, 9])
+        self.assertEqual(self.inline_keys(report), {"inline_publication": "posted", "inline_posted": 2, "inline_refused": 1})
+        self.assertEqual(logs.output[0], "WARNING:cursor_pr.inline:Inline comment 2 for org/project#7 was refused by the publication checks and left out")
+        self.assertNotIn("codename", "".join(logs.output).lower())
+        # A refusal that is not before any write, or of the only comment left, is the run's failure.
+        self.calls = []
+        with self.assertLogs(LOG, level="WARNING") as logs:
+            report, *_ = self.exercise("github", "--post", "--inline-comments", findings=[secret], cache=self.root / "one")
+        self.assertEqual((len(self.calls), report["inline_publication"]), (1, "failed"))
 
     def test_receipts_are_kept_and_handed_back_on_the_next_run(self):
         self.results = {"src/util.py": "unplaceable"}
