@@ -289,6 +289,23 @@ class TestSiblingContracts(unittest.TestCase):
         row, = report["advisories"]
         self.assertEqual(row["consumer_pointer"], "/properties/added/$ref")
 
+    def test_nested_reference_does_not_look_like_a_new_dependency(self):
+        exact = {"$ref": "config.schema.json#/properties/region"}
+        old = schema(properties={"existing": {"allOf": [exact]}, "example": {"examples": [exact]}})
+        new = schema(properties={"existing": exact, "example": exact})
+        report, _ = self.compare(use=new, extra={(BASE, USE): old}, statuses={2: "modified"})
+        self.assertTrue(report["indirection"])
+        row, = report["advisories"]
+        self.assertEqual(row["consumer_pointer"], "/properties/example/$ref")
+
+    def test_root_composition_cannot_prove_absence_of_a_new_direct_property_use(self):
+        exact = {"$ref": "config.schema.json#/properties/region"}
+        old = schema(allOf=[{"properties": {"existing": exact}}])
+        new = schema(properties={"existing": exact})
+        report, _ = self.compare(use=new, extra={(BASE, USE): old}, statuses={2: "modified"})
+        self.assertTrue(report["indirection"])
+        self.assertEqual([], report["advisories"])
+
     def test_control_character_in_a_direct_reference_site_discloses_coverage(self):
         target = {"$ref": "config.schema.json#/properties/region"}
         report, _ = self.compare(use=schema(properties={"not\nprintable": target, "plain": target}))

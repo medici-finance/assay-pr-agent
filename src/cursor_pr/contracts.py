@@ -28,6 +28,8 @@ URI_PATH = re.compile(r"(?:[A-Za-z0-9._!$&'()*+,;=:@~/-]|%[0-9a-fA-F]{2})+")
 URI_ESCAPE = re.compile(r"%[0-9a-fA-F]{2}")
 URI_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 ALTERNATE_REFS = ("$dynamicRef", "$recursiveRef")
+REFERENCE_KEYWORDS = ("$ref", *ALTERNATE_REFS)
+INERT_CHILDREN = frozenset({"$defs", "definitions", "default", "examples", "const", "enum"})
 MAX_SIBLINGS = 6
 MAX_FILES = 24
 MAX_REFS = 8
@@ -151,30 +153,49 @@ def ignores_properties(document):
     return document["$schema"] == DRAFT7 and isinstance(document.get("$ref"), str)
 
 
+def nested_reference(document, omit=()):
+    # The validated document already has a node and depth limit. Look beyond direct sites to
+    # establish whether a nested schema might already refer to the same configuration key.
+    pending = [value for name, value in document.items() if name not in INERT_CHILDREN and name not in omit]
+    while pending:
+        child = pending.pop()
+        if isinstance(child, dict):
+            if any(isinstance(child.get(keyword), str) for keyword in REFERENCE_KEYWORDS):
+                return True
+            pending.extend(child.values())
+        elif isinstance(child, list):
+            pending.extend(child)
+    return False
+
+
 def references(path, document, coverage):
     sites = []
     uncomparable = set()
-    if any(keyword in document for keyword in ALTERNATE_REFS):
+    if any(keyword in document for keyword in ALTERNATE_REFS) or nested_reference(document, omit=("properties",)):
         coverage["indirection"] = True
         uncomparable.add("/$ref")
     else:
         sites.append((document.get("$ref"), "/$ref"))
     if not ignores_properties(document):
         for name, node in properties(document).items():
-            if isinstance(node, dict) and ("$ref" in node or any(keyword in node for keyword in ALTERNATE_REFS)):
-                if not usable_name(name):
-                    coverage["capped"] = True
-                    continue
-                pointer = "/properties/" + segment(name) + "/$ref"
-                if "$id" in node or "$schema" in node:
-                    # An unsupported reference scope may already resolve to this same key.
-                    coverage["unsupported_reference_scope"] = True
-                    uncomparable.add(pointer)
-                elif any(keyword in node for keyword in ALTERNATE_REFS):
-                    coverage["indirection"] = True
-                    uncomparable.add(pointer)
-                else:
-                    sites.append((node["$ref"], pointer))
+            if not isinstance(node, dict):
+                continue
+            indirect = any(keyword in node for keyword in ALTERNATE_REFS) or nested_reference(node)
+            if "$ref" not in node and not indirect:
+                continue
+            if not usable_name(name):
+                coverage["capped"] = True
+                continue
+            pointer = "/properties/" + segment(name) + "/$ref"
+            if "$id" in node or "$schema" in node:
+                # An unsupported reference scope may already resolve to this same key.
+                coverage["unsupported_reference_scope"] = True
+                uncomparable.add(pointer)
+            elif indirect:
+                coverage["indirection"] = True
+                uncomparable.add(pointer)
+            else:
+                sites.append((node["$ref"], pointer))
     result = set()
     for ref, pointer in sites:
         if not isinstance(ref, str):
@@ -384,7 +405,8 @@ async def contract(forge, snapshot, paths, baseline, original_keys, coverage, *,
                 raise Unavailable("consumer source missing")
             before, uncomparable = references(path, old, coverage) if old is not None else (set(), set())
             after, _ = references(path, new, coverage)
-            if old is not None and ignores_properties(old) and "/$ref" in uncomparable:
+            if "/$ref" in uncomparable:
+                # A root indirection can supply the preimage of any direct property site.
                 continue
             for key, pointer in sorted(after - before):
                 if pointer not in uncomparable and key in names and key in original_keys:

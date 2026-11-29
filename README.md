@@ -495,7 +495,8 @@ the reference, the comparison discloses that it omitted the possible interaction
 
 The check validates explicitly declared Draft 7, 2019-09 and 2020-12 documents against bundled
 meta-schemas within bounded document size and depth. Alternate base URIs, schema renames, local
-indirection through other subschemas, and nested reference sites are outside its scope. The reviewer refetches both
+indirection through other subschemas, and nested reference sites are outside its scope. A site with
+prior unresolved or nested references does not establish a new dependency. The reviewer refetches both
 diff inventories and checks up to six open changes from the same repository and target using the
 current target as their common preimage. Forks and existing commit stacks are excluded. Each
 forge request is time-limited, and the sibling API check has a 15-second deadline after the existing
