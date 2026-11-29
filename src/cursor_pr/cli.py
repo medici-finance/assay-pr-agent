@@ -2,7 +2,7 @@ import argparse
 from collections import Counter, defaultdict, deque
 import fcntl
 import hashlib
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, suppress
 import json
 import os
 from pathlib import Path
@@ -1042,9 +1042,10 @@ def execute_review(args, verification_resources):
         incomplete_estimate = degraded or unavailable or (has_text and planned_tier != tier)
         return dict(report, state="estimate"), 2 if incomplete_estimate else 0
 
-    if args.change and plans:
-        print(f"cursor-review: {args.change} {tier} review plans {report['estimated_input_tokens']:,} estimated input "
-              f"tokens with a cumulative limit of {budget:,}", file=sys.stderr, flush=True)
+    if args.change and plans and sys.stderr is not None:
+        with suppress(OSError):
+            print(f"cursor-review: {args.change} {tier} review plans {report['estimated_input_tokens']:,} estimated input "
+                  f"tokens with a cumulative limit of {budget:,}", file=sys.stderr, flush=True)
 
     completed, coverage, findings, deep_findings, last_error = [], {}, [], [], None
     dropped_findings = []

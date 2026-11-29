@@ -324,8 +324,7 @@ class Acknowledgement:
         def report_failure():
             # Named for what was asked: posting another command would start another kind of review.
             kind = self.jobs.tier(job)
-            command = "/review" if kind == project.default_tier == "regular" else next(
-                (name for name, value in COMMANDS.items() if value == kind), "/review")
+            command = next((name for name, value in COMMANDS.items() if value == kind), "/review")
             notify(project, number, comment, self.state, deadline, command)
 
         # Kept apart: each is done, tried again and given up by itself, and while only one is owed

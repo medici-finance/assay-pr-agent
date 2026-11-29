@@ -626,7 +626,7 @@ class NoticeTests(Offline):
             self.assertEqual(read.call_count, 1)
             self.assertLessEqual(read.call_args.kwargs.pop("timeout"), 45)
             read.assert_called_once_with("change", self.gh, numbers=[3])
-            post.assert_called_once_with(self.gh, 3, head, NOTICE.format(command="/review", request=self.gh.change_url(3) + "#issuecomment-81"),
+            post.assert_called_once_with(self.gh, 3, head, NOTICE.format(command="/review-regular", request=self.gh.change_url(3) + "#issuecomment-81"),
                                          self.state)
             post.side_effect = ReviewError("pr-agent-forge comment exited 1: change is no longer open")
             with self.assertLogs("cursor_pr.acknowledge", level="WARNING") as logged:

@@ -1,6 +1,6 @@
 import contextlib
-from dataclasses import replace
 from contextlib import nullcontext
+from dataclasses import replace
 from datetime import datetime, timezone
 import io
 import json
@@ -129,6 +129,21 @@ class TierTests(unittest.TestCase):
                     self.assertEqual((report["tier"], report["max_input_tokens"]), (tier, 6000 * multiplier))
                     self.assertGreater(report["estimated_input_tokens"], 0)
         self.assertEqual(self.prompts(), [])
+
+    def test_closed_stderr_keeps_forge_review_stdout_valid_json(self):
+        project = dict(provider="github", url="https://github.com/acme/app", checkout=str(self.root),
+                       requester_ids=[7], default_tier="regular")
+        self.answers(review=answer())
+        local = source.local_change(self.root, "main", "HEAD")
+        argv = ["cursor-review", "--repo", str(self.root), "--change", "acme/app#3",
+                "--cache-dir", str(self.root.parent / "cache"), "--max-input-tokens", "6000"]
+        out = io.StringIO()
+        with patch.dict(os.environ, {"REVIEW_PROJECTS": json.dumps([project])}), \
+             patch.object(cli, "forge_credentials", return_value=nullcontext()), \
+             patch.object(cli, "forge_change", return_value=local), \
+             patch("sys.argv", argv), patch("sys.stderr", None), contextlib.redirect_stdout(out):
+            self.assertEqual(cli.main(), 0)
+        self.assertEqual(json.loads(out.getvalue())["model_invocations"], 1)
 
     def test_budget_is_a_multiple_of_the_configured_limit(self):
         for limit in (6000, 9000):
