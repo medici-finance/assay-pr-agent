@@ -390,6 +390,12 @@ Use `--retry-interrupted` on a standalone CLI review to allow a single automatic
 
 The JSON pass record shows the retry outcome, tokens reserved across both attempts and whether each provider attempt returned usage. Cached results use zero new calls. A retry reserves its own attempt against any monthly input allowance. Poller jobs, private shepherd reviews, and deeper or visual reviews keep their existing pass plans.
 
+### Pre-existing scanner advisories
+
+Set `REVIEW_PRE_EXISTING_ADVISORIES=1` in the poller, or use `--pre-existing-advisories` for a command-line review. ShellCheck and actionlint can report an unchanged diagnostic as a separate advisory when the same finding and exact source range are present on the immutable base and head. The JSON includes both locations and the identical excerpt. The forge summary shows the locations and scanner rule without adding source snippets to the comment.
+
+The separate regular, mid, and max advisory caps are 3, 4 and 6. An unavailable comparison, exhausted scanner time limit, or oversized exact excerpt is disclosed in the advisory section. These checks use zero additional model tokens and leave patch findings, status conclusions, and shepherd readiness unchanged.
+
 ### Monthly input allowances
 
 Set `REVIEW_MONTHLY_INPUT_TOKENS` in the reviewer environment to cap estimated input tokens across each configured forge installation. An optional positive `monthly_input_tokens` on a project entry adds a repository allocation inside that limit. Keep one persistent reviewer state volume per set of installations. The allowance resets on the first day of each UTC month.
