@@ -201,6 +201,30 @@ class TierTests(unittest.TestCase):
         self.assertEqual(report["passes"][0]["retry"]["state"], "head-moved")
         recheck.assert_called_once_with("acme/app#3", project.change_url(3), project)
 
+    def test_retry_without_a_fresh_second_call_keeps_the_first_estimate(self):
+        estimate = self.check("--estimate", "--max-input-tokens", "6000")[1]["estimated_input_tokens"]
+        for second, want in (((dict(findings=[], dropped=[]), True), "cached"),
+                             (source.ReviewError("prepared call failed"), "failed")):
+            attempts = []
+
+            def fake(*args, **kwargs):
+                attempts.append(args)
+                if len(attempts) == 1:
+                    engine.started += 1
+                    raise engine.CursorFailure("provider timed out", interrupted=True)
+                if isinstance(second, Exception):
+                    raise second
+                return second
+
+            with self.subTest(want=want), patch.object(cli, "review", side_effect=fake):
+                _, report = self.check("--retry-interrupted", "--max-input-tokens", "6000")
+                row = report["passes"][0]
+                self.assertEqual(len(attempts), 2)
+                self.assertEqual(row["retry"]["state"], want)
+                self.assertEqual(row["model_invocations"], 1)
+                self.assertEqual(row["estimated_input_tokens"], estimate)
+                self.assertEqual(report["estimated_input_tokens"], estimate)
+
     def test_retry_reserves_its_own_attempt_against_the_monthly_allowance(self):
         invoke = subprocess.run
         project = project_from(dict(provider="github", url="https://github.com/acme/app", checkout=str(self.root), requester_ids=[7]))

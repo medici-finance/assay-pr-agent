@@ -399,7 +399,7 @@ The first prompt of a mid or max review can use up to 1.75 times the configured 
 
 Use `--retry-interrupted` on a standalone CLI review to allow a single automatic retry at regular depth. The retry uses the same prompt and source head. The reviewer allows it after the provider CLI reaches its own time limit, and only when both attempts fit the original input-token limit. It checks the source head again before retrying. Reported CLI errors end the attempt as usual.
 
-The JSON pass record shows the retry outcome, tokens reserved across both attempts and whether each provider attempt returned usage. Cached results use zero new calls. A retry reserves its own attempt against any monthly input allowance. Poller jobs, private shepherd reviews, and deeper or visual reviews keep their existing pass plans.
+The JSON pass record shows the retry outcome, the tokens reserved for each attempt that started a provider call, and whether each provider attempt returned usage. Cached results use zero new calls. A retry reserves its own attempt against any monthly input allowance. Poller jobs, private shepherd reviews, and deeper or visual reviews keep their existing pass plans.
 
 ### Pre-existing scanner advisories
 
