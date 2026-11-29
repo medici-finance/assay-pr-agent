@@ -157,6 +157,8 @@ def ci_target_tip(root, target):
             return json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["pull_request"]["base"]["sha"]
         except (OSError, ValueError, KeyError, TypeError):
             return None
+    if os.getenv("CI_PIPELINE_SOURCE") != "merge_request_event":
+        return None
     if reported := os.getenv("CI_MERGE_REQUEST_TARGET_BRANCH_SHA"):
         return reported
     if not target or not branch_name_valid(root, target):

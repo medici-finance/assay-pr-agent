@@ -383,11 +383,16 @@ class TierTests(unittest.TestCase):
         self.assertEqual(guided["verification"]["state"], "filtered")
         self.assertEqual([f["verification_status"] for f in guided["findings"]],
                          [f["verification_status"] for f in plain["findings"]])
-        self.assertEqual(len(limits), 2)
+        self.assertEqual(len(limits), 1)
         added = guided["passes"][0]["estimated_input_tokens"] - plain["passes"][0]["estimated_input_tokens"]
-        self.assertEqual(limits[1] - limits[0], added)
+        self.assertGreater(added, 0)
+        # Only the smallest, status-only prompt is sent, so nothing optional rides on the reclaimed tokens.
+        sent = [prompt for kind, prompt in self.prompts() if kind == "verification"][-1]
+        self.assertNotIn("Exact head quote choices", sent)
+        self.assertNotIn("BASE SRC", sent)
         row = next(row for row in guided["passes"] if row["name"] == "verification")
         self.assertLessEqual(row["reclaimed_guidance_tokens"], added)
+        self.assertEqual(row["reclaimed_guidance_tokens"], max(0, row["estimated_input_tokens"] - limits[0]))
         self.assertEqual(guided["review_rules"]["passes"]["verification"]["state"], "reclaimed")
         self.assertLessEqual(guided["estimated_input_tokens"],
                              guided["max_input_tokens"] + row["reclaimed_guidance_tokens"])

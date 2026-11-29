@@ -248,9 +248,13 @@ class GuidanceTargetTests(unittest.TestCase):
             git(clone, "update-ref", "-d", "refs/remotes/origin/main")
             self.assertEqual(guidance_target.withheld(ci, SimpleNamespace(base=on_main), clone),
                              guidance_target.UNKNOWN)
+        detached = dict(gitlab, GITHUB_ACTIONS="", PATH=os.environ["PATH"])
         for name in ("--upload-pack=x", "@{-1}", "a..b"):
-            with self.subTest(name=name):
+            with self.subTest(name=name), patch.dict(os.environ, detached, clear=True):
                 self.assertIsNone(guidance_target.ci_target_tip(clone, name))
+        # Only a GitLab merge request pipeline asks the remote.
+        with patch.dict(os.environ, {"PATH": os.environ["PATH"]}, clear=True):
+            self.assertIsNone(guidance_target.ci_target_tip(clone, "main"))
 
 if __name__ == "__main__":
     unittest.main()

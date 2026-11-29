@@ -1366,9 +1366,12 @@ def execute_review(args, verification_resources):
         if check is None and guidance_tokens:
             # Guidance is optional and verification is not. When the findings' verification fits only in
             # the room the unguided review would have had, it takes back what guidance added before it.
-            check, size, summarized = fit_verification(findings, files, left + guidance_tokens, comparison,
-                                                       model=args.model)
-            reclaimed = max(0, size - left) if check is not None else None
+            # Only the smallest prompt, status only and without optional context, may go over the limit.
+            smallest = engine.verification(findings, files, 0, with_summary=False)
+            smallest_size = tokens(smallest, args.model)
+            if smallest_size <= left + guidance_tokens:
+                check, size, summarized = smallest, smallest_size, False
+                reclaimed = max(0, size - left)
         if check is not None:
             if guidance and reclaimed is None:
                 check, size, applied = review_rules.attach(
