@@ -386,7 +386,7 @@ class QueueRestartTests(unittest.TestCase):
                 self.assertEqual(run_review(self.gh, 3, self.state), cli.review_outcome(report))
 
 
-    def test_interrupted_replacement_lookup_recovers_the_original_publication(self):
+    def test_interrupted_lookup_keeps_the_original_summary_if_replay_encounters_a_new_head(self):
         head = "a" * 40
         jobs = Jobs(self.state)
         jobs.enqueue(*self.job)
@@ -403,8 +403,14 @@ class QueueRestartTests(unittest.TestCase):
              self.assertRaises(cli.Stopped):
             cli.run_request(args)
         jobs, logged = self.restart()
-        self.assertIn("kept its published summary", logged[0])
-        self.assertEqual(self.sql("SELECT status, attempts, head FROM requests"), [("reviewed", 1, head)])
+        self.assertIn("queued again", logged[0])
+        self.assertEqual(jobs.next(), self.job)
+        with self.assertRaises(ReviewError):
+            cli.claim_head(args, "b" * 40)
+        cli.settle(args, "failed")
+        with self.assertLogs("cursor_pr.poll", level="WARNING"):
+            self.assertEqual(jobs.finish(self.job, "failed"), "reviewed")
+        self.assertEqual(self.sql("SELECT status, attempts, head FROM requests"), [("reviewed", 2, head)])
         self.assertIsNone(jobs.next())
 
     def test_a_review_replayed_on_its_saved_head_checkpoints_publication_before_status(self):
@@ -522,7 +528,9 @@ class QueueRestartTests(unittest.TestCase):
                     self.assertEqual([call.args[1] for call in summaries.call_args_list], [original])
                     jobs, _ = self.restart()
                     self.assertEqual(self.sql("SELECT head, status, attempts FROM requests WHERE comment=?", comment),
-                                     [(original, "reviewed", 1)])
+                                     [(original, "queued", 1)])
+                    self.assertEqual(jobs.next(job), job)
+                    cli.settle(args, "reviewed", head=original)
                     continue
                 self.assertEqual([call.args[1] for call in summaries.call_args_list], [original, replacement])
                 keep_original = original_posted and replacement_state != "partial"
@@ -720,6 +728,48 @@ class RequestRowTests(unittest.TestCase):
             recorded.assert_called_once()
             self.assertEqual((report["head"], report["publication"], code), (head, "posted-or-already-present", 0))
             self.assertEqual(post.call_args_list[0], post.call_args_list[1])
+
+    def test_the_first_confirmed_summary_can_replay_unfinished_forge_writes(self):
+        head = "b" * 40
+        url = "https://github.com/acme/api/pull/3"
+        args = cli.parser().parse_args(["--change", "acme/api#3", "--expected-change-url", url,
+                                       "--post", "--inline-comments", *self.options])
+        args.max_input_tokens = 6000
+        args.own_row = True
+        with patch.object(cli, "forge_change", return_value=Change(head, [], url)), \
+             patch.object(cli, "post_comment") as post:
+            with patch.object(cli.forge_status, "outcome", side_effect=cli.Stopped("before posting status")), \
+                 self.assertRaises(cli.Stopped):
+                cli.run_request(args)
+            with self.assertLogs("cursor_pr.poll", level="WARNING"):
+                jobs = Jobs(self.state)
+            self.assertEqual(jobs.next(), (self.KEY, 3, 81))
+            with patch.dict(os.environ, {"REVIEW_MAX_FINDINGS": "invalid"}), \
+                 patch.object(cli.forge_status, "outcome", return_value="posted") as check, \
+                 patch.object(cli.inline, "outcome", return_value={"inline_publication": "posted"}) as notes:
+                report, code = cli.run_request(args)
+            self.assertEqual((code, report["forge_status"], report["inline_publication"]), (0, "posted", "posted"))
+            check.assert_called_once()
+            notes.assert_called_once()
+            self.assertEqual(post.call_args_list[0], post.call_args_list[1])
+
+    def test_a_refused_confirmation_does_not_skip_an_ordinary_reviews_forge_writes(self):
+        head = "b" * 40
+        url = "https://github.com/acme/api/pull/3"
+        args = cli.parser().parse_args(["--change", "acme/api#3", "--expected-change-url", url,
+                                       "--post", "--inline-comments", *self.options])
+        args.max_input_tokens = 6000
+        args.own_row = True
+        with closing(sqlite3.connect(self.queue)) as db, db:
+            db.execute("""CREATE TRIGGER refuse_confirmation BEFORE UPDATE OF fallback_head ON requests
+                WHEN NEW.fallback_head IS NOT NULL BEGIN SELECT RAISE(ABORT, 'checkpoint refused'); END""")
+        with patch.object(cli, "forge_change", return_value=Change(head, [], url)), patch.object(cli, "post_comment"), \
+             patch.object(cli.forge_status, "outcome", return_value="posted") as check, \
+             patch.object(cli.inline, "outcome", return_value={"inline_publication": "posted"}) as notes:
+            report, code = cli.run_request(args)
+        self.assertEqual((code, report["forge_status"], report["inline_publication"]), (0, "posted", "posted"))
+        check.assert_called_once()
+        notes.assert_called_once()
 
     def test_repeat_at_another_head_is_refused_and_leaves_the_row_as_it_was(self):
         cli.claim_head(child_of(self.state, (self.KEY, 3, 81)), "a" * 40)

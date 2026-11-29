@@ -433,6 +433,21 @@ class ReceiptTests(unittest.TestCase):
         self.assertEqual([call.kwargs["publication"]["AlreadyPosted"] for call in forge.call_args_list],
                          [False, True, False, True])
 
+    def test_a_replacement_receipt_is_not_a_legacy_match_for_a_different_summary(self):
+        project = SimpleNamespace(key="github/org/repo", visibility="private")
+        head = "a" * 40
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge") as forge:
+            state = Path(tmp)
+            receipt = source.replacement_receipt(state, (project.key, 1, 81), head)
+            source.post_comment(project, 1, head, "Original replacement", state, dedupe_body="legacy",
+                                recovery=(receipt, "reviewed"))
+            for _ in range(2):
+                source.post_comment(project, 1, head, "Different fitted summary", state, dedupe_body="fitted",
+                                    legacy_dedupe_body="legacy")
+            self.assertEqual(source.receipt_state(receipt), "reviewed")
+        self.assertEqual([call.kwargs["publication"]["AlreadyPosted"] for call in forge.call_args_list],
+                         [False, False, True])
+
 
 if __name__ == "__main__":
     unittest.main()

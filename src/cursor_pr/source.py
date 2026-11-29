@@ -210,19 +210,22 @@ def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy
             fcntl.flock(lock, fcntl.LOCK_EX)
         fitted_posted = primary.is_file()
         posted = fitted_posted
+        legacy_receipt = False
         if not posted and legacy is not None and legacy.is_file():
             saved = legacy.read_text()
             posted = saved in ("posted\n", keys[0] + "\n")
             if not posted and saved.startswith("{"):
                 try:
                     previous = json.loads(saved)
-                    posted = isinstance(previous.get("state"), str) and "request" in previous
+                    legacy_receipt = isinstance(previous.get("state"), str) and "request" in previous
+                    posted = legacy_receipt and previous.get("fitted_key") == keys[0]
                 except (AttributeError, ValueError):
                     pass
         marker = None
         if recovery is not None and not posted:
             path, outcome = recovery
-            marker = json.dumps({"request": path.stem if path is not None else None, "state": outcome})
+            marker = json.dumps({"request": path.stem if path is not None else None, "state": outcome,
+                                 "fitted_key": keys[0]})
             if path is not None:
                 # Link the queue to the exact deduplication marker before the only possible new post.
                 try:
@@ -256,7 +259,7 @@ def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy
         try:
             if not posted and marker is None:
                 private_file(primary, "posted")
-            if legacy is not None and (not posted or (fitted_posted and not legacy.is_file())):
+            if legacy is not None and not legacy_receipt and (not posted or (fitted_posted and not legacy.is_file())):
                 # Older workers check for the file. New workers also verify which fitted body it records.
                 private_file(legacy, keys[0])
         except OSError as err:

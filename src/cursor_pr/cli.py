@@ -1229,15 +1229,17 @@ def save_prepared(args, report, code, publication, attempt):
 def settle(args, status, *, head=None):
     # How the review ended, on the request's row and before the lock is released, so that a poller
     # that has stopped reading finds it there. The first one stands: a report that only failed to
-    # print did not fail. Never raises, because it also runs while a failure is being reported.
+    # print did not fail. If a replay or replacement fails, the poller can recover a confirmed
+    # summary before settling. Never raises, because it also runs while a failure is being reported.
     if not getattr(args, "own_row", False):
         return  # Not shown to be this review's row. The failure being reported is what stands.
     try:
         with open_queue(args) as db, db:
             updated = db.execute("""UPDATE requests SET status=?, head=COALESCE(?, head), prepared=NULL,
                 fallback_head=NULL, fallback_status=NULL
-                WHERE project=? AND number=? AND comment=? AND status='started'""",
-                                 (status, head, *request_row(args)))
+                WHERE project=? AND number=? AND comment=? AND status='started'
+                AND (? != 'failed' OR fallback_status IS NULL)""",
+                                 (status, head, *request_row(args), status))
         if updated.rowcount == 1 and (attempt_receipt := getattr(args, "replacement_receipt", None)):
             attempt_receipt.unlink(missing_ok=True)
     except (sqlite3.Error, ValueError, OSError) as err:
@@ -1993,8 +1995,8 @@ def finish_request(args, report, code, *, replacement=False, diagnostic_only=Fal
                     report["dispositions"] = accepted
         # Keep an ordinary prepared review replayable while its local finding ledger is pending.
         # Checkpoint before status and inline writes, which can wait on the forge.
-        if args.request and not replacement and not remember_published_summary(args, report["head"], report["state"]):
-            return dict(report, forge_status="skipped", inline_publication="skipped"), code
+        if args.request and not replacement:
+            remember_published_summary(args, report["head"], report["state"])
     # The check says how a review for defects ended, and a visual review is none: posted under the
     # same name it would replace that review's findings, or pass for one that never ran.
     # The answer to /help is no review at all.

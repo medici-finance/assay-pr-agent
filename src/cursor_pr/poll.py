@@ -122,9 +122,10 @@ class Jobs:
             # that lock until it exits and settles its own row before it does. So a row still started
             # belongs to a review that was cut off. It runs once more, held to the head in its row if
             # it had resolved one. A request that keeps killing the poller must not loop.
-            for *job, attempts, attempted_head in db.execute(
-                    "SELECT project, number, comment, attempts, head FROM requests WHERE status='started'").fetchall():
-                if recovered := self.recover_published(db, job):
+            for *job, attempts, attempted_head, prepared in db.execute("""SELECT project, number, comment,
+                    attempts, head, prepared IS NOT NULL FROM requests WHERE status='started'""").fetchall():
+                # Give the first prepared review a chance to finish its outstanding writes on the same head.
+                if (attempts >= 2 or not prepared) and (recovered := self.recover_published(db, job)):
                     status, head, receipt = recovered
                     receipts.append(receipt)
                     settled.append((job, status, f"kept its published summary at {head}"))
@@ -339,7 +340,8 @@ class Jobs:
             # Parent-side rejection can also end an unstarted row.
             if not queued:
                 recovered = self.recover_published(db, job, confirmed=(published_head, status))
-            db.execute("""UPDATE requests SET status=?, prepared=NULL, fallback_head=NULL, fallback_status=NULL
+            db.execute("""UPDATE requests SET status=COALESCE(fallback_status, ?), head=COALESCE(fallback_head, head),
+                prepared=NULL, fallback_head=NULL, fallback_status=NULL
                 WHERE project=? AND number=? AND comment=? AND status=?""",
                        (status, *job, "queued" if queued else "started"))
             row = db.execute("SELECT status, attempts, head FROM requests WHERE project=? AND number=? AND comment=?",
@@ -347,7 +349,7 @@ class Jobs:
         if recovered:
             self.clear_receipt(recovered[2])
             if recovered[1] != published_head:
-                log.warning("Review of %s #%d comment %d was interrupted during replacement; kept its published summary at %s",
+                log.warning("Review of %s #%d comment %d could not finish; kept its published summary at %s",
                             *job, recovered[1])
         elif row and row[0] == "failed" and row[1] > 1:
             self.clear_receipt(replacement_receipt(self.path.parent, job, row[2]))
