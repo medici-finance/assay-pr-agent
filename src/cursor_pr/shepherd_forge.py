@@ -37,7 +37,7 @@ query($owner:String!, $repo:String!, $number:Int!) {
       commits(last:1) { nodes { commit { oid statusCheckRollup { state } } } }
       reviewThreads(first:50) {
         pageInfo { hasNextPage }
-        nodes { isResolved isOutdated path opening:comments(first:1) { nodes { body } } latest:comments(last:1) { nodes { body } } }
+        nodes { isResolved isOutdated path comments(first:50) { totalCount nodes { body } } }
       }
     }
   }
@@ -134,8 +134,12 @@ class Forge:
                 if thread["isOutdated"]:
                     human = True
                 else:
-                    context = [thread[key]["nodes"][0]["body"][:1000] for key in ("opening", "latest")]
-                    evidence.append(str(thread["path"]) + ": " + "\n".join(dict.fromkeys(context)))
+                    # Every reply counts: a reviewer can withdraw or change a request mid-thread.
+                    comments = thread["comments"]
+                    if comments["totalCount"] != len(comments["nodes"]):
+                        raise Handoff("A review thread exceeds the supported page size.")
+                    context = [node["body"][:1000] for node in comments["nodes"]]
+                    evidence.append(str(thread["path"]) + ": " + "\n".join(context))
         result = self.get(f"/commits/{head}/check-runs?filter=latest&per_page=100")
         runs = result["check_runs"]
         if len(runs) != result["total_count"]:

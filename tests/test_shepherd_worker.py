@@ -440,8 +440,20 @@ class ForgeTests(unittest.TestCase):
         check["conclusion"] = "skipped"
         self.assertEqual(forge.snapshot(1).evidence, ())
         review["reviewThreads"]["nodes"] = [dict(isResolved=False, isOutdated=False, path="f.py",
-            opening=dict(nodes=[dict(body="wrong value")]), latest=dict(nodes=[dict(body="looking")]))]
+            comments=dict(totalCount=2, nodes=[dict(body="wrong value"), dict(body="looking")]))]
         self.assertEqual(forge.snapshot(1).evidence, ("f.py: wrong value\nlooking",))
+        # A correction in a middle reply is part of the evidence, and a truncated thread hands off.
+        comments = review["reviewThreads"]["nodes"][0]["comments"]
+        comments["nodes"].insert(1, dict(body="actually keep it; fix the null check"))
+        comments["totalCount"] = 3
+        self.assertEqual(forge.snapshot(1).evidence,
+                         ("f.py: wrong value\nactually keep it; fix the null check\nlooking",))
+        comments["totalCount"] = 51
+        with self.assertRaisesRegex(Handoff, "review thread"):
+            forge.snapshot(1)
+        comments["totalCount"] = 3
+        del comments["nodes"][1]
+        comments["totalCount"] = 2
         # reviewDecision is null on a repository without required reviews; a reviewer's
         # latest change request still counts as an outstanding human decision.
         self.assertFalse(forge.snapshot(1).human)
@@ -482,7 +494,7 @@ class ForgeTests(unittest.TestCase):
                 f"/commits/{head}/status?per_page=100": statuses}
         forge.get = rows.__getitem__
         thread = dict(isResolved=False, isOutdated=False, path="Required check spoof",
-                      opening=dict(nodes=[dict(body="x")]), latest=dict(nodes=[dict(body="x")]))
+                      comments=dict(totalCount=1, nodes=[dict(body="x")]))
         review = dict(headRefOid=head, baseRefOid=base, reviewDecision=None,
                       latestOpinionatedReviews=dict(totalCount=0, nodes=[]),
                       reviewThreads=dict(pageInfo=dict(hasNextPage=False), nodes=[thread]),
@@ -559,3 +571,15 @@ class GitTests(unittest.TestCase):
             work.git("update-ref", "--no-deref", "HEAD", plain)
             merged = work.merge_base_tip(Snapshot(plain, other, "work/fix", "main", False, (), False))
             self.assertEqual(work.git("show", f"{merged}:notes.txt"), "b")
+            # A path with a merge attribute that only the target changed is not content-merged.
+            target_only = commit(attributes | {"settings.py": b"limit = 3\n", "notes.txt": b"a\n"}, root, "target")
+            source_only = commit(attributes | {"settings.py": b"limit = 1\n", "notes.txt": b"b\n"}, root, "source")
+            work.git("update-ref", "--no-deref", "HEAD", source_only)
+            merged = work.merge_base_tip(Snapshot(source_only, target_only, "work/fix", "main", False, (), False))
+            self.assertEqual(work.git("show", f"{merged}:settings.py"), "limit = 3")
+            # A rename on one side of a path the other side changed still counts.
+            moved = commit({".gitattributes": b"*.py merge=union\n", "config.py": b"limit = 1\n",
+                            "notes.txt": b"a\n"}, root, "rename")
+            work.git("update-ref", "--no-deref", "HEAD", head)
+            with self.assertRaisesRegex(Handoff, "merge attribute"):
+                work.merge_base_tip(Snapshot(head, moved, "work/fix", "main", False, (), False))
