@@ -237,6 +237,25 @@ class ReviewUsageTests(unittest.TestCase):
         self.observe(2, request, "codex", raw(1, findings=[None]))
         self.assertEqual(self.report()["repositories"][0]["providers"][0]["incomplete_attempts"], 1)
 
+    def test_symlinked_queue_is_read_where_the_reviewer_wrote_it(self):
+        volume = tempfile.TemporaryDirectory()
+        self.addCleanup(volume.cleanup)
+        target = Path(volume.name) / usage.NAME
+        self.queue = target
+        self.observe(2, (self.project, 3, 81), "codex")
+        self.observe(2, (self.project, 3, 81), "codex", raw(1, {"input_tokens": 9, "output_tokens": 1}))
+        (self.state / usage.NAME).symlink_to(target)
+        output = self.report()
+        self.assertTrue(output["ledger_available"])
+        self.assertEqual(output["repositories"][0]["providers"][0]["model_calls"], 1)
+
+    def test_queue_path_that_is_not_a_regular_file_is_unavailable(self):
+        (self.state / usage.NAME).mkdir()
+        self.assertFalse(self.report()["ledger_available"])
+        (self.state / usage.NAME).rmdir()
+        (self.state / usage.NAME).symlink_to(self.state / "missing")
+        self.assertFalse(self.report()["ledger_available"])
+
     def test_missing_ledger_is_reported_without_creating_a_file(self):
         output = self.report()
         self.assertEqual(output["repositories"], [])

@@ -116,9 +116,11 @@ def stored(result):
 
 def rows(path, since, until):
     """Return whether the ledger is initialized, and its attempts in the date range."""
-    if not path.is_file() or path.is_symlink():
+    # Resolved the way the review child opens the queue, so a queue linked to another volume is read too.
+    path = path.resolve()
+    if not path.is_file():
         return False, []
-    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='review_attempts'").fetchone() is None:
             return False, []  # No queued review has started since this version was installed.
         return True, [(project, number, request, provider, stored(result))
