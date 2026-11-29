@@ -61,11 +61,12 @@ FIELDS = (
 )
 VISIBILITIES = (("private", "Private"), ("internal", "Internal"), ("public", "Public"))
 GITLAB_CREDENTIALS = (TOKEN, *gitlab_tls.NAMES)
-PROJECT_FIELDS = ("requester_ids", "visibility", "go_analysis", "scanner_ci", "requester_policy")
+PROJECT_FIELDS = ("requester_ids", "visibility", "go_analysis", "scanner_ci", "requester_policy", "default_tier")
 PROJECT_ROW_FIELDS = (
     ("requester_ids", "Who can request reviews", "text", "GitHub or GitLab usernames or numeric account IDs, separated by commas."),
     ("requester_policy", "Requester authorization", "choice", "Choose numeric account IDs or current target repository write access."),
     ("visibility", "Visibility", "choice", "Set the actual visibility to authorize posting on internal or public projects."),
+    ("default_tier", "Default review depth", "choice", "Applies to /review and command-line reviews of a change without --tier."),
     ("go_analysis", "Trusted Go analysis producer", "text", "A GitHub Actions workflow filename or ID, or a GitLab CI job name. Leave blank to skip."),
     ("scanner_ci", "Scanner CI reports", "json", "JSON overrides per scanner (hadolint, zizmor, osv-scanner) that reuse your CI reports. Leave blank for defaults."))
 LOCATION_HELP = {
@@ -289,7 +290,8 @@ def project_rows(config):
     for row in setup.effective_projects(config):
         values = {"requester_ids": ", ".join(map(str, row["requester_ids"])), "visibility": row.get("visibility", "private"),
                   "go_analysis": row.get("go_analysis", ""), "scanner_ci": json.dumps(row.get("scanner_ci", {}), indent=2),
-                  "requester_policy": row.get("requester_policy", "allowlist")}
+                  "requester_policy": row.get("requester_policy", "allowlist"),
+                  "default_tier": row.get("default_tier", "regular")}
         fields = []
         for name, label, kind, help in PROJECT_ROW_FIELDS:
             field = {"name": name, "label": label, "kind": kind, "locked": locked, "value": values[name],
@@ -298,6 +300,8 @@ def project_rows(config):
                 field["choices"] = VISIBILITIES
             if name == "requester_policy":
                 field["choices"] = list(zip(REQUESTER_POLICIES, ("Numeric account IDs", "Current forge write access"), strict=True))
+            if name == "default_tier":
+                field["choices"] = [(tier, tier.capitalize()) for tier in FINDINGS_SETTINGS]
             fields.append(field)
         projects.append({"url": row["url"], "provider": row["provider"], "settings": fields})
     return projects

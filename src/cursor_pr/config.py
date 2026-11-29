@@ -38,6 +38,7 @@ class Project:
     scanner_ci: dict = field(default_factory=dict)
     monthly_input_tokens: int | None = None
     requester_policy: str = "allowlist"
+    default_tier: str = "regular"
 
     @property
     def key(self):
@@ -120,8 +121,11 @@ def project_from(row):
     allocation = row.get("monthly_input_tokens")
     if allocation is not None and (type(allocation) is not int or not 0 < allocation < 2**63):
         raise ValueError("monthly_input_tokens must be a positive SQLite-sized integer")
+    default_tier = row.get("default_tier", "regular")
+    if not isinstance(default_tier, str) or default_tier not in FINDINGS_SETTINGS:
+        raise ValueError("default_tier must be regular, mid or max")
     return Project(row["provider"], url, slug, checkout, frozenset(ids), visibility, producer, managed, settings,
-                   monthly_input_tokens=allocation, requester_policy=policy)
+                   monthly_input_tokens=allocation, requester_policy=policy, default_tier=default_tier)
 
 
 def prompt_config(*, visibility=False, default_gitlab=None):
@@ -194,7 +198,8 @@ def load_config(state):
     projects = parse_projects(rows)
     if save:
         stored_fields = ("provider", "url", "checkout", "requester_ids", "visibility", "go_analysis", "managed",
-                         "scanner_ci", "gitlab_base", "monthly_input_tokens", "requester_policy")
+                         "scanner_ci", "gitlab_base", "monthly_input_tokens", "requester_policy",
+                         "default_tier")
         with tempfile.NamedTemporaryFile(mode="w", dir=state, delete=False) as temp:
             json.dump({"projects": [{key: row[key] for key in stored_fields if key in row} for row in rows]}, temp)
         os.replace(temp.name, path)
