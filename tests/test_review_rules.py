@@ -395,3 +395,38 @@ class ReviewRulesTests(unittest.TestCase):
             self.assertFalse(review_rules.lazy_fetch_option_supported())
             self.assertFalse(review_rules.lazy_fetch_option_supported())
         self.assertEqual(probe.call_count, 1)
+
+    def test_a_filename_that_cannot_be_named_in_utf8_keeps_its_directory_rule(self):
+        self.write("src/.assay-review.md", "src rules")
+        base = self.commit()
+        rules, report = review_rules.load(self.root, self.root, base, {"src/\udcff.py"})
+        self.assertEqual([rule.path for rule in rules], ["src/.assay-review.md"])
+        self.assertFalse(report["tree_capped"])
+        rules, report = review_rules.load(self.root, self.root, base, {"src/\udcff/deeper/a.py"})
+        self.assertEqual([rule.path for rule in rules], ["src/.assay-review.md"])
+        self.assertTrue(report["tree_capped"])
+
+    @unittest.skipUnless(review_rules.lazy_fetch_option_supported(), "Git lacks --no-lazy-fetch")
+    def test_a_stalled_fetch_of_one_rule_does_not_keep_local_rules_from_being_read(self):
+        self.write(".assay-review.md", "root rules")
+        self.write("src/.assay-review.md", "src rules")
+        base = self.commit()
+        primary = self.partial_clone_of_root()
+        alternate = self.partial_clone_of_root()
+        nested = self.git("rev-parse", f"{base}:src/.assay-review.md")
+        subprocess.check_call(["git", "-C", str(alternate), "cat-file", "blob", nested], stdout=subprocess.DEVNULL)
+        now = [0]
+        run = review_rules.command_prefix
+
+        def stalling(args, limit, **options):
+            if "cat-file" in args and "--no-lazy-fetch" not in args:
+                now[0] = review_rules.READ_SECONDS + 1  # The fetch stalls past the lookup deadline.
+                return None
+            return run(args, limit, **options)
+
+        with patch.object(review_rules, "time", SimpleNamespace(monotonic=lambda: now[0])), \
+             patch.object(review_rules, "command_prefix", side_effect=stalling):
+            rules, report = review_rules.load(primary, alternate, base, {"src/a.py"})
+        self.assertEqual([rule.path for rule in rules], ["src/.assay-review.md"])
+        self.assertEqual(report["omitted"], [{"path": ".assay-review.md", "reason": "could not read"}])
+        self.assertTrue(report["timed_out"])

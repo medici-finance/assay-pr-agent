@@ -44,14 +44,17 @@ def candidate_paths(paths):
         parts = path.split("/")
         if "\x00" in path or any(part in ("", ".", "..") for part in parts):
             continue
-        try:
-            path.encode("utf-8")
-        except UnicodeEncodeError:
-            # Its ancestors cannot be named in a UTF-8 pathspec, so their rules are unknown.
-            unknown = True
-            continue
-        if len(parts) > 1:
-            directories.add(path.rpartition("/")[0])
+        named = []
+        for part in parts[:-1]:
+            try:
+                part.encode("utf-8")
+            except UnicodeEncodeError:
+                # This directory and those below it cannot be named in a UTF-8 pathspec.
+                unknown = True
+                break
+            named.append(part)
+        if named:
+            directories.add("/".join(named))
     # Each entry is a directory and where its next, one-deeper ancestor ends.
     level = [(directory, directory.find("/")) for directory in sorted(directories)]
     while level:
@@ -144,18 +147,18 @@ def partial_clone(repo, deadline):
     return status != 1
 
 
-def read_plan(repositories, deadline):
-    """Checkouts and Git options in the order to try them, with any on-demand fetch last.
+def read_phases(repositories, deadline):
+    """Reads that cannot fetch, then reads that may fetch, each as checkouts and Git options.
 
-    Without --no-lazy-fetch, a read in a partial clone may fetch. A checkout that is not a partial
-    clone cannot fetch, so it is read first, and partial clones only after every such checkout.
-    Two partial clones are then read in turn, so the first may fetch before the second is asked.
+    Every object is first sought in the local phase in every checkout; only what that phase did not
+    find goes to the fetching phase. Without --no-lazy-fetch, only a checkout that is not a partial
+    clone can be read without the risk of a fetch, so partial clones are read only in the second phase.
     """
     if lazy_fetch_option_supported():
-        return [(repo, LOCAL_ONLY) for repo in repositories] + [(repo, MAY_FETCH) for repo in repositories]
+        return [(repo, LOCAL_ONLY) for repo in repositories], [(repo, MAY_FETCH) for repo in repositories]
     partial = {repo: partial_clone(repo, deadline) for repo in repositories}
-    return ([(repo, MAY_FETCH) for repo in repositories if not partial[repo]]
-            + [(repo, MAY_FETCH) for repo in repositories if partial[repo]])
+    return ([(repo, MAY_FETCH) for repo in repositories if not partial[repo]],
+            [(repo, MAY_FETCH) for repo in repositories if partial[repo]])
 
 
 def read_blob(repo, oid, deadline, options):
@@ -167,9 +170,9 @@ def read_blob(repo, oid, deadline, options):
     return command_prefix(command, MAX_FILE_BYTES + 1, timeout=remaining)
 
 
-def first_read(plan, attempt):
-    """The first checkout in the plan that answers, and its answer."""
-    for repo, options in plan:
+def first_read(steps, attempt):
+    """The first checkout among the steps that answers, and its answer."""
+    for repo, options in steps:
         result = attempt(repo, options)
         if result is not None:
             return repo, result
@@ -189,8 +192,12 @@ def load(root, checkout, base, paths):
     deadline = time.monotonic() + READ_SECONDS
     paths, report["tree_capped"] = candidate_paths(paths)
     repositories = tuple(dict.fromkeys((root, checkout)))
-    plan = read_plan(repositories, deadline)
-    _, listed = first_read(plan, lambda repo, options: candidate_entries(repo, base, paths, deadline, options))
+    phases = read_phases(repositories, deadline)
+    listed = None
+    for steps in phases:
+        _, listed = first_read(steps, lambda repo, options: candidate_entries(repo, base, paths, deadline, options))
+        if listed is not None:
+            break
     if listed is None:
         if time.monotonic() >= deadline:
             report["state"] = "timed-out"
@@ -200,15 +207,31 @@ def load(root, checkout, base, paths):
 
     found, total = [], 0
     report["state"] = "available"
-    searched = 0
-    for path, mode, oid in entries[:MAX_RULE_FILES]:
+    chosen = entries[:MAX_RULE_FILES]
+    # Every chosen blob is read locally before any is fetched, so one stalled fetch cannot keep a
+    # rule that a checkout already holds from being read. Fetches then go in rule priority order.
+    local, fetching = phases
+    blobs, searched = {}, 0
+    for path, mode, oid in chosen:
         if time.monotonic() >= deadline:
             break
         searched += 1
+        if mode in REGULAR_MODES and oid not in blobs:
+            _, data = first_read(local, lambda reader, options: read_blob(reader, oid.decode("ascii"), deadline,
+                                                                          options))
+            if data is not None:
+                blobs[oid] = data
+    for path, mode, oid in chosen[:searched]:
+        if mode in REGULAR_MODES and oid not in blobs and time.monotonic() < deadline:
+            _, data = first_read(fetching, lambda reader, options: read_blob(reader, oid.decode("ascii"), deadline,
+                                                                             options))
+            if data is not None:
+                blobs[oid] = data
+    for path, mode, oid in chosen[:searched]:
         if mode not in REGULAR_MODES:
             report["omitted"].append({"path": path, "reason": "not a regular file"})
             continue
-        _, data = first_read(plan, lambda reader, options: read_blob(reader, oid.decode("ascii"), deadline, options))
+        data = blobs.get(oid)
         if data is None:
             report["omitted"].append({"path": path, "reason": "could not read"})
         elif len(data) > MAX_FILE_BYTES or total + len(data) > MAX_TOTAL_BYTES:
@@ -226,7 +249,7 @@ def load(root, checkout, base, paths):
                 total += len(data)
             else:
                 report["omitted"].append({"path": path, "reason": "empty"})
-    if time.monotonic() >= deadline and (searched < min(len(entries), MAX_RULE_FILES) or any(
+    if time.monotonic() >= deadline and (searched < len(chosen) or any(
             item["reason"] == "could not read" for item in report["omitted"])):
         report["timed_out"] = True
     report["files"] = [rule.path for rule in found]
