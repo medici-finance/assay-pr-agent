@@ -418,6 +418,17 @@ class OutcomeTests(unittest.TestCase):
         self.assertNotIn("Tracked findings", body)
         self.assertNotIn("outcomes", report)
 
+    def test_previewed_counts_never_reach_a_report_before_the_commit(self):
+        seen = []
+
+        def publish(address, head, report, **kwargs):
+            seen.append(dict(report))
+            raise SystemExit("stop after the post")
+
+        with patch.object(cli, "publish", side_effect=publish), self.assertRaises(SystemExit):
+            self.review("a" * 40, ["suspect()"], [finding("app.py", 1)], "--post")
+        self.assertNotIn("outcomes", seen[0])
+
     def test_missing_or_unwritable_state_does_not_prevent_publication(self):
         with patch.dict(os.environ, {"REVIEW_STATE_DIR": str(self.tmp / "missing")}):
             report, _ = self.review("a" * 40, ["x = 1"], [finding("app.py", 1)], "--post")

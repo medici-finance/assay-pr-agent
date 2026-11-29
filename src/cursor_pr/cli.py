@@ -1220,7 +1220,7 @@ def visual_review(args, change, files, all_files, checks, static, qualgen, drift
 def run_request(args):
     args.outcome_evidence = None
     report, code = execute(args)
-    # Counts are shown only when this run previews them from the ledger.
+    # Counts come only from this run's ledger commit after the post.
     report.pop("outcomes", None)
     if not os.getenv("REVIEW_STATE_DIR"):
         report.pop("_outcome_plan", None)
@@ -1235,12 +1235,12 @@ def run_request(args):
                 locked = True
                 if args.outcome_evidence:
                     report["_outcome_plan"] = outcomes.publication_plan(*args.outcome_evidence)
-                report["outcomes"] = outcomes.preview(state, report["_outcome_plan"])
+                # Check the ledger under the lock. The preview's counts are not recorded yet.
+                outcomes.preview(state, report["_outcome_plan"])
             except Exception as err:  # Tracking is optional; no ledger failure may block publication.
                 if not locked:
                     report.pop("_outcome_plan", None)
                 # A captured sighting can still be committed if SQLite recovers after the preview.
-                report.pop("outcomes", None)
                 print(f"cursor-review: finding ledger preview failed: {type(err).__name__}", file=sys.stderr)
         return finish_request(args, report, code)
 
