@@ -649,21 +649,6 @@ def budget_reason(tier, budget, left, pass_limit, size, *, after="the decisive p
     return f"tier budget: {what} in the {max(0, left)} of the {tier} tier's {budget} input tokens left after {after}"
 
 
-def unmatched(left, right):
-    """The findings of each list with no counterpart in the other, one to one.
-
-    The engine's finding identity pairs exact repeats first. Two model runs rarely word a finding the
-    same way, so a remaining finding then pairs with one on the same path whose lines overlap.
-    """
-    lonely, rest = exact_unmatched(left, right)
-    paired, used = set(), set()
-    for mine, theirs in overlap_matching(lonely, rest):
-        paired.add(mine)
-        used.add(theirs)
-    return ([issue for mine, issue in enumerate(lonely) if mine not in paired],
-            [other for index, other in enumerate(rest) if index not in used])
-
-
 def exact_unmatched(left, right):
     """The findings of each list without an exact repeat, by the engine's finding identity, in the other."""
     used, lonely = set(), []
@@ -678,11 +663,13 @@ def exact_unmatched(left, right):
     return lonely, [other for index, other in enumerate(right) if index not in used]
 
 
-def overlap_matching(left, right):
-    """The most pairs of findings on the same path with overlapping lines, and among those the closest.
+def overlap_matching(left, right, preferred=()):
+    """One assignment of findings on the same path with overlapping lines: the most pairs, then among
+    those the most pairs for the `preferred` left indices, then the closest.
 
-    A minimum-cost assignment where a pair that does not overlap costs more than all overlapping pairs
-    together, so no closer pairing can ever cost a match. Both lists are bounded by the findings cap.
+    A minimum-cost assignment whose costs order those three lexicographically: each pair earns more than
+    any preference and distance total can, and each preferred pair more than any distance total. Both
+    lists are bounded by the findings cap.
     """
     def distance(a, b):
         return abs(a["line"] - b["line"]) + abs(a["end_line"] - b["end_line"])
@@ -693,9 +680,15 @@ def overlap_matching(left, right):
     if not left or not right:
         return []
     size = max(len(left), len(right))
-    apart = 1 + sum(distance(a, b) for a in left for b in right if overlaps(a, b))
-    cost = [[distance(left[i], right[j]) if i < len(left) and j < len(right) and overlaps(left[i], right[j])
-             else apart for j in range(size)] for i in range(size)]
+    near = 1 + sum(distance(a, b) for a in left for b in right if overlaps(a, b))
+    pair = 1 + (size + 1) * near
+
+    def weight(i, j):
+        if i >= len(left) or j >= len(right) or not overlaps(left[i], right[j]):
+            return 0
+        return distance(left[i], right[j]) - (near if i in preferred else 0) - pair
+
+    cost = [[weight(i, j) for j in range(size)] for i in range(size)]
     # Hungarian method, one-based potentials (e-maxx formulation).
     u, v, match, way = [0] * (size + 1), [0] * (size + 1), [0] * (size + 1), [0] * (size + 1)
     for row in range(1, size + 1):
@@ -759,22 +752,35 @@ def run_and_compare(result, row, prompt, locations, args, source, *, cap, timeou
     if answer is None:
         result.update(state="failed", reason=error)
         return
-    # One pairing against the raw answers of both decisive passes, the copied one and a max review's deep
-    # one: exact repeats of either are taken first, and only the rest is paired by overlapping lines. Raw
-    # answers, so a finding verification or the cap removed still pairs with its advisory counterpart.
-    # Overlaps then go to the copied pass's own findings before the deep pass's: the advisory pass is a
-    # copy of the first, so a nearby deep finding must not take a first-pass finding's counterpart.
-    first_keys = {engine.finding_key(issue) for issue in first}
-    pool = [*first, *(issue for issue in deep if engine.finding_key(issue) not in first_keys)]
-    lonely, rest = exact_unmatched(pool, answer["findings"])
-    lost, rest = unmatched([issue for issue in lonely if engine.finding_key(issue) in first_keys], rest)
-    _, only_with_proposed = unmatched([issue for issue in lonely if engine.finding_key(issue) not in first_keys], rest)
-    # Only the copied pass's own findings can be suppressed by its rules: the deep pass has no advisory copy.
-    lost_keys = {engine.finding_key(issue) for issue in lost} & first_keys
-    # Reported decisive findings, after verification and the cap, that the advisory pass did not reproduce.
-    only_with_current = [issue for issue in decisive if engine.finding_key(issue) in lost_keys]
+    only_with_proposed, only_with_current = compare_passes(first, deep, answer["findings"], decisive)
     result.update(state="completed", findings=answer["findings"], dropped=len(answer.get("dropped", [])),
                   only_with_proposed=only_with_proposed, only_with_current=only_with_current)
+
+
+def compare_passes(first, deep, advisory, decisive):
+    """The advisory findings no decisive pass reported, and the reported findings of the copied pass that
+    the advisory pass did not reproduce.
+
+    Advisory findings pair with the raw answers of both decisive passes, the copied one and a max review's
+    deep one, so a finding verification or the cap removed still pairs. Exact repeats of either pass are
+    taken first. The rest is one overlap assignment over both passes: the most pairs, then the most for the
+    copied pass, which the advisory pass is a copy of, then the closest.
+    """
+    # A pass that repeats a finding reports it once, so one advisory counterpart reproduces it.
+    first = list({engine.finding_key(issue): issue for issue in first}.values())
+    first_keys = {engine.finding_key(issue) for issue in first}
+    pool = [*first, *{engine.finding_key(issue): issue for issue in deep
+                      if engine.finding_key(issue) not in first_keys}.values()]
+    lonely, rest = exact_unmatched(pool, advisory)
+    preferred = {index for index, issue in enumerate(lonely) if engine.finding_key(issue) in first_keys}
+    pairs = overlap_matching(lonely, rest, preferred)
+    paired, used = {mine for mine, _ in pairs}, {theirs for _, theirs in pairs}
+    # Only the copied pass's own findings can be suppressed by its rules: the deep pass has no advisory copy.
+    lost_keys = {engine.finding_key(issue) for index, issue in enumerate(lonely) if index in preferred
+                 and index not in paired}
+    # Reported decisive findings, after verification and the cap, that the advisory pass did not reproduce.
+    return ([issue for index, issue in enumerate(rest) if index not in used],
+            [issue for issue in decisive if engine.finding_key(issue) in lost_keys])
 
 
 def proposed_rows(result, withheld=()):

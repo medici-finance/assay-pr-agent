@@ -197,7 +197,7 @@ class ProposedGuidanceTests(unittest.TestCase):
     def test_an_error_in_the_advisory_pass_does_not_end_the_review(self):
         self.propose()
         _, plain = self.check(cache="plain")
-        with patch.object(cli, "unmatched", side_effect=TypeError("bad finding")):
+        with patch.object(cli, "overlap_matching", side_effect=TypeError("bad finding")):
             code, report = self.check("--proposed-guidance-pass")
         self.assertEqual((code, report["state"], report["findings"]), (0, plain["state"], plain["findings"]))
         self.assertEqual((report["proposed_guidance"]["state"], report["proposed_guidance"]["reason"]),
@@ -216,10 +216,14 @@ class ProposedGuidanceTests(unittest.TestCase):
     def test_a_wide_finding_does_not_take_the_counterpart_of_a_narrower_one(self):
         def item(line, end, title):
             return {"path": "src/app.py", "line": line, "end_line": end, "title": title, "message": title}
+
+        def unmatched(left, right):
+            added, lost = cli.compare_passes(left, [], right, left)
+            return lost, added
         decisive = [item(10, 50, "Wide"), item(45, 45, "Narrow")]
         proposed = [item(45, 45, "Narrow, reworded"), item(12, 48, "Wide, reworded")]
-        self.assertEqual(cli.unmatched(decisive, proposed), ([], []))
-        self.assertEqual(cli.unmatched(decisive, proposed[:1]), ([decisive[0]], []))
+        self.assertEqual(unmatched(decisive, proposed), ([], []))
+        self.assertEqual(unmatched(decisive, proposed[:1]), ([decisive[0]], []))
 
     def test_a_finding_verification_removed_keeps_its_own_advisory_counterpart(self):
         self.propose()
@@ -276,13 +280,17 @@ class ProposedGuidanceTests(unittest.TestCase):
     def test_overlap_pairing_matches_as_many_findings_as_possible_before_distance(self):
         def item(line, end, title):
             return {"path": "src/app.py", "line": line, "end_line": end, "title": title, "message": title}
+
+        def unmatched(left, right):
+            added, lost = cli.compare_passes(left, [], right, left)
+            return lost, added
         current = [item(10, 20, "First"), item(20, 30, "Second")]
         proposed = [item(11, 20, "Near the first"), item(10, 16, "Inside the first")]
-        self.assertEqual(cli.unmatched(current, proposed), ([], []))
+        self.assertEqual(unmatched(current, proposed), ([], []))
         # Among maximum matchings, the closer pairs win.
-        self.assertEqual(cli.unmatched([item(10, 20, "A"), item(12, 18, "B")],
+        self.assertEqual(unmatched([item(10, 20, "A"), item(12, 18, "B")],
                                        [item(12, 18, "B again"), item(10, 20, "A again")]), ([], []))
-        self.assertEqual(cli.unmatched([item(10, 20, "A")], [item(30, 40, "Elsewhere")]),
+        self.assertEqual(unmatched([item(10, 20, "A")], [item(30, 40, "Elsewhere")]),
                          ([item(10, 20, "A")], [item(30, 40, "Elsewhere")]))
 
     def test_an_incomplete_target_lookup_is_not_compared(self):
@@ -482,6 +490,57 @@ class ProposedGuidanceTests(unittest.TestCase):
         self.assertEqual((report["receipt"]["model_calls"], report["receipt"]["usage"]),
                          (plain["receipt"]["model_calls"], plain["receipt"]["usage"]))
         self.assertEqual(cli.receipt.render(report["receipt"]), cli.receipt.render(plain["receipt"]))
+
+    def test_one_assignment_over_both_passes_maximises_pairs_before_first_pass_priority(self):
+        def item(line, end, title):
+            return {"path": "src/app.py", "line": line, "end_line": end, "title": title, "message": title}
+        first, deep = [item(10, 20, "First")], [item(10, 11, "Deep")]
+        advisory = [item(10, 20, "Advisory wide"), item(20, 30, "Advisory late")]
+        # Both advisory findings pair: the late one with the first pass, the wide one with the deep pass.
+        self.assertEqual(cli.compare_passes(first, deep, advisory, first), ([], []))
+        # With only one possible pair, the first pass's finding takes it over the deep pass's.
+        self.assertEqual(cli.compare_passes([item(10, 20, "First")], [item(12, 14, "Deep")], [item(12, 14, "A")],
+                                            [item(10, 20, "First")]), ([], []))
+
+    def test_overlap_assignment_agrees_with_brute_force(self):
+        import itertools
+        import random
+        generator = random.Random(120)
+
+        def score(left, right, pairs, preferred):
+            return (-len(pairs), -sum(1 for i, _ in pairs if i in preferred),
+                    sum(abs(left[i]["line"] - right[j]["line"]) + abs(left[i]["end_line"] - right[j]["end_line"])
+                        for i, j in pairs))
+
+        def overlaps(a, b):
+            return a["path"] == b["path"] and b["line"] <= a["end_line"] and a["line"] <= b["end_line"]
+
+        for _ in range(1500):
+            def item():
+                start = generator.randint(1, 30)
+                return {"path": generator.choice("ab"), "line": start, "end_line": start + generator.randint(0, 8)}
+            left = [item() for _ in range(generator.randint(1, 4))]
+            right = [item() for _ in range(generator.randint(1, 4))]
+            preferred = {i for i in range(len(left)) if generator.random() < 0.5}
+            best = None
+            for size in range(min(len(left), len(right)) + 1):
+                for rows in itertools.combinations(range(len(left)), size):
+                    for columns in itertools.permutations(range(len(right)), size):
+                        pairs = list(zip(rows, columns))
+                        if all(overlaps(left[i], right[j]) for i, j in pairs):
+                            key = score(left, right, pairs, preferred)
+                            best = key if best is None or key < best else best
+            got = cli.overlap_matching(left, right, preferred)
+            self.assertTrue(all(overlaps(left[i], right[j]) for i, j in got))
+            self.assertEqual(len({i for i, _ in got}), len(got))
+            self.assertEqual(len({j for _, j in got}), len(got))
+            self.assertEqual(score(left, right, got, preferred), best, (left, right, preferred))
+
+    def test_a_finding_the_copied_pass_repeated_is_reproduced_by_one_counterpart(self):
+        def item(line, title):
+            return {"path": "src/app.py", "line": line, "end_line": line, "title": title, "message": title}
+        repeated = item(42, "Real")
+        self.assertEqual(cli.compare_passes([repeated, dict(repeated)], [], [item(42, "Real")], [repeated]), ([], []))
 
     def test_the_comment_has_a_separate_collapsed_advisory_section(self):
         self.propose()
