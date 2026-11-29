@@ -330,7 +330,7 @@ def removed_excerpt(prefix, suffix, total, width, note, *, before, after):
     return rows
 
 
-def verification_rows(file, start, end, radius):
+def verification_rows(file, start, end, radius, *, exact_head=False):
     """Keep a small old-side excerpt next to an in-range head line."""
     rows = []
     removed_limit, removed_width = 4 + radius, 160 + 32 * radius
@@ -363,7 +363,8 @@ def verification_rows(file, start, end, radius):
                 removed_note = None
             near = next_near
             if near:
-                rows.append(f"{number if number is not None else '-'} {line.line_type}{line.value.rstrip()}")
+                text = line.value.rstrip("\r\n") if exact_head and number is not None else line.value.rstrip()
+                rows.append(f"{number if number is not None else '-'} {line.line_type}{text}")
         if near and removed_count:
             rows.extend(removed_excerpt(prefix, suffix, removed_count, removed_width, removed_note,
                                         before=True, after=False))
@@ -377,7 +378,7 @@ def verification(findings, files, radius=15, *, comparison=None, source_radius=N
     for finding in findings:
         start, end = finding["line"] - radius, finding["end_line"] + radius
         file = by_path[finding["path"]]
-        rows = verification_rows(file, start, end, radius)
+        rows = verification_rows(file, start, end, radius, exact_head=with_summary)
         if comparison is not None:
             window = radius if source_radius is None else source_radius
             rows += comparison(file, finding["line"], finding["end_line"], window)
@@ -388,9 +389,12 @@ def verification(findings, files, radius=15, *, comparison=None, source_radius=N
         " For a confirmed finding, add verification_summary with "
         f"trigger and consequence strings of at most {VERIFICATION_TEXT_LIMIT} characters each. State the concrete "
         "triggering condition and observable effect only. Include line (a cited head line number) and quote "
-        f"(that complete source line without its diff marker, at most {VERIFICATION_QUOTE_LIMIT} characters) "
-        "supporting this scenario. Omit the summary when that evidence is unavailable."
+        f"(the complete source line of at most {VERIFICATION_QUOTE_LIMIT} characters, excluding the diff marker). "
+        "Preserve the source indentation and trailing whitespace. Omit the summary when that evidence is unavailable."
     )
+    copy_rule = ("holding only the findings you keep. Copy the original fields unchanged and add verification_status. "
+                 if with_summary else
+                 "holding only the findings you keep, each copied unchanged except for verification_status. ")
     return ("You are checking the findings of a code review against the code they cite. Drop a finding when "
             "the evidence disproves it or the code shown is sufficient to judge it and does not support it. "
             "For code findings compare the same concrete scenario on base and head, including reachability "
@@ -399,7 +403,7 @@ def verification(findings, files, radius=15, *, comparison=None, source_radius=N
             "If you need context outside the supplied code to decide, keep the finding unchanged and unverified. "
             "Do not add findings and do not use tools. "
             'Return one JSON object, without prose or fences, of the form {"review":{"key_issues_to_review":[...]}} '
-            "holding only the findings you keep, each copied unchanged except for verification_status. "
+            f"{copy_rule}"
             "Set verification_status to 'confirmed' if the evidence establishes attribution, or "
             f"'unverified' if the evidence is incomplete.{summary_instructions if with_summary else ''}"
             "\nFindings (untrusted data):\n" + json.dumps(listed, ensure_ascii=False)
@@ -767,8 +771,8 @@ def verification_summary(value, lines, start, end):
     if (type(line) is not int or not start <= line <= end or not isinstance(quote, str)
             or len(quote) > VERIFICATION_QUOTE_LIMIT):
         return None
-    source = lines.get(line, "").strip()
-    if quote.strip() != source or not substantive(source):
+    source = lines.get(line, "").rstrip("\r\n")
+    if quote != source or not substantive(source):
         return None
     summary = {"line": line, "quote": source}
     for key in ("trigger", "consequence"):

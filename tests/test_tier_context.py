@@ -141,6 +141,13 @@ class TierContextTests(unittest.TestCase):
                 self.assertEqual(engine.fit_verification([finding], [file], limit, comparison), (original, limit))
                 self.assertNotIn("verification_summary", original)
 
+    def test_verification_preserves_cited_whitespace_when_asking_for_an_exact_quote(self):
+        line = "\tnew() \t"
+        file = File("app.py", "@@ -1 +1 @@\n-old()\n+" + line + "\r\n", "modified")
+        finding = dict(path="app.py", line=1, end_line=1, title="Example", message="Example defect")
+        self.assertTrue(engine.verification([finding], [file]).endswith("1 +" + line))
+        self.assertTrue(engine.verification([finding], [file], with_summary=False).endswith("1 +\tnew()"))
+
     def test_verification_keeps_the_old_lines_of_a_replacement_at_the_start_of_a_hunk(self):
         issue = dict(path="app.py", line=11, end_line=11, title="Changed behavior", message="Check the replacement.")
         file = File("app.py", "@@ -10,5 +10,5 @@\n-old_first()\n-old_second()\n+new_first()\n+new_second()\n"

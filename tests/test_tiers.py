@@ -157,11 +157,13 @@ class TierTests(unittest.TestCase):
         self.assertIn("Head source (src/app.py)", check)
         self.assertIn("compare the same concrete scenario on base and head", check)
         self.assertIn("triggering condition and observable effect", check)
+        self.assertIn("Copy the original fields unchanged and add verification_status.", check)
+        self.assertIn("Preserve the source indentation and trailing whitespace.", check)
+        self.assertNotIn("except for verification_status", check)
         self.assertEqual((code, report["state"], report["delivered"]), (0, "reviewed", "mid"))
         self.assertEqual([(f["line"], f["title"]) for f in report["findings"]], [(42, "Real")])
         self.assertEqual(report["findings"][0]["verification_status"], "confirmed")
-        expected = dict(summary, quote="return value * 2")
-        self.assertEqual(report["findings"][0]["verification_summary"], expected)
+        self.assertEqual(report["findings"][0]["verification_summary"], summary)
         with patch.object(cli, "post_comment") as post:
             cli.publish("org/repo#1", self.head, report)
         comment = post.call_args.args[3]
@@ -183,24 +185,32 @@ class TierTests(unittest.TestCase):
         self.assertLessEqual(report["estimated_input_tokens"], report["max_input_tokens"])
         code, cached = self.check("--tier", "mid")
         self.assertEqual((code, cached["cache_hit"], cached["cursor_invocations"]), (0, True, 0))
-        self.assertEqual(cached["findings"][0]["verification_summary"], expected)
+        self.assertEqual(cached["findings"][0]["verification_summary"], summary)
 
     def test_verification_details_require_an_exact_cited_line_and_a_confirmed_verdict(self):
         original = finding(42, "Real")
-        anchors = {"src/app.py": {41: "def compute(value):\n", 42: "    return value * 2\n"}}
-        summary = {"line": 42, "quote": "return value * 2", "trigger": "The caller expects its input back",
+        quote = "    return value * 2 \t"
+        anchors = {"src/app.py": {41: "def compute(value):\n", 42: quote + "\r\n"}}
+        summary = {"line": 42, "quote": quote, "trigger": "The caller expects its input back",
                    "consequence": "The return value is doubled"}
+
+        def parse(verdict, details, verification=True):
+            result = answer(dict(original, verification_status=verdict, verification_summary=details))
+            raw = json.dumps(dict(type="result", subtype="success", is_error=False, result=result))
+            return engine.parse_answer(raw, anchors, verification=verification)
+
+        self.assertEqual(parse("confirmed", summary)["findings"][0]["verification_summary"], summary)
         for verdict, details, verification in (
                 ("confirmed", None, True), ("confirmed", dict(summary, line=41, quote="def compute(value):"), True),
                 ("confirmed", dict(summary, quote="return value"), True),
+                ("confirmed", dict(summary, quote=quote.lstrip(" ")), True),
+                ("confirmed", dict(summary, quote=quote.rstrip()), True),
                 ("confirmed", dict(summary, trigger=""), True),
                 ("confirmed", dict(summary, trigger="a" * (engine.VERIFICATION_TEXT_LIMIT + 1)), True),
                 ("confirmed", dict(summary, consequence="two\nlines"), True),
                 ("unverified", summary, True), ("unverified", summary, False)):
             with self.subTest(verdict=verdict, details=details, verification=verification):
-                result = answer(dict(original, verification_status=verdict, verification_summary=details))
-                raw = json.dumps(dict(type="result", subtype="success", is_error=False, result=result))
-                parsed = engine.parse_answer(raw, anchors, verification=verification)
+                parsed = parse(verdict, details, verification)
                 self.assertEqual(parsed["dropped"], [])
                 self.assertNotIn("verification_summary", parsed["findings"][0])
 
