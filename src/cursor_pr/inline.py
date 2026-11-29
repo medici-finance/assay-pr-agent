@@ -244,10 +244,14 @@ def post(address, value, project, state, rows, progress):
     return "already-present" if len(outcomes) == len(rows) and all(o["result"] == "already-present" for o in outcomes) else "failed"
 
 
+def requested(args):
+    return (args.change and args.post and not args.estimate
+            and (getattr(args, "inline_comments", False) or os.getenv("REVIEW_INLINE_COMMENTS") == "1"))
+
+
 def outcome(args, value):
     """Keys for the report. Inline comments never change the review's own result or exit code."""
-    if not (args.change and args.post and not args.estimate and value.get("publication") == "posted-or-already-present"
-            and (getattr(args, "inline_comments", False) or os.getenv("REVIEW_INLINE_COMMENTS") == "1")):
+    if not requested(args) or value.get("publication") != "posted-or-already-present":
         return {"inline_publication": "skipped"}
     progress = Progress()
     try:

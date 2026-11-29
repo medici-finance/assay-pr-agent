@@ -780,6 +780,18 @@ def claim_head(args, head):
         raise ReviewError(f"Review queue: {err}") from err
 
 
+def retarget_request(args, previous, head):
+    """Use the request's remaining attempt to replace its head and discard its prepared report."""
+    try:
+        with open_queue(args) as db, db:
+            updated = db.execute("""UPDATE requests SET head=?, prepared=NULL, attempts=attempts+1
+                WHERE project=? AND number=? AND comment=? AND status='started' AND head=? AND attempts=1""",
+                                 (head, *request_row(args), previous))
+            return updated.rowcount == 1
+    except sqlite3.Error as err:
+        raise ReviewError(f"Review queue: {err}") from err
+
+
 def prepare_publication(args, report, code):
     # A restart can retry the same publication without repeating a model call or changing its text.
     try:
@@ -1288,6 +1300,31 @@ def visual_review(args, change, files, all_files, checks, static, qualgen, drift
 
 
 def run_request(args):
+    report, code = review_and_publish(args)
+    if (not inline.requested(args) or args.expected_head is not None or args.help_comment or args.visual
+            or (report.get("publication") != "failed" and report.get("inline_publication") != "stale")):
+        return report, code
+
+    # A refused publication can have many causes. Retarget only when the same open change
+    # confirms a different SHA. The forge still checks the SHA of every write independently.
+    previous = report["head"]
+    try:
+        _, live = open_change(args.change, args.expected_change_url, getattr(args, "forge_project", None))
+    except (ReviewError, OSError, ValueError, subprocess.TimeoutExpired):
+        return report, code
+    head = live["headSha"]
+    if head == previous or (args.request and not retarget_request(args, previous, head)):
+        return report, code
+
+    args.expected_head = head
+    try:
+        fresh, code = review_and_publish(args)
+        return dict(fresh, superseded_head=previous), code
+    finally:
+        args.expected_head = None
+
+
+def review_and_publish(args):
     report, code = execute(args)
     if args.explain_dropped:
         report["explain_dropped"] = True

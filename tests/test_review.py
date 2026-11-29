@@ -3,6 +3,7 @@ import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -360,6 +361,111 @@ class ReviewTest(unittest.TestCase):
         with patch.object(source, "run_forge", side_effect=[first, files, moved]):
             with self.assertRaisesRegex(source.ReviewError, "Change moved during the forge read"):
                 source.forge_change("org/repo#1", project=project, with_description=True)
+
+    def test_force_push_rebuilds_the_diff_before_posting_inline(self):
+        from cursor_pr import inline, poll
+        from cursor_pr.config import project_from
+
+        remote = self.root / "forge.git"
+        self.git("init", "--bare", "-q", str(remote))
+        ref = "refs/heads/review"
+        self.git("checkout", "--detach", "-q", self.base)
+        (self.root / "example.sh").write_text("#!/bin/sh\nprintf 'unrelated\\n'\n# moved\necho $replacement\n")
+        self.git("add", "example.sh")
+        self.git("commit", "-qm", "Rewritten change")
+        revised = self.git("rev-parse", "HEAD")
+        self.assertEqual(self.git("merge-base", self.head, revised), self.base)
+
+        for when in ("model", "inline", "twice", "pinned"):
+            with self.subTest(when=when):
+                self.git("push", "-q", "--force", str(remote), f"{self.head}:{ref}")
+                state = self.root / when
+                state.mkdir()
+                project = project_from(dict(provider="github", url=f"https://github.com/org/{when}",
+                                            checkout=str(self.root), requester_ids=[1]))
+                url = project.change_url(1)
+                args = cli.parser().parse_args(["--change", f"{project.slug}#1", "--expected-change-url", url,
+                                               "--inline-comments", "--post", "--max-input-tokens", "6000",
+                                               "--cache-dir", str(state / "cache"), "--repo", str(self.root),
+                                               "--queue", str(state / "requests.sqlite3"),
+                                               "--request", project.key, "1", "81"])
+                args.forge_project, args.forge_state, args.own_row = project, state, True
+                if when == "pinned":
+                    args.expected_head = self.head
+                jobs = poll.Jobs(state)
+                job = (project.key, 1, 81)
+                jobs.enqueue(*job)
+                self.assertEqual(jobs.next(), job)
+                prompts, summaries, notes = [], [], []
+
+                def head():
+                    return self.git(f"--git-dir={remote}", "rev-parse", ref)
+
+                def force_push(previous=self.head, replacement=revised):
+                    self.git("push", "-q", f"--force-with-lease={ref}:{previous}", str(remote), f"{replacement}:{ref}")
+                    self.assertEqual(head(), replacement)
+
+                def provider(prompt, *unused, **options):
+                    prompts.append(prompt)
+                    first = len(prompts) == 1
+                    if first and when != "inline":
+                        force_push()
+                    elif not first and when == "twice":
+                        force_push(revised, self.head)
+                    line = 2 if first else 4
+                    return {"findings": [{"path": "example.sh", "line": line, "end_line": line,
+                                          "title": "Old finding" if first else "Fresh finding",
+                                          "message": "Review the changed argument."}], "cursor_usage": None}
+
+                def forge(verb, *unused, publication=None, review=None, **options):
+                    if verb == "review-comments":
+                        if when == "inline" and head() == self.head:
+                            force_push()
+                        if review["Head"] != head():
+                            return dict(outcomes=[], audit=[], error="reviewed head differs from current head")
+                        [comment] = review["Comments"]
+                        notes.append((review["Head"], comment["Line"], comment["Body"]))
+                        return dict(outcomes=[dict(key="a" * 24, path=comment["Path"], line=comment["Line"],
+                                                   result="posted")], audit=[])
+                    if verb == "comment":
+                        if publication["Head"] != head():
+                            raise source.ReviewError("reviewed head differs from current head")
+                        summaries.append((publication["Head"], publication["Body"]))
+                        return
+                    current = head()
+                    if verb == "change-files":
+                        [file] = source.local_change(self.root, self.base, current).files
+                        return dict(headSha=current, complete=True, changedFiles=1,
+                                    files=[dict(filename=file.path, patch=file.patch, status="added", patchAbsent=False)])
+                    self.assertIn(verb, ("change", "change-with-description"))
+                    return dict(url=url, state="open", headSha=current, changedFiles=1, baseRef="main")
+
+                with patch.object(source, "run_forge", side_effect=forge), \
+                     patch.object(inline, "run_forge", side_effect=forge), \
+                     patch.object(inline, "reviewer", return_value=17), \
+                     patch.object(cli, "scan_files", return_value=[]), \
+                     patch.object(engine, "invoke", side_effect=provider):
+                    report, code = cli.run_request(args)
+                cli.settle(args, cli.review_outcome(report))
+                attempts, final_head, status = (1, self.head, "failed") if when == "pinned" else (2, revised, "reviewed")
+                if when == "twice":
+                    status = "failed"
+                with contextlib.closing(sqlite3.connect(jobs.path)) as db:
+                    self.assertEqual(db.execute("SELECT status, attempts, head, prepared FROM requests").fetchone(),
+                                     (status, attempts, final_head, None))
+                if when in ("pinned", "twice"):
+                    self.assertEqual((code, report["head"], report["publication"]), (2, final_head, "failed"))
+                    self.assertEqual((len(prompts), summaries, notes), (attempts, [], []))
+                    continue
+                self.assertEqual((code, report["head"], report["inline_publication"]), (0, revised, "posted"))
+                self.assertEqual(report["superseded_head"], self.head)
+                old, fresh = prompts
+                self.assertIn("echo $argument", old)
+                self.assertNotIn("echo $argument", fresh)
+                self.assertIn("echo $replacement", fresh)
+                self.assertEqual([sha for sha, _ in summaries], [revised] if when == "model" else [self.head, revised])
+                self.assertEqual([(sha, line) for sha, line, _ in notes], [(revised, 4)])
+                self.assertIn("Fresh finding", notes[0][2])
 
     def test_failed_post_reports_reason(self):
         project, reads = self.forge_fixture("github")
