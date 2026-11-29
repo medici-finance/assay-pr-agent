@@ -140,14 +140,15 @@ class InlineTests(unittest.TestCase):
         last = {"Link": f'<{SUMMARIES.replace("?page=1", f"?page={max(pages)}")}>; rel="last"'}
         return httpx.Response(200, json=pages.get(page, []), headers=last)
 
-    def exercise(self, provider, *options, findings=FINDINGS, model=None, desk_error=None, cache=None, automatic=False):
+    def exercise(self, provider, *options, findings=FINDINGS, model=None, desk_error=None, cache=None,
+                 automatic=False, visibility="private"):
         files = [source.File("demo.py", "@@ -0,0 +1 @@\n+x = 1\n", "added")]
         change = source.Change(HEAD, files, SITES[provider])
         args = cli.parser().parse_args(["--change", ADDRESS, "--repo", str(self.root), *options,
                                          "--cache-dir", str(cache or self.root / "cache"), "--max-input-tokens", "6000"])
         site = SITES[provider].removesuffix("/pull/7" if provider == "github" else "/-/merge_requests/7")
         self.project = project_from(dict(provider=provider, url=site, checkout=str(self.root), requester_ids=[7],
-                                         visibility="private"))
+                                         visibility=visibility))
         args.forge_project = self.project
         self.automatic = automatic
         if automatic:
@@ -157,17 +158,21 @@ class InlineTests(unittest.TestCase):
              patch.object(engine, "invoke", return_value={"findings": findings, "cursor_usage": None}), \
              (patch.object(cli, "review", side_effect=model) if model else contextlib.nullcontext()):
             report, code = cli.run_request(args)
+        self.summary_body = desk.call_args.args[3] if desk.called else ""
         return report, code, desk.call_count
 
     def test_automatic_gate_runs_for_each_inline_write_and_keeps_the_posted_summary(self):
         verdicts = [None, None, None, source.ReviewError("Automatic review eligibility changed")]
+        rated = [dict(FINDINGS[0], severity="high"), dict(FINDINGS[1], severity="low")]
         with patch.object(cli, "confirm_automatic_snapshot", side_effect=verdicts) as guard, \
              patch.object(cli, "reserve_automatic_attempt"), \
              self.assertLogs(LOG, level="WARNING"):
-            report, code, _ = self.exercise("github", "--post", "--inline-comments", automatic=True)
+            report, code, _ = self.exercise("github", "--post", "--inline-comments", findings=rated, automatic=True)
         self.assertEqual(guard.call_count, 4)  # Provider, summary, first inline comment, refused second inline comment.
         self.assertEqual(len(self.calls), 1)
-        self.assertEqual(len(self.calls[0]["review"]["Comments"]), 1)
+        [sent] = self.calls[0]["review"]["Comments"]
+        self.assertEqual(sent["DisplayPrefix"], "[High] ")
+        self.assertEqual(report["severity_counts"]["high"], 1)
         self.assertEqual((code, report["publication"], self.inline_keys(report)), (
             0, "posted-or-already-present", {"inline_publication": "stale", "inline_posted": 1, "inline_refused": 0}))
 
@@ -187,7 +192,7 @@ class InlineTests(unittest.TestCase):
         self.assertEqual(call, dict(receipts=[], review=dict(
             Number=7, Head=HEAD, MaxVisibility="private", AuthorID=ME, HumanLogins=["alice:13"],
             PrivateRepositories=["org/secret"], WithheldIdentifiers=["codename", "other"],
-            Comments=[dict(Path=path, Line=line, Body=body) for path, line, body in rows])))
+            Comments=[dict(Path=path, Line=line, Body=body) for path, line, body, _ in rows])))
         self.assertEqual([c["Body"] for c in call["review"]["Comments"]],
                          ["` Unchecked input `\n\n` Validate it. `", "` Off by one `\n\n` Start at zero. `"])
         # The summary is posted first; the only request of this module's own is the identity read.
@@ -322,13 +327,42 @@ class InlineTests(unittest.TestCase):
         self.assertEqual(len(list((self.state / "inline-publications").glob("*.receipts"))), 1)
 
     def test_findings_that_read_the_same_on_one_line_are_sent_once(self):
-        twin = dict(FINDINGS[0], end_line=5)
+        twin = dict(FINDINGS[0], end_line=5, severity="high")
         long = [dict(FINDINGS[1], title="T" * 300 + suffix) for suffix in ("a", "b")]
         with self.assertLogs(LOG, level="WARNING") as logs:
             report, *_ = self.exercise("github", "--post", "--inline-comments", findings=[FINDINGS[0], twin, *long])
         self.assertEqual([c["Path"] for c in self.calls[0]["review"]["Comments"]], ["src/app.py", "src/util.py"])
+        self.assertEqual(self.calls[0]["review"]["Comments"][0]["DisplayPrefix"], "[High] ")
         self.assertEqual(self.inline_keys(report), {"inline_publication": "posted", "inline_posted": 2, "inline_refused": 2})
         self.assertIn("2 posted, 2 refused", logs.output[0])
+
+    def test_severity_is_display_metadata_and_reuses_legacy_receipts(self):
+        for provider in ("github", "gitlab"):
+            with self.subTest(provider=provider):
+                self.calls = []
+                self.exercise(provider, "--post", "--inline-comments")
+                legacy = self.calls[0]["review"]["Comments"][0]
+                rated = [dict(FINDINGS[0], severity="high"), dict(FINDINGS[1], severity="low")]
+                report, *_ = self.exercise(provider, "--post", "--inline-comments", findings=rated,
+                                           cache=self.root / "rated")
+                self.assertEqual(self.calls[-1]["review"]["Comments"][0], dict(legacy, DisplayPrefix="[High] "))
+                self.assertEqual(report["inline_publication"], "already-present")
+
+    def test_public_summary_and_inline_keep_findings_when_a_severity_is_withheld(self):
+        rated = [dict(FINDINGS[0], severity="high"), dict(FINDINGS[1], severity="low")]
+        with patch.dict(os.environ, {"REVIEW_WITHHELD_IDENTIFIERS": " HIGH "}):
+            report, code, _ = self.exercise("github", "--post", "--inline-comments", findings=rated, visibility="public")
+        self.assertEqual((code, report["inline_publication"]), (0, "posted"))
+        self.assertEqual(report["severity_counts"]["high"], 1)
+        with self.subTest(surface="summary"):
+            self.assertNotIn("high", self.summary_body.lower())
+            self.assertIn("Unchecked input", self.summary_body)
+            self.assertIn("[Low]", self.summary_body)
+        with self.subTest(surface="inline"):
+            first, second = self.calls[0]["review"]["Comments"]
+            self.assertNotIn("DisplayPrefix", first)
+            self.assertIn("Unchecked input", first["Body"])
+            self.assertEqual(second["DisplayPrefix"], "[Low] ")
 
     def test_a_comment_the_library_refuses_is_left_out_and_the_rest_sent(self):
         secret = dict(FINDINGS[0], line=5, message="Long text. " * 30 + "Ask Codename.")
