@@ -268,6 +268,17 @@ class OutcomeTests(unittest.TestCase):
         self.assertEqual(outcomes.commit(self.tmp, first_a), {"open": 1, "repeated": 1})
         self.assertEqual(self.statuses(), [("a", "repeated"), ("b", "open")])
 
+    def test_facts_are_kept_when_deriving_links_fails(self):
+        shown = anchors({"a.py": ["suspect()"]})
+        self.record("a", [finding("a.py", 1)], shown)
+        with sqlite3.connect(self.tmp / outcomes.NAME) as db:
+            db.execute("UPDATE findings SET cited='not json'")
+        with self.assertRaises(ValueError):
+            self.record("b", [finding("a.py", 1)], shown)
+        with sqlite3.connect(self.tmp / outcomes.NAME) as db:
+            self.assertEqual(db.execute("SELECT head FROM findings ORDER BY head").fetchall(), [("a",), ("b",)])
+            self.assertEqual(db.execute("SELECT head FROM reviewed_heads ORDER BY head").fetchall(), [("a",), ("b",)])
+
     def test_any_arrival_order_of_the_same_facts_derives_the_same_links(self):
         import itertools
 
@@ -464,7 +475,8 @@ class OutcomeTests(unittest.TestCase):
 
         with patch.object(outcomes, "ledger", side_effect=opened), patch.object(cli, "post_comment", side_effect=post):
             report, code = cli.run_request(self.post_args())
-        self.assertEqual(events, ["post", "ledger"])
+        # One write of the facts, then one read that derives the counts.
+        self.assertEqual(events, ["post", "ledger", "ledger"])
         self.assertEqual(report["outcomes"], {"open": 1, "repeated": 0})
 
     def test_a_prepared_review_does_not_track_after_the_state_directory_is_cleared(self):

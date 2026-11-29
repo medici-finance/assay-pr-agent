@@ -162,7 +162,7 @@ def apply(db, plan):
                 WHERE project=? AND number=? AND head=? AND path=? AND start=? AND "end"=? AND digest=?""",
                 (raw, project, number, head, *identity))
             recorded[identity] = raw
-    return summary(db, project, number)
+    return project, number
 
 
 def derive(db, project, number):
@@ -197,5 +197,8 @@ def summary(db, project, number):
 
 
 def commit(state, plan):
+    """Record the plan's facts, then derive the counts. A derivation error never loses the facts."""
     with ledger(state, persist=True) as db:
-        return apply(db, plan)
+        project, number = apply(db, plan)
+    with ledger(state, persist=False) as db:
+        return summary(db, project, number)
