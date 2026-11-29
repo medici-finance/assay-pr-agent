@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import yaml
 
-from cursor_pr import cli, context, discovery, engine
+from cursor_pr import cli, context, discovery, engine, source
 from cursor_pr.config import project_from
 from cursor_pr.poll import Jobs, cycle, run_review
 
@@ -101,6 +101,84 @@ class TierTests(unittest.TestCase):
         with patch("sys.argv", argv), contextlib.redirect_stdout(out):
             code = cli.main()
         return code, json.loads(out.getvalue())
+
+    def test_regular_transient_retry_charges_both_attempts_and_caches_success(self):
+        invoke = subprocess.run
+        attempts = []
+
+        def provider(argv, **options):
+            if argv[0] != str(self.bin / "cursor-agent"):
+                return invoke(argv, **options)
+            attempts.append(options["input"])
+            if len(attempts) == 1:
+                raise subprocess.TimeoutExpired(argv, options["timeout"],
+                                                output=b'{"usage": {"input_tokens": 10}}')
+            result = dict(type="result", subtype="success", is_error=False, result=answer(),
+                          usage=dict(input_tokens=15, output_tokens=2))
+            return subprocess.CompletedProcess(argv, 0, json.dumps(result).encode(), b"")
+
+        with patch.object(engine.subprocess, "run", side_effect=provider):
+            code, report = self.check("--retry-interrupted", "--max-input-tokens", "6000")
+            repeated_code, repeated = self.check("--retry-interrupted", "--max-input-tokens", "6000")
+        self.assertEqual((code, repeated_code), (0, 0), (report["state"], report.get("error")))
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[0], attempts[1])
+        self.assertEqual(report["passes"][0]["retry"], {
+            "state": "called", "first_usage_reported": True, "second_usage_reported": True,
+        })
+        self.assertEqual(report["estimated_input_tokens"], 2 * repeated["estimated_input_tokens"])
+        self.assertLessEqual(report["estimated_input_tokens"], report["max_input_tokens"])
+        self.assertEqual(report["model_invocations"], 2)
+        self.assertEqual(report["model_usage"], {"input_tokens": 25, "output_tokens": 2})
+        self.assertEqual(repeated["model_invocations"], 0)
+        self.assertTrue(repeated["cache_hit"])
+
+    def test_retry_refuses_default_off_malformed_answers_and_unaffordable_attempts(self):
+        invoke = subprocess.run
+        estimate = self.check("--estimate", "--max-input-tokens", "6000")[1]["estimated_input_tokens"]
+        for options, stdout, want in (
+                ([], None, None),
+                (["--retry-interrupted"], b"invalid output", None),
+                (["--retry-interrupted", "--max-input-tokens", str(estimate + 20)], None, "budget-unavailable")):
+            calls = []
+
+            def provider(argv, **kw):
+                if argv[0] != str(self.bin / "cursor-agent"):
+                    return invoke(argv, **kw)
+                calls.append(argv)
+                if stdout is None:
+                    return subprocess.CompletedProcess(argv, 1, b"", b"network connection error ECONNRESET")
+                return subprocess.CompletedProcess(argv, 0, stdout, b"")
+
+            with self.subTest(options=options, stdout=stdout), patch.object(engine.subprocess, "run", side_effect=provider):
+                code, report = self.check(*options)
+                self.assertEqual(code, 2)
+                self.assertEqual(report["state"], "model-unavailable")
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(report["passes"][0].get("retry", {}).get("state"), want)
+
+    def test_moved_forge_head_prevents_second_inference(self):
+        invoke = subprocess.run
+        calls = []
+
+        def provider(argv, **kw):
+            if argv[0] != str(self.bin / "cursor-agent"):
+                return invoke(argv, **kw)
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 1, b"", b"network connection error ECONNRESET")
+
+        local = source.local_change(self.root, "main", "HEAD")
+        project = project_from(dict(provider="github", url="https://github.com/acme/app", checkout=str(self.root), requester_ids=[7]))
+        args = cli.parser().parse_args(["--repo", str(self.root), "--change", "acme/app#3", "--retry-interrupted",
+                                        "--cache-dir", str(self.root.parent / "cache"), "--max-input-tokens", "6000"])
+        args.forge_project = project
+        args.expected_change_url = project.change_url(3)
+        with patch.object(cli, "forge_change", return_value=local), \
+             patch.object(cli, "open_change", return_value=([3], {"headSha": "a" * 40})) as recheck,              patch.object(engine.subprocess, "run", side_effect=provider):
+            report, code = cli.execute(args)
+        self.assertEqual((code, report["state"], len(calls)), (2, "model-unavailable", 1))
+        self.assertEqual(report["passes"][0]["retry"]["state"], "head-moved")
+        recheck.assert_called_once_with("acme/app#3", project.change_url(3), project)
 
     def test_budget_is_a_multiple_of_the_configured_limit(self):
         for limit in (6000, 9000):
