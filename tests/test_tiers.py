@@ -158,7 +158,7 @@ class TierTests(unittest.TestCase):
         self.assertIn("compare the same concrete scenario on base and head", check)
         self.assertIn("triggering condition and observable effect", check)
         self.assertIn("Copy the original fields unchanged and add verification_status.", check)
-        self.assertIn("Preserve the source indentation and trailing whitespace.", check)
+        self.assertIn("preserving whitespace and escape sequences", check)
         self.assertNotIn("except for verification_status", check)
         self.assertEqual((code, report["state"], report["delivered"]), (0, "reviewed", "mid"))
         self.assertEqual([(f["line"], f["title"]) for f in report["findings"]], [(42, "Real")])
@@ -167,13 +167,13 @@ class TierTests(unittest.TestCase):
         with patch.object(cli, "post_comment") as post:
             cli.publish("org/repo#1", self.head, report)
         comment = post.call_args.args[3]
-        self.assertIn("Verification details for ` Real ` at ` src/app.py `:42.", comment)
+        self.assertIn("Verification details for finding 1 (head line 42).", comment)
         self.assertIn("Trigger ` Call compute with 1 `. Consequence ` It returns 2 instead of 1 `.", comment)
         with patch.dict(os.environ, {"REVIEW_WITHHELD_IDENTIFIERS": "Call compute"}), \
              patch.object(cli, "post_comment") as post:
             cli.publish("org/repo#1", self.head, report)
         comment = post.call_args.args[3]
-        self.assertIn("Verification details unavailable for ` Real ` at ` src/app.py `:42.", comment)
+        self.assertIn("Verification details unavailable for finding 1.", comment)
         self.assertNotIn("Call compute", comment)
         self.assertIn("Confirmed Real", cli.finding_line(report["findings"][0]))
         self.assertIn("Unverified Real", cli.finding_line(dict(report["findings"][0], verification_status="unverified")))
@@ -216,6 +216,19 @@ class TierTests(unittest.TestCase):
                 self.assertEqual(parsed["dropped"], [])
                 self.assertNotIn("verification_summary", parsed["findings"][0])
 
+    def test_verification_quotes_literal_cr_in_a_git_file_without_a_final_newline(self):
+        path = "src/ending.py"
+        quote = "x = 1\r"
+        self.write(path, quote)
+        self.commit("Add a file without a final newline")
+        issue = finding(1, "Trailing CR", path)
+        summary = {"line": 1, "quote": quote, "trigger": "Read the file as raw bytes",
+                   "consequence": "The file ends in a carriage return"}
+        self.answers(review=answer(issue), verification=verified_answer(dict(issue, verification_summary=summary)))
+        _, report = self.check("--tier", "mid")
+        self.assertIn(json.dumps([[{"line": 1, "quote": quote}]]), self.prompts()[-1][1])
+        self.assertEqual(report["findings"][0]["verification_summary"], summary)
+
     def test_a_completed_verifier_can_leave_the_review_degraded(self):
         self.answers(verification=verified_answer(
             finding(42, "Real"), dict(finding(41, "Spurious"), verification_status="unverified")))
@@ -228,7 +241,7 @@ class TierTests(unittest.TestCase):
             cli.publish("org/repo#1", self.head, report)
         comment = post.call_args.args[3]
         self.assertIn("Some retained findings are unverified.", comment)
-        self.assertIn("Verification details unavailable for ` Real ` at ` src/app.py `:42.", comment)
+        self.assertIn("Verification details unavailable for finding 1.", comment)
         report["findings"][0].pop("verification_summary")
         with patch.object(cli, "post_comment") as post:
             cli.publish("org/repo#1", self.head, report)

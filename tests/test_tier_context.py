@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -146,8 +147,11 @@ class TierContextTests(unittest.TestCase):
         file = File("app.py", "@@ -1 +1 @@\n-old()\n+" + line + "\r\n", "modified")
         finding = dict(path="app.py", line=1, end_line=1, title="Example", message="Example defect")
         self.assertEqual(engine.DiffAnchors(hunks(file))[1], line + "\r\n")
-        self.assertTrue(engine.verification([finding], [file]).endswith("1 +" + line))
-        self.assertTrue(engine.verification([finding], [file], with_summary=False).endswith("1 +\tnew()"))
+        choices = json.dumps([[{"line": 1, "quote": line}]])
+        self.assertIn(choices, engine.verification([finding], [file]))
+        fallback = engine.verification([finding], [file], with_summary=False)
+        self.assertNotIn(choices, fallback)
+        self.assertTrue(fallback.endswith("1 +\tnew()"))
 
     def test_verification_keeps_the_old_lines_of_a_replacement_at_the_start_of_a_hunk(self):
         issue = dict(path="app.py", line=11, end_line=11, title="Changed behavior", message="Check the replacement.")

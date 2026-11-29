@@ -329,14 +329,12 @@ def finding_line(issue, *, compact=False, shorten_path=False, clip=None):
     return f"- {fence(path)}:{issue['line']} — {title}. {message}" + (" (shortened)" if clip else "")
 
 
-def verification_line(issue):
-    title = fence(issue["title"], 60)
-    path = fence(issue["path"], 100)
+def verification_line(issue, position):
     summary = issue.get("verification_summary")
     if summary and not any(scanners.withheld(summary[key]) for key in ("trigger", "consequence")):
-        return (f"- Verification details for {title} at {path}:{summary['line']}. "
+        return (f"- Verification details for finding {position} (head line {summary['line']}). "
                 f"Trigger {fence(summary['trigger'])}. Consequence {fence(summary['consequence'])}.")
-    return f"- Verification details unavailable for {title} at {path}:{issue['line']}."
+    return f"- Verification details unavailable for finding {position}."
 
 
 def size_of(text):
@@ -578,7 +576,7 @@ def publish(address, head, report, *, project=None, state=None):
     # so the reviewer identity never posts a Markdown link or @mention for an attacker.
     header, body = body, []
     findings = [finding_line(issue) for issue in report["findings"]]
-    verification = [verification_line(issue) for issue in report["findings"]
+    verification = [verification_line(issue, position) for position, issue in enumerate(report["findings"], 1)
                     if "verification_summary" in issue]
     # Keep the counts even when the comment needs to shorten its evidence.
     dropped_counts = Counter(item["reason"] for item in report.get("dropped", []))
@@ -1067,7 +1065,8 @@ def execute_review(args, verification_resources):
         completed.append((row["name"], blocks))
         for path, lines in locations.items():
             if lines:
-                coverage.setdefault(path, {}).update(lines)
+                # Every pass uses the same whole-file anchors, including Git's no-newline markers.
+                coverage[path] = lines
         if depth == "max":
             deep_findings = answer["findings"]
         findings = merge_findings(findings, answer["findings"])

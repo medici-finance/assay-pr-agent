@@ -167,6 +167,22 @@ class RegularCommentSizeTests(unittest.TestCase):
         self.assertGreater(expected.count("SC2086"), 0)
         self.assertEqual(actual.count("SC2086"), expected.count("SC2086"))
 
+    def test_verification_rows_identify_findings_with_the_same_long_path_prefix(self):
+        prefix = "src/" + "directory/" * 11
+        original = dict(self.finding(1, "A finding"), verification_status="confirmed")
+        findings = [dict(original, path=prefix + path, verification_summary={
+            "line": 1, "quote": "example()", "trigger": trigger, "consequence": "Calls example"
+        }) for path, trigger in (("first.py", "First condition"), ("second.py", "Second condition"))]
+        report = self.report(findings, scanner_rows=0)
+        report.update(tier="max", delivered="max", context=[], passes=[],
+                      verification={"state": "filtered", "before": 2, "after": 2},
+                      max_input_tokens=60000, base_input_tokens=6000, estimated_input_tokens=2000)
+        comment = self.post(report)
+        self.assertIn(f"` {prefix}first.py `:1", comment)
+        self.assertIn(f"` {prefix}second.py `:1", comment)
+        self.assertIn("Verification details for finding 1 (head line 1). Trigger ` First condition `.", comment)
+        self.assertIn("Verification details for finding 2 (head line 1). Trigger ` Second condition `.", comment)
+
 
 class UpperBoundCommentTests(unittest.TestCase):
     def test_comment_posts_at_the_largest_cap_with_worst_case_text_in_every_tier(self):

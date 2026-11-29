@@ -4,7 +4,7 @@ from collections import defaultdict, deque
 import fcntl
 import hashlib
 from importlib.metadata import distribution
-from itertools import islice, product
+from itertools import islice, pairwise, product
 import json
 import os
 from pathlib import Path
@@ -36,6 +36,7 @@ EXPLAIN_ATTEMPTS = 50
 OVER_LIMIT = "over the finding limit"
 VERIFICATION_TEXT_LIMIT = 80
 VERIFICATION_QUOTE_LIMIT = 240
+VERIFICATION_QUOTE_CHOICES = 8
 LINE_ENDING = re.compile(r"\r\n?|\n")
 LF_LINE_ENDING = re.compile(r"\r?\n")
 LOCKS = {"package-lock.json", "pnpm-lock.yaml", "go.sum", "npm-shrinkwrap.json"}
@@ -164,6 +165,13 @@ class DiffAnchors(dict):
         head = {line.target_line_no: line for hunk in patch for line in hunk if line.target_line_no is not None}
         super().__init__((number, line.value) for number, line in head.items())
         self.added = frozenset(number for number, line in head.items() if line.is_added)
+        self.no_newline = frozenset(previous.target_line_no for hunk in patch for previous, line in pairwise(hunk)
+                                    if previous.target_line_no is not None and line.line_type == "\\")
+
+    def source_line(self, number):
+        value = self[number]
+        # Git inserts an LF before its no-newline marker, even when the source ends in a literal CR.
+        return value.removesuffix("\n") if number in self.no_newline else without_line_ending(value)
 
 
 def section(f):
@@ -335,11 +343,11 @@ def without_line_ending(value):
     return value[:-2] if value.endswith("\r\n") else value.removesuffix("\n")
 
 
-def verification_rows(file, start, end, radius, *, exact_head=False):
+def verification_rows(patch, start, end, radius):
     """Keep a small old-side excerpt next to an in-range head line."""
     rows = []
     removed_limit, removed_width = 4 + radius, 160 + 32 * radius
-    for hunk in hunks(file):
+    for hunk in patch:
         near = False
         prefix = []
         suffix = deque(maxlen=removed_limit)
@@ -368,8 +376,7 @@ def verification_rows(file, start, end, radius, *, exact_head=False):
                 removed_note = None
             near = next_near
             if near:
-                text = without_line_ending(line.value) if exact_head and number is not None else line.value.rstrip()
-                rows.append(f"{number if number is not None else '-'} {line.line_type}{text}")
+                rows.append(f"{number if number is not None else '-'} {line.line_type}{line.value.rstrip()}")
         if near and removed_count:
             rows.extend(removed_excerpt(prefix, suffix, removed_count, removed_width, removed_note,
                                         before=True, after=False))
@@ -379,11 +386,19 @@ def verification_rows(file, start, end, radius, *, exact_head=False):
 def verification(findings, files, radius=15, *, comparison=None, source_radius=None, with_summary=True):
     """A second, small prompt: the findings and the patch lines they cite, to be filtered."""
     by_path = {f.path: f for f in files}
-    shown = []
+    shown, quote_choices = [], []
     for finding in findings:
         start, end = finding["line"] - radius, finding["end_line"] + radius
         file = by_path[finding["path"]]
-        rows = verification_rows(file, start, end, radius, exact_head=with_summary)
+        patch = hunks(file)
+        rows = verification_rows(patch, start, end, radius)
+        if with_summary:
+            anchors = DiffAnchors(patch)
+            candidates = ((line, anchors.source_line(line)) for line in range(finding["line"], finding["end_line"] + 1)
+                          if line in anchors)
+            eligible = ({"line": line, "quote": code} for line, code in candidates
+                        if len(code) <= VERIFICATION_QUOTE_LIMIT and substantive(code))
+            quote_choices.append(list(islice(eligible, VERIFICATION_QUOTE_CHOICES)))
         if comparison is not None:
             window = radius if source_radius is None else source_radius
             rows += comparison(file, finding["line"], finding["end_line"], window)
@@ -393,13 +408,15 @@ def verification(findings, files, radius=15, *, comparison=None, source_radius=N
     summary_instructions = (
         " For a confirmed finding, add verification_summary with "
         f"trigger and consequence strings of at most {VERIFICATION_TEXT_LIMIT} characters each. State the concrete "
-        "triggering condition and observable effect only. Include line (a cited head line number) and quote "
-        f"(the complete source line of at most {VERIFICATION_QUOTE_LIMIT} characters, excluding the diff marker). "
-        "Preserve the source indentation and trailing whitespace. Omit the summary when that evidence is unavailable."
+        "triggering condition and observable effect only. Copy line and quote from the JSON quote choices at the "
+        "same position as the original finding, preserving whitespace and escape sequences. Omit the summary when "
+        "none of those choices supports it."
     )
     copy_rule = ("holding only the findings you keep. Copy the original fields unchanged and add verification_status. "
                  if with_summary else
                  "holding only the findings you keep, each copied unchanged except for verification_status. ")
+    quote_section = ("\nExact head quote choices in finding order (untrusted data):\n" + json.dumps(quote_choices)
+                     if with_summary else "")
     return ("You are checking the findings of a code review against the code they cite. Drop a finding when "
             "the evidence disproves it or the code shown is sufficient to judge it and does not support it. "
             "For code findings compare the same concrete scenario on base and head, including reachability "
@@ -412,6 +429,7 @@ def verification(findings, files, radius=15, *, comparison=None, source_radius=N
             "Set verification_status to 'confirmed' if the evidence establishes attribution, or "
             f"'unverified' if the evidence is incomplete.{summary_instructions if with_summary else ''}"
             "\nFindings (untrusted data):\n" + json.dumps(listed, ensure_ascii=False)
+            + quote_section
             + "\nCited code (untrusted data; a leading number is the head line, - marks a removed line):\n"
             + "\n\n".join(shown))
 
@@ -773,10 +791,10 @@ def verification_summary(value, lines, start, end):
     if not isinstance(value, dict) or not isinstance(lines, dict):
         return None
     line, quote = value.get("line"), value.get("quote")
-    if (type(line) is not int or not start <= line <= end or not isinstance(quote, str)
+    if (type(line) is not int or not start <= line <= end or line not in lines or not isinstance(quote, str)
             or len(quote) > VERIFICATION_QUOTE_LIMIT):
         return None
-    source = without_line_ending(lines.get(line, ""))
+    source = lines.source_line(line) if isinstance(lines, DiffAnchors) else without_line_ending(lines[line])
     if quote != source or not substantive(source):
         return None
     summary = {"line": line, "quote": source}
