@@ -304,9 +304,14 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
                         jobs.enqueue(project.key, number, comment, "ignored")
                         continue
                 author = note["authorId"] if project.requester_policy == requester_access.FORGE_WRITE else None
-                if author is not None and not requester_access.allowed(project, number, author):
-                    jobs.enqueue(project.key, number, comment, "ignored")
-                    continue
+                if author is not None:
+                    allowed = requester_access.allowed(project, number, author)
+                    if allowed is None:
+                        active.add(number)  # Recheck a transient lookup without treating it as consent.
+                        continue
+                    if not allowed:
+                        jobs.enqueue(project.key, number, comment, "ignored")
+                        continue
                 tier = COMMANDS[note["body"].strip()]
                 if tier != "regular":
                     jobs.set_tier(project.key, number, comment, tier)

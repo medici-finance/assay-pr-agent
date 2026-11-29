@@ -217,7 +217,7 @@ class QueueRestartTests(unittest.TestCase):
         jobs, logged = self.restart()
         self.assertEqual(logged, [f"Review of {self.gl.key} #4 comment 82 was interrupted by a restart; {self.UNRECORDED}"])
         self.assertEqual([row[1] for row in self.sql("PRAGMA table_info(requests)")],
-                         ["project", "number", "comment", "status", "attempts", "head", "prepared"])
+                         ["project", "number", "comment", "status", "attempts", "head", "prepared", "requester"])
         self.assertEqual(self.sql("SELECT number, status, attempts, head FROM requests"),
                          [(3, "queued", 0, ""), (4, "failed", 0, "")])
         jobs.enqueue(self.gh.key, 5, 83)

@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 
 import httpx
 
-from cursor_pr import discovery, requester_access
+from cursor_pr import cli, discovery, requester_access
 from cursor_pr.config import project_from
 from cursor_pr.poll import Jobs, cycle
 
@@ -77,6 +77,10 @@ class RequesterAccessTests(unittest.TestCase):
             self.assertFalse(self.allowed(self.gitlab, {**paths, path: (200, value)}))
         for level in (20, 25, "30", None):
             self.assertFalse(self.allowed(self.gitlab, {**paths, f"{root}/members/all/42": (200, dict(member, access_level=level))}))
+        awaiting = dict(member, membership_state="awaiting")
+        missing_expiry = {key: value for key, value in member.items() if key != "expires_at"}
+        for value in (awaiting, missing_expiry):
+            self.assertFalse(self.allowed(self.gitlab, {**paths, f"{root}/members/all/42": (200, value)}))
 
     def test_revoked_queued_role_is_rechecked_before_invoking_runner(self):
         project = self.github
@@ -95,3 +99,33 @@ class RequesterAccessTests(unittest.TestCase):
         runner.assert_not_called()
         self.assertFalse(discovery.is_request(project, 3, dict(note, body="/shepherd"), since,
                                               discovery.SHEPHERD_COMMANDS))
+
+    def test_temporary_authorization_failure_preserves_the_request_for_a_later_poll(self):
+        project = self.github
+        since = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        note = dict(authorId=42, databaseId=81, authorType="User", body="/review",
+                    createdAt="2026-07-01T00:00:00+00:00", updatedAt="2026-07-01T00:00:00+00:00",
+                    url=project.change_url(3) + "#issuecomment-81")
+        jobs = Jobs(self.state)
+        runner = Mock(return_value="reviewed")
+        with patch.object(discovery, "open_changes", return_value=([3], True)), \
+             patch.object(discovery, "comment_threads", return_value=({3: [note]}, True)), \
+             patch.object(requester_access, "allowed", side_effect=[None, True, True]):
+            cycle({project.key: project}, self.state, jobs, {project.key: since}, runner)
+            self.assertFalse(jobs.recorded(project.key, 3, 81))
+            runner.assert_not_called()
+            cycle({project.key: project}, self.state, jobs, {project.key: since}, runner)
+        runner.assert_called_once()
+
+    def test_child_checks_the_queued_author_again_after_input_preparation(self):
+        project = self.github
+        jobs = Jobs(self.state)
+        jobs.enqueue(project.key, 3, 81, author=42)
+        self.assertEqual(jobs.next(), (project.key, 3, 81))
+        args = cli.parser().parse_args(["--change", "acme/app#3", "--queue", str(jobs.path),
+                                        "--request", project.key, "3", "81"])
+        args.forge_project = project
+        with patch.object(requester_access, "allowed", return_value=False) as check:
+            with self.assertRaisesRegex(cli.ReviewError, "before inference"):
+                cli.confirm_queued_writer(args)
+        check.assert_called_once_with(project, 3, 42)

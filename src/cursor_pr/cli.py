@@ -18,7 +18,7 @@ import httpx
 from unidiff.errors import UnidiffParseError
 import yaml
 
-from . import context, drift, engine, history, providers, receipt, sarif, scanners
+from . import context, drift, engine, history, providers, receipt, requester_access, sarif, scanners
 from .scanners import fence
 from .login import auth_mode, login_directory
 from .setup import (locked, apply_saved_setup, load_provider_key, max_findings, max_input_tokens, state_dir,
@@ -699,6 +699,18 @@ def claim_head(args, head):
         raise ReviewError(f"Review queue: {err}") from err
 
 
+def confirm_queued_writer(args):
+    project = getattr(args, "forge_project", None)
+    if not args.request or project is None or project.requester_policy != requester_access.FORGE_WRITE:
+        return
+    job = request_row(args)
+    with open_queue(args) as db:
+        row = db.execute("""SELECT requester FROM requests WHERE project=? AND number=? AND comment=?
+            AND status='started'""", job).fetchone()
+    if not row or not requester_access.allowed(project, job[1], row[0]):
+        raise ReviewError("The requester could not be authorized before inference")
+
+
 def prepare_publication(args, report, code):
     # A restart can retry the same publication without repeating a model call or changing its text.
     try:
@@ -1040,6 +1052,8 @@ def execute_review(args, verification_resources):
         incomplete_estimate = degraded or unavailable or (has_text and planned_tier != tier)
         return dict(report, state="estimate"), 2 if incomplete_estimate else 0
 
+    if plans:
+        confirm_queued_writer(args)
     completed, coverage, findings, deep_findings, last_error = [], {}, [], [], None
     dropped_findings = []
     for row, pass_prompt, locations, blocks in plans:
@@ -1149,6 +1163,7 @@ def visual_review(args, change, files, all_files, checks, static, qualgen, drift
     if args.estimate:
         return dict(report, state="estimate"), 0
     if has_text:
+        confirm_queued_writer(args)
         row = {"name": "visual", "estimated_input_tokens": estimated, "state": "planned"}
         # The visual prompt has its own parser and cache namespace.
         answer, error = run_pass(row, prompt, anchors, args, change.identity, cap=MAX_FINDINGS, timeout=TIMEOUTS["regular"],

@@ -70,7 +70,9 @@ def gitlab_writer(client, project, number, author):
             or account.get("locked") is not False):
         return False
     member = get(client, f"{repo}/members/all/{author}")
-    expires = member.get("expires_at")
+    if "expires_at" not in member or member.get("membership_state", "active") != "active":
+        return False
+    expires = member["expires_at"]
     if expires is not None and date.fromisoformat(expires) <= datetime.now(timezone.utc).date():
         return False
     return (object_id(member) == author and member.get("state") == "active"
@@ -78,6 +80,7 @@ def gitlab_writer(client, project, number, author):
 
 
 def allowed(project, number, author):
+    """True authorizes, False denies, and None withholds authorization pending a reliable read."""
     if type(author) is not int or author < 1:
         return False
     if project.requester_policy == ALLOWLIST:
@@ -100,5 +103,7 @@ def allowed(project, number, author):
             options, check = client_options(), gitlab_writer
         with httpx.Client(base_url=base, headers=headers, timeout=5, follow_redirects=False, **options) as client:
             return check(client, project, number, author)
+    except httpx.HTTPStatusError as err:
+        return False if err.response.status_code == 404 else None
     except (httpx.HTTPError, ReviewError, OSError, ValueError, AttributeError, TypeError, KeyError, RecursionError):
-        return False
+        return None

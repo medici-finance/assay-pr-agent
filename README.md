@@ -186,9 +186,9 @@ Progress and terminal reasons survive in JSON files beside the private queue. A 
 
 ### Authorize requesters by repository role
 
-The default requester policy uses the configured numeric account IDs. Choose **Current forge write access** in the repository settings or set `"requester_policy": "forge-write"` in that project's configuration. In this mode the service checks current write-equivalent access to the target repository at intake and again before dispatch. GitHub uses the collaborator permission for the comment's immutable user ID. GitLab uses the effective membership of an active, unlocked non-bot account and accepts Developer, Maintainer or Owner.
+The default requester policy uses the configured numeric account IDs. Choose **Current forge write access** in the repository settings or set `"requester_policy": "forge-write"` in that project's configuration. In this mode the service checks current write-equivalent access to the target repository at intake, before dispatch, and before the model runs. GitHub uses the collaborator permission for the comment's immutable user ID. GitLab uses the effective membership of an active, unlocked non-bot account and accepts Developer, Maintainer or Owner.
 
-Role-based requests require same-repository source and target. Fork reviews can still use the existing numeric-account policy. A missing identity or ambiguous permission response leaves the request unqueued. This setting applies to review commands. Shepherding and earlier conversation context continue to use the explicit numeric identities.
+Role-based requests require same-repository source and target. Fork reviews can still use the existing numeric-account policy. A missing identity or ambiguous permission response leaves the request unqueued. A temporary permission lookup failure is checked again on a later poll. This setting applies to review commands. Shepherding and earlier conversation context continue to use the explicit numeric identities.
 
 ### Diagnose dropped findings
 
