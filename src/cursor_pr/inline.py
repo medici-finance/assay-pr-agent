@@ -187,7 +187,9 @@ def post(address, value, project, state, rows, progress):
         account = author if provider == "github" else hashlib.sha256(
             ("gitlab-credential\0" + reviewer_token(provider, slug, project.checkout)).encode()).hexdigest()
         receipts = directory / (hashlib.sha256(json.dumps([project.key, number, head, account]).encode()).hexdigest() + ".receipts")
-        audit = directory / "audit.jsonl"
+        # One audit file per project: the records name no forge host, and runs for this change and
+        # head hold the lock, so what is appended to it during a call is that call's.
+        audit = directory / f"audit-{hashlib.sha256(project.key.encode()).hexdigest()[:16]}.jsonl"
         held = set(receipts.read_text().split()) if receipts.is_file() else set()
         policy = publication(project, number, head, "")
         while True:
@@ -203,8 +205,12 @@ def post(address, value, project, state, rows, progress):
                                    audit_file=audit, timeout=TIMEOUT)
             except Exception:
                 # A helper stopped without an answer, by the timeout or otherwise, still appended a
-                # record of each comment it settled. Those are counted and given receipts.
-                keep([r for r in appended(audit, offset, slug, number, head) if r["result"] in RESULTS], held, receipts, progress)
+                # record of each comment it settled. Those are counted and given receipts; the
+                # helper's own failure stays the one reported.
+                try:
+                    keep([r for r in appended(audit, offset, slug, number, head) if r["result"] in RESULTS], held, receipts, progress)
+                except OSError as error:
+                    log.warning("Inline comment receipts for %s were not saved (%s)", address, type(error).__name__)
                 raise
             # The library refuses the whole call, before any write, for one comment it will not
             # send, and names it. That finding is left out, so it costs only itself, and the rest

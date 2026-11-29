@@ -87,7 +87,7 @@ class InlineTests(unittest.TestCase):
             return {"url": SITES["github"], "state": "open", "headSha": self.head}
         self.assertEqual((verb, list(numbers), timeout), ("review-comments", [], inline.TIMEOUT))
         self.calls.append(dict(review=review, receipts=receipts))
-        self.assertEqual(audit_file, self.state / "inline-publications" / "audit.jsonl")
+        self.assertEqual(audit_file, self.state / "inline-publications" / f"audit-{hashlib.sha256(project.key.encode()).hexdigest()[:16]}.jsonl")
         # The caller holds its lock for this change and head while the library writes.
         lock = hashlib.sha256(json.dumps([project.key, 7, HEAD]).encode()).hexdigest()
         with (self.state / "inline-publications" / (lock + ".lock")).open("a") as competing, self.assertRaises(BlockingIOError):
@@ -154,7 +154,7 @@ class InlineTests(unittest.TestCase):
         return {k: v for k, v in report.items() if k.startswith("inline")}
 
     def audit(self):
-        path = self.state / "inline-publications" / "audit.jsonl"
+        [path] = list((self.state / "inline-publications").glob("audit-*.jsonl")) or [self.state / "none"]
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
     def test_github_publishes_through_the_audited_helper(self):
@@ -249,7 +249,18 @@ class InlineTests(unittest.TestCase):
         with self.assertLogs(LOG, level="WARNING"):
             report, code, _ = self.exercise("gitlab", "--post", "--inline-comments")
         self.assertEqual((code, self.inline_keys(report)), (0, {"inline_publication": "failed", "inline_posted": 1, "inline_refused": 0}))
+        # A failure to save the receipts does not hide the helper's own failure.
         [receipts] = (self.state / "inline-publications").glob("*.receipts")
+        saved = receipts.read_text()
+        receipts.unlink()
+        with patch.object(inline, "private_file", side_effect=OSError("No space left on device")), \
+             self.assertLogs(LOG, level="WARNING") as logs:
+            report, *_ = self.exercise("gitlab", "--post", "--inline-comments", cache=self.root / "full")
+        self.assertEqual(report["inline_posted"], 1)
+        self.assertEqual([r.getMessage() for r in logs.records], [
+            "Inline comment receipts for org/project#7 were not saved (OSError)",
+            "Inline comment publication for org/project#7 stopped (pr-agent-forge review-comments exited -9)"])
+        receipts.write_text(saved)
         self.assertEqual(receipts.read_text().split(), [key(dict(Path="src/app.py", Line=3, Body=inline.comments({"findings": FINDINGS})[0][0][2]))])
 
     def test_a_receipt_that_cannot_be_saved_still_counts_what_was_posted(self):
