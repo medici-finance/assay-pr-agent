@@ -391,6 +391,8 @@ class TierTests(unittest.TestCase):
         self.assertGreater(row["reclaimed_guidance_tokens"], 0)
         self.assertEqual(row["reclaimed_guidance_tokens"], row["estimated_input_tokens"] - guided_remainder)
         self.assertEqual(guided["review_rules"]["passes"]["verification"]["state"], "reclaimed")
+        self.assertEqual([row["path"] for row in guided["review_rules"]["passes"]["verification"]["omitted"]],
+                         [".assay-review.md", "src/.assay-review.md"])
         self.assertEqual(guided["estimated_input_tokens"],
                          guided["max_input_tokens"] + row["reclaimed_guidance_tokens"])
         # Only the smallest, status-only prompt is sent, so nothing optional rides on the reclaimed tokens.

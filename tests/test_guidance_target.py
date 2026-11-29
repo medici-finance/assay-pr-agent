@@ -382,19 +382,28 @@ class GuidanceTargetTests(unittest.TestCase):
         for args in remote:
             with self.subTest(command=args):
                 for setting in ("http.followRedirects=false",
-                                "http.https://gitlab.example/group/app.followRedirects=false"):
+                                "http.https://gitlab-ci-token@gitlab.example/group/app.git.followRedirects=false",
+                                "http.https://gitlab.example/group/app.git.followRedirects=false"):
                     self.assertIn(setting, args)
                     self.assertEqual(args[args.index(setting) - 1], "-c")
                 self.assertFalse(any("secret" in arg for arg in args))
 
     def test_the_redirect_options_outrank_a_setting_scoped_to_the_project_url(self):
         subprocess.check_call(["git", "init", "-q", str(self.root)])
-        url = "https://gitlab.example/group/app"
-        subprocess.check_call(["git", "-C", str(self.root), "config", f"http.{url}.followRedirects", "true"])
-        options = guidance_target.redirect_options(guidance_target.project_address(url + ".git"))
-        effective = subprocess.check_output(["git", "-C", str(self.root), *options, "config", "--get-urlmatch",
-                                             "http.followRedirects", url], text=True).strip()
-        self.assertEqual(effective, "false")
+        contacted = "https://gitlab-ci-token:secret@gitlab.example/group/app.git"
+        options = guidance_target.redirect_options(contacted)
+        self.assertFalse(any("secret" in option for option in options))
+        # Runner settings that would allow redirects for the host, the .git URL, or the URL with its user.
+        for key in ("http.https://gitlab.example.followRedirects", "http.https://gitlab.example/group/app.git.followRedirects",
+                    "http.https://gitlab-ci-token@gitlab.example/group/app.git.followRedirects"):
+            with self.subTest(key=key):
+                subprocess.check_call(["git", "-C", str(self.root), "config", key, "true"])
+                effective = subprocess.check_output(
+                    ["git", "-C", str(self.root), *options, "config", "--get-urlmatch", "http.followRedirects",
+                     "https://gitlab-ci-token@gitlab.example/group/app.git"], text=True).strip()
+                self.assertEqual(effective, "false")
+        ipv6 = guidance_target.redirect_options("https://[fd00::1]:8443/group/app.git")
+        self.assertIn("http.https://[fd00::1]:8443/group/app.git.followRedirects=false", ipv6)
 
 if __name__ == "__main__":
     unittest.main()

@@ -1724,7 +1724,9 @@ def execute_review(args, verification_resources):
             row = {"name": "verification", "estimated_input_tokens": size, "state": "planned"}
             if reclaimed is not None:
                 row["reclaimed_guidance_tokens"] = reclaimed
-                rule_report["passes"]["verification"] = {"applied": [], "omitted": [], "state": "reclaimed"}
+                left_out = [{"path": rule.path, "reason": "reclaimed for verification"} for rule in guidance
+                            if rule.applies({finding["path"] for finding in findings})]
+                rule_report["passes"]["verification"] = {"applied": [], "omitted": left_out, "state": "reclaimed"}
             passes.append(row)
             report["estimated_input_tokens"] += size
             verdict, _ = run_pass(row, check, coverage, args, change.identity,

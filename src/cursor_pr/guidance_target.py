@@ -164,7 +164,7 @@ def ci_target_tip(root, target):
     if reported := os.getenv("CI_MERGE_REQUEST_TARGET_BRANCH_SHA"):
         return reported
     address = ci_project_origin(root)
-    if not target or not branch_name_valid(root, target) or address is None:
+    if not target or not branch_name_valid(root, target) or not address:
         return None
     ref = "refs/heads/" + target
     quiet = {"GIT_TERMINAL_PROMPT": "0"}
@@ -208,26 +208,32 @@ def project_address(url):
 
 
 def ci_project_origin(root):
-    """The address of the checkout's `origin` when it is the project this pipeline runs in, or None.
+    """The URL Git will contact for `origin` when it is the project this pipeline runs in, or None.
 
     A mirror or another project behind `origin` could otherwise supply a branch tip of its own.
     """
     # The URL Git will contact: the first one configured, after any insteadOf rewrite.
-    url = git_output(root, "remote", "get-url", "origin")
+    url = (git_output(root, "remote", "get-url", "origin") or "").strip()
     origin = project_address(url) if url else None
     expected = {project_address(os.getenv(name, "")) for name in ("CI_PROJECT_URL", "CI_REPOSITORY_URL")}
-    return origin if origin is not None and origin in expected else None
+    return url if origin is not None and origin in expected else None
 
 
-def redirect_options(address):
-    """Git options that stop HTTP redirects, generically and for this URL.
+def redirect_options(url):
+    """Git options that stop HTTP redirects, generically and for the URL Git will contact.
 
-    A setting scoped to the project's URL in the runner's Git config would outrank the generic key, so
-    the same key is also given for the URL itself, without credentials.
+    A setting scoped to that URL in the runner's Git config would outrank the generic key, so the key
+    is also given for the URL as Git matches it: the same path, `.git` included, and the same user
+    name, with and without it. The password is never passed on the command line.
     """
-    scheme, host, port, path = address
-    scoped = f"{scheme}://{host}{f':{port}' if port else ''}{path}"
-    return ("-c", "http.followRedirects=false", "-c", f"http.{scoped}.followRedirects=false")
+    parts = urlsplit(url)
+    user, _, host = parts.netloc.rpartition("@")
+    name = user.partition(":")[0]
+    scopes = dict.fromkeys(f"{parts.scheme}://{prefix}{host}{parts.path}" for prefix in (f"{name}@" if name else "", ""))
+    options = ["-c", "http.followRedirects=false"]
+    for scope in scopes:
+        options += ["-c", f"http.{scope}.followRedirects=false"]
+    return tuple(options)
 
 
 def has_commit(root, commit):
