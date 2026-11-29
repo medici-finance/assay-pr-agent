@@ -1,8 +1,11 @@
 """Exercise manual isolated-profile reconciliation without a Kubernetes cluster."""
 from importlib.util import module_from_spec, spec_from_file_location
 import json
+import os
 from pathlib import Path
-from subprocess import CalledProcessError, CompletedProcess
+import socket
+from subprocess import CalledProcessError, CompletedProcess, run
+import sys
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -26,47 +29,173 @@ class ManualInstallTests(TestCase):
                 objects.append(doc)
         return objects
 
+    def cluster(self, phases=("Succeeded",)):
+        """A fake kubectl that keeps objects by kind and name and records each mutation."""
+        cluster = {"objects": {}, "events": [], "phases": list(phases), "probe": None}
+
+        def key(doc):
+            return doc["kind"], doc["metadata"]["name"]
+
+        def kubectl(args, **kwargs):
+            verb = args[1]
+            doc = json.loads(kwargs["input"]) if kwargs.get("input") else None
+            events, objects = cluster["events"], cluster["objects"]
+            if verb == "get" and args[2] == "-f":
+                return CompletedProcess(args, 0, stdout="x/y" if key(doc) in objects else "")
+            if verb == "get":
+                self.assertEqual(args[2:4], ["pod", installer.PROBE])
+                phase = cluster["phases"].pop(0) if len(cluster["phases"]) > 1 else cluster["phases"][0]
+                return CompletedProcess(args, 0, stdout=json.dumps({"status": {"phase": phase}}))
+            if verb == "logs":
+                return CompletedProcess(args, 0, stdout="isolation probe: blocked destination is reachable")
+            if verb == "delete":
+                self.assertEqual(args[2:4], ["pod", installer.PROBE])
+                if objects.pop(("Pod", installer.PROBE), None):
+                    events.append("probe-deleted")
+                return CompletedProcess(args, 0)
+            if verb == "create":
+                if doc["kind"] == "Pod":
+                    cluster["probe"] = doc
+                    events.append("probe-created")
+                elif doc["metadata"]["name"] == installer.SEED:
+                    events.append("seed")
+                else:
+                    events.append(("created", doc["metadata"]["name"], doc["spec"]["replicas"]))
+                objects[key(doc)] = doc
+                return CompletedProcess(args, 0)
+            self.assertEqual(verb, "apply")
+            for item in doc.get("items", [doc]):
+                objects[key(item)] = item
+            if doc["kind"] == "List":
+                kinds = {item["kind"] for item in doc["items"]}
+                if kinds == {"NetworkPolicy"}:
+                    events.append("policies")
+                elif kinds == {"Deployment"}:
+                    events.append(("workloads", {item["metadata"]["name"]: item["spec"]["replicas"]
+                                                 for item in doc["items"]}))
+                else:
+                    self.assertFalse(kinds & {"NetworkPolicy", "Deployment"})
+                    events.append("resources")
+                self.assertFalse(any(item["metadata"]["name"] == installer.SEED for item in doc["items"]))
+            else:
+                self.assertEqual(key(doc), ("Namespace", "pr-agent-isolated"))
+                events.append("namespace")
+            return CompletedProcess(args, 0)
+
+        cluster["kubectl"] = kubectl
+        return cluster
+
+    def install(self, cluster, objects, **kwargs):
+        with patch.object(installer.subprocess, "run", side_effect=cluster["kubectl"]), \
+                patch.object(installer.time, "sleep"):
+            installer.reconcile(yaml.safe_dump_all(objects), **kwargs)
+
     def test_first_install_and_repeat_preserve_operator_revision(self):
         objects = self.rendered_objects()
         # Additional resources in a site overlay are reconciled in the same pass.
         objects.append({"apiVersion": "v1", "kind": "Service", "metadata": {"name": "handoff"}})
-        stream = yaml.safe_dump_all(objects)
-        config = {}
-        calls = []
+        cluster = self.cluster()
+        self.install(cluster, objects)
+        seed = cluster["objects"]["ConfigMap", installer.SEED]
+        seed["data"]["settings.json"] = '{"schema":1,"revision":15,"enabled":true}'
+        self.install(cluster, objects)
+        configured = {"pr-agent-setup": 0, "pr-agent-reviewer": 1, "pr-agent-shepherd": 0}
+        probe = ["probe-created", "probe-deleted", ("workloads", configured)]
+        zero = [("created", name, 0) for name in configured]
+        self.assertEqual(cluster["events"], ["namespace", "seed", "policies", "resources", *zero, *probe,
+                                             "namespace", "policies", "resources", *probe])
+        self.assertEqual(json.loads(seed["data"]["settings.json"])["revision"], 15)
+
+    def test_workloads_scale_up_only_after_the_probe_succeeds(self):
+        cluster = self.cluster(phases=("Pending", "Running", "Succeeded"))
+        self.install(cluster, self.rendered_objects())
+        events = cluster["events"]
+        created = events.index("probe-created")
+        # Every workload exists at zero replicas before the probe pod starts.
+        self.assertEqual([e for e in events[:created] if e[0] == "created"],
+                         [("created", name, 0) for name in ("pr-agent-setup", "pr-agent-reviewer",
+                                                           "pr-agent-shepherd")])
+        self.assertEqual(events[created:], ["probe-created", "probe-deleted", ("workloads", {
+            "pr-agent-setup": 0, "pr-agent-reviewer": 1, "pr-agent-shepherd": 0})])
+        self.assertEqual(cluster["phases"], ["Succeeded"])
+
+    def test_failed_or_silent_probe_leaves_workloads_at_zero(self):
+        for phases, timeout, message in (
+                (("Pending", "Running", "Failed"), 60, "blocked destination is reachable"),
+                (("Pending",), 5, "no result after 5s")):
+            with self.subTest(phases=phases):
+                cluster = self.cluster(phases)
+                clock = iter(range(0, 1000, 2))
+                with patch.object(installer.time, "monotonic", side_effect=lambda: next(clock)), \
+                        self.assertRaisesRegex(RuntimeError, message + ".*remain at zero replicas"):
+                    self.install(cluster, self.rendered_objects(), timeout=timeout)
+                events = cluster["events"]
+                self.assertEqual(events[-2:], ["probe-created", "probe-deleted"])
+                self.assertFalse([e for e in events if e[0] == "workloads"])
+                self.assertEqual({doc["spec"]["replicas"] for (kind, _), doc in cluster["objects"].items()
+                                  if kind == "Deployment"}, {0})
+                self.assertNotIn(("Pod", installer.PROBE), cluster["objects"])
+
+    def test_probe_create_failure_still_removes_the_probe(self):
+        cluster = self.cluster()
+        fake = cluster["kubectl"]
 
         def kubectl(args, **kwargs):
-            verb = args[1]
-            calls.append(verb)
-            if verb == "get":
-                return CompletedProcess(args, 0, stdout=installer.SEED if config else "")
-            doc = json.loads(kwargs["input"])
-            if verb == "create":
-                self.assertFalse(config)
-                self.assertEqual(doc["metadata"]["name"], installer.SEED)
-                config.update(doc["data"])
-            elif doc["kind"] == "List":
-                self.assertTrue(config)
-                kinds = {item["kind"] for item in doc["items"]}
-                if kinds == {"NetworkPolicy"}:
-                    calls[-1] = "policies"
-                elif kinds == {"Deployment"}:
-                    calls[-1] = "workloads"
-                else:
-                    self.assertIn(objects[-1], doc["items"])
-                    self.assertFalse(kinds & {"NetworkPolicy", "Deployment"})
-                    calls[-1] = "resources"
-                self.assertFalse(any(item["metadata"]["name"] == installer.SEED for item in doc["items"]))
-            else:
-                self.assertEqual((doc["kind"], doc["metadata"]["name"]), ("Namespace", "pr-agent-isolated"))
-            return CompletedProcess(args, 0)
+            if args[1] == "create" and json.loads(kwargs["input"])["kind"] == "Pod":
+                fake(args, **kwargs)
+                raise CalledProcessError(1, args)
+            return fake(args, **kwargs)
 
-        with patch.object(installer.subprocess, "run", side_effect=kubectl):
-            installer.reconcile(stream)
-            config["settings.json"] = '{"schema":1,"revision":15,"enabled":true}'
-            installer.reconcile(stream)
-        batches = ["policies", "resources", "workloads"]
-        self.assertEqual(calls, ["apply", "get", "create", *batches, "apply", "get", *batches])
-        self.assertEqual(json.loads(config["settings.json"])["revision"], 15)
+        cluster["kubectl"] = kubectl
+        with self.assertRaises(CalledProcessError):
+            self.install(cluster, self.rendered_objects())
+        self.assertEqual(cluster["events"][-2:], ["probe-created", "probe-deleted"])
+        self.assertFalse([e for e in cluster["events"] if e[0] == "workloads"])
+
+    def test_existing_workloads_are_not_scaled_down_or_updated_before_the_probe(self):
+        objects = self.rendered_objects()
+        cluster = self.cluster()
+        self.install(cluster, objects)
+        cluster["events"].clear()
+        cluster["phases"] = ["Failed"]
+        for doc in objects:
+            if doc["kind"] == "Deployment":
+                doc["spec"]["template"]["metadata"].setdefault("annotations", {})["site/revision"] = "2"
+        with self.assertRaises(RuntimeError):
+            self.install(cluster, objects)
+        reviewer = cluster["objects"]["Deployment", "pr-agent-reviewer"]
+        self.assertEqual(reviewer["spec"]["replicas"], 1)
+        self.assertNotIn("annotations", reviewer["spec"]["template"]["metadata"])
+
+    def test_probe_pod_matches_the_reviewer_without_its_credentials(self):
+        objects = self.rendered_objects()
+        for doc in objects:
+            if (doc["kind"], doc["metadata"]["name"]) == ("Deployment", "pr-agent-reviewer"):
+                doc["spec"]["template"]["spec"]["containers"][0]["image"] = "registry.example/reviewer@sha256:" + "a" * 64
+                reviewer = doc["spec"]["template"]
+        cluster = self.cluster()
+        self.install(cluster, objects)
+        pod = cluster["probe"]
+        self.assertEqual(pod["metadata"]["namespace"], "pr-agent-isolated")
+        self.assertEqual(pod["metadata"]["labels"], reviewer["metadata"]["labels"])
+        spec = pod["spec"]
+        for field in ("serviceAccountName", "securityContext"):
+            self.assertEqual(spec[field], reviewer["spec"][field])
+        self.assertIs(spec["automountServiceAccountToken"], False)
+        self.assertEqual(spec["restartPolicy"], "Never")
+        self.assertNotIn("volumes", spec)
+        container, = spec["containers"]
+        self.assertEqual(container["image"], reviewer["spec"]["containers"][0]["image"])
+        self.assertEqual(container["securityContext"], reviewer["spec"]["containers"][0]["securityContext"])
+        self.assertNotIn("envFrom", container)
+        self.assertNotIn("volumeMounts", container)
+        self.assertEqual(container["command"][:2], ["/opt/reviewer/.venv/bin/python", "-c"])
+
+    def test_probe_requires_one_reviewer_workload_before_writing(self):
+        objects = [doc for doc in self.rendered_objects() if doc["metadata"]["name"] != "pr-agent-reviewer"]
+        with patch.object(installer.subprocess, "run") as kubectl, self.assertRaisesRegex(ValueError, "reviewer"):
+            installer.reconcile(yaml.safe_dump_all(objects))
+        kubectl.assert_not_called()
 
     def test_failed_policy_apply_never_submits_workloads(self):
         objects = self.rendered_objects()
@@ -94,7 +223,8 @@ class ManualInstallTests(TestCase):
                   "metadata": {"name": "site-egress", "namespace": "pr-agent-isolated"}},
                  {"apiVersion": "external-secrets.io/v1beta1", "kind": "ExternalSecret",
                   "metadata": {"name": "forge", "namespace": "pr-agent-isolated"}}]
-        with patch.object(installer, "ensure_seed"), patch.object(installer, "apply") as apply:
+        with patch.object(installer, "ensure_seed"), patch.object(installer, "create_absent"), \
+                patch.object(installer, "probe"), patch.object(installer, "apply") as apply:
             installer.reconcile(yaml.safe_dump_all(self.rendered_objects() + extra))
         batches = [{item["kind"] for item in call.args[0].get("items", [])} for call in apply.call_args_list]
         middle = next(batch for batch in batches if "CiliumNetworkPolicy" in batch)
@@ -122,3 +252,37 @@ class ManualInstallTests(TestCase):
                 with self.assertRaises(ValueError):
                     installer.reconcile(yaml.safe_dump_all(docs))
                 kubectl.assert_not_called()
+
+
+class ProbeScriptTests(TestCase):
+    """Run the probe pod's script locally against a listening or a closed port."""
+
+    def run_probe(self, port, name="localhost"):
+        env = {"KUBERNETES_SERVICE_HOST": "127.0.0.1", "KUBERNETES_SERVICE_PORT": str(port),
+               "PROBE_DNS_NAME": name, "PROBE_SECONDS": "0", "PATH": os.environ.get("PATH", "")}
+        return run([sys.executable, "-I", "-c", installer.PROBE_SCRIPT], env=env, capture_output=True,
+                   text=True, timeout=30)
+
+    def test_blocked_destination_with_working_dns_passes(self):
+        with socket.socket() as closed:
+            closed.bind(("127.0.0.1", 0))
+            port = closed.getsockname()[1]
+        result = self.run_probe(port)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("blocked", result.stdout)
+
+    def test_reachable_destination_fails(self):
+        with socket.socket() as server:
+            server.bind(("127.0.0.1", 0))
+            server.listen()
+            result = self.run_probe(server.getsockname()[1])
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("is reachable", result.stdout)
+
+    def test_failed_dns_is_not_read_as_blocked(self):
+        with socket.socket() as closed:
+            closed.bind(("127.0.0.1", 0))
+            port = closed.getsockname()[1]
+        result = self.run_probe(port, name="probe.invalid")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("DNS lookup", result.stdout)

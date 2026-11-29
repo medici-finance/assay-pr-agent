@@ -170,11 +170,45 @@ The helper checks for exactly one namespaced settings seed in the rendered
 manifests, establishes the namespace, and creates the seed only when absent.
 It applies NetworkPolicies first, then dependencies and then workloads. A
 failed policy apply stops the installation before it submits the workload
-batch. Install any site CRDs, wait for their Established condition, and make
+batch, and workloads start only after an isolation probe passes (below). Install any site CRDs, wait for their Established condition, and make
 their controllers available before installing the profile. Render CRDs in a
 separate Kustomization. These steps preserve the operator's
 revision and enabled state even during simultaneous first installations.
 A direct `kubectl apply -k` of this profile would reapply the seed value.
+
+Kubernetes accepts a NetworkPolicy before the CNI enforces it. So the helper
+does not start workloads until it has seen the policies take effect:
+
+1. It creates each new Deployment (or other workload with a replica count)
+   with `replicas: 0`. It does not touch workloads that already exist.
+2. It starts a one-shot pod, `pr-agent-isolation-probe`, in the same
+   namespace. The pod has the reviewer's labels, ServiceAccount, image and
+   security settings, so the same policies select it. It has no Secrets,
+   volumes or Kubernetes API token. The pod checks that it can resolve
+   `kubernetes.default.svc` through the cluster DNS, which the policy allows.
+   It then checks that a TCP connection to the API server address in
+   `KUBERNETES_SERVICE_HOST` fails, which the policy must block. Both checks
+   must pass in the same round. If the API server is still reachable, the
+   pod retries until its deadline.
+3. Only after the pod succeeds does the helper apply the workload batch at
+   the configured replica counts. It deletes the probe pod whether the probe
+   passed or not.
+
+If the probe fails, or it gives no result within `--probe-timeout` seconds
+(300 by default, including the image pull), the helper exits non-zero.
+New workloads stay at zero replicas and existing workloads keep their
+current spec. A reachable API server usually means the CNI does not enforce
+NetworkPolicy, or that the cluster's Service range is missing from the
+egress `except` list (see [Site egress rules](#site-egress-rules)). A failed
+DNS lookup usually means the DNS rule does not match your resolver. Correct
+the cause and run the helper again. It runs the probe on every reconciliation,
+on one node, so it shows that policies are enforced for that pod; it cannot
+show it for every node.
+
+Flux applies the profile without this probe. For a first installation
+through Flux, keep the reviewer at `replicas: 0` in the overlay until you
+have confirmed that the policies are enforced, for example by running this
+helper once against the same overlay.
 
 The helper only creates and updates; it never deletes. NetworkPolicy allows
 add up, so a site policy you remove or rename from the overlay stays in force
