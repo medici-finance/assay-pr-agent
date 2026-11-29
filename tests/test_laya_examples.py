@@ -49,15 +49,13 @@ class LayaExamplesTests(unittest.TestCase):
         with outcomes.ledger(self.state, persist=False) as db:
             return {thread for _, thread in outcomes.derive(db, *outcomes.scope(address)).values()}
 
-    def add_dispositions(self, rows):
-        # The table #91 adds; created here as that branch creates it.
-        with closing(sqlite3.connect(self.state / outcomes.NAME)) as db:
-            db.execute("""CREATE TABLE IF NOT EXISTS finding_dispositions (
-                project TEXT NOT NULL, number INTEGER NOT NULL, thread TEXT NOT NULL, head TEXT NOT NULL,
-                disposition TEXT NOT NULL CHECK(disposition IN ('fixed','dismissed')),
-                PRIMARY KEY(project, number, thread))""")
-            db.executemany("INSERT INTO finding_dispositions VALUES (?,?,?,?,?)", rows)
-            db.commit()
+    def dispose(self, address, disposition):
+        """Record a disposition of the change's open sighting through the ledger's own API."""
+        project, number = outcomes.scope(address)
+        with outcomes.ledger(self.state, persist=True) as db:
+            (identity,) = [i for i, (status, _) in outcomes.derive(db, project, number).items() if status == "open"]
+            outcomes.record_disposition(db, project, number, outcomes.thread_id(*identity), identity[0],
+                                        disposition, "operator", "2026-11-29T12:00:00Z")
 
     def test_repeated_then_gone_is_real_and_a_single_sighting_then_gone_is_skipped(self):
         self.review("a", [finding()])
@@ -73,11 +71,11 @@ class LayaExamplesTests(unittest.TestCase):
                          ("real", "real", "ledger:repeated-then-gone"))
         (thread,) = self.thread_of()
         self.assertEqual(example["source"], f"{CHANGE}#{thread}")
-        # The merged ledger keeps the title, not the message, and never the source by default.
-        self.assertEqual(example["text"], "Unchecked error")
+        # The posted title and message, never the source by default.
+        self.assertEqual(example["text"], "Unchecked error\n\nos.Remove can fail.")
         self.assertNotIn("suspect()", example["text"])
         self.assertEqual(counts["skipped:unlabelled"], 1)
-        self.assertEqual(counts["without_message"], 1)
+        self.assertEqual(counts["without_message"], 0)
         self.assertEqual(counts["dispositions_table"], 0)
 
     def test_still_open_is_skipped_until_the_change_settles_then_ignored_is_nit(self):
@@ -100,12 +98,8 @@ class LayaExamplesTests(unittest.TestCase):
         self.review("a", [finding()])
         self.review("b", [finding()])
         self.review("a", [finding("Style nit")], address=OTHER)
-        project, number = outcomes.scope(CHANGE)
-        other_project, other_number = outcomes.scope(OTHER)
-        (thread,) = self.thread_of()
-        (other_thread,) = self.thread_of(OTHER)
-        self.add_dispositions([(project, number, thread, "b" * 40, "dismissed"),
-                               (other_project, other_number, other_thread, "a" * 40, "fixed")])
+        self.dispose(CHANGE, "dismissed")
+        self.dispose(OTHER, "fixed")
         examples, counts = self.export()
         self.assertEqual(sorted((e["source"].split("#")[0], e["label"], e["evidence"]) for e in examples), [
             (OTHER, "real", "disposition:fixed"), (CHANGE, "nit", "disposition:dismissed")])
@@ -173,7 +167,17 @@ class LayaExamplesTests(unittest.TestCase):
         self.review("a", [finding()])
         self.review("b", [finding()])
         self.review("c", [])
-        # A ledger written with #91 keeps the message in the citation.
+        # A sighting recorded before the ledger kept messages has the title only.
+        with closing(sqlite3.connect(self.state / outcomes.NAME)) as db:
+            for rowid, raw in db.execute("SELECT rowid, cited FROM findings").fetchall():
+                cited = json.loads(raw)
+                cited.pop("message", None)
+                db.execute("UPDATE findings SET cited=? WHERE rowid=?", (json.dumps(cited), rowid))
+            db.commit()
+        (example,), counts = self.export()
+        self.assertEqual(example["text"], "Unchecked error")
+        self.assertEqual(counts["without_message"], 1)
+        self.review("d", [])
         with closing(sqlite3.connect(self.state / outcomes.NAME)) as db:
             for rowid, raw in db.execute("SELECT rowid, cited FROM findings").fetchall():
                 db.execute("UPDATE findings SET cited=? WHERE rowid=?",

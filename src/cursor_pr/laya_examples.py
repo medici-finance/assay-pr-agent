@@ -1,7 +1,7 @@
 """Export labelled examples for laya-calibrate from what happened to the reviewer's own findings.
 
 Reads the outcomes ledger (outcomes.sqlite3) read-only, in one deferred transaction, through
-outcomes.derive(). Writes JSONL, one example per finding thread:
+outcomes.derive(), dispositions() and confirmed(). Writes JSONL, one example per finding thread:
 
     {"text": ..., "question": "real", "label": "real" | "nit", "source": ..., "evidence": ...}
 
@@ -59,30 +59,46 @@ def open_read_only(state):
 
 
 def has_dispositions(db):
-    columns = {row[1] for row in db.execute(f"PRAGMA table_info({DISPOSITIONS})")}
-    return {"project", "number", "thread", "head", "disposition"} <= columns
+    return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (DISPOSITIONS,)).fetchone() is not None
 
 
 def threads(db, project, number):
-    """{thread: [(seen, head, path, start, end, digest, cited)]} for one change, oldest first."""
+    """For one change: {thread: (sightings, disposition, stale)} and when its last head was reviewed.
+
+    sightings are [(seen, head, path, start, end, digest, cited)], oldest first. disposition is
+    what outcomes.confirmed() counts for the thread's open sighting ("fixed", "dismissed" or
+    "pending"); stale says a fixed or dismissed was recorded on one of its earlier sightings,
+    which a later review then repeated.
+    """
     seen = dict(db.execute("SELECT head, seen FROM reviewed_heads WHERE project=? AND number=?", (project, number)))
     cited = {row[:5]: row[5] for row in db.execute(
         'SELECT head, path, start, "end", digest, cited FROM findings WHERE project=? AND number=?', (project, number))}
-    out = defaultdict(list)
-    for identity, (_, thread) in outcomes.derive(db, project, number).items():
-        out[thread].append((seen.get(identity[0], 0.0), *identity, cited.get(identity)))
-    for sightings in out.values():
+    derived = outcomes.derive(db, project, number)
+    recorded = outcomes.dispositions(db, project, number)
+    current = outcomes.confirmed(derived, recorded)
+    by_thread = defaultdict(lambda: ([], ["pending"], [False]))
+    for identity, (status, thread) in derived.items():
+        sightings, disposition, stale = by_thread[thread]
+        sightings.append((seen.get(identity[0], 0.0), *identity, cited.get(identity)))
+        if status == "open":
+            disposition[0] = current[identity][0]
+        elif recorded.get(identity, ("pending",))[0] in ("fixed", "dismissed"):
+            stale[0] = True
+    out = {}
+    for thread, (sightings, disposition, stale) in by_thread.items():
         sightings.sort(key=lambda s: s[0])
+        out[thread] = (sightings, disposition[0], stale[0])
     return out, max(seen.values(), default=0.0)
 
 
-def label(sightings, latest_seen, disposition, now, *, derived):
+def label(sightings, latest_seen, disposition, stale, now, *, derived):
     """(label, evidence) for one thread, or (None, reason) when it gives no label."""
-    last_seen, last_head = sightings[-1][0], sightings[-1][1]
-    if disposition is not None:
-        head, value = disposition
-        if head == last_head:
-            return (REAL, "disposition:fixed") if value == "fixed" else (NIT, "disposition:dismissed")
+    last_seen = sightings[-1][0]
+    if disposition == "fixed":
+        return REAL, "disposition:fixed"
+    if disposition == "dismissed":
+        return NIT, "disposition:dismissed"
+    if stale:
         # The finding came back after a person judged it: neither that judgement nor a guess
         # from the sightings is safe, so the thread gives no example.
         return None, "stale-disposition"
@@ -117,20 +133,13 @@ def export(state, *, derived=True, with_cited_line=False, now=None):
     now = time.time() if now is None else now
     counts, lines = Counter(), []
     with closing(open_read_only(state)) as db:
-        dispositions = {}
         counts["dispositions_table"] = int(has_dispositions(db))
-        if counts["dispositions_table"]:
-            for project, number, thread, head, value in db.execute(
-                    f"SELECT project, number, thread, head, disposition FROM {DISPOSITIONS}"):
-                if value in ("fixed", "dismissed"):
-                    dispositions[project, number, thread] = (head, value)
         changes = db.execute("SELECT DISTINCT project, number FROM findings ORDER BY project, number").fetchall()
         for project, number in changes:
             by_thread, latest_seen = threads(db, project, number)
             for thread in sorted(by_thread):
-                sightings = by_thread[thread]
-                result, evidence = label(sightings, latest_seen, dispositions.get((project, number, thread)), now,
-                                         derived=derived)
+                sightings, disposition, stale = by_thread[thread]
+                result, evidence = label(sightings, latest_seen, disposition, stale, now, derived=derived)
                 if result is None:
                     counts["skipped:" + evidence] += 1
                     continue

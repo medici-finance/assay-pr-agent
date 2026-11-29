@@ -202,10 +202,14 @@ finding thread (a finding and its linked repeats), question `real`:
 | Raised at three or more heads, still open at the change's last reviewed head, and that review is at least 14 days old | `nit` | `ledger:ignored` | Derived, weakest |
 | Anything else: raised once and gone, or still open on a live change | none | | |
 
-Dispositions come from the `finding_dispositions` table that #91 adds; when the ledger has no
-such table, every label is derived, and the command says so. A disposition recorded at an
-earlier head than the thread's latest sighting is stale (the finding came back): the thread then gives no example at all, since neither the person's earlier judgement nor a guess from the sightings is safe.
-`--confirmed-only` uses recorded dispositions alone.
+Dispositions are what an operator recorded with `cursor-review-outcomes --disposition`, read with
+the ledger's own `dispositions()` and `confirmed()`: the latest one recorded for each thread's open
+sighting counts, and `pending` clears it. A ledger no operator has written to has no disposition
+table; then every label is derived, and the command says so. A `fixed` or `dismissed` recorded on
+an earlier sighting that a later review repeated is stale (the finding came back): the thread then
+gives no example at all, since neither the person's earlier judgement nor a guess from the
+sightings is safe. `--confirmed-only` uses recorded dispositions alone. Each example carries its
+label source in `evidence`, and the calibration file counts them per question.
 
 The derived labels are guesses about the author's behaviour, not judgements of the finding. A
 finding that disappears may have been fixed, or reworded by the reviewer so it no longer links;
@@ -215,7 +219,7 @@ dispositions, `ledger:ignored` is the only source of `nit`, so expect the job to
 there are enough of them or dispositions are recorded.
 
 The text is the finding as the reviewer posted it: its title, and its message when the ledger
-kept it (the merged ledger keeps the title only; #91 adds the message). No reviewed source code
+kept it (sightings recorded before the ledger kept messages have the title only). No reviewed source code
 goes in unless `--with-cited-line` adds the first line the finding cited. An example is left out
 when its text holds what the reviewer refuses to publish, by the same check (`scanners.withheld`):
 a `REVIEW_WITHHELD_IDENTIFIERS` entry, the name of a private repository, or a personal-data shape.
