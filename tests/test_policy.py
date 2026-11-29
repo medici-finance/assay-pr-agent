@@ -84,7 +84,7 @@ class PolicyFindingTests(unittest.TestCase):
         for line in ("    continue-on-error: true", "on: pull_request_target", "permissions: write-all",
                      "ignore: [SC2086]", "skip-checks: true", "disable=all", "allow-failure: true", "exclude: src/",
                      "    if: false", "    if: ${{ false }}", "  run: make lint || true", "git commit --no-verify",
-                     "    secrets: inherit"):
+                     "    secrets: inherit", "  CI_SKIP: true", "mvn -DskipTests", "LINT_DISABLE=1"):
             with self.subTest(line=line):
                 [row] = policy.findings([added(WORKFLOW, "name: ci", line)])
                 self.assertEqual((row["severity"], row["line"]), ("high", 2))
@@ -99,6 +99,7 @@ class PolicyFindingTests(unittest.TestCase):
         patch_text = "@@ -1,2 +0,0 @@\n-* @owners\n-/src @team\n"
         [row] = policy.findings([edited("CODEOWNERS", patch_text, status="removed")])
         self.assertEqual((row["severity"], row["line"], row["end_line"], row["base_line"]), ("high", None, None, 1))
+        self.assertIn("This change deletes it", row["message"])
 
     def test_renaming_a_policy_file_away_is_high(self):
         [row] = policy.findings([edited("disabled/ci.yml", "", status="renamed", previous=WORKFLOW)])

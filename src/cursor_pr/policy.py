@@ -21,8 +21,9 @@ DEFAULTS = (
     ".hadolint.yaml", ".hadolint.yml", "zizmor.yml", "zizmor.yaml", "actionlint.yaml", "actionlint.yml",
     "pytest.ini",
 )
-# Added text that loosens a check. Any removed line counts as weakening on its own.
-WEAKENING = re.compile(r"\b(ignore|skip|disable|allow|exclude)|continue-on-error|pull_request_target|write-all"
+# Added text that loosens a check, matched anywhere in the line so `CI_SKIP` and `-DskipTests` count.
+# It errs toward high: any removed line counts as weakening on its own.
+WEAKENING = re.compile(r"ignore|skip|disable|allow|exclud|continue-on-error|pull_request_target|write-all"
                        r"|\bif:\s*(\$\{\{\s*)?false\b|\|\|\s*true\b|--no-verify|secrets:\s*inherit", re.IGNORECASE)
 RUBRIC = ("Changes to files that control review, CI, ownership or scanner policy are in scope; "
           "flag any that weaken checks.")
@@ -104,7 +105,10 @@ def finding(file, path, renamed_from=""):
             detail = "This change adds, moves or changes the mode of it without a text change."
     else:
         weakening, first_added, removed, beside = lines
-        if removed is not None:
+        if removed is not None and file.status in REMOVED:
+            level, line, base = "high", None, removed
+            detail = "This change deletes it."
+        elif removed is not None:
             level, line, base = "high", beside, removed
             detail = f"This change removes lines from it, starting at base line {removed}."
         elif weakening is not None:
