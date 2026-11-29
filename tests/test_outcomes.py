@@ -184,7 +184,7 @@ class OutcomeTests(unittest.TestCase):
     def test_inserting_code_before_an_unchanged_citation_is_not_a_fix(self):
         self.record("a" * 40, [finding("a.py", 2)], anchors({"a.py": ["before()", "suspect()"]}))
         later = self.record("b" * 40, [], anchors({"a.py": ["before()", "inserted()", "suspect()"]}))
-        self.assertEqual((later["fixed"], later["unaddressed"]), (0, 1))
+        self.assertEqual((later["fixed"], later["gone"]), (0, 1))
 
     def test_the_same_finding_can_repeat_after_an_edit_at_its_location(self):
         self.record("a" * 40, [finding("a.py", 2)], anchors({"a.py": ["before()", "suspect(a)", "after()"]}))
@@ -196,6 +196,31 @@ class OutcomeTests(unittest.TestCase):
         summary, _ = outcomes.prepare(self.tmp, CHANGE_URL, "b" * 40, [], {"a.py": {20: "other()"}},
                                       changed_paths={"a.py"}, complete_paths=set())
         self.assertEqual((summary["open"], summary["gone"]), (1, 0))
+
+    def test_a_confirmed_repeat_links_even_when_the_file_is_incomplete(self):
+        shown = anchors({"a.py": ["before()", "suspect()", "after()"]})
+        issue = finding("a.py", 2)
+        self.record("a" * 40, [issue], shown)
+        _, plan = outcomes.prepare(self.tmp, CHANGE_URL, "b" * 40, [issue], shown, {"a.py"}, set())
+        summary = outcomes.commit(self.tmp, plan)
+        self.assertEqual((summary["open"], summary["repeated"]), (1, 1))
+
+    def test_repeat_at_the_same_reviewed_head_supersedes_an_inferred_fix(self):
+        first = anchors({"a.py": ["before()", "suspect(a)", "after()"]})
+        edited = anchors({"a.py": ["before()", "suspect(b)", "after()"]})
+        issue = finding("a.py", 2)
+        self.record("a" * 40, [issue], first)
+        self.assertEqual(self.record("b" * 40, [], edited)["fixed"], 1)
+        summary = self.record("b" * 40, [issue], edited)
+        self.assertEqual((summary["fixed"], summary["repeated"]), (0, 1))
+
+    def test_warning_on_an_inserted_call_does_not_replace_the_original_warning(self):
+        first = anchors({"a.py": ["before()", "log(secret_a)", "after()"]})
+        edited = anchors({"a.py": ["before()", "log(secret_b)", "log(secret_a)", "after()"]})
+        issue = finding("a.py", 2)
+        self.record("a" * 40, [issue], first)
+        summary = self.record("b" * 40, [issue], edited)
+        self.assertEqual((summary["unaddressed"], summary["repeated"], summary["open"]), (1, 0, 1))
 
     def test_cited_lines_cannot_match_across_unshown_lines(self):
         self.record("a" * 40, [finding("a.py", 1, end=2)], {"a.py": {1: "first()", 2: "last()"}})

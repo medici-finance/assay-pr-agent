@@ -1179,6 +1179,7 @@ def run_request(args):
                     report["outcomes"], report["_outcome_plan"] = outcomes.prepare(state, *args.outcome_evidence)
             except (OSError, ValueError, KeyError, sqlite3.Error):
                 report.pop("_outcome_plan", None)  # A lock or ledger failure must not prevent publication.
+                report.pop("outcomes", None)
         return finish_request(args, report, code)
 
 
