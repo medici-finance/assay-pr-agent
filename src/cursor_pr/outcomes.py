@@ -37,6 +37,8 @@ def citation(finding, anchors, complete):
         return result
     source = [anchors[n].removesuffix("\n") for n in range(start, end + 1)]
     result["source"] = source
+    # Whether the whole patch of the file was shown, so the quote's uniqueness was really checked.
+    result["complete"] = bool(complete)
     if not complete or not any(line.strip() for line in source):
         return result
 
@@ -135,23 +137,44 @@ def ledger(state, *, persist):
             os.fchmod(fd, 0o600)
         finally:
             os.close(fd)
-    # A read without persist does not create a database file.
-    with closing(sqlite3.connect(database if persist or database.exists() else ":memory:")) as db:
+    if not persist:
+        # A read takes no write lock, so it never holds up a commit, and it writes nothing.
+        if database.exists():
+            # Not read-only: SQLite must be able to roll back a journal a crashed writer left behind.
+            with closing(sqlite3.connect(database)) as db:
+                # One snapshot for both checks, so a ledger being created is seen whole or not at all.
+                db.execute("BEGIN")
+                version = db.execute("PRAGMA user_version").fetchone()[0]
+                tables = db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table'").fetchone()[0]
+                db.rollback()
+                if version == VERSION:
+                    yield db
+                    return
+                if tables:
+                    raise OSError("The finding ledger was written by an unsupported build")
+        with closing(sqlite3.connect(":memory:")) as db:
+            create(db)
+            yield db
+        return
+    with closing(sqlite3.connect(database)) as db:
         db.execute("BEGIN IMMEDIATE")
         version = db.execute("PRAGMA user_version").fetchone()[0]
         if version != VERSION:
             if db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table'").fetchone()[0]:
                 raise OSError("The finding ledger was written by an unsupported build")
-            db.execute("""CREATE TABLE findings (
-                project TEXT NOT NULL, number INTEGER NOT NULL, head TEXT NOT NULL, path TEXT NOT NULL,
-                start INTEGER NOT NULL, "end" INTEGER NOT NULL, digest TEXT NOT NULL, cited TEXT NOT NULL,
-                PRIMARY KEY(project, number, head, path, start, "end", digest))""")
-            db.execute("""CREATE TABLE reviewed_heads (project TEXT NOT NULL, number INTEGER NOT NULL,
-                head TEXT NOT NULL, seen REAL NOT NULL, PRIMARY KEY(project, number, head))""")
-            db.execute(f"PRAGMA user_version={VERSION}")
+            create(db)
         yield db
-        if persist:
-            db.commit()
+        db.commit()
+
+
+def create(db):
+    db.execute("""CREATE TABLE findings (
+        project TEXT NOT NULL, number INTEGER NOT NULL, head TEXT NOT NULL, path TEXT NOT NULL,
+        start INTEGER NOT NULL, "end" INTEGER NOT NULL, digest TEXT NOT NULL, cited TEXT NOT NULL,
+        PRIMARY KEY(project, number, head, path, start, "end", digest))""")
+    db.execute("""CREATE TABLE reviewed_heads (project TEXT NOT NULL, number INTEGER NOT NULL,
+        head TEXT NOT NULL, seen REAL NOT NULL, PRIMARY KEY(project, number, head))""")
+    db.execute(f"PRAGMA user_version={VERSION}")
 
 
 def publication_plan(address, head, findings, anchors, complete_paths, *, seen=None):
@@ -182,16 +205,54 @@ def apply(db, plan):
             db.execute("INSERT INTO findings VALUES (?,?,?,?,?,?,?,?)", (project, number, head, *identity, raw))
             recorded[identity] = raw
             continue
-        prior, current = loaded(recorded[identity]), loaded(raw)
-        if (isinstance(prior, dict) and isinstance(current, dict) and current.get("unique")
-                and not prior.get("unique")
-                and (not prior.get("source") or prior["source"] == current["source"])):
-            # A complete rerun of the same head keeps the stronger evidence for the same sighting.
+        merged = merge(loaded(recorded[identity]), loaded(raw))
+        if merged is not None:
             db.execute("""UPDATE findings SET cited=?
                 WHERE project=? AND number=? AND head=? AND path=? AND start=? AND "end"=? AND digest=?""",
-                (raw, project, number, head, *identity))
-            recorded[identity] = raw
+                (merged, project, number, head, *identity))
+            recorded[identity] = merged
     return project, number
+
+
+EVIDENCE = ("source", "unique", "context", "anchored")
+
+
+def merge(prior, current):
+    """The stored citation after a same-head rerun, or None to keep the stored one.
+
+    The stored citation keeps every distinct citation of the sighting under `citations`, and
+    the rest of it is a pure function of that set, so any arrival order gives the same result:
+
+    - It is conflicted, non-unique and unlinkable when the set holds two different quotes (partial
+      or complete) or two complete citations whose evidence differs.
+    - Otherwise it is a complete citation if there is one, else a partial one with a quote, else
+      any of them.
+    """
+    if not (isinstance(prior, dict) and isinstance(current, dict)):
+        return None
+    seen = members(prior) | members(current)
+    cites = [json.loads(member) for member in sorted(seen)]
+    quotes = {json.dumps(cited["source"]) for cited in cites if cited.get("source")}
+    whole = [cited for cited in cites if complete(cited)]
+    evidence = {json.dumps([cited.get(key) for key in EVIDENCE]) for cited in whole}
+    if len(quotes) > 1 or len(evidence) > 1:
+        chosen = dict((whole or cites)[0], unique=False, conflicted=True)
+    else:
+        chosen = (whole or [cited for cited in cites if cited.get("source")] or cites)[0]
+    result = dict(chosen, citations=sorted(seen))
+    return None if result == prior else json.dumps(result)
+
+
+def members(cited):
+    """The distinct citations a stored citation stands for."""
+    if isinstance(cited.get("citations"), list):
+        return set(cited["citations"])
+    return {json.dumps({key: value for key, value in cited.items() if key != "conflicted"}, sort_keys=True)}
+
+
+def complete(cited):
+    # Citations stored before the flag existed were unique only when complete.
+    return cited.get("complete", bool(cited.get("unique")))
 
 
 def derive(db, project, number):
@@ -201,18 +262,20 @@ def derive(db, project, number):
     links always follow the recorded order, whenever each fact arrived. The open sightings stay
     indexed by path, wording and quote across the replay, so each sighting is read once.
     """
-    heads = defaultdict(list)
-    for head, path, start, end, key, raw in db.execute("""
-            SELECT f.head, f.path, f.start, f."end", f.digest, f.cited FROM findings f
+    heads, recorded = defaultdict(list), {}
+    for head, path, start, end, key, raw, order in db.execute("""
+            SELECT f.head, f.path, f.start, f."end", f.digest, f.cited, f.rowid FROM findings f
             LEFT JOIN reviewed_heads h ON h.project=f.project AND h.number=f.number AND h.head=f.head
             WHERE f.project=? AND f.number=? ORDER BY COALESCE(h.seen, 0), h.rowid, f.rowid""", (project, number)):
         heads[head].append((path, start, end, key, raw))
-    states, open_by_quote, quote_of = {}, defaultdict(dict), {}
+        recorded[head, path, start, end, key] = order
+    states, open_by_quote, quote_of, chain_of = {}, defaultdict(dict), {}, {}
     for head, rows in heads.items():
         pairs, cited = [], []
         for path, start, end, key, raw in rows:
             identity = (head, path, start, end, key)
-            states[identity] = ["open", thread_id(*identity)]
+            states[identity] = ["open", None]
+            chain_of[identity] = [identity]
             current = linkable(raw)
             if current:
                 quote = (path, key, current["source"])
@@ -227,11 +290,17 @@ def derive(db, project, number):
         for previous, target in pairs:
             if earlier_counts[previous] == later_counts[target] == 1:
                 states[previous][0] = "repeated"
-                states[target][1] = states[previous][1]
+                chain_of[previous].append(target)
+                chain_of[target] = chain_of[previous]
                 del open_by_quote[quote_of.pop(previous)][previous]
         for identity, quote, current in cited:
             open_by_quote[quote][identity] = current
             quote_of[identity] = quote
+    # A thread keeps the id of its first recorded sighting, even when an earlier review arrives later.
+    for chain in {id(chain): chain for chain in chain_of.values()}.values():
+        thread = thread_id(*min(chain, key=recorded.__getitem__))
+        for identity in chain:
+            states[identity][1] = thread
     return {identity: tuple(state) for identity, state in states.items()}
 
 
