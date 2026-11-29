@@ -45,19 +45,23 @@ SCALABLE = {("apps", "Deployment"), ("apps", "StatefulSet"), ("apps", "ReplicaSe
             ("", "ReplicationController"), ("argoproj.io", "Rollout"), ("apps.kruise.io", "CloneSet"),
             ("apps.kruise.io", "StatefulSet")}
 
-# Run by `kubectl exec` in each probe pod: one check of the cluster DNS and of the API server
-# address. A runtime's pod must resolve the name (its policy allows DNS, so its network works) and
-# must not reach the API server. The control pod, under a temporary allow policy, must reach the
-# same address just before and just after, which shows the API server was up during the check.
-# The runtime's pod also tries every address the API Service name resolves to, so a dual-stack
-# cluster's other family cannot leak. Only the primary address needs the control's proof: a
-# blocked secondary address is never what lets the check pass.
+# Run by `kubectl exec` in each probe pod as `CHECK_SCRIPT <mode> <endpoints>`, where endpoints
+# is a JSON list of [address, port] for the API server's real backends (from its EndpointSlices).
+# A runtime's pod must resolve the Service name (its policy allows DNS, so its network works) and
+# must reach none of: the Service address, any address the name resolves to (a dual-stack
+# cluster's other family), and every backend. A CNI that checks egress before Service translation
+# could block the Service IP yet allow a public backend directly. The control pod, under a
+# temporary allow policy, must reach the Service address and every backend just before and just
+# after, which shows they were all up during the check. "reach" means: for the control, every
+# target was reached; for a runtime, any target was. "target" names the one that decided it.
 CHECK_SCRIPT = r"""
 import json, os, socket, sys, threading
 host = os.environ["KUBERNETES_SERVICE_HOST"]
 port = int(os.environ.get("KUBERNETES_SERVICE_PORT", "443"))
 name = os.environ.get("PROBE_DNS_NAME", "kubernetes.default.svc")
-result = {"target": "%s:%d" % (host, port), "dns": True, "reach": True}
+mode = sys.argv[1] if len(sys.argv) > 1 else "runtime"
+endpoints = [(a, int(p)) for a, p in json.loads(sys.argv[2])] if len(sys.argv) > 2 else []
+result = {"dns": True}
 def lookup():
     try:
         found = socket.getaddrinfo(name, 443, proto=socket.IPPROTO_TCP)
@@ -68,21 +72,30 @@ def lookup():
 lookup.ok, lookup.error, lookup.addresses = False, "timed out after 10s", []
 # The control pod has no DNS rule, so it skips the lookup. A dropped lookup is cut off at 10s,
 # well inside the installer's per-call bound, so it is reported rather than timing out the call.
-if sys.argv[1:] != ["control"]:
+if mode != "control":
     worker = threading.Thread(target=lookup, daemon=True)
     worker.start()
     worker.join(10)
     if not lookup.ok:
         result.update(dns=False, dns_error=lookup.error)
-result.update(reach=False)
-for address in [host] + [a for a in lookup.addresses if a != host]:
+targets = [(host, port)] + [(a, port) for a in lookup.addresses] + endpoints
+targets = list(dict.fromkeys(targets))
+def show(target):
+    address, number = target
+    return ("[%s]:%d" if ":" in address else "%s:%d") % (address, number)
+reached, blocked = [], []
+for target in targets:
     try:
-        socket.create_connection((address, port), timeout=3).close()
+        socket.create_connection(target, timeout=3).close()
     except OSError as err:
-        result.setdefault("error", str(err))
+        blocked.append(target)
+        result.setdefault("error", "%s: %s" % (show(target), err))
     else:
-        result.update(reach=True, target="%s:%d" % (address, port))
-        break
+        reached.append(target)
+if mode == "control":
+    result.update(reach=not blocked, target=show(blocked[0] if blocked else targets[0]))
+else:
+    result.update(reach=bool(reached), target=show(reached[0] if reached else targets[0]))
 print(json.dumps(result))
 """
 PYTHON = "/opt/reviewer/.venv/bin/python"
@@ -257,6 +270,23 @@ def wait_running(name, namespace, deadline):
         time.sleep(2)
 
 
+def api_endpoints(deadline):
+    """The API server's backend addresses and ports from the `kubernetes` EndpointSlices."""
+    try:
+        found = json.loads(bounded(deadline, "get", "endpointslices", "-n", "default", "-l",
+                                   "kubernetes.io/service-name=kubernetes", "-o", "json"))
+    except (Inconclusive, ValueError) as err:
+        fail(f"could not read the API server's EndpointSlices in namespace default ({err})")
+    endpoints = []
+    for item in found.get("items") or []:
+        ports = [p["port"] for p in item.get("ports") or [] if p.get("protocol", "TCP") == "TCP" and p.get("port")]
+        for endpoint in item.get("endpoints") or []:
+            endpoints += [[address, port] for address in endpoint.get("addresses") or [] for port in ports]
+    if not endpoints:
+        fail("the API server's EndpointSlices in namespace default list no TCP backend")
+    return endpoints
+
+
 def check(name, namespace, deadline, *options):
     out = bounded(deadline, "exec", name, "-n", namespace, "-c", "probe", "--", PYTHON, "-c", CHECK_SCRIPT,
                   *options)
@@ -266,11 +296,12 @@ def check(name, namespace, deadline, *options):
         raise Inconclusive(f"pod {name} printed no result") from None
 
 
-def isolated(probe_name, control_name, namespace, deadline):
+def isolated(probe_name, control_name, namespace, deadline, endpoints):
     """One round: control reaches the API server, the runtime cannot, the control still can."""
-    before = check(control_name, namespace, deadline, "control")
-    seen = check(probe_name, namespace, deadline)
-    after = check(control_name, namespace, deadline, "control")
+    targets = json.dumps(endpoints)
+    before = check(control_name, namespace, deadline, "control", targets)
+    seen = check(probe_name, namespace, deadline, "runtime", targets)
+    after = check(control_name, namespace, deadline, "control", targets)
     for control in (before, after):
         if not control["reach"]:
             raise Inconclusive(f"the control pod could not reach {control['target']} ({control.get('error')}),"
@@ -301,11 +332,12 @@ def probe(runtimes, timeout=PROBE_TIMEOUT):
                 wait_running(pod["metadata"]["name"], namespace, deadline)
         except Inconclusive as err:
             fail(str(err))
+        endpoints = api_endpoints(deadline)
         for pod, runtime in zip(pods, runtimes):
             initial = reason = "no check completed"
             while True:
                 try:
-                    isolated(pod["metadata"]["name"], control["metadata"]["name"], namespace, deadline)
+                    isolated(pod["metadata"]["name"], control["metadata"]["name"], namespace, deadline, endpoints)
                     break
                 except Inconclusive as err:
                     # Report the last real observation, not the deadline that ended the retries.

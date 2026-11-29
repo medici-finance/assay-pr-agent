@@ -39,7 +39,12 @@ class ManualInstallTests(TestCase):
         reach = {"pr-agent-isolation-control": True, "pr-agent-reviewer": False,
                  "pr-agent-shepherd": False, **(reach or {})}
         cluster = {"objects": {}, "events": [], "checks": [], "calls": [], "reach": reach,
-                   "dns": dns or {}, "phases": phases or {}, "pods": {}}
+                   "dns": dns or {}, "phases": phases or {}, "pods": {}, "targets": [],
+                   "slices": {"items": [
+                       {"addressType": "IPv4", "ports": [{"name": "https", "port": 6443, "protocol": "TCP"}],
+                        "endpoints": [{"addresses": ["203.0.113.10"]}, {"addresses": ["203.0.113.11"]}]},
+                       {"addressType": "IPv6", "ports": [{"name": "https", "port": 6443, "protocol": "TCP"}],
+                        "endpoints": [{"addresses": ["2001:db8::10"]}]}]}}
 
         def key(doc):
             return doc["kind"], doc["metadata"]["name"]
@@ -58,6 +63,11 @@ class ManualInstallTests(TestCase):
             events, objects = cluster["events"], cluster["objects"]
             if verb == "get" and args[2] == "-f":
                 return CompletedProcess(args, 0, stdout="x/y" if key(doc) in objects else "")
+            if verb == "get" and args[2] == "endpointslices":
+                self.assertEqual(args[3:7], ["-n", "default", "-l", "kubernetes.io/service-name=kubernetes"])
+                if cluster["slices"] is None:
+                    return CompletedProcess(args, 1, stdout="", stderr="endpointslices is forbidden")
+                return CompletedProcess(args, 0, stdout=json.dumps(cluster["slices"]), stderr="")
             if verb == "get":
                 self.assertEqual(args[2], "pod")
                 role = cluster["pods"][args[3]]["metadata"]["labels"]["app.kubernetes.io/name"]
@@ -68,7 +78,8 @@ class ManualInstallTests(TestCase):
                 command = args[args.index("--") + 1:]
                 self.assertEqual(command[:2], [installer.PYTHON, "-c"])
                 # Only the control pod skips the DNS lookup, which its policy does not allow.
-                self.assertEqual(command[3:], ["control"] if role == "pr-agent-isolation-control" else [])
+                self.assertEqual(command[3], "control" if role == "pr-agent-isolation-control" else "runtime")
+                cluster["targets"].append(json.loads(command[4]))
                 cluster["checks"].append(role)
                 result = {"target": "10.96.0.1:443", "dns": take(cluster["dns"], role, True),
                           "reach": take(cluster["reach"], role, True)}
@@ -170,6 +181,21 @@ class ManualInstallTests(TestCase):
         # The control reaches the API server just before and just after the runtime's check.
         self.assertEqual(cluster["checks"], ["pr-agent-isolation-control", "pr-agent-reviewer",
                                              "pr-agent-isolation-control"])
+
+    def test_every_api_backend_is_passed_to_every_check(self):
+        cluster = self.cluster()
+        self.install(cluster, self.rendered_objects())
+        expected = [["203.0.113.10", 6443], ["203.0.113.11", 6443], ["2001:db8::10", 6443]]
+        self.assertEqual(cluster["targets"], [expected] * 3)
+
+    def test_unreadable_or_empty_api_endpoint_slices_fail_closed(self):
+        for slices, message in ((None, "could not read the API server's EndpointSlices.*forbidden"),
+                                ({"items": []}, "list no TCP backend")):
+            with self.subTest(slices=slices):
+                cluster = self.cluster()
+                cluster["slices"] = slices
+                self.fail_install(cluster, self.rendered_objects(), message)
+                self.assertEqual(cluster["checks"], [])
 
     def test_blocked_result_counts_only_while_the_control_reaches_the_api_server(self):
         # An unenforcing cluster during an API server restart: the reviewer's connection is
@@ -391,7 +417,7 @@ class ManualInstallTests(TestCase):
         self.install(cluster, self.rendered_objects(), timeout=20)
         probe_calls = [(args, kwargs) for args, kwargs in cluster["calls"]
                        if any(verb in args for verb in ("exec", "delete"))
-                       or "pod" in args and "get" in args or "create" in args and installer.PROBE in kwargs.get("input", "")]
+                       or "get" in args and ("pod" in args or "endpointslices" in args) or "create" in args and installer.PROBE in kwargs.get("input", "")]
         self.assertEqual(sum("create" in args for args, _ in probe_calls), 3)
         self.assertTrue(probe_calls)
         for args, kwargs in probe_calls:
@@ -670,6 +696,35 @@ class CheckScriptTests(TestCase):
         result = json.loads(result.stdout)
         self.assertTrue(result["reach"])
         self.assertEqual(result["target"], f"127.0.0.1:{port}")
+
+    def run_check(self, mode, endpoints, host="192.0.2.1", port=9):
+        env = {"KUBERNETES_SERVICE_HOST": host, "KUBERNETES_SERVICE_PORT": str(port),
+               "PROBE_DNS_NAME": "localhost", "PATH": os.environ.get("PATH", "")}
+        result = run([sys.executable, "-I", "-c", installer.CHECK_SCRIPT, mode, json.dumps(endpoints)], env=env,
+                     capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_a_reachable_api_backend_fails_the_runtime_check(self):
+        # The Service address is blocked, but a backend the CNI would reach directly is not.
+        with socket.socket() as server:
+            server.bind(("127.0.0.1", 0))
+            server.listen()
+            backend = server.getsockname()[1]
+            result = self.run_check("runtime", [["127.0.0.1", backend]], host="127.0.0.1",
+                                    port=self.closed_port())
+        self.assertTrue(result["reach"])
+        self.assertEqual(result["target"], f"127.0.0.1:{backend}")
+
+    def test_the_control_must_reach_every_api_backend(self):
+        with socket.socket() as server:
+            server.bind(("127.0.0.1", 0))
+            server.listen()
+            service = server.getsockname()[1]
+            closed = self.closed_port()
+            result = self.run_check("control", [["127.0.0.1", closed]], host="127.0.0.1", port=service)
+        self.assertFalse(result["reach"])
+        self.assertEqual(result["target"], f"127.0.0.1:{closed}")
 
     def test_control_skips_the_dns_lookup(self):
         self.assertTrue(self.check(self.closed_port(), "probe.invalid", "control")["dns"])

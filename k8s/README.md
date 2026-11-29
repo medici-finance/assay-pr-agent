@@ -201,25 +201,33 @@ does not start workloads until it has seen the policies take effect:
    A readiness probe that never runs keeps each pod out of Service
    endpoints, so a Service that selects the reviewer's labels does not send
    traffic to a probe pod (unless it publishes not-ready addresses; see below).
-4. Using `kubectl exec`, it checks each runtime in rounds. In a round the
-   control pod must reach the API server at `KUBERNETES_SERVICE_HOST`, then
-   the runtime's pod must resolve `kubernetes.default.svc` through the
-   cluster DNS within 10 seconds (its policy allows this) and must fail to
-   connect to that address or to any other address the name resolves to,
-   such as a dual-stack cluster's second API Service IP (its policy must
-   block these), then the control pod must reach
-   the API server again. The control pod skips the DNS lookup, which its
-   policy does not allow. The control checks show the API server was up, so
-   a refused connection during a control-plane restart is not taken as
-   proof. An inconclusive round is retried until the deadline.
-5. Only after every runtime passes does the helper apply the workload batch
+4. It reads the API server's real backend addresses and ports, for both
+   IP families, from the `kubernetes` EndpointSlices in `default`. If it
+   cannot read them, or they list no TCP backend, it stops here and fails
+   closed.
+5. Using `kubectl exec`, it checks each runtime in rounds. In a round the
+   control pod must reach the API server at `KUBERNETES_SERVICE_HOST` and
+   at every backend address. Then the runtime's pod must resolve
+   `kubernetes.default.svc` through the cluster DNS within 10 seconds (its
+   policy allows this), and must fail to connect to the Service address, to
+   any other address the name resolves to (such as a dual-stack cluster's
+   second API Service IP) and to every backend address (its policy must
+   block all of these). A CNI that checks egress before Service translation
+   could block the Service IP yet allow a public backend directly; this
+   catches it. Then the control pod must reach them all again. The control
+   pod skips the DNS lookup, which its policy does not allow. The control
+   checks show the API server was up, so a refused connection during a
+   control-plane restart is not taken as proof. An inconclusive round is
+   retried until the deadline.
+6. Only after every runtime passes does the helper apply the workload batch
    at the configured replica counts, together with any KEDA `ScaledObject`
    or `ScaledJob`, which could otherwise scale a workload up from zero by
    itself. It deletes the probe pods, the control pod and the temporary
    policy whether the probe passed or not.
 
 The operator running the helper needs permission to create and delete pods
-and NetworkPolicies in the namespace, and to `exec` into pods. Each kubectl
+and NetworkPolicies in the namespace, to `exec` into pods, and to list
+`endpointslices` (group `discovery.k8s.io`) in the `default` namespace. Each kubectl
 call during the probe is bounded by the remaining time, and the cleanup
 calls by 30 seconds each.
 
@@ -234,7 +242,14 @@ HorizontalPodAutoscalers, and KEDA `ScaledJob`s even when paused, are
 applied only after the probe. The helper reads scalers only from the
 rendered overlay. A ScaledObject you removed from the overlay stays live in
 the cluster (the helper never deletes), and its target is then treated as
-unscaled. Delete such a scaler before reconciling. The helper refuses a
+unscaled. Delete such a scaler before reconciling: a live scaler that
+targets a workload the overlay creates can scale that new workload up from
+zero before the probe finishes. The helper also matches an autoscaler to
+its target by name only, not by namespace, group or kind. Keep autoscalers
+for other namespaces out of this overlay. Otherwise one that targets a
+Deployment of the same name elsewhere makes the helper treat the isolated
+workload as autoscaled. That workload then misses the early scale-down to
+zero when the probe fails. The helper refuses a
 runtime that uses `hostNetwork` or a Multus secondary network, which the
 probe cannot vouch for. A Service that selects a runtime's labels and sets
 `publishNotReadyAddresses: true` lists probe pods as endpoints while the
