@@ -154,7 +154,7 @@ class OutcomeTests(unittest.TestCase):
         shown = anchors({"a.py": ["start()", "middle()", "end()"]})
         self.record("a", [issue], first, complete=set())
         self.record("a", [issue], shown)
-        self.assertEqual(self.record("b", [issue], shown), {"open": 1, "repeated": 1})
+        self.assertEqual(self.record("b", [issue], shown), counts(1, 1))
 
     def test_missing_context_does_not_bridge_conflicting_context_across_heads(self):
         self.record("a", [finding("a.py", 2)], anchors({"a.py": ["before()", "suspect()", "old()"]}))
@@ -260,7 +260,7 @@ class OutcomeTests(unittest.TestCase):
              patch.object(cli.receipt, "build", return_value={}), patch.object(cli, "publish"):
             posted, code = cli.run_request(args)
         self.assertEqual(code, 0)
-        self.assertEqual(posted["outcomes"], {"open": 1, "repeated": 0})
+        self.assertEqual(posted["outcomes"], counts(1, 0))
 
     def test_outcome_counts_do_not_change_the_publication_identity(self):
         head = "b" * 40
