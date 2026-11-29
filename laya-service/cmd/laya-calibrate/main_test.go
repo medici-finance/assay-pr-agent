@@ -465,3 +465,67 @@ func TestTheSameTextIsOnOneSideOfTheSplit(t *testing.T) {
 		}
 	}
 }
+
+func TestATextWithTwoLabelsIsOnOneSide(t *testing.T) {
+	var xs []*example
+	for i := range 30 {
+		xs = append(xs, &example{record: record{Text: fmt.Sprint("t", i%10)}, label: i % 2})
+	}
+	train, holdout := split(xs, 2, 0.3, 1)
+	in := map[string]bool{}
+	for _, x := range train {
+		in[x.Text] = true
+	}
+	for _, x := range holdout {
+		if in[x.Text] {
+			t.Fatalf("%q is on both sides", x.Text)
+		}
+	}
+}
+
+func TestARepeatedTextDoesNotSwallowTheHoldout(t *testing.T) {
+	var xs []*example
+	for range 90 {
+		xs = append(xs, &example{record: record{Text: "same"}})
+	}
+	for i := range 10 {
+		xs = append(xs, &example{record: record{Text: fmt.Sprint("other ", i)}})
+	}
+	train, holdout := split(xs, 1, 0.3, 1)
+	if len(holdout) > 30 || len(train) < 70 {
+		t.Errorf("held out %d, trained %d; want at most 30 held out", len(holdout), len(train))
+	}
+}
+
+func TestRefusesASplitWithoutAnOptionOnOneSide(t *testing.T) {
+	h := newHarness(t, 300)
+	// Every nit example has the same text, so it cannot be split.
+	data, _ := os.ReadFile(h.examples)
+	var b strings.Builder
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		var r record
+		_ = json.Unmarshal([]byte(line), &r)
+		if r.Label == "nit" {
+			r.Text = "the one nit"
+		}
+		out, _ := json.Marshal(r)
+		b.Write(append(out, '\n'))
+	}
+	h.fake.pReal["the one nit"] = 0.3
+	_ = os.WriteFile(h.examples, []byte(b.String()), 0o600)
+	if code, stdout, _ := h.run(t, "--min-per-label", "10"); code != exitRefused || !strings.Contains(stdout, `no examples of "nit"`) {
+		t.Fatalf("exit %d: %s", code, stdout)
+	}
+}
+
+func TestAFailedRunLeavesNoEarlierFile(t *testing.T) {
+	h := newHarness(t, 50)
+	_ = os.WriteFile(h.out, []byte("{}"), 0o600)
+	h.fake.hook = func(w http.ResponseWriter, n int64) bool { w.WriteHeader(400); return true }
+	if code, _, _ := h.run(t); code != exitError {
+		t.Fatalf("exit %d", code)
+	}
+	if _, err := os.Stat(h.out); !os.IsNotExist(err) {
+		t.Error("the earlier file survived a failed run")
+	}
+}

@@ -20,9 +20,10 @@ import (
 // option is represented in both. Within an option the distinct texts are ordered by a hash of the
 // seed and the text, so the split depends on the seed and the examples, not on the file's line
 // order, and a finding posted in the same words on several changes falls wholly in one part:
-// the held-out check never measures what was trained on. Each option holds out whole texts until
-// it has ceil(fraction * n) examples, but always keeps one text for training; an option with a
-// single distinct text holds out none.
+// the held-out check never measures what was trained on. A text that carries two labels goes to
+// the side its first label put it on. Each option holds out whole texts, in that order, while they
+// fit within ceil(fraction * n) examples, and always keeps one text for training; fit refuses a
+// question whose held-out part lacks an option.
 func split(examples []*example, nOptions int, fraction float64, seed uint64) (train, holdout []*example) {
 	byLabel := make([]map[string][]*example, nOptions)
 	counts := make([]int, nOptions)
@@ -41,6 +42,7 @@ func split(examples []*example, nOptions int, fraction float64, seed uint64) (tr
 		h.Write([]byte(text))
 		return string(h.Sum(nil))
 	}
+	side := map[string]bool{} // text -> held out, once decided
 	for label, texts := range byLabel {
 		if len(texts) == 0 {
 			continue
@@ -51,14 +53,21 @@ func split(examples []*example, nOptions int, fraction float64, seed uint64) (tr
 		}
 		sort.Slice(order, func(i, j int) bool { return key(order[i]) < key(order[j]) })
 		want := max(1, int(math.Ceil(fraction*float64(counts[label]))))
-		held := 0
+		held, trained := 0, 0
 		for i, text := range order {
 			group := texts[text]
-			if held < want && i < len(order)-1 {
+			out, decided := side[text]
+			if !decided {
+				last := i == len(order)-1 && trained == 0
+				out = !last && held+len(group) <= want
+				side[text] = out
+			}
+			if out {
 				holdout = append(holdout, group...)
 				held += len(group)
 			} else {
 				train = append(train, group...)
+				trained += len(group)
 			}
 		}
 	}
@@ -121,6 +130,11 @@ func fit(examples []*example, questions map[string]calibration.QuestionSpec, o o
 			continue
 		}
 		train, holdout := split(xs, len(labels), o.holdout, o.seed)
+		if missing := missingLabels(holdout, train, labels); missing != "" {
+			problems = append(problems, fmt.Sprintf("%s: the split leaves no examples of %s on one side; "+
+				"its examples repeat too few distinct texts to check the fit", id, missing))
+			continue
+		}
 		tr, ho := toExamples(train), toExamples(holdout)
 		t, err := calibration.Fit(tr)
 		if err != nil {
@@ -147,6 +161,25 @@ func fit(examples []*example, questions map[string]calibration.QuestionSpec, o o
 		return nil, problems
 	}
 	return cal, problems
+}
+
+// missingLabels names the options with no example in holdout or none in train.
+func missingLabels(holdout, train []*example, labels []string) string {
+	in := func(set []*example, label int) bool {
+		for _, x := range set {
+			if x.label == label {
+				return true
+			}
+		}
+		return false
+	}
+	var out []string
+	for i, l := range labels {
+		if !in(holdout, i) || !in(train, i) {
+			out = append(out, fmt.Sprintf("%q", l))
+		}
+	}
+	return strings.Join(out, ", ")
 }
 
 func round6(x float64) float64 { return math.Round(x*1e6) / 1e6 }

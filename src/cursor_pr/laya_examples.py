@@ -169,9 +169,11 @@ def configured_rows(state):
     """The configured project rows, read as the reviewer reads them, without writing anything."""
     if "REVIEW_PROJECTS" in os.environ:
         return json.loads(os.environ["REVIEW_PROJECTS"])
-    if active_bundle(state) is not None:
+    if (state / "setup").is_symlink():
         with locked(state, fcntl.LOCK_SH):
-            return json.loads((active_bundle(state) / "settings.json").read_text())["projects"]
+            bundle = active_bundle(state)
+            if bundle is not None:
+                return json.loads((bundle / "settings.json").read_text())["projects"]
     for name in ("projects.json", "hooks.json"):
         if (state / name).is_file():
             return json.loads((state / name).read_text())["projects"]
@@ -187,6 +189,19 @@ def load_private_repositories(state):
     except (KeyError, TypeError, ValueError) as err:
         raise OSError(f"Cannot read the project configuration: {err}") from err
     os.environ["REVIEW_PRIVATE_REPOSITORIES"] = ",".join(p.slug for p in projects if p.visibility == "private")
+
+
+def write_private(path, text):
+    """Write text to path, mode 0600, through a temporary file renamed into place."""
+    data = text.encode("utf-8")
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def main(argv=None):
@@ -209,11 +224,8 @@ def main(argv=None):
         if args.out is None:
             sys.stdout.writelines(lines)
         else:
-            fd = os.open(args.out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-            os.fchmod(fd, 0o600)  # an existing file keeps its mode through O_TRUNC
-            with os.fdopen(fd, "w", encoding="utf-8") as out:
-                out.writelines(lines)
-    except (OSError, sqlite3.Error) as err:
+            write_private(args.out, "".join(lines))
+    except (OSError, sqlite3.Error, UnicodeError) as err:
         print(f"cursor-review-laya-examples: {err}", file=sys.stderr)
         return 1
     print(summary(counts, derived), file=sys.stderr)

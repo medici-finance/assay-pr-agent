@@ -66,6 +66,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, e env) in
 		fmt.Fprintf(stderr, "laya-calibrate: examples: %v\n", err)
 		return exitError
 	}
+	// An earlier run's file at --out was never installed (the service reads a ConfigMap). Remove it
+	// now, so that whatever this run ends in, a file there is this run's result.
+	if err := os.Remove(opts.out); err == nil {
+		fmt.Fprintf(stderr, "laya-calibrate: removed the earlier %s\n", opts.out)
+	}
 	fmt.Fprintf(stderr, "laya-calibrate: %d examples for %d questions; asking %s\n",
 		len(examples), len(questions), opts.endpoint)
 	client := newClient(opts, e.sleep)
@@ -77,11 +82,6 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, e env) in
 	cal, problems := fit(examples, questions, opts, model, dataHash, questionsHash, e.now().UTC())
 	writeReport(stdout, cal, problems)
 	if cal == nil || (len(problems) > 0 && !opts.allowPartial) {
-		// An earlier run's file at --out was never installed (the service reads a ConfigMap), so
-		// remove it: after a refusal, a file there would read as this run's result.
-		if err := os.Remove(opts.out); err == nil {
-			fmt.Fprintf(stderr, "laya-calibrate: removed the earlier %s\n", opts.out)
-		}
 		fmt.Fprintf(stderr, "laya-calibrate: refused; no calibration written\n")
 		return exitRefused
 	}

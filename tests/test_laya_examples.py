@@ -231,6 +231,7 @@ class LayaExamplesTests(unittest.TestCase):
         with redirect_stderr(io.StringIO()) as err:
             self.assertEqual(laya_examples.main(["--out", str(out)]), 0)
         self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o600)
+        self.assertEqual([p.name for p in self.state.iterdir() if p.name.endswith(".tmp")], [])
         out.chmod(0o644)
         with redirect_stderr(io.StringIO()):
             self.assertEqual(laya_examples.main(["--out", str(out)]), 0)

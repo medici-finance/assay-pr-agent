@@ -242,17 +242,19 @@ the run.
 
 Each question's examples are split per option into a training part and a held-out part
 (`--holdout`, default 0.3). Whole texts are held out, in the order of a hash of `--seed`
-(default 1) and the text, until the option has its share, always leaving one text to train on:
-a finding posted in the same words on several changes is never on both sides, and the same
-examples give the same split whatever their order. `T` is the value in [0.1, 10] that minimises the training NLL, found by golden-section
+(default 1) and the text, while they fit in the option's share, always leaving one text to train
+on. A finding posted in the same words on several changes, under either label, is never on both
+sides, and the same examples give the same split whatever their order. `T` is the value in [0.1, 10] that minimises the training NLL, found by golden-section
 search on `log T` (the NLL is convex in `1/T`, so there is one minimum). The report gives, for
 the training and the held-out part, before and after: NLL, ECE (15 equal-width bins), Brier
 score and accuracy.
 
-The job refuses (exit 2, nothing written) when, for any question:
+The job removes an earlier file at `--out` before it asks the service anything, so a file there
+is always the last run's result. It refuses (exit 2, nothing written) when, for any question:
 
 - an option has fewer than `--min-per-label` examples (default 25: few enough to start with, and
   at the 30% split still leaves several of each option held out), or
+- the split leaves an option with no example on one side (its examples repeat too few texts), or
 - the held-out NLL does not fall by at least `--min-nll-gain` (default 0: refuse when it rises).
 
 `--allow-partial` writes the questions that pass when others do not. Exit 1 is any other error.
@@ -295,7 +297,8 @@ The job writes a file rather than the ConfigMap itself. Writing a ConfigMap woul
 ServiceAccount token, a Role and a route to the API server; without them the job can change
 nothing outside its volume, and its network policy lets it reach the laya pods on 8080 and nothing
 else, not even DNS (it finds the Service through the `LAYA_SERVICE_HOST` and `LAYA_SERVICE_PORT`
-variables Kubernetes sets). A new calibration changes every number the service returns, so a
+variables Kubernetes sets; on an IPv6-only cluster that address needs brackets, which the example
+does not add). A new calibration changes every number the service returns, so a
 person reading the metrics before it goes live is wanted anyway, and it takes a restart, which is
 an operator's act.
 
