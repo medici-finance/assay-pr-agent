@@ -203,11 +203,12 @@ def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy
             if path is not None:
                 # Link the queue to the exact deduplication marker before the only possible new post.
                 path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                target = primary.resolve()
+                marker_path = primary.resolve()
+                target = Path(os.path.relpath(marker_path, path.parent.resolve()))
                 try:
                     path.symlink_to(target)
                 except FileExistsError:
-                    if not path.is_symlink() or path.readlink() != target:
+                    if not path.is_symlink() or path.readlink() not in (target, marker_path):
                         raise
 
         run_forge("comment", project, publication=publication(project, number, head, body, posted))

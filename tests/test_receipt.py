@@ -303,8 +303,9 @@ class ReceiptTests(unittest.TestCase):
         head = "a" * 40
         write_receipt = source.durable_private_file
         with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge") as forge:
-            state = Path(tmp) / "forge"
-            path = source.replacement_receipt(Path(tmp) / "queue", (project.key, 1, 81), head)
+            original = Path(tmp) / "original"
+            state = original / "forge"
+            path = source.replacement_receipt(original / "queue", (project.key, 1, 81), head)
 
             def stop_after_confirmation(record, outcome):
                 write_receipt(record, outcome)
@@ -313,9 +314,12 @@ class ReceiptTests(unittest.TestCase):
             with patch.object(source, "durable_private_file", side_effect=stop_after_confirmation), \
                  self.assertRaises(cli.Stopped):
                 source.post_comment(project, 1, head, "Replacement summary", state, recovery=(path, "reviewed"))
+            moved = original.rename(Path(tmp) / "moved")
+            state = moved / "forge"
+            path = moved / path.relative_to(original)
             self.assertEqual(source.receipt_state(path), "reviewed")
             self.assertTrue(path.is_symlink())
-            other = source.replacement_receipt(Path(tmp) / "queue", (project.key, 1, 82), head)
+            other = source.replacement_receipt(moved / "queue", (project.key, 1, 82), head)
             other.symlink_to(path.readlink())
             self.assertIsNone(source.receipt_state(other))
             path.unlink()

@@ -1457,7 +1457,7 @@ def run_request(args):
         args.usage_attempt = None  # The replacement has its own usage record, if admission succeeds.
         fresh, fresh_code = review_and_publish(args, replacement=True)
     except REQUEST_ERRORS as err:
-        if not original_published or stopping:
+        if stopping:
             raise
         reason = str(err) or type(err).__name__
     else:
@@ -1469,7 +1469,7 @@ def run_request(args):
     finally:
         args.expected_head = None
 
-    # The first summary is still on the forge. Keep its report, exit code and SARIF source.
+    # Keep the first attempt's report, exit code and SARIF source when no replacement report can take over.
     if args.sarif:
         args.sarif_checkout = original_checkout
     result = dict(report, replacement_failure={"head": head, "reason": reason})

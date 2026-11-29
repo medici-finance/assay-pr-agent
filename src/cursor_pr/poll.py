@@ -446,10 +446,13 @@ def run_review(project, number, state, tier="regular", comment=None, *, private_
     if report.get("publication") == "failed":
         log.warning("Review %s publication failed: %r", address,
                     report.get("publication_error", "reason not reported"))
-    if failure := report.get("replacement_failure"):
-        log.warning("Review %s kept its published summary at %s after the replacement at %s failed: %r",
-                    address, report["head"], failure["head"], failure["reason"])
     published = report.get("publication") == "posted-or-already-present"
+    if failure := report.get("replacement_failure"):
+        if published:
+            log.warning("Review %s kept its published summary at %s after the replacement at %s failed: %r",
+                        address, report["head"], failure["head"], failure["reason"])
+        else:
+            log.warning("Review %s replacement at %s failed: %r", address, failure["head"], failure["reason"])
     status = report["state"] if published else "failed"
     head = report.get("head") if published else None
     return (status, head if valid_sha(head) else None) if with_head else status

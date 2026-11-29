@@ -377,7 +377,8 @@ class ReviewTest(unittest.TestCase):
         self.assertEqual(self.git("merge-base", self.head, revised), self.base)
 
         for when in ("model", "inline", "inline-timeout", "twice", "pinned",
-                     "retry-post-failed", "retry-read-failed", "retry-queue-failed", "writer-revoked"):
+                     "retry-post-failed", "retry-read-failed", "retry-unpublished-read-failed",
+                     "retry-queue-failed", "writer-revoked"):
             with self.subTest(when=when):
                 self.git("push", "-q", "--force", str(remote), f"{self.head}:{ref}")
                 state = self.root / when
@@ -399,13 +400,16 @@ class ReviewTest(unittest.TestCase):
                 jobs.enqueue(*job, author=1)
                 self.assertEqual(jobs.next(), job)
                 prompts, summaries, notes = [], [], []
+                unpublished = when == "retry-unpublished-read-failed"
+                read_failed = when in ("retry-read-failed", "retry-unpublished-read-failed")
                 retry_failure = {
                     "retry-post-failed": "forge refused replacement summary",
                     "retry-read-failed": "forge refused replacement diff",
+                    "retry-unpublished-read-failed": "forge refused replacement diff",
                     "retry-queue-failed": "queue unavailable before replacement publication",
                     "writer-revoked": "The requester could not be authorized before inference",
                 }.get(when)
-                push_at_inline = when in ("inline", "inline-timeout") or retry_failure is not None
+                push_at_inline = not unpublished and (when in ("inline", "inline-timeout") or retry_failure is not None)
 
                 def head():
                     return self.git(f"--git-dir={remote}", "rev-parse", ref)
@@ -449,7 +453,7 @@ class ReviewTest(unittest.TestCase):
                         return
                     current = head()
                     if verb == "change-files":
-                        if when == "retry-read-failed" and current == revised:
+                        if read_failed and current == revised:
                             raise source.ReviewError(retry_failure)
                         [file] = source.local_change(self.root, self.base, current).files
                         return dict(headSha=current, complete=True, changedFiles=1,
@@ -476,7 +480,7 @@ class ReviewTest(unittest.TestCase):
                     report, code = cli.run_request(args)
                 if when == "writer-revoked":
                     self.assertEqual([entry.args for entry in allowed.call_args_list], [(project, 1, 1)] * 2)
-                calls = 1 if when in ("pinned", "retry-read-failed", "writer-revoked") else 2
+                calls = 1 if read_failed or when in ("pinned", "writer-revoked") else 2
                 usage = {"input_tokens": 11, "output_tokens": 2} if calls == 1 else {"input_tokens": 28, "output_tokens": 5}
                 self.assertEqual((report["model_invocations"], report["model_usage"]), (calls, usage))
                 self.assertEqual((report["cursor_invocations"], report["cursor_usage"]), (calls, usage))
@@ -494,10 +498,16 @@ class ReviewTest(unittest.TestCase):
                     status = "failed"
                 if retry_failure:
                     final_head = self.head
-                    self.assertEqual((code, report["head"], report["publication"], report["inline_publication"]),
-                                     (0, self.head, "posted-or-already-present", "stale"))
+                    if unpublished:
+                        status = "failed"
+                        self.assertEqual((code, report["head"], report["publication"]), (2, self.head, "failed"))
+                        self.assertEqual(report["publication_error"], "reviewed head differs from current head")
+                        self.assertEqual(report["findings"][0]["title"], "Old finding")
+                    else:
+                        self.assertEqual((code, report["head"], report["publication"], report["inline_publication"]),
+                                         (0, self.head, "posted-or-already-present", "stale"))
                     self.assertEqual(report["replacement_failure"], dict(head=revised, reason=retry_failure))
-                    self.assertEqual([sha for sha, _ in summaries], [self.head])
+                    self.assertEqual([sha for sha, _ in summaries], [] if unpublished else [self.head])
                     self.assertEqual(notes, [])
                 with contextlib.closing(sqlite3.connect(jobs.path)) as db:
                     self.assertEqual(db.execute("SELECT status, attempts, head, prepared FROM requests").fetchone(),
