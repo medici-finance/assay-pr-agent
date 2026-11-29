@@ -332,6 +332,19 @@ class TierTests(unittest.TestCase):
                 self.assertEqual(report["review_rules"]["passes"], {})
                 self.assertTrue(any(row in line for line in cli.guidance_rows(report["review_rules"])))
         self.assertFalse(any("RELEASE RULE" in prompt for _, prompt in self.prompts()))
+        # Rule files that exist but are skipped are not reported from a non-default target either.
+        self.git("update-ref", "refs/remotes/origin/main", "main")
+        self.git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+        self.git("switch", "-q", "release")
+        self.git("rm", "-q", ".assay-review.md")
+        self.write("src/.assay-review.md", "x" * 3000)
+        self.commit("Only an oversized rule")
+        self.git("switch", "-q", "feature")
+        self.git("merge", "-q", "release")
+        _, report = self.check("--tier", "mid", "--max-input-tokens", "6000", "--base", "release",
+                               "--cache-dir", str(self.root.parent / "oversized"))
+        self.assertEqual((report["review_rules"]["state"], report["review_rules"]["omitted"]),
+                         ("not-default-branch", []))
 
     def test_the_verification_floor_counts_text_at_a_prose_like_density(self):
         local = source.local_change(self.root, "main", "HEAD")

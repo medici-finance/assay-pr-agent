@@ -76,8 +76,22 @@ def withheld(args, change, root):
     elif getattr(args, "ci", False):
         target, default = ci_branches()
     else:
-        # Locally the rules come from the base commit itself, so it must be the commit origin/HEAD names.
-        target, default = change.base, local_default_commit(root)
+        # Locally the rules come from the base commit itself, so it must be on the history origin/HEAD
+        # names: that commit or one before it, as after a fetch that moved origin ahead of local main.
+        default = local_default_commit(root)
+        if not default or not change.base:
+            return UNKNOWN
+        return None if on_history(root, change.base, default) else NOT_DEFAULT
     if not default or not target:
         return UNKNOWN
     return None if target == default else NOT_DEFAULT
+
+
+def on_history(root, commit, tip):
+    """Whether commit is tip or one of its ancestors. Any failure answers no."""
+    try:
+        return subprocess.run(["git", "--no-replace-objects", "-C", str(root), "merge-base", "--is-ancestor",
+                               commit, tip], env=child_env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=READ_SECONDS).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False

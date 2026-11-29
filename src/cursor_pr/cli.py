@@ -1178,7 +1178,8 @@ def execute_review(args, verification_resources):
     degraded = sorted(reviewable - planned_paths) if plans else []
     guidance, rule_report = review_rules.load(root, checkout, change.base, planned_paths)
     # Only the default branch may supply guidance; the forge is asked only when there are rules to apply.
-    if guidance and (reason := guidance_target.withheld(args, change, root)):
+    # Rules that exist but were skipped are details of the target too, so they are gated the same way.
+    if (guidance or rule_report["omitted"]) and (reason := guidance_target.withheld(args, change, root)):
         guidance, rule_report = [], review_rules.withheld(rule_report, reason)
     if guidance:
         planned = sum(row["estimated_input_tokens"] for row, *_ in plans)

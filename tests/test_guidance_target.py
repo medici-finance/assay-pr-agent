@@ -80,7 +80,7 @@ class GuidanceTargetTests(unittest.TestCase):
         with patch.dict(os.environ, {"CI_PIPELINE_SOURCE": "merge_request_event"}, clear=True):
             self.assertEqual(guidance_target.withheld(args, None, self.root), guidance_target.UNKNOWN)
 
-    def test_local_reviews_need_the_commit_origin_head_names(self):
+    def test_local_reviews_need_a_base_on_the_history_origin_head_names(self):
         def git(*args):
             return subprocess.check_output(["git", "-c", "user.name=T", "-c", "user.email=t@example.org", *args],
                                            cwd=self.root, text=True).strip()
@@ -92,6 +92,10 @@ class GuidanceTargetTests(unittest.TestCase):
         self.assertEqual(guidance_target.withheld(args, SimpleNamespace(base=main), self.root), guidance_target.UNKNOWN)
         git("update-ref", "refs/remotes/origin/main", "main")
         git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+        self.assertIsNone(guidance_target.withheld(args, SimpleNamespace(base=main), self.root))
+        # A base behind origin/HEAD, as after a fetch, is still on the default branch.
+        git("commit", "-q", "--allow-empty", "-m", "fetched")
+        git("update-ref", "refs/remotes/origin/main", "HEAD")
         self.assertIsNone(guidance_target.withheld(args, SimpleNamespace(base=main), self.root))
         # A local main with commits that never reached origin is not the default branch.
         git("commit", "-q", "--allow-empty", "-m", "local only")
