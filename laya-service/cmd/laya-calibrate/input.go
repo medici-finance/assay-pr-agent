@@ -53,6 +53,8 @@ const (
 	defaultMaxInputBytes = 64 << 20
 	// maxRetryAfter caps a server's Retry-After, so a bad header cannot park the job for hours.
 	maxRetryAfter = 60 * time.Second
+	// maxEvidenceBytes bounds one example's evidence, which the calibration file counts by value.
+	maxEvidenceBytes = 64
 	// maxStateBytes is the service's default state limit.
 	maxStateBytes = 64 << 10
 )
@@ -209,6 +211,8 @@ type example struct {
 	label  int
 	probs  []float64
 	answer int // the option the service answered
+	// orders are each option order's probabilities, by label, for a choice asked in both.
+	orders [][]float64
 }
 
 // readExamples reads the JSONL examples file. Every line must parse and name a known question
@@ -265,6 +269,9 @@ func readExamples(path string, questions map[string]calibration.QuestionSpec, ma
 			return nil, "", fmt.Errorf("line %d: label %q is not an option of %q (%s)", n, r.Label, r.Question, strings.Join(q.Labels(), ", "))
 		}
 		switch {
+		case len(r.Evidence) > maxEvidenceBytes:
+			// Each distinct evidence is a key in the calibration file: keep them short.
+			return nil, "", fmt.Errorf("line %d: evidence is longer than %d bytes", n, maxEvidenceBytes)
 		case strings.TrimSpace(r.Text) == "":
 			return nil, "", fmt.Errorf("line %d: text is empty", n)
 		case len(r.Text) > maxStateBytes:

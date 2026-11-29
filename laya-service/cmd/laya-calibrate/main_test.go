@@ -804,3 +804,78 @@ func TestRefusesAQuestionIDEndingInTheReversedSuffix(t *testing.T) {
 		t.Errorf("exit %d: %s", code, stderr)
 	}
 }
+
+func TestASharedTextCannotStarveASecondLabelOfAHoldout(t *testing.T) {
+	// Label 0 has ten texts. Find the ones a label-0-only split trains on, and give label 1 three
+	// of them: deciding shared texts by the first label alone would put label 1 wholly in training.
+	var zero []*example
+	for i := range 10 {
+		zero = append(zero, &example{record: record{Text: fmt.Sprint("text ", i)}, label: 0})
+	}
+	train0, _ := split(zero, 2, 0.3, 1)
+	var xs []*example
+	xs = append(xs, zero...)
+	for _, x := range train0[:3] {
+		xs = append(xs, &example{record: record{Text: x.Text}, label: 1})
+	}
+	train, holdout := split(xs, 2, 0.3, 1)
+	if missing := missingLabels(holdout, train, []string{"a", "b"}); missing != "" {
+		t.Errorf("no examples of %s on one side", missing)
+	}
+	side := map[string]bool{}
+	for _, x := range holdout {
+		side[x.Text] = true
+	}
+	for _, x := range train {
+		if side[x.Text] {
+			t.Fatalf("%q is on both sides", x.Text)
+		}
+	}
+}
+
+func TestTheCollectedExampleKeepsBothOrders(t *testing.T) {
+	h := newHarness(t, 20)
+	h.fake.firstBias = 0.15
+	for text := range h.fake.pReal {
+		h.fake.pReal[text] = 0.4
+	}
+	qs, _, _ := readQuestions(h.questions)
+	examples, _, _ := readExamples(h.examples, qs, 1000, 1<<30)
+	opts, _ := parseFlags([]string{"--examples", h.examples, "--questions", h.questions, "--out", h.out,
+		"--endpoint", h.srv.URL}, io.Discard)
+	if _, err := newClient(opts, sleepCtx).collect(context.Background(), examples, qs, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	got := examples[0].orders
+	if len(got) != 2 || math.Abs(got[0][0]-0.55) > 1e-9 || math.Abs(got[1][0]-0.25) > 1e-9 {
+		t.Errorf("orders %v; want each order's probabilities in label order", got)
+	}
+}
+
+func TestACalibrationOverTheReadersLimitIsNotWritten(t *testing.T) {
+	cal := &calibration.File{Format: calibration.Format, Version: "v", Created: "2026-11-29T12:00:00Z",
+		Model: calibration.Model{Name: "m", Revision: "r"}, Questions: map[string]calibration.QuestionCalibration{}}
+	q := calibration.QuestionSpec{ID: "kind", Type: "choice", Instructions: "?", Options: []string{"a", "b"}}
+	big := map[string]int{}
+	for i := range 40000 {
+		big[fmt.Sprintf("evidence-%040d", i)] = 1
+	}
+	cal.Questions["kind"] = calibration.QuestionCalibration{Type: "choice", Options: q.Options, SpecSHA256: q.Digest(),
+		Temperature: 1, Evidence: big}
+	out := filepath.Join(t.TempDir(), "calibration.json")
+	if err := writeFile(out, cal); err == nil || !strings.Contains(err.Error(), "1 MiB") {
+		t.Errorf("err = %v", err)
+	}
+	if _, err := os.Stat(out); !os.IsNotExist(err) {
+		t.Error("an oversized calibration was written")
+	}
+}
+
+func TestALongEvidenceIsRefused(t *testing.T) {
+	h := newHarness(t, 10)
+	line, _ := json.Marshal(record{Text: "t", Question: "real", Label: "real", Source: "s", Evidence: strings.Repeat("e", 65)})
+	_ = os.WriteFile(h.examples, append(line, '\n'), 0o600)
+	if code, _, stderr := h.run(t); code != exitInvalid || !strings.Contains(stderr, "evidence") {
+		t.Errorf("exit %d: %s", code, stderr)
+	}
+}

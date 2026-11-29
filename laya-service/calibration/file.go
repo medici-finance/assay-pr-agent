@@ -15,6 +15,9 @@ import (
 	"time"
 )
 
+// MaxFileBytes is the largest calibration file Read accepts; the job writes none larger.
+const MaxFileBytes = 1 << 20
+
 // Format names the calibration file layout this package writes and reads.
 const Format = "laya-service-calibration/v1"
 
@@ -174,11 +177,11 @@ func (f *File) Validate() error {
 // Read decodes and validates a calibration file. Unknown fields are refused, as the service
 // refuses them in a request: a misspelt key is an error, not a silently missing temperature.
 func Read(r io.Reader) (*File, error) {
-	data, err := io.ReadAll(io.LimitReader(r, 1<<20+1))
+	data, err := io.ReadAll(io.LimitReader(r, MaxFileBytes+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(data) > 1<<20 {
+	if len(data) > MaxFileBytes {
 		return nil, errors.New("calibration file is larger than 1 MiB")
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))

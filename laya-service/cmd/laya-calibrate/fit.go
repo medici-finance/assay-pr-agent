@@ -16,22 +16,22 @@ import (
 	"github.com/medici-finance/assay-pr-agent/laya-service/calibration"
 )
 
-// split divides one question's examples into training and held-out sets, per option, so each
-// option is represented in both. Within an option the distinct texts are ordered by a hash of the
-// seed and the text, so the split depends on the seed and the examples, not on the file's line
-// order, and a finding posted in the same words on several changes falls wholly in one part:
-// the held-out check never measures what was trained on. A text that carries two labels goes to
-// the side its first label put it on. Each option holds out whole texts, in that order, while they
-// fit within ceil(fraction * n) examples, and always keeps one text for training; fit refuses a
-// question whose held-out part lacks an option.
+// split divides one question's examples into training and held-out sets. A distinct text is
+// one unit, whatever labels it carries, so a finding posted in the same words on several changes,
+// under either label, falls wholly in one part: the held-out check never measures what was
+// trained on. Texts are taken in the order of a hash of the seed and the text, so the split
+// depends on the seed and the examples, not on the file's line order.
+//
+// A text is held out while that keeps every label it carries within ceil(fraction * n) held-out
+// examples. Then each label is given both sides where its texts allow: a label with no held-out
+// text gets one moved from training, and one with no training text gets one moved back, as long
+// as the move leaves no other label without that side. fit refuses a question whose split still
+// lacks an option on a side.
 func split(examples []*example, nOptions int, fraction float64, seed uint64) (train, holdout []*example) {
-	byLabel := make([]map[string][]*example, nOptions)
+	groups := map[string][]*example{}
 	counts := make([]int, nOptions)
 	for _, ex := range examples {
-		if byLabel[ex.label] == nil {
-			byLabel[ex.label] = map[string][]*example{}
-		}
-		byLabel[ex.label][ex.Text] = append(byLabel[ex.label][ex.Text], ex)
+		groups[ex.Text] = append(groups[ex.Text], ex)
 		counts[ex.label]++
 	}
 	key := func(text string) string {
@@ -42,33 +42,107 @@ func split(examples []*example, nOptions int, fraction float64, seed uint64) (tr
 		h.Write([]byte(text))
 		return string(h.Sum(nil))
 	}
-	side := map[string]bool{} // text -> held out, once decided
-	for label, texts := range byLabel {
-		if len(texts) == 0 {
-			continue
+	order := make([]string, 0, len(groups))
+	for text := range groups {
+		order = append(order, text)
+	}
+	sort.Slice(order, func(i, j int) bool { return key(order[i]) < key(order[j]) })
+	perLabel := func(text string) []int {
+		n := make([]int, nOptions)
+		for _, ex := range groups[text] {
+			n[ex.label]++
 		}
-		order := make([]string, 0, len(texts))
-		for text := range texts {
-			order = append(order, text)
-		}
-		sort.Slice(order, func(i, j int) bool { return key(order[i]) < key(order[j]) })
-		want := max(1, int(math.Ceil(fraction*float64(counts[label]))))
-		held, trained := 0, 0
-		for i, text := range order {
-			group := texts[text]
-			out, decided := side[text]
-			if !decided {
-				last := i == len(order)-1 && trained == 0
-				out = !last && held+len(group) <= want
-				side[text] = out
+		return n
+	}
+	want := make([]int, nOptions)
+	for l := range want {
+		want[l] = max(1, int(math.Ceil(fraction*float64(counts[l]))))
+	}
+	held := make([]int, nOptions)    // held-out examples per label
+	trained := make([]int, nOptions) // training texts per label
+	heldTexts := make([]int, nOptions)
+	remaining := make([]int, nOptions) // texts of each label not yet placed
+	for _, text := range order {
+		for l, c := range perLabel(text) {
+			if c > 0 {
+				remaining[l]++
 			}
-			if out {
-				holdout = append(holdout, group...)
-				held += len(group)
+		}
+	}
+	out := map[string]bool{}
+	for _, text := range order {
+		n := perLabel(text)
+		fits := true
+		for l, c := range n {
+			// Within the share, and never a label's last text while it has none in training.
+			if c > 0 && (held[l]+c > want[l] || (trained[l] == 0 && remaining[l] == 1)) {
+				fits = false
+			}
+		}
+		for l, c := range n {
+			if c > 0 {
+				remaining[l]--
+			}
+		}
+		out[text] = fits
+		for l, c := range n {
+			if c == 0 {
+				continue
+			}
+			if fits {
+				held[l] += c
+				heldTexts[l]++
 			} else {
-				train = append(train, group...)
-				trained += len(group)
+				trained[l]++
 			}
+		}
+	}
+	// move flips text to the other side if no label it carries is left without its current side.
+	move := func(text string) bool {
+		n := perLabel(text)
+		for l, c := range n {
+			if c > 0 && ((out[text] && heldTexts[l] == 1) || (!out[text] && trained[l] == 1)) {
+				return false
+			}
+		}
+		for l, c := range n {
+			if c == 0 {
+				continue
+			}
+			if out[text] {
+				heldTexts[l]--
+				trained[l]++
+			} else {
+				heldTexts[l]++
+				trained[l]--
+			}
+		}
+		out[text] = !out[text]
+		return true
+	}
+	for l := 0; l < nOptions; l++ {
+		for _, wantOut := range []bool{false, true} { // training first: a single text trains
+			has := func() bool {
+				if wantOut {
+					return heldTexts[l] > 0
+				}
+				return trained[l] > 0
+			}
+			for _, text := range order {
+				if has() {
+					break
+				}
+				if out[text] != wantOut && perLabel(text)[l] > 0 {
+					move(text)
+				}
+			}
+		}
+	}
+	for _, text := range order {
+		if out[text] {
+			holdout = append(holdout, groups[text]...)
+		} else {
+			train = append(train, groups[text]...)
 		}
 	}
 	return train, holdout
@@ -77,7 +151,7 @@ func split(examples []*example, nOptions int, fraction float64, seed uint64) (tr
 func toExamples(xs []*example) []calibration.Example {
 	out := make([]calibration.Example, len(xs))
 	for i, x := range xs {
-		out[i] = calibration.Example{P: x.probs, Label: x.label, Answer: x.answer, Answered: true}
+		out[i] = calibration.Example{P: x.probs, Label: x.label, Answer: x.answer, Answered: true, Orders: x.orders}
 	}
 	return out
 }
@@ -236,6 +310,9 @@ func writeFile(path string, cal *calibration.File) error {
 	data, err := json.MarshalIndent(cal, "", "  ")
 	if err != nil {
 		return err
+	}
+	if len(data)+1 > calibration.MaxFileBytes {
+		return fmt.Errorf("the calibration is %d bytes, more than the 1 MiB the service reads", len(data)+1)
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".laya-calibration-*")
 	if err != nil {

@@ -77,6 +77,27 @@ class LayaExamplesTests(unittest.TestCase):
         self.assertEqual(counts["without_message"], 0)
         self.assertEqual(counts["dispositions_table"], 0)
 
+    def test_a_clean_review_under_another_spelling_of_the_change_counts(self):
+        self.review("a", [finding()])
+        self.review("b", [finding()])
+        # The clean review of head c was recorded under an older spelling of the same change.
+        project, number = outcomes.scope(CHANGE)
+        legacy = project.replace("https://github.com", "https://GitHub.com:443")
+        self.assertEqual(outcomes.canonical(legacy), project)
+        with closing(sqlite3.connect(self.state / outcomes.NAME)) as db:
+            db.execute("INSERT INTO reviewed_heads VALUES (?,?,?,?)", (legacy, number, "c" * 40, self.clock + DAY))
+            db.commit()
+        examples, _ = self.export()
+        self.assertEqual([(e["label"], e["evidence"]) for e in examples], [("defect", "ledger:repeated-then-gone")])
+        # A sighting recorded under both spellings is one thread, and the change one change.
+        with closing(sqlite3.connect(self.state / outcomes.NAME)) as db:
+            db.execute("INSERT INTO findings SELECT ?, number, head, path, start, \"end\", digest, cited FROM findings "
+                       "WHERE head=?", (legacy, "b" * 40))
+            db.commit()
+        examples, _ = self.export()
+        self.assertEqual(len(examples), 1)
+        self.assertTrue(examples[0]["source"].startswith(project + "/"))
+
     def test_still_open_is_skipped_until_the_change_settles_then_ignored_is_nit(self):
         for head in "abc":
             self.review(head, [finding()])
@@ -355,6 +376,15 @@ class LayaExamplesTests(unittest.TestCase):
             self.assertEqual(questions, [laya_examples.KIND_QUESTION])
         self.assertEqual(laya_examples.KIND_QUESTION["type"], "choice")
         self.assertEqual(laya_examples.KIND_QUESTION["options"], [laya_examples.DEFECT, laya_examples.STYLE])
+
+
+class ReadmeTests(unittest.TestCase):
+    def test_the_copy_to_the_volume_is_private_and_replaces_atomically(self):
+        readme = (Path(__file__).resolve().parent.parent / "laya-service" / "README.md").read_text()
+        (line,) = [l for l in readme.splitlines() if "/data/examples.jsonl" in l and "kubectl" in l and "exec -i" in l]
+        self.assertIn("umask 077", line)
+        self.assertIn("examples.jsonl.tmp", line)
+        self.assertIn("mv ", line)
 
 
 if __name__ == "__main__":

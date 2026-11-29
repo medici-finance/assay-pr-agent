@@ -189,8 +189,8 @@ JSONL, one example per line:
 
 `text` is the state the model reads, `question` an id from the questions file, `label` one of its
 options, `source` where the example came from (kept for tracing, not sent to the model),
-`evidence` how the label was reached (optional, counted per question in the calibration file, not
-fitted on). Unknown fields are refused, as is a line naming an unknown question or label or
+`evidence` how the label was reached (optional, at most 64 bytes, counted per question in the
+calibration file, not fitted on). Unknown fields are refused, as is a line naming an unknown question or label or
 holding more than one JSON value (and anything after the questions file's array): a fit on
 silently dropped data would not be the fit the file describes.
 
@@ -282,8 +282,9 @@ laya-calibrate --examples examples.jsonl --questions questions.json --out calibr
 ConfigMap). A `yesno` question is refused with an error pointing here: laya's yes/no head answers
 inverted or constant on review findings (below). The job asks every `choice` question in both
 option orders in one request (`<id>` and `<id>.reversed`) and averages the two answers'
-probabilities by label, which cancels laya's first-option bias; the fit, the metrics and the
-answer judged (the most probable option of the average) all use the average. A `score` question
+probabilities by label, which cancels laya's first-option bias. The answer judged is the most
+probable option of that average. The fit and the metrics compute what a caller does with a loaded
+calibration: apply the temperature to each order's answer, then average the two. A `score` question
 is asked in its own order only, since its levels are ordered. The job sends each example to `/v1/classify` with
 `"calibrate": false`, at most `--concurrency` (default 2) at once. A 503 or 429 is retried after its
 `Retry-After` (capped at 60 s), a 5xx or a connection error after 1, 2, 4, ... s, up to
@@ -291,11 +292,15 @@ is asked in its own order only, since its levels are ordered. The job sends each
 the run.
 
 Each question's examples are split per option into a training part and a held-out part
-(`--holdout`, default 0.3). Whole texts are held out, in the order of a hash of `--seed`
-(default 1) and the text, while they fit in the option's share, always leaving one text to train
-on. A finding posted in the same words on several changes, under either label, is never on both
-sides, and the same examples give the same split whatever their order. `T` is the value in [0.1, 10] that minimises the training NLL, found by golden-section
-search on `log T` (the NLL is convex in `1/T`, so there is one minimum). The report gives, for
+(`--holdout`, default 0.3). A distinct text is one unit, whatever labels it carries, so a finding
+posted in the same words on several changes, under either label, is never on both sides. Texts
+are held out, in the order of a hash of `--seed` (default 1) and the text, while every label they
+carry stays within its share and keeps a text to train on; then any label left without one side
+gets a text moved there, if no other label loses that side. The same examples give the same
+split whatever their order. `T` is the value in [0.1, 10] that minimises the training NLL, found by golden-section
+search on `log T` (for one order the NLL is convex in `1/T`, so there is one minimum; for the
+average of two orders it is not guaranteed, but the two answer alike up to the order bias). The
+job refuses (exit 3) to write a calibration larger than the 1 MiB the service reads. The report gives, for
 the training and the held-out part, before and after: NLL, ECE (15 equal-width bins), Brier
 score and accuracy. Accuracy and ECE judge the option the service answered, which on a tie of
 rounded probabilities is laya's own pick rather than the first of them.
@@ -339,7 +344,7 @@ kubectl apply -n pr-agent -f k8s/laya/calibration-job.yaml
 (umask 077; kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- cursor-review-laya-examples > examples.jsonl)
 kubectl -n pr-agent run laya-calibration-files --restart=Never --image=busybox:1.37 \
   --overrides='{"spec":{"securityContext":{"runAsNonRoot":true,"runAsUser":65532,"fsGroup":65532,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"files","image":"busybox:1.37","command":["sleep","3600"],"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}},"volumeMounts":[{"name":"data","mountPath":"/data"}]}],"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"laya-calibration"}}]}}'
-kubectl -n pr-agent exec -i laya-calibration-files -- sh -c 'cat > /data/examples.jsonl' < examples.jsonl
+kubectl -n pr-agent exec -i laya-calibration-files -- sh -c 'umask 077 && cat > /data/examples.jsonl.tmp && mv -f /data/examples.jsonl.tmp /data/examples.jsonl' < examples.jsonl
 kubectl -n pr-agent delete pod laya-calibration-files
 # Fit, read the report, and install the result if it is good.
 kubectl -n pr-agent create job --from=cronjob/laya-calibrate laya-calibrate-now
@@ -375,8 +380,7 @@ research summary is linked from PR #125):
 - **Ask every choice in both option orders and average by label.** Laya favours the first option,
   more so on longer states. Send the question as `<id>` and again as `<id>.reversed` with the
   options reversed; a loaded calibration applies to both (its digest ignores the option order),
-  and averaging the two calibrated answers is close to, though not exactly, the average the
-  temperature was fitted on.
+  and the temperature was fitted for exactly that: each order calibrated, then the two averaged.
 - **Keep the state short**, under about 300 tokens.
 - **Do not ask Laya for severity.** A five-level severity question piled real defects into the
   middle levels and could not grade them; severity stays with the review model.

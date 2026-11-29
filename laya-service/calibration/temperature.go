@@ -56,6 +56,24 @@ type Example struct {
 	Label    int
 	Answer   int
 	Answered bool
+	// Orders, when set, are the answers to the same question in each option order, read by
+	// label. A caller calibrates each order's answer and averages them, so the metrics and the
+	// fit do the same: the average of Apply over the orders, not Apply of the average P.
+	Orders [][]float64
+}
+
+// Calibrated is e's probabilities at temperature t, as a caller computes them.
+func (e Example) Calibrated(t float64) []float64 {
+	if len(e.Orders) == 0 {
+		return Apply(e.P, t)
+	}
+	out := make([]float64, len(e.P))
+	for _, o := range e.Orders {
+		for i, v := range Apply(o, t) {
+			out[i] += v / float64(len(e.Orders))
+		}
+	}
+	return out
 }
 
 // Metrics are the four figures the job reports, each over a set of examples.
@@ -85,7 +103,7 @@ func Measure(examples []Example, t float64) Metrics {
 	var binConf, binAcc [ECEBins]float64
 	var binN [ECEBins]int
 	for _, e := range examples {
-		q := Apply(e.P, t)
+		q := e.Calibrated(t)
 		m.NLL -= math.Log(math.Max(q[e.Label], math.SmallestNonzeroFloat64))
 		best := 0
 		for i, v := range q {
@@ -129,7 +147,7 @@ func Measure(examples []Example, t float64) Metrics {
 func meanNLL(examples []Example, t float64) float64 {
 	s := 0.0
 	for _, e := range examples {
-		s -= math.Log(math.Max(Apply(e.P, t)[e.Label], math.SmallestNonzeroFloat64))
+		s -= math.Log(math.Max(e.Calibrated(t)[e.Label], math.SmallestNonzeroFloat64))
 	}
 	return s / float64(len(examples))
 }
@@ -139,12 +157,20 @@ var ErrNoExamples = errors.New("calibration: no examples to fit")
 
 // Fit returns the temperature in [MinTemperature, MaxTemperature] that minimises the mean NLL
 // of examples, by golden-section search on log t. The NLL is convex in 1/t (it is -b*z_y +
-// logsumexp(b*z) with b = 1/t), so it has one minimum along log t, which the search finds.
+// logsumexp(b*z) with b = 1/t), so it has one minimum along log t, which the search finds. With
+// Orders the NLL is of an average of such softmaxes, which need not be convex; for two orders of
+// one question, which answer alike up to the order bias, it has one minimum in practice, and the
+// search returns the best point it visited or an end of the range in any case.
 func Fit(examples []Example) (float64, error) {
 	if len(examples) == 0 {
 		return 0, ErrNoExamples
 	}
 	for _, e := range examples {
+		for _, o := range e.Orders {
+			if len(o) != len(e.P) {
+				return 0, errors.New("calibration: an example's orders do not have its options")
+			}
+		}
 		if e.Label < 0 || e.Label >= len(e.P) {
 			return 0, errors.New("calibration: an example's label is not one of its options")
 		}

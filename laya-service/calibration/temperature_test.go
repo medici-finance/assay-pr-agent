@@ -175,3 +175,17 @@ func TestMeasureUsesTheGivenAnswerOnATie(t *testing.T) {
 		t.Errorf("without an answer the first maximum is the pick, got accuracy %v", m.Accuracy)
 	}
 }
+
+func TestMeasureScalesEachOrderThenAverages(t *testing.T) {
+	// What callers do: calibrate each order's answer, then average the two.
+	orders := [][]float64{{0.9, 0.1}, {0.3, 0.7}}
+	ex := []Example{{P: []float64{0.6, 0.4}, Orders: orders, Label: 0}}
+	a, b := Apply(orders[0], 2), Apply(orders[1], 2)
+	want := -math.Log((a[0] + b[0]) / 2)
+	if got := Measure(ex, 2).NLL; math.Abs(got-want) > 1e-12 {
+		t.Errorf("NLL %v, want %v (scale each order, then average)", got, want)
+	}
+	if got := -math.Log(Apply(ex[0].P, 2)[0]); math.Abs(got-want) < 1e-3 {
+		t.Fatalf("the test does not tell the two calculations apart: %v vs %v", got, want)
+	}
+}
