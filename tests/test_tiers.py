@@ -201,6 +201,90 @@ class TierTests(unittest.TestCase):
         self.assertEqual(report["passes"][0]["retry"]["state"], "head-moved")
         recheck.assert_called_once_with("acme/app#3", project.change_url(3), project)
 
+    def test_retry_reserves_its_own_attempt_against_the_monthly_allowance(self):
+        invoke = subprocess.run
+        project = project_from(dict(provider="github", url="https://github.com/acme/app", checkout=str(self.root), requester_ids=[7]))
+        local = source.local_change(self.root, "main", "HEAD")
+
+        def forge_args(state, *options):
+            args = cli.parser().parse_args(["--repo", str(self.root), "--change", "acme/app#3", "--retry-interrupted",
+                                            "--cache-dir", str(state / "cache"), "--max-input-tokens", "6000", *options])
+            args.forge_project = project
+            args.expected_change_url = project.change_url(3)
+            args.forge_state = state
+            return args
+
+        with patch.object(cli, "forge_change", return_value=local):
+            estimate = cli.execute(forge_args(self.root.parent, "--estimate"))[0]["estimated_input_tokens"]
+        for allowance, want, calls_made in ((estimate, "monthly-budget-skipped", 1), (2 * estimate, "called", 2)):
+            calls = []
+            state = Path(tempfile.mkdtemp(dir=self.root.parent))
+
+            def provider(argv, **kw):
+                if argv[0] != str(self.bin / "cursor-agent"):
+                    return invoke(argv, **kw)
+                calls.append(argv)
+                if len(calls) == 1:
+                    raise subprocess.TimeoutExpired(argv, kw["timeout"])
+                result = dict(type="result", subtype="success", is_error=False, result=answer(),
+                              usage=dict(input_tokens=15, output_tokens=2))
+                return subprocess.CompletedProcess(argv, 0, json.dumps(result).encode(), b"")
+
+            args = forge_args(state)
+            with self.subTest(allowance=allowance), \
+                 patch.dict(os.environ, {"REVIEW_MONTHLY_INPUT_TOKENS": str(allowance)}), \
+                 patch.object(cli, "forge_change", return_value=local), \
+                 patch.object(cli, "open_change", return_value=([3], {"headSha": local.head})), \
+                 patch.object(engine.subprocess, "run", side_effect=provider):
+                report, code = cli.execute(args)
+                self.assertEqual(report["passes"][0]["retry"]["state"], want)
+                self.assertEqual(len(calls), calls_made)
+                self.assertEqual(code, 2 if calls_made == 1 else 0, report.get("error"))
+
+    def test_monthly_allowance_skips_fresh_inference_but_allows_a_cached_pass(self):
+        project = project_from(dict(provider="github", url="https://github.com/acme/app", checkout=str(self.root), requester_ids=[7]))
+        state = self.root.parent / "state"
+        state.mkdir()
+        local = source.local_change(self.root, "main", "HEAD")
+        self.answers(review=answer())
+
+        def check(*options):
+            args = cli.parser().parse_args(["--repo", str(self.root), "--change", "acme/app#3",
+                                            "--cache-dir", str(self.root.parent / "cache"),
+                                            "--max-input-tokens", "6000", *options])
+            args.forge_project = project
+            args.expected_change_url = project.change_url(3)
+            args.forge_state = state
+            return cli.execute(args)
+
+        with patch.object(cli, "forge_change", return_value=local) as get_change, \
+             patch.object(cli.monthly_budget, "datetime") as clock:
+            clock.now.return_value = datetime(2026, 11, 1, tzinfo=timezone.utc)
+            with patch.dict(os.environ, {"REVIEW_MONTHLY_INPUT_TOKENS": "1"}):
+                estimate, code = check("--estimate")
+                self.assertEqual(code, 0)
+                self.assertFalse((state / "monthly-review-budget.sqlite3").exists())
+                refused, code = check()
+                self.assertEqual((code, refused["passes"][0]["state"]), (2, "monthly-budget-skipped"))
+                self.assertEqual(refused["cursor_invocations"], 0)
+            with patch.dict(os.environ, {"REVIEW_MONTHLY_INPUT_TOKENS": str(estimate["estimated_input_tokens"])}):
+                allowed, code = check()
+                self.assertEqual((code, allowed["cursor_invocations"]), (0, 1))
+                cached, code = check()
+                self.assertEqual((code, cached["cache_hit"], cached["cursor_invocations"]), (0, True, 0))
+                with patch.dict(os.environ, {"REVIEW_MONTHLY_INPUT_TOKENS": ""}):
+                    cached, code = check()
+                    self.assertEqual((code, cached["cache_hit"], cached["cursor_invocations"]), (0, True, 0))
+                self.write("src/app.py", "def compute(value):\n    return value + 1\n")
+                self.commit("Moved")
+                get_change.return_value = source.local_change(self.root, "main", "HEAD")
+                refused, code = check()
+                self.assertEqual((code, refused["passes"][0]["state"]), (2, "monthly-budget-skipped"))
+            with patch.dict(os.environ, {"REVIEW_MONTHLY_INPUT_TOKENS": ""}):
+                refused, code = check()
+                self.assertEqual((code, refused["passes"][0]["budget_reason"]),
+                                 (2, "Monthly review allowance configuration is invalid"))
+
     def test_budget_is_a_multiple_of_the_configured_limit(self):
         for limit in (6000, 9000):
             for tier, times in (("regular", 1), ("mid", 2), ("max", 10)):

@@ -152,23 +152,29 @@ Only one poller may use a state volume. A second poller on the same volume waits
 
 ### Request a shepherd
 
-A deployment can accept two extra top-level commands from its configured human requesters. To enable intake, give the poller and its separately operated shepherd worker a dedicated, persistent private directory via `SHEPHERD_STATE_DIR` (absolute path, owned by their service UID, mode 0700). Share only this directory between them. Use one poller for the directory. Keep the worker's branch-write credentials outside the reviewer. The default deployment leaves intake off.
+A deployment can accept two extra top-level commands from its configured human requesters. To enable intake, give the poller a private, persistent ledger directory via `SHEPHERD_STATE_DIR` (absolute path, owned by its service UID, mode 0700). The reviewer's handoff API opens that same ledger. Workers connect over authenticated HTTPS and have private journals. Use one poller for the ledger. Keep the worker's branch-write credentials outside the reviewer. The default deployment leaves intake off.
 
-Post `/shepherd` to adopt an existing open change, or `/shepherd stop` to cancel its active run. The poller checks both commands with the existing requester, comment and GitLab visibility rules. The first activation records when listening starts. Fresh commands after that time survive a restart. GitHub comment times are whole seconds, so there a command posted in the activation's own second counts as after it; GitLab's single-note lookup compares the exact time. Stops take effect once the poller sees them. Repeating a start during an active run preserves its spend and owner. After a stop or terminal result, a new start opens a fresh run. GitHub reports whole-second timestamps, so there post the new start in a later second than the terminal result so that it can be distinguished from an earlier duplicate. On GitLab the poller compares the note's full-precision time from its single-note lookup. Keep the handoff directory private and persistent across restarts. To shut down shepherding entirely, stop the worker and remove the poller's opt-in setting.
+Post `/shepherd` to adopt an existing open change, or `/shepherd stop` to cancel its active run. The poller checks both commands with the existing requester, comment and GitLab visibility rules. The first activation records when listening starts. Fresh commands after that time survive a restart. GitHub comment times are whole seconds, so there a command posted in the activation's own second counts as after it; GitLab's single-note lookup compares the exact time. Stops take effect once the poller sees them. Repeating a start during an active run preserves its spend and owner. After a stop or terminal result, a new start opens a fresh run. GitHub reports whole-second timestamps, so there post the new start in a later second than the terminal result so that it can be distinguished from an earlier duplicate. On GitLab the poller compares the note's full-precision time from its single-note lookup. Keep the reviewer ledger and each worker journal private and persistent across restarts. To shut down shepherding entirely, stop the worker and remove the poller's opt-in setting.
 
 The worker can request one independent regular review per adoption and commit. The poller binds the review to the requested SHA before inference and returns its result privately. Each review reserves the full effective regular review input-token budget before it starts, including cached and interrupted attempts. Repair prompts and reviews share one cumulative `SHEPHERD_MAX_INPUT_TOKENS` allowance per adoption (default five times the effective regular review budget). Set the same allowance on both services. Polling and waiting use zero model tokens. Partial coverage, interrupted reviews and exhausted budgets remain explicit in the receipt. The queue holds pointers, counters and review evidence and contains no forge credentials.
 
+See the [handoff deployment and migration guide](k8s/shepherd/README.md) for the Kubernetes overlay, optional Compose services and offline cutover.
+
 ### Run the shepherd worker
 
-Run one instance per project using the same image as the reviewer. Give the two processes a dedicated private volume at `SHEPHERD_STATE_DIR`. The worker needs its own project configuration, model credential or login volume, and a short-lived worker token with read access to the change, discussions and CI, plus permission to post PR/MR notes and fast-forward the permitted source branches. Keep the reviewer’s configuration and credentials on the reviewer. Restrict the worker identity to the intended repository without branch-protection bypass. Rotate its token by restarting the worker with a fresh secret.
+Run one instance per project using the same image as the reviewer. Give each role its own persistent volume at `SHEPHERD_STATE_DIR`. The worker needs its own project configuration, model credential or login volume, and a short-lived worker token with read access to the change, discussions and CI, plus permission to post PR/MR notes and fast-forward the permitted source branches. Keep the reviewer’s configuration and credentials on the reviewer. Restrict the worker identity to the intended repository without branch-protection bypass. Rotate its token by restarting the worker with a fresh secret.
 
-For example, run the following **inside the worker container** after mounting its secret files and the shared handoff directory. The project key is the forge name followed by the project URL without `https://`. Use matching requester IDs, visibility, input-token limit and cumulative limit in both services.
+For example, run the following **inside the worker container** after mounting its secret files, projected settings and private journal. The project key is the forge name followed by the project URL without `https://`. Use matching requester IDs, visibility, input-token limit and cumulative limit in both services.
 
 ```sh
 export SHEPHERD_PROJECT=github/github.com/example/service
 export SHEPHERD_BRANCH_PREFIX=work/
 export SHEPHERD_TOKEN_FILE=/run/secrets/shepherd-token
-export SHEPHERD_STATE_DIR=/shepherd
+export SHEPHERD_STATE_DIR=/worker/private
+export SHEPHERD_SETTINGS_FILE=/etc/assay/settings/settings.json
+export SHEPHERD_HANDOFF_URL=https://pr-agent-handoff:8443
+export SHEPHERD_HANDOFF_CA_FILE=/run/handoff/ca.crt
+export SHEPHERD_HANDOFF_TOKEN_FILE=/run/handoff/token
 export SHEPHERD_REQUIRED_CHECKS='["15368/unit-tests"]'
 export REVIEW_PROJECTS='[{"provider":"github","url":"https://github.com/example/service","requester_ids":[12345],"managed":true,"visibility":"private"}]'
 export REVIEW_MAX_INPUT_TOKENS=6000
@@ -382,7 +388,13 @@ The first prompt of a mid or max review can use up to 1.75 times the configured 
 
 Use `--retry-interrupted` on a standalone CLI review to allow a single automatic retry at regular depth. The retry uses the same prompt and source head. The reviewer allows it after the provider CLI reaches its own time limit, and only when both attempts fit the original input-token limit. It checks the source head again before retrying. Reported CLI errors end the attempt as usual.
 
-The JSON pass record shows the retry outcome, tokens reserved across both attempts and whether each provider attempt returned usage. Cached results use zero new calls. Poller jobs, private shepherd reviews, and deeper or visual reviews keep their existing pass plans.
+The JSON pass record shows the retry outcome, tokens reserved across both attempts and whether each provider attempt returned usage. Cached results use zero new calls. A retry reserves its own attempt against any monthly input allowance. Poller jobs, private shepherd reviews, and deeper or visual reviews keep their existing pass plans.
+
+### Monthly input allowances
+
+Set `REVIEW_MONTHLY_INPUT_TOKENS` in the reviewer environment to cap estimated input tokens across each configured forge installation. An optional positive `monthly_input_tokens` on a project entry adds a repository allocation inside that limit. Keep one persistent reviewer state volume per set of installations. The allowance resets on the first day of each UTC month.
+
+Each fresh provider call reserves its full estimated prompt before it starts, within both applicable allowances. Cache hits use no new allowance. Interrupted or failed calls keep their reservation. The report identifies passes skipped for the monthly limit. The allowance measures estimated input tokens rather than provider invoices, and estimation requests make no reservation.
 
 ### Static analysis
 
@@ -548,6 +560,18 @@ The forge helper checks the current head, repository visibility and status text 
 The default reviewer credentials cannot post it, and setup still requests the least privilege. Creating a check run takes a GitHub App with **Checks** write permission (`checks: write`); the wizard requests only contents read, pull requests write and Actions read. A commit status takes a GitLab token with the `api` scope and the Developer role; the wizard creates a Reporter token. Add the permission to the reviewer credential before turning this on.
 
 GitHub identifies the check by commit SHA. Pull requests that share a head can share its result, and retargeting a pull request can change the diff without changing the check. Use it as a commit-level status. A merge gate that requires a review of the current pull request diff needs a separate check of the base and head. [REST API endpoints for check runs](https://docs.github.com/en/rest/checks/runs#create-a-check-run) · [GitLab commit statuses](https://docs.gitlab.com/api/commits/#set-commit-pipeline-status)
+
+### Post inline comments
+
+Add `--inline-comments`, or set `REVIEW_INLINE_COMMENTS=1`, to add model findings to the diff after the summary posts on a `--change` review. The feature is off by default and never runs for `--estimate`. Each comment holds only the finding's title and message, each quoted as a code span.
+
+The comments are written by the forge helper's `review-comments` operation, which calls Assay's `forgechange.PublishReviewComments` (Assay v1.0.96). The library checks the change is open at the reviewed head before each write, applies the summary's visibility and outbound-text checks to every comment before the first write, and skips a comment this identity already posted at this head. GitHub gets one comment review, and if GitHub refuses it with HTTP 422, one review per finding. GitLab gets one discussion per finding, positioned from the merge request's diff references, with the old path of a renamed file. The library refuses a whole call for one comment its checks turn away and names it; that finding is left out and counted, and the rest are sent again. The refused call leaves a `refused` audit record for each comment it carried; the records of the call sent again supersede them. On GitHub the reviewer passes the App's account ID, which it reads from the App's own summary on the change; on GitLab the library reads the account from the credential. Runs using the same state volume serialize the receipts and writes for a change and head.
+
+The state volume keeps, under `inline-publications/`, a receipt of each comment that landed, kept per posting account (on GitLab, per credential), which the next run hands back so the library does not post it again, and one `<change-and-head>.audit.jsonl` per change and head, written only under that change and head's lock: one record per comment and outcome (`posted`, `already-present`, `unplaceable`, `refused` or `failed`) from the library, without the comment text. Before its first forge request the helper appends and flushes to disk an intent record naming the change, the head and each comment's key, so an audit file that cannot be written blocks every write. It then appends each record as the library makes it, so a helper stopped partway still leaves the records of what it wrote, and once a record cannot be appended it refuses every further forge request of the run, so the library makes no more writes and still reports every comment it settled; when it stops without an answer, the records it appended for this change and head give the report's counts and the receipts.
+
+The JSON report gives `inline_publication` as `posted`, `already-present`, `stale`, `failed` or `skipped`. A review whose findings none could be placed reports `failed`. On an attempted run, `inline_posted` and `inline_refused` report comments posted and findings the forge could not place or the reviewer left out, including when a later write fails. The summary remains the full record and controls the review's exit code.
+
+The draft still needs a check against a live GitLab instance before enablement, and on GitHub against a pull request from a fork. [GitHub review API](https://docs.github.com/en/rest/pulls/reviews#create-a-review-for-a-pull-request) · [GitLab merge request discussions](https://docs.gitlab.com/api/discussions/#create-a-merge-request-thread)
 
 ## Verification
 

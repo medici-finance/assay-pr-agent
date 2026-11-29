@@ -1,0 +1,62 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pr-agent-reviewer
+spec:
+  template:
+    spec:
+      containers:
+        - name: reviewer
+          env:
+            - name: SHEPHERD_STATE_DIR
+              value: /ledger/private
+        - name: handoff
+          image: ghcr.io/medici-finance/assay-pr-agent:main
+          command: ["python", "-m", "cursor_pr.shepherd_handoff"]
+          ports:
+            - name: handoff
+              containerPort: 8443
+          envFrom:
+            - configMapRef:
+                name: pr-agent-site-policy
+          env:
+            - name: REVIEW_STATE_DIR
+              value: /tmp
+            - name: SHEPHERD_STATE_DIR
+              value: /ledger/private
+            - name: SHEPHERD_SETTINGS_FILE
+              value: /etc/assay/settings/settings.json
+            - name: SHEPHERD_HANDOFF_CERT_FILE
+              value: /run/handoff/tls.crt
+            - name: SHEPHERD_HANDOFF_KEY_FILE
+              value: /run/handoff/tls.key
+            - name: SHEPHERD_HANDOFF_IDENTITIES_FILE
+              value: /run/handoff/identities.json
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          readinessProbe:
+            httpGet:
+              scheme: HTTPS
+              path: /readyz
+              port: handoff
+          volumeMounts:
+            - name: settings
+              mountPath: /etc/assay/settings
+              readOnly: true
+            - name: ledger
+              mountPath: /ledger
+            - name: handoff-server
+              mountPath: /run/handoff
+              readOnly: true
+            - name: handoff-tmp
+              mountPath: /tmp
+      volumes:
+        - name: handoff-server
+          secret:
+            secretName: pr-agent-handoff-server
+        - name: handoff-tmp
+          emptyDir:
+            sizeLimit: 32Mi

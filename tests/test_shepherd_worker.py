@@ -1,4 +1,6 @@
+import fcntl
 import json
+import os
 from dataclasses import replace
 from pathlib import Path
 import subprocess
@@ -82,6 +84,103 @@ class WorkerTests(unittest.TestCase):
         self.reviewed(new)
         self.worker.process(self.job)
         self.assertEqual(self.record()["state"], "ready")
+
+    def test_projection_change_while_checking_head_defers_push_and_preserves_budget(self):
+        policy = self.root / "settings.json"
+        original = {"schema": 1, "revision": 1, "enabled": True}
+        policy.write_text(json.dumps(original))
+        self.repo.fetch.return_value = "d"*40
+        self.repo.merge_base_tip.return_value = "c"*40
+        def snapshot(*args):
+            if self.forge.snapshot.call_count == 2:
+                policy.write_text(json.dumps(original | {"revision": 2, "enabled": False}))
+            return self.snap
+        self.forge.snapshot.side_effect = snapshot
+        with patch.dict(os.environ, SHEPHERD_STATE_DIR=str(self.root), SHEPHERD_SETTINGS_FILE=str(policy)):
+            self.worker.run_job(self.job)
+        self.repo.push.assert_not_called()
+        self.assertEqual(self.queue.active(), [self.job])
+        self.assertEqual(self.queue.usage(self.job), (0, 0))
+
+    @patch("cursor_pr.shepherd_worker.propose")
+    def test_reload_during_journal_save_discards_candidate_without_refunding_inference(self, propose):
+        policy = self.root / "settings.json"
+        value = {"schema": 1, "revision": 1, "enabled": True}
+        policy.write_text(json.dumps(value))
+        self.reviewed(self.snap.head, ["fix it"])
+        self.repo.repair_commit.return_value = "c"*40
+        def repair(*args, reserve, **kwargs):
+            self.assertTrue(reserve(40))
+            return Mock(status="proposed", patch=b"p")
+        propose.side_effect = repair
+        save = self.worker.save
+        def reload(job, record):
+            save(job, record)
+            if "candidate" in record:
+                policy.write_text(json.dumps(value | {"revision": 2}))
+        with patch.dict(os.environ, SHEPHERD_STATE_DIR=str(self.root), SHEPHERD_SETTINGS_FILE=str(policy)), \
+             patch.object(self.worker, "save", side_effect=reload), patch.object(self.queue, "admit_push") as admit:
+            self.worker.run_job(self.job)
+            admit.assert_not_called()
+        self.repo.push.assert_not_called()
+        self.assertNotIn("candidate", self.record())
+        self.assertNotIn("repaired_feedback", self.record())
+        self.assertEqual(self.queue.active(), [self.job])
+        self.assertEqual(self.queue.usage(self.job), (1, 6040))
+
+    @patch("cursor_pr.shepherd_worker.propose")
+    def test_reservation_holds_the_settings_revision_lock(self, propose):
+        import fcntl
+        policy = self.root / "settings.json"
+        policy.write_text(json.dumps({"schema": 1, "revision": 1, "enabled": True}))
+        self.reviewed(self.snap.head, ["fix it"])
+        held = []
+        reserve_ledger = self.queue.reserve
+        def ledger(*args, **kwargs):
+            descriptor = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held.append(False)
+            except BlockingIOError:
+                held.append(True)
+            finally:
+                os.close(descriptor)
+            return reserve_ledger(*args, **kwargs)
+        def repair(*args, reserve, **kwargs):
+            self.assertTrue(reserve(40))
+            return Mock(status="needs-human")
+        propose.side_effect = repair
+        with patch.dict(os.environ, SHEPHERD_STATE_DIR=str(self.root), SHEPHERD_SETTINGS_FILE=str(policy)), \
+             patch.object(self.queue, "reserve", side_effect=ledger):
+            self.worker.run_job(self.job)
+        self.assertEqual(held, [True])
+
+    def test_admitted_push_finishes_when_settings_change_after_admission(self):
+        settings = self.root / "settings.json"
+        original = {"schema": 1, "revision": 1, "enabled": True}
+        settings.write_text(json.dumps(original))
+        self.repo.fetch.return_value = "d"*40
+        self.repo.merge_base_tip.return_value = candidate = "c"*40
+        admit = self.queue.admit_push
+        def reload(*args, **kwargs):
+            # A second process cannot accept a different revision during this admission.
+            directory = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(directory)
+            granted = admit(*args, **kwargs)
+            settings.write_text(json.dumps(original | {"revision": 2, "enabled": False}))
+            return granted
+        with patch.dict(os.environ, SHEPHERD_STATE_DIR=str(self.root), SHEPHERD_SETTINGS_FILE=str(settings)), \
+             patch.object(self.queue, "admit_push", side_effect=reload):
+            self.worker.run_job(self.job)
+        self.repo.push.assert_called_once_with(self.snap, candidate)
+        self.assertIn("Readiness requires an independent review", self.forge.notice.call_args.args[-1])
+        self.assertNotIn("Independent review requested", self.forge.notice.call_args.args[-1])
+        self.assertNotIn("candidate", self.record())
+        self.assertEqual(self.record()["commits"], [candidate])
 
     def test_moved_head_and_uncertain_prior_push(self):
         self.worker.process(self.job)
