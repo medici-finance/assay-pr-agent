@@ -158,6 +158,14 @@ Post `/shepherd` to adopt an existing open change, or `/shepherd stop` to cancel
 
 The worker can request one independent regular review per adoption and commit. The poller binds the review to the requested SHA before inference and returns its result privately. Each review reserves the full effective regular review input-token budget before it starts, including cached and interrupted attempts. Repair prompts and reviews share one cumulative `SHEPHERD_MAX_INPUT_TOKENS` allowance per adoption (default five times the effective regular review budget). Set the same allowance on both services. Polling and waiting use zero model tokens. Partial coverage, interrupted reviews and exhausted budgets remain explicit in the receipt. The queue holds pointers, counters and review evidence and contains no forge credentials.
 
+After an adoption ends with an unconfirmed push, the handoff ledger allows at most three
+reconciliation probes. If they end without a confirmed result, the worker posts a receipt with
+the admitted candidate SHA and asks for maintainer inspection. The ledger keeps the receipt
+across restarts and unreadable worker journals. The worker rechecks the ledger before posting.
+A final observation that settles during the forge request can still race the notice. A later
+landed or confirmed-absent receipt for the same SHA resolves the earlier unknown outcome.
+Reconciliation cannot restart the adoption or spend its model budget.
+
 See the [handoff deployment and migration guide](k8s/shepherd/README.md) for the Kubernetes overlay, optional Compose services and offline cutover.
 
 ### Run the shepherd worker

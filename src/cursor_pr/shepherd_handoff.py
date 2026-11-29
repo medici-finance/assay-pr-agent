@@ -12,7 +12,7 @@ import sqlite3
 import ssl
 
 from .config import DEFAULT_MAX_INPUT_TOKENS, parse_projects
-from .shepherd_client import NOT_COMMITTED
+from .shepherd_client import NOT_COMMITTED, recovery_receipt
 from .shepherd_queue import ShepherdQueue
 from .shepherd_settings import locked_settings
 from .shepherd_tls_server import Server
@@ -24,7 +24,8 @@ STATIC = "static"
 VERBS = {
     "active": (), "inactive": (), "claim": (), "usage": (), "reserve": ("head", "tokens", "operation"),
     "request-review": ("head",), "review": ("head",), "admit": ("head", "candidate", "kind", "operation"),
-    "receipts": (), "take-receipt": ("operation", "event"), "delivered": ("event",), "landed": ("candidate",),
+    "receipts": (), "take-receipt": ("operation", "event"), "delivered": ("event",),
+    "receipt-current": ("operation", "event"), "landed": ("candidate",),
     "settle": ("candidate",), "probe": ("candidate",), "finish": ("status", "reason", "head"),
 }
 
@@ -84,7 +85,8 @@ class Service:
             raise Rejected(400)
         if "operation" in body and (not isinstance(body["operation"], str) or not re.fullmatch("[0-9a-f]{32}", body["operation"])):
             raise Rejected(400)
-        if "event" in body and body["event"] != "terminal" and not valid_sha(body["event"]):
+        if ("event" in body and body["event"] != "terminal" and not valid_sha(body["event"])
+                and recovery_receipt(body["event"]) is None):
             raise Rejected(400)
         if action == "finish":
             if (body["status"] not in ("ready", "blocked", "failed") or not isinstance(body["reason"], str)
@@ -132,9 +134,14 @@ class Service:
                 raise Rejected(403)
             fingerprint = json.dumps(body, sort_keys=True)
             if action == "take-receipt":
-                return q.grant(job, action, body["operation"], fingerprint, lambda: q.set_delivery(job, body["event"], "pending", "uncertain"))
+                return q.grant(job, action, body["operation"], fingerprint, lambda: q.take_receipt(job, body["event"]))
             if action == "delivered":
                 return q.set_delivery(job, body["event"], "uncertain", "delivered")
+            if action == "receipt-current":
+                event = body["event"]
+                return q.receipt_current(job, event) and q.grant(
+                    job, action, body["operation"], fingerprint,
+                    lambda: q.set_delivery(job, event, "claimed", "uncertain"))
             if action == "usage":
                 return q.usage(job)
             if action == "probe":

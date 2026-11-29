@@ -10,9 +10,20 @@ import uuid
 import httpx
 
 from .credentials import durable_private_file, validate_token
+from .source import valid_sha
 
 # The handoff's definite answer that a request committed nothing, for example a busy ledger.
 NOT_COMMITTED = 429
+PUSH_UNKNOWN = "push-unknown"
+PUSH_ABSENT = "push-absent"
+RECOVERY_RECEIPTS = (PUSH_UNKNOWN, PUSH_ABSENT)
+
+
+def recovery_receipt(event):
+    if isinstance(event, str):
+        kind, _, candidate = event.partition(":")
+        if kind in RECOVERY_RECEIPTS and valid_sha(candidate):
+            return kind, candidate
 
 
 class Unavailable(Exception):
@@ -126,6 +137,9 @@ class RemoteQueue:
 
     def delivered(self, job, event):
         return self.call("delivered", job, event=event)
+
+    def receipt_current(self, job, event):
+        return self.grant("receipt-current", job, event=event)
 
     def landed(self, job, candidate):
         return self.call("landed", job, candidate=candidate)
