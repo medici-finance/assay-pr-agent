@@ -98,9 +98,9 @@ class ManualInstallTests(TestCase):
                 kinds = {item["kind"] for item in doc["items"]}
                 if kinds == {"NetworkPolicy"}:
                     events.append("policies")
-                elif kinds == {"Deployment"}:
+                elif "Deployment" in kinds and kinds <= {"Deployment", "ScaledObject"}:
                     events.append(("workloads", {item["metadata"]["name"]: item["spec"]["replicas"]
-                                                 for item in doc["items"]}))
+                                                 for item in doc["items"] if item["kind"] == "Deployment"}))
                 else:
                     self.assertFalse(kinds & {"NetworkPolicy", "Deployment"})
                     events.append("resources")
@@ -120,9 +120,9 @@ class ManualInstallTests(TestCase):
             installer.reconcile(yaml.safe_dump_all(objects), **kwargs)
 
     def fail_install(self, cluster, objects, message, timeout=20):
-        with self.assertRaisesRegex(RuntimeError, message + ".*remain at zero replicas"):
+        with self.assertRaisesRegex(RuntimeError, message + ".*remain at zero replicas.*apart from scale-downs"):
             self.install(cluster, objects, clock=count(0, 1).__next__, timeout=timeout)
-        self.assertFalse([e for e in cluster["events"] if e[0] == "workloads"])
+        self.assertFalse([e for e in cluster["events"] if e[0] == "workloads" and any(e[1].values())])
         self.assertEqual({doc["spec"]["replicas"] for (kind, _), doc in cluster["objects"].items()
                           if kind == "Deployment"}, {0})
         self.assertFalse([k for k in cluster["objects"] if k[0] == "Pod" or k[1].startswith(installer.PROBE)])
@@ -147,7 +147,8 @@ class ManualInstallTests(TestCase):
         seed["data"]["settings.json"] = '{"schema":1,"revision":15,"enabled":true}'
         self.install(cluster, objects)
         configured = {"pr-agent-setup": 0, "pr-agent-reviewer": 1, "pr-agent-shepherd": 0}
-        probe = [*self.PROBED, *self.CLEANED, ("workloads", configured)]
+        quiesce = ("workloads", {"pr-agent-setup": 0, "pr-agent-shepherd": 0})
+        probe = [quiesce, *self.PROBED, *self.CLEANED, ("workloads", configured)]
         zero = [("created", name, 0) for name in configured]
         self.assertEqual(cluster["events"], ["namespace", "seed", "policies", "resources", *zero, *probe,
                                              "namespace", "policies", "resources", *probe])
@@ -164,6 +165,8 @@ class ManualInstallTests(TestCase):
                                                            "pr-agent-shepherd")])
         self.assertEqual(events[first:], [*self.PROBED, *self.CLEANED, ("workloads", {
             "pr-agent-setup": 0, "pr-agent-reviewer": 1, "pr-agent-shepherd": 0})])
+        # Only zero-replica workloads were applied before the probe.
+        self.assertEqual(events[first - 1], ("workloads", {"pr-agent-setup": 0, "pr-agent-shepherd": 0}))
         # The control reaches the API server just before and just after the runtime's check.
         self.assertEqual(cluster["checks"], ["pr-agent-isolation-control", "pr-agent-reviewer",
                                              "pr-agent-isolation-control"])
@@ -213,6 +216,52 @@ class ManualInstallTests(TestCase):
         cluster = self.cluster(reach={"pr-agent-shepherd": True})
         self.fail_install(cluster, self.rendered_objects() + [scaler], "pr-agent-shepherd: .*reachable")
 
+    def test_a_failed_probe_still_takes_a_worker_offline(self):
+        objects = self.with_shepherd(self.rendered_objects())
+        scaler = {"apiVersion": "keda.sh/v1alpha1", "kind": "ScaledObject",
+                  "metadata": {"name": "shepherd", "namespace": "pr-agent-isolated"},
+                  "spec": {"scaleTargetRef": {"name": "pr-agent-shepherd"}}}
+        cluster = self.cluster()
+        self.install(cluster, objects + [scaler])
+        self.assertEqual(cluster["objects"]["Deployment", "pr-agent-shepherd"]["spec"]["replicas"], 1)
+        # The overlay takes the shepherd offline and pauses its scaler; the probe then fails.
+        objects = self.with_shepherd(objects, replicas=0)
+        scaler["metadata"]["annotations"] = {"autoscaling.keda.sh/paused-replicas": "0"}
+        cluster["reach"]["pr-agent-reviewer"] = True
+        with self.assertRaises(RuntimeError):
+            self.install(cluster, objects + [scaler], clock=count(0, 1).__next__, timeout=20)
+        self.assertEqual(cluster["objects"]["Deployment", "pr-agent-shepherd"]["spec"]["replicas"], 0)
+        self.assertEqual(cluster["objects"]["ScaledObject", "shepherd"], scaler)
+        self.assertEqual(cluster["objects"]["Deployment", "pr-agent-reviewer"]["spec"]["replicas"], 1)
+
+    def test_a_timed_out_call_does_not_hide_an_earlier_observation(self):
+        cluster = self.cluster(dns={"pr-agent-reviewer": False})
+        fake, checks = cluster["kubectl"], []
+
+        def kubectl(args, **kwargs):
+            if "exec" in args:
+                checks.append(1)
+                if len(checks) > 3:
+                    raise TimeoutExpired(args, kwargs["timeout"])
+            return fake(args, **kwargs)
+
+        cluster["kubectl"] = kubectl
+        self.fail_install(cluster, self.rendered_objects(), "allowed DNS lookup failed")
+
+    def test_a_pod_that_never_starts_is_reported_with_its_waiting_reason(self):
+        cluster = self.cluster()
+        fake = cluster["kubectl"]
+
+        def kubectl(args, **kwargs):
+            if "get" in args and "pod" in args and "-reviewer-" in " ".join(args):
+                status = {"phase": "Pending", "containerStatuses": [
+                    {"state": {"waiting": {"reason": "ImagePullBackOff"}}}]}
+                return CompletedProcess(args, 0, stdout=json.dumps({"status": status}), stderr="")
+            return fake(args, **kwargs)
+
+        cluster["kubectl"] = kubectl
+        self.fail_install(cluster, self.rendered_objects(), "still ImagePullBackOff")
+
     def test_runtimes_in_different_namespaces_are_refused_before_writing(self):
         objects = self.with_shepherd(self.rendered_objects())
         for doc in objects:
@@ -245,7 +294,8 @@ class ManualInstallTests(TestCase):
         self.install(cluster, self.rendered_objects(), timeout=20)
         probe_calls = [(args, kwargs) for args, kwargs in cluster["calls"]
                        if any(verb in args for verb in ("exec", "delete"))
-                       or "pod" in args and "get" in args or kwargs.get("input") and '"isolation' in kwargs["input"]]
+                       or "pod" in args and "get" in args or "create" in args and installer.PROBE in kwargs.get("input", "")]
+        self.assertEqual(sum("create" in args for args, _ in probe_calls), 3)
         self.assertTrue(probe_calls)
         for args, kwargs in probe_calls:
             with self.subTest(args=args[:4]):
@@ -341,7 +391,8 @@ class ManualInstallTests(TestCase):
             {"matchExpressions": [{"key": "pool", "operator": "In", "values": ["review"]}]}]}}
         for doc in objects:
             if (doc["kind"], doc["metadata"]["name"]) == ("Deployment", "pr-agent-reviewer"):
-                doc["spec"]["template"]["spec"]["affinity"] = {"podAntiAffinity": anti, "nodeAffinity": nodes}
+                doc["spec"]["template"]["spec"]["affinity"] = {"podAntiAffinity": anti, "nodeAffinity": nodes,
+                                                               "podAffinity": anti}
                 reviewer = doc
         first, second = installer.probe_pod(reviewer, 60), installer.probe_pod(reviewer, 60)
         self.assertEqual(first["spec"]["affinity"], {"nodeAffinity": nodes})

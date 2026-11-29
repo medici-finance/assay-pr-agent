@@ -143,7 +143,9 @@ def probe_pod(runtime, timeout, labels=None, run=None):
         pod_spec["affinity"] = {"nodeAffinity": copy.deepcopy(spec["affinity"]["nodeAffinity"])}
     # The probe carries the runtime's labels, so a one-per-node anti-affinity rule would keep it
     # off the running runtime's node, and possibly off every node.
+    # Required co-location with another pod could also never be met while workloads are at zero.
     pod_spec.get("affinity", {}).pop("podAntiAffinity", None)
+    pod_spec.get("affinity", {}).pop("podAffinity", None)
     lifetime = math.ceil(timeout) + 30
     probe = {"name": "probe", "image": container["image"],
              "command": [PYTHON, "-c", f"import time; time.sleep({lifetime})"],
@@ -186,6 +188,16 @@ class DeadlineReached(Inconclusive):
     pass
 
 
+class Stalled(Inconclusive):
+    """A kubectl call that timed out. It says less than an earlier observation, so it never replaces one."""
+
+
+def observe(reason, err, initial):
+    if isinstance(err, DeadlineReached) or isinstance(err, Stalled) and reason != initial:
+        return reason
+    return str(err)
+
+
 def bounded(deadline, *args, **kwargs):
     """Run kubectl with a timeout no later than the deadline. Time-outs and errors are inconclusive."""
     remaining = min(deadline - time.monotonic(), CALL_TIMEOUT)
@@ -196,33 +208,30 @@ def bounded(deadline, *args, **kwargs):
     try:
         result = kubectl(*args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=remaining, **kwargs)
     except subprocess.TimeoutExpired:
-        raise Inconclusive(f"kubectl {args[0] if args[0] == 'exec' else args[1]} timed out") from None
+        raise Stalled(f"kubectl {args[0] if args[0] == 'exec' else args[1]} timed out") from None
     if result.returncode:
         raise Inconclusive(result.stderr.strip().splitlines()[-1] if result.stderr.strip() else "kubectl failed")
     return result.stdout
 
 
 def wait_running(name, namespace, deadline):
-    reason = "not yet read"
+    initial = reason = "not yet read"
     while True:
         try:
             status = json.loads(bounded(deadline, "get", "pod", name, "-n", namespace, "-o", "json"))["status"]
         except Inconclusive as err:
-            if not isinstance(err, DeadlineReached):
-                reason = str(err)
-            if time.monotonic() >= deadline:
-                raise Inconclusive(f"pod {name}: {reason}") from None
-            time.sleep(2)
-            continue
-        phase = status.get("phase", "Pending")
-        if phase == "Running":
-            return
-        if phase in ("Succeeded", "Failed"):
-            raise Inconclusive(f"pod {name} stopped: {status.get('reason') or phase}")
-        if time.monotonic() >= deadline:
+            reason = observe(reason, err, initial)
+        else:
+            phase = status.get("phase", "Pending")
+            if phase == "Running":
+                return
+            if phase in ("Succeeded", "Failed"):
+                raise Inconclusive(f"pod {name} stopped: {status.get('reason') or phase}")
             waiting = [c.get("state", {}).get("waiting", {}).get("reason")
                        for c in status.get("containerStatuses", [])]
-            raise Inconclusive(f"pod {name} is still {', '.join(filter(None, waiting)) or phase}")
+            reason = "is still " + (", ".join(filter(None, waiting)) or phase)
+        if time.monotonic() >= deadline:
+            raise Inconclusive(f"pod {name} {reason}" if reason.startswith("is still") else f"pod {name}: {reason}")
         time.sleep(2)
 
 
@@ -271,15 +280,14 @@ def probe(runtimes, timeout=PROBE_TIMEOUT):
         except Inconclusive as err:
             fail(str(err))
         for pod, runtime in zip(pods, runtimes):
-            reason = "no check completed"
+            initial = reason = "no check completed"
             while True:
                 try:
                     isolated(pod["metadata"]["name"], control["metadata"]["name"], namespace, deadline)
                     break
                 except Inconclusive as err:
                     # Report the last real observation, not the deadline that ended the retries.
-                    if not isinstance(err, DeadlineReached):
-                        reason = str(err)
+                    reason = observe(reason, err, initial)
                     if time.monotonic() >= deadline:
                         fail(f"{runtime['metadata']['name']}: no proof after {timeout:g}s ({reason})")
                     time.sleep(2)
@@ -298,7 +306,8 @@ def probe(runtimes, timeout=PROBE_TIMEOUT):
 def fail(state):
     raise RuntimeError(
         "Isolation probe could not prove that NetworkPolicy is enforced: " + state
-        + ". New workloads remain at zero replicas and existing workloads were not updated."
+        + ". New workloads remain at zero replicas and existing workloads were not updated,"
+        " apart from scale-downs to zero."
         " Check that the CNI enforces NetworkPolicy, that the runtime egress except lists cover the"
         " cluster's Service range and the API server's endpoint addresses, and that the probe pod's"
         " image can run, then run the installer again.")
@@ -359,6 +368,14 @@ def reconcile(stream, timeout=PROBE_TIMEOUT):
     for doc in workloads:
         if (group(doc), doc["kind"]) in SCALABLE:
             create_absent(at_zero(doc), "--save-config")
+    # Scaling a workload down, or pausing its KEDA scaler at zero, starts no pod, so it is applied
+    # before the probe. A failed probe then still stops a worker the overlay is taking offline.
+    quiesce = [doc for doc in workloads
+               if (group(doc), doc["kind"]) in SCALABLE and doc.get("spec", {}).get("replicas", 1) == 0
+               or group(doc) == "keda.sh" and doc["metadata"].get("annotations", {}).get(
+                   "autoscaling.keda.sh/paused-replicas") == "0"]
+    if quiesce:
+        apply({"apiVersion": "v1", "kind": "List", "items": quiesce})
     probe(runtimes, timeout)
     apply({"apiVersion": "v1", "kind": "List", "items": workloads})
 

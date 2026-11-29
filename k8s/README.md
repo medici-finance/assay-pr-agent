@@ -186,8 +186,11 @@ does not start workloads until it has seen the policies take effect:
    KEDA scaler targets it. Both must be in the same namespace. Each
    probe pod has its runtime's labels, ServiceAccount, image, node placement,
    DNS settings, runtime class and security settings, so that runtime's
-   policies select it. The runtime's pod anti-affinity is left out, so the
-   probe can share a node with a running replica. Each runtime must be a
+   policies select it. The runtime's pod affinity and anti-affinity rules
+   are left out, so the probe can share a node with a running replica and
+   does not wait for a pod that is still at zero replicas. Pull secrets must
+   be listed in the pod template's `imagePullSecrets`: the control pod uses
+   the namespace's default ServiceAccount. Each runtime must be a
    Deployment or an Argo `Rollout`, whose controllers never adopt a pod
    without their template hash.
 3. It also starts a control pod with the reviewer's image, node affinity
@@ -222,7 +225,8 @@ calls by 30 seconds each.
 If the probe fails, or it gives no result within `--probe-timeout` seconds
 (300 by default, including the image pull), the helper exits non-zero.
 New workloads stay at zero replicas and existing workloads keep their
-current spec. The message names the runtime and quotes the last real
+current spec, except that workloads the overlay sets to zero replicas, and
+KEDA scalers it pauses at zero, are applied before the probe. The message names the runtime and quotes the last real
 observation. If the control pod could not reach the API server, check that
 no cluster-wide policy blocks it. A reachable API server usually means the CNI does not enforce
 NetworkPolicy, or that the cluster's Service range or the API server's
@@ -285,9 +289,11 @@ installer can restart the worker from a replica count the overlay still
 declares. If a KEDA `ScaledObject` targets the shepherd, also pause it in the
 same change with the annotation `autoscaling.keda.sh/paused-replicas: "0"`,
 because KEDA would otherwise scale the worker up again when its trigger is
-active. Remove the annotation in the second reconciliation. Wait for any in-flight operation to settle and for the reviewer
-rollout to finish. Only then restore the shepherd's replica count in a second
-reconciliation. Check the applied templates and rollout with:
+active. Wait for any in-flight operation to settle and for the reviewer
+rollout to finish. Only then, in a second reconciliation, restore the
+shepherd's replica count and remove the pause annotation. The manual
+installer applies the scale-down and the pause before its isolation probe,
+so they take effect even if the probe fails. Check the applied templates and rollout with:
 
 ```sh
 kubectl -n pr-agent-isolated rollout status deployment/pr-agent-reviewer
