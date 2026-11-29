@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import sqlite3
@@ -428,6 +429,28 @@ class OutcomeTests(unittest.TestCase):
         with patch.object(cli, "publish", side_effect=publish), self.assertRaises(SystemExit):
             self.review("a" * 40, ["suspect()"], [finding("app.py", 1)], "--post")
         self.assertNotIn("outcomes", seen[0])
+
+    def test_a_stalled_lock_holder_does_not_delay_publication_indefinitely(self):
+        import fcntl
+        import threading
+
+        locks = self.tmp / "outcome-locks"
+        locks.mkdir(mode=0o700)
+        held = os.open(locks / hashlib.sha256(CHANGE_URL.encode()).hexdigest(), os.O_CREAT | os.O_WRONLY, 0o600)
+        self.addCleanup(os.close, held)
+        fcntl.flock(held, fcntl.LOCK_EX)
+        result = []
+        with patch.object(outcomes, "LOCK_WAIT_SECONDS", 0.2):
+            worker = threading.Thread(daemon=True, target=lambda: result.append(
+                self.review("a" * 40, ["suspect()"], [finding("app.py", 1)], "--post")))
+            worker.start()
+            worker.join(10)
+        self.assertFalse(worker.is_alive(), "publication waited on the held ledger lock")
+        report, body = result[0]
+        self.assertEqual(report["publication"], "posted-or-already-present")
+        self.assertIn("Possible Bug", body)
+        self.assertNotIn("outcomes", report)
+        self.assertFalse((self.tmp / outcomes.NAME).exists())
 
     def test_missing_or_unwritable_state_does_not_prevent_publication(self):
         with patch.dict(os.environ, {"REVIEW_STATE_DIR": str(self.tmp / "missing")}):

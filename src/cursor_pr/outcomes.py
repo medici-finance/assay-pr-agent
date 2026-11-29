@@ -7,8 +7,11 @@ import fcntl
 import os
 import sqlite3
 import stat
+import time
 
 NAME = "outcomes.sqlite3"
+# A stalled holder of a change's lock must not hold up another publication for it.
+LOCK_WAIT_SECONDS = 10
 
 
 def scope(address):
@@ -223,7 +226,15 @@ def publication_lock(state, address):
     try:
         if not stat.S_ISREG(os.fstat(lock).st_mode):
             raise OSError("The finding ledger lock must be a regular file")
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        deadline = time.monotonic() + LOCK_WAIT_SECONDS
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("The finding ledger is busy for this change") from None
+                time.sleep(0.05)
         yield
     finally:
         os.close(lock)
