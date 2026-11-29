@@ -60,11 +60,13 @@ class OutcomeTests(unittest.TestCase):
         self.assertEqual(first, {"fixed": 0, "unaddressed": 0, "gone": 0, "repeated": 0, "open": 1, "accept_rate": None})
 
     def test_a_later_review_resolves_each_earlier_finding(self):
-        self.record("a" * 40, [finding("a.py", 2), finding("a.py", 1, "Other"), finding("b.py", 1, "Elsewhere"),
+        self.record("a" * 40, [finding("a.py", 3), finding("a.py", 1, "Other"), finding("b.py", 1, "Elsewhere"),
                                finding("c.py", 1, "Skipped")],
-                    anchors({"a.py": ["x = 1", "y = 2"], "b.py": ["z = 3"], "c.py": ["q = 4"]}))
+                    anchors({"a.py": ["x = 1", "between()", "y = 2"], "b.py": ["z = 3"], "c.py": ["q = 4"]}))
         # "Other" is raised again; "Possible Bug" is not and its line changed; b.py is unchanged; c.py is out of scope.
-        later = self.record("b" * 40, [finding("a.py", 1, "Other")], anchors({"a.py": ["x = 1", "y = (2)"], "b.py": ["z = 3"]}))
+        later = self.record("b" * 40, [finding("a.py", 1, "Other")], anchors({
+            "a.py": ["x = 1", "between()", "y = (2)"], "b.py": ["z = 3"],
+        }))
         self.assertEqual(later, {"fixed": 1, "unaddressed": 1, "gone": 0, "repeated": 1, "open": 2, "accept_rate": 50})
 
     def test_the_same_head_and_another_change_resolve_nothing(self):
@@ -153,12 +155,12 @@ class OutcomeTests(unittest.TestCase):
             "a.py": ["before_first()", "corrected()", "after_first()", "before_second()", "suspect()", "after_second()"]}))
         self.assertEqual((later["fixed"], later["unaddressed"]), (1, 0))
 
-    def test_reworded_repeat_is_counted_once_and_shown_in_comment(self):
+    def test_different_messages_at_the_same_place_remain_distinct(self):
         self.review("a" * 40, ["starter()", "suspect()"], [finding("app.py", 2)], "--post")
         later, body = self.review("b" * 40, ["starter()", "suspect()", "extra()"],
                                   [finding("app.py", 2, "Reworded finding")], "--post")
-        self.assertEqual((later["outcomes"]["repeated"], later["outcomes"]["unaddressed"]), (1, 0))
-        self.assertIn("accept rate not available", body)
+        self.assertEqual((later["outcomes"]["repeated"], later["outcomes"]["unaddressed"]), (0, 1))
+        self.assertIn("accept rate 0%", body)
 
     def test_interior_whitespace_is_part_of_the_cited_code(self):
         self.record("a" * 40, [finding("a.py", 2)], anchors({"a.py": ["before()", 'x = "a  b"']}))
@@ -190,6 +192,41 @@ class OutcomeTests(unittest.TestCase):
         self.assertEqual(self.record("c" * 40, [], fixed)["fixed"], 1)
         retry = outcomes.commit(self.tmp, json.loads(json.dumps(plan)))
         self.assertEqual((retry["fixed"], retry["unaddressed"]), (1, 0))
+
+    def test_same_head_repeat_takes_precedence_over_an_unchanged_preview(self):
+        shown = anchors({"a.py": ["before()", "suspect()"]})
+        issue = finding("a.py", 2)
+        self.record("a" * 40, [issue], shown)
+        _, unchanged = outcomes.prepare(self.tmp, CHANGE_URL, "b" * 40, [], shown)
+        _, repeated = outcomes.prepare(self.tmp, CHANGE_URL, "b" * 40, [issue], shown)
+        outcomes.commit(self.tmp, unchanged)
+        latest = outcomes.commit(self.tmp, repeated)
+        self.assertEqual((latest["repeated"], latest["unaddressed"], latest["open"]), (1, 0, 1))
+
+    def test_identical_new_code_elsewhere_does_not_hide_a_fix(self):
+        self.record("a" * 40, [finding("a.py", 2)], {"a.py": {1: "before()", 2: "suspect()"}})
+        later = self.record("b" * 40, [], {"a.py": {1: "before()", 2: "fixed()", 30: "suspect()"}})
+        self.assertEqual((later["fixed"], later["unaddressed"]), (1, 0))
+
+    def test_nonunique_original_neighbor_does_not_prove_a_fix(self):
+        self.record("a" * 40, [finding("a.py", 2)], {"a.py": {
+            1: "shared()", 2: "suspect()", 21: "shared()", 22: "different()",
+        }})
+        later = self.record("b" * 40, [], {"a.py": {21: "shared()", 22: "different()"}})
+        self.assertEqual((later["fixed"], later["gone"]), (0, 1))
+
+    def test_legacy_single_line_can_remain_unchanged(self):
+        shown = anchors({"a.py": ["suspect()"]})
+        self.record("a" * 40, [finding("a.py", 1)], shown)
+        with sqlite3.connect(self.tmp / outcomes.NAME) as db:
+            db.execute("UPDATE findings SET cited=?", (json.dumps(["suspect()"]),))
+        later = self.record("b" * 40, [], shown)
+        self.assertEqual((later["unaddressed"], later["gone"]), (1, 0))
+
+    def test_empty_citation_leaves_pending_count_if_file_is_reverted(self):
+        self.record("a" * 40, [finding("a.py", 1)], {"a.py": {1: "\n"}})
+        later = self.record("b" * 40, [], {}, changed_paths=set())
+        self.assertEqual((later["gone"], later["open"]), (1, 0))
 
     def test_prepared_publication_commits_outcomes_on_retry(self):
         head = "a" * 40

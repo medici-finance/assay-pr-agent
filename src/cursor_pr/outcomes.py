@@ -54,7 +54,10 @@ def cited(finding, anchors):
     if through == before or not contiguous(numbers, finding["line"], finding["end_line"]):
         return {"lines": [], "context": ("", ""), "duplicates": False, "exact": True}
     quoted = [text for _, text in shown[before:through]]
-    return {"lines": quoted, "context": context(shown, before, through, numbers),
+    neighbors = context(shown, before, through, numbers)
+    texts = [text for _, text in shown]
+    return {"lines": quoted, "context": neighbors,
+            "fix_context": [text if text and texts.count(text) == 1 else "" for text in neighbors],
             "duplicates": sum(1 for _ in occurrences(shown, quoted, numbers)) > 1, "exact": True}
 
 
@@ -69,7 +72,7 @@ def replaced_in_diff(prior, anchors):
         return False
     shown = shown_lines(anchors)
     texts = [text for _, text in shown]
-    for side, neighbor in enumerate(prior["context"]):
+    for side, neighbor in enumerate(prior.get("fix_context", ())):
         if not neighbor or texts.count(neighbor) != 1:
             continue
         index = texts.index(neighbor)
@@ -94,35 +97,35 @@ def recorded_context(prior):
                  in zip(prior["context"], prior.get("adjacent", (False, False)), strict=True))
 
 
-def still_shown(prior, anchors):
+def still_shown(prior, anchors, start):
     """Whether this diff still shows the cited lines, at the cited place when they occur more than once."""
     if isinstance(prior, list):
-        return False  # The oldest rows did not record source order or context.
+        return len(prior) == 1 and " ".join(anchors.get(start, "").split()) == prior[0]
     shown = shown_lines(anchors, exact=prior.get("exact", False))
     quoted = prior["lines"]
     matches = list(occurrences(shown, quoted, anchors))
-    if not prior["duplicates"] and len(matches) <= 1:
-        return bool(matches)
     old = recorded_context(prior)
+    if not any(old):
+        return not prior["duplicates"] and len(matches) == 1 and shown[matches[0]][0] == start
     return any(same_context(old, context(shown, index, index + len(quoted), anchors)) for index in matches)
 
 
 def repeated_at(path, start, old, prior, evidence):
-    for match_digest in (True, False):
-        for index, (finding, key, current) in enumerate(evidence):
-            if finding["path"] != path or (key == old) != match_digest:
-                continue
-            if isinstance(prior, list):
-                if match_digest and finding["line"] == start and prior == [" ".join(line.split()) for line in current["lines"]]:
-                    return index
-                continue
-            exact = prior.get("exact", False)
-            lines = current["lines"] if exact else [line.lstrip() for line in current["lines"]]
-            neighbors = current["context"] if exact else [line.lstrip() for line in current["context"]]
-            context_matches = same_context(recorded_context(prior), neighbors)
-            if prior["lines"] == lines and (context_matches or (
-                    not prior["duplicates"] and not current["duplicates"] and finding["line"] == start)):
+    for index, (finding, key, current) in enumerate(evidence):
+        if finding["path"] != path or key != old:
+            continue
+        if isinstance(prior, list):
+            if finding["line"] == start and prior == [" ".join(line.split()) for line in current["lines"]]:
                 return index
+            continue
+        exact = prior.get("exact", False)
+        lines = current["lines"] if exact else [line.lstrip() for line in current["lines"]]
+        neighbors = current["context"] if exact else [line.lstrip() for line in current["context"]]
+        old_context = recorded_context(prior)
+        same_place = (same_context(old_context, neighbors) if any(old_context)
+                      else not prior["duplicates"] and not current["duplicates"] and finding["line"] == start)
+        if prior["lines"] == lines and same_place:
+            return index
     return None
 
 
@@ -163,16 +166,14 @@ def prepare(state, address, head, findings, anchors, changed_paths=None):
             if not reverted and not anchors.get(path):
                 continue
             prior = json.loads(raw)
-            if not (prior if isinstance(prior, list) else prior["lines"]):
-                continue
-            repeated = repeated_at(path, start, old, prior, unmatched)
-            if repeated is not None:
+            cited_lines = prior if isinstance(prior, list) else prior["lines"]
+            repeated = repeated_at(path, start, old, prior, unmatched) if cited_lines else None
+            if reverted or not cited_lines:
+                status = "gone"
+            elif repeated is not None:
                 unmatched.pop(repeated)
                 status = "repeated"
-            elif reverted:
-                # The change no longer touches the file: reverted or rebased away, not fixed.
-                status = "gone"
-            elif still_shown(prior, anchors[path]):
+            elif still_shown(prior, anchors[path], start):
                 status = "unaddressed"
             elif not isinstance(prior, list) and replaced_in_diff(prior, anchors[path]):
                 status = "fixed"
@@ -192,8 +193,9 @@ def apply(db, plan):
     for status, previous, path, start, old, status_before, later_before in updates:
         db.execute("""UPDATE findings SET status=?, later_head=?
                       WHERE project=? AND number=? AND head=? AND path=? AND start=? AND digest=?
-                      AND status=? AND later_head IS ?""",
-                   (status, head, project, number, previous, path, start, old, status_before, later_before))
+                      AND ((status=? AND later_head IS ?)
+                           OR (status='unaddressed' AND later_head=? AND ?='repeated'))""",
+                   (status, head, project, number, previous, path, start, old, status_before, later_before, head, status))
     for row in rows:
         db.execute("INSERT OR IGNORE INTO findings VALUES (?,?,?,?,?,?,?,?,?,?)",
                    (project, number, head, *row, "open", None))
