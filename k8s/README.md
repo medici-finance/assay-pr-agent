@@ -226,7 +226,10 @@ If the probe fails, or it gives no result within `--probe-timeout` seconds
 (300 by default, including the image pull), the helper exits non-zero.
 New workloads stay at zero replicas and existing workloads keep their
 current spec, except that workloads the overlay sets to zero replicas, and
-KEDA scalers it pauses at zero, are applied before the probe. The message names the runtime and quotes the last real
+KEDA scalers it pauses at zero, are applied before the probe. A workload that
+a KEDA scaler targets is never applied before the probe, even at zero
+replicas; only the scaler's pause is, and KEDA then scales the workload down.
+HorizontalPodAutoscalers are applied only after the probe. The message names the runtime and quotes the last real
 observation. If the control pod could not reach the API server, check that
 no cluster-wide policy blocks it. A reachable API server usually means the CNI does not enforce
 NetworkPolicy, or that the cluster's Service range or the API server's
@@ -239,7 +242,11 @@ egress rules. A failed
 DNS lookup usually means the DNS rule does not match your resolver. Correct
 the cause and run the helper again. It runs the probe on every reconciliation,
 on one node per runtime, so it shows that policies are enforced for those
-pods; it cannot show it for every node. The setup Deployment is not probed
+pods; it cannot show it for every node. The control pod checks the route to
+the API server only from its own node. If a runtime's probe pod lands on a
+node with broken routing to the API server but working DNS, a CNI that does
+not enforce policy there could still pass. Settle this with a canary run on
+your CNI before relying on the probe. The setup Deployment is not probed
 separately, because its site policy is meant to allow the API server.
 
 Only the built-in workload kinds and the custom resources the helper knows
@@ -292,8 +299,9 @@ because KEDA would otherwise scale the worker up again when its trigger is
 active. Wait for any in-flight operation to settle and for the reviewer
 rollout to finish. Only then, in a second reconciliation, restore the
 shepherd's replica count and remove the pause annotation. The manual
-installer applies the scale-down and the pause before its isolation probe,
-so they take effect even if the probe fails. Check the applied templates and rollout with:
+installer applies the pause before its isolation probe, so KEDA scales the
+worker down even if the probe fails. The shepherd's new template waits for the
+probe. Check the applied templates and rollout with:
 
 ```sh
 kubectl -n pr-agent-isolated rollout status deployment/pr-agent-reviewer

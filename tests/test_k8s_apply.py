@@ -98,7 +98,7 @@ class ManualInstallTests(TestCase):
                 kinds = {item["kind"] for item in doc["items"]}
                 if kinds == {"NetworkPolicy"}:
                     events.append("policies")
-                elif "Deployment" in kinds and kinds <= {"Deployment", "ScaledObject"}:
+                elif "Deployment" in kinds and kinds <= {"Deployment", "ScaledObject", "HorizontalPodAutoscaler"}:
                     events.append(("workloads", {item["metadata"]["name"]: item["spec"]["replicas"]
                                                  for item in doc["items"] if item["kind"] == "Deployment"}))
                 else:
@@ -230,9 +230,42 @@ class ManualInstallTests(TestCase):
         cluster["reach"]["pr-agent-reviewer"] = True
         with self.assertRaises(RuntimeError):
             self.install(cluster, objects + [scaler], clock=count(0, 1).__next__, timeout=20)
-        self.assertEqual(cluster["objects"]["Deployment", "pr-agent-shepherd"]["spec"]["replicas"], 0)
+        # Only the pause goes out before the probe; KEDA then scales the shepherd to zero itself.
         self.assertEqual(cluster["objects"]["ScaledObject", "shepherd"], scaler)
         self.assertEqual(cluster["objects"]["Deployment", "pr-agent-reviewer"]["spec"]["replicas"], 1)
+
+    def test_a_paused_scaler_target_waits_for_the_probe(self):
+        objects = self.with_shepherd(self.rendered_objects())
+        scaler = {"apiVersion": "keda.sh/v1alpha1", "kind": "ScaledObject",
+                  "metadata": {"name": "shepherd", "namespace": "pr-agent-isolated"},
+                  "spec": {"scaleTargetRef": {"name": "pr-agent-shepherd"}}}
+        cluster = self.cluster()
+        self.install(cluster, objects + [scaler])
+        # One reconciliation pauses the scaler and changes the shepherd template; the probe fails.
+        objects = self.with_shepherd(objects, replicas=0)
+        for doc in objects:
+            if (doc["kind"], doc["metadata"]["name"]) == ("Deployment", "pr-agent-shepherd"):
+                doc["spec"]["template"]["metadata"]["annotations"] = {"site/revision": "2"}
+        scaler["metadata"]["annotations"] = {"autoscaling.keda.sh/paused-replicas": "0"}
+        cluster["reach"]["pr-agent-reviewer"] = True
+        with self.assertRaises(RuntimeError):
+            self.install(cluster, objects + [scaler], clock=count(0, 1).__next__, timeout=20)
+        shepherd = cluster["objects"]["Deployment", "pr-agent-shepherd"]
+        self.assertNotIn("annotations", shepherd["spec"]["template"]["metadata"])
+        self.assertEqual(cluster["objects"]["ScaledObject", "shepherd"], scaler)
+
+    def test_horizontal_pod_autoscalers_wait_for_the_probe(self):
+        hpa = {"apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler",
+               "metadata": {"name": "pr-agent-reviewer", "namespace": "pr-agent-isolated"},
+               "spec": {"scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment",
+                                           "name": "pr-agent-reviewer"}, "minReplicas": 1, "maxReplicas": 3}}
+        cluster = self.cluster(reach={"pr-agent-reviewer": True})
+        with self.assertRaises(RuntimeError):
+            self.install(cluster, self.rendered_objects() + [hpa], clock=count(0, 1).__next__, timeout=20)
+        self.assertNotIn(("HorizontalPodAutoscaler", "pr-agent-reviewer"), cluster["objects"])
+        cluster = self.cluster()
+        self.install(cluster, self.rendered_objects() + [hpa])
+        self.assertIn(("HorizontalPodAutoscaler", "pr-agent-reviewer"), cluster["objects"])
 
     def test_a_workload_with_a_live_scaler_waits_for_the_probe(self):
         # A scaler named after its target, as KEDA users often do, is not mistaken for the runtime.
