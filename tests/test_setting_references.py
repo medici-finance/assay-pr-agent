@@ -201,6 +201,7 @@ class SettingReferenceTests(unittest.TestCase):
         self.assertEqual(3, report["groups"][0]["reference_count"])
 
     def test_moved_file_does_not_hide_a_competing_rename(self):
+        self.write("settings.py", 'import os\nos.environ.setdefault("OLD_SETTING", "off")\n')
         self.write("other.py", 'import os\nos.environ.setdefault("OLD_SETTING", "worker")\n')
         self.base = self.commit("base before independent rename")
         self.write("settings.py", 'import os\nos.environ.setdefault("NEW_SETTING", "off")\n')
