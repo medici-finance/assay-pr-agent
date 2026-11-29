@@ -1,0 +1,117 @@
+"""Queue authorized GitHub check reruns from signed App deliveries."""
+import argparse
+from contextlib import closing
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import sys
+
+from .config import load_config
+from .credentials import APP_ID, INSTALL_ID
+from .forge_status import NAME as CHECK_NAME
+from .setup import apply_saved_setup, state_dir
+from .source import valid_sha
+
+MAX_DELIVERY_BYTES = 2 * 1024 * 1024
+
+
+def positive(value):
+    return type(value) is int and 0 < value < 2**63
+
+
+def authenticate(body, signature, secret):
+    if not secret or len(body) > MAX_DELIVERY_BYTES:
+        raise ValueError("GitHub delivery is missing authentication or exceeds the supported size")
+    expected = "sha256=" + hmac.new(secret, body, hashlib.sha256).hexdigest()
+    if not isinstance(signature, str) or not signature.isascii() or not hmac.compare_digest(signature, expected):
+        raise ValueError("GitHub delivery signature did not match")
+    return json.loads(body)
+
+
+def request(payload, projects, app, installation):
+    """Bind the signed event to this one configured check, repository, and immutable source."""
+    if (not isinstance(payload, dict) or payload.get("action") != "rerequested"
+            or not positive(app) or not positive(installation)):
+        raise ValueError("GitHub check rerun does not match this installation")
+    try:
+        repository = payload["repository"]["full_name"]
+        project = projects["github/github.com/" + repository]
+        run = payload["check_run"]
+        sender = payload["sender"]
+        actor, login = sender["id"], sender.get("login")
+        check = run["id"]
+        head = run["head_sha"]
+        details = run["details_url"]
+        configured_app, configured_installation = run["app"]["id"], payload["installation"]["id"]
+    except (KeyError, TypeError):
+        raise ValueError("GitHub check rerun does not identify a configured review") from None
+    if (project.provider != "github" or project.slug != repository
+            or not positive(configured_app) or configured_app != app
+            or not positive(configured_installation) or configured_installation != installation
+            or run.get("name") != CHECK_NAME or not positive(check) or not valid_sha(head)
+            or not positive(actor) or actor not in project.requesters
+            or sender.get("type") != "User" or not isinstance(login, str) or login.casefold() in ("", "ghost")):
+        raise ValueError("GitHub check rerun is outside the configured requester or check scope")
+    prefix = project.url + "/pull/"
+    number = details.removeprefix(prefix) if isinstance(details, str) and details.startswith(prefix) else ""
+    if not re.fullmatch(r"[1-9][0-9]{0,18}", number) or not positive(int(number)):
+        raise ValueError("GitHub check rerun lacks an exact configured pull request address")
+    return project.key, int(number), check, actor, head, app, installation
+
+
+def enqueue(state, item):
+    """One signed rerun per check, using the poller's own head-bound request row."""
+    project, number, check, actor, head, app, installation = item
+    queue = (state / "requests.sqlite3").resolve().as_uri() + "?mode=rw"
+    with closing(sqlite3.connect(queue, uri=True)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("""CREATE TABLE IF NOT EXISTS native_reruns (
+            project TEXT NOT NULL, number INTEGER NOT NULL, comment INTEGER NOT NULL, actor INTEGER NOT NULL,
+            app INTEGER NOT NULL, installation INTEGER NOT NULL, PRIMARY KEY(project, number, comment))""")
+        comment = -check  # An internal identity. Forge comment IDs are always positive.
+        inserted = db.execute("""INSERT OR IGNORE INTO requests (project, number, comment, status, head)
+            VALUES (?,?,?,'queued',?)""", (project, number, comment, head))
+        if inserted.rowcount:
+            db.execute("INSERT INTO native_reruns VALUES (?,?,?,?,?,?)", (project, number, comment, actor, app, installation))
+            return True
+    return False
+
+
+def still_authorized(database, project, job):
+    if project.provider != "github":
+        return False
+    with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        row = db.execute("SELECT actor,app,installation FROM native_reruns WHERE project=? AND number=? AND comment=?",
+                         job).fetchone()
+    return (row is not None and row[0] in project.requesters and str(row[1]) == os.getenv(APP_ID)
+            and str(row[2]) == os.getenv(INSTALL_ID))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--signature", required=True, help="GitHub's X-Hub-Signature-256 header")
+    parser.add_argument("--event", required=True, choices=("check_run",), help="GitHub's X-GitHub-Event header")
+    parser.add_argument("--secret-file", required=True, type=Path, help="File with this App's webhook secret")
+    parser.add_argument("--state-dir", type=Path, default=state_dir())
+    args = parser.parse_args(argv)
+    try:
+        with args.secret_file.open("rb") as secret_file:
+            secret = secret_file.read(4097).rstrip(b"\r\n")
+        if len(secret) > 4096:
+            raise ValueError("GitHub webhook secret is too large")
+        payload = authenticate(sys.stdin.buffer.read(MAX_DELIVERY_BYTES + 1), args.signature, secret)
+        apply_saved_setup(args.state_dir, sync_only=True)
+        projects = load_config(args.state_dir)
+        item = request(payload, projects, int(os.environ[APP_ID]), int(os.environ[INSTALL_ID]))
+        print("queued" if enqueue(args.state_dir, item) else "already queued")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, sqlite3.Error):
+        parser.exit(2, "GitHub rerun could not be authenticated, associated with a review, or queued.\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

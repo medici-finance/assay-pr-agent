@@ -23,7 +23,7 @@ from .credentials import SETUP_INPUTS, forge_credentials
 from .discovery import poll_project, refresh_shepherd_commands
 from .manager import ConfigurationWatch
 from .login import auth_mode, ensure_session, login_directory
-from . import acknowledge, buildinfo, history, setup, providers
+from . import acknowledge, buildinfo, history, native_rerun, setup, providers
 
 log = logging.getLogger(__name__)
 
@@ -103,7 +103,7 @@ class Jobs:
                 # Requests a version without acknowledgements left waiting. With a record, they are
                 # marked and, when one fails, reported like any other.
                 db.execute("""INSERT INTO acknowledgements (project, number, comment)
-                    SELECT project, number, comment FROM requests WHERE status IN ('queued','started')""")
+                    SELECT project, number, comment FROM requests WHERE comment>0 AND status IN ('queued','started')""")
             # Only the process holding the instance lock opens the queue, and a review child holds
             # that lock until it exits and settles its own row before it does. So a row still started
             # belongs to a review that was cut off. It runs once more, held to the head in its row if
@@ -114,7 +114,7 @@ class Jobs:
                 db.execute("""UPDATE requests SET status=?, prepared=CASE WHEN ?='failed' THEN NULL ELSE prepared END
                     WHERE project=? AND number=? AND comment=?""", (settled[-1][1], settled[-1][1], *job))
             db.executemany("INSERT OR IGNORE INTO acknowledgements (project, number, comment) VALUES (?,?,?)",
-                           [job for job, status, _ in settled if status == "failed"])
+                           [job for job, status, _ in settled if status == "failed" and job[2] > 0])
         for job, _, reason in settled:
             log.warning("Review of %s #%d comment %d was interrupted by a restart; %s", *job, reason)
 
@@ -325,6 +325,8 @@ def run_review(project, number, state, tier="regular", comment=None, *, private_
         # The child keeps the request's row itself: the head it resolves, which a repeat of the
         # request is held to, and how it ended, for a poller that stops before it can read the report.
         argv.extend(["--queue", str(state / "requests.sqlite3"), "--request", project.key, str(number), str(comment)])
+        if comment < 0:
+            argv.append("--forge-status")
     env = dict(os.environ)
     if private_head is not None:
         env["REVIEW_FORGE_STATUS"] = "0"
@@ -577,18 +579,20 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
         key, number, comment = job
         status = "failed"
         if key in projects:
-            if ack is not None:
-                ack.starting(projects[key], number, comment)
+            project = projects[key]
+            if ack is not None and comment > 0:
+                ack.starting(project, number, comment)
             try:
-                tier = jobs.tier(job)
-                extra = () if tier == "regular" else (tier,)
-                status = (runner(projects[key], number, state, *extra) if runner
-                          else run_review(projects[key], number, state, tier, comment))
+                if comment > 0 or native_rerun.still_authorized(jobs.path, project, job):
+                    tier = jobs.tier(job)
+                    extra = () if tier == "regular" else (tier,)
+                    status = (runner(project, number, state, *extra) if runner
+                              else run_review(project, number, state, tier, comment))
             except Exception:
-                log.exception("Review failed for %s #%d comment %d", key, number, comment)
+                log.exception("Review failed for %s #%d request %d", key, number, comment)
         # The row, not the report, says how it ended: the child settles it before its report can fail.
         status = jobs.finish(job, status)
-        if ack is not None and key in projects:
+        if ack is not None and key in projects and comment > 0:
             ack.finished(projects[key], number, comment, status)
     if queue is not None:
         try:

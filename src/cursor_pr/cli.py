@@ -1171,7 +1171,7 @@ def run_request(args):
         report["explain_dropped"] = True
         if args.request:
             report["diagnostic_request"] = request_row(args)[2]
-    if args.request:
+    if args.request and request_row(args)[2] > 0:
         # Only a review asked for by comment can point at another comment command: a poller reads it.
         report["comment_request"] = True
     if args.request and args.post:

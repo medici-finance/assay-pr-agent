@@ -1,0 +1,91 @@
+from dataclasses import replace
+from datetime import datetime, timezone
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from cursor_pr import cli, native_rerun
+from cursor_pr.config import project_from
+from cursor_pr.poll import Jobs, cycle
+
+
+class NativeRerunTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.state = Path(temp.name)
+        self.project = project_from(dict(provider="github", url="https://github.com/acme/repo",
+                                         requester_ids=[42], checkout=temp.name))
+        self.projects = {self.project.key: self.project}
+        self.job = self.project.key, 3, -82
+        self.head = "a"*40
+        self.jobs = Jobs(self.state)
+
+    def payload(self):
+        return dict(action="rerequested", repository={"full_name": self.project.slug}, installation={"id": 17},
+                    sender={"id": 42, "type": "User", "login": "writer"},
+                    check_run=dict(id=82, name=native_rerun.CHECK_NAME, head_sha=self.head,
+                                   details_url=self.project.change_url(3), app={"id": 16}))
+
+    def request(self, payload=None):
+        return native_rerun.request(payload or self.payload(), self.projects, 16, 17)
+
+    def test_signed_delivery_queues_once_and_stale_head_cannot_reach_model(self):
+        payload = self.payload()
+        body = json.dumps(payload).encode()
+        secret = b"fixture webhook secret"
+        signature = "sha256=" + hmac.new(secret, body, hashlib.sha256).hexdigest()
+        with self.assertRaises(ValueError):
+            native_rerun.authenticate(body + b" ", signature, secret)
+        request = self.request(native_rerun.authenticate(body, signature, secret))
+        self.assertTrue(native_rerun.enqueue(self.state, request))
+        self.assertFalse(native_rerun.enqueue(self.state, request))
+        self.assertEqual(self.jobs.next(), self.job)
+        args = cli.parser().parse_args(["--change", "acme/repo#3", "--queue", str(self.jobs.path), "--request",
+                                        self.project.key, "3", "-82"])
+        args.own_row = True
+        with self.assertRaisesRegex(cli.ReviewError, "interrupted start"):
+            cli.claim_head(args, "b"*40)
+        self.assertIsNone(cli.claim_head(args, self.head))
+
+    def test_rejects_ghost_unlisted_sender_wrong_check_and_wrong_installation(self):
+        for fields in (dict(sender={"id": 42, "type": "User", "login": "ghost"}),
+                       dict(sender={"id": 17, "type": "User", "login": "outsider"}),
+                       dict(installation={"id": 18}),
+                       dict(check_run=dict(self.payload()["check_run"], details_url="https://github.com/other/repo/pull/3"))):
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                self.request(dict(self.payload(), **fields))
+
+    def test_dispatch_rechecks_sender_and_does_not_mark_a_forge_comment(self):
+        native_rerun.enqueue(self.state, self.request())
+        project = replace(self.project, requesters=frozenset({27}))
+        runner, ack = Mock(), Mock()
+        since = {project.key: datetime(2026, 1, 1, tzinfo=timezone.utc)}
+        with patch("cursor_pr.poll.poll_project"):
+            cycle({project.key: project}, self.state, self.jobs, since, runner, ack)
+        runner.assert_not_called()
+        ack.starting.assert_not_called()
+        ack.finished.assert_not_called()
+
+    def test_failed_check_rerun_dispatches_through_the_normal_head_bound_runner(self):
+        item = self.request(dict(self.payload(), check_run=dict(self.payload()["check_run"], conclusion="failure")))
+        self.assertTrue(native_rerun.enqueue(self.state, item))
+        ack = Mock()
+        since = {self.project.key: datetime(2026, 1, 1, tzinfo=timezone.utc)}
+        outcome = json.dumps(dict(state="reviewed", publication="posted-or-already-present")).encode()
+
+        with patch.dict(os.environ, {native_rerun.APP_ID: "16", native_rerun.INSTALL_ID: "17"}), \
+             patch("cursor_pr.poll.poll_project"), patch("cursor_pr.poll.supervised", return_value=outcome) as child:
+            self.assertTrue(native_rerun.still_authorized(self.jobs.path, self.project, self.job))
+            cycle(self.projects, self.state, self.jobs, since, ack=ack)
+        child.assert_called_once()
+        argv = child.call_args.args[0]
+        self.assertIn("--forge-status", argv)
+        self.assertIn("-82", argv)
+        ack.starting.assert_not_called()
+        ack.finished.assert_not_called()
