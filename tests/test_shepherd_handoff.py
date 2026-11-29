@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 import httpx
 
 from cursor_pr.checks import PYTHON_GRAMMAR
+from cursor_pr.poll import private_result
 from cursor_pr.shepherd_client import RemoteQueue, Unavailable
 from cursor_pr.shepherd_handoff import Rejected, Service, authenticate
 from cursor_pr.shepherd_forge import Handoff, Snapshot
@@ -75,10 +76,12 @@ class HandoffTests(unittest.TestCase):
         self.queue.reviewed(self.job, self.head, {"state": "reviewed", "head": self.head, "findings": list(findings)})
 
     def repair_verdict(self):
-        self.verdict([dict(path="app.py", line=1, end_line=1, title="python-syntax", message="expected ':'",
-                           provenance=dict(head=self.head, source="local-deterministic", preimage=self.base,
-                                           tool="python-syntax", state="complete", scanner_source="local",
-                                           grammar=PYTHON_GRAMMAR))])
+        # The poller's actual normalization writes this trusted record to the ledger.
+        raw = dict(head=self.head, state="reviewed", findings=[], checks=[
+            dict(tool="python-syntax", state="complete", source="local", preimage=self.base,
+                 grammar=PYTHON_GRAMMAR, findings=[dict(path="app.py", line=1, rule="python-syntax",
+                                                        message="expected ':'")])])
+        self.verdict(private_result(json.dumps(raw), self.head)["findings"])
 
     def reserve(self, head=None, tokens=2):
         return self.worker.reserve(self.job, tokens, head=head or self.head, token_limit=99999, attempt_limit=99999)
