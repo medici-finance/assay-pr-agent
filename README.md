@@ -475,14 +475,15 @@ Local reviews use the requested base. GitHub CI uses the event’s base SHA. Git
 When a forge review changes a root-level JSON Schema, the reviewer can flag an incompatible pair.
 One change removes a top-level property from `config.schema.json` or deletes the file. The other
 adds an exact relative `$ref` to that property in a separate root-level `*.schema.json` file with a
-simple ASCII filename. Supported references include `config.schema.json#/properties/region` and
-the equivalent `./config.schema.json#/properties/region` at the root or in a direct property schema.
+simple ASCII filename. Supported references point to `config.schema.json#/properties/region` at the
+root or in a direct property schema. The check normalizes relative dot segments and percent escapes
+for unreserved URI characters before comparing the references.
 The property must still exist on the consuming head. If both changes edit the schema containing
 the reference, the comparison discloses that it omitted the possible interaction.
 
-The check supports explicitly declared Draft 7, 2019-09 and 2020-12 schemas. Alternate base URIs,
-schema renames, Draft 7 local root indirection through other subschemas, and nested reference sites
-are outside its scope. The reviewer refetches both
+The check validates explicitly declared Draft 7, 2019-09 and 2020-12 documents against bundled
+meta-schemas within bounded document size and depth. Alternate base URIs, schema renames, local
+indirection through other subschemas, and nested reference sites are outside its scope. The reviewer refetches both
 diff inventories and checks up to six open changes from the same repository and target using the
 current target as their common preimage. Forks and existing commit stacks are excluded. Each
 forge request is time-limited, and the sibling API check has a 15-second deadline after the existing

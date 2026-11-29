@@ -5,9 +5,11 @@ from itertools import islice
 import json
 import os
 import re
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urljoin
 
 import httpx
+from jsonschema import Draft7Validator, Draft201909Validator, Draft202012Validator
+from jsonschema.exceptions import SchemaError
 
 from .gitlab_tls import client_options, local_url
 from .scanners import fence, withheld
@@ -18,14 +20,19 @@ SCHEMA_PATH = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}\.schema\.json")
 FRAGMENT = re.compile(r"(?:[A-Za-z0-9._!$&'()*+,;=:@~/?-]|%[0-9a-fA-F]{2})*")
 DRAFT7 = "http://json-schema.org/draft-07/schema#"
 DIALECTS = {
-    DRAFT7,
-    "https://json-schema.org/draft/2019-09/schema",
-    "https://json-schema.org/draft/2020-12/schema",
+    DRAFT7: Draft7Validator,
+    "https://json-schema.org/draft/2019-09/schema": Draft201909Validator,
+    "https://json-schema.org/draft/2020-12/schema": Draft202012Validator,
 }
+RESOURCE_ROOT = "https://schema.invalid/"
+URI_PATH = re.compile(r"(?:[A-Za-z0-9._!$&'()*+,;=:@~/-]|%[0-9a-fA-F]{2})+")
+URI_ESCAPE = re.compile(r"%[0-9a-fA-F]{2}")
+URI_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 MAX_SIBLINGS = 6
 MAX_FILES = 24
 MAX_REFS = 8
 MAX_RESPONSE = 256 * 1024
+MAX_SCHEMA_NODES = 1024
 MAX_NAME = 80
 DEADLINE = 15
 MISSING = object()
@@ -61,10 +68,21 @@ def schema(value):
     if (not isinstance(value, dict) or not isinstance(value.get("$schema"), str)
             or value["$schema"] not in DIALECTS or "$id" in value):
         raise Unavailable("unsupported JSON Schema")
-    fields = value.get("properties", {})
-    if (not isinstance(fields, dict) or any(not isinstance(node, (dict, bool)) for node in fields.values())
-            or ("$ref" in value and not isinstance(value["$ref"], str))):
-        raise Unavailable("unsupported JSON Schema representation")
+    pending = [(value, 1)]
+    nodes = 0
+    while pending:
+        item, depth = pending.pop()
+        nodes += 1
+        children = item.values() if isinstance(item, dict) else item if isinstance(item, list) else ()
+        if depth > 32 or nodes + len(pending) + len(children) > MAX_SCHEMA_NODES:
+            raise Capped("schema validation exceeded comparison limits")
+        pending.extend((child, depth + 1) for child in children)
+    try:
+        # Meta-schemas are bundled in jsonschema. Checking the document as a schema does not
+        # evaluate its instances or retrieve its references.
+        DIALECTS[value["$schema"]].check_schema(value)
+    except SchemaError as error:
+        raise Unavailable("invalid JSON Schema") from error
     return value
 
 
@@ -81,11 +99,25 @@ def segment(name):
     return name.replace("~", "~0").replace("/", "~1")
 
 
+def unreserved(match):
+    char = chr(int(match[0][1:], 16))
+    return char if re.fullmatch(r"[A-Za-z0-9._~-]", char) else match[0]
+
+
+def local_resource(path, location):
+    if not location:
+        return path
+    if (not URI_PATH.fullmatch(location) or location.startswith("/") or "//" in location
+            or URI_SCHEME.match(location)):
+        return None
+    return urljoin(RESOURCE_ROOT + path, URI_ESCAPE.sub(unreserved, location)).removeprefix(RESOURCE_ROOT)
+
+
 def refkey(path, ref, coverage):
     if not isinstance(ref, str):
         return None
     location, marker, fragment = ref.partition("#")
-    if not marker or not (location in (CONFIG, "./" + CONFIG) or (not location and path == CONFIG)):
+    if not marker or local_resource(path, location) != CONFIG:
         return None
     if not FRAGMENT.fullmatch(fragment):
         return None
@@ -99,9 +131,10 @@ def refkey(path, ref, coverage):
     if "/" in item or re.search(r"~(?![01])", item):
         return None
     name = item.replace("~1", "/").replace("~0", "~")
-    if len(name) > MAX_NAME:
+    if not usable_name(name):
         coverage["capped"] = True
-    return name if usable_name(name) else None
+        return None
+    return name
 
 
 def ignores_properties(document):
@@ -110,20 +143,28 @@ def ignores_properties(document):
 
 def references(path, document, coverage):
     root_ref = document.get("$ref")
-    root = refkey(path, root_ref, coverage)
-    result = {(root, "/$ref")} if root is not None else set()
-    if ignores_properties(document):
-        if root is None and root_ref.startswith("#"):
+    sites = [(root_ref, "/$ref")]
+    if not ignores_properties(document):
+        for name, node in properties(document).items():
+            if isinstance(node, dict) and "$ref" in node and "$id" not in node and "$schema" not in node:
+                if not usable_name(name):
+                    coverage["capped"] = True
+                    continue
+                sites.append((node["$ref"], "/properties/" + segment(name) + "/$ref"))
+    result = set()
+    for ref, pointer in sites:
+        if not isinstance(ref, str):
+            continue
+        if (key := refkey(path, ref, coverage)) is not None:
+            result.add((key, pointer))
+            continue
+        location, marker, fragment = ref.partition("#")
+        resource = local_resource(path, location)
+        if marker and (resource == path or
+                       (resource == CONFIG and unquote(fragment).startswith(("/definitions/", "/$defs/")))):
+            # We cannot tell whether a local indirect reference already reaches the exact key.
             coverage["indirection"] = True
             return None
-        return result
-    for name, node in properties(document).items():
-        if isinstance(node, dict) and "$id" not in node and "$schema" not in node:
-            if (key := refkey(path, node.get("$ref"), coverage)) is not None:
-                if len(name) > MAX_NAME:
-                    coverage["capped"] = True
-                if usable_name(name):
-                    result.add((key, "/properties/" + segment(name) + "/$ref"))
     return result
 
 
@@ -399,7 +440,9 @@ async def compare(forge, number, head, selected, result):
                         overlap += 1
                         continue
                     rows.append({"producer": left.number, "producer_head": left.head, "consumer": right.number,
-                                 "consumer_head": right.head, "key": key, "consumer_path": path,
+                                 "consumer_head": right.head, "key": key,
+                                 "producer_path": CONFIG, "producer_pointer": "/properties/" + segment(key),
+                                 "consumer_path": path,
                                  "consumer_pointer": pointer})
             if rows:
                 base = await forge.common_base(current.head, sibling.head)
@@ -461,9 +504,10 @@ def check(project, number, head, paths):
 
 
 def advisory(row, label):
-    producer = fence("/properties/" + segment(row["key"]))
+    producer = fence(row.get("producer_pointer", "/properties/" + segment(row["key"])))
     consumer = fence(row["consumer_pointer"])
-    return (f"- Change {label}{row['producer']} ({row['producer_head']}) removes {producer} from {fence(CONFIG)}. "
+    return (f"- Change {label}{row['producer']} ({row['producer_head']}) removes {producer} "
+            f"from {fence(row.get('producer_path', CONFIG))}. "
             f"Change {label}{row['consumer']} ({row['consumer_head']}) adds a reference at {consumer} "
             f"in {fence(row['consumer_path'])}.")
 
@@ -480,7 +524,7 @@ def summary(result):
     if result["capped"]:
         lines.append("Sibling configuration comparison reached its coverage limit.")
     if result.get("indirection"):
-        lines.append("Sibling configuration comparison skipped Draft 7 local root indirection.")
+        lines.append("Sibling configuration comparison skipped a local indirect schema reference.")
     if count := result.get("unavailable_files"):
         lines.append(f"Sibling configuration comparison could not read {count} schema file(s).")
     if result["unavailable"]:

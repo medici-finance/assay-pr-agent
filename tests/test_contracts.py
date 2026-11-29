@@ -127,7 +127,8 @@ class TestSiblingContracts(unittest.TestCase):
                     self.assertEqual(report["target_head"], BASE)
                     self.assertEqual(report["advisories"], [
                         {"producer": 1, "producer_head": PRODUCER, "consumer": 2, "consumer_head": CONSUMER,
-                         "key": "region", "consumer_path": USE, "consumer_pointer": "/properties/select/$ref"}
+                         "key": "region", "producer_path": CONFIG, "producer_pointer": "/properties/region",
+                         "consumer_path": USE, "consumer_pointer": "/properties/select/$ref"}
                     ])
                     text = "\n".join(contracts.summary(report))
                     label = "!" if gitlab else "#"
@@ -170,10 +171,12 @@ class TestSiblingContracts(unittest.TestCase):
         report, _ = self.compare(use=schema(properties=paths), extra=documents, statuses={2: "modified"})
         row, = report["advisories"]
         self.assertEqual((row["key"], row["consumer_pointer"]), (key, "/properties/field~1~0/$ref"))
+        self.assertEqual((row["producer_path"], row["producer_pointer"]), (CONFIG, "/properties/region~1a~0b"))
         self.assertIn("/properties/region~1a~0b", contracts.advisory(row, "#"))
 
     def test_unreadable_or_unsupported_preimage_yields_no_advisory(self):
-        for previous in (None, {"properties": {}}, schema(**{"$id": "https://external.example"})):
+        for previous in (None, {"properties": {}}, schema(**{"$id": "https://external.example"}),
+                         schema(properties={"bad": {"type": "nonsense"}})):
             with self.subTest(previous=previous):
                 report, _ = self.compare(extra={(BASE, USE): previous}, statuses={2: "modified"})
                 self.assertEqual(report["advisories"], [])
@@ -235,13 +238,34 @@ class TestSiblingContracts(unittest.TestCase):
         self.assertEqual(report["overlap"], 1)
 
     def test_equivalent_paths_and_invalid_utf8_do_not_make_a_false_or_lost_advisory(self):
-        previously = schema(properties={"one": {"$ref": "./config.schema.json#%2Fpr%6Fperties%2Fregion"}})
+        previously = schema(properties={"one": {"$ref": "././nested/../con%66ig.schema.json#%2Fpr%6Fperties%2Fregion"}})
         use = schema(properties={"one": {"$ref": "config.schema.json#/properties/region"},
                                  "bad": {"$ref": "./config.schema.json#/properties/%FF"},
                                  "new": {"$ref": "./config.schema.json#/properties/region"}})
         report, _ = self.compare(use=use, extra={(BASE, USE): previously}, statuses={2: "modified"})
         row, = report["advisories"]
         self.assertEqual(row["consumer_pointer"], "/properties/new/$ref")
+
+    def test_draft7_same_document_indirection_cannot_be_counted_as_a_new_use(self):
+        old = {"$schema": contracts.DRAFT7,
+               "definitions": {"old": {"$ref": "config.schema.json#/properties/region"}},
+               "properties": {"one": {"$ref": f"././{USE}#/definitions/old"}}}
+        new = {"$schema": contracts.DRAFT7, "properties": {"one": {"$ref": "config.schema.json#/properties/region"}}}
+        report, _ = self.compare(use=new, extra={(BASE, USE): old}, statuses={2: "modified"})
+        self.assertEqual(report["advisories"], [])
+        self.assertTrue(report["indirection"])
+
+    def test_control_character_in_a_direct_reference_site_discloses_coverage(self):
+        target = {"$ref": "config.schema.json#/properties/region"}
+        report, _ = self.compare(use=schema(properties={"not\nprintable": target, "plain": target}))
+        self.assertTrue(report["capped"])
+        row, = report["advisories"]
+        self.assertEqual(row["consumer_pointer"], "/properties/plain/$ref")
+
+    def test_schema_validation_remains_bounded(self):
+        value = schema(examples=list(range(contracts.MAX_SCHEMA_NODES)))
+        with self.assertRaises(contracts.Capped):
+            contracts.schema(value)
 
     def test_discloses_diverged_negative_snapshot_and_refetches_current_inventory(self):
         report, calls = self.compare(use=schema(description="unrelated"), preimages={CONSUMER: MOVED})

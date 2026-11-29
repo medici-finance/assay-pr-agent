@@ -440,6 +440,7 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },
+    { name = "jsonschema" },
     { name = "markdown-it-py" },
     { name = "pr-agent" },
     { name = "tiktoken" },
@@ -448,6 +449,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "httpx" },
+    { name = "jsonschema", specifier = ">=4.26,<5" },
     { name = "markdown-it-py", specifier = "==4.3.0" },
     { name = "pr-agent", specifier = "==0.50.0" },
     { name = "tiktoken" },
