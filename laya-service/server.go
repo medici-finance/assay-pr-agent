@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/NandhaKishorM/laya/laya-go/schema"
+
+	"github.com/medici-finance/assay-pr-agent/laya-service/calibration"
 )
 
 // Classifier answers questions about one state. *agent.Agent satisfies it through laya().
@@ -29,6 +31,8 @@ type Server struct {
 	classifier atomic.Pointer[Classifier]
 	draining   atomic.Bool
 	logf       func(format string, args ...any)
+	// calibration is set once, before the server starts serving; nil applies none.
+	calibration *calibration.File
 }
 
 // NewServer returns a server that runs at most concurrent predictions at once; a request waits
@@ -45,6 +49,10 @@ func NewServer(lim Limits, timeout time.Duration, concurrent, queue int, model R
 		logf:     log.Printf,
 	}
 }
+
+// SetCalibration installs the temperatures answers are calibrated with. Call it before Handler
+// serves its first request; nil (the default) leaves every answer as laya returned it.
+func (s *Server) SetCalibration(f *calibration.File) { s.calibration = f }
 
 // Drain makes /readyz answer 503 so the Service stops sending new requests before shutdown.
 func (s *Server) Drain() { s.draining.Store(true) }
@@ -161,15 +169,15 @@ func (s *Server) classify(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "inference failed")
 		return
 	}
-	resp, err := buildResponse(req, pred, s.model)
+	resp, err := buildResponse(req, pred, s.model, s.calibration)
 	if err != nil {
 		s.logf("classify: %v", err)
 		writeError(w, http.StatusInternalServerError, "inference returned an unusable answer")
 		return
 	}
 	// Only sizes and timing: the state and the questions may hold private repository text.
-	s.logf("classify: questions=%d state_bytes=%d input_tokens=%d truncated=%t took=%s",
-		len(req.questions), len(req.state), resp.Usage.InputTokens, resp.Usage.Truncated,
+	s.logf("classify: questions=%d state_bytes=%d input_tokens=%d truncated=%t calibrated=%t took=%s",
+		len(req.questions), len(req.state), resp.Usage.InputTokens, resp.Usage.Truncated, resp.Calibrated,
 		time.Since(start).Round(time.Millisecond))
 	writeJSON(w, http.StatusOK, resp)
 }
