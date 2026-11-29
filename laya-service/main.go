@@ -20,6 +20,9 @@ import (
 	"github.com/NandhaKishorM/laya/laya-go/schema"
 )
 
+// drainDelay is how long the server keeps accepting after SIGTERM, with /readyz failing.
+const drainDelay = 5 * time.Second
+
 type config struct {
 	addr       string
 	checkpoint string
@@ -170,6 +173,10 @@ func main() {
 		log.Fatal(err)
 	case <-ctx.Done():
 	}
+	// Endpoints are removed asynchronously after SIGTERM: fail readiness and keep serving for a
+	// few seconds so requests already routed here still find a listener.
+	srv.Drain()
+	time.Sleep(drainDelay)
 	shutdown, cancel := context.WithTimeout(context.Background(), c.timeout+5*time.Second)
 	defer cancel()
 	if err := httpServer.Shutdown(shutdown); err != nil {

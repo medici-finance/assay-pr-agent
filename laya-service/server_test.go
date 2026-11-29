@@ -400,3 +400,36 @@ func TestLoadConfig(t *testing.T) {
 }
 
 func ptr(s string) *string { return &s }
+
+type panicking struct{ calls int }
+
+func (p *panicking) Predict(ctx context.Context, state string, qs schema.Questions) (schema.Prediction, error) {
+	p.calls++
+	if p.calls == 1 {
+		panic("boom")
+	}
+	return (&stub{}).Predict(ctx, state, qs)
+}
+
+func TestPanicReleasesTheSlot(t *testing.T) {
+	s := newTestServer(&panicking{}, DefaultLimits)
+	s.timeout = 200 * time.Millisecond
+	h := s.Handler()
+	func() {
+		defer func() { _ = recover() }() // net/http recovers a handler panic the same way
+		post(t, h, severityRequest)
+	}()
+	if w := post(t, h, severityRequest); w.Code != 200 {
+		t.Errorf("request after a panic: got %d, want 200 (slot not released)", w.Code)
+	}
+}
+
+func TestDrainFailsReadiness(t *testing.T) {
+	s := newTestServer(&stub{}, DefaultLimits)
+	s.Drain()
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if w.Code != 503 {
+		t.Errorf("/readyz while draining: got %d, want 503", w.Code)
+	}
+}

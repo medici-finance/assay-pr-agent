@@ -26,6 +26,7 @@ type Server struct {
 	model      ResponseModel
 	slots      chan struct{}
 	classifier atomic.Pointer[Classifier]
+	draining   atomic.Bool
 	logf       func(format string, args ...any)
 }
 
@@ -40,6 +41,9 @@ func NewServer(lim Limits, timeout time.Duration, concurrent int, model Response
 		logf:    log.Printf,
 	}
 }
+
+// Drain makes /readyz answer 503 so the Service stops sending new requests before shutdown.
+func (s *Server) Drain() { s.draining.Store(true) }
 
 // SetClassifier marks the model loaded.
 func (s *Server) SetClassifier(c Classifier) { s.classifier.Store(&c) }
@@ -58,6 +62,10 @@ func (s *Server) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		if s.draining.Load() {
+			writeError(w, http.StatusServiceUnavailable, "shutting down")
+			return
+		}
 		if s.loaded() == nil {
 			writeError(w, http.StatusServiceUnavailable, "model is loading")
 			return
@@ -107,8 +115,7 @@ func (s *Server) classify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	start := time.Now()
-	pred, err := c.Predict(ctx, req.state, req.schema)
-	<-s.slots
+	pred, err := s.predict(ctx, c, req)
 	if err != nil {
 		if ctx.Err() != nil {
 			writeError(w, http.StatusGatewayTimeout, "inference did not finish in time")
@@ -134,6 +141,14 @@ func (s *Server) classify(w http.ResponseWriter, r *http.Request) {
 		len(req.questions), len(req.state), resp.Usage.InputTokens, resp.Usage.Truncated,
 		time.Since(start).Round(time.Millisecond))
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// predict runs one prediction in the slot the caller holds, and releases it however Predict
+// returns, a panic included: net/http recovers a handler panic, and a slot that stayed taken
+// would turn every later request into a 503 while the probes still pass.
+func (s *Server) predict(ctx context.Context, c Classifier, req *parsedRequest) (schema.Prediction, error) {
+	defer func() { <-s.slots }()
+	return c.Predict(ctx, req.state, req.schema)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
