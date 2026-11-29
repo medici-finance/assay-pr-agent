@@ -414,6 +414,24 @@ An authorized GitHub or GitLab `/review` runs `qualgen check` for the changed pa
 
 Qualgen uses local CPU, disk and Git history. Its advisories go into the review prompt as untrusted data, at most 12 entries for files with reviewable hunks in the prompt, with each detail cut at 300 characters, so they count toward the token estimate and are part of the model cache key. The reviewer fits the patch first. In higher tiers, the advisories share space with optional context while keeping each included context block and preserving the token allowance for verification. The model checks these hints against the patch. The advisories are also added to the posted summary, and an estimate, an over-budget review or a model failure still reports them.
 
+### Shepherd repair proposals
+
+The worker interface `cursor_pr.shepherd_repair.propose` takes a local checkout, its immutable
+change head and merge base, current review or CI evidence, the configured model, the resolved
+regular input-token limit, a durable budget reservation callback and operator-selected exact file paths. It constructs a prompt from
+Git objects, estimates it with the review tokenizer, and calls the selected review provider once
+with the regular 120-second timeout. A caller reserves one attempt and the entire estimated
+input before inference. The result includes that estimate and the usage the provider returned.
+
+An empty allowlist disables model calls. A maintainer chooses individual application source files from
+trusted deployment settings. A pull request cannot extend this list.
+
+A proposal replaces one unique sequence of whole lines shown in a hunk in a changed regular
+source file. The result carries the path, replacement file bytes and a unified patch for the
+worker to verify against the same head. Executables, links, hidden paths, tests and CI directories
+are ineligible. Oversize or ambiguous repairs and conflicts outside the supported edit need a
+maintainer. The proposal engine reads immutable Git objects and leaves the checkout intact.
+
 ### Base drift
 
 Every review compares the change with the tip of its base, using local Git objects and no model tokens. The JSON `drift` object and the posted summary give the number of base commits the head lacks, the changed files that the base has also changed since the branch point, and stale references: a name quoted in backticks on an added documentation line (`.md`, `.rst`, `.txt`, `.adoc`) that was in the tree at the branch point and is no longer anywhere on the base. A merge can be textually clean and still leave such a sentence describing something the base removed. At most 60 names are looked up per review and the comment shows 10 rows of each kind.
