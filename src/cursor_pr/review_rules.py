@@ -31,13 +31,16 @@ def candidate_paths(paths):
     """Search only exact ancestor paths, with bounded Git arguments and no recursive tree scan."""
     candidates = {RULE_FILE}
     remaining = MAX_PATH_ARGUMENT_BYTES - len(RULE_FILE) - 1
+    unknown = False
     for path in sorted(paths):
-        try:
-            path_size = len(path.encode("utf-8"))
-        except UnicodeEncodeError:
-            continue
         parts = path.split("/")
-        if path_size > 4096 or "\x00" in path or any(part in ("", ".", "..") for part in parts):
+        if "\x00" in path or any(part in ("", ".", "..") for part in parts):
+            continue
+        try:
+            path.encode("utf-8")
+        except UnicodeEncodeError:
+            # Its ancestors cannot be named in a UTF-8 pathspec, so their rules are unknown.
+            unknown = True
             continue
         prefix = ""
         for part in parts[:-1]:
@@ -45,11 +48,12 @@ def candidate_paths(paths):
             name = prefix + RULE_FILE
             if name not in candidates:
                 size = len(name.encode("utf-8")) + 1
+                # The argument budget bounds every ancestor, however long the reviewed path is.
                 if size > remaining:
                     return candidates, True
                 candidates.add(name)
                 remaining -= size
-    return candidates, False
+    return candidates, unknown
 
 
 def candidate_entries(repo, base, candidates, deadline):

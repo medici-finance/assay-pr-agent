@@ -102,6 +102,26 @@ class ReviewRulesTests(unittest.TestCase):
         self.assertTrue(report["tree_capped"])
         self.assertEqual(report["unread_matching_rules"], 0)
 
+    def test_a_long_reviewed_path_still_finds_rules_in_its_short_ancestors(self):
+        self.write("src/.assay-review.md", "nested")
+        base = self.commit()
+        long_path = "src/" + "/".join(["d" * 200] * 21) + "/app.py"
+        self.assertGreater(len(long_path.encode("utf-8")), 4096)
+        rules, report = review_rules.load(self.root, self.root, base, {long_path})
+        self.assertEqual([rule.path for rule in rules], ["src/.assay-review.md"])
+        self.assertFalse(report["tree_capped"])
+        with patch.object(review_rules, "MAX_PATH_ARGUMENT_BYTES", 2048):
+            rules, report = review_rules.load(self.root, self.root, base, {long_path})
+        self.assertEqual([rule.path for rule in rules], ["src/.assay-review.md"])
+        self.assertTrue(report["tree_capped"])
+
+    def test_a_path_that_cannot_be_named_in_utf8_marks_scope_unknown(self):
+        self.write(".assay-review.md", "root")
+        base = self.commit()
+        rules, report = review_rules.load(self.root, self.root, base, {"src/\udcff/app.py"})
+        self.assertEqual([rule.path for rule in rules], [".assay-review.md"])
+        self.assertTrue(report["tree_capped"])
+
     def test_missing_base_never_reads_checkout_or_resolves_a_branch(self):
         self.write(".assay-review.md", "untrusted")
         self.commit()

@@ -1,0 +1,105 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pr-agent-reviewer
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: pr-agent-reviewer
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: pr-agent-reviewer
+    spec:
+      serviceAccountName: pr-agent-reviewer
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: reviewer
+          image: ghcr.io/medici-finance/assay-pr-agent:main
+          envFrom:
+            - configMapRef:
+                name: pr-agent-site-policy
+            - secretRef:
+                name: pr-agent-reviewer-credentials
+          env:
+            - name: REVIEW_STATE_DIR
+              value: /state
+            - name: REVIEW_WATCH_SETUP
+              value: "1"
+            - name: SHEPHERD_SETTINGS_FILE
+              value: /etc/assay/settings/settings.json
+          resources:
+            requests:
+              ephemeral-storage: 2Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: settings
+              mountPath: /etc/assay/settings
+              readOnly: true
+            - name: reviewer-state
+              mountPath: /state
+            - name: ledger
+              mountPath: /ledger
+            - name: checkouts
+              mountPath: /repos
+              readOnly: true
+            - name: reviewer-tmp
+              mountPath: /tmp
+        - name: sync
+          image: ghcr.io/medici-finance/assay-pr-agent:main
+          args: ["sync"]
+          envFrom:
+            - configMapRef:
+                name: pr-agent-site-policy
+            - secretRef:
+                name: pr-agent-clone-credentials
+          env:
+            - name: REVIEW_STATE_DIR
+              value: /tmp
+          resources:
+            requests:
+              ephemeral-storage: 22Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: checkouts
+              mountPath: /repos
+            - name: sync-tmp
+              mountPath: /tmp
+      volumes:
+        - name: settings
+          configMap:
+            name: pr-agent-shepherd-settings
+        - name: reviewer-state
+          persistentVolumeClaim:
+            claimName: pr-agent-review-state
+        - name: ledger
+          persistentVolumeClaim:
+            claimName: pr-agent-review-ledger
+        - name: checkouts
+          emptyDir:
+            sizeLimit: 20Gi
+        - name: reviewer-tmp
+          emptyDir:
+            sizeLimit: 1Gi
+        - name: sync-tmp
+          emptyDir:
+            sizeLimit: 1Gi

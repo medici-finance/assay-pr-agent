@@ -89,7 +89,7 @@ def reviewer_token(provider, slug, checkout):
     return validate_token(reviewer_token_file(provider, slug, checkout).read_text().strip())
 
 
-def run_forge(verb, project, *, numbers=(), publication=None, timeout=45):
+def run_forge(verb, project, *, numbers=(), publication=None, review=None, receipts=None, audit_file=None, timeout=45):
     if project is None:
         raise ReviewError("Use a --change address from the configured review projects")
     if project.provider == "gitlab":
@@ -104,7 +104,15 @@ def run_forge(verb, project, *, numbers=(), publication=None, timeout=45):
         request["GitLabLoopback"] = env["REVIEW_GITLAB_LOCAL_ORIGIN"]
     if publication is not None:
         request["Publication"] = publication
+    if review is not None:
+        request["Review"], request["Receipts"], request["AuditFile"] = review, list(receipts or ()), str(audit_file)
     return json.loads(run(["pr-agent-forge", verb], data=json.dumps(request).encode(), env=env, timeout=timeout))
+
+
+def withheld_identifiers(visibility=None):
+    if visibility == "private":
+        return []
+    return [item.strip().lower() for item in os.getenv("REVIEW_WITHHELD_IDENTIFIERS", "").split(",") if item.strip()]
 
 
 def publication(project, number, head, body, posted=False):
@@ -112,8 +120,7 @@ def publication(project, number, head, body, posted=False):
         Number=number, Head=head, Body=body, MaxVisibility=project.visibility, AlreadyPosted=posted,
         HumanLogins=[os.environ["REVIEW_FORGE_OPERATOR"]] if os.getenv("REVIEW_FORGE_OPERATOR") else [],
         PrivateRepositories=os.getenv("REVIEW_PRIVATE_REPOSITORIES", "").split(","),
-        WithheldIdentifiers=[item.strip().lower() for item in
-                             os.getenv("REVIEW_WITHHELD_IDENTIFIERS", "").split(",") if item.strip()])
+        WithheldIdentifiers=withheld_identifiers())
 
 
 def check_publication(project, number, head, body):
