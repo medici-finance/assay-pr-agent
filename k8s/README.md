@@ -407,7 +407,9 @@ without `SHEPHERD_SETTINGS_FILE` retain their existing setup flow.
 
 A ConfigMap changed outside the editor, for example with `kubectl edit`, is not
 held to the step. If a runtime accepted a revision near the ceiling, the editor
-cannot save a higher one. Reset the checkpoints to recover. Keep both roles
+cannot save a higher one. A checkpoint far above the stored revision, or above
+0 when GET returns `"settings": null`, would need impractically many saves to
+pass. In either case, reset the checkpoints to recover. Keep both roles
 stopped until the last step. The reset also permanently drops rollback
 protection against every settings copy made before it. A ConfigMap backup, a
 GitOps manifest or an old edit buffer with a revision above the new one counts
@@ -427,6 +429,11 @@ to a revision above all of them.
 
 3. From a maintenance Pod that mounts each role's volume, delete
    `shepherd-settings.checkpoint` from its `SHEPHERD_STATE_DIR`. Leave the
-   ledger and worker journal in place.
+   ledger and worker journal in place. Run the Pod as UID and GID 10001, like
+   the role Pods. The namespace refuses root, and only the owner can unlink a
+   file in the 0700 directory. Omit `fsGroup`, or pair it with
+   `fsGroupChangePolicy: OnRootMismatch`. Otherwise kubelet changes the private
+   directory's group and mode, and the role refuses it, as described under
+   storage preparation.
 4. Restore the replicas. Each role records the projected revision as its new
    checkpoint on its first load. Continue with ordinary editor saves.
