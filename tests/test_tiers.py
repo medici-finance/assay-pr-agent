@@ -141,17 +141,33 @@ class TierTests(unittest.TestCase):
         read_end, write_end = os.pipe()
         self.addCleanup(os.close, read_end)
         os.set_blocking(read_end, False)
-        pipe = os.fdopen(write_end, "w")
-        self.addCleanup(pipe.close)
+        prompts = self.prompts
+        calls = []
+
+        class Recorder(io.TextIOWrapper):
+            # Each call is recorded with whether a model had been called yet. The pipe beneath is
+            # unbuffered and checked too, for a write that goes straight to the descriptor.
+            def write(self, text):
+                calls.append(("write", text, bool(prompts())))
+                return super().write(text)
+
+            def flush(self):
+                calls.append(("flush", None, bool(prompts())))
+                return super().flush()
+
+        recorder = Recorder(io.FileIO(write_end, "w"), write_through=True)
+        self.addCleanup(recorder.close)
         out = io.StringIO()
         with patch.dict(os.environ, {"REVIEW_PROJECTS": json.dumps([project])}), \
              patch.object(cli, "forge_credentials", return_value=nullcontext()), \
              patch.object(cli, "forge_change", return_value=local), \
-             patch("sys.argv", argv), patch("sys.stderr", pipe), contextlib.redirect_stdout(out):
+             patch("sys.argv", argv), patch("sys.stderr", recorder), contextlib.redirect_stdout(out):
             cli.main()
         report = json.loads(out.getvalue())
         self.assertEqual((report["tier"], report["max_input_tokens"]), ("mid", 12000))
         self.assertGreater(report["estimated_input_tokens"], 0)
+        self.assertTrue(prompts())
+        self.assertEqual([call for call in calls if not call[2]], [])
         with self.assertRaises(BlockingIOError):
             os.read(read_end, 4096)
 
