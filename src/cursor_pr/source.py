@@ -60,7 +60,20 @@ def run(args, *, cwd=None, timeout=45, data=None, env=None):
     return result.stdout
 
 
-def reviewer_token_file(provider, slug, checkout):
+def lock_token_file(lock, deadline):
+    if deadline is None:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            time.sleep(min(0.025, remaining))
+    raise TimeoutError("Reviewer credential lock timed out")
+
+
+def reviewer_token_file(provider, slug, checkout, *, deadline=None):
     directory = os.getenv("REVIEW_FORGE_DIR")
     if not directory:
         raise ReviewError("Configure reviewer credentials before using the forge")
@@ -73,7 +86,7 @@ def reviewer_token_file(provider, slug, checkout):
     path = runtime / (key + ".token")
     expiry = runtime / (key + ".expires")
     with (runtime / (key + ".lock")).open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        lock_token_file(lock, deadline)
         if path.exists() and expiry.exists():
             until = datetime.fromisoformat(expiry.read_text().strip())
             if until > datetime.now(timezone.utc) + timedelta(minutes=5):
@@ -82,14 +95,21 @@ def reviewer_token_file(provider, slug, checkout):
                        InstallationID=os.environ["REVIEW_FORGE_INSTALL_ID"],
                        Repository=slug.split("/", 1)[1],
                        PrivateKey=(runtime / "github.pem").read_text())
-        minted = json.loads(run(["pr-agent-forge", "mint"], data=json.dumps(request).encode()))
+        remaining = 45 if deadline is None else min(45, deadline - time.monotonic())
+        if remaining <= 0:
+            raise TimeoutError("Reviewer credential exchange timed out")
+        minted = json.loads(run(["pr-agent-forge", "mint"], data=json.dumps(request).encode(), timeout=remaining))
         private_file(path, validate_token(minted["token"]))
         private_file(expiry, minted["expires_at"])
     return path
 
 
-def reviewer_token(provider, slug, checkout):
-    return validate_token(reviewer_token_file(provider, slug, checkout).read_text().strip())
+def reviewer_token(provider, slug, checkout, *, deadline=None):
+    if deadline is None:
+        path = reviewer_token_file(provider, slug, checkout)
+    else:
+        path = reviewer_token_file(provider, slug, checkout, deadline=deadline)
+    return validate_token(path.read_text().strip())
 
 
 def run_forge(verb, project, *, numbers=(), publication=None, review=None, receipts=None, audit_file=None, timeout=45):

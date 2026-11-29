@@ -20,11 +20,11 @@ from .config import FINDINGS_SETTINGS, load_config
 from .shepherd_queue import ShepherdQueue
 from .shepherd_settings import SettingsUnavailable, locked_settings
 from .credentials import SETUP_INPUTS, forge_credentials
-from .discovery import poll_project, refresh_shepherd_commands, retry_command
+from .discovery import poll_project, refresh_shepherd_commands, retry_command, writer_reads
 from .manager import ConfigurationWatch
 from .source import receipt_state, replacement_receipt, valid_sha
 from .login import auth_mode, ensure_session, login_directory
-from . import acknowledge, buildinfo, history, setting_references, setup, providers
+from . import acknowledge, buildinfo, history, requester_access, setting_references, setup, providers
 
 log = logging.getLogger(__name__)
 
@@ -61,6 +61,10 @@ class Jobs:
         # When this process last read each change, by the steady clock. Not kept across a restart,
         # after which the saved wall-clock times are all there is.
         self.read = {}
+        # The writer authorization queue: when each (project, change, author) was last attempted, or
+        # first seen, by a counter that only grows.
+        self.read_order = {}
+        self.read_turns = 0
         settled, receipts = [], []
         with closing(sqlite3.connect(self.path)) as db, db:
             # One transaction for the schema and the recovery: sqlite3 opens none for DDL by itself,
@@ -69,7 +73,8 @@ class Jobs:
             db.execute("""CREATE TABLE IF NOT EXISTS requests (
                 project TEXT NOT NULL, number INTEGER NOT NULL, comment INTEGER NOT NULL,
                 status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, head TEXT NOT NULL DEFAULT '',
-                prepared TEXT, fallback_head TEXT, fallback_status TEXT,
+                prepared TEXT, requester INTEGER, writer_recheck_deferred INTEGER NOT NULL DEFAULT 0,
+                fallback_head TEXT, fallback_status TEXT,
                 PRIMARY KEY(project, number, comment))""")
             columns = {row[1] for row in db.execute("PRAGMA table_info(requests)")}
             if "attempts" not in columns:
@@ -81,7 +86,13 @@ class Jobs:
                 settled += [(row, "failed", UNRECORDED) for row in db.execute(
                     "SELECT project, number, comment FROM requests WHERE status='started'").fetchall()]
                 db.execute("UPDATE requests SET status='failed' WHERE status='started'")
-            for column in ("prepared", "fallback_head", "fallback_status"):
+            if "prepared" not in columns:
+                db.execute("ALTER TABLE requests ADD COLUMN prepared TEXT")
+            if "requester" not in columns:
+                db.execute("ALTER TABLE requests ADD COLUMN requester INTEGER")
+            if "writer_recheck_deferred" not in columns:
+                db.execute("ALTER TABLE requests ADD COLUMN writer_recheck_deferred INTEGER NOT NULL DEFAULT 0")
+            for column in ("fallback_head", "fallback_status"):
                 if column not in columns:
                     db.execute(f"ALTER TABLE requests ADD COLUMN {column} TEXT")
             db.execute("""CREATE TABLE IF NOT EXISTS activations (
@@ -142,10 +153,10 @@ class Jobs:
             return db.execute("SELECT 1 FROM requests WHERE project=? AND number=? AND comment=?",
                               (project, number, comment)).fetchone() is not None
 
-    def enqueue(self, project, number, comment, status="queued", *, acknowledge=False, tier="regular"):
+    def enqueue(self, project, number, comment, status="queued", *, acknowledge=False, tier="regular", author=None):
         with closing(sqlite3.connect(self.path)) as db, db:
-            inserted = db.execute("INSERT OR IGNORE INTO requests (project, number, comment, status) VALUES (?,?,?,?)",
-                                  (project, number, comment, status))
+            inserted = db.execute("""INSERT OR IGNORE INTO requests (project, number, comment, status, requester)
+                                  VALUES (?,?,?,?,?)""", (project, number, comment, status, author))
             if inserted.rowcount:
                 # A tier row left without its request, by an earlier version that stopped between the two
                 # writes, is not this request's: the depth resolved now replaces it.
@@ -156,8 +167,37 @@ class Jobs:
                 db.execute("INSERT INTO acknowledgements (project, number, comment) VALUES (?,?,?)",
                            (project, number, comment))
 
-    def next(self):
+    def next_read_turn(self):
+        self.read_turns += 1
+        return self.read_turns
+
+    def queued_for(self, project, number, author):
+        with closing(sqlite3.connect(self.path)) as db:
+            return [(project, number, comment) for (comment,) in db.execute(
+                """SELECT comment FROM requests WHERE project=? AND number=? AND requester=? AND status='queued'
+                ORDER BY rowid""", (project, number, author))]
+
+    def set_requester(self, job, author):
+        """Record the author recovered for a queued row kept from before authors were stored."""
         with closing(sqlite3.connect(self.path)) as db, db:
+            return db.execute("""UPDATE requests SET requester=? WHERE project=? AND number=? AND comment=?
+                AND status='queued' AND requester IS NULL""", (author, *job)).rowcount == 1
+
+    def requester(self, job):
+        with closing(sqlite3.connect(self.path)) as db:
+            return db.execute("SELECT requester FROM requests WHERE project=? AND number=? AND comment=?", job).fetchone()[0]
+
+    def queued(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            return db.execute("""SELECT project, number, comment, requester FROM requests
+                WHERE status='queued' ORDER BY rowid""").fetchall()
+
+    def next(self, job=None):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            if job is not None:
+                return db.execute("""UPDATE requests SET status='started', attempts=attempts+1
+                    WHERE project=? AND number=? AND comment=? AND status='queued'
+                    RETURNING project, number, comment""", job).fetchone()
             return db.execute("""UPDATE requests SET status='started', attempts=attempts+1 WHERE rowid=(
                 SELECT rowid FROM requests WHERE status='queued' ORDER BY rowid LIMIT 1)
                 RETURNING project, number, comment""").fetchone()
@@ -290,14 +330,16 @@ class Jobs:
         except OSError as err:
             log.warning("Could not remove the settled replacement receipt (%s)", type(err).__name__)
 
-    def finish(self, job, status, *, published_head=None):
+    def finish(self, job, status, *, published_head=None, queued=False):
         """Settle a review the child did not settle itself, and return how the request ended."""
         recovered = None
         with closing(sqlite3.connect(self.path)) as db, db:
-            # The review child settles its own row. This is for a review that did not get that far.
-            recovered = self.recover_published(db, job, confirmed=(published_head, status))
+            # Parent-side rejection can also end an unstarted row.
+            if not queued:
+                recovered = self.recover_published(db, job, confirmed=(published_head, status))
             db.execute("""UPDATE requests SET status=?, prepared=NULL, fallback_head=NULL, fallback_status=NULL
-                WHERE project=? AND number=? AND comment=? AND status='started'""", (status, *job))
+                WHERE project=? AND number=? AND comment=? AND status=?""",
+                       (status, *job, "queued" if queued else "started"))
             row = db.execute("SELECT status, attempts FROM requests WHERE project=? AND number=? AND comment=?",
                              job).fetchone()
         if recovered:
@@ -381,6 +423,7 @@ def run_review(project, number, state, tier="regular", comment=None, *, private_
     env["REVIEW_FORGE_PROJECT"] = json.dumps(dict(provider=project.provider, url=project.url,
         managed=project.managed, checkout=str(project.checkout), requester_ids=sorted(project.requesters),
         visibility=project.visibility, monthly_input_tokens=project.monthly_input_tokens,
+        requester_policy=project.requester_policy,
         gitlab_base=project.url.removesuffix("/" + project.slug)))
     for key in ("REVIEW_PROJECTS", *SETUP_INPUTS):
         env.pop(key, None)
@@ -587,6 +630,35 @@ def read_all(descriptor, seconds):
     return None
 
 
+def dispatch_review(project, state, jobs, job, runner, ack, *, allowed):
+    key, number, comment = job
+    status = "failed"
+    if not allowed:
+        if project is not None:
+            log.warning("Review of %s #%d comment %d lost requester authorization before inference", *job)
+        status = jobs.finish(job, status, queued=True)
+    elif jobs.next(job):
+        if ack is not None:
+            ack.starting(project, number, comment)
+        published_head = None
+        try:
+            tier = jobs.tier(job)
+            extra = () if tier == "regular" else (tier,)
+            if runner:
+                status = runner(project, number, state, *extra)
+            else:
+                status, published_head = run_review(project, number, state, tier, comment, with_head=True)
+        except Exception:
+            log.exception("Review failed for %s #%d comment %d", key, number, comment)
+        # A confirmed report can settle the exact in-flight head if the child's queue write failed.
+        status = jobs.finish(job, status, published_head=published_head)
+    else:
+        return
+    if status != "queued" and ack is not None and project is not None:
+        ack.finished(project, number, comment, status)
+    return status
+
+
 def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
     if ack is not None:
         ack.settle(projects)
@@ -614,11 +686,12 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
         queue = None
     polled = [0, 0]
     seen = set()
+    writer_intake = []
     for project in projects.values():
         try:
             numbers = {row[1] for row in pending if row[0] == project.key}
             counts = poll_project(project, jobs, since[project.key], ack, idle, shepherd=queue,
-                                  review_numbers=numbers, seen=seen)
+                                  review_numbers=numbers, seen=seen, writer_intake=writer_intake)
             if idle is not None:
                 polled = [total + count for total, count in zip(polled, counts)]
         except Exception:
@@ -632,25 +705,13 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
         log.info("Read the comments of %d open changes; %d quiet ones are due in a later cycle", *polled)
     if ack is not None:
         ack.mark(projects)
-    while job := jobs.next():
-        key, number, comment = job
-        status, published_head = "failed", None
-        if key in projects:
-            if ack is not None:
-                ack.starting(projects[key], number, comment)
-            try:
-                tier = jobs.tier(job)
-                extra = () if tier == "regular" else (tier,)
-                if runner:
-                    status = runner(projects[key], number, state, *extra)
-                else:
-                    status, published_head = run_review(projects[key], number, state, tier, comment, with_head=True)
-            except Exception:
-                log.exception("Review failed for %s #%d comment %d", key, number, comment)
-        # The child settles the row before printing. If its write failed, keep the confirmed report's head.
-        status = jobs.finish(job, status, published_head=published_head)
-        if ack is not None and key in projects:
-            ack.finished(projects[key], number, comment, status)
+    for key, number, comment, author in jobs.queued():
+        project = projects.get(key)
+        job = key, number, comment
+        if project is None or project.requester_policy != requester_access.FORGE_WRITE:
+            allowed = project is not None and project.requester_policy == requester_access.ALLOWLIST and (
+                author is None or author in project.requesters)
+            dispatch_review(project, state, jobs, job, runner, ack, allowed=allowed)
     if queue is not None:
         try:
             # No private review runs between cycles. A temporary database outage may have
@@ -659,6 +720,17 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
             shepherd_reviews(queue, projects, state, pending)
         except (sqlite3.Error, OSError, SettingsUnavailable):
             log.exception("Shepherd review queue unavailable; will retry next cycle")
+    # Writer requests, new and queued, need forge reads: they wait until the reviews already queued have
+    # run, and share one fair queue with one cap per cycle.
+    writers = [(projects[key], (key, number, comment), author) for key, number, comment, author in jobs.queued()
+               if key in projects and projects[key].requester_policy == requester_access.FORGE_WRITE]
+    if writer_intake or writers:
+        try:
+            writer_reads(jobs, writer_intake, ack is not None, writers,
+                         lambda project, job, allowed: dispatch_review(project, state, jobs, job, runner, ack,
+                                                                       allowed=allowed))
+        except Exception:
+            log.exception("Writer authorization unavailable; will retry next cycle")
 
 
 @contextmanager

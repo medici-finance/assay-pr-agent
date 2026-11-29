@@ -82,6 +82,28 @@ A revision is one push to a pull request made in answer to review findings, whet
 
 Step back again after every further five revisions. The runs of the procedure above that happen before one push are part of one revision; its limit of four runs is separate from this count.
 
+## When a pull request is ready to merge
+
+A pull request is ready when the procedure above found nothing new that is real and the deployed reviewer's latest review of its current head is back. The one exception applies only once a pull request has had three revisions: a push that then only fixes low findings, as described below, keeps the review of the head before it. Before three revisions every push needs its own review.
+
+A finding you verified and judged not real, with the reason written in the pull request description, counts as answered here, at every revision count. A finding the reviewer repeats after you answered it that way does not block on its own.
+
+A new review is requested by posting the review command on the pull request, which the Do not section below reserves to the owner or to whoever the owner asked. If you may not post it, say in the pull request that the head is ready for review and wait.
+
+Until a pull request has had three revisions, counted as in the section above, it is ready only when that review has no findings left unanswered. Fix every real finding, whatever its severity, and ask for a new review. Once it has had three revisions, it is ready when none of that review's findings blocks. A finding blocks when it is:
+
+- **critical or high**, or
+- **medium and weakens security**, such as a permission bypass, data published where it should not be, or a finding the reviewer can be made to suppress.
+
+If any finding blocks, the pull request is not ready, whatever the other findings are. Fix the blocking findings, push and ask for a new review. Fix the other findings in the same push where that is reasonable.
+
+If none blocks, the pull request is ready, and the remaining findings are handled this way:
+
+- **Medium:** merge, then open one follow-up pull request, titled `Follow-ups from #N`, that fixes the remaining medium findings, each with a test that fails without the fix. Branch it from `main` after the merge, run the procedure above on it, and list each finding with a link to the review that raised it.
+- **Low:** fix it before merging if the fix is a few lines, with a test, and push only that fix. No new deployed review is needed for that push. Otherwise leave it for the follow-up pull request.
+
+Whenever a finding of any severity is left unfixed at merge, open the follow-up pull request, even if every finding left is low. Every remaining finding is fixed there or named there as not real, with the reason. None is dropped. A follow-up pull request is a new change: count its revisions from zero.
+
 ## Do not
 
 - Call a model CLI or API to answer the prompt (`codex`, `cursor-agent`, `claude -p` and the like) unless the owner asks.
