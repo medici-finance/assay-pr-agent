@@ -44,8 +44,8 @@ class LayaManifestTests(unittest.TestCase):
 
     def test_the_reviewer_pods_may_reach_laya_before_and_after_service_dnat(self):
         # Identity-based CNIs (Cilium, Calico) match the laya pods after Service DNAT; a CNI that
-        # evaluates egress before DNAT sees the ClusterIP, so the Service range is allowed too,
-        # on the laya port only.
+        # evaluates egress before DNAT sees the ClusterIP, so laya's own pinned ClusterIP (a /32,
+        # never the whole Service range) is allowed too, on the laya port only.
         policy = self.policies["pr-agent-to-laya"]["spec"]
         self.assertEqual(policy["podSelector"], {"matchLabels": {"app.kubernetes.io/name": "pr-agent"}})
         self.assertEqual(policy["policyTypes"], ["Egress"])

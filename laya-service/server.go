@@ -198,10 +198,10 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 // refuseUnread answers a request whose body was not read and closes the connection afterwards.
-// The answer is sent at once. net/http then still reads the rest of the body (at most the body
-// limit, within the server's read timeout) before it closes, rather than closing on unread data,
-// which would reset the connection and could cost a client that writes its whole body first the
-// 503 and its Retry-After.
+// The answer is sent at once. For a body of up to 256 KiB net/http then reads the rest (within
+// the server's read timeout) before it closes, so a client that writes its whole body before
+// reading still gets the answer. A larger declared body (the 413 path) is not read; the
+// connection closes on unread data, as net/http does for any oversized body.
 func refuseUnread(w http.ResponseWriter, status int, retryAfter, msg string) {
 	if retryAfter != "" {
 		w.Header().Set("Retry-After", retryAfter)
