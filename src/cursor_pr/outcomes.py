@@ -224,9 +224,11 @@ def merge(prior, current):
     the rest of it is a pure function of that set, so any arrival order gives the same result:
 
     - It is conflicted, non-unique and unlinkable when the set holds two different quotes (partial
-      or complete) or two complete citations whose evidence differs.
+      or complete) or two complete citations whose quote, uniqueness or neighbouring lines differ.
     - Otherwise it is a complete citation if there is one, else a partial one with a quote, else
-      any of them.
+      any of them. Complete citations that differ only in `anchored` agree: a same-line link never
+      needs unique neighbours, and a moved-line link takes the weaker value, so `anchored` holds
+      only if every complete citation found both neighbours unique.
     """
     if not (isinstance(prior, dict) and isinstance(current, dict)):
         return None
@@ -234,11 +236,13 @@ def merge(prior, current):
     cites = [json.loads(member) for member in sorted(seen)]
     quotes = {json.dumps(cited["source"]) for cited in cites if cited.get("source")}
     whole = [cited for cited in cites if complete(cited)]
-    evidence = {json.dumps([cited.get(key) for key in EVIDENCE]) for cited in whole}
+    evidence = {json.dumps([cited.get(key) for key in EVIDENCE if key != "anchored"]) for cited in whole}
     if len(quotes) > 1 or len(evidence) > 1:
         chosen = dict((whole or cites)[0], unique=False, conflicted=True)
     else:
         chosen = (whole or [cited for cited in cites if cited.get("source")] or cites)[0]
+        if whole:
+            chosen = dict(chosen, anchored=all(cited.get("anchored") for cited in whole))
     result = dict(chosen, citations=sorted(seen))
     return None if result == prior else json.dumps(result)
 
