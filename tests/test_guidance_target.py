@@ -138,6 +138,11 @@ class GuidanceTargetTests(unittest.TestCase):
         with patch.dict(os.environ, gitlab, clear=True):
             self.assertEqual(guidance_target.withheld(ci, SimpleNamespace(base=side), self.root),
                              guidance_target.UNKNOWN)
+        # A tip that is not a commit ID never reaches Git, where an option such as --all would widen the check.
+        gitlab["CI_MERGE_REQUEST_TARGET_BRANCH_SHA"] = "--all"
+        with patch.dict(os.environ, gitlab, clear=True):
+            self.assertEqual(guidance_target.withheld(ci, SimpleNamespace(base=side), self.root),
+                             guidance_target.UNKNOWN)
         # History too long to list, or a listing that fails, is unknown rather than another branch.
         start = git("rev-list", "--max-parents=0", "HEAD")
         with patch.object(guidance_target, "FIRST_PARENT_LIMIT", 1):

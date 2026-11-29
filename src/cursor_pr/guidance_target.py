@@ -12,7 +12,7 @@ from urllib.parse import quote
 import httpx
 
 from .gitlab_tls import client_options
-from .source import child_env, reviewer_token
+from .source import child_env, reviewer_token, valid_sha
 
 NOT_DEFAULT = "not-default-branch"
 UNKNOWN = "default-branch-unknown"
@@ -117,6 +117,8 @@ def on_history(root, commit, tip):
     branch, even when the merge brought it in. A failed listing, or a commit older than the
     FIRST_PARENT_LIMIT commits listed, is unknown.
     """
+    if not (valid_sha(commit) and valid_sha(tip)):
+        return None  # Only commit IDs reach Git here, never an option or a ref name.
     try:
         listed = subprocess.run(["git", "--no-replace-objects", "-C", str(root), "rev-list", "--first-parent",
                                  f"--max-count={FIRST_PARENT_LIMIT + 1}", tip], env=child_env(),
