@@ -1282,14 +1282,15 @@ def run_request(args):
                 state = state_dir()
                 if not state.is_dir():
                     raise FileNotFoundError("The review state directory does not exist")
-                resources.enter_context(outcomes.publication_lock(state, report["source"]))
-                locked = True
                 if args.outcome_evidence:
                     report["_outcome_plan"] = outcomes.publication_plan(*args.outcome_evidence)
+                resources.enter_context(outcomes.publication_lock(state, report["source"]))
+                locked = True
                 # Check the ledger under the lock. The preview's counts are not recorded yet.
                 outcomes.preview(state, report["_outcome_plan"])
             except Exception as err:  # Tracking is optional; no ledger failure may block publication.
-                if not locked:
+                if not locked and not isinstance(err, TimeoutError):
+                    # A busy lock skips only the preview. Other failures mean the state is unusable.
                     report.pop("_outcome_plan", None)
                 # A captured sighting can still be committed if SQLite recovers after the preview.
                 print(f"cursor-review: finding ledger preview failed: {type(err).__name__}", file=sys.stderr)

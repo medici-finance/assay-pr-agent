@@ -148,6 +148,8 @@ def apply(db, plan):
                          (project, number, head)).fetchall()
     # One identity is one sighting, even if the review repeated a finding.
     new = list({tuple(row[:4]): row for row in rows if tuple(row[:4]) not in recorded}.values())
+    last = db.execute("SELECT head FROM findings WHERE project=? AND number=? ORDER BY rowid DESC LIMIT 1",
+                      (project, number)).fetchone()
 
     for path, start, end, key, raw in rows:
         identity = (path, start, end, key)
@@ -173,7 +175,8 @@ def apply(db, plan):
     # A same-head rerun can make an open sighting's citation unique. If it has not been
     # linked yet, it can now be linked to an earlier sighting like a new one.
     rechecked = {}
-    for identity, raw in recorded.items():
+    # Only for the latest recorded head: an older head's rerun must not close a newer sighting.
+    for identity, raw in recorded.items() if last == (head,) else ():
         stored = db.execute("""SELECT cited FROM findings WHERE project=? AND number=? AND head=? AND path=?
             AND start=? AND "end"=? AND digest=? AND status='open' AND thread=?""",
             (project, number, head, *identity, thread_id(head, *identity))).fetchone()

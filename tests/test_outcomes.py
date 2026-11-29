@@ -184,6 +184,16 @@ class OutcomeTests(unittest.TestCase):
         with sqlite3.connect(self.tmp / outcomes.NAME) as db:
             self.assertEqual(db.execute("SELECT COUNT(DISTINCT thread) FROM findings").fetchone(), (1,))
 
+    def test_a_rerun_of_an_older_head_does_not_close_a_newer_sighting(self):
+        shown = anchors({"a.py": ["suspect()"]})
+        issue = finding("a.py", 1)
+        self.record("a", [issue], shown, complete=set())
+        self.record("b", [issue], shown)
+        self.assertEqual(self.record("a", [issue], shown), {"open": 2, "repeated": 0})
+        with sqlite3.connect(self.tmp / outcomes.NAME) as db:
+            self.assertEqual(db.execute("SELECT head, status FROM findings ORDER BY head").fetchall(),
+                             [("a", "open"), ("b", "open")])
+
     def test_a_complete_same_head_review_can_fill_an_unshown_line(self):
         issue = finding("a.py", 1, end=3)
         first = {"a.py": {1: "start()", 3: "end()"}}
@@ -449,8 +459,8 @@ class OutcomeTests(unittest.TestCase):
         report, body = result[0]
         self.assertEqual(report["publication"], "posted-or-already-present")
         self.assertIn("Possible Bug", body)
-        self.assertNotIn("outcomes", report)
-        self.assertFalse((self.tmp / outcomes.NAME).exists())
+        # A busy lock skips only the preview. The posted sighting is still committed.
+        self.assertEqual(report["outcomes"], {"open": 1, "repeated": 0})
 
     def test_missing_or_unwritable_state_does_not_prevent_publication(self):
         with patch.dict(os.environ, {"REVIEW_STATE_DIR": str(self.tmp / "missing")}):
