@@ -106,6 +106,22 @@ class PolicyFindingTests(unittest.TestCase):
         self.assertEqual((row["path"], row["severity"]), ("disabled/ci.yml", "high"))
         self.assertIn(WORKFLOW, row["message"])
 
+    def test_a_rename_between_policy_paths_is_high(self):
+        patch_text = "@@ -1 +1,2 @@\n name: ci\n+# parked\n"
+        [row] = policy.findings([edited(".github/workflows/old/ci.yml", patch_text, status="renamed",
+                                        previous=WORKFLOW)])
+        self.assertEqual(row["severity"], "high")
+        self.assertIn(WORKFLOW, row["message"])
+
+    def test_a_copy_of_a_policy_file_is_not_a_rename(self):
+        self.assertEqual(policy.findings([edited("templates/ci.yml", "@@ -0,0 +1 @@\n+x\n", status="copied",
+                                                 previous=WORKFLOW)]), [])
+
+    def test_a_patch_that_does_not_parse_is_high(self):
+        [row] = policy.findings([edited(WORKFLOW, "@@ -1,5 +1,5 @@\n+x\n")])
+        self.assertEqual((row["severity"], row["line"]), ("high", None))
+        self.assertIn("could not be read", row["message"])
+
     def test_a_rename_into_a_policy_path_says_so(self):
         [row] = policy.findings([edited(WORKFLOW, "", status="renamed", previous="disabled/ci.yml")])
         self.assertEqual(row["severity"], "high")

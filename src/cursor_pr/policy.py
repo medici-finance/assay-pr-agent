@@ -7,6 +7,8 @@ keeps them or drops them, and repository guidance cannot remove them.
 import os
 import re
 
+from unidiff.errors import UnidiffParseError
+
 from . import severity
 from .source import ReviewError, hunks
 
@@ -87,19 +89,21 @@ def scan(file):
 def finding(file, path, renamed_from=""):
     detail, line, base = "", None, None
     level = "medium"
-    lines = None
+    lines, unreadable = None, False
     if file.patch and not file.patch_unavailable:
         try:
             lines = scan(file)
-        except ReviewError:
-            lines = None
+        except (ReviewError, UnidiffParseError):
+            unreadable = True
     if lines is None:
         level = "high"
         if file.status in REMOVED:
             detail = "This change deletes it."
+        elif unreadable:
+            detail = "Its patch could not be read, so it could not be checked for weakened lines."
         elif renamed_from:
-            detail = "It was renamed away from a policy path."
-        elif file.patch_unavailable or file.patch:
+            detail = "It was moved from a policy path."
+        elif file.patch_unavailable:
             detail = "Its patch is not available, so it could not be checked for weakened lines."
         else:
             detail = "This change adds, moves or changes the mode of it without a text change."
@@ -119,7 +123,7 @@ def finding(file, path, renamed_from=""):
             detail = "This change adds or edits lines in it."
         if renamed_from:
             level = "high"
-            detail += " It was also renamed away from a policy path."
+            detail += " It was also moved from a policy path."
     name = renamed_from or path
     message = (f"{name} governs how changes are checked: review, CI, ownership or scanner policy. "
                f"{detail} A change to it must be reviewed by a maintainer before it takes effect.")
@@ -137,8 +141,10 @@ def findings(files):
         return []
     rows = []
     for file in files:
-        if matches(file.path, compiled):
-            rows.append(finding(file, file.path))
-        elif file.previous and matches(file.previous, compiled):
-            rows.append(finding(file, file.path, renamed_from=file.previous))
+        # A copy leaves its source in place; a rename moves it, even to another policy path, which can
+        # stop a workflow from running.
+        moved = file.previous if (file.previous and file.previous != file.path and file.status != "copied"
+                                  and matches(file.previous, compiled)) else ""
+        if moved or matches(file.path, compiled):
+            rows.append(finding(file, file.path, renamed_from=moved))
     return sorted(rows, key=severity.rank)
