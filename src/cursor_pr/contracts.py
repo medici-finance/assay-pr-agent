@@ -27,6 +27,7 @@ DIALECTS = {
 URI_PATH = re.compile(r"(?:[A-Za-z0-9._!$&'()*+,;=:@~/-]|%[0-9a-fA-F]{2})+")
 URI_ESCAPE = re.compile(r"%[0-9a-fA-F]{2}")
 URI_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+ALTERNATE_REFS = ("$dynamicRef", "$recursiveRef")
 MAX_SIBLINGS = 6
 MAX_FILES = 24
 MAX_REFS = 8
@@ -151,12 +152,16 @@ def ignores_properties(document):
 
 
 def references(path, document, coverage):
-    root_ref = document.get("$ref")
-    sites = [(root_ref, "/$ref")]
+    sites = []
     uncomparable = set()
+    if any(keyword in document for keyword in ALTERNATE_REFS):
+        coverage["indirection"] = True
+        uncomparable.add("/$ref")
+    else:
+        sites.append((document.get("$ref"), "/$ref"))
     if not ignores_properties(document):
         for name, node in properties(document).items():
-            if isinstance(node, dict) and "$ref" in node:
+            if isinstance(node, dict) and ("$ref" in node or any(keyword in node for keyword in ALTERNATE_REFS)):
                 if not usable_name(name):
                     coverage["capped"] = True
                     continue
@@ -164,6 +169,9 @@ def references(path, document, coverage):
                 if "$id" in node or "$schema" in node:
                     # An unsupported reference scope may already resolve to this same key.
                     coverage["unsupported_reference_scope"] = True
+                    uncomparable.add(pointer)
+                elif any(keyword in node for keyword in ALTERNATE_REFS):
+                    coverage["indirection"] = True
                     uncomparable.add(pointer)
                 else:
                     sites.append((node["$ref"], pointer))

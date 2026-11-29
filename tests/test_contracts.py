@@ -280,6 +280,15 @@ class TestSiblingContracts(unittest.TestCase):
                 report, _ = self.compare(use=schema(properties={"cfg": {"$ref": target + "#/properties/region"}}))
                 self.assertEqual([], report["advisories"])
 
+    def test_dynamic_pointer_is_not_treated_as_absence_at_the_same_site(self):
+        target = "config.schema.json#/properties/region"
+        old = schema(properties={"existing": {"$dynamicRef": target}})
+        new = schema(properties={"existing": {"$ref": target}, "added": {"$ref": target}})
+        report, _ = self.compare(use=new, extra={(BASE, USE): old}, statuses={2: "modified"})
+        self.assertTrue(report["indirection"])
+        row, = report["advisories"]
+        self.assertEqual(row["consumer_pointer"], "/properties/added/$ref")
+
     def test_control_character_in_a_direct_reference_site_discloses_coverage(self):
         target = {"$ref": "config.schema.json#/properties/region"}
         report, _ = self.compare(use=schema(properties={"not\nprintable": target, "plain": target}))
