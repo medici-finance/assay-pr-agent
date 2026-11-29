@@ -508,8 +508,10 @@ def verification_floor(plans, files, cap, model):
     if not lines:
         return 0
     count = cap * len(plans)
-    stand_ins = [{"path": path, "line": line, "end_line": line, "title": "x" * 60,
-                  "message": "x" * VERIFICATION_FLOOR_TEXT} for path, line in (lines * count)[:count]]
+    # Distinct numbers tokenize densely, unlike a run of one character, so the floor is not understated.
+    text = " ".join(str(number) for number in range(VERIFICATION_FLOOR_TEXT))
+    stand_ins = [{"path": path, "line": line, "end_line": line, "title": text[:60],
+                  "message": text[:VERIFICATION_FLOOR_TEXT]} for path, line in (lines * count)[:count]]
     return tokens(engine.verification(stand_ins, files, 0, with_summary=False), model)
 
 

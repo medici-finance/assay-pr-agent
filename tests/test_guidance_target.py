@@ -80,23 +80,38 @@ class GuidanceTargetTests(unittest.TestCase):
         with patch.dict(os.environ, {"CI_PIPELINE_SOURCE": "merge_request_event"}, clear=True):
             self.assertEqual(guidance_target.withheld(args, None, self.root), guidance_target.UNKNOWN)
 
-    def test_local_reviews_use_origin_head(self):
+    def test_local_reviews_need_the_commit_origin_head_names(self):
         def git(*args):
-            subprocess.check_call(["git", "-c", "user.name=T", "-c", "user.email=t@example.org", *args],
-                                  cwd=self.root, stdout=subprocess.DEVNULL)
+            return subprocess.check_output(["git", "-c", "user.name=T", "-c", "user.email=t@example.org", *args],
+                                           cwd=self.root, text=True).strip()
 
         git("init", "-qb", "main")
         git("commit", "-q", "--allow-empty", "-m", "start")
+        main = git("rev-parse", "HEAD")
         args = SimpleNamespace(change=None, ci=False, base="main")
-        self.assertEqual(guidance_target.withheld(args, None, self.root), guidance_target.UNKNOWN)
+        self.assertEqual(guidance_target.withheld(args, SimpleNamespace(base=main), self.root), guidance_target.UNKNOWN)
         git("update-ref", "refs/remotes/origin/main", "main")
         git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
-        for base, want in (("main", None), ("origin/main", None), ("refs/heads/main", None),
-                           ("release", guidance_target.NOT_DEFAULT), ("HEAD~0", guidance_target.NOT_DEFAULT)):
-            with self.subTest(base=base):
-                args.base = base
-                self.assertEqual(guidance_target.withheld(args, None, self.root), want)
+        self.assertIsNone(guidance_target.withheld(args, SimpleNamespace(base=main), self.root))
+        # A local main with commits that never reached origin is not the default branch.
+        git("commit", "-q", "--allow-empty", "-m", "local only")
+        ahead = git("rev-parse", "HEAD")
+        self.assertEqual(guidance_target.withheld(args, SimpleNamespace(base=ahead), self.root),
+                         guidance_target.NOT_DEFAULT)
 
+    def test_a_github_project_on_another_host_never_sends_its_token_to_github_com(self):
+        project = SimpleNamespace(provider="github", url="https://ghe.example/acme/app", slug="acme/app",
+                                  checkout=str(self.root))
+        with patch.object(guidance_target, "reviewer_token", return_value="secret") as token, \
+             patch.object(guidance_target.httpx, "get") as get:
+            self.assertIsNone(guidance_target.forge_default_branch(project))
+        token.assert_not_called()
+        get.assert_not_called()
+
+    def test_any_credential_failure_withholds_guidance(self):
+        for failure in (subprocess.CalledProcessError(1, ["x"]), KeyError("token"), RuntimeError("helper")):
+            with self.subTest(failure=failure), patch.object(guidance_target, "reviewer_token", side_effect=failure):
+                self.assertIsNone(guidance_target.forge_default_branch(self.forge("github")))
 
 if __name__ == "__main__":
     unittest.main()

@@ -333,6 +333,14 @@ class TierTests(unittest.TestCase):
                 self.assertTrue(any(row in line for line in cli.guidance_rows(report["review_rules"])))
         self.assertFalse(any("RELEASE RULE" in prompt for _, prompt in self.prompts()))
 
+    def test_the_verification_floor_counts_text_at_a_prose_like_density(self):
+        local = source.local_change(self.root, "main", "HEAD")
+        locations = {"src/app.py": {42: 0}}
+        plans = [({"name": "review"}, "", locations, [])]
+        one = cli.verification_floor(plans, local.files, 1, None)
+        two = cli.verification_floor(plans, local.files, 2, None)
+        self.assertGreaterEqual(two - one, cli.VERIFICATION_FLOOR_TEXT // 4)
+
     def test_regular_transient_retry_charges_both_attempts_and_caches_success(self):
         invoke = subprocess.run
         attempts = []

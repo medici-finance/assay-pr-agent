@@ -12,7 +12,7 @@ from urllib.parse import quote
 import httpx
 
 from .gitlab_tls import client_options
-from .source import ReviewError, child_env, reviewer_token
+from .source import child_env, reviewer_token
 
 NOT_DEFAULT = "not-default-branch"
 UNKNOWN = "default-branch-unknown"
@@ -22,6 +22,8 @@ READ_SECONDS = 10
 def forge_default_branch(project):
     """The default branch the forge reports for the project, or None."""
     try:
+        if project.provider == "github" and project.url != "https://github.com/" + project.slug:
+            return None  # The token is only ever sent to the API of the host it belongs to.
         token = reviewer_token(project.provider, project.slug, project.checkout)
         if project.provider == "github":
             url = "https://api.github.com/repos/" + quote(project.slug, safe="/")
@@ -37,7 +39,7 @@ def forge_default_branch(project):
         response = httpx.get(url, headers=headers, timeout=READ_SECONDS, follow_redirects=False, **options)
         response.raise_for_status()
         branch = response.json().get("default_branch")
-    except (OSError, ValueError, AttributeError, ReviewError, httpx.HTTPError):
+    except Exception:  # noqa: BLE001 - any failure, the credential lookup included, means unknown.
         return None
     return branch if isinstance(branch, str) and branch else None
 
@@ -55,23 +57,16 @@ def ci_branches():
     return None, None
 
 
-def local_default_branch(root):
-    """The branch origin/HEAD names in a local checkout, or None."""
+def local_default_commit(root):
+    """The commit origin/HEAD points to in a local checkout, or None."""
     try:
-        result = subprocess.run(["git", "-C", str(root), "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"],
-                                env=child_env(), stdin=subprocess.DEVNULL, capture_output=True, timeout=READ_SECONDS)
+        result = subprocess.run(["git", "--no-replace-objects", "-C", str(root), "rev-parse", "-q", "--verify",
+                                 "refs/remotes/origin/HEAD^{commit}"], env=child_env(), stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=READ_SECONDS)
     except (OSError, subprocess.SubprocessError):
         return None
-    name = result.stdout.decode("utf-8", "replace").strip()
-    return name.removeprefix("origin/") if result.returncode == 0 and name.startswith("origin/") else None
-
-
-def branch_name(ref):
-    """A local base argument as a branch name: main, origin/main and their full refs are all main."""
-    for prefix in ("refs/remotes/origin/", "refs/heads/", "origin/"):
-        if ref.startswith(prefix):
-            return ref.removeprefix(prefix)
-    return ref
+    commit = result.stdout.decode("ascii", "replace").strip()
+    return commit if result.returncode == 0 and commit else None
 
 
 def withheld(args, change, root):
@@ -81,7 +76,8 @@ def withheld(args, change, root):
     elif getattr(args, "ci", False):
         target, default = ci_branches()
     else:
-        target, default = branch_name(args.base or ""), local_default_branch(root)
+        # Locally the rules come from the base commit itself, so it must be the commit origin/HEAD names.
+        target, default = change.base, local_default_commit(root)
     if not default or not target:
         return UNKNOWN
     return None if target == default else NOT_DEFAULT
