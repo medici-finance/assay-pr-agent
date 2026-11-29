@@ -325,11 +325,14 @@ def derive(db, project, number):
     indexed by path, wording and quote across the replay, so each sighting is read once.
     """
     heads, recorded, keys = defaultdict(list), {}, spellings(db, project, number)
+    # A head is placed by its first review under any spelling of the change.
     for head, path, start, end, key, raw, order in db.execute(f"""
+            WITH h AS (SELECT head, MIN(seen) AS seen, MIN(rowid) AS placed FROM reviewed_heads
+                       WHERE {matching("project", keys)} AND number=? GROUP BY head)
             SELECT f.head, f.path, f.start, f."end", f.digest, f.cited, f.rowid FROM findings f
-            LEFT JOIN reviewed_heads h ON h.project=f.project AND h.number=f.number AND h.head=f.head
-            WHERE {matching("f.project", keys)} AND f.number=? ORDER BY COALESCE(h.seen, 0), h.rowid, f.rowid""",
-            (*keys, number)):
+            LEFT JOIN h ON h.head=f.head
+            WHERE {matching("f.project", keys)} AND f.number=? ORDER BY COALESCE(h.seen, 0), h.placed, f.rowid""",
+            (*keys, number, *keys, number)):
         if (head, path, start, end, key) in recorded:
             # The same sighting recorded under two spellings of the change is one sighting.
             recorded[head, path, start, end, key] = min(recorded[head, path, start, end, key], order)

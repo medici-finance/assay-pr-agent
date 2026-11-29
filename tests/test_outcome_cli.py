@@ -270,6 +270,18 @@ class DispositionTests(unittest.TestCase):
         self.respell("https://github.com/ACME/app/pull", NEXT)
         self.assertEqual(self.run_cli()["outcomes"], {"open": 1, "repeated": 1})
 
+    def test_a_head_keeps_its_first_review_time_across_spellings(self):
+        first_seen = self.plan(FIRST)["seen"]
+        outcomes.commit(self.state, self.plan(NEXT, seen=first_seen + 1))
+        # A rerun of FIRST is written under the canonical key, with a later time of its own...
+        outcomes.commit(self.state, self.plan(FIRST, seen=first_seen + 2))
+        # ...but FIRST was first reviewed, finding nothing, under an older spelling before NEXT.
+        with closing(sqlite3.connect(self.state / outcomes.NAME)) as db, db:
+            db.execute("INSERT INTO reviewed_heads VALUES ('https://github.com/Acme/App/pull', 7, ?, ?)",
+                       (FIRST, first_seen))
+        current, = self.run_cli()["findings"]
+        self.assertEqual(current["head"], NEXT)
+
     def test_one_sighting_recorded_under_two_spellings_counts_once(self):
         self.post()
         with closing(sqlite3.connect(self.state / outcomes.NAME)) as db, db:
