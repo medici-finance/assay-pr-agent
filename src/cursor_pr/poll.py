@@ -154,14 +154,13 @@ class Jobs:
 
     def enqueue_automatic(self, project, number, head, *, once):
         # Zero identifies the automatic slot. Actual comments are positive and native check IDs use
-        # negative keys. Attempts remain in their own immutable, full-head ledger as the slot changes.
+        # negative keys. Preserve waiting rows, but give an eligible retry a new place at the tail.
         with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute("""INSERT INTO requests(project, number, comment, status, head)
+            db.execute("""INSERT OR REPLACE INTO requests(project, number, comment, status, head)
                 SELECT ?1, ?2, 0, 'queued', ?3 WHERE NOT EXISTS(
                     SELECT 1 FROM automatic_review_attempts WHERE project=?1 AND number=?2 AND (?4 OR head=?3))
-                ON CONFLICT(project, number, comment) DO UPDATE
-                    SET status='queued', head=excluded.head, attempts=0, prepared=NULL
-                    WHERE requests.status!='started'""", (project, number, head, once))
+                AND NOT EXISTS(SELECT 1 FROM requests WHERE project=?1 AND number=?2 AND comment=0
+                    AND (status='started' OR (status='queued' AND head=?3)))""", (project, number, head, once))
 
     def automatic_pin(self, job):
         with closing(sqlite3.connect(self.path)) as db:

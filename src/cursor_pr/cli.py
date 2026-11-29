@@ -28,7 +28,7 @@ from .config import (DEFAULT_MAX_FINDINGS, DEFAULT_MAX_INPUT_TOKENS, DEFAULT_VIS
 from .credentials import forge_credentials
 from .artifacts import forge_go_report
 from .checks import blob, go_report, scan_files
-from .sync import scan_checkout
+from .sync import scan_checkout, target_checkout
 from . import forge_status, inline
 from .discovery import COMMANDS, DROPPED_COMMANDS, context_comments, help_text
 from .engine import (MAX_FINDINGS, CursorFailure, fit_verification, merge_findings, pack, prompt_advisories, rank,
@@ -819,6 +819,15 @@ def help_answer(args):
             "help": sorted(COMMANDS), "findings": [], "cursor_invocations": 0, "cursor_usage": None}, 0
 
 
+def confirm_automatic_snapshot(args, snapshot):
+    first, target = snapshot
+    current, current_target = automatic_snapshot(args.change, args.expected_change_url, args.forge_project,
+                                                  args.expected_head)
+    if current_target != target or any(first.get(key) != current.get(key) for key in
+            ("baseRef", "authorId", "sourceRepoId", "targetRepoId")):
+        raise ReviewError("Automatic review eligibility changed")
+
+
 def execute_review(args, verification_resources):
     if args.help_comment:
         return help_answer(args)
@@ -848,11 +857,10 @@ def execute_review(args, verification_resources):
             number = args.change.rsplit("#", 1)[1]
             automatic_checkout = verification_resources.enter_context(scan_checkout(
                 root, project, number, expected_head, full_history=True))
-            change = automatic_git_change(root, automatic_checkout, first, target)
-            last, current_target = automatic_snapshot(args.change, args.expected_change_url, project, expected_head)
-            if current_target != target or any(first.get(key) != last.get(key) for key in
-                    ("baseRef", "authorId", "sourceRepoId", "targetRepoId")):
-                raise ReviewError("Automatic review eligibility changed during the patch read")
+            with target_checkout(root, automatic_checkout, project, first["baseRef"], target) as base_checkout:
+                change = automatic_git_change(base_checkout, automatic_checkout, first, target)
+            args.automatic_review_snapshot = first, target
+            confirm_automatic_snapshot(args, args.automatic_review_snapshot)
         else:
             change = forge_change(args.change, args.expected_change_url, project=project, with_description=True)
             if expected_head is not None and change.head != expected_head:
@@ -1197,7 +1205,8 @@ def run_request(args):
     if args.request:
         # Only a review asked for by comment can point at another comment command: a poller reads it.
         report["comment_request"] = True
-    if args.request and args.post:
+    automatic = getattr(args, "automatic_review_snapshot", None)
+    if args.request and args.post and automatic is None:
         prepare_publication(args, report, code)
     backend = report["provider"]
     if backend != "cursor":
@@ -1211,6 +1220,8 @@ def run_request(args):
         report["receipt"] = receipt.build(report)
     if args.post:
         try:
+            if automatic is not None:
+                confirm_automatic_snapshot(args, automatic)
             publish(args.change, report["head"], report, project=getattr(args, "forge_project", None),
                     state=getattr(args, "forge_state", None))
         except (ReviewError, OSError, ValueError, subprocess.TimeoutExpired) as err:

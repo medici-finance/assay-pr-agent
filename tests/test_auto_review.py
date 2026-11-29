@@ -15,6 +15,7 @@ from cursor_pr.config import AutoReview, load_config, project_from
 from cursor_pr.discovery import automatic_head, discover_automatic, poll_project
 from cursor_pr.poll import Jobs, cycle, run_review
 from cursor_pr.source import ReviewError, automatic_git_change, automatic_snapshot
+from cursor_pr.sync import target_checkout
 
 
 HEAD = "a" * 40
@@ -93,14 +94,18 @@ class AutomaticReviewTests(unittest.TestCase):
             cycle({project.key: project}, self.state, self.jobs, self.since, setup_changed=setup_changed)
             return review.mock_calls
 
-    def cli_dispatch(self, first, last, project):
+    def cli_dispatch(self, first, last, project, *, publication=None):
         stdout, stderr = io.StringIO(), io.StringIO()
 
         def supervised(args, *, cwd, env):
             with patch.dict(os.environ, env, clear=True), patch("sys.argv", ["cursor-review", *args[4:]]), \
-                 patch("cursor_pr.source.run_forge", side_effect=[first, last]), \
-                 patch("cursor_pr.cli.publish"), redirect_stdout(stdout), redirect_stderr(stderr):
+                 patch("cursor_pr.source.run_forge", side_effect=[first, last, publication or last]), \
+                 patch("cursor_pr.cli.publish") as summary, \
+                 patch("cursor_pr.cli.forge_status.outcome", return_value="skipped") as status, \
+                 patch("cursor_pr.cli.inline.outcome", return_value={}) as inline, \
+                 redirect_stdout(stdout), redirect_stderr(stderr):
                 cli.main()
+            self.publication_calls = summary.call_count, status.call_count, inline.call_count
             return stdout.getvalue()
 
         with patch("cursor_pr.poll.poll_project"), patch("cursor_pr.poll.supervised", side_effect=supervised):
@@ -259,6 +264,56 @@ class AutomaticReviewTests(unittest.TestCase):
             self.assertEqual(events, ["manual", "discovery", 3])
             cycle({self.project.key: self.project}, self.state, self.jobs, self.since)
             self.assertEqual(events, ["manual", "discovery", 3, "discovery", 4])
+
+    def test_retry_before_model_moves_behind_an_already_queued_automatic_job(self):
+        self.jobs.enqueue_automatic(self.project.key, 3, HEAD, once=False)
+        self.jobs.enqueue_automatic(self.project.key, 4, NEXT, once=False)
+        failed = self.jobs.next(automatic=True)
+        self.assertEqual(failed, (self.project.key, 3, 0))
+        self.jobs.finish(failed, "failed")
+        self.jobs.enqueue_automatic(self.project.key, 3, HEAD, once=False)
+        self.jobs.enqueue_automatic(self.project.key, 4, NEXT, once=False)
+        self.assertEqual(self.jobs.next(automatic=True), (self.project.key, 4, 0))
+
+    def test_managed_divergent_target_is_fetched_and_must_match_the_snapshot(self):
+        base, _, head = self.history()
+        upstream = self.state / "upstream"
+        subprocess.run(["git", "clone", "-q", "--no-local", str(self.state), str(upstream)], check=True)
+        subprocess.run(["git", "-C", str(upstream), "checkout", "-q", "-b", "release/stable", base], check=True)
+        subprocess.run(["git", "-C", str(upstream), "-c", "user.name=Fixture",
+                        "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty",
+                        "-qm", "release"], check=True)
+        target = subprocess.check_output(["git", "-C", str(upstream), "rev-parse", "HEAD"], text=True).strip()
+        project = replace(self.project, managed=True)
+
+        def sync(provider, url, directory, ref, depth, password, cwd):
+            self.assertEqual((provider, url, ref, depth, password, cwd),
+                             ("github", project.url, "refs/heads/release/stable", 0, "fixture-file", self.state))
+            subprocess.run(["git", "clone", "-q", "--no-local", "--branch", "release/stable",
+                            str(upstream), str(directory / "current")], check=True)
+
+        with patch("cursor_pr.sync.reviewer_token_file", return_value="fixture-file"), \
+             patch("cursor_pr.sync.sync_ref", side_effect=sync) as fetch:
+            with target_checkout(self.state, self.state, project, "release/stable", target) as repo:
+                context = self.detail(headSha=head, baseRef="release/stable")
+                diff = automatic_git_change(repo, self.state, context, target)
+                self.assertEqual((diff.head, diff.base, diff.patch_base), (head, target, base))
+            with self.assertRaisesRegex(ReviewError, "target moved during fetch"):
+                with target_checkout(self.state, self.state, project, "release/stable", NEXT):
+                    self.fail("accepted a moved branch")
+            self.assertEqual(fetch.call_count, 2)
+
+    def test_same_head_retarget_before_publish_suppresses_all_forge_writes_and_keeps_attempt(self):
+        base, _, last = self.history()
+        self.discover(last)
+        detail = self.detail(headSha=last, baseSha=base, changedFiles=0)
+        output, _ = self.cli_dispatch(detail, detail, self.project,
+                                      publication=detail | {"baseRef": "outside-policy"})
+        self.assertEqual(json.loads(output)["publication"], "failed")
+        self.assertEqual(self.publication_calls, (0, 0, 0))
+        self.assertTrue(self.jobs.automatic_spent(self.project.key, 3))
+        self.discover(last)
+        self.assertIsNone(self.jobs.next())
 
     def test_project_default_selects_tier_and_automatic_request_posts_expected_head(self):
         self.discover()

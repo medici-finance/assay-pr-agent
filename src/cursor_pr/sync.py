@@ -68,6 +68,36 @@ def scan_checkout(root, project, number, head, *, full_history=False):
         yield root
 
 
+@contextmanager
+def target_checkout(root, checkout, project, target_ref, target_sha):
+    """Use local target history or fetch the authorized ref without writing the shared checkout."""
+    for repo in dict.fromkeys((checkout, root)):
+        try:
+            resolved = git(repo, "--no-replace-objects", "rev-parse", "--verify", "--end-of-options",
+                           target_sha + "^{commit}").decode().strip()
+        except ReviewError:
+            continue
+        if resolved == target_sha:
+            yield repo
+            return
+    if not project.managed:
+        raise ReviewError("Automatic review target commit is missing from the local checkout")
+    ref = "refs/heads/" + target_ref
+    git(root, "check-ref-format", ref)
+    with tempfile.TemporaryDirectory(prefix="review-target-") as tmp:
+        directory = Path(tmp)
+        candidate = directory / "current"
+        password = reviewer_token_file(project.provider, project.slug, root)
+        try:
+            sync_ref(project.provider, project.url, directory, ref, 0, password, root)
+            checked = git(candidate, "--no-replace-objects", "rev-parse", "--verify", "HEAD^{commit}").decode().strip()
+        except (OSError, subprocess.SubprocessError, ReviewError) as err:
+            raise ReviewError("Automatic review target could not be fetched") from err
+        if checked != target_sha:
+            raise ReviewError("Automatic review target moved during fetch")
+        yield candidate
+
+
 def main():
     state = state_dir().resolve()
     marker = Path("/tmp/sync-ready")
