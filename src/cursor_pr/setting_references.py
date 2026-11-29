@@ -249,13 +249,14 @@ def scan(root, head, files, *, base_root, base):
             if not (file.absent and file.known_no_text):
                 discovery["unavailable_patches"] = discovery.get("unavailable_patches", 0) + 1
             continue
+        if "setdefault" not in file.patch:
+            # Only a patch that reaches the hunk parser uses the patch budget.
+            continue
         patch_room = min(remaining_patch, MAX_PATCH_BYTES)
         if (len(file.patch) > patch_room
                 or (patch_bytes := len(file.patch.encode("utf-8", errors="surrogatepass"))) > patch_room):
             return limited("patch size limit reached while looking for possible renames")
         remaining_patch -= patch_bytes
-        if "setdefault" not in file.patch:
-            continue
         result = replacements(file)
         if result is None:
             # This patch mentions a setting default, so a rename it holds must stay disclosed.

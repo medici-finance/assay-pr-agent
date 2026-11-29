@@ -295,6 +295,22 @@ class SettingReferenceTests(unittest.TestCase):
         self.assertEqual(5, group["reference_count"])
         self.assertIn({"path": "dotted.py", "line": 2}, group["references"])
 
+    def test_large_patch_without_a_declaration_does_not_use_the_patch_budget(self):
+        self.write("settings.py", 'import os\nos.environ.setdefault("OLD_SETTING", "off")\n')
+        self.write("generated.py", "import os\n" + "value = 1\n" * 50)
+        self.base = self.commit("generated module")
+        self.write("settings.py", 'import os\nos.environ.setdefault("NEW_SETTING", "off")\n')
+        self.write("generated.py", "import os\n" + "value = 2\n" * 50)
+        head = self.commit("regenerate and rename")
+        files = local_change(self.root, self.base, head).files
+        declaration = next(file for file in files if file.path == "settings.py")
+        room = len(declaration.patch.encode("utf-8"))
+        with patch.object(setting_references, "MAX_PATCH_BYTES", room), \
+                patch.object(setting_references, "MAX_REQUEST_PATCH_BYTES", room):
+            report = setting_references.scan(self.root, head, files, base_root=self.root, base=self.base)
+        self.assertNotIn("reason", report)
+        self.assertEqual(3, report["groups"][0]["reference_count"])
+
     def test_unrelated_paths_do_not_use_the_changed_python_file_limit(self):
         change = local_change(self.root, self.base, self.head)
         other_files = [File("file1.js", "patch", "M"), File("file2.js", "patch", "M")]
