@@ -18,7 +18,7 @@ import httpx
 from unidiff.errors import UnidiffParseError
 import yaml
 
-from . import context, drift, engine, history, providers, receipt, sarif, scanners
+from . import context, drift, engine, history, monthly_budget, providers, receipt, sarif, scanners
 from .scanners import fence
 from .login import auth_mode, login_directory
 from .setup import (locked, apply_saved_setup, load_provider_key, max_findings, max_input_tokens, state_dir,
@@ -266,9 +266,16 @@ def run_pass(row, prompt, anchors, args, source, *, cap, timeout, originals=None
     before = engine.started
     if args.explain_dropped and originals is None:
         options["explain_dropped"] = True
+    project = getattr(args, "forge_project", None)
+    if project is not None and (project.monthly_input_tokens is not None or monthly_budget.ENV in os.environ):
+        state = getattr(args, "forge_state", None) or state_dir().resolve()
+        options["reserve_input"] = lambda: monthly_budget.reserve_project(state, project, row["estimated_input_tokens"])
     try:
         answer, cached = review(prompt, args.model, anchors, args.cache_dir, source,
                                 limit=cap, timeout=timeout, originals=originals, **options)
+    except monthly_budget.Denied as err:
+        row.update(state="monthly-budget-skipped", model_invocations=0, budget_reason=str(err))
+        return None, str(err)
     except CursorFailure as err:
         row.update(state="failed", model_invocations=engine.started - before)
         if row["model_invocations"] and err.usage is not None:
@@ -531,6 +538,8 @@ def publish(address, head, report, *, project=None, state=None):
     intro, body = body, []
     tier = report.get("tier", "regular")
     explain_dropped = report.get("explain_dropped")
+    if any(row["state"] == "monthly-budget-skipped" for row in report.get("passes", ())):
+        body.append("Monthly input-token allowance skipped one or more provider calls.")
     if explain_dropped:
         request = report.get("diagnostic_request")
         intro.append(f"Rejection details for request {request}." if request is not None else "Rejection details.")
@@ -608,6 +617,13 @@ def publish(address, head, report, *, project=None, state=None):
             body.append(f"- {fence(item['path'])}:{item['line']} — {detail}")
     if summarized:
         body.append(f"Scanner diagnostics also reported on the base: {summarized}.")
+    if advisory := report.get("pre_existing_advisories"):
+        body.append(f"Pre-existing scanner advisories: {len(advisory['items'])} (limit {advisory['cap']}).")
+        for item in advisory["items"]:
+            body.append(f"- {fence(item['path'], 120)}: {fence(item['rule'], 32)} at "
+                        f"base line {item['base']['line']} and head line {item['head']['line']}.")
+        for reason, count in sorted(advisory["omitted"].items()):
+            body.append(f"- Omitted due to {reason}: {count}.")
     if report.get("static_checks"):
         body.extend(["", *scanners.summary(report["static_checks"]), ""])
     if "qualgen" in report:
@@ -764,6 +780,8 @@ def parser():
                         "saved " + ", ".join(FINDINGS_SETTINGS.values()) + " setting for that tier)")
     p.add_argument("--tier", choices=list(TIERS), default="regular",
                    help="Review depth: mid and max add context beyond the patch at 2 and 10 times the token limit")
+    p.add_argument("--pre-existing-advisories", action="store_true",
+                   help="Show bounded pre-existing scanner advisories with exact base/head evidence")
     p.add_argument("--estimate", action="store_true", help="Prepare the inputs and report cost estimate without calling the model")
     p.add_argument("--cache-dir", type=Path, default=Path(os.getenv("XDG_CACHE_HOME", Path.home()/".cache"))/"cursor-pr-review")
     p.add_argument("--post", action="store_true", help="Publish a head-bound summary with --change")
@@ -795,7 +813,7 @@ def help_answer(args):
     if (not args.change or not args.post or args.visual or args.explain_dropped or args.tier != "regular" or args.max_findings is not None
             or args.sarif or args.estimate or args.path or args.head or args.go_report or args.go_analysis_producer
             or args.qualgen_store or args.max_input_tokens is not None or getattr(args, "forge_status", False)
-            or getattr(args, "expected_head", None) is not None):
+            or getattr(args, "expected_head", None) is not None or args.pre_existing_advisories):
         raise ReviewError("--help-comment answers a forge change with fixed text: it takes --change with --post "
                           "and no review option")
     if bool(args.queue) != bool(args.request):
@@ -821,6 +839,8 @@ def execute_review(args, verification_resources):
         raise ReviewError("--visual has no tiers and reports no findings: it takes neither --tier nor --max-findings")
     if args.visual and args.sarif:
         raise ReviewError("--visual reports no findings, so there is nothing to write with --sarif")
+    if args.visual and args.pre_existing_advisories:
+        raise ReviewError("--visual reports no findings, so it shows no --pre-existing-advisories")
     root = args.repo.resolve()
     expected_head = getattr(args, "expected_head", None)
     if expected_head is not None and (not args.change or not valid_sha(expected_head)):
@@ -879,7 +899,13 @@ def execute_review(args, verification_resources):
             all_files = classify_absent(checkout, change.head, all_files, base_root=root, base=patch_base,
                                         supplied_base=bool(change.patch_base))
             files = all_files[:len(files)]
-        checks = scan_files(checkout, change.head, files, base_root=root, base=patch_base)
+        advisory = None
+        proof = {}
+        if args.pre_existing_advisories:
+            cap = {"regular": 3, "mid": 4, "max": 6}[args.tier]
+            advisory = dict(cap=cap, items=[], omitted=Counter())
+            proof["advisories"] = advisory
+        checks = scan_files(checkout, change.head, files, base_root=root, base=patch_base, **proof)
         deadline = time.monotonic() + 180
         for tool, path in missing:
             remaining = deadline - time.monotonic()
@@ -1030,6 +1056,8 @@ def execute_review(args, verification_resources):
               "verification": {"state": "not-needed"}, "delivered": planned_tier, "max_findings": caps[tier]}
     if expected_head is not None and valid_sha(change.base) and valid_sha(patch_base):
         report["review_revisions"] = {"base": change.base, "preimage": patch_base}
+    if advisory is not None:
+        report["pre_existing_advisories"] = advisory
     if static:
         report["static_checks"] = [static[key] for key in sorted(static)]
     if backend == "cursor" and os.getenv("REVIEW_CURSOR_TEAM_ID"):
@@ -1110,7 +1138,7 @@ def execute_review(args, verification_resources):
         return dict(report, state="findings-dropped"), 2
     unverified = tier != "regular" and any(f.get("verification_status") == "unverified" for f in findings)
     lowered = ((has_text and report["delivered"] != tier) or report["verification"]["state"] == "unavailable" or unverified
-               or any(row["state"] == "failed" for row in passes))
+               or any(row["state"] in ("failed", "monthly-budget-skipped") for row in passes))
     incomplete = bool(omitted or any(c["state"] != "complete" for c in [*checks, *static.values()]))
     if degraded or lowered:
         report["state"] = "degraded"
@@ -1156,6 +1184,8 @@ def visual_review(args, change, files, all_files, checks, static, qualgen, drift
         answer, error = run_pass(row, prompt, anchors, args, change.identity, cap=MAX_FINDINGS, timeout=TIMEOUTS["regular"],
                                  parse=visual.parse_answer, version=visual.VERSION)
         report.update(cursor_invocations=row["model_invocations"], cursor_usage=row.get("model_usage"))
+        if row["state"] == "monthly-budget-skipped":
+            report["monthly_budget"] = row["budget_reason"]
         if answer is None:
             # The map and the deterministic evidence are kept even if the model failed.
             counts["failed"] = len(shown)

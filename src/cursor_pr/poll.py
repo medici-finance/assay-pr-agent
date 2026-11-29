@@ -298,6 +298,8 @@ def review_options(project, state, tier, private_budget=None):
         argv.extend(["--max-findings", os.environ[FINDINGS_SETTINGS[tier]]])
     if os.getenv("REVIEW_MODEL"):
         argv.extend(["--model", os.environ["REVIEW_MODEL"]])
+    if not visual and os.getenv("REVIEW_PRE_EXISTING_ADVISORIES") == "1":
+        argv.append("--pre-existing-advisories")
     if visual:
         argv.append("--visual")
     elif tier != "regular":
@@ -334,7 +336,8 @@ def run_review(project, number, state, tier="regular", comment=None, *, private_
     env["REVIEW_STATE_DIR"] = str(state)
     env["REVIEW_FORGE_PROJECT"] = json.dumps(dict(provider=project.provider, url=project.url,
         managed=project.managed, checkout=str(project.checkout), requester_ids=sorted(project.requesters),
-        visibility=project.visibility, gitlab_base=project.url.removesuffix("/" + project.slug)))
+        visibility=project.visibility, monthly_input_tokens=project.monthly_input_tokens,
+        gitlab_base=project.url.removesuffix("/" + project.slug)))
     for key in ("REVIEW_PROJECTS", *SETUP_INPUTS):
         env.pop(key, None)
     for key in list(env):
