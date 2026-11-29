@@ -20,7 +20,7 @@ from .config import FINDINGS_SETTINGS, load_config
 from .shepherd_queue import ShepherdQueue
 from .shepherd_settings import SettingsUnavailable, locked_settings
 from .credentials import SETUP_INPUTS, forge_credentials
-from .discovery import ROLE_CACHE_SECONDS, poll_project, refresh_shepherd_commands
+from .discovery import poll_project, refresh_shepherd_commands
 from .manager import ConfigurationWatch
 from .login import auth_mode, ensure_session, login_directory
 from . import acknowledge, buildinfo, history, setup, providers, requester_access
@@ -61,8 +61,11 @@ class Jobs:
         # after which the saved wall-clock times are all there is.
         self.read = {}
         self.role_pending = {}
-        # Writer checks that passed at intake, by (project, change, author), until a steady-clock expiry.
+        # Writer checks that passed at intake, by (project, change, author), with the project's intake
+        # pass that made them. One is reused only on the next pass, so retrying a note read there does not
+        # repeat it. Only intake uses it: dispatch and every model pass check the current role again.
         self.role_passed = {}
+        self.role_polls = {}
         settled = []
         with closing(sqlite3.connect(self.path)) as db, db:
             # One transaction for the schema and the recovery: sqlite3 opens none for DDL by itself,
@@ -145,14 +148,17 @@ class Jobs:
                 db.execute("INSERT INTO acknowledgements (project, number, comment) VALUES (?,?,?)",
                            (project, number, comment))
 
+    def begin_role_poll(self, project):
+        current = self.role_polls[project] = self.role_polls.get(project, 0) + 1
+        self.role_passed = {key: made for key, made in self.role_passed.items()
+                            if key[0] != project or made >= current - 1}
+
     def role_cached(self, project, number, author):
-        return self.role_passed.get((project, number, author), 0) > time.monotonic()
+        return (project, number, author) in self.role_passed
 
     def cache_role(self, project, number, author, decision):
-        now = time.monotonic()
-        self.role_passed = {key: expiry for key, expiry in self.role_passed.items() if expiry > now}
         if decision is True:
-            self.role_passed[project, number, author] = now + ROLE_CACHE_SECONDS
+            self.role_passed[project, number, author] = self.role_polls.get(project, 0)
         else:
             self.role_passed.pop((project, number, author), None)
 

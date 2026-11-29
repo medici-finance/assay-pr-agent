@@ -135,7 +135,7 @@ class RequesterAccessTests(unittest.TestCase):
 
         def run(project, number, state):
             nonlocal current
-            current += 600  # A review takes minutes; only the permission lookups share the deadline.
+            current += 600  # A review takes minutes; it must not affect the checks of the requests after it.
             dispatched.append(number)
             return "reviewed"
 
@@ -474,9 +474,9 @@ class RequesterAccessTests(unittest.TestCase):
             current += 4
             return True
 
-        def note_read(project, number, note, *, deadline):
+        def note_read(project, number, note, *, seconds):
             nonlocal current
-            self.assertEqual(deadline, current + discovery.NOTE_SECONDS)
+            self.assertEqual(seconds, discovery.NOTE_SECONDS)
             current += 4
             return dict(id=note["databaseId"])
 
@@ -489,7 +489,7 @@ class RequesterAccessTests(unittest.TestCase):
         self.assertTrue(jobs.recorded(project.key, 3, 81))
         self.assertEqual(jobs.requester((project.key, 3, 81)), 42)
 
-    def test_a_passed_role_check_is_reused_briefly_when_only_the_note_read_failed(self):
+    def test_a_passed_role_check_is_reused_on_the_next_pass_when_only_the_note_read_failed(self):
         project = self.gitlab
         since = datetime(2026, 1, 1, tzinfo=timezone.utc)
         jobs = Jobs(self.state)
@@ -497,7 +497,7 @@ class RequesterAccessTests(unittest.TestCase):
         reads = [httpx.ConnectError("note read failed"), dict(id=81), httpx.ConnectError("note read failed"),
                  dict(id=82)]
 
-        def note_read(project, number, note, *, deadline):
+        def note_read(project, number, note, *, seconds):
             result = reads.pop(0)
             if isinstance(result, Exception):
                 raise result
@@ -512,13 +512,12 @@ class RequesterAccessTests(unittest.TestCase):
              patch.object(requester_access, "allowed", return_value=True) as lookup, \
              self.assertLogs("cursor_pr.discovery", level="ERROR"):
             discovery.poll_project(project, jobs, since)
-            current += discovery.ROLE_CACHE_SECONDS - 1
+            current += 3600  # However long the poll interval, the next intake pass reuses the check.
             discovery.poll_project(project, jobs, since)
             self.assertTrue(jobs.recorded(project.key, 3, 81))
             self.assertEqual(lookup.call_count, 1)
-            # After the cache expires, intake asks the forge again.
+            # A pass later the check is no longer reused, and intake asks the forge again.
             notes = [self.review_note(project, 3, 42, 82)]
-            current += 2
             discovery.poll_project(project, jobs, since)
             discovery.poll_project(project, jobs, since)
         self.assertTrue(jobs.recorded(project.key, 3, 82))
@@ -531,7 +530,7 @@ class RequesterAccessTests(unittest.TestCase):
         notes = [self.review_note(project, 3, 42, comment) for comment in (81, 82, 83)]
         read = []
 
-        def note_read(project, number, note, *, deadline):
+        def note_read(project, number, note, *, seconds):
             read.append(note["databaseId"])
             return dict(id=note["databaseId"])
 
@@ -590,6 +589,26 @@ class RequesterAccessTests(unittest.TestCase):
              patch.object(requester_access, "reviewer_token", side_effect=refresh), \
              patch.object(requester_access.time, "monotonic", side_effect=lambda: current):
             self.assertIs(requester_access.allowed(self.github, 3, 42), True)
+
+    def test_a_gitlab_credential_wait_does_not_use_up_the_note_read_time(self):
+        project = self.gitlab
+        note = self.review_note(project, 3, 42, 81)
+        current = 100.0
+
+        def notes(project, number):
+            nonlocal current
+            current += discovery.NOTE_SECONDS + 1  # The token read waited on another process's lock.
+            return "https://gitlab.example/api/v4/projects/acme%2Fapp/merge_requests/3/notes", "test-token"
+
+        async def read(url, token, deadline):
+            self.assertEqual(deadline, current + discovery.NOTE_SECONDS)
+            return None
+
+        with patch.object(discovery, "gitlab_notes", side_effect=notes), \
+             patch.object(discovery.time, "monotonic", side_effect=lambda: current), \
+             patch.object(requester_access, "gitlab_note", side_effect=read) as reader:
+            self.assertIsNone(discovery.verified_gitlab_note(project, 3, note, seconds=discovery.NOTE_SECONDS))
+        reader.assert_called_once()
 
     def test_allowlist_intake_keeps_the_author_for_a_later_switch_to_forge_write(self):
         allowlist = project_from(dict(provider="github", url=self.github.url, checkout=str(self.state),
@@ -662,7 +681,7 @@ class RequesterAccessTests(unittest.TestCase):
         notes = [self.review_note(project, 3, author, comment) for author, comment in [(41, 81), (42, 82)]]
         jobs = Jobs(self.state)
 
-        def note_read(project, number, note, *, deadline=None):
+        def note_read(project, number, note, *, seconds=None):
             if note["authorId"] == 41:
                 raise httpx.ConnectError("note read failed")
             return dict(id=note["databaseId"])

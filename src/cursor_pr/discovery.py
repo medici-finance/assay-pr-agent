@@ -21,9 +21,6 @@ ROLE_LOOKUPS_PER_PROJECT = 16
 NOTE_READS_PER_PROJECT = 16
 # Each forge call has its own time limit, so no lookup can use up the time of the next one.
 NOTE_SECONDS = 15
-# A writer check that passed at intake is kept briefly, so retrying a note read does not repeat it.
-# Only intake uses it: dispatch and every model pass check the current role again.
-ROLE_CACHE_SECONDS = 60
 # A request is a comment holding exactly one of these commands. The value is the review tier, or
 # "visual" for the comment that explains the change instead of looking for defects in it.
 # "help" is the comment that lists these commands, which no model takes part in.
@@ -160,20 +157,21 @@ def context_comments(project, number):
             and author["id"] in project.requesters and not author.get("bot")]
 
 
-def verified_gitlab_note(project, number, note, *, deadline=None):
+def verified_gitlab_note(project, number, note, *, seconds=None):
     """GitLab's own copy of a listed command note, or None unless it is a public, unedited note by the same human."""
     # The list adapter omits note visibility and rounds GitLab timestamps to
     # seconds. Check both on this single candidate before a public response.
     notes_url, token = gitlab_notes(project, number)
     url = f"{notes_url}/{note['databaseId']}"
-    if deadline is None:
+    if seconds is None:
         response = httpx.get(url, headers={"PRIVATE-TOKEN": token}, follow_redirects=False, timeout=15, **client_options())
         if response.status_code == 404:
             return None
         response.raise_for_status()
         latest = response.json()
     else:
-        latest = asyncio.run(requester_access.gitlab_note(url, token, deadline))
+        # The time limit starts after the token is in hand, so a credential wait cannot use it up.
+        latest = asyncio.run(requester_access.gitlab_note(url, token, time.monotonic() + seconds))
     if not isinstance(latest, dict):
         return None
     author, body = latest.get("author"), latest.get("body")
@@ -266,8 +264,7 @@ def record_review(project, jobs, number, note, acknowledge, *, bounded=False):
             if not bounded:
                 public = public_gitlab_request(project, number, note)
             else:
-                public = verified_gitlab_note(project, number, note,
-                                              deadline=time.monotonic() + NOTE_SECONDS) is not None
+                public = verified_gitlab_note(project, number, note, seconds=NOTE_SECONDS) is not None
         except (OSError, ValueError, ReviewError, httpx.HTTPError, RecursionError):
             log.exception("Could not verify GitLab note %s!%d/%d", project.slug, number, comment)
             return None
@@ -287,6 +284,7 @@ def record_writer_reviews(project, jobs, candidates, acknowledge):
     # unavailable go last, so neither new requests nor retries can hold back the others for good.
     # Each poll looks up at most ROLE_LOOKUPS_PER_PROJECT identities and reads at most
     # NOTE_READS_PER_PROJECT GitLab notes; the rest wait in this order for the next poll.
+    jobs.begin_role_poll(project.key)
     waiting, retried = jobs.role_pending.get(project.key, ((), ()))
     known = {*waiting, *retried}
     order = [key for key in waiting if key in candidates] + [key for key in candidates if key not in known]
