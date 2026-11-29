@@ -13,7 +13,7 @@ import httpx
 
 from cursor_pr import auto_preferences, cli, context
 from cursor_pr.config import AutoReview, project_from
-from cursor_pr.discovery import poll_project
+from cursor_pr.discovery import poll_project, refresh_auto_preferences
 from cursor_pr.poll import Jobs, cycle, verify_deferred_preferences
 from cursor_pr.source import ReviewError
 
@@ -494,6 +494,48 @@ class AutomaticPreferenceTests(unittest.TestCase):
             self.assertEqual([(first, 3)], visited)
             verify_deferred_preferences(projects, self.jobs, since, list(reversed(deferred)), lambda: False)
         self.assertEqual([(first, 3), (first, 4), (second, 3), (first, 3)], visited)
+
+    def test_deferred_verification_reaches_later_note_after_a_timeout_in_the_same_thread(self):
+        project = project_from(dict(provider="gitlab", url="https://gitlab.com/acme/api", checkout=str(self.state),
+            requester_ids=[9], auto_review=dict(mode="manual", contributors=[7], target_branches=["main"])))
+        key = project.key
+        since = self.since[key] = self.jobs.activated(key)
+        stop = self.note("/review unsubscribe", 1, project=project)
+        subscribe = self.note("/review subscribe", 2, project=project)
+        notes = [stop, subscribe]
+        visited, now = [], 0
+
+        def detail(url, *, timeout, **_):
+            nonlocal now
+            comment = int(url.rpartition("/")[2])
+            visited.append(comment)
+            request = httpx.Request("GET", url)
+            if comment == 1:
+                now += timeout
+                raise httpx.ReadTimeout("The first note used the verification window", request=request)
+            return httpx.Response(200, request=request, json=dict(
+                id=comment, author={"id": 9}, body=subscribe["body"],
+                created_at=subscribe["createdAt"], updated_at=subscribe["updatedAt"],
+                internal=False, confidential=False, system=False, noteable_type="MergeRequest", noteable_iid=3))
+
+        with patch.dict("os.environ", GITLAB_API_BASE="https://gitlab.com/api/v4"), \
+                patch("cursor_pr.discovery.reviewer_token", return_value="test"), \
+                patch("cursor_pr.discovery.httpx.get", side_effect=detail), \
+                patch("cursor_pr.discovery.comment_threads", return_value=({3: notes}, True)), \
+                patch("cursor_pr.poll.time.monotonic", side_effect=lambda: now), \
+                self.assertLogs("cursor_pr.discovery", level="ERROR"):
+            work = [(key, 3, notes)]
+            verify_deferred_preferences({key: project}, self.jobs, self.since, work, lambda: False)
+            self.assertEqual([1], visited)
+            self.assertIsNone(self.jobs.auto_preference(project, 3))
+            verify_deferred_preferences({key: project}, self.jobs, self.since, work, lambda: False)
+            self.assertEqual([1, 2, 1], visited)
+            self.assertEqual(("subscribed", 9), self.jobs.auto_preference(project, 3))
+            receipt = self.jobs.next(automatic=False)
+            self.assertEqual((key, 3, 2), receipt)
+            self.assertEqual("auto-subscribe", self.jobs.tier(receipt))
+            with closing(sqlite3.connect(self.jobs.path)) as db:
+                self.assertFalse(refresh_auto_preferences(project, 3, db, since))
 
     def test_earlier_comments_keep_discussion_that_uses_a_receipt_heading(self):
         receipt = auto_preferences.receipt(12, "subscribed", "on-push", True)

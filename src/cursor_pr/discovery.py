@@ -4,6 +4,7 @@ from contextlib import closing
 from datetime import datetime
 from itertools import batched
 import logging
+from operator import itemgetter
 import os
 import sqlite3
 import time
@@ -228,7 +229,8 @@ def exact_gitlab_time(project, number, note, since, *, timeout=15):
     return created.timestamp() if created.tzinfo is not None and created >= since else None
 
 
-def auto_preference_commands(project, number, notes, db, since, *, acknowledge=False, deadline=None):
+def auto_preference_commands(project, number, notes, db, since, *, acknowledge=False, deadline=None,
+                             note_cursors=None):
     changed = False
     verified = True
     reopening = auto_preferences.boundary_pending(db, project, number)
@@ -238,18 +240,28 @@ def auto_preference_commands(project, number, notes, db, since, *, acknowledge=F
             return False, False
         auto_preferences.observe_boundary(db, project, number, max(identifiers, default=0))
     listed = since.replace(microsecond=0)
-    for note in notes:
+    candidates = [note for note in notes if is_request(project, number, note, listed, auto_preferences.COMMANDS)
+                  and 0 < note["databaseId"] < 2**63]
+    thread = project.key, number
+    if note_cursors is not None:
+        # A single slow note can use this conversation's entire allotted verification time.
+        # Resume after that note when the poller returns to the conversation.
+        by_id = itemgetter("databaseId")
+        candidates.sort(key=by_id)
+        offset = bisect_right(candidates, note_cursors.get(thread, 0), key=by_id)
+        candidates = candidates[offset:] + candidates[:offset]
+    for note in candidates:
         if deadline is not None and time.monotonic() >= deadline:
             return changed, False
-        if not is_request(project, number, note, listed, auto_preferences.COMMANDS):
-            continue
         comment = note["databaseId"]
-        if not 0 < comment < 2**63 or auto_preferences.recorded(db, project, number, comment):
+        if auto_preferences.recorded(db, project, number, comment):
             continue
         if project.provider == "gitlab":
             timeout = 15 if deadline is None else min(15, deadline - time.monotonic())
             if timeout <= 0:
                 return changed, False
+            if note_cursors is not None:
+                note_cursors[thread] = comment
             try:
                 created = exact_gitlab_time(project, number, note, since, timeout=timeout)
             except (OSError, ValueError, ReviewError, httpx.HTTPError):
@@ -268,6 +280,8 @@ def auto_preference_commands(project, number, notes, db, since, *, acknowledge=F
                                            acknowledge=acknowledge)
     if reopening and verified and (deadline is None or time.monotonic() < deadline):
         auto_preferences.seal_boundary(db, project, number)
+    if verified and note_cursors is not None:
+        note_cursors.pop(thread, None)
     return changed, verified
 
 

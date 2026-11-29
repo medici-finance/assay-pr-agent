@@ -67,6 +67,7 @@ class Jobs:
         self.automatic_cursor = {}
         self.automatic_project_cursor = ""
         self.deferred_preference_cursor = ("", 0)
+        self.deferred_note_cursors = {}
         settled = []
         with closing(sqlite3.connect(self.path)) as db, db:
             # One transaction for the schema and the recovery: sqlite3 opens none for DDL by itself,
@@ -171,6 +172,11 @@ class Jobs:
 
     def subscribed_changes(self, project, numbers, complete=None):
         open_numbers = set(numbers)
+        if complete:
+            self.deferred_note_cursors = {
+                thread: comment for thread, comment in self.deferred_note_cursors.items()
+                if thread[0] != project.key or thread[1] in open_numbers
+            }
         with closing(sqlite3.connect(self.path)) as db:
             if complete is not None:
                 auto_preferences.reconcile_open(db, project, open_numbers, complete)
@@ -654,7 +660,8 @@ def verify_deferred_preferences(projects, jobs, since, deferred, setup_changed, 
             jobs.deferred_preference_cursor = key, number
             try:
                 auto_preference_commands(projects[key], number, notes, db, since[key],
-                                         acknowledge=acknowledge, deadline=deadline)
+                                         acknowledge=acknowledge, deadline=deadline,
+                                         note_cursors=jobs.deferred_note_cursors)
             except (OSError, sqlite3.Error):
                 log.exception("Automatic review preference verification failed for %s #%d", key, number)
 
