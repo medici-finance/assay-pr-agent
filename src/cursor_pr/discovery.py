@@ -21,7 +21,8 @@ log = logging.getLogger(__name__)
 # Forge reads for writer requests per cycle, for intake and queued requests together.
 REQUESTS_PER_CYCLE = 48
 # The most forge API requests each kind of check can send. A role check reads the change, the account
-# and the role; a missing change also reads its project. Author recovery reads the change and the comment.
+# and the role; a missing change reads its project instead and stops there. Author recovery reads the
+# change and the comment, or the change and its project when the change is missing.
 ROLE_REQUESTS, NOTE_REQUESTS, AUTHOR_REQUESTS = 3, 1, 2
 # Each forge call has its own time limit, so no lookup can use up the time of the next one.
 NOTE_SECONDS = 15
