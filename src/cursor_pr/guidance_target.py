@@ -183,17 +183,24 @@ def ci_target_tip(root, target):
     return None
 
 
+DEFAULT_PORTS = {"https": 443, "http": 80}
+
+
 def project_address(url):
-    """A repository URL as scheme, host and path, without credentials, port or `.git`, or None."""
+    """A repository URL as scheme, host, port and path, without credentials or `.git`, or None.
+
+    Only a scheme's default port is dropped, and http stays distinct from https.
+    """
     try:
         parts = urlsplit(url.strip())
-        host = (parts.hostname or "").lower()
+        host, port = (parts.hostname or "").lower(), parts.port
     except ValueError:
         return None
     if parts.scheme not in ("https", "http", "file") or not parts.path.strip("/"):
         return None
-    scheme = "https" if parts.scheme == "http" else parts.scheme
-    return scheme, host, parts.path.rstrip("/").removesuffix(".git")
+    if port == DEFAULT_PORTS.get(parts.scheme):
+        port = None
+    return parts.scheme, host, port, parts.path.rstrip("/").removesuffix(".git")
 
 
 def origin_is_ci_project(root):
@@ -201,7 +208,8 @@ def origin_is_ci_project(root):
 
     A mirror or another project behind `origin` could otherwise supply a branch tip of its own.
     """
-    url = git_output(root, "config", "--get", "remote.origin.url")
+    # The URL Git will contact: the first one configured, after any insteadOf rewrite.
+    url = git_output(root, "remote", "get-url", "origin")
     if not url:
         return False
     origin = project_address(url)

@@ -333,15 +333,22 @@ class GuidanceTargetTests(unittest.TestCase):
                 self.assertIsNone(guidance_target.ci_target_tip(clone, "main"))
         with patch.dict(os.environ, dict(gitlab, CI_REPOSITORY_URL=f"file://{source}.git/"), clear=True):
             self.assertEqual(guidance_target.ci_target_tip(clone, "main"), git(source, "rev-parse", "HEAD"))
+        # The URL Git contacts decides, not the configured text: an insteadOf rewrite to a mirror is refused.
+        mirror = self.root / "mirror"
+        subprocess.check_call(["git", "clone", "-q", "--bare", f"file://{source}", str(mirror)])
+        git(clone, "config", f"url.file://{mirror}.insteadOf", f"file://{source}")
+        with patch.dict(os.environ, dict(gitlab, CI_PROJECT_URL=f"file://{source}"), clear=True):
+            self.assertIsNone(guidance_target.ci_target_tip(clone, "main"))
 
     def test_project_addresses_ignore_credentials_port_case_and_git_suffix(self):
         same = guidance_target.project_address("https://gitlab.example/group/app")
         for url in ("https://gitlab-ci-token:secret@GitLab.Example/group/app.git",
-                    "http://gitlab.example:80/group/app/", "https://gitlab.example:443/group/app.git"):
+                    "https://gitlab.example/group/app/", "https://gitlab.example:443/group/app.git"):
             with self.subTest(url=url):
                 self.assertEqual(guidance_target.project_address(url), same)
         for url in ("https://gitlab.example/group/other", "https://other.example/group/app",
-                    "git@gitlab.example:group/app.git", "https://gitlab.example/"):
+                    "git@gitlab.example:group/app.git", "https://gitlab.example/",
+                    "http://gitlab.example/group/app", "https://gitlab.example:8443/group/app"):
             with self.subTest(url=url):
                 self.assertNotEqual(guidance_target.project_address(url), same)
 
