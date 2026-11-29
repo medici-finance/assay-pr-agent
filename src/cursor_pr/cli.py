@@ -784,8 +784,9 @@ def claim_head(args, head, provider=None):
             db.execute("UPDATE requests SET head=? WHERE project=? AND number=? AND comment=?",
                        (head, *request_row(args)))
             if provider is not None and row[1] is None:
-                # A fresh execution is admitted with the head it claims. A prepared replay keeps its own.
-                if (attempt := usage.start(db, request_row(args), provider)) is not None:
+                # A fresh execution is admitted with the head it claims. A prepared replay keeps its own
+                # and never consults the provider setting.
+                if (attempt := usage.start(db, request_row(args), provider())) is not None:
                     args.usage_attempt = attempt
             return row[1]
     except sqlite3.Error as err:
@@ -955,7 +956,7 @@ def execute_review(args, verification_resources):
     if args.request:
         if not getattr(args, "own_row", False):
             raise ReviewError("The request's row was not checked against the change")
-        prepared = claim_head(args, change.head, provider=providers.provider())
+        prepared = claim_head(args, change.head, provider=providers.provider)
         if prepared is not None:
             report, code = json.loads(prepared)
             return report, code

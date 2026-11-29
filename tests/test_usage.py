@@ -107,7 +107,7 @@ class ReviewUsageTests(unittest.TestCase):
         args = self.started()
         with patch.object(usage, "datetime") as clock:
             clock.now.return_value = datetime(2026, 11, 2, tzinfo=timezone.utc)
-            self.assertIsNone(cli.claim_head(args, "a" * 40, provider="codex"))
+            self.assertIsNone(cli.claim_head(args, "a" * 40, provider=lambda: "codex"))
         result = raw(1, {"input_tokens": 81, "output_tokens": 4})
         stopped = cli.Stopped("stopped by its supervisor")
         with patch.object(cli, "execute", return_value=(result, 0)), patch.object(cli, "publish", side_effect=stopped):
@@ -123,7 +123,7 @@ class ReviewUsageTests(unittest.TestCase):
         again = cli.parser().parse_args(["--change", "acme/app#3", "--post", "--queue", str(self.queue),
                                          "--request", self.project, "3", "81"])
         again.own_row = True
-        self.assertEqual(cli.claim_head(again, "a" * 40, provider="codex"), saved)
+        self.assertEqual(cli.claim_head(again, "a" * 40, provider=lambda: "codex"), saved)
         self.assertFalse(hasattr(again, "usage_attempt"))
         with patch.object(cli, "execute", return_value=tuple(json.loads(saved))), \
              patch.object(cli, "publish"), patch.object(cli.forge_status, "outcome"):
@@ -135,7 +135,7 @@ class ReviewUsageTests(unittest.TestCase):
 
     def test_replay_posts_without_touching_usage(self):
         args = self.started()
-        cli.claim_head(args, "a" * 40, provider="codex")
+        cli.claim_head(args, "a" * 40, provider=lambda: "codex")
         with patch.object(cli, "execute", return_value=(raw(1, {"input_tokens": 81}), 0)), \
              patch.object(cli, "publish", side_effect=cli.Stopped("stopped")):
             with self.assertRaises(cli.Stopped):
@@ -146,7 +146,10 @@ class ReviewUsageTests(unittest.TestCase):
         again = cli.parser().parse_args(["--change", "acme/app#3", "--post", "--queue", str(self.queue),
                                          "--request", self.project, "3", "81"])
         again.own_row = True
-        self.assertEqual(cli.claim_head(again, "a" * 40, provider="codex"), saved)
+        def unset():
+            raise ValueError("Choose cursor, claude, or codex")  # The setting changed before the restart.
+
+        self.assertEqual(cli.claim_head(again, "a" * 40, provider=unset), saved)
         with patch.object(cli, "execute", return_value=tuple(json.loads(saved))), \
              patch.object(cli, "publish") as publish, patch.object(cli.forge_status, "outcome"):
             cli.run_request(again)
@@ -156,7 +159,7 @@ class ReviewUsageTests(unittest.TestCase):
     def test_a_non_posting_review_survives_a_refused_usage_write(self):
         args = self.started()
         args.post = False
-        cli.claim_head(args, "a" * 40, provider="codex")
+        cli.claim_head(args, "a" * 40, provider=lambda: "codex")
         with patch.object(cli, "execute", return_value=(raw(1, {"input_tokens": 81}), 0)), \
              patch.object(usage, "record", side_effect=sqlite3.OperationalError("database is locked")), \
              patch.object(cli.forge_status, "outcome"), patch("sys.stderr"):
@@ -165,7 +168,7 @@ class ReviewUsageTests(unittest.TestCase):
 
     def test_a_refused_publication_write_saves_neither_the_publication_nor_its_usage(self):
         args = self.started()
-        cli.claim_head(args, "a" * 40, provider="codex")
+        cli.claim_head(args, "a" * 40, provider=lambda: "codex")
         with closing(sqlite3.connect(self.queue)) as db, db:
             db.execute("""CREATE TRIGGER refuse BEFORE UPDATE OF prepared ON requests
                 WHEN NEW.prepared IS NOT NULL BEGIN SELECT RAISE(ABORT, 'refused'); END""")
@@ -185,7 +188,7 @@ class ReviewUsageTests(unittest.TestCase):
             usage.create(db)
             db.execute("""CREATE TRIGGER refuse BEFORE INSERT ON review_attempts
                 BEGIN SELECT RAISE(ABORT, 'refused'); END""")
-        self.assertIsNone(cli.claim_head(args, "a" * 40, provider="codex"))
+        self.assertIsNone(cli.claim_head(args, "a" * 40, provider=lambda: "codex"))
         self.assertFalse(hasattr(args, "usage_attempt"))
         with closing(sqlite3.connect(self.queue)) as db:
             self.assertEqual(db.execute("SELECT head FROM requests").fetchone()[0], "a" * 40)
@@ -197,7 +200,7 @@ class ReviewUsageTests(unittest.TestCase):
 
     def test_a_usage_table_lost_mid_run_does_not_block_the_publication(self):
         args = self.started()
-        cli.claim_head(args, "a" * 40, provider="codex")
+        cli.claim_head(args, "a" * 40, provider=lambda: "codex")
         with closing(sqlite3.connect(self.queue)) as db, db:
             db.execute("DROP TABLE review_attempts")
         with patch.object(cli, "execute", return_value=(raw(1, {"input_tokens": 81}), 0)), \
@@ -205,6 +208,18 @@ class ReviewUsageTests(unittest.TestCase):
             cli.run_request(args)
         publish.assert_called_once()
         self.assertIsNotNone(self.prepared())
+
+    def test_a_transaction_ended_by_a_usage_error_reports_that_error(self):
+        class Ended:
+            def execute(self, statement):
+                if statement.startswith("ROLLBACK"):
+                    raise sqlite3.OperationalError("no such savepoint: usage")
+
+        def full():
+            raise sqlite3.OperationalError("database or disk is full")
+
+        with self.assertRaisesRegex(sqlite3.OperationalError, "disk is full"):
+            usage.isolated(Ended(), full, "unused")
 
     def test_help_answer_is_not_an_execution(self):
         args = self.started()

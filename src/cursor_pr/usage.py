@@ -47,12 +47,14 @@ def isolated(db, statements, failure):
     db.execute("SAVEPOINT usage")
     try:
         statements()
-    except sqlite3.Error:
+    except sqlite3.Error as error:
         try:
             db.execute("ROLLBACK TO usage")
             db.execute("RELEASE usage")
-        except sqlite3.Error:
-            raise  # SQLite has already ended the whole transaction: the caller's error handling applies.
+        except sqlite3.Error as lost:
+            # SQLite has already ended the whole transaction: the caller's error handling applies,
+            # with the cause that ended it.
+            raise error from lost
         log.warning(failure)
         return False
     db.execute("RELEASE usage")
