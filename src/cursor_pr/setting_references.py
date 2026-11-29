@@ -16,6 +16,7 @@ SETTING_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,79}")
 MODES = (b"100644", b"100755")
 MODIFIED = ("M", "modified")
 RENAMED = ("R", "renamed")
+ADDED = ("A", "added", "unchanged")
 MAX_BYTES = 128 * 1024
 MAX_FILES = 512
 MAX_CHANGED_FILES = 512
@@ -214,13 +215,17 @@ def scan(root, head, files, *, base_root, base):
 
     for file in files:
         python_path = file.path.endswith(".py") or bool(file.previous and file.previous.endswith(".py"))
-        if not python_path or file.status not in (*MODIFIED, *RENAMED, "D", "removed", "deleted"):
+        if not python_path or file.status in ADDED:
             continue
         changed_files += 1
         if changed_files > MAX_CHANGED_FILES:
             return limited("changed Python file limit reached while looking for possible renames")
         if time.monotonic() >= deadline:
             return limited("time limit reached while looking for possible renames")
+        if file.status not in (*MODIFIED, *RENAMED, "D", "removed", "deleted"):
+            # A copy or type change may replace an old declaration this scan cannot compare.
+            unknown += 1
+            continue
         old_path = file.previous if file.status in RENAMED else file.path
         if old_path:
             changed_paths.add(old_path)

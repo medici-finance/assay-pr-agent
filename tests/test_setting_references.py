@@ -217,6 +217,18 @@ class SettingReferenceTests(unittest.TestCase):
                                          base_root=self.root, base=self.base)
         self.assertEqual(1, report["unavailable_patches"])
 
+    def test_unrecognized_change_status_leaves_groups_ungrouped(self):
+        change = local_change(self.root, self.base, self.head)
+        for status in ("changed", "copied", "T"):
+            with self.subTest(status=status):
+                other = File("adapter.py", "@@ -1 +1 @@\n-x\n+y\n", status)
+                report = setting_references.scan(self.root, self.head, [*change.files, other],
+                                                 base_root=self.root, base=self.base)
+                group, = report["groups"]
+                self.assertEqual(1, report["unavailable_old_sources"])
+                self.assertIn("unavailable old Python sources", group["ambiguous"])
+                self.assertEqual([], setting_references.continuity(report))
+
     def test_dotted_os_import_binds_os_for_the_search(self):
         self.write("dotted.py", 'import os.path\nvalue = os.getenv("OLD_SETTING")\n')
         self.write("both.py", 'import os, os.path\nvalue = os.environ["OLD_SETTING"]\n')
