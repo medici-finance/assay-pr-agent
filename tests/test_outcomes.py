@@ -1,4 +1,5 @@
 import json
+from contextlib import closing
 import os
 import sqlite3
 import tempfile
@@ -315,6 +316,26 @@ class OutcomeTests(unittest.TestCase):
             self.record("a", [finding("a.py", 1)], shown)
         self.assertEqual(opened, [True])
 
+    def test_replay_reads_each_sighting_a_bounded_number_of_times(self):
+        lines = [f"call_{n}()" for n in range(20)]
+        shown = anchors({"a.py": lines})
+        with outcomes.ledger(self.tmp, persist=True) as db:
+            for head in range(200):
+                # Distinct findings at every head keep every sighting open.
+                issues = [finding("a.py", n + 1, title=f"Finding {head}-{n}") for n in range(20)]
+                outcomes.apply(db, dict(outcomes.publication_plan(CHANGE_URL, f"h{head}", issues, shown, set(shown)),
+                                        seen=1000.0 + head))
+        reads = []
+        linkable = outcomes.linkable
+
+        def counted(raw):
+            reads.append(raw)
+            return linkable(raw)
+
+        with patch.object(outcomes, "linkable", side_effect=counted), outcomes.ledger(self.tmp, persist=False) as db:
+            self.assertEqual(outcomes.summary(db, "https://github.com/org/repo/pull", 7), {"open": 4000, "repeated": 0})
+        self.assertLessEqual(len(reads), 2 * 4000)
+
     def test_any_arrival_order_of_the_same_facts_derives_the_same_links(self):
         import itertools
 
@@ -339,31 +360,24 @@ class OutcomeTests(unittest.TestCase):
         derived = dict(results.pop())
         self.assertEqual(sorted(status for status, _ in derived.values()), ["open", "open", "repeated", "repeated"])
 
-    def version_2_ledger(self, *heads):
-        """A ledger from before review times were kept, which also stored derived statuses."""
+    def test_a_ledger_from_a_pre_release_build_is_set_aside_not_migrated(self):
         with sqlite3.connect(self.tmp / outcomes.NAME) as db:
-            db.execute("""CREATE TABLE findings (
-                project TEXT NOT NULL, number INTEGER NOT NULL, head TEXT NOT NULL, path TEXT NOT NULL,
-                start INTEGER NOT NULL, "end" INTEGER NOT NULL, digest TEXT NOT NULL, cited TEXT NOT NULL,
-                status TEXT NOT NULL, thread TEXT NOT NULL,
-                PRIMARY KEY(project, number, head, path, start, "end", digest))""")
-            for head, issue, shown in heads:
-                for path, start, end, key, raw in outcomes.publication_plan(CHANGE_URL, head, [issue], shown, set(shown))["rows"]:
-                    db.execute("INSERT INTO findings VALUES (?,?,?,?,?,?,?,?,'repeated','stale')",
-                               ("https://github.com/org/repo/pull", 7, head, path, start, end, key, raw))
+            db.execute("CREATE TABLE findings (project TEXT, number INTEGER, head TEXT, status TEXT, thread TEXT)")
+            db.execute("INSERT INTO findings VALUES ('https://github.com/org/repo/pull', 7, 'a', 'open', 't')")
             db.execute("PRAGMA user_version=2")
-
-    def test_a_ledger_without_reviewed_heads_keeps_its_recorded_order(self):
+        with self.assertRaisesRegex(OSError, "unsupported"), outcomes.ledger(self.tmp, persist=False):
+            pass
         shown = anchors({"a.py": ["suspect()"]})
-        issue = finding("a.py", 1)
-        self.version_2_ledger(("a", issue, shown), ("b", finding("a.py", 1, title="Other"), shown))
-        # Stored statuses are dropped. The rebuilt order puts a and b before any timed review.
-        self.assertEqual(self.record("c", [issue], shown), {"open": 2, "repeated": 1})
-        with sqlite3.connect(self.tmp / outcomes.NAME) as db:
-            self.assertEqual([head for head, in db.execute("SELECT head FROM reviewed_heads ORDER BY seen")],
-                             ["a", "b", "c"])
-            self.assertEqual([column[1] for column in db.execute("PRAGMA table_info(findings)")],
-                             ["project", "number", "head", "path", "start", "end", "digest", "cited"])
+        self.assertEqual(self.record("b", [finding("a.py", 1)], shown), {"open": 1, "repeated": 0})
+        aside, = self.tmp.glob(outcomes.NAME + ".unsupported-*")
+        with closing(sqlite3.connect(aside)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (2,))
+        with closing(sqlite3.connect(self.tmp / outcomes.NAME)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (outcomes.VERSION,))
+        # Posting is never blocked, and the next review uses the fresh ledger.
+        report, _ = self.review("c" * 40, ["suspect()"], [finding("app.py", 1)], "--post")
+        self.assertEqual(report["publication"], "posted-or-already-present")
+        self.assertEqual(report["outcomes"], {"open": 2, "repeated": 0})
 
     def test_a_posted_review_without_findings_records_its_head(self):
         self.review("a" * 40, ["fine()"], [], "--post")
@@ -422,26 +436,6 @@ class OutcomeTests(unittest.TestCase):
         issue = finding("a.py", 1, end=3)
         self.record("a", [issue], shown)
         self.assertEqual(self.record("b", [issue], shown), {"open": 2, "repeated": 0})
-
-    def test_legacy_outcomes_are_reopened_and_sightings_are_preserved(self):
-        shown = anchors({"a.py": ["suspect()"]})
-        self.record("a", [finding("a.py", 1)], shown)
-        with sqlite3.connect(self.tmp / outcomes.NAME) as db:
-            db.execute('CREATE TABLE earlier AS SELECT project,number,head,path,start,"end",digest,cited,"open" AS status FROM findings')
-            db.execute("DROP TABLE findings")
-            db.execute("DROP TABLE reviewed_heads")
-            db.execute("ALTER TABLE earlier RENAME TO findings")
-            db.execute("ALTER TABLE findings ADD COLUMN later_head")
-            db.execute("UPDATE findings SET status='fixed', later_head='b', cited=?", (json.dumps(["suspect()"]),))
-            db.execute("PRAGMA user_version=1")
-        self.assertEqual(self.record("b", [], {}), {"open": 1, "repeated": 0})
-        self.assertEqual([(identity[0], len(thread), status) for identity, (status, thread) in self.derived().items()],
-                         [("a", 24, "open")])
-
-    def test_legacy_prepared_reports_keep_sightings_and_drop_inferred_outcomes(self):
-        old = ["https://github.com/org/repo/pull", 7, "a", [["fixed"]], [["a.py", 1, 1, "old", '["suspect()"]']]]
-        self.assertEqual(outcomes.commit(self.tmp, old), {"open": 1, "repeated": 0})
-        self.assertEqual(outcomes.commit(self.tmp, old), {"open": 1, "repeated": 0})
 
     def test_a_queued_plan_is_applied_against_the_ledger_at_commit(self):
         shown = anchors({"a.py": ["suspect()"]})

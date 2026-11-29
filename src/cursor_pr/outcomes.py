@@ -7,9 +7,11 @@ from contextlib import closing, contextmanager
 import os
 import sqlite3
 import stat
+import sys
 import time
 
 NAME = "outcomes.sqlite3"
+VERSION = 3
 
 
 def scope(address):
@@ -75,23 +77,17 @@ def linkable(raw):
     return None
 
 
-def matches(earlier, sightings):
-    """Link two sightings when each is the other's only candidate."""
-    by_source = defaultdict(list)
-    for previous, path, start, end, key, raw in earlier:
-        if prior := linkable(raw):
-            by_source[path, key, prior["source"]].append(((previous, path, start, end, key), prior))
-
-    pairs = []
-    for path, start, end, key, raw in sightings:
-        if current := linkable(raw):
-            for identity, prior in by_source[path, key, current["source"]]:
-                if prior["context"] == current["context"] and (
-                        start == identity[2] or (prior["anchored"] and current["anchored"])):
-                    pairs.append((identity, (path, start, end, key)))
-    old_counts = Counter(old for old, _ in pairs)
-    new_counts = Counter(new for _, new in pairs)
-    return [(old, new) for old, new in pairs if old_counts[old] == new_counts[new] == 1]
+def set_aside_unsupported(database):
+    """Move a ledger written by a pre-release build out of the way. It is not migrated."""
+    with closing(sqlite3.connect(database)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        tables = db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table'").fetchone()[0]
+        if version == VERSION or not tables:
+            return
+        aside = database.with_name(f"{database.name}.unsupported-{int(time.time())}")
+        os.rename(database, aside)
+    print(f"cursor-review: set aside an unsupported finding ledger as {aside.name}", file=sys.stderr)
 
 
 @contextmanager
@@ -101,6 +97,8 @@ def ledger(state, *, persist):
     if database.is_symlink() or (database.exists() and not database.is_file()):
         raise OSError("The finding ledger must be a regular database file, not a symlink")
     if persist:
+        if database.exists():
+            set_aside_unsupported(database)
         fd = os.open(database, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -112,30 +110,16 @@ def ledger(state, *, persist):
     with closing(sqlite3.connect(database if persist or database.exists() else ":memory:")) as db:
         db.execute("BEGIN IMMEDIATE")
         version = db.execute("PRAGMA user_version").fetchone()[0]
-        exists = lambda name: db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone()
-        earlier = version < 3 and exists("findings")
-        if earlier:
-            # Older ledgers also stored derived statuses and threads. Keep only their sightings.
-            db.execute("DROP INDEX IF EXISTS one_open_sighting")
-            db.execute("ALTER TABLE findings RENAME TO original_findings")
-        db.execute("""CREATE TABLE IF NOT EXISTS findings (
-            project TEXT NOT NULL, number INTEGER NOT NULL, head TEXT NOT NULL, path TEXT NOT NULL,
-            start INTEGER NOT NULL, "end" INTEGER NOT NULL, digest TEXT NOT NULL, cited TEXT NOT NULL,
-            PRIMARY KEY(project, number, head, path, start, "end", digest))""")
-        if not exists("reviewed_heads"):
+        if version != VERSION:
+            if db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table'").fetchone()[0]:
+                raise OSError("The finding ledger was written by an unsupported build")
+            db.execute("""CREATE TABLE findings (
+                project TEXT NOT NULL, number INTEGER NOT NULL, head TEXT NOT NULL, path TEXT NOT NULL,
+                start INTEGER NOT NULL, "end" INTEGER NOT NULL, digest TEXT NOT NULL, cited TEXT NOT NULL,
+                PRIMARY KEY(project, number, head, path, start, "end", digest))""")
             db.execute("""CREATE TABLE reviewed_heads (project TEXT NOT NULL, number INTEGER NOT NULL,
                 head TEXT NOT NULL, seen REAL NOT NULL, PRIMARY KEY(project, number, head))""")
-            if earlier:
-                # Heads recorded before review times were kept stay in their recorded order,
-                # ahead of every timed review.
-                db.execute("""INSERT INTO reviewed_heads SELECT project, number, head, MIN(rowid) * 1e-9
-                    FROM original_findings GROUP BY project, number, head""")
-        if earlier:
-            db.execute("""INSERT INTO findings SELECT project, number, head, path, start, "end", digest, cited
-                FROM original_findings ORDER BY rowid""")
-            db.execute("DROP TABLE original_findings")
-        if version < 3:
-            db.execute("PRAGMA user_version=3")
+            db.execute(f"PRAGMA user_version={VERSION}")
         yield db
         if persist:
             db.commit()
@@ -152,12 +136,8 @@ def publication_plan(address, head, findings, anchors, complete_paths, *, seen=N
 
 def apply(db, plan):
     """Record the plan's facts. Nothing derived from other sightings is stored."""
-    if isinstance(plan, (tuple, list)):
-        # Preserve sightings from an older queued comment and discard its inferred outcomes.
-        project, number, head, _, rows = plan
-    else:
-        project, number, head, rows = (plan[key] for key in ("project", "number", "head", "rows"))
-    seen = plan.get("seen") if isinstance(plan, dict) else None
+    project, number, head, rows = (plan[key] for key in ("project", "number", "head", "rows"))
+    seen = plan.get("seen")
     if not isinstance(seen, float) or not math.isfinite(seen):
         seen = time.time()
 
@@ -189,7 +169,8 @@ def derive(db, project, number):
     """Replay the change's sightings in the order their heads were first reviewed.
 
     Returns {(head, path, start, end, digest): (status, thread)}. Only facts are stored, so the
-    links always follow the recorded order, whenever each fact arrived.
+    links always follow the recorded order, whenever each fact arrived. The open sightings stay
+    indexed by path, wording and quote across the replay, so each sighting is read once.
     """
     heads = defaultdict(list)
     for head, path, start, end, key, raw in db.execute("""
@@ -197,17 +178,31 @@ def derive(db, project, number):
             LEFT JOIN reviewed_heads h ON h.project=f.project AND h.number=f.number AND h.head=f.head
             WHERE f.project=? AND f.number=? ORDER BY COALESCE(h.seen, 0), h.rowid, f.rowid""", (project, number)):
         heads[head].append((path, start, end, key, raw))
-    states, tips = {}, {}
+    states, open_by_quote, quote_of = {}, defaultdict(dict), {}
     for head, rows in heads.items():
-        links = matches([(*tip[:5], tip[5]) for tip in tips.values()], rows)
+        pairs, cited = [], []
         for path, start, end, key, raw in rows:
-            states[head, path, start, end, key] = ["open", thread_id(head, path, start, end, key)]
-        for previous, target in links:
-            states[previous][0] = "repeated"
-            states[(head, *target)][1] = states[previous][1]
-            del tips[previous]
-        for path, start, end, key, raw in rows:
-            tips[head, path, start, end, key] = (head, path, start, end, key, raw)
+            identity = (head, path, start, end, key)
+            states[identity] = ["open", thread_id(*identity)]
+            current = linkable(raw)
+            if current:
+                quote = (path, key, current["source"])
+                cited.append((identity, quote, current))
+                # Link two sightings only when each is the other's only candidate.
+                for previous, prior in open_by_quote.get(quote, {}).items():
+                    if prior["context"] == current["context"] and (
+                            start == previous[2] or (prior["anchored"] and current["anchored"])):
+                        pairs.append((previous, identity))
+        earlier_counts = Counter(previous for previous, _ in pairs)
+        later_counts = Counter(target for _, target in pairs)
+        for previous, target in pairs:
+            if earlier_counts[previous] == later_counts[target] == 1:
+                states[previous][0] = "repeated"
+                states[target][1] = states[previous][1]
+                del open_by_quote[quote_of.pop(previous)][previous]
+        for identity, quote, current in cited:
+            open_by_quote[quote][identity] = current
+            quote_of[identity] = quote
     return {identity: tuple(state) for identity, state in states.items()}
 
 
