@@ -126,6 +126,8 @@ spec:
                 limits:
                   cpu: 500m
                   memory: 512Mi
+                  # The job holds its inputs in memory and refuses more than
+                  # --max-input-bytes (default 64 MiB) of them; raise both together.
               securityContext:
                 allowPrivilegeEscalation: false
                 readOnlyRootFilesystem: true

@@ -43,6 +43,7 @@ type classifyRequest struct {
 
 type classifyAnswer struct {
 	ID            string             `json:"id"`
+	Answer        string             `json:"answer"`
 	Probabilities map[string]float64 `json:"probabilities"`
 	Calibrated    bool               `json:"calibrated"`
 }
@@ -51,6 +52,12 @@ type classifyResponse struct {
 	Answers    []classifyAnswer  `json:"answers"`
 	Model      calibration.Model `json:"model"`
 	Calibrated bool              `json:"calibrated"`
+}
+
+// answered is one answer: its probabilities in option order and the option the service chose.
+type answered struct {
+	probs  []float64
+	answer int
 }
 
 // fatalError is an answer no retry will change: a 4xx, or a response that is not what was asked.
@@ -89,7 +96,7 @@ func (c *client) collect(ctx context.Context, examples []*example, questions map
 		go func() {
 			defer wg.Done()
 			for ex := range jobs {
-				m, probs, err := c.ask(ctx, ex, questions[ex.Question])
+				m, got, err := c.ask(ctx, ex, questions[ex.Question])
 				if err != nil {
 					fail(fmt.Errorf("line %d (%s): %w", ex.line, ex.Source, err))
 					continue
@@ -105,7 +112,7 @@ func (c *client) collect(ctx context.Context, examples []*example, questions map
 					continue
 				}
 				mu.Unlock()
-				ex.probs = probs
+				ex.probs, ex.answer = got.probs, got.answer
 				if n := done.Add(1); n%200 == 0 {
 					fmt.Fprintf(progress, "laya-calibrate: %d/%d answered\n", n, len(examples))
 				}
@@ -133,20 +140,20 @@ feed:
 
 // ask classifies one example, retrying a 503 after its Retry-After and a 5xx or a connection
 // error after an exponential backoff (1 s, 2 s, 4 s, ... capped at maxRetryAfter).
-func (c *client) ask(ctx context.Context, ex *example, q calibration.QuestionSpec) (calibration.Model, []float64, error) {
+func (c *client) ask(ctx context.Context, ex *example, q calibration.QuestionSpec) (calibration.Model, answered, error) {
 	body, err := json.Marshal(classifyRequest{State: ex.Text, Questions: []calibration.QuestionSpec{q}, Calibrate: false})
 	if err != nil {
-		return calibration.Model{}, nil, err
+		return calibration.Model{}, answered{}, err
 	}
 	backoff := time.Second
 	for attempt := 0; ; attempt++ {
-		m, probs, err := c.once(ctx, body, q)
+		m, got, err := c.once(ctx, body, q)
 		if err == nil {
-			return m, probs, nil
+			return m, got, nil
 		}
 		var r *retryable
 		if !errors.As(err, &r) || attempt >= c.retries || ctx.Err() != nil {
-			return calibration.Model{}, nil, err
+			return calibration.Model{}, answered{}, err
 		}
 		wait := backoff
 		if r.wait > 0 {
@@ -154,64 +161,73 @@ func (c *client) ask(ctx context.Context, ex *example, q calibration.QuestionSpe
 		}
 		backoff = min(2*backoff, maxRetryAfter)
 		if err := c.sleep(ctx, wait); err != nil {
-			return calibration.Model{}, nil, err
+			return calibration.Model{}, answered{}, err
 		}
 	}
 }
 
-func (c *client) once(ctx context.Context, body []byte, q calibration.QuestionSpec) (calibration.Model, []float64, error) {
+func (c *client) once(ctx context.Context, body []byte, q calibration.QuestionSpec) (calibration.Model, answered, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
 	if err != nil {
-		return calibration.Model{}, nil, fatalError{err}
+		return calibration.Model{}, answered{}, fatalError{err}
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.http.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
-			return calibration.Model{}, nil, ctx.Err()
+			return calibration.Model{}, answered{}, ctx.Err()
 		}
-		return calibration.Model{}, nil, &retryable{error: err}
+		return calibration.Model{}, answered{}, &retryable{error: err}
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return calibration.Model{}, nil, &retryable{error: err}
+		return calibration.Model{}, answered{}, &retryable{error: err}
 	}
 	switch {
 	case resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusTooManyRequests:
-		return calibration.Model{}, nil, &retryable{error: fmt.Errorf("%d: %s", resp.StatusCode, errorText(data)), wait: retryAfter(resp.Header.Get("Retry-After"))}
+		return calibration.Model{}, answered{}, &retryable{error: fmt.Errorf("%d: %s", resp.StatusCode, errorText(data)), wait: retryAfter(resp.Header.Get("Retry-After"))}
 	case resp.StatusCode >= 500:
-		return calibration.Model{}, nil, &retryable{error: fmt.Errorf("%d: %s", resp.StatusCode, errorText(data))}
+		return calibration.Model{}, answered{}, &retryable{error: fmt.Errorf("%d: %s", resp.StatusCode, errorText(data))}
 	case resp.StatusCode != http.StatusOK:
-		return calibration.Model{}, nil, fatalError{fmt.Errorf("%d: %s", resp.StatusCode, errorText(data))}
+		return calibration.Model{}, answered{}, fatalError{fmt.Errorf("%d: %s", resp.StatusCode, errorText(data))}
 	}
 	var out classifyResponse
 	if err := json.Unmarshal(data, &out); err != nil {
-		return calibration.Model{}, nil, fatalError{fmt.Errorf("unreadable response: %v", err)}
+		return calibration.Model{}, answered{}, fatalError{fmt.Errorf("unreadable response: %v", err)}
 	}
 	if len(out.Answers) != 1 || out.Answers[0].ID != q.ID {
-		return calibration.Model{}, nil, fatalError{errors.New("the response does not answer the question asked")}
+		return calibration.Model{}, answered{}, fatalError{errors.New("the response does not answer the question asked")}
 	}
 	if out.Calibrated || out.Answers[0].Calibrated {
-		return calibration.Model{}, nil, fatalError{errors.New("the service calibrated an answer it was asked not to; it predates calibrate:false")}
+		return calibration.Model{}, answered{}, fatalError{errors.New("the service calibrated an answer it was asked not to; it predates calibrate:false")}
 	}
 	if out.Model.Name == "" || out.Model.Revision == "" || out.Model.Revision == "unknown" {
 		// The service loads no calibration for an unknown revision, so a fit for one is wasted.
-		return calibration.Model{}, nil, fatalError{fmt.Errorf("the response names no model revision (%q); set LAYA_MODEL_REVISION on the service", out.Model.Revision)}
+		return calibration.Model{}, answered{}, fatalError{fmt.Errorf("the response names no model revision (%q); set LAYA_MODEL_REVISION on the service", out.Model.Revision)}
 	}
 	labels := q.Labels()
 	if len(out.Answers[0].Probabilities) != len(labels) {
-		return calibration.Model{}, nil, fatalError{fmt.Errorf("%d probabilities for %d options", len(out.Answers[0].Probabilities), len(labels))}
+		return calibration.Model{}, answered{}, fatalError{fmt.Errorf("%d probabilities for %d options", len(out.Answers[0].Probabilities), len(labels))}
 	}
 	probs := make([]float64, len(labels))
 	for i, l := range labels {
 		p, ok := out.Answers[0].Probabilities[l]
 		if !ok || math.IsNaN(p) || p < 0 || p > 1 {
-			return calibration.Model{}, nil, fatalError{fmt.Errorf("no usable probability for option %q", l)}
+			return calibration.Model{}, answered{}, fatalError{fmt.Errorf("no usable probability for option %q", l)}
 		}
 		probs[i] = p
 	}
-	return out.Model, probs, nil
+	pick := -1
+	for i, l := range labels {
+		if l == out.Answers[0].Answer {
+			pick = i
+		}
+	}
+	if pick < 0 {
+		return calibration.Model{}, answered{}, fatalError{fmt.Errorf("the answer %q is not one of the options", out.Answers[0].Answer)}
+	}
+	return out.Model, answered{probs: probs, answer: pick}, nil
 }
 
 // retryAfter reads a Retry-After of delay seconds, capped at maxRetryAfter; 0 for none or for an

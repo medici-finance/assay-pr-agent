@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -63,17 +64,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, e env) in
 		fmt.Fprintf(stderr, "laya-calibrate: %v\n", err)
 		return exitInvalid
 	}
-	questions, questionsHash, err := readQuestions(opts.questions)
-	if err != nil {
-		fmt.Fprintf(stderr, "laya-calibrate: questions: %v\n", err)
-		return exitInvalid
-	}
-	examples, dataHash, err := readExamples(opts.examples, questions, opts.maxExamples)
-	if err != nil {
-		fmt.Fprintf(stderr, "laya-calibrate: examples: %v\n", err)
-		return exitInvalid
-	}
-	// Fail now, not after hours of requests, when the result could not be written.
+	// First the output: fail now, not after hours of requests, when the result could not be
+	// written, and remove an earlier run's file before anything else can fail. That file was never
+	// installed (the service reads a ConfigMap), and after this run a file at --out must be this
+	// run's result or nothing.
 	if info, err := os.Stat(opts.out); err == nil && info.IsDir() {
 		fmt.Fprintf(stderr, "laya-calibrate: --out %s is a directory\n", opts.out)
 		return exitInvalid
@@ -85,10 +79,26 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, e env) in
 		probe.Close()
 		os.Remove(probe.Name())
 	}
-	// An earlier run's file at --out was never installed (the service reads a ConfigMap). Remove it
-	// now, so that whatever this run ends in, a file there is this run's result.
 	if err := os.Remove(opts.out); err == nil {
 		fmt.Fprintf(stderr, "laya-calibrate: removed the earlier %s\n", opts.out)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		fmt.Fprintf(stderr, "laya-calibrate: cannot remove the earlier %s: %v\n", opts.out, err)
+		return exitInvalid
+	}
+	// The texts stay in memory for the whole run: bound them before reading any.
+	if err := checkInputSize(opts); err != nil {
+		fmt.Fprintf(stderr, "laya-calibrate: %v\n", err)
+		return exitInvalid
+	}
+	questions, questionsHash, err := readQuestions(opts.questions)
+	if err != nil {
+		fmt.Fprintf(stderr, "laya-calibrate: questions: %v\n", err)
+		return exitInvalid
+	}
+	examples, dataHash, err := readExamples(opts.examples, questions, opts.maxExamples)
+	if err != nil {
+		fmt.Fprintf(stderr, "laya-calibrate: examples: %v\n", err)
+		return exitInvalid
 	}
 	fmt.Fprintf(stderr, "laya-calibrate: %d examples for %d questions; asking %s\n",
 		len(examples), len(questions), opts.endpoint)
@@ -114,4 +124,20 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, e env) in
 	}
 	fmt.Fprintf(stderr, "laya-calibrate: wrote %s (version %s)\n", opts.out, cal.Version)
 	return exitOK
+}
+
+// checkInputSize refuses examples and questions files larger together than --max-input-bytes.
+func checkInputSize(o options) error {
+	var total int64
+	for _, path := range []string{o.examples, o.questions} {
+		info, err := os.Stat(path)
+		if err != nil {
+			return err
+		}
+		total += info.Size()
+	}
+	if total > o.maxInputBytes {
+		return fmt.Errorf("the examples and questions files hold %d bytes, more than --max-input-bytes %d", total, o.maxInputBytes)
+	}
+	return nil
 }

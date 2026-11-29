@@ -47,10 +47,15 @@ func Apply(p []float64, t float64) []float64 {
 }
 
 // Example is one labelled answer: the probabilities the service returned, in option order, and
-// the index of the option that is right.
+// the index of the option that is right. Answer, when Answered, is the option the service
+// answered; accuracy and ECE judge that pick, which on a tie of rounded probabilities can be
+// another than the first maximum. A temperature keeps the order of the options, so the pick
+// stays the same after it.
 type Example struct {
-	P     []float64
-	Label int
+	P        []float64
+	Label    int
+	Answer   int
+	Answered bool
 }
 
 // Metrics are the four figures the job reports, each over a set of examples.
@@ -87,6 +92,11 @@ func Measure(examples []Example, t float64) Metrics {
 			if v > q[best] {
 				best = i
 			}
+		}
+		if e.Answered && e.Answer >= 0 && e.Answer < len(q) {
+			best = e.Answer
+		}
+		for i, v := range q {
 			d := v
 			if i == e.Label {
 				d = v - 1

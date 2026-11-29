@@ -165,3 +165,13 @@ func TestConfidenceMatchesLaya(t *testing.T) {
 		t.Errorf("certain choice confidence %v", got)
 	}
 }
+
+func TestMeasureUsesTheGivenAnswerOnATie(t *testing.T) {
+	ex := []Example{{P: []float64{0.5, 0.5}, Label: 1, Answer: 1, Answered: true}}
+	if m := Measure(ex, 1); m.Accuracy != 1 {
+		t.Errorf("accuracy %v; the answer given was the right option", m.Accuracy)
+	}
+	if m := Measure([]Example{{P: []float64{0.5, 0.5}, Label: 1}}, 1); m.Accuracy != 0 {
+		t.Errorf("without an answer the first maximum is the pick, got accuracy %v", m.Accuracy)
+	}
+}

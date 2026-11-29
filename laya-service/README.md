@@ -186,8 +186,9 @@ JSONL, one example per line:
 `text` is what the model reads, `question` an id from the questions file, `label` one of its
 options, `source` where the example came from (kept for tracing, not sent to the model),
 `evidence` how the label was reached (optional, reported, not fitted on). Unknown fields are
-refused, as is a line naming an unknown question or label: a fit on silently dropped data would
-not be the fit the file describes.
+refused, as is a line naming an unknown question or label or holding more than one JSON value
+(and anything after the questions file's array): a fit on silently dropped data would not be the
+fit the file describes.
 
 `cursor-review-laya-examples` writes them from the outcomes ledger (`outcomes.sqlite3` in the
 reviewer's state directory). It opens the ledger read-only in one deferred transaction and reads
@@ -259,11 +260,15 @@ on. A finding posted in the same words on several changes, under either label, i
 sides, and the same examples give the same split whatever their order. `T` is the value in [0.1, 10] that minimises the training NLL, found by golden-section
 search on `log T` (the NLL is convex in `1/T`, so there is one minimum). The report gives, for
 the training and the held-out part, before and after: NLL, ECE (15 equal-width bins), Brier
-score and accuracy.
+score and accuracy. Accuracy and ECE judge the option the service answered, which on a tie of
+rounded probabilities is laya's own pick rather than the first of them.
 
-The job removes an earlier file at `--out` before it asks the service anything, so a file there
-is always the last run's result; it refuses (exit 3) an `--out` that is the examples or the
-questions file, by any name. `--holdout` and `--min-nll-gain` must be finite. It refuses (exit 2,
+Before it reads its inputs, the job checks that `--out` can be written and removes an earlier
+file there (exit 3 if it cannot), so after any run a file at `--out` is that run's result or
+there is none; it refuses (exit 3) an `--out` that is the examples or the questions file, by any
+name. It keeps every text in memory for the run, so it refuses (exit 3) examples and questions
+files larger together than `--max-input-bytes` (default 64 MiB, well under the CronJob's 512 MiB
+limit) before reading them. `--holdout` and `--min-nll-gain` must be finite. It refuses (exit 2,
 nothing written) when, for any question in the questions file:
 
 - it has no examples, or an option has fewer than `--min-per-label` examples (default 25: few enough to start with, and

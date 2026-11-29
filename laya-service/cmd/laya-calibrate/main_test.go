@@ -36,6 +36,8 @@ type fakeLaya struct {
 	revision func(n int64) string
 	hook     func(w http.ResponseWriter, n int64) bool
 	ignore   bool // report calibrated: true, as a service without calibrate:false would
+	// tiesToNit answers "nit" at p = 0.5, as laya can when the rounded probabilities tie.
+	tiesToNit bool
 }
 
 func (f *fakeLaya) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -79,9 +81,13 @@ func (f *fakeLaya) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		rev = f.revision(n)
 	}
 	q := req.Questions[0]
-	fmt.Fprintf(w, `{"answers":[{"id":%q,"type":"yesno","answer":"real","probabilities":{"real":%v,"nit":%v},"calibrated":%t}],
+	answer := "real"
+	if p < 0.5 || (p == 0.5 && f.tiesToNit) {
+		answer = "nit"
+	}
+	fmt.Fprintf(w, `{"answers":[{"id":%q,"type":"yesno","answer":%q,"probabilities":{"real":%v,"nit":%v},"calibrated":%t}],
 	  "usage":{},"model":{"name":"convaiinnovations/laya","revision":%q},"calibrated":%t}`,
-		q.ID, p, math.Round((1-p)*1e4)/1e4, f.ignore, rev, f.ignore)
+		q.ID, answer, p, math.Round((1-p)*1e4)/1e4, f.ignore, rev, f.ignore)
 }
 
 // synthetic writes n examples whose labels follow sigmoid(z) while the fake service reports
@@ -272,7 +278,7 @@ func TestPartialFitsNeedAllowPartial(t *testing.T) {
 		body, _ := readAll(r)
 		_ = json.Unmarshal(body, &req)
 		if req.Questions[0].ID == "severity" {
-			fmt.Fprint(w, `{"answers":[{"id":"severity","probabilities":{"low":0.9,"high":0.1},"calibrated":false}],
+			fmt.Fprint(w, `{"answers":[{"id":"severity","answer":"low","probabilities":{"low":0.9,"high":0.1},"calibrated":false}],
 			  "model":{"name":"convaiinnovations/laya","revision":"rev-1"},"calibrated":false}`)
 			return
 		}
@@ -648,5 +654,69 @@ func TestA429IsRetried(t *testing.T) {
 	}
 	if fmt.Sprint(h.slept) != fmt.Sprint([]time.Duration{3 * time.Second}) {
 		t.Errorf("slept %v", h.slept)
+	}
+}
+
+func TestRefusesInputsOverTheByteLimit(t *testing.T) {
+	h := newHarness(t, 50)
+	if code, _, stderr := h.run(t, "--max-input-bytes", "100"); code != exitInvalid || !strings.Contains(stderr, "--max-input-bytes") {
+		t.Errorf("exit %d: %s", code, stderr)
+	}
+	if n := h.fake.calls.Load(); n != 0 {
+		t.Errorf("%d requests", n)
+	}
+}
+
+func TestAnEarlierResultIsRemovedEvenWhenTheInputsAreBad(t *testing.T) {
+	h := newHarness(t, 50)
+	_ = os.WriteFile(h.out, []byte("{}"), 0o600)
+	_ = os.WriteFile(h.examples, nil, 0o600)
+	if code, _, _ := h.run(t); code != exitInvalid {
+		t.Fatalf("exit %d", code)
+	}
+	if _, err := os.Stat(h.out); !os.IsNotExist(err) {
+		t.Error("the earlier result survived a run that failed on its inputs")
+	}
+}
+
+func TestAccuracyUsesTheServicesAnswer(t *testing.T) {
+	h := newHarness(t, 400)
+	// Every probability is a tie; laya picked "nit", the second option, and every label is nit
+	// except a few, so its answer is right far more often than the first option would be.
+	for text := range h.fake.pReal {
+		h.fake.pReal[text] = 0.5
+	}
+	h.fake.tiesToNit = true
+	data, _ := os.ReadFile(h.examples)
+	var b strings.Builder
+	for i, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		var r record
+		_ = json.Unmarshal([]byte(line), &r)
+		r.Label = "nit"
+		if i%10 == 0 {
+			r.Label = "real"
+		}
+		out, _ := json.Marshal(r)
+		b.Write(append(out, '\n'))
+	}
+	_ = os.WriteFile(h.examples, []byte(b.String()), 0o600)
+	if code, _, stderr := h.run(t, "--min-per-label", "10"); code != exitOK {
+		t.Fatalf("exit %d: %s", code, stderr)
+	}
+	if acc := readOut(t, h.out).Questions["real"].Holdout.Before.Accuracy; acc < 0.85 {
+		t.Errorf("held-out accuracy %v did not follow laya's answer (nit); the first option would give 0.1", acc)
+	}
+}
+
+func TestRejectsTrailingDataInALineOrTheQuestions(t *testing.T) {
+	h := newHarness(t, 10)
+	_ = os.WriteFile(h.examples, []byte(`{"text":"a","question":"real","label":"real","source":"s"}{"text":"b","question":"real","label":"nit","source":"s"}`+"\n"), 0o600)
+	if code, _, stderr := h.run(t); code != exitInvalid || !strings.Contains(stderr, "line 1") {
+		t.Errorf("two objects on a line: exit %d: %s", code, stderr)
+	}
+	h2 := newHarness(t, 10)
+	_ = os.WriteFile(h2.questions, []byte(questionsJSON+"[]"), 0o600)
+	if code, _, stderr := h2.run(t); code != exitInvalid || !strings.Contains(stderr, "questions") {
+		t.Errorf("trailing questions data: exit %d: %s", code, stderr)
 	}
 }

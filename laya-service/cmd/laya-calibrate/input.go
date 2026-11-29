@@ -33,6 +33,7 @@ type options struct {
 	minPerLabel              int
 	minNLLGain               float64
 	maxExamples              int
+	maxInputBytes            int64
 	allowPartial             bool
 }
 
@@ -47,6 +48,9 @@ const (
 	defaultSeed        = 1
 	defaultMinPerLabel = 25
 	defaultMaxExamples = 20000
+	// defaultMaxInputBytes bounds what the job holds in memory: the texts are kept for the whole
+	// run. 64 MiB of examples and questions stays well under the CronJob's 512 MiB limit.
+	defaultMaxInputBytes = 64 << 20
 	// maxRetryAfter caps a server's Retry-After, so a bad header cannot park the job for hours.
 	maxRetryAfter = 60 * time.Second
 	// maxStateBytes is the service's default state limit.
@@ -73,6 +77,7 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 	fs.IntVar(&o.minPerLabel, "min-per-label", defaultMinPerLabel, "refuse a question with fewer examples than this of any option")
 	fs.Float64Var(&o.minNLLGain, "min-nll-gain", 0, "refuse a question whose held-out NLL falls by less than this (0: refuse only when it rises)")
 	fs.IntVar(&o.maxExamples, "max-examples", defaultMaxExamples, "refuse an examples file with more lines than this")
+	fs.Int64Var(&o.maxInputBytes, "max-input-bytes", defaultMaxInputBytes, "refuse examples and questions files larger than this together")
 	fs.BoolVar(&o.allowPartial, "allow-partial", false, "write the questions that pass even when others are refused")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -100,6 +105,8 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 		return o, errors.New("--min-nll-gain must be a finite number, 0 or more")
 	case o.maxExamples < 1:
 		return o, errors.New("--max-examples must be positive")
+	case o.maxInputBytes < 1:
+		return o, errors.New("--max-input-bytes must be positive")
 	}
 	u, err := url.Parse(o.endpoint)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
@@ -139,6 +146,9 @@ func readQuestions(path string) (map[string]calibration.QuestionSpec, string, er
 	var list []calibration.QuestionSpec
 	if err := dec.Decode(&list); err != nil {
 		return nil, "", fmt.Errorf("invalid JSON: %v", err)
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, "", errors.New("invalid JSON: unexpected data after the array")
 	}
 	if len(list) == 0 {
 		return nil, "", errors.New("no questions")
@@ -192,9 +202,10 @@ type record struct {
 // example is one record with its option index and, once collected, the service's probabilities.
 type example struct {
 	record
-	line  int
-	label int
-	probs []float64
+	line   int
+	label  int
+	probs  []float64
+	answer int // the option the service answered
 }
 
 // readExamples reads the JSONL examples file. Every line must parse and name a known question
@@ -225,6 +236,10 @@ func readExamples(path string, questions map[string]calibration.QuestionSpec, ma
 		var r record
 		if err := dec.Decode(&r); err != nil {
 			return nil, "", fmt.Errorf("line %d: %v", n, err)
+		}
+		if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+			// A second value would be dropped while the data hash still covers it.
+			return nil, "", fmt.Errorf("line %d: unexpected data after the example", n)
 		}
 		q, ok := questions[r.Question]
 		if !ok {

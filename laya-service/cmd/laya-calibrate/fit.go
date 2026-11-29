@@ -77,7 +77,7 @@ func split(examples []*example, nOptions int, fraction float64, seed uint64) (tr
 func toExamples(xs []*example) []calibration.Example {
 	out := make([]calibration.Example, len(xs))
 	for i, x := range xs {
-		out[i] = calibration.Example{P: x.probs, Label: x.label}
+		out[i] = calibration.Example{P: x.probs, Label: x.label, Answer: x.answer, Answered: true}
 	}
 	return out
 }
