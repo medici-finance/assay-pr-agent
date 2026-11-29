@@ -67,7 +67,8 @@ def facts(value, *, withheld=()):
               tally(sum(c["state"] != "complete" for c in checks), "check that could not run"),
               tally(len(value["omitted"]), "path outside the review")]
     sentence = SENTENCES.get(state, "See the change for the result.")
-    detail = " ".join(filter(None, (sentence, severity.summary(value, withheld=withheld), " · ".join(counts))))
+    # The severity sentence comes last: a GitLab description that cannot hold it leaves it out whole.
+    detail = " ".join(filter(None, (sentence, " · ".join(counts), severity.summary(value, withheld=withheld))))
     return f"{state}: {counts[0]}", detail, head
 
 
@@ -93,9 +94,13 @@ def github(value, url, title, detail, head, *, withheld=()):
                        "annotations": annotations(value, withheld=withheld)}}
 
 
-def gitlab(value, url, title, detail):
+def gitlab(value, url, title, detail, *, withheld=()):
+    description = f"{title}. {detail}"
+    extra = severity.summary(value, withheld=withheld)
+    if len(description) > DESCRIPTION and extra and description.endswith(" " + extra):
+        description = description.removesuffix(" " + extra)
     body = {"state": "success" if value["state"] in COMPLETE else "failed", "name": NAME,
-            "description": f"{title}. {detail}"[:DESCRIPTION]}
+            "description": description[:DESCRIPTION]}
     if len(url) <= DESCRIPTION:
         body["target_url"] = url
     return body
@@ -167,7 +172,7 @@ def post(address, value, project):
             checked.extend((fence(row["path"]), row["message"]))
     else:
         endpoint = f"{base}/projects/{quote(slug, safe='')}/statuses/{head}"
-        body = gitlab(value, url, title, detail)
+        body = gitlab(value, url, title, detail, withheld=withheld)
         checked = [body["description"]]
     check_publication(project, number, head, "\n\n".join(checked))
     with connection(address, url, project.checkout) as (client, _, _, _, headers):

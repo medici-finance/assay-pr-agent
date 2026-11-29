@@ -109,6 +109,20 @@ class ForgeStatusPayloadTests(unittest.TestCase):
         self.assertIn(counts, run["output"]["summary"])
         self.assertIn(counts, forge_status.gitlab(value, "", title, detail)["description"])
 
+    def test_gitlab_description_keeps_every_count_and_drops_severity_whole(self):
+        totals = dict(critical=1, high=2, medium=3, low=1, unknown=0)
+        checks = [{"name": f"check {index}", "state": "failed", "findings": [{}] * 12} for index in range(2)]
+        value = review("degraded", [finding()] * 5) | {"severity_counts": totals, "checks": checks,
+                                                         "omitted": ["a.py", "b.py", "c.py"]}
+        title, detail, head = forge_status.facts(value)
+        description = forge_status.gitlab(value, "", title, detail)["description"]
+        self.assertLessEqual(len(description), 255)
+        counts = " · ".join((forge_status.tally(2, "check that could not run"), forge_status.tally(3, "path outside the review")))
+        self.assertTrue(description.endswith(counts), description)
+        self.assertNotIn("severity", description)
+        self.assertIn("Model severity counts: 1 critical, 2 high", forge_status.github(value, "", title, detail, head)
+                      ["output"]["summary"])
+
     def test_at_most_fifty_annotations(self):
         value = review("reviewed", [finding(line=n, end_line=n) for n in range(1, 61)])
         title, detail, head = forge_status.facts(value)
