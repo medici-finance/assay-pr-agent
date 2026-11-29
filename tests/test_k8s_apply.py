@@ -165,8 +165,10 @@ class ManualInstallTests(TestCase):
         seed = cluster["objects"]["ConfigMap", installer.SEED]
         seed["data"]["settings.json"] = '{"schema":1,"revision":15,"enabled":true}'
         self.install(cluster, objects)
-        configured = {"pr-agent-setup": 0, "pr-agent-reviewer": 1, "pr-agent-shepherd": 0}
-        quiesce = ("workloads", {"pr-agent-setup": 0, "pr-agent-shepherd": 0})
+        # The settings editor is not a probed runtime, but it is created at zero and starts only
+        # after the probe, with the reviewer.
+        configured = {"pr-agent-setup": 1, "pr-agent-reviewer": 1, "pr-agent-shepherd": 0}
+        quiesce = ("workloads", {"pr-agent-shepherd": 0})
         probe = [quiesce, *self.PROBED, *self.CLEANED, ("workloads", configured)]
         zero = [("created", name, 0) for name in configured]
         self.assertEqual(cluster["events"], ["namespace", "seed", "policies", "resources", *zero, *probe,
@@ -183,9 +185,9 @@ class ManualInstallTests(TestCase):
                          [("created", name, 0) for name in ("pr-agent-setup", "pr-agent-reviewer",
                                                            "pr-agent-shepherd")])
         self.assertEqual(events[first:], [*self.PROBED, *self.CLEANED, ("workloads", {
-            "pr-agent-setup": 0, "pr-agent-reviewer": 1, "pr-agent-shepherd": 0})])
+            "pr-agent-setup": 1, "pr-agent-reviewer": 1, "pr-agent-shepherd": 0})])
         # Only zero-replica workloads were applied before the probe.
-        self.assertEqual(events[first - 1], ("workloads", {"pr-agent-setup": 0, "pr-agent-shepherd": 0}))
+        self.assertEqual(events[first - 1], ("workloads", {"pr-agent-shepherd": 0}))
         # The control reaches the API server just before and just after the runtime's check.
         self.assertEqual(cluster["checks"], ["pr-agent-isolation-control", "pr-agent-reviewer",
                                              "pr-agent-isolation-control"])
@@ -434,7 +436,8 @@ class ManualInstallTests(TestCase):
             self.install(cluster, objects, clock=count(0, 1).__next__, timeout=20)
         shepherd = cluster["objects"]["Deployment", "pr-agent-shepherd"]
         self.assertNotIn("annotations", shepherd["spec"]["template"]["metadata"])
-        self.assertIn(("workloads", {"pr-agent-setup": 0}), cluster["events"])
+        # The scaled shepherd is not in an early zero-replica batch either.
+        self.assertFalse([e for e in cluster["events"] if e[0] == "workloads" and "pr-agent-shepherd" in e[1]])
 
     def test_a_timed_out_call_does_not_hide_an_earlier_observation(self):
         cluster = self.cluster(dns={"pr-agent-reviewer": False})

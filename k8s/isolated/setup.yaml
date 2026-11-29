@@ -3,8 +3,7 @@ kind: Deployment
 metadata:
   name: pr-agent-setup
 spec:
-  # The shared settings endpoint is introduced in the next milestone.
-  replicas: 0
+  replicas: 1
   strategy:
     type: Recreate
   selector:
@@ -32,8 +31,17 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+          volumeMounts:
+            # Holds only the editor token the process writes at start (see the setup guide).
+            - name: editor-token
+              mountPath: /run/pr-agent-setup
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+      volumes:
+        - name: editor-token
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi

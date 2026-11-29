@@ -67,6 +67,125 @@ class ShepherdIntakeTests(unittest.TestCase):
         self.assertFalse(self.queue.finish(self.job, "ready"))
         self.assertIsNone(self.jobs.next())
 
+    def test_projection_consumes_disabled_requests_and_preserves_public_review(self):
+        self.jobs.shepherd = self.queue
+        path = self.path / "settings.json"
+        value = {"schema": 1, "revision": 1, "enabled": False}
+        path.write_text(json.dumps(value))
+        with patch.dict(os.environ, SHEPHERD_STATE_DIR=str(self.path), SHEPHERD_SETTINGS_FILE=str(path)), patch("cursor_pr.poll.run_review", return_value="reviewed") as runner:
+            self.poll([self.note(90, "/review"), self.note(91, "/shepherd")])
+            runner.assert_called_once()
+            self.assertEqual(self.queue.active(), [])
+            path.write_text(json.dumps(value | {"revision": 2, "enabled": True, "max_input_tokens": 17}))
+            self.poll([self.note(91, "/shepherd"), self.note(92, "/shepherd")])
+            job = (self.project.key, 7, 92)
+            self.assertEqual(self.queue.active(), [job])
+            self.queue.request_review(job, self.head)
+            runner.return_value = {"state": "reviewed", "head": self.head, "findings": []}
+            self.poll([])
+            self.assertEqual(runner.call_args.kwargs["private_budget"], 17)
+            path.write_text(json.dumps(value | {"revision": 3, "enabled": True, "requester_ids": []}))
+            self.poll([])
+            self.assertEqual(self.queue.active(), [])
+            self.assertEqual(self.queue.usage(job), (0, 17))
+
+    def test_invalid_projection_preserves_public_review_and_honors_stop(self):
+        self.jobs.shepherd = self.queue
+        self.poll([self.note(91, "/shepherd")])
+        self.queue.request_review(self.job, self.head)
+        with patch.dict(os.environ, SHEPHERD_STATE_DIR=str(self.path), SHEPHERD_SETTINGS_FILE=str(self.path / "missing.json")), \
+             patch("cursor_pr.poll.run_review", return_value="reviewed") as runner:
+            self.poll([self.note(92, "/review"), self.note(93, "/shepherd stop")])
+        runner.assert_called_once()
+        self.assertNotIn("private_head", runner.call_args.kwargs)
+        self.assertEqual(self.queue.active(), [])
+        self.assertEqual(self.queue.usage(self.job), (0, 0))
+
+    def test_invalid_projection_still_applies_bootstrap_revocation(self):
+        from dataclasses import replace
+        self.jobs.shepherd = self.queue
+        self.poll([self.note(91, "/shepherd")])
+        self.project = replace(self.project, requesters=frozenset({43}))
+        with patch.dict(os.environ, SHEPHERD_STATE_DIR=str(self.path), SHEPHERD_SETTINGS_FILE=str(self.path / "missing.json")), \
+             patch("cursor_pr.poll.run_review") as runner:
+            self.poll([])
+        runner.assert_not_called()
+        self.assertEqual(self.queue.active(), [])
+        self.assertIsNone(self.queue.requester(self.job))
+
+    def test_private_review_debit_holds_the_settings_revision_lock(self):
+        import fcntl
+        policy = self.path / "settings.json"
+        policy.write_text(json.dumps({"schema": 1, "revision": 1, "enabled": True}))
+        self.jobs.shepherd = self.queue
+        self.poll([self.note(91, "/shepherd")])
+        self.queue.request_review(self.job, self.head)
+        held = []
+        start = self.queue.start_review
+        def debit(*args):
+            descriptor = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held.append(False)
+            except BlockingIOError:
+                held.append(True)
+            finally:
+                os.close(descriptor)
+            return start(*args)
+        with patch.dict(os.environ, SHEPHERD_STATE_DIR=str(self.path), SHEPHERD_SETTINGS_FILE=str(policy)), \
+             patch.object(self.queue, "start_review", side_effect=debit), \
+             patch("cursor_pr.poll.run_review", return_value=dict(head=self.head, state="reviewed", findings=[])):
+            self.poll([self.note(91, "/shepherd")])
+        self.assertEqual(held, [True])
+
+    def test_revocation_holds_the_settings_revision_lock(self):
+        import fcntl
+        policy = self.path / "settings.json"
+        policy.write_text(json.dumps({"schema": 1, "revision": 1, "enabled": True}))
+        self.jobs.shepherd = self.queue
+        self.poll([self.note(91, "/shepherd")])
+        held = []
+        apply = self.queue.reconcile
+        def reconcile(*args):
+            descriptor = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held.append(False)
+            except BlockingIOError:
+                held.append(True)
+            finally:
+                os.close(descriptor)
+            return apply(*args)
+        with patch.dict(os.environ, SHEPHERD_STATE_DIR=str(self.path), SHEPHERD_SETTINGS_FILE=str(policy)), \
+             patch.object(self.queue, "reconcile", side_effect=reconcile), \
+             patch("cursor_pr.poll.run_review", return_value="reviewed"):
+            self.poll([])
+        self.assertEqual(held, [True])
+        self.assertEqual(self.queue.active(), [self.job])
+
+    def test_command_intake_holds_the_settings_revision_lock(self):
+        import fcntl
+        policy = self.path / "settings.json"
+        policy.write_text(json.dumps({"schema": 1, "revision": 1, "enabled": True}))
+        self.jobs.shepherd = self.queue
+        held = []
+        apply = self.queue.commands
+        def commands(*args, **kwargs):
+            descriptor = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held.append(False)
+            except BlockingIOError:
+                held.append(True)
+            finally:
+                os.close(descriptor)
+            return apply(*args, **kwargs)
+        with patch.dict(os.environ, SHEPHERD_STATE_DIR=str(self.path), SHEPHERD_SETTINGS_FILE=str(policy)), \
+             patch.object(self.queue, "commands", side_effect=commands):
+            self.poll([self.note(91, "/shepherd")])
+        self.assertEqual(held, [True])
+        self.assertEqual(self.queue.active(), [self.job])
+
     def test_gitlab_visibility_and_failed_lookup_defer_start(self):
         self.project = project_from(dict(provider="gitlab", url="https://gitlab.com/acme/demo",
                                          requester_ids=[42], checkout=str(self.path)))

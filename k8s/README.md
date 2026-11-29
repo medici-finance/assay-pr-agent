@@ -147,9 +147,9 @@ Before starting the isolated reviewer:
    and model spend.
 4. Reconcile the isolated profile through Flux or use the manual installer below.
    Confirm that sync populates the managed checkout and one reviewer polls
-   the expected project. The setup and shepherd Deployments initially have zero
-   replicas. Leave the shepherd off until the handoff API, private ledger
-   cutover and shared settings are available. Check the ledger and journal
+   the expected project. The setup Deployment serves the projected settings. The
+   shepherd starts at zero replicas until the handoff API and private ledger
+   cutover are available. Check the ledger and journal
    subdirectories remain owned by UID 10001 with mode 0700 across a pod
    recreation. Prepare the volume roots as described below. Keep the old workloads stopped
    for the duration of the cutover.
@@ -467,3 +467,132 @@ spec:
 Operators can inspect the setup binding after applying the profile with
 `kubectl auth can-i patch configmap/pr-agent-shepherd-settings -n pr-agent-isolated --as=system:serviceaccount:pr-agent-isolated:pr-agent-setup`.
 The corresponding Deployment patch and Secret reads should each return `no`.
+
+
+### Change the operating limits
+
+An operator with port-forward and exec access to the setup Pod can read and
+replace its settings. Run the following tunnel in a separate terminal.
+
+```sh
+kubectl -n pr-agent-isolated port-forward deployment/pr-agent-setup 8765:8765
+```
+
+Every editor request, read or write, needs the editor token as
+`Authorization: Bearer <token>`. Without it, or with a wrong one, the editor
+answers HTTP 401 and reads and writes nothing. The setup process writes a new
+random token to `/run/pr-agent-setup/editor-token`, an in-memory volume of
+its own Pod, each time it starts, and the previous token stops working. The
+editor never returns it. Read it with `kubectl exec`, which your Kubernetes
+RBAC must allow for the setup Pod. Keep it out of command lines, which other
+users of a shared host can list. The commands below write it only to a
+header file that only you can read, and pass that file to curl:
+
+```sh
+umask 077
+EDITOR_DIR="$(mktemp -d)"  # A new private directory (mode 0700) at an unpredictable path.
+printf 'Authorization: Bearer %s\n' "$(kubectl -n pr-agent-isolated exec deployment/pr-agent-setup -- \
+  cat /run/pr-agent-setup/editor-token)" > "$EDITOR_DIR/auth"
+```
+
+Only you can enter `$EDITOR_DIR`, so another user on the host cannot swap the
+file or read the token. After the setup Pod restarts, read the token again.
+Remove the directory when you are done: `rm -rf "$EDITOR_DIR"`.
+
+For example, lower the cumulative input budget to 12,000 tokens. The read
+returns the settings and the Kubernetes resource version used for the save.
+
+```sh
+curl -fsS -H @"$EDITOR_DIR/auth" http://127.0.0.1:8765/settings > current.json
+python3 -c 'import json, sys
+body = json.load(sys.stdin)
+body["settings"]["revision"] += 1  # exact integer arithmetic, unlike jq doubles
+body["settings"]["max_total_tokens"] = 12000
+json.dump(body, sys.stdout)' < current.json > next.json
+curl --fail-with-body -X PUT -H @"$EDITOR_DIR/auth" -H 'Content-Type: application/json' \
+  --data-binary @next.json http://127.0.0.1:8765/settings
+```
+
+On HTTP 409, read the latest settings, reconcile the edits and submit the
+next revision. Each save must raise the stored revision by at least 1 and at
+most 1,000 (`MAX_REVISION_STEP`). The editor refuses any other revision with
+HTTP 400, names the allowed range and leaves the ConfigMap unchanged. The step
+keeps routine edits far below the revision ceiling of 2^64 - 1. After restoring
+an older ConfigMap, use the current resourceVersion and save until the revision
+exceeds both runtime checkpoints. A checkpoint is at most the last revision you
+saved before the restore. Its exact value is the `revision` in that role's
+`shepherd-settings.checkpoint`. If the checkpoints are more than 1,000 ahead,
+this takes several saves. Each role stays paused until a save passes its own
+checkpoint, and then uses that save, so the two roles can resume at different
+saves. Give every stepping save the settings you intend, or `"enabled": false`
+until the last one. If GET
+returns `"settings": null`, the ConfigMap contains a missing or invalid settings
+document. The editor treats it as revision 0. Supply the returned resourceVersion
+and a complete, valid document, then step up the same way past the last revision
+either runtime accepted. Only the editor enforces the step. A runtime accepts any
+higher revision, because a role that was stopped or lagging must accept the total
+of the saves it missed. Setup listens on loopback and accepts JSON writes only through
+the operator port-forward, with the editor token. The namespace Role limits the Kubernetes PATCH to
+the seeded ConfigMap. Known limit: the editor serves one request at a time, so a slow
+or stalled upload from one port-forward makes other editor requests wait until
+it finishes or the connection drops. Uploads are capped at 128 KiB and hold no
+lock while they stall. Only a client that can reach the port-forward can cause
+this: on a shared host, any local user who can connect to the loopback port,
+even without the token. The revision is a positive increasing integer. Schema
+1 requires `enabled` and accepts optional `max_input_tokens` (per model
+invocation), `max_total_tokens` (per adoption), `max_attempts` (one to five)
+and `requester_ids` (numeric IDs allowed to start a shepherd job). The
+requester list intersects each project's bootstrap list. Each effective cap
+is the smaller of the bootstrap and projected value. Removing an optional
+field restores its bootstrap value. Changing the limits preserves existing
+debits in the adoption ledger.
+
+Kubernetes delivers projected updates asynchronously. The reviewer reopens
+the file before private review and the worker checks it at job, reservation
+and branch admission boundaries. A malformed, missing, or regressed projection
+pauses new private model work and pushes. Each role persists the accepted
+revision and digest in its private `SHEPHERD_STATE_DIR`. Keep its
+`shepherd-settings.checkpoint` with the ledger or worker journal when moving
+a volume. A restarted pod rejects an older projection or a changed document
+that reuses the accepted revision. Routine review continues,
+and authorized stop commands still apply. Disabling shepherding or removing
+its requester's access ends active adoptions on the next reviewer cycle.
+An operation already admitted can finish. To drain during a cutover, disable
+shepherding, wait for both projected files to show the new revision and check
+for outstanding admissions before stopping processes. File-based installations
+without `SHEPHERD_SETTINGS_FILE` retain their existing setup flow.
+
+### Recover from a revision past the step
+
+A ConfigMap changed outside the editor, for example with `kubectl edit`, is not
+held to the step. If a runtime accepted a revision near the ceiling, the editor
+cannot save a higher one. A checkpoint far above the stored revision, or above
+0 when GET returns `"settings": null`, would need impractically many saves to
+pass. In either case, reset the checkpoints to recover. Keep both roles
+stopped until the last step. The reset also permanently drops rollback
+protection against every settings copy made before it. A ConfigMap backup, a
+GitOps manifest or an old edit buffer with a revision above the new one counts
+as an advance and would be accepted. Delete or renumber those copies, or reset
+to a revision above all of them.
+
+1. Scale `pr-agent-reviewer` and `pr-agent-shepherd` to zero replicas.
+2. Replace the settings with a valid document at a low revision. The editor
+   refuses a lower revision, so use `kubectl`. The patch also removes a
+   `binaryData` copy of the key, which Kubernetes would otherwise reject as a
+   duplicate:
+
+   ```sh
+   kubectl -n pr-agent-isolated patch configmap pr-agent-shepherd-settings --type merge \
+     -p '{"data":{"settings.json":"{\"schema\":1,\"revision\":1,\"enabled\":false}"},"binaryData":{"settings.json":null}}'
+   ```
+
+3. From a maintenance Pod that mounts each role's volume, delete
+   `shepherd-settings.checkpoint` from its `SHEPHERD_STATE_DIR`. Leave the
+   ledger and worker journal in place. Run the Pod as UID and GID 10001, like
+   the role Pods. The namespace refuses root, and only the owner can unlink a
+   file in the 0700 directory. Omit `fsGroup`, or pair it with
+   `fsGroupChangePolicy: OnRootMismatch`. Otherwise kubelet changes the private
+   directory's group and mode, and the role refuses it, as described under
+   storage preparation.
+4. Restore the replicas. Each role records the projected revision as its new
+   checkpoint on its first load. Continue with ordinary editor saves.
