@@ -6,6 +6,7 @@ from contextlib import closing, contextmanager
 import fcntl
 import os
 import sqlite3
+import stat
 
 NAME = "outcomes.sqlite3"
 
@@ -77,11 +78,13 @@ def matches(earlier, sightings):
 @contextmanager
 def ledger(state, *, persist):
     database = state / NAME
-    if database.is_symlink():
+    if database.is_symlink() or (database.exists() and not database.is_file()):
         raise OSError("The finding ledger must be a regular database file, not a symlink")
     if persist:
-        fd = os.open(database, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        fd = os.open(database, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
         try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError("The finding ledger must be a regular database file")
             os.fchmod(fd, 0o600)
         finally:
             os.close(fd)
@@ -118,14 +121,18 @@ def ledger(state, *, persist):
             db.commit()
 
 
-def prepare(state, address, head, findings, anchors, complete_paths):
-    """Preview counts without writing posted sightings or repeat links."""
+def publication_plan(address, head, findings, anchors, complete_paths):
+    """Capture the reviewed sightings without opening the ledger."""
     project, number = scope(address)
     rows = [(f["path"], f["line"], f["end_line"], digest(f),
              json.dumps(citation(f, anchors.get(f["path"], {}), f["path"] in complete_paths))) for f in findings]
-    plan = dict(project=project, number=number, head=head, rows=rows)
-    with ledger(state, persist=False) as db:
-        return apply(db, plan), plan
+    return dict(project=project, number=number, head=head, rows=rows)
+
+
+def prepare(state, address, head, findings, anchors, complete_paths):
+    """Prepare a plan and preview its counts without writing to the ledger."""
+    plan = publication_plan(address, head, findings, anchors, complete_paths)
+    return preview(state, plan), plan
 
 
 def apply(db, plan):
@@ -169,10 +176,13 @@ def apply(db, plan):
     for previous, target in links:
         if target not in added:
             continue
-        predecessor = db.execute("""UPDATE findings SET status='repeated'
-            WHERE project=? AND number=? AND head=? AND path=? AND start=? AND "end"=? AND digest=? AND status='open'
-            RETURNING thread""", (project, number, *previous)).fetchone()
+        prior_key = (project, number, *previous)
+        predecessor = db.execute("""SELECT thread FROM findings
+            WHERE project=? AND number=? AND head=? AND path=? AND start=? AND "end"=? AND digest=? AND status='open'""",
+            prior_key).fetchone()
         if predecessor is not None:
+            db.execute("""UPDATE findings SET status='repeated'
+                WHERE project=? AND number=? AND head=? AND path=? AND start=? AND "end"=? AND digest=?""", prior_key)
             db.execute("""UPDATE findings SET thread=?
                 WHERE project=? AND number=? AND head=? AND path=? AND start=? AND "end"=? AND digest=?""",
                 (predecessor[0], project, number, head, *target))
@@ -246,6 +256,11 @@ def publication_lock(state, address):
     locks = state / "outcome-locks"
     locks.mkdir(mode=0o700, exist_ok=True)
     key = hashlib.sha256(address.encode()).hexdigest()
-    with (locks / key).open("a") as lock:
+    lock = os.open(locks / key, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(lock).st_mode):
+            raise OSError("The finding ledger lock must be a regular file")
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
+    finally:
+        os.close(lock)

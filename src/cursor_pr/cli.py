@@ -480,10 +480,14 @@ def rejection_rows(dropped):
     return rows
 
 
-def render_publication(format_summary, report, max_bytes):
-    """Fit the posted content and use it for retry identity without the variable costs."""
+def render_publication(format_summary, report, max_bytes, *, annotation=()):
+    """Fit the review first, then add optional text outside its retry identity."""
+    extra = comment_text(annotation) if annotation else ""
     if "receipt" not in report:
-        return format_summary([]), {}
+        text = format_summary([])
+        if extra and size_of(text + extra) <= max_bytes:
+            return text + extra, {"dedupe_body": text}
+        return text, {}
 
     cost, coverage = receipt.render(report["receipt"])
     # Different billing text must leave the same room for evidence on a cached retry.
@@ -496,9 +500,12 @@ def render_publication(format_summary, report, max_bytes):
 
     fitted_footer = comment_text(receipt.footer([fitted_cost, coverage]))
     content = text.removesuffix(fitted_footer)
-    text = content + comment_text(receipt.footer([cost, coverage]))
+    footer = comment_text(receipt.footer([cost, coverage]))
     legacy_body = receipt.dedupe_body(format_summary([]), report)
     visible = content + comment_text(receipt.footer([coverage]))
+    text = content + footer
+    if extra and size_of(text + extra) <= max_bytes:
+        text = content + extra + footer
     return text, {"dedupe_body": visible, "legacy_dedupe_body": legacy_body}
 
 
@@ -589,7 +596,6 @@ def publish(address, head, report, *, project=None, state=None):
             # A prepared report from an older worker recorded the omitted count and the capped list.
             finding_cap = report.get("max_findings", len(report["findings"]))
             body.append(f"{omitted_findings} {noun} omitted by the {finding_cap}-finding tier limit.")
-    tracked_position = len(body)
     # Paths come from the PR and titles/messages from the model: quote them as code
     # so the reviewer identity never posts a Markdown link or @mention for an attacker.
     header, body = body, []
@@ -648,29 +654,23 @@ def publish(address, head, report, *, project=None, state=None):
     outside = [f"- Outside review coverage: {fence(path)}" for path in report["omitted"]]
     extra_label = "Not reviewed" if failed_coverage else "Not reviewed (token limit)"
     extra = [f"- {extra_label}: {extra_coverage} more files"] if extra_coverage else []
-    def format_comment(lines, tracked):
-        headings = header[:tracked_position] + tracked_summary(tracked) + header[tracked_position:]
+    def format_comment(lines):
         footer = receipt.footer(lines)
-        text = comment_text(intro + coverage + extra + headings + findings + body + outside + footer)
+        text = comment_text(intro + coverage + extra + header + findings + body + outside + footer)
         # The forge helper refuses a body over 16 KiB: shorten rather than lose the whole comment.
         if tier == "regular" and findings and size_of(text) > FORGE_COMMENT_BYTES:
-            before = comment_text(intro + coverage + extra + headings + ["Some findings were shortened to fit the forge comment."])
+            before = comment_text(intro + coverage + extra + header + ["Some findings were shortened to fit the forge comment."])
             after = comment_text(body + outside + footer)
             rows = bounded_findings(report["findings"], FORGE_COMMENT_BYTES - size_of(before + after))
             if rows is not None:
                 text = before + "".join(rows) + after
         if size_of(text) > FORGE_COMMENT_BYTES:
-            text = fit_tier_comment(intro + headings, report["findings"], coverage, extra_coverage, outside, body, footer,
+            text = fit_tier_comment(intro + header, report["findings"], coverage, extra_coverage, outside, body, footer,
                                     coverage_label=coverage_label)
         return text
 
-    tracked = report.get("outcomes")
-    text, options = render_publication(lambda lines: format_comment(lines, tracked), report, FORGE_COMMENT_BYTES)
-    if tracked_summary(tracked):
-        # The same review keeps its identity on a queued retry or when the model answer is reused.
-        # Finding rows may fit differently with a running total, so fit the identity without it.
-        stable, options = render_publication(lambda lines: format_comment(lines, None), report, FORGE_COMMENT_BYTES)
-        options.setdefault("dedupe_body", stable)
+    text, options = render_publication(format_comment, report, FORGE_COMMENT_BYTES,
+                                       annotation=tracked_summary(report.get("outcomes")))
     if size_of(text) > FORGE_COMMENT_BYTES:
         raise ReviewError("Review exceeded the forge comment limit")
     post_comment(project, int(number), head, text, state, **options)
@@ -1208,6 +1208,9 @@ def visual_review(args, change, files, all_files, checks, static, qualgen, drift
 def run_request(args):
     args.outcome_evidence = None
     report, code = execute(args)
+    if not os.getenv("REVIEW_STATE_DIR"):
+        report.pop("_outcome_plan", None)
+        report.pop("outcomes", None)
     with ExitStack() as resources:
         if args.post and (args.outcome_evidence or "_outcome_plan" in report):
             locked = False
@@ -1218,13 +1221,12 @@ def run_request(args):
                 resources.enter_context(outcomes.publication_lock(state, report["source"]))
                 locked = True
                 if args.outcome_evidence:
-                    report["outcomes"], report["_outcome_plan"] = outcomes.prepare(state, *args.outcome_evidence)
-                else:
-                    report["outcomes"] = outcomes.preview(state, report["_outcome_plan"])
-            except (OSError, ValueError, KeyError, sqlite3.Error) as err:
+                    report["_outcome_plan"] = outcomes.publication_plan(*args.outcome_evidence)
+                report["outcomes"] = outcomes.preview(state, report["_outcome_plan"])
+            except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as err:
                 if not locked:
                     report.pop("_outcome_plan", None)
-                # A queued sighting can still be committed if SQLite recovers after the preview.
+                # A captured sighting can still be committed if SQLite recovers after the preview.
                 report.pop("outcomes", None)
                 print(f"cursor-review: finding ledger preview failed: {type(err).__name__}", file=sys.stderr)
         return finish_request(args, report, code)
@@ -1262,7 +1264,7 @@ def finish_request(args, report, code):
         if outcome_plan is not None:
             try:
                 report["outcomes"] = outcomes.commit(state_dir(), outcome_plan)
-            except (OSError, ValueError, KeyError, sqlite3.Error) as err:
+            except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as err:
                 report.pop("outcomes", None)
                 print(f"cursor-review: finding ledger update failed: {type(err).__name__}", file=sys.stderr)
     # The check says how a review for defects ended, and a visual review is none: posted under the

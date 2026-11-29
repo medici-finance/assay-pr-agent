@@ -120,6 +120,21 @@ class OutcomeTests(unittest.TestCase):
                     self.fail("Opened the target of a symlink")
         self.assertEqual(original.stat().st_size, 0)
 
+    def test_preview_and_commit_refuse_a_fifo_instead_of_a_database(self):
+        os.mkfifo(self.tmp / outcomes.NAME)
+        for persist in (False, True):
+            with self.subTest(persist=persist), self.assertRaisesRegex(OSError, "regular database file"):
+                with outcomes.ledger(self.tmp, persist=persist):
+                    self.fail("Opened a FIFO as a database")
+
+    def test_publication_raises_instead_of_waiting_on_a_fifo_lock_path(self):
+        with outcomes.publication_lock(self.tmp, CHANGE_URL):
+            lock, = (self.tmp / "outcome-locks").iterdir()
+        lock.unlink()
+        os.mkfifo(lock)
+        with self.assertRaises(OSError), outcomes.publication_lock(self.tmp, CHANGE_URL):
+            self.fail("Acquired a FIFO as a lock")
+
     def test_an_edit_and_a_narrower_citation_both_leave_the_original_open(self):
         shown = anchors({"a.py": ["before()", "connect()", "send(secret)", "after()"]})
         edited = anchors({"a.py": ["before()", "connect()", "send(other)", "after()"]})
@@ -262,6 +277,49 @@ class OutcomeTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(posted["outcomes"], counts(1, 0))
 
+    def test_a_fresh_review_commits_its_sighting_after_a_transient_preview_error(self):
+        ledger = outcomes.ledger
+
+        def briefly_busy(state, *, persist):
+            if not persist:
+                raise sqlite3.OperationalError("database is locked")
+            return ledger(state, persist=True)
+
+        with patch.object(outcomes, "ledger", side_effect=briefly_busy):
+            report, body = self.review("a" * 40, ["suspect()"], [finding("app.py", 1)], "--post")
+        self.assertIn("Possible Bug", body)
+        self.assertNotIn("Tracked findings", body)
+        self.assertEqual((report["outcomes"]["open"], report["outcomes"]["repeated"]), (1, 0))
+
+    def test_a_prepared_review_does_not_track_after_the_state_directory_is_cleared(self):
+        head = "a" * 40
+        tracked, plan = outcomes.prepare(self.tmp, CHANGE_URL, head, [finding("a.py", 1)],
+                                         anchors({"a.py": ["suspect()"]}), {"a.py"})
+        report = {"provider": "cursor", "source": CHANGE_URL, "state": "reviewed", "head": head,
+                  "cursor_invocations": 1, "cursor_usage": None, "outcomes": tracked, "_outcome_plan": plan}
+        args = cli.parser().parse_args(["--change", "org/repo#7", "--post"])
+        with patch.dict(os.environ, {"REVIEW_STATE_DIR": ""}), patch.object(cli, "state_dir", return_value=self.tmp), \
+             patch.object(cli, "execute", return_value=(report, 0)), patch.object(cli.receipt, "build", return_value={}), \
+             patch.object(cli, "publish") as publish:
+            posted, code = cli.run_request(args)
+        self.assertEqual(code, 0)
+        publish.assert_called_once()
+        self.assertNotIn("outcomes", posted)
+        self.assertFalse((self.tmp / outcomes.NAME).exists())
+
+    def test_a_malformed_prepared_plan_does_not_block_posting(self):
+        head = "a" * 40
+        report = {"provider": "cursor", "source": CHANGE_URL, "state": "reviewed", "head": head,
+                  "cursor_invocations": 1, "cursor_usage": None,
+                  "_outcome_plan": dict(project="https://github.com/org/repo/pull", number=7, head=head, rows=None)}
+        args = cli.parser().parse_args(["--change", "org/repo#7", "--post"])
+        with patch.object(cli, "execute", return_value=(report, 0)), \
+             patch.object(cli.receipt, "build", return_value={}), patch.object(cli, "publish") as publish:
+            posted, code = cli.run_request(args)
+        publish.assert_called_once()
+        self.assertEqual((posted["publication"], code), ("posted-or-already-present", 0))
+        self.assertNotIn("outcomes", posted)
+
     def test_outcome_counts_do_not_change_the_publication_identity(self):
         head = "b" * 40
         report = {"provider": "cursor", "state": "reviewed", "findings": [], "checks": [], "omitted": [],
@@ -274,6 +332,22 @@ class OutcomeTests(unittest.TestCase):
         self.assertNotIn("Tracked findings", first.args[3])
         self.assertIn("1 repeat sightings", later.args[3])
         self.assertEqual(first.kwargs, later.kwargs)
+
+    def test_outcome_summary_cannot_crowd_out_a_comment_that_otherwise_fits(self):
+        head = "b" * 40
+        for message in ("Short description.", "Details about the finding. " * 40):
+            with self.subTest(message_length=len(message)), \
+                 patch.object(cli.receipt, "render", return_value=("Cost", "Coverage")), \
+                 patch.object(cli, "RECEIPT_COST_BYTES", cli.size_of("Cost")), \
+                 patch.object(cli, "post_comment") as post:
+                issue = dict(finding("app.py", 1), message=message)
+                report = {"provider": "cursor", "state": "reviewed", "findings": [issue],
+                          "checks": [], "omitted": [], "receipt": {}}
+                cli.publish("org/repo#7", head, report)
+                original = post.call_args
+                with patch.object(cli, "FORGE_COMMENT_BYTES", cli.size_of(original.args[3])):
+                    cli.publish("org/repo#7", head, dict(report, outcomes={"open": 1, "repeated": 0}))
+                self.assertEqual(original, post.call_args)
 
     def test_reviews_of_one_change_report_only_open_findings_and_repeat_sightings(self):
         issue = finding("app.py", 2)
@@ -293,7 +367,7 @@ class OutcomeTests(unittest.TestCase):
         report, _ = self.review("c" * 40, ["x = 2"], [finding("app.py", 1)])
         self.assertNotIn("outcomes", report)
         self.assertFalse((self.tmp / outcomes.NAME).exists())
-        with patch.object(outcomes, "prepare", side_effect=OSError("read-only")):
+        with patch.object(outcomes, "publication_lock", side_effect=OSError("read-only")):
             report, _ = self.review("b" * 40, ["x = 1"], [finding("app.py", 1)], "--post")
         self.assertEqual((report["state"], "outcomes" in report), ("reviewed", False))
 
