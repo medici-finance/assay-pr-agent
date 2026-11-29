@@ -263,7 +263,9 @@ another with a 3-second connect timeout, inside a 30-second limit per
 `kubectl exec`. On a CNI that drops packets, a cluster with more than about
 eight API backend addresses can exceed that limit, and the probe then fails
 closed. A workload that an autoscaler or a Rollout
-`workloadRef` targets is created only after the probe, even when it is new. The message names the runtime and quotes the last real
+`workloadRef` targets is created only after the probe, even when it is new.
+An Argo Rollout is never applied before the probe, even at zero replicas,
+because its preview or canary counts can start pods on their own. The message names the runtime and quotes the last real
 observation. If the control pod could not reach the API server, check that
 no cluster-wide policy blocks it. A reachable API server usually means the CNI does not enforce
 NetworkPolicy, or that the cluster's Service range or the API server's

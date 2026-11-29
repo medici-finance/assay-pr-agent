@@ -356,6 +356,19 @@ class ManualInstallTests(TestCase):
         self.assertNotIn(("Deployment", "pr-agent-shepherd"), cluster["objects"])
         self.assertIn(("Deployment", "pr-agent-reviewer"), cluster["objects"])
 
+    def test_a_zero_replica_rollout_waits_for_the_probe(self):
+        rollout = {"apiVersion": "argoproj.io/v1alpha1", "kind": "Rollout",
+                   "metadata": {"name": "canary", "namespace": "pr-agent-isolated"},
+                   "spec": {"replicas": 0, "strategy": {"blueGreen": {"previewReplicaCount": 1}},
+                            "template": {"metadata": {"labels": {"app": "canary"}}, "spec": {}}}}
+        with patch.object(installer, "ensure_seed"), patch.object(installer, "create_absent"), \
+                patch.object(installer, "probe", side_effect=RuntimeError("not enforced")), \
+                patch.object(installer, "apply") as apply, self.assertRaises(RuntimeError):
+            installer.reconcile(yaml.safe_dump_all(self.rendered_objects() + [rollout]))
+        submitted = [item["kind"] for call in apply.call_args_list for item in call.args[0].get("items", [])]
+        self.assertNotIn("Rollout", submitted)
+        self.assertIn("Deployment", submitted)
+
     def test_horizontal_pod_autoscalers_wait_for_the_probe(self):
         hpa = {"apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler",
                "metadata": {"name": "pr-agent-reviewer", "namespace": "pr-agent-isolated"},

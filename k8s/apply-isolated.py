@@ -454,8 +454,10 @@ def reconcile(stream, timeout=PROBE_TIMEOUT):
     # acted on its pause could start the new template. Only the pause goes early; with
     # paused-replicas "0" KEDA itself scales the target down.
     quiesce = [doc for doc in workloads
-               if (group(doc), doc["kind"]) in SCALABLE and doc.get("spec", {}).get("replicas", 1) == 0
-               and doc["metadata"]["name"] not in scaled
+               # An Argo Rollout can size a preview or canary ReplicaSet from its own counts even at
+               # replicas 0, so it is never applied early.
+               if (group(doc), doc["kind"]) in SCALABLE - {("argoproj.io", "Rollout")}
+               and doc.get("spec", {}).get("replicas", 1) == 0 and doc["metadata"]["name"] not in scaled
                or group(doc) == "keda.sh" and paused(doc)]
     if quiesce:
         apply({"apiVersion": "v1", "kind": "List", "items": quiesce})
