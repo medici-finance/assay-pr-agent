@@ -356,6 +356,9 @@ def run_review(project, number, state, tier="regular", comment=None, *, private_
     if report.get("publication") == "failed":
         log.warning("Review %s publication failed: %r", address,
                     report.get("publication_error", "reason not reported"))
+    if failure := report.get("replacement_failure"):
+        log.warning("Review %s kept its published summary at %s after the replacement at %s failed: %r",
+                    address, report["head"], failure["head"], failure["reason"])
     return report["state"] if report.get("publication") == "posted-or-already-present" else "failed"
 
 

@@ -384,6 +384,19 @@ class QueueRestartTests(unittest.TestCase):
                 self.assertEqual(run_review(self.gh, 3, self.state), cli.review_outcome(report))
 
 
+    def test_replacement_failure_is_logged_without_losing_the_published_outcome(self):
+        original, replacement = "a" * 40, "b" * 40
+        report = dict(state="reviewed", publication="posted-or-already-present", head=original,
+                      replacement_failure=dict(head=replacement, reason="forge refused the new summary"))
+        with patch("cursor_pr.poll.supervised", return_value=json.dumps(report).encode()), \
+             self.assertLogs("cursor_pr.poll", level="WARNING") as logged:
+            self.assertEqual(run_review(self.gh, 3, self.state), "reviewed")
+        [warning] = logged.output
+        self.assertIn(original, warning)
+        self.assertIn(replacement, warning)
+        self.assertIn("forge refused the new summary", warning)
+
+
 class RequestRowTests(unittest.TestCase):
     """The review child's side of the request's row."""
     KEY = "github/github.com/acme/api"

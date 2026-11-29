@@ -376,7 +376,7 @@ class ReviewTest(unittest.TestCase):
         revised = self.git("rev-parse", "HEAD")
         self.assertEqual(self.git("merge-base", self.head, revised), self.base)
 
-        for when in ("model", "inline", "twice", "pinned"):
+        for when in ("model", "inline", "twice", "pinned", "retry-post-failed", "retry-read-failed"):
             with self.subTest(when=when):
                 self.git("push", "-q", "--force", str(remote), f"{self.head}:{ref}")
                 state = self.root / when
@@ -397,6 +397,11 @@ class ReviewTest(unittest.TestCase):
                 jobs.enqueue(*job)
                 self.assertEqual(jobs.next(), job)
                 prompts, summaries, notes = [], [], []
+                retry_failure = {
+                    "retry-post-failed": "forge refused replacement summary",
+                    "retry-read-failed": "forge refused replacement diff",
+                }.get(when)
+                push_at_inline = when == "inline" or retry_failure is not None
 
                 def head():
                     return self.git(f"--git-dir={remote}", "rev-parse", ref)
@@ -408,7 +413,7 @@ class ReviewTest(unittest.TestCase):
                 def provider(prompt, *unused, **options):
                     prompts.append(prompt)
                     first = len(prompts) == 1
-                    if first and when != "inline":
+                    if first and not push_at_inline:
                         force_push()
                     elif not first and when == "twice":
                         force_push(revised, self.head)
@@ -419,7 +424,7 @@ class ReviewTest(unittest.TestCase):
 
                 def forge(verb, *unused, publication=None, review=None, **options):
                     if verb == "review-comments":
-                        if when == "inline" and head() == self.head:
+                        if push_at_inline and head() == self.head:
                             force_push()
                         if review["Head"] != head():
                             return dict(outcomes=[], audit=[], error="reviewed head differs from current head")
@@ -430,10 +435,14 @@ class ReviewTest(unittest.TestCase):
                     if verb == "comment":
                         if publication["Head"] != head():
                             raise source.ReviewError("reviewed head differs from current head")
+                        if when == "retry-post-failed" and publication["Head"] == revised:
+                            raise source.ReviewError(retry_failure)
                         summaries.append((publication["Head"], publication["Body"]))
                         return
                     current = head()
                     if verb == "change-files":
+                        if when == "retry-read-failed" and current == revised:
+                            raise source.ReviewError(retry_failure)
                         [file] = source.local_change(self.root, self.base, current).files
                         return dict(headSha=current, complete=True, changedFiles=1,
                                     files=[dict(filename=file.path, patch=file.patch, status="added", patchAbsent=False)])
@@ -446,13 +455,22 @@ class ReviewTest(unittest.TestCase):
                      patch.object(cli, "scan_files", return_value=[]), \
                      patch.object(engine, "invoke", side_effect=provider):
                     report, code = cli.run_request(args)
-                cli.settle(args, cli.review_outcome(report))
+                cli.settle(args, cli.review_outcome(report), head=report["head"])
                 attempts, final_head, status = (1, self.head, "failed") if when == "pinned" else (2, revised, "reviewed")
                 if when == "twice":
                     status = "failed"
+                if retry_failure:
+                    final_head = self.head
+                    self.assertEqual((code, report["head"], report["publication"], report["inline_publication"]),
+                                     (0, self.head, "posted-or-already-present", "stale"))
+                    self.assertEqual(report["replacement_failure"], dict(head=revised, reason=retry_failure))
+                    self.assertEqual([sha for sha, _ in summaries], [self.head])
+                    self.assertEqual(notes, [])
                 with contextlib.closing(sqlite3.connect(jobs.path)) as db:
                     self.assertEqual(db.execute("SELECT status, attempts, head, prepared FROM requests").fetchone(),
                                      (status, attempts, final_head, None))
+                if retry_failure:
+                    continue
                 if when in ("pinned", "twice"):
                     self.assertEqual((code, report["head"], report["publication"]), (2, final_head, "failed"))
                     self.assertEqual((len(prompts), summaries, notes), (attempts, [], []))

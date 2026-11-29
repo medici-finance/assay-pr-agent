@@ -42,6 +42,8 @@ MAX_DEGRADED_ROWS = 50
 FORGE_COMMENT_BYTES = 16 * 1024
 RECEIPT_COST_BYTES = 512
 COMPACT_FINDING_MESSAGE = 140
+REQUEST_ERRORS = (ReviewError, OSError, ValueError, TypeError, KeyError, AttributeError,
+                  UnidiffParseError, yaml.YAMLError, subprocess.TimeoutExpired)
 # Each tier's whole budget is this multiple of the configured input-token limit.
 TIERS = {"regular": 1, "mid": 2, "max": 10}
 TIMEOUTS = {"regular": 120, "mid": 240, "max": 480}
@@ -803,7 +805,7 @@ def prepare_publication(args, report, code):
         raise ReviewError(f"Review queue: {err}") from err
 
 
-def settle(args, status):
+def settle(args, status, *, head=None):
     # How the review ended, on the request's row and before the lock is released, so that a poller
     # that has stopped reading finds it there. The first one stands: a report that only failed to
     # print did not fail. Never raises, because it also runs while a failure is being reported.
@@ -811,8 +813,9 @@ def settle(args, status):
         return  # Not shown to be this review's row. The failure being reported is what stands.
     try:
         with open_queue(args) as db, db:
-            db.execute("""UPDATE requests SET status=?, prepared=NULL WHERE project=? AND number=? AND comment=?
-                AND status='started'""", (status, *request_row(args)))
+            db.execute("""UPDATE requests SET status=?, head=COALESCE(?, head), prepared=NULL
+                WHERE project=? AND number=? AND comment=? AND status='started'""",
+                       (status, head, *request_row(args)))
     except (sqlite3.Error, ValueError, OSError) as err:
         print(f"cursor-review: could not record how the review ended: {err}", file=sys.stderr)
 
@@ -1313,15 +1316,31 @@ def run_request(args):
     except (ReviewError, OSError, ValueError, subprocess.TimeoutExpired):
         return report, code
     head = live["headSha"]
-    if head == previous or (args.request and not retarget_request(args, previous, head)):
+    if head == previous:
         return report, code
 
-    args.expected_head = head
+    original_published = report.get("publication") == "posted-or-already-present"
+    original_checkout = getattr(args, "sarif_checkout", args.repo)
     try:
-        fresh, code = review_and_publish(args)
-        return dict(fresh, superseded_head=previous), code
+        if args.request and not retarget_request(args, previous, head):
+            return report, code
+        args.expected_head = head
+        fresh, fresh_code = review_and_publish(args)
+    except REQUEST_ERRORS as err:
+        if not original_published or stopping:
+            raise
+        reason = str(err) or type(err).__name__
+    else:
+        if not original_published or fresh["publication"] == "posted-or-already-present":
+            return dict(fresh, superseded_head=previous), fresh_code
+        reason = fresh["publication_error"]
     finally:
         args.expected_head = None
+
+    # The first summary is still on the forge. Keep its report, exit code and SARIF source.
+    if args.sarif:
+        args.sarif_checkout = original_checkout
+    return dict(report, replacement_failure={"head": head, "reason": reason}), code
 
 
 def review_and_publish(args):
@@ -1440,7 +1459,7 @@ def main():
             report, status = run_request(args)
             if args.request:
                 # At once, before the cleanup or the report can fail.
-                settle(args, review_outcome(report))
+                settle(args, review_outcome(report), head=report["head"])
             if args.sarif:
                 # Print the report first, then export while the reviewed checkout is still available.
                 print(json.dumps(report, ensure_ascii=True, indent=2), flush=True)
@@ -1449,8 +1468,7 @@ def main():
                 return status
         print(json.dumps(report, ensure_ascii=True, indent=2), flush=True)
         return status
-    except (ReviewError, OSError, ValueError, TypeError, KeyError, AttributeError,
-            UnidiffParseError, yaml.YAMLError, subprocess.TimeoutExpired) as err:
+    except REQUEST_ERRORS as err:
         if stopping:
             # Something failed while leaving because the supervisor asked. That is still an interrupted
             # review, whose row stays started, not one that ran and failed.
