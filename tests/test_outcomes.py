@@ -160,6 +160,29 @@ class OutcomeTests(unittest.TestCase):
         self.assertEqual(self.record("a", [issue], shown), {"open": 1, "repeated": 0})
         self.assertEqual(self.record("b", [issue], shown), {"open": 1, "repeated": 1})
 
+    def test_a_complete_same_head_rerun_links_a_sighting_that_became_unique(self):
+        shown = anchors({"a.py": ["suspect()"]})
+        issue = finding("a.py", 1)
+        self.record("a", [issue], shown)
+        self.assertEqual(self.record("b", [issue], shown, complete=set()), {"open": 2, "repeated": 0})
+        self.assertEqual(self.record("b", [issue], shown), {"open": 1, "repeated": 1})
+        self.assertEqual(self.record("b", [issue], shown), {"open": 1, "repeated": 1})
+        self.assertEqual(self.record("c", [issue], shown), {"open": 1, "repeated": 2})
+        with sqlite3.connect(self.tmp / outcomes.NAME) as db:
+            self.assertEqual(db.execute("SELECT COUNT(DISTINCT thread) FROM findings").fetchone(), (1,))
+
+    def test_same_head_upgrades_join_one_thread_as_each_becomes_unique(self):
+        shown = anchors({"a.py": ["suspect()"]})
+        issue = finding("a.py", 1)
+        self.record("a", [issue], shown, complete=set())
+        self.record("b", [issue], shown, complete=set())
+        self.record("a", [issue], shown)
+        self.record("b", [issue], shown)
+        self.assertEqual(self.record("c", [issue], shown, complete=set()), {"open": 2, "repeated": 1})
+        self.assertEqual(self.record("c", [issue], shown), {"open": 1, "repeated": 2})
+        with sqlite3.connect(self.tmp / outcomes.NAME) as db:
+            self.assertEqual(db.execute("SELECT COUNT(DISTINCT thread) FROM findings").fetchone(), (1,))
+
     def test_a_complete_same_head_review_can_fill_an_unshown_line(self):
         issue = finding("a.py", 1, end=3)
         first = {"a.py": {1: "start()", 3: "end()"}}
@@ -309,6 +332,19 @@ class OutcomeTests(unittest.TestCase):
         report = {"provider": "cursor", "source": CHANGE_URL, "state": "reviewed", "head": head,
                   "cursor_invocations": 1, "cursor_usage": None,
                   "_outcome_plan": dict(project="https://github.com/org/repo/pull", number=7, head=head, rows=None)}
+        args = cli.parser().parse_args(["--change", "org/repo#7", "--post"])
+        with patch.object(cli, "execute", return_value=(report, 0)), \
+             patch.object(cli.receipt, "build", return_value={}), patch.object(cli, "publish") as publish:
+            posted, code = cli.run_request(args)
+        publish.assert_called_once()
+        self.assertEqual((posted["publication"], code), ("posted-or-already-present", 0))
+        self.assertNotIn("outcomes", posted)
+
+    def test_an_out_of_range_prepared_plan_does_not_block_posting(self):
+        head = "a" * 40
+        report = {"provider": "cursor", "source": CHANGE_URL, "state": "reviewed", "head": head,
+                  "cursor_invocations": 1, "cursor_usage": None,
+                  "_outcome_plan": dict(project="https://github.com/org/repo/pull", number=2 ** 64, head=head, rows=[])}
         args = cli.parser().parse_args(["--change", "org/repo#7", "--post"])
         with patch.object(cli, "execute", return_value=(report, 0)), \
              patch.object(cli.receipt, "build", return_value={}), patch.object(cli, "publish") as publish:

@@ -142,10 +142,8 @@ def apply(db, plan):
         (project, number, head))}
     earlier = db.execute("""SELECT head, path, start, "end", digest, cited FROM findings
                          WHERE project=? AND number=? AND head<>? AND status='open'""",
-                         (project, number, head))
+                         (project, number, head)).fetchall()
     new = [row for row in rows if tuple(row[:4]) not in recorded]
-    # Recompute from the ledger on a queued retry. The stored plan contains the original sightings.
-    links = matches(earlier, new)
 
     for path, start, end, key, raw in rows:
         identity = (path, start, end, key)
@@ -167,6 +165,21 @@ def apply(db, plan):
             (project, number, head, path, start, end, key, raw, thread_id(head, path, start, end, key)))
         if inserted.rowcount:
             added.add((path, start, end, key))
+
+    # A same-head rerun can make an open sighting's citation unique. If it has not been
+    # linked yet, it can now be linked to an earlier sighting like a new one.
+    rechecked = {}
+    for identity, raw in recorded.items():
+        stored = db.execute("""SELECT cited FROM findings WHERE project=? AND number=? AND head=? AND path=?
+            AND start=? AND "end"=? AND digest=? AND status='open' AND thread=?""",
+            (project, number, head, *identity, thread_id(head, *identity))).fetchone()
+        before, after = json.loads(raw), json.loads(stored[0]) if stored else None
+        if (isinstance(before, dict) and isinstance(after, dict) and after.get("unique")
+                and not before.get("unique")):
+            rechecked[identity] = stored[0]
+    added.update(rechecked)
+    # Recompute from the ledger on a queued retry. The stored plan contains the original sightings.
+    links = matches(earlier, new + [(*identity, raw) for identity, raw in rechecked.items()])
 
     for previous, target in links:
         if target not in added:
