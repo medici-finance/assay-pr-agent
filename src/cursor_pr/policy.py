@@ -86,7 +86,7 @@ def scan(file):
     return weakening, first_added, removed, beside
 
 
-def finding(file, path, renamed_from=""):
+def finding(file, path, renamed_from="", brought_from=""):
     detail, line, base = "", None, None
     level = "medium"
     lines, unreadable = None, False
@@ -124,6 +124,10 @@ def finding(file, path, renamed_from=""):
         if renamed_from:
             level = "high"
             detail += " It was also moved from a policy path."
+        if brought_from:
+            level = "high"
+            detail += (f" Its content came from {brought_from}, outside the policy paths, and only the lines "
+                       "the patch shows were checked.")
     name = renamed_from or path
     message = (f"{name} governs how changes are checked: review, CI, ownership or scanner policy. "
                f"{detail} A change to it must be reviewed by a maintainer before it takes effect.")
@@ -145,6 +149,9 @@ def findings(files):
         # stop a workflow from running.
         moved = file.previous if (file.previous and file.previous != file.path and file.status != "copied"
                                   and matches(file.previous, compiled)) else ""
+        # A file renamed or copied in from elsewhere brings content the patch does not show.
+        brought = file.previous if (file.previous and file.previous != file.path and not moved
+                                    and matches(file.path, compiled)) else ""
         if moved or matches(file.path, compiled):
-            rows.append(finding(file, file.path, renamed_from=moved))
+            rows.append(finding(file, file.path, renamed_from=moved, brought_from=brought))
     return sorted(rows, key=severity.rank)

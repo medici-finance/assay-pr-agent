@@ -113,6 +113,14 @@ class PolicyFindingTests(unittest.TestCase):
         self.assertEqual(row["severity"], "high")
         self.assertIn(WORKFLOW, row["message"])
 
+    def test_a_file_brought_into_a_policy_path_with_an_edit_is_high(self):
+        patch_text = "@@ -1 +1,2 @@\n name: ci\n+# enabled\n"
+        for status in ("renamed", "copied"):
+            with self.subTest(status=status):
+                [row] = policy.findings([edited(WORKFLOW, patch_text, status=status, previous="docs/ci.yml")])
+                self.assertEqual(row["severity"], "high")
+                self.assertIn("docs/ci.yml", row["message"])
+
     def test_a_copy_of_a_policy_file_is_not_a_rename(self):
         self.assertEqual(policy.findings([edited("templates/ci.yml", "@@ -0,0 +1 @@\n+x\n", status="copied",
                                                  previous=WORKFLOW)]), [])
