@@ -50,7 +50,7 @@ AWKWARD = {
     "context-only hunk": "@@ -1 +1 @@\n-a\n+b\n@@ -5,1 +5,1 @@\n c\n",
     "long and non-ASCII lines": "@@ -1,2 +1,2 @@\n é\n-ü\n+日本語" + "x" * 5000 + "\n",
 }
-RUBRIC = "1f318f6fdeceb1efc4f7a11b873c91a5c969b4864ddd84c932c451ae704a5396"
+RUBRIC = "89e3d485512703208c21a8251a4ef43b9bf9a4f27ab6ed10e256b35ff32b02ae"
 
 
 def digest(text):
