@@ -154,7 +154,8 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
   ```sh
   kubectl apply -k k8s/laya        # base only: creates the Service
   kubectl -n pr-agent get svc laya -o jsonpath='{.spec.clusterIP}'
-  # put it in k8s/laya/components/pre-dnat-egress/network.yaml (cidr: <ip>/32),
+  # put it in k8s/laya/components/pre-dnat-egress/network.yaml
+  # (cidr: <ip>/32 for IPv4, <ip>/128 for IPv6),
   # uncomment the components entry in k8s/laya/kustomization.yaml, then:
   kubectl apply -k k8s/laya
   ```

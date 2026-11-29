@@ -1,5 +1,6 @@
-# Admits laya's own ClusterIP, as a /32, on its port only. Replace the address
-# with the one the cluster assigned to the laya Service:
+# Admits laya's own ClusterIP, as a single address, on its port only. Replace the
+# placeholder with the address the cluster assigned to the laya Service, as
+# <ip>/32 for IPv4 or <ip>/128 for IPv6 (an IPv6 /32 would admit a huge range):
 #   kubectl -n pr-agent get svc laya -o jsonpath='{.spec.clusterIP}'
 # The shipped value is not an address, so applying the component unedited is
 # refused by the API server rather than admitting nothing in silence. Never
