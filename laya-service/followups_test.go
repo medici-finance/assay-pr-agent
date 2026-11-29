@@ -58,6 +58,9 @@ func slowRejection(t *testing.T, addr, contentType string, budget time.Duration)
 func TestRejectionDoesNotWaitForASlowBody(t *testing.T) {
 	small := DefaultLimits
 	small.MaxBodyBytes = 64 // below the request's Content-Length
+	if len(severityRequest) <= int(small.MaxBodyBytes) {
+		t.Fatalf("the 413 case needs a request longer than %d bytes", small.MaxBodyBytes)
+	}
 	cases := []struct {
 		name        string
 		classifier  Classifier

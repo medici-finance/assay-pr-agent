@@ -152,11 +152,11 @@ class LayaManifestTests(unittest.TestCase):
         # shell (no <placeholder> that sh reads as a redirection), move the tag in both
         # kustomization.yaml and deployment.yaml to the commit it names, then apply once.
         readme = (LAYA.parent / "README.md").read_text()
-        block = re.search(r"```sh\n(  cd k8s/laya\n.*?)  ```", readme, re.S)
+        block = re.search(r"```sh\n(  \(\n    cd k8s/laya .*?)  ```", readme, re.S)
         self.assertIsNotNone(block, "rollout block not found in k8s/README.md")
         script = textwrap.dedent(block.group(1))
         self.assertNotIn("<", script, "a <placeholder> is a redirection in sh")
-        commit = re.search(r"^COMMIT=([0-9a-f]{40})\b", script, re.M)
+        commit = re.search(r"^\s*COMMIT=([0-9a-f]{40})\b", script, re.M)
         self.assertIsNotNone(commit, "the block defines COMMIT=<40-hex sha> once")
         self.assertEqual(script.count("COMMIT="), 1)
         # Roll to a sha other than the pinned one, so an unchanged deployment.yaml cannot pass.
@@ -183,13 +183,13 @@ class LayaManifestTests(unittest.TestCase):
             calls = log.read_text().splitlines()
         self.assertEqual(calls, ["kubectl apply -k ."])
 
-    def rollout(self, tmp, edit=None, commit=None):
+    def rollout(self, tmp, edit=None, commit=None, cwd=None):
         """Run the README rollout block in a copy of k8s/laya with a stub kubectl, under plain sh
         (as pasted into an interactive shell: no set -e). Returns the run, the kubectl calls and
         the file contents before and after."""
         readme = (LAYA.parent / "README.md").read_text()
-        script = textwrap.dedent(re.search(r"```sh\n(  cd k8s/laya\n.*?)  ```", readme, re.S).group(1))
-        documented = re.search(r"^COMMIT=([0-9a-f]{40})", script, re.M).group(1)
+        script = textwrap.dedent(re.search(r"```sh\n(  \(\n    cd k8s/laya .*?)  ```", readme, re.S).group(1))
+        documented = re.search(r"^\s*COMMIT=([0-9a-f]{40})", script, re.M).group(1)
         script = script.replace(documented, commit)
         laya = Path(tmp, "k8s", "laya")
         shutil.copytree(LAYA, laya)
@@ -202,7 +202,7 @@ class LayaManifestTests(unittest.TestCase):
         log = Path(tmp, "calls")
         (bin_dir / "kubectl").write_text('#!/bin/sh\necho "kubectl $*" >> %s\n' % log)
         (bin_dir / "kubectl").chmod(0o755)
-        run = subprocess.run(["sh", "-c", script], cwd=tmp, capture_output=True, text=True,
+        run = subprocess.run(["sh", "-c", script], cwd=cwd or tmp, capture_output=True, text=True,
                              env={"PATH": "%s:/usr/bin:/bin" % bin_dir})
         after = {n: (laya / n).read_text() for n in names}
         leftovers = sorted(p.name for p in laya.glob("*.bak"))
@@ -225,6 +225,20 @@ class LayaManifestTests(unittest.TestCase):
                 self.assertIn("nothing applied", run.stderr)
                 self.assertEqual(after, before, "both files restored from the .bak copies")
                 self.assertEqual(leftovers, [])
+
+    def test_the_readme_rollout_from_the_wrong_directory_stops_cleanly(self):
+        # Pasted anywhere but the repository root, the cd fails: the block must stop there,
+        # non-zero, without claiming it restored files it never touched. It runs in a subshell,
+        # so a successful run does not leave the caller's shell inside k8s/laya either.
+        commit = "0123456789abcdef0123456789abcdef01234567"
+        with tempfile.TemporaryDirectory() as tmp:
+            run, calls, before, after, leftovers = self.rollout(tmp, commit=commit, cwd=Path(tmp, "k8s"))
+            self.assertEqual(calls, [])
+            self.assertNotEqual(run.returncode, 0)
+            self.assertNotIn("restored", run.stderr)
+            self.assertEqual(after, before)
+        readme = (LAYA.parent / "README.md").read_text()
+        self.assertRegex(readme, r"```sh\n  \(\n    cd k8s/laya \|\| exit 1\n")
 
     def test_the_readme_rollout_refuses_a_short_or_uppercase_sha(self):
         # Every publish pushes sha-<full lowercase commit>; any other spelling names a tag that

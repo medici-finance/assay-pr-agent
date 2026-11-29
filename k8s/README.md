@@ -133,28 +133,31 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
   `kustomization.yaml` (what `apply -k` deploys) and `deployment.yaml` (for
   `kubectl apply -f`). It applies only if both files changed; otherwise it
   restores both from their `.bak` copies. Every failure ends non-zero. The
-  block has no comments, so it pastes into zsh as well.
+  block runs in a subshell from the repository root, so your shell stays where
+  it was, and it has no comments, so it pastes into zsh as well.
 
   ```sh
-  cd k8s/laya
-  COMMIT=8b707b896fc7076b7a67dab6454f27906b0d386d
-  if printf '%s\n' "$COMMIT" | grep -Eqx '[0-9a-f]{40}'; then
-    sed -i.bak "s|newTag: sha-[0-9A-Za-z]*|newTag: sha-$COMMIT|" kustomization.yaml
-    sed -i.bak "s|assay-pr-agent-laya:sha-[0-9A-Za-z]*|assay-pr-agent-laya:sha-$COMMIT|" deployment.yaml
-    if grep -q "newTag: sha-$COMMIT\$" kustomization.yaml &&
-       grep -q "assay-pr-agent-laya:sha-$COMMIT\$" deployment.yaml; then
-      rm kustomization.yaml.bak deployment.yaml.bak
-      kubectl apply -k .
+  (
+    cd k8s/laya || exit 1
+    COMMIT=8b707b896fc7076b7a67dab6454f27906b0d386d
+    if printf '%s\n' "$COMMIT" | grep -Eqx '[0-9a-f]{40}'; then
+      sed -i.bak "s|newTag: sha-[0-9A-Za-z]*|newTag: sha-$COMMIT|" kustomization.yaml
+      sed -i.bak "s|assay-pr-agent-laya:sha-[0-9A-Za-z]*|assay-pr-agent-laya:sha-$COMMIT|" deployment.yaml
+      if grep -q "newTag: sha-$COMMIT\$" kustomization.yaml &&
+         grep -q "assay-pr-agent-laya:sha-$COMMIT\$" deployment.yaml; then
+        rm kustomization.yaml.bak deployment.yaml.bak
+        kubectl apply -k .
+      else
+        mv kustomization.yaml.bak kustomization.yaml
+        mv deployment.yaml.bak deployment.yaml
+        echo "the tag did not change in both files; restored them, nothing applied" >&2
+        false
+      fi
     else
-      mv kustomization.yaml.bak kustomization.yaml
-      mv deployment.yaml.bak deployment.yaml
-      echo "the tag did not change in both files; restored them, nothing applied" >&2
+      echo "COMMIT must be the full 40-character lowercase sha" >&2
       false
     fi
-  else
-    echo "COMMIT must be the full 40-character lowercase sha" >&2
-    false
-  fi
+  )
   ```
 - No authentication. The `laya` NetworkPolicy admits only pods of the
   `pr-agent` namespace, on port 8080, and denies all egress, DNS included.
