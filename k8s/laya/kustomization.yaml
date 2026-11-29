@@ -1,0 +1,10 @@
+# Optional Laya classification service for the pr-agent namespace. Not part of
+# ../kustomization.yaml: apply it on its own, after ../pr-agent.yaml has created
+# the namespace (kubectl apply -k k8s/laya).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: pr-agent
+resources:
+  - deployment.yaml
+  - service.yaml
+  - network.yaml
