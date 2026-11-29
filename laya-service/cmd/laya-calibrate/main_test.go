@@ -621,3 +621,32 @@ func TestAnUnwritableOutStopsBeforeAnyRequest(t *testing.T) {
 		t.Errorf("%d requests before the refusal", n)
 	}
 }
+
+func TestAnOutThatIsADirectoryStopsBeforeAnyRequest(t *testing.T) {
+	h := newHarness(t, 50)
+	h.out = h.dir
+	if code, _, stderr := h.run(t); code != exitInvalid || !strings.Contains(stderr, "directory") {
+		t.Errorf("exit %d: %s", code, stderr)
+	}
+	if n := h.fake.calls.Load(); n != 0 {
+		t.Errorf("%d requests", n)
+	}
+}
+
+func TestA429IsRetried(t *testing.T) {
+	h := newHarness(t, 400)
+	h.fake.hook = func(w http.ResponseWriter, n int64) bool {
+		if n == 1 {
+			w.Header().Set("Retry-After", "3")
+			w.WriteHeader(429)
+			return true
+		}
+		return false
+	}
+	if code, _, stderr := h.run(t, "--min-per-label", "10", "--concurrency", "1"); code != exitOK {
+		t.Fatalf("exit %d: %s", code, stderr)
+	}
+	if fmt.Sprint(h.slept) != fmt.Sprint([]time.Duration{3 * time.Second}) {
+		t.Errorf("slept %v", h.slept)
+	}
+}

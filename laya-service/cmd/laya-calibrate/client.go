@@ -178,8 +178,8 @@ func (c *client) once(ctx context.Context, body []byte, q calibration.QuestionSp
 		return calibration.Model{}, nil, &retryable{error: err}
 	}
 	switch {
-	case resp.StatusCode == http.StatusServiceUnavailable:
-		return calibration.Model{}, nil, &retryable{error: fmt.Errorf("503: %s", errorText(data)), wait: retryAfter(resp.Header.Get("Retry-After"))}
+	case resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusTooManyRequests:
+		return calibration.Model{}, nil, &retryable{error: fmt.Errorf("%d: %s", resp.StatusCode, errorText(data)), wait: retryAfter(resp.Header.Get("Retry-After"))}
 	case resp.StatusCode >= 500:
 		return calibration.Model{}, nil, &retryable{error: fmt.Errorf("%d: %s", resp.StatusCode, errorText(data))}
 	case resp.StatusCode != http.StatusOK:

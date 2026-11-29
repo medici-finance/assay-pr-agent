@@ -247,7 +247,7 @@ laya-calibrate --examples examples.jsonl --questions questions.json --out calibr
 
 `questions.json` is a JSON array of request questions (the one the CronJob uses is in
 `k8s/laya/calibration-job.yaml`). The job sends each example to `/v1/classify` with
-`"calibrate": false`, at most `--concurrency` (default 2) at once. A 503 is retried after its
+`"calibrate": false`, at most `--concurrency` (default 2) at once. A 503 or 429 is retried after its
 `Retry-After` (capped at 60 s), a 5xx or a connection error after 1, 2, 4, ... s, up to
 `--retries` (default 5) times; any other error, a 4xx, or answers from two model revisions stop
 the run.

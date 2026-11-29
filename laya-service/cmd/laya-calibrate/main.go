@@ -74,6 +74,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, e env) in
 		return exitInvalid
 	}
 	// Fail now, not after hours of requests, when the result could not be written.
+	if info, err := os.Stat(opts.out); err == nil && info.IsDir() {
+		fmt.Fprintf(stderr, "laya-calibrate: --out %s is a directory\n", opts.out)
+		return exitInvalid
+	}
 	if probe, err := os.CreateTemp(filepath.Dir(opts.out), ".laya-calibration-probe-*"); err != nil {
 		fmt.Fprintf(stderr, "laya-calibrate: --out %s cannot be written: %v\n", opts.out, err)
 		return exitInvalid
