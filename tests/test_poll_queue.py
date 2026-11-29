@@ -123,7 +123,7 @@ def child_of(state, job):
 
 class QueueRestartTests(unittest.TestCase):
     REVIEWED = b'{"state":"reviewed","publication":"posted-or-already-present"}'
-    UNRECORDED = "marked failed, the head it started at was not recorded, a new /review retries it"
+    UNRECORDED = "marked failed, the head it started at was not recorded, a new /review-regular retries it"
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -186,7 +186,7 @@ class QueueRestartTests(unittest.TestCase):
         self.assertEqual(jobs.next(), self.job)  # So does the retry.
         jobs, logged = self.restart()
         self.assertEqual(logged, [f"Review of {self.gh.key} #3 comment 81 was interrupted by a restart; "
-                                  "marked failed, a new /review retries it"])
+                                  "marked failed, a new /review-regular retries it"])
         self.assertEqual(self.sql("SELECT number, status, attempts FROM requests ORDER BY rowid"),
                          [(3, "failed", 2), (4, "queued", 0)])
         self.assertEqual(jobs.next(), (self.gl.key, 4, 82))  # A failed row is never requeued.
@@ -318,7 +318,7 @@ class QueueRestartTests(unittest.TestCase):
             self.run_cycle(jobs, head="b" * 40)  # The change has moved on: the child refuses.
         self.assertEqual([line.split("cursor_pr.poll:", 1)[1] for line in logged.output],
                          [f"Review of {self.gh.key} #3 comment 81 was not completed by its retry; "
-                          "a new /review retries it"])
+                          "a new /review-regular retries it"])
         self.assertEqual(self.sql("SELECT status, attempts, head FROM requests"), [("failed", 2, "a" * 40)])
         self.assertIsNone(jobs.next())
 

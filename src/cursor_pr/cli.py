@@ -1043,7 +1043,7 @@ def execute_review(args, verification_resources):
         return dict(report, state="estimate"), 2 if incomplete_estimate else 0
 
     if args.change and plans and sys.stderr is not None:
-        with suppress(OSError):
+        with suppress(OSError, ValueError):
             print(f"cursor-review: {args.change} {tier} review plans {report['estimated_input_tokens']:,} estimated input "
                   f"tokens with a cumulative limit of {budget:,}", file=sys.stderr, flush=True)
 

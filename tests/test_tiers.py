@@ -137,13 +137,17 @@ class TierTests(unittest.TestCase):
         local = source.local_change(self.root, "main", "HEAD")
         argv = ["cursor-review", "--repo", str(self.root), "--change", "acme/app#3",
                 "--cache-dir", str(self.root.parent / "cache"), "--max-input-tokens", "6000"]
-        out = io.StringIO()
-        with patch.dict(os.environ, {"REVIEW_PROJECTS": json.dumps([project])}), \
-             patch.object(cli, "forge_credentials", return_value=nullcontext()), \
-             patch.object(cli, "forge_change", return_value=local), \
-             patch("sys.argv", argv), patch("sys.stderr", None), contextlib.redirect_stdout(out):
-            self.assertEqual(cli.main(), 0)
-        self.assertEqual(json.loads(out.getvalue())["model_invocations"], 1)
+        closed = io.StringIO()
+        closed.close()
+        for stderr in (None, closed):
+            out = io.StringIO()
+            with self.subTest(stderr=stderr), patch.dict(os.environ, {"REVIEW_PROJECTS": json.dumps([project])}), \
+                 patch.object(cli, "forge_credentials", return_value=nullcontext()), \
+                 patch.object(cli, "forge_change", return_value=local), \
+                 patch("sys.argv", argv), patch("sys.stderr", stderr), contextlib.redirect_stdout(out):
+                self.assertEqual(cli.main(), 0)
+            self.assertEqual(json.loads(out.getvalue())["state"], "reviewed")
+        self.assertEqual(len(self.prompts()), 1)
 
     def test_budget_is_a_multiple_of_the_configured_limit(self):
         for limit in (6000, 9000):

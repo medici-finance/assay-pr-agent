@@ -18,7 +18,7 @@ import time
 from .config import FINDINGS_SETTINGS, load_config
 from .shepherd_queue import ShepherdQueue
 from .credentials import SETUP_INPUTS, forge_credentials
-from .discovery import poll_project, refresh_shepherd_commands
+from .discovery import poll_project, refresh_shepherd_commands, retry_command
 from .manager import ConfigurationWatch
 from .login import auth_mode, ensure_session, login_directory
 from . import acknowledge, buildinfo, history, setup, providers
@@ -26,8 +26,8 @@ from . import acknowledge, buildinfo, history, setup, providers
 log = logging.getLogger(__name__)
 
 # How a restart settles a review it found running.
-GIVEN_UP = "marked failed, a new /review retries it"
-UNRECORDED = "marked failed, the head it started at was not recorded, a new /review retries it"
+GIVEN_UP = "marked failed"
+UNRECORDED = "marked failed, the head it started at was not recorded"
 
 # The longest a review may run. Its waits on the forge, the model and the scanners have timeouts of
 # their own. This is for one that hangs anyway.
@@ -114,7 +114,9 @@ class Jobs:
                     WHERE project=? AND number=? AND comment=?""", (settled[-1][1], settled[-1][1], *job))
             db.executemany("INSERT OR IGNORE INTO acknowledgements (project, number, comment) VALUES (?,?,?)",
                            [job for job, status, _ in settled if status == "failed"])
-        for job, _, reason in settled:
+        for job, status, reason in settled:
+            if status == "failed":
+                reason += f", a new {retry_command(self.tier(job))} retries it"
             log.warning("Review of %s #%d comment %d was interrupted by a restart; %s", *job, reason)
 
     def activated(self, project):
@@ -258,7 +260,8 @@ class Jobs:
                              job).fetchone()
         if row and row[0] == "failed" and row[1] > 1:
             # The head may have moved on since the first start, or the retry failed like the first did.
-            log.warning("Review of %s #%d comment %d was not completed by its retry; a new /review retries it", *job)
+            log.warning("Review of %s #%d comment %d was not completed by its retry; a new %s retries it",
+                        *job, retry_command(self.tier(job)))
         return row[0] if row else status
 
     # Legacy requests and requests queued at regular depth have no separate tier row.

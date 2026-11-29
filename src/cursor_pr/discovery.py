@@ -40,6 +40,10 @@ HELP = {
 HELP_HEADING = "Assay PR Agent commands"
 
 
+def retry_command(tier):
+    return next((name for name, value in COMMANDS.items() if value == tier), "/review")
+
+
 def help_text():
     """The /help comment. Fixed text: nothing of the change or of what a requester wrote is in it."""
     rows = [f"- `{command}`: {HELP[kind]}" for command, kind in COMMANDS.items()]
