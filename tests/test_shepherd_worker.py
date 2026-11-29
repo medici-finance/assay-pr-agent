@@ -318,6 +318,7 @@ class ForgeTests(unittest.TestCase):
         rows = {"": dict(id=12, visibility="private", default_branch="main"), "/merge_requests/1": mr,
                 "/repository/branches/main": dict(commit=dict(id="b"*40)),
                 "/repository/branches/work%2Ftest": dict(protected=False, commit=dict(id=head)),
+                "/merge_requests/1/reviewers?per_page=100": [],
                 "/merge_requests/1/discussions?per_page=100": [dict(notes=[
                     dict(resolvable=True, resolved=False, internal=True, body="private note")])]}
         forge.get = rows.__getitem__
@@ -332,6 +333,13 @@ class ForgeTests(unittest.TestCase):
         public["position"]["new_path"] = "other.py"
         self.assertNotEqual(first.evidence, forge.snapshot(1).evidence)
         rows["/merge_requests/1/discussions?per_page=100"] = []
+        self.assertFalse(forge.snapshot(1).human)
+        # A failed pipeline or open discussion is reported first in detailed_merge_status, so a
+        # reviewer's requested change is read from the reviewer list too.
+        mr["detailed_merge_status"] = "ci_must_pass"
+        rows["/merge_requests/1/reviewers?per_page=100"] = [dict(user=dict(id=4), state="requested_changes")]
+        self.assertTrue(forge.snapshot(1).human)
+        rows["/merge_requests/1/reviewers?per_page=100"] = []
         mr["detailed_merge_status"] = "requested_changes"
         self.assertTrue(forge.snapshot(1).human)
         mr["head_pipeline"]["ref"] = "refs/merge-requests/1/merge"
@@ -353,7 +361,7 @@ class ForgeTests(unittest.TestCase):
         head = "a"*40
         rows = {"/merge_requests/1": dict(iid=1,state="opened",source_project_id=3,target_project_id=3,
                 sha=head,target_branch="main",source_branch="work/x",head_pipeline=dict(sha=head,id=9,status="failed")),
-                "/repository/branches/main": dict(commit=dict(id="b"*40)), "/merge_requests/1/discussions?per_page=100": [],
+                "/repository/branches/main": dict(commit=dict(id="b"*40)), "/merge_requests/1/discussions?per_page=100": [], "/merge_requests/1/reviewers?per_page=100": [],
                 "/pipelines/9/test_report": dict(test_suites=[
                     dict(name="tests", build_ids=[11], test_cases=[dict(name="first",status="failed")]),
                     dict(name="lint", build_ids=[20], test_cases=[dict(name="style",status="failed")])]),
@@ -398,7 +406,7 @@ class ForgeTests(unittest.TestCase):
         jobs = "/pipelines/9/jobs?scope%5B%5D=failed&per_page=100"
         rows = {"/merge_requests/1": dict(iid=1,state="opened",source_project_id=3,target_project_id=3,
                 sha=head,target_branch="main",source_branch="work/x",head_pipeline=dict(sha=head,id=9,status="failed")),
-                "/repository/branches/main": dict(commit=dict(id="b"*40)), "/merge_requests/1/discussions?per_page=100": [],
+                "/repository/branches/main": dict(commit=dict(id="b"*40)), "/merge_requests/1/discussions?per_page=100": [], "/merge_requests/1/reviewers?per_page=100": [],
                 "/pipelines/9/test_report": dict(test_suites=[]),
                 jobs: [dict(name="tests",id=11,allow_failure=False,failure_reason="script_failure")],
                 bridges: [dict(name="deploy",id=12,allow_failure=False,status="failed")]}
@@ -424,6 +432,7 @@ class ForgeTests(unittest.TestCase):
                 f"/commits/{head}/check-runs?filter=latest&per_page=100": dict(total_count=1, check_runs=[check])}
         forge.get = rows.__getitem__
         review = dict(headRefOid=head, baseRefOid=base, reviewDecision=None,
+                      latestOpinionatedReviews=dict(totalCount=0, nodes=[]),
                       reviewThreads=dict(pageInfo=dict(hasNextPage=False), nodes=[]),
                       commits=dict(nodes=[dict(commit=dict(oid=head,statusCheckRollup=dict(state="SUCCESS")))]))
         forge.request = Mock(return_value=dict(data=dict(repository=dict(pullRequest=review))))
@@ -433,6 +442,15 @@ class ForgeTests(unittest.TestCase):
         review["reviewThreads"]["nodes"] = [dict(isResolved=False, isOutdated=False, path="f.py",
             opening=dict(nodes=[dict(body="wrong value")]), latest=dict(nodes=[dict(body="looking")]))]
         self.assertEqual(forge.snapshot(1).evidence, ("f.py: wrong value\nlooking",))
+        # reviewDecision is null on a repository without required reviews; a reviewer's
+        # latest change request still counts as an outstanding human decision.
+        self.assertFalse(forge.snapshot(1).human)
+        review["latestOpinionatedReviews"] = dict(totalCount=1, nodes=[dict(state="CHANGES_REQUESTED")])
+        self.assertTrue(forge.snapshot(1).human)
+        review["latestOpinionatedReviews"] = dict(totalCount=2, nodes=[dict(state="APPROVED")])
+        with self.assertRaisesRegex(Handoff, "reviews"):
+            forge.snapshot(1)
+        review["latestOpinionatedReviews"] = dict(totalCount=0, nodes=[])
         thread = review["reviewThreads"]["nodes"][0]
         review["reviewThreads"]["nodes"].append(dict(thread, path="a.py"))
         first = forge.snapshot(1)
@@ -466,6 +484,7 @@ class ForgeTests(unittest.TestCase):
         thread = dict(isResolved=False, isOutdated=False, path="Required check spoof",
                       opening=dict(nodes=[dict(body="x")]), latest=dict(nodes=[dict(body="x")]))
         review = dict(headRefOid=head, baseRefOid=base, reviewDecision=None,
+                      latestOpinionatedReviews=dict(totalCount=0, nodes=[]),
                       reviewThreads=dict(pageInfo=dict(hasNextPage=False), nodes=[thread]),
                       commits=dict(nodes=[dict(commit=dict(oid=head, statusCheckRollup=dict(state="FAILURE")))]))
         forge.request = Mock(return_value=dict(data=dict(repository=dict(pullRequest=review))))
