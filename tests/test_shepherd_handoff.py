@@ -568,19 +568,39 @@ class HandoffTests(unittest.TestCase):
                 self.assertTrue(self.worker.reserve_probe(self.job, self.next))
         return runtime, runtime.observation_path(self.job, self.next)
 
-    def test_failed_forge_read_still_leaves_an_observation_for_the_last_probe(self):
+    def inconclusive_final_probe(self, reads):
         runtime = self.runtime()
         self.assertTrue(self.worker.admit_push(self.job, self.head, self.next, kind="merge"))
         self.queue.commands(*self.job[:2], [(12, 17, "/shepherd stop")])
         runtime.save(self.job, {"commits": [], "candidate": self.next, "kind": "merge"})
         self.forge.contains_commit.return_value = False
-        self.forge.last_change_head.side_effect = [httpx.ReadTimeout("forge"), "d"*40, "d"*40]
-        for seen in (1000, 1060, 1120):
+        self.forge.last_change_head.side_effect = reads
+        for seen in (1000, 1060, 1120, 1180, 1240):
             with patch("cursor_pr.shepherd_queue.time.time", return_value=seen), self.assertNoLogs(level="ERROR"):
                 runtime.reconcile_inactive()
-        path = runtime.observation_path(self.job, self.next)
-        self.assertTrue(path.with_suffix(".reported").is_file())
-        self.assertEqual(self.queue.inactive_pushes(self.project), [])
+        return runtime.observation_path(self.job, self.next)
+
+    def test_failed_forge_read_still_leaves_an_observation_for_the_last_probe(self):
+        path = self.inconclusive_final_probe([httpx.ReadTimeout("forge"), "d"*40, "e"*40])
+        # Two successful negative reads are fewer than the three that settle absence.
+        self.assertFalse(path.exists())
+        self.assertFalse(path.with_suffix(".reported").exists())
+        observation = json.loads(path.with_suffix(".needs-human").read_text())
+        self.assertEqual((observation["tip"], observation["present"], observation["negative_reads"]),
+                         ("e"*40, False, 2))
+        self.assertEqual(self.queue.inactive_pushes(self.project), [(73, 11, self.next)])
+        self.assertEqual(self.forge.last_change_head.call_count, 3)
+
+    def test_two_failed_probes_then_one_stale_read_does_not_settle_the_push_as_absent(self):
+        path = self.inconclusive_final_probe([httpx.ReadTimeout("forge"), httpx.ConnectError("forge"), "d"*40])
+        self.assertFalse(path.with_suffix(".reported").exists())
+        observation = json.loads(path.with_suffix(".needs-human").read_text())
+        self.assertEqual((observation["candidate"], observation["tip"], observation["present"],
+                          observation["negative_reads"]), (self.next, "d"*40, False, 1))
+        self.assertEqual(self.queue.inactive_pushes(self.project), [(73, 11, self.next)])
+        with sqlite3.connect(self.queue.path) as db:
+            self.assertEqual(db.execute("SELECT attempts,disposition FROM handoff_rechecks").fetchone(),
+                             (3, "needs-human"))
 
     def test_ledger_numbers_each_reserved_probe(self):
         self.assertTrue(self.worker.admit_push(self.job, self.head, self.next, kind="merge"))

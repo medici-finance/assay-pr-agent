@@ -340,10 +340,18 @@ class Worker:
                     record["negative_reads"] = record.get("negative_reads", 0) + 1
                     record["recheck_after"] = time.time() + 60
                     record["observed_tip"] = tip
-                    reads = probe if remote else record["negative_reads"]
-                    if not remote or reads < 3:
+                    if not remote or probe < 3:
                         self.save(job, record)
-                    if reads < 3:
+                    if (probe if remote else record["negative_reads"]) < 3:
+                        continue
+                    if record["negative_reads"] < 3:
+                        # The last permitted probe arrived after earlier forge reads failed. Absence
+                        # is settled only on three successful negative reads, so keep this one for
+                        # the operator instead of reporting it for settlement.
+                        durable_private_file(path.with_suffix(".needs-human"), json.dumps({
+                            "number": number, "comment": comment, "candidate": candidate, "tip": tip,
+                            "present": False, "reports": 0, "negative_reads": record["negative_reads"]}))
+                        log.warning("Inconclusive final probe needs inspection for %s %s", project, number)
                         continue
                 if remote:
                     durable_private_file(path, json.dumps({"number": number, "comment": comment, "candidate": candidate,
