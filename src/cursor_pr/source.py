@@ -147,7 +147,7 @@ def confirmed_records(directory, pattern):
 
 
 def receipt_state(path):
-    # A confirmation saved after a marker failure also acts as the exact summary's deduplication record.
+    # The same replacement confirmation serves the queue and deduplicates the exact summary.
     alternatives = confirmed_records(path.parent / "confirmed", f"*.{path.stem}.replacement")
     try:
         for candidate in chain((path,), alternatives):
@@ -183,7 +183,30 @@ def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy
         posted = fitted_posted or any(path.is_file() for path in confirmed_records(confirmed, f"{keys[0]}.*.replacement"))
         if not posted and legacy is not None and legacy.is_file():
             posted = legacy.read_text() in ("posted\n", keys[0] + "\n")
+        record = None
+        if recovery is not None:
+            path, outcome = recovery
+            request = path.stem if path is not None else "standalone"
+            record = confirmed / f"{keys[0]}.{request}.replacement"
+            if path is not None and path.parent != directory:
+                # Register the queue's lookup before posting when it lives outside the publication state.
+                path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                try:
+                    path.symlink_to(record.resolve())
+                except FileExistsError:
+                    if not path.is_symlink() or path.readlink() != record.resolve():
+                        raise
+
         run_forge("comment", project, publication=publication(project, number, head, body, posted))
+        if record is not None:
+            try:
+                confirmed.mkdir(exist_ok=True, mode=0o700)
+                # This sole commit makes both deduplication and queue recovery possible.
+                durable_private_file(record, outcome)
+            except OSError as err:
+                log.warning("Could not record the confirmed replacement summary (%s)", type(err).__name__)
+                return
+
         try:
             if not posted:
                 private_file(primary, "posted")
@@ -191,27 +214,10 @@ def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy
                 # Older workers check for the file. New workers also verify which fitted body it records.
                 private_file(legacy, keys[0])
         except OSError as err:
-            if recovery is None:
+            if record is None:
                 raise
-            path, outcome = recovery
-            request = path.stem if path is not None else "standalone"
-            try:
-                confirmed.mkdir(exist_ok=True, mode=0o700)
-                durable_private_file(confirmed / f"{keys[0]}.{request}.replacement", outcome)
-            except OSError as confirmation_error:
-                log.warning("Replacement summary is confirmed, but its deduplication record could not be saved (%s)",
-                            type(confirmation_error).__name__)
-                return
-            log.warning("Saved confirmed replacement after a deduplication marker write failed (%s)", type(err).__name__)
-            if path is None or path.parent == directory:
-                return
-        if recovery is not None and recovery[0] is not None:
-            path, outcome = recovery
-            try:
-                path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                durable_private_file(path, outcome)
-            except OSError as err:
-                log.warning("Could not record the confirmed replacement summary (%s)", type(err).__name__)
+            log.warning("Replacement summary is confirmed, but its legacy marker could not be saved (%s)",
+                        type(err).__name__)
 
 
 def valid_sha(value):

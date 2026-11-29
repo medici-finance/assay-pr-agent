@@ -429,8 +429,8 @@ class QueueRestartTests(unittest.TestCase):
     def test_interruption_after_replacement_publication_recovers_the_new_head(self):
         original, replacement = "a" * 40, "b" * 40
         jobs = Jobs(self.state)
-        write_receipt = source.durable_private_file
-        cases = ((81, True, "receipt"), (82, False, "inline"), (83, True, "inline"))
+        write_receipt, write_marker = source.durable_private_file, source.private_file
+        cases = ((81, True, "receipt"), (82, False, "inline"), (83, True, "marker"))
         for comment, original_posted, interrupted_at in cases:
             with self.subTest(original_posted=original_posted, interrupted_at=interrupted_at):
                 job = (self.gh.key, 3, comment)
@@ -439,6 +439,9 @@ class QueueRestartTests(unittest.TestCase):
                 args = cli.parser().parse_args(["--change", f"{self.gh.slug}#3", "--post", "--inline-comments",
                                                "--queue", str(jobs.path), "--request", self.gh.key, "3", str(comment)])
                 args.own_row = True
+                replacement_body = f"Replacement summary for request {comment}"
+                marker_key = hashlib.sha256(json.dumps([self.gh.key, 3, replacement, replacement_body]).encode())
+                marker = self.state / "publications" / (marker_key.hexdigest() + ".posted")
 
                 def execute(review_args):
                     head = review_args.expected_head or original
@@ -449,13 +452,18 @@ class QueueRestartTests(unittest.TestCase):
                 def publish(address, head, report, **options):
                     if head == original and not original_posted:
                         raise ReviewError("head moved before the first summary")
-                    source.post_comment(self.gh, 3, head, f"Summary at {head}", self.state,
-                                        recovery=options.get("recovery"))
+                    body = replacement_body if head == replacement else f"Summary at {head}"
+                    source.post_comment(self.gh, 3, head, body, self.state, recovery=options.get("recovery"))
 
                 def confirm(path, value):
                     write_receipt(path, value)
                     if interrupted_at == "receipt":
                         raise cli.Stopped("interrupted before the publication call returned")
+
+                def save_marker(path, value):
+                    write_marker(path, value)
+                    if interrupted_at == "marker" and path == marker:
+                        raise cli.Stopped("interrupted after the ordinary deduplication marker")
 
                 def inline_outcome(review_args, report):
                     if report["head"] == replacement:
@@ -466,6 +474,7 @@ class QueueRestartTests(unittest.TestCase):
                      patch.object(cli, "publish", side_effect=publish) as summaries, \
                      patch.object(source, "run_forge"), \
                      patch.object(source, "durable_private_file", side_effect=confirm), \
+                     patch.object(source, "private_file", side_effect=save_marker), \
                      patch.object(cli.receipt, "build", return_value={}), \
                      patch.object(cli.forge_status, "outcome", return_value="skipped"), \
                      patch.object(cli.inline, "outcome", side_effect=inline_outcome), \
@@ -483,8 +492,10 @@ class QueueRestartTests(unittest.TestCase):
                     FROM requests WHERE comment=?""", comment), [("partial", 2, replacement, None, None, None)])
                 self.assertIsNone(jobs.next())
                 self.assertFalse(source.replacement_receipt(self.state, job, replacement).exists())
-                marker_key = hashlib.sha256(json.dumps([self.gh.key, 3, replacement, f"Summary at {replacement}"]).encode())
-                self.assertTrue((self.state / "publications" / (marker_key.hexdigest() + ".posted")).is_file())
+                self.assertEqual(marker.is_file(), interrupted_at != "receipt")
+                with patch.object(source, "run_forge") as forge:
+                    source.post_comment(self.gh, 3, replacement, replacement_body, self.state)
+                self.assertTrue(forge.call_args.kwargs["publication"]["AlreadyPosted"])
 
     def test_restart_recovers_replacement_after_deduplication_marker_failure(self):
         original, replacement = "a" * 40, "b" * 40

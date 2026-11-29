@@ -412,6 +412,7 @@ class ReviewTest(unittest.TestCase):
 
                 def provider(prompt, *unused, **options):
                     prompts.append(prompt)
+                    engine.started += 1
                     first = len(prompts) == 1
                     if first and not push_at_inline:
                         force_push()
@@ -420,7 +421,8 @@ class ReviewTest(unittest.TestCase):
                     line = 2 if first else 4
                     return {"findings": [{"path": "example.sh", "line": line, "end_line": line,
                                           "title": "Old finding" if first else "Fresh finding",
-                                          "message": "Review the changed argument."}], "cursor_usage": None}
+                                          "message": "Review the changed argument."}],
+                            "cursor_usage": {"input_tokens": 11 if first else 17, "output_tokens": 2 if first else 3}}
 
                 def forge(verb, *unused, publication=None, review=None, **options):
                     if verb == "review-comments":
@@ -455,8 +457,14 @@ class ReviewTest(unittest.TestCase):
                      patch.object(inline, "run_forge", side_effect=forge), \
                      patch.object(inline, "reviewer", return_value=17), \
                      patch.object(cli, "scan_files", return_value=[]), \
+                     patch.object(engine, "started", 0), \
                      patch.object(engine, "invoke", side_effect=provider):
                     report, code = cli.run_request(args)
+                calls = 1 if when in ("pinned", "retry-read-failed") else 2
+                usage = {"input_tokens": 11, "output_tokens": 2} if calls == 1 else {"input_tokens": 28, "output_tokens": 5}
+                self.assertEqual((report["model_invocations"], report["model_usage"]), (calls, usage))
+                self.assertEqual((report["cursor_invocations"], report["cursor_usage"]), (calls, usage))
+                self.assertEqual(report["receipt"]["model_calls"], 1)
                 cli.settle(args, cli.review_outcome(report), head=report["head"])
                 attempts, final_head, status = (1, self.head, "failed") if when == "pinned" else (2, revised, "reviewed")
                 if when == "twice":

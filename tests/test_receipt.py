@@ -297,6 +297,27 @@ class ReceiptTests(unittest.TestCase):
         self.assertEqual([call.kwargs["publication"]["AlreadyPosted"] for call in forge.call_args_list],
                          [False, True, False])
 
+    def test_replacement_uses_one_confirmation_when_queue_and_publications_are_separate(self):
+        project = SimpleNamespace(key="github/org/repo", visibility="private")
+        head = "a" * 40
+        write_receipt = source.durable_private_file
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge") as forge:
+            state = Path(tmp) / "forge"
+            path = source.replacement_receipt(Path(tmp) / "queue", (project.key, 1, 81), head)
+
+            def stop_after_confirmation(record, outcome):
+                write_receipt(record, outcome)
+                raise cli.Stopped("interrupted after confirmation")
+
+            with patch.object(source, "durable_private_file", side_effect=stop_after_confirmation), \
+                 self.assertRaises(cli.Stopped):
+                source.post_comment(project, 1, head, "Replacement summary", state, recovery=(path, "reviewed"))
+            self.assertEqual(source.receipt_state(path), "reviewed")
+            self.assertTrue(path.is_symlink())
+            path.unlink()
+            source.post_comment(project, 1, head, "Replacement summary", state)
+        self.assertEqual([call.kwargs["publication"]["AlreadyPosted"] for call in forge.call_args_list], [False, True])
+
     def test_unreadable_confirmation_directory_prevents_a_duplicate_write(self):
         project = SimpleNamespace(key="github/org/repo", visibility="private")
         head = "a" * 40

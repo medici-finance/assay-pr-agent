@@ -1329,6 +1329,16 @@ def visual_review(args, change, files, all_files, checks, static, qualgen, drift
     return report, 2 if incomplete else 0
 
 
+def account_review_attempts(result, other):
+    """Report request-wide model use while retaining the selected head's receipt and findings."""
+    calls = result["model_invocations"] + other["model_invocations"]
+    usage = total_usage(attempt for attempt in (result, other) if attempt.get("model_usage") is not None)
+    combined = dict(result, model_invocations=calls, model_usage=usage)
+    if result["provider"] == "cursor":
+        combined.update(cursor_invocations=calls, cursor_usage=usage)
+    return combined
+
+
 def run_request(args):
     report, code = review_and_publish(args)
     if (not inline.requested(args) or args.expected_head is not None or args.help_comment or args.visual
@@ -1350,6 +1360,7 @@ def run_request(args):
         return report, code
 
     original_checkout = getattr(args, "sarif_checkout", args.repo)
+    fresh = None
     try:
         if args.request and not retarget_request(args, previous, head):
             return report, code
@@ -1361,9 +1372,9 @@ def run_request(args):
         reason = str(err) or type(err).__name__
     else:
         if fresh["publication"] == "posted-or-already-present":
-            return dict(fresh, superseded_head=previous), fresh_code
+            return dict(account_review_attempts(fresh, report), superseded_head=previous), fresh_code
         if not original_published:
-            return fresh, fresh_code
+            return account_review_attempts(fresh, report), fresh_code
         reason = fresh["publication_error"]
     finally:
         args.expected_head = None
@@ -1371,7 +1382,8 @@ def run_request(args):
     # The first summary is still on the forge. Keep its report, exit code and SARIF source.
     if args.sarif:
         args.sarif_checkout = original_checkout
-    return dict(report, replacement_failure={"head": head, "reason": reason}), code
+    result = dict(report, replacement_failure={"head": head, "reason": reason})
+    return (account_review_attempts(result, fresh) if fresh is not None else result), code
 
 
 def review_and_publish(args, *, replacement=False):
