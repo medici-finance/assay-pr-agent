@@ -129,13 +129,18 @@ def run_forge(verb, project, *, numbers=(), publication=None, review=None, recei
     return json.loads(run(["pr-agent-forge", verb], data=json.dumps(request).encode(), env=env, timeout=timeout))
 
 
+def withheld_identifiers(visibility=None):
+    if visibility == "private":
+        return []
+    return [item.strip().lower() for item in os.getenv("REVIEW_WITHHELD_IDENTIFIERS", "").split(",") if item.strip()]
+
+
 def publication(project, number, head, body, posted=False):
     return dict(
         Number=number, Head=head, Body=body, MaxVisibility=project.visibility, AlreadyPosted=posted,
         HumanLogins=[os.environ["REVIEW_FORGE_OPERATOR"]] if os.getenv("REVIEW_FORGE_OPERATOR") else [],
         PrivateRepositories=os.getenv("REVIEW_PRIVATE_REPOSITORIES", "").split(","),
-        WithheldIdentifiers=[item.strip().lower() for item in
-                             os.getenv("REVIEW_WITHHELD_IDENTIFIERS", "").split(",") if item.strip()])
+        WithheldIdentifiers=withheld_identifiers())
 
 
 def check_publication(project, number, head, body):
