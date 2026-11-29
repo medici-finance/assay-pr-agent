@@ -170,7 +170,8 @@ func TestReviewCommentsStopsWhenAnAuditRecordCannotBeKept(t *testing.T) {
 		out.Outcomes[0].Path != "a.go" || out.Outcomes[0].Line != 3 {
 		t.Fatalf("unexpected outcomes %+v", out.Outcomes)
 	}
-	if len(out.Audit) != 1 || out.Audit[0].Result != forgechange.ResultPresent {
+	// The comment that needed a write was stopped at the read before it.
+	if len(out.Audit) != 2 || out.Audit[0].Result != forgechange.ResultPresent || out.Audit[1].Result != forgechange.ResultFailed {
 		t.Fatalf("unexpected audit records %+v", out.Audit)
 	}
 }
@@ -186,7 +187,7 @@ func TestAuditFileEndsARecordLeftInPart(t *testing.T) {
 			t.Fatal(err)
 		}
 		var audit []forgechange.AuditRecord
-		auditSink(file, &audit)(forgechange.AuditRecord{Result: forgechange.ResultPosted})
+		auditSink(file, &audit, &auditStop{})(forgechange.AuditRecord{Result: forgechange.ResultPosted})
 		file.Close()
 		written, _ := os.ReadFile(path)
 		lines := strings.Split(strings.TrimSuffix(string(written), "\n"), "\n")
@@ -195,5 +196,33 @@ func TestAuditFileEndsARecordLeftInPart(t *testing.T) {
 			!strings.HasPrefix(string(written), earlier) || strings.Contains(string(written), "\n\n") {
 			t.Fatalf("after %q the file reads %q", earlier, written)
 		}
+	}
+}
+
+// failingAfter keeps records until a number of them have been written, then refuses.
+type failingAfter struct{ left int }
+
+func (f *failingAfter) Write(p []byte) (int, error) {
+	if f.left == 0 {
+		return 0, errors.New("no space left on device")
+	}
+	f.left--
+	return len(p), nil
+}
+func (f *failingAfter) Close() error { return nil }
+
+func TestReviewCommentsKeepsWhatABatchPostedWhenItsRecordFails(t *testing.T) {
+	head := strings.Repeat("a", 40)
+	var reviews []map[string]any
+	githubInline(t, head, &reviews)
+	opened := openAudit
+	t.Cleanup(func() { openAudit = opened })
+	openAudit = func(string) (io.WriteCloser, error) { return &failingAfter{}, nil }
+	// One review carries both comments, and the record of the first already fails: both landed,
+	// so both come back posted.
+	out := decodeReview(t, reviewRequest(head, nil, filepath.Join(t.TempDir(), "audit.jsonl")))
+	if out.Error != "cannot write the inline comment audit file" || len(reviews) != 1 || len(out.Outcomes) != 2 ||
+		out.Outcomes[0].Result != forgechange.ResultPosted || out.Outcomes[1].Result != forgechange.ResultPosted {
+		t.Fatalf("a batch that landed was not reported in full: %+v, %d reviews", out, len(reviews))
 	}
 }

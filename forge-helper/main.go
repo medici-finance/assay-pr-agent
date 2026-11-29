@@ -66,6 +66,14 @@ func execute(verb string, in request) (any, error) {
 		transport.Transport = capture
 	}
 	var audit []forgechange.AuditRecord
+	var stop *auditStop
+	if verb == "review-comments" {
+		if transport == nil {
+			transport = &http.Client{Transport: http.DefaultTransport}
+		}
+		stop = &auditStop{next: transport.Transport}
+		transport.Transport = stop
+	}
 	cfg := forgechange.Config{
 		Forge: in.Forge, ProjectURL: in.ProjectURL, Repository: in.Repository,
 		Token: in.Token, GitLabLoopback: in.GitLabLoopback, HTTPClient: transport,
@@ -79,7 +87,7 @@ func execute(verb string, in request) (any, error) {
 			return nil, errors.New("cannot open the inline comment audit file")
 		}
 		defer file.Close()
-		cfg.Audit = auditSink(file, &audit)
+		cfg.Audit = auditSink(file, &audit, stop)
 	}
 	client, err := forgechange.New(cfg)
 	if err != nil {
@@ -143,7 +151,7 @@ func execute(verb string, in request) (any, error) {
 		err := client.PublishComment(in.Publication)
 		return nil, err
 	case "review-comments":
-		return publishReviewComments(client, in.Review, in.Receipts, &audit), nil
+		return publishReviewComments(client, in.Review, in.Receipts, &audit, stop), nil
 	default:
 		return nil, errors.New("unknown forge operation")
 	}
