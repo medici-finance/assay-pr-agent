@@ -34,9 +34,9 @@ spec:
       containers:
         - name: laya
           # Weights, ONNX Runtime and the exported graph are in the image; the pod needs no egress.
-          # Pinned to an immutable sha-<commit> tag (see kustomization.yaml) so that a new
-          # image is a changed pod template and therefore a rollout.
-          image: ghcr.io/medici-finance/assay-pr-agent-laya:sha-8b707b896fc7076b7a67dab6454f27906b0d386d
+          # The tag is set by the images: entry in kustomization.yaml (an immutable
+          # sha-<commit>); apply this directory with kubectl apply -k, not -f.
+          image: ghcr.io/medici-finance/assay-pr-agent-laya
           imagePullPolicy: IfNotPresent
           ports:
             - name: http

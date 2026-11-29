@@ -126,39 +126,22 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
   exported graph are in the image; the pod downloads nothing.
 - The Kustomization pins the image to an immutable `sha-<commit>` tag, so a
   newer build is a changed pod template and applying it rolls the pod. To move
-  to a newer build, pick the commit's tag (every publish pushes
-  `sha-<full commit>` next to `main` and `latest`), set `COMMIT` to that full
-  sha and run the block below. It refuses anything but a full lowercase sha,
-  the only form that names a published tag. It sets the same tag in
-  `kustomization.yaml` (what `apply -k` deploys) and `deployment.yaml` (for
-  `kubectl apply -f`). It applies only if both files now carry the tag; otherwise it
-  restores both from their `.bak` copies. Every failure ends non-zero. The
-  block runs in a subshell from the repository root, so your shell stays where
-  it was, and it has no comments, so it pastes into zsh as well.
+  to a newer build, take the full sha of its commit (every publish pushes
+  `sha-<full commit>` next to `main` and `latest`) and set it in the
+  `images:` entry with kustomize, then apply. kustomize edits that one
+  structured field, so there is nothing to keep in step by hand. Replace the
+  sha below with the build you want:
 
   ```sh
-  (
-    cd k8s/laya || exit 1
-    COMMIT=8b707b896fc7076b7a67dab6454f27906b0d386d
-    if printf '%s\n' "$COMMIT" | grep -Eqx '[0-9a-f]{40}'; then
-      sed -i.bak "s|newTag: sha-[0-9A-Za-z]*|newTag: sha-$COMMIT|" kustomization.yaml
-      sed -i.bak "s|assay-pr-agent-laya:sha-[0-9A-Za-z]*|assay-pr-agent-laya:sha-$COMMIT|" deployment.yaml
-      if grep -q "newTag: sha-$COMMIT\$" kustomization.yaml &&
-         grep -q "assay-pr-agent-laya:sha-$COMMIT\$" deployment.yaml; then
-        rm kustomization.yaml.bak deployment.yaml.bak
-        kubectl apply -k .
-      else
-        mv kustomization.yaml.bak kustomization.yaml
-        mv deployment.yaml.bak deployment.yaml
-        echo "the tag did not change in both files; restored them, nothing applied" >&2
-        false
-      fi
-    else
-      echo "COMMIT must be the full 40-character lowercase sha" >&2
-      false
-    fi
-  )
+  cd k8s/laya
+  kustomize edit set image ghcr.io/medici-finance/assay-pr-agent-laya:sha-8b707b896fc7076b7a67dab6454f27906b0d386d
+  kubectl apply -k .
   ```
+
+  `kustomize edit` needs the standalone `kustomize` binary. Without it, change
+  `newTag` in `kustomization.yaml` by hand. Apply this directory with
+  `kubectl apply -k`. `deployment.yaml` on its own names the image without a
+  tag.
 - No authentication. The `laya` NetworkPolicy admits only pods of the
   `pr-agent` namespace, on port 8080, and denies all egress, DNS included.
   NetworkPolicy does not filter the kubelet's probes from the node.

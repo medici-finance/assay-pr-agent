@@ -15,6 +15,7 @@ import yaml
 
 LAYA = Path(__file__).resolve().parent.parent / "k8s" / "laya"
 PRE_DNAT = LAYA / "components" / "pre-dnat-egress"
+IMAGE = "ghcr.io/medici-finance/assay-pr-agent-laya"
 
 
 def documents():
@@ -134,124 +135,52 @@ class LayaManifestTests(unittest.TestCase):
             self.assertEqual(container["readinessProbe"]["httpGet"]["path"], "/readyz")
             self.assertIn("limits", container["resources"])
 
-    def test_the_image_is_pinned_to_an_immutable_reference(self):
-        # A moving tag such as :main leaves the pod template unchanged after a publish, so a
-        # reapply rolls nothing out. The Kustomization pins the published sha-<commit> tag.
+    def test_the_image_is_pinned_in_one_place_by_kustomize(self):
+        # The Kustomization's images: entry is the only pin: kustomize sets the structured field
+        # (never a comment), and a moving tag such as :main would leave the pod template
+        # unchanged after a publish, so a reapply would roll nothing out.
         container = self.deployment["spec"]["template"]["spec"]["containers"][0]
-        name, _, tag = container["image"].rpartition(":")
-        self.assertEqual(name, "ghcr.io/medici-finance/assay-pr-agent-laya")
+        self.assertEqual(container["image"], IMAGE, "deployment.yaml names the image; the tag comes from kustomize")
+        self.assertEqual(container["imagePullPolicy"], "IfNotPresent")
         kustomization = yaml.safe_load((LAYA / "kustomization.yaml").read_text())
         [image] = kustomization["images"]
-        self.assertEqual(image["name"], name)
+        self.assertEqual(image["name"], IMAGE)
         self.assertRegex(image.get("newTag", ""), r"^sha-[0-9a-f]{40}$")
-        self.assertEqual(tag, image["newTag"], "a plain kubectl apply of deployment.yaml pins the same build")
-        self.assertEqual(container["imagePullPolicy"], "IfNotPresent")
 
-    def test_the_readme_rollout_commands_run_as_written(self):
-        # The documented update, run in a copy of k8s/laya with a stub kubectl: it must parse as
-        # shell (no <placeholder> that sh reads as a redirection), move the tag in both
-        # kustomization.yaml and deployment.yaml to the commit it names, then apply once.
+    @unittest.skipUnless(shutil.which("kubectl"), "kubectl renders the Kustomization")
+    def test_the_rendered_deployment_runs_the_pinned_build(self):
+        rendered = subprocess.run(["kubectl", "kustomize", str(LAYA)], check=True,
+                                  capture_output=True, text=True).stdout
+        [deployment] = [d for d in yaml.safe_load_all(rendered) if d and d["kind"] == "Deployment"]
+        tag = yaml.safe_load((LAYA / "kustomization.yaml").read_text())["images"][0]["newTag"]
+        self.assertEqual(deployment["spec"]["template"]["spec"]["containers"][0]["image"],
+                         "%s:%s" % (IMAGE, tag))
+
+    def test_the_readme_rollout_uses_kustomize_not_text_edits(self):
         readme = (LAYA.parent / "README.md").read_text()
-        block = re.search(r"```sh\n(  \(\n    cd k8s/laya .*?)  ```", readme, re.S)
+        block = re.search(r"```sh\n(  cd k8s/laya\n.*?)  ```", readme, re.S)
         self.assertIsNotNone(block, "rollout block not found in k8s/README.md")
-        script = textwrap.dedent(block.group(1))
-        self.assertNotIn("<", script, "a <placeholder> is a redirection in sh")
-        commit = re.search(r"^\s*COMMIT=([0-9a-f]{40})\b", script, re.M)
-        self.assertIsNotNone(commit, "the block defines COMMIT=<40-hex sha> once")
-        self.assertEqual(script.count("COMMIT="), 1)
-        # Roll to a sha other than the pinned one, so an unchanged deployment.yaml cannot pass.
-        pinned = yaml.safe_load((LAYA / "kustomization.yaml").read_text())["images"][0]["newTag"]
-        target = "0123456789abcdef0123456789abcdef01234567"
-        self.assertNotEqual("sha-" + target, pinned)
-        script = script.replace(commit.group(1), target)
-        with tempfile.TemporaryDirectory() as tmp:
-            shutil.copytree(LAYA, Path(tmp, "k8s", "laya"))
-            bin_dir = Path(tmp, "bin")
-            bin_dir.mkdir()
-            log = Path(tmp, "calls")
-            stub = bin_dir / "kubectl"
-            stub.write_text('#!/bin/sh\necho "kubectl $*" >> %s\n' % log)
-            stub.chmod(0o755)
-            subprocess.run(["sh", "-ec", script], cwd=tmp, check=True,
-                           env={"PATH": "%s:/usr/bin:/bin" % bin_dir})
-            image = "ghcr.io/medici-finance/assay-pr-agent-laya:sha-" + target
-            deployment = Path(tmp, "k8s", "laya", "deployment.yaml").read_text()
-            self.assertIn(image, deployment)
-            self.assertNotIn(pinned, deployment)
-            moved = yaml.safe_load(Path(tmp, "k8s", "laya", "kustomization.yaml").read_text())
-            self.assertEqual(moved["images"][0]["newTag"], "sha-" + target)
-            calls = log.read_text().splitlines()
-        self.assertEqual(calls, ["kubectl apply -k ."])
+        lines = textwrap.dedent(block.group(1)).splitlines()
+        self.assertEqual(lines[0], "cd k8s/laya")
+        self.assertRegex(lines[1], r"^kustomize edit set image %s:sha-[0-9a-f]{40}$" % re.escape(IMAGE))
+        self.assertEqual(lines[2:], ["kubectl apply -k ."])
+        section = readme[readme.index("## Laya classification service"):]
+        section = section[:section.index("\n## ", 1)]
+        for block in re.findall(r"```sh\n(.*?)```", section, re.S):
+            self.assertNotRegex(block, r"\bsed\b|\.bak\b", "text edits of the manifests in a pasted block")
 
-    def rollout(self, tmp, edit=None, commit=None, cwd=None):
-        """Run the README rollout block in a copy of k8s/laya with a stub kubectl, under plain sh
-        (as pasted into an interactive shell: no set -e). Returns the run, the kubectl calls and
-        the file contents before and after."""
+    @unittest.skipUnless(shutil.which("kustomize"), "the standalone kustomize binary edits the pin")
+    def test_the_readme_kustomize_edit_moves_the_pin(self):
         readme = (LAYA.parent / "README.md").read_text()
-        script = textwrap.dedent(re.search(r"```sh\n(  \(\n    cd k8s/laya .*?)  ```", readme, re.S).group(1))
-        documented = re.search(r"^\s*COMMIT=([0-9a-f]{40})", script, re.M).group(1)
-        script = script.replace(documented, commit)
-        laya = Path(tmp, "k8s", "laya")
-        shutil.copytree(LAYA, laya)
-        if edit:
-            edit(laya)
-        names = ("kustomization.yaml", "deployment.yaml")
-        before = {n: (laya / n).read_text() for n in names}
-        bin_dir = Path(tmp, "bin")
-        bin_dir.mkdir()
-        log = Path(tmp, "calls")
-        (bin_dir / "kubectl").write_text('#!/bin/sh\necho "kubectl $*" >> %s\n' % log)
-        (bin_dir / "kubectl").chmod(0o755)
-        run = subprocess.run(["sh", "-c", script], cwd=cwd or tmp, capture_output=True, text=True,
-                             env={"PATH": "%s:/usr/bin:/bin" % bin_dir})
-        after = {n: (laya / n).read_text() for n in names}
-        leftovers = sorted(p.name for p in laya.glob("*.bak"))
-        return run, (log.read_text().splitlines() if log.exists() else []), before, after, leftovers
-
-    def test_the_readme_rollout_stops_when_a_file_does_not_change(self):
-        # If either substitution ever stops matching, the block must not apply (kubectl apply -k
-        # would roll out whatever tag kustomization.yaml holds), must say so, must put both files
-        # back as they were and must end non-zero. The target is a sha other than the pinned one,
-        # so the file that did match really changed before the guard restored it.
-        target = "0123456789abcdef0123456789abcdef01234567"
-        for name in ("deployment.yaml", "kustomization.yaml"):
-            def unpin(laya, name=name):
-                path = laya / name
-                path.write_text(re.sub(r"sha-[0-9a-f]{40}", "main", path.read_text()))
-            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
-                run, calls, before, after, leftovers = self.rollout(tmp, unpin, target)
-                self.assertEqual(calls, [], "kubectl apply ran with %s unchanged" % name)
-                self.assertNotEqual(run.returncode, 0)
-                self.assertIn("nothing applied", run.stderr)
-                self.assertEqual(after, before, "both files restored from the .bak copies")
-                self.assertEqual(leftovers, [])
-
-    def test_the_readme_rollout_from_the_wrong_directory_stops_cleanly(self):
-        # Pasted anywhere but the repository root, the cd fails: the block must stop there,
-        # non-zero, without claiming it restored files it never touched. It runs in a subshell,
-        # so a successful run does not leave the caller's shell inside k8s/laya either.
-        commit = "0123456789abcdef0123456789abcdef01234567"
+        edit = re.search(r"^  (kustomize edit set image \S+)$", readme, re.M).group(1).split()
+        target = "sha-0123456789abcdef0123456789abcdef01234567"
+        edit[-1] = "%s:%s" % (IMAGE, target)
         with tempfile.TemporaryDirectory() as tmp:
-            run, calls, before, after, leftovers = self.rollout(tmp, commit=commit, cwd=Path(tmp, "k8s"))
-            self.assertEqual(calls, [])
-            self.assertNotEqual(run.returncode, 0)
-            self.assertNotIn("restored", run.stderr)
-            self.assertEqual(after, before)
-        readme = (LAYA.parent / "README.md").read_text()
-        self.assertRegex(readme, r"```sh\n  \(\n    cd k8s/laya \|\| exit 1\n")
-
-    def test_the_readme_rollout_refuses_a_short_or_uppercase_sha(self):
-        # Every publish pushes sha-<full lowercase commit>; any other spelling names a tag that
-        # does not exist, and the rollout would stall in ImagePullBackOff.
-        commit = "0123456789abcdef0123456789abcdef01234567"
-        for bad in (commit[:7], commit.upper(), commit + "0"):
-            with self.subTest(bad), tempfile.TemporaryDirectory() as tmp:
-                run, calls, before, after, leftovers = self.rollout(tmp, commit=bad)
-                self.assertEqual(calls, [], "kubectl apply ran for COMMIT=%s" % bad)
-                self.assertNotEqual(run.returncode, 0)
-                self.assertIn("full 40-character lowercase sha", run.stderr)
-                self.assertEqual(after, before)
-                self.assertEqual(leftovers, [])
+            copy = Path(tmp, "laya")
+            shutil.copytree(LAYA, copy)
+            subprocess.run(edit, cwd=copy, check=True, capture_output=True)
+            [image] = yaml.safe_load((copy / "kustomization.yaml").read_text())["images"]
+        self.assertEqual(image, {"name": IMAGE, "newTag": target})
 
     def test_the_laya_shell_blocks_carry_no_comments(self):
         # zsh, by default, does not treat # as a comment at the prompt: a pasted COMMIT=<sha> # ...
