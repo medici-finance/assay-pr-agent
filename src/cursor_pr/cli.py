@@ -561,7 +561,7 @@ PROPOSED_ROWS = 10
 
 
 def plan_proposed(args, root, checkout, change, unguided, rule_report, left, pass_limit, tier, budget,
-                  after="the decisive passes"):
+                  after="the decisive passes", target_withheld=None):
     """The advisory pass's report and prompt: a copy of the first decisive prompt before guidance,
     with the rule files as the change's head has them. The decisive prompts are never touched."""
     if unguided is None:
@@ -573,7 +573,7 @@ def plan_proposed(args, root, checkout, change, unguided, rule_report, left, pas
         return {"state": "not-applicable",
                 "reason": "the change edits no review rule file that applies to the reviewed paths"}, None
     result = {"state": "skipped", "changed_rules": changed, "compared_with": name, "head": change.head}
-    if rule_report["state"] in (guidance_target.NOT_DEFAULT, guidance_target.UNKNOWN):
+    if target_withheld or rule_report["state"] in (guidance_target.NOT_DEFAULT, guidance_target.UNKNOWN):
         # The decisive passes had no trusted guidance here: proposed rules are never run alone.
         result["reason"] = "no trusted guidance on this target"
         return result, None
@@ -632,6 +632,17 @@ def unmatched(left, right):
     The engine's finding identity pairs exact repeats first. Two model runs rarely word a finding the
     same way, so a remaining finding then pairs with one on the same path whose lines overlap.
     """
+    lonely, rest = exact_unmatched(left, right)
+    paired, used = set(), set()
+    for mine, theirs in overlap_matching(lonely, rest):
+        paired.add(mine)
+        used.add(theirs)
+    return ([issue for mine, issue in enumerate(lonely) if mine not in paired],
+            [other for index, other in enumerate(rest) if index not in used])
+
+
+def exact_unmatched(left, right):
+    """The findings of each list without an exact repeat, by the engine's finding identity, in the other."""
     used, lonely = set(), []
     for issue in left:
         key = engine.finding_key(issue)
@@ -641,13 +652,7 @@ def unmatched(left, right):
             lonely.append(issue)
         else:
             used.add(hit)
-    rest = [index for index in range(len(right)) if index not in used]
-    paired = set()
-    for mine, theirs in overlap_matching(lonely, [right[index] for index in rest]):
-        paired.add(mine)
-        used.add(rest[theirs])
-    return ([issue for mine, issue in enumerate(lonely) if mine not in paired],
-            [other for index, other in enumerate(right) if index not in used])
+    return lonely, [other for index, other in enumerate(right) if index not in used]
 
 
 def overlap_matching(left, right):
@@ -706,7 +711,8 @@ def run_proposed(result, prompt, locations, args, source, *, cap, timeout, left,
         return
     size = result["estimated_input_tokens"]
     if size > left:
-        result.update(state="skipped", reason=budget_reason(tier, budget, left, left, size))
+        result.update(state="skipped", reason=budget_reason(tier, budget, left, left, size,
+                                                            after="the decisive passes and verification"))
         return
     row = {"name": "proposed-guidance", "estimated_input_tokens": size, "state": "planned"}
     result["pass"] = row
@@ -733,9 +739,13 @@ def run_and_compare(result, row, prompt, locations, args, source, *, cap, timeou
     # One pairing against the raw answers of both decisive passes, the copied one and a max review's deep
     # one: exact repeats of either are taken first, and only the rest is paired by overlapping lines. Raw
     # answers, so a finding verification or the cap removed still pairs with its advisory counterpart.
+    # Overlaps then go to the copied pass's own findings before the deep pass's: the advisory pass is a
+    # copy of the first, so a nearby deep finding must not take a first-pass finding's counterpart.
     first_keys = {engine.finding_key(issue) for issue in first}
     pool = [*first, *(issue for issue in deep if engine.finding_key(issue) not in first_keys)]
-    lost, only_with_proposed = unmatched(pool, answer["findings"])
+    lonely, rest = exact_unmatched(pool, answer["findings"])
+    lost, rest = unmatched([issue for issue in lonely if engine.finding_key(issue) in first_keys], rest)
+    _, only_with_proposed = unmatched([issue for issue in lonely if engine.finding_key(issue) not in first_keys], rest)
     # Only the copied pass's own findings can be suppressed by its rules: the deep pass has no advisory copy.
     lost_keys = {engine.finding_key(issue) for issue in lost} & first_keys
     # Reported decisive findings, after verification and the cap, that the advisory pass did not reproduce.
@@ -1502,11 +1512,13 @@ def execute_review(args, verification_resources):
     # Rules that exist but were skipped are details of the target too, so they are gated the same way.
     found_rules = guidance or rule_report["omitted"] or rule_report["unread_matching_rules"] or rule_report["timed_out"]
     # The advisory pass needs a trusted target as well, even one with no rules yet, so a change that
-    # edits applicable rule files asks too.
+    # edits applicable rule files asks too. Its answer gates only the advisory pass then: the decisive
+    # rule report is changed only for rules the target holds, as without the option.
     proposed_rules = (args.proposed_guidance_pass and not args.explain_dropped and unguided is not None
-                and review_rules.changed_rules(change.files, {path for path, lines in unguided[2].items() if lines}))
-    if (found_rules or proposed_rules) and (reason := guidance_target.withheld(args, change, root)):
-        guidance, rule_report = [], review_rules.withheld(rule_report, reason)
+                      and review_rules.changed_rules(change.files, {path for path, lines in unguided[2].items() if lines}))
+    target_withheld = guidance_target.withheld(args, change, root) if found_rules or proposed_rules else None
+    if found_rules and target_withheld:
+        guidance, rule_report = [], review_rules.withheld(rule_report, target_withheld)
     if guidance:
         planned = sum(row["estimated_input_tokens"] for row, *_ in plans)
         if tier != "regular":
@@ -1546,7 +1558,8 @@ def execute_review(args, verification_resources):
         report["proposed_guidance"], proposed_prompt = plan_proposed(
             args, root, checkout, change, unguided, rule_report, budget - decisive - reserve,
             deep_limit if unguided and unguided[0] == "deep" else limit, tier, budget,
-            "the decisive passes and the verification reserve" if reserve else "the decisive passes")
+            "the decisive passes and the verification reserve" if reserve else "the decisive passes",
+            target_withheld=target_withheld)
     if advisory is not None:
         report["pre_existing_advisories"] = advisory
     if static:

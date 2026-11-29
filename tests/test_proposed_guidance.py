@@ -425,6 +425,46 @@ class ProposedGuidanceTests(unittest.TestCase):
         # Without room for the section, its receipt line is left out too and the decisive part is unchanged.
         self.assertEqual(cli.proposed_section(report["proposed_guidance"], 10, receipt_line="x"), "")
 
+    def test_a_copied_finding_wins_an_overlap_over_a_deep_one(self):
+        self.propose()
+        wide = {**finding(42, "First"), "end_line": 45}
+        self.answers(review=answer(wide), deep=answer(finding(43, "Deep nearby")),
+                     verification=verified(wide, finding(43, "Deep nearby")),
+                     proposed=answer({**finding(43, "First, reworded"), "issue_content": "Other words."}))
+        _, report = self.check("--proposed-guidance-pass", "--tier", "max")
+        result = report["proposed_guidance"]
+        self.assertEqual({item["title"] for item in report["findings"]}, {"First", "Deep nearby"})
+        self.assertEqual((result["only_with_current"], result["only_with_proposed"]), ([], []))
+
+    def test_the_flag_does_not_change_the_decisive_rule_report(self):
+        # A release branch without rules; the change adds the first one. The target is not the default branch.
+        self.git("switch", "-qc", "release", "main")
+        self.git("rm", "-q", ".assay-review.md", "docs/.assay-review.md")
+        self.commit("Release without rules")
+        self.git("switch", "-q", "feature")
+        self.git("merge", "-q", "release")
+        self.propose()
+        reports = []
+        for options in ([], ["--proposed-guidance-pass"]):
+            argv = ["cursor-review", "--repo", str(self.root), "--cache-dir", str(self.root.parent / str(len(options))),
+                    "--base", "release", "--max-input-tokens", "6000", *options]
+            out = io.StringIO()
+            with patch("sys.argv", argv), contextlib.redirect_stdout(out):
+                cli.main()
+            reports.append(json.loads(out.getvalue()))
+        self.assertEqual(reports[0]["review_rules"], reports[1]["review_rules"])
+        self.assertEqual(reports[1]["review_rules"]["state"], "available")
+        self.assertEqual((reports[1]["proposed_guidance"]["state"], reports[1]["proposed_guidance"]["reason"]),
+                         ("skipped", "no trusted guidance on this target"))
+
+    def test_a_run_time_budget_skip_counts_verification(self):
+        result = {"state": "planned", "estimated_input_tokens": 900}
+        cli.run_proposed(result, "prompt", {}, SimpleNamespace(), "local", cap=6, timeout=1, left=500, first=[],
+                         deep=[], decisive=[], tier="mid", budget=12000)
+        self.assertEqual(result["reason"], "tier budget: the advisory pass's estimated 900 input tokens do not fit in "
+                                           "the 500 of the mid tier's 12000 input tokens left after the decisive "
+                                           "passes and verification")
+
     def test_the_comment_has_a_separate_collapsed_advisory_section(self):
         self.propose()
         self.answers(proposed=answer())
