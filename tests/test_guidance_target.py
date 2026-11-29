@@ -239,14 +239,15 @@ class GuidanceTargetTests(unittest.TestCase):
             # A tip the remote reports but the clone lacks is fetched before the check.
             git(source, "commit", "-q", "--allow-empty", "-m", "after the clone")
             self.assertIsNone(guidance_target.withheld(ci, SimpleNamespace(base=on_main), clone))
-            # Without the remote, the remote-tracking ref answers yes, but its no is only unknown.
+            # A remote that cannot be asked gives no tip, even though the tracking ref holds the base.
             git(clone, "remote", "set-url", "origin", str(self.root / "gone"))
-            self.assertIsNone(guidance_target.withheld(ci, SimpleNamespace(base=on_main), clone))
-            self.assertEqual(guidance_target.withheld(ci, SimpleNamespace(base=side), clone),
+            self.assertEqual(git(clone, "merge-base", "--is-ancestor", on_main, "refs/remotes/origin/main"), "")
+            self.assertIsNone(guidance_target.ci_target_tip(clone, "main"))
+            self.assertEqual(guidance_target.withheld(ci, SimpleNamespace(base=on_main), clone),
                              guidance_target.UNKNOWN)
             git(clone, "remote", "set-url", "origin", f"file://{source}")
             # Only the name check can refuse these: the clone has a working origin and a main branch.
-            self.assertEqual(guidance_target.ci_target_tip(clone, "main")[1], True)
+            self.assertIsNotNone(guidance_target.ci_target_tip(clone, "main"))
             run, asked = guidance_target.git_output, []
 
             def recorded(root, *args, **options):
@@ -256,23 +257,23 @@ class GuidanceTargetTests(unittest.TestCase):
             for name in ("--upload-pack=x", "@{-1}", "a..b"):
                 with self.subTest(name=name), patch.object(guidance_target, "git_output", side_effect=recorded):
                     asked.clear()
-                    self.assertEqual(guidance_target.ci_target_tip(clone, name), (None, False))
+                    self.assertIsNone(guidance_target.ci_target_tip(clone, name))
                     self.assertFalse(any("ls-remote" in args for args in asked), asked)
             # Only a GitLab merge request pipeline asks the remote, even with a working origin.
             with patch.dict(os.environ, {"PATH": os.environ["PATH"]}, clear=True), \
                  patch.object(guidance_target, "git_output", side_effect=recorded):
                 asked.clear()
-                self.assertEqual(guidance_target.ci_target_tip(clone, "main"), (None, False))
+                self.assertIsNone(guidance_target.ci_target_tip(clone, "main"))
                 self.assertEqual(asked, [])
             # The fetch fills in objects only: the runner's tracking ref stays where the runner left it.
             tracked = git(clone, "rev-parse", "refs/remotes/origin/main")
             git(source, "commit", "-q", "--allow-empty", "-m", "moved again")
-            self.assertEqual(guidance_target.ci_target_tip(clone, "main"), (git(source, "rev-parse", "HEAD"), True))
+            self.assertEqual(guidance_target.ci_target_tip(clone, "main"), git(source, "rev-parse", "HEAD"))
             self.assertEqual(git(clone, "rev-parse", "refs/remotes/origin/main"), tracked)
             # A checkout without an origin remote never reads a path named origin from the head's tree.
             git(clone, "remote", "remove", "origin")
             git(clone, "update-ref", "refs/remotes/origin/main", on_main)
-            self.assertEqual(guidance_target.ci_target_tip(clone, "main"), (None, False))
+            self.assertIsNone(guidance_target.ci_target_tip(clone, "main"))
 
     def test_a_remote_tip_that_cannot_be_had_locally_never_falls_back_to_an_older_ref(self):
         source = self.root / "source"
@@ -302,13 +303,13 @@ class GuidanceTargetTests(unittest.TestCase):
 
         # As in a shallow checkout or a failed transfer, the new tip cannot be fetched.
         with patch.dict(os.environ, gitlab, clear=True), patch.object(guidance_target, "git_output", side_effect=no_fetch):
-            self.assertEqual(guidance_target.ci_target_tip(clone, "main"), (None, False))
+            self.assertIsNone(guidance_target.ci_target_tip(clone, "main"))
             self.assertEqual(guidance_target.withheld(ci, SimpleNamespace(base=dropped), clone),
                              guidance_target.UNKNOWN)
         # A remote with no such branch is an answer too: a leftover tracking ref for it is not used.
         git(clone, "update-ref", "refs/remotes/origin/gone", dropped)
         with patch.dict(os.environ, gitlab, clear=True):
-            self.assertEqual(guidance_target.ci_target_tip(clone, "gone"), (None, False))
+            self.assertIsNone(guidance_target.ci_target_tip(clone, "gone"))
 
 if __name__ == "__main__":
     unittest.main()

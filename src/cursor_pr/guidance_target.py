@@ -86,7 +86,7 @@ def withheld(args, change, root):
         target, default = change.base_ref, forge_default_branch(getattr(args, "forge_project", None))
     elif getattr(args, "ci", False):
         target, default = ci_branches()
-        tip, current = ci_target_tip(root, target) if target and target == default else (None, False)
+        tip = ci_target_tip(root, target) if target and target == default else None
         if target and default and target == default and change.base != tip:
             # GitLab compares against the merge base, which a merge's second parent can supply: it
             # must be on the target tip's first-parent history like a local base.
@@ -94,7 +94,7 @@ def withheld(args, change, root):
                 return UNKNOWN
             listed = on_history(root, change.base, tip)
             if listed is not True:
-                return NOT_DEFAULT if listed is False and current else UNKNOWN
+                return NOT_DEFAULT if listed is False else UNKNOWN
     else:
         # Locally the rules come from the base commit itself, so it must be on the first-parent history
         # origin/HEAD names: that commit or one before it, as after a fetch that moved origin ahead.
@@ -147,27 +147,25 @@ def shallow(root):
 
 
 def ci_target_tip(root, target):
-    """The target branch's tip commit and whether it is current, or (None, False).
+    """The target branch's tip commit, or None.
 
     GitHub and GitLab merged-results pipelines report the tip. A detached GitLab merge request
     pipeline does not, so the project's configured `origin` remote, which the runner cloned from
-    that same project with the job's credential, is asked, and its tip fetched when it is missing; a
-    tip that cannot be had locally leaves the answer unknown. Only when the remote cannot be asked at
-    all is the remote-tracking ref the runner fetched used, and since it may be stale, a check
-    against it can only answer yes or unknown.
+    that same project with the job's credential, is asked, and its tip fetched when it is missing.
+    A remote that cannot be asked, or a tip that cannot be had locally, leaves the answer unknown.
     """
     if os.getenv("GITHUB_ACTIONS") == "true" and os.getenv("GITHUB_EVENT_NAME") == "pull_request":
         try:
-            return json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["pull_request"]["base"]["sha"], True
+            return json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["pull_request"]["base"]["sha"]
         except (OSError, ValueError, KeyError, TypeError):
-            return None, False
+            return None
     if os.getenv("CI_PIPELINE_SOURCE") != "merge_request_event":
-        return None, False
+        return None
     if reported := os.getenv("CI_MERGE_REQUEST_TARGET_BRANCH_SHA"):
-        return reported, True
+        return reported
     if not target or not branch_name_valid(root, target) or not git_output(root, "config", "--get",
                                                                             "remote.origin.url"):
-        return None, False
+        return None
     ref = "refs/heads/" + target
     quiet = {"GIT_TERMINAL_PROMPT": "0"}
     listed = git_output(root, "ls-remote", "--", "origin", ref, env=quiet)
@@ -180,11 +178,10 @@ def ci_target_tip(root, target):
                            "--no-write-fetch-head", "--recurse-submodules=no", "--refmap=", "origin", ref, env=quiet)
             # Once the remote has answered, its tip is the only authority: an older local ref could
             # still name a commit the branch was force-pushed away from.
-            return (commit, True) if has_commit(root, commit) else (None, False)
-    if listed is not None:
-        return None, False  # The remote answered and has no such branch.
-    tracked = git_output(root, "rev-parse", "-q", "--verify", f"refs/remotes/origin/{target}^{{commit}}")
-    return (tracked.strip(), False) if tracked and valid_sha(tracked.strip()) else (None, False)
+            return commit if has_commit(root, commit) else None
+    # The remote could not be asked, or has no such branch. A local remote-tracking ref is never used
+    # in its place: it can still name a commit the default branch was force-pushed away from.
+    return None
 
 
 def has_commit(root, commit):
