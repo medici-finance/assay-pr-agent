@@ -489,39 +489,60 @@ class RequesterAccessTests(unittest.TestCase):
         self.assertTrue(jobs.recorded(project.key, 3, 81))
         self.assertEqual(jobs.requester((project.key, 3, 81)), 42)
 
-    def test_a_passed_role_check_is_reused_on_the_next_pass_when_only_the_note_read_failed(self):
+    def test_every_intake_reads_the_role_again_so_a_revoked_writer_is_not_queued(self):
         project = self.gitlab
         since = datetime(2026, 1, 1, tzinfo=timezone.utc)
         jobs = Jobs(self.state)
-        current = 100
-        reads = [httpx.ConnectError("note read failed"), dict(id=81), httpx.ConnectError("note read failed"),
-                 dict(id=82)]
-
-        def note_read(project, number, note, *, seconds):
-            result = reads.pop(0)
-            if isinstance(result, Exception):
-                raise result
-            return result
-
         notes = [self.review_note(project, 3, 42, 81)]
+        polls = iter([({3: notes}, True), ({}, True), ({}, True), ({3: notes}, True)])
         with patch.object(discovery, "open_changes", return_value=([3], True)), \
-             patch.object(discovery, "comment_threads", side_effect=lambda *_: ({3: notes}, True)), \
-             patch.object(discovery.time, "monotonic", side_effect=lambda: current), \
-             patch("cursor_pr.poll.time.monotonic", side_effect=lambda: current), \
-             patch.object(discovery, "verified_gitlab_note", side_effect=note_read), \
-             patch.object(requester_access, "allowed", return_value=True) as lookup, \
+             patch.object(discovery, "comment_threads", side_effect=lambda *_: next(polls)), \
+             patch.object(discovery, "verified_gitlab_note", side_effect=httpx.ConnectError("note read failed")), \
+             patch.object(requester_access, "allowed", side_effect=[True, False]) as lookup, \
              self.assertLogs("cursor_pr.discovery", level="ERROR"):
-            discovery.poll_project(project, jobs, since)
-            current += 3600  # However long the poll interval, the next intake pass reuses the check.
-            discovery.poll_project(project, jobs, since)
-            self.assertTrue(jobs.recorded(project.key, 3, 81))
-            self.assertEqual(lookup.call_count, 1)
-            # A pass later the check is no longer reused, and intake asks the forge again.
-            notes = [self.review_note(project, 3, 42, 82)]
-            discovery.poll_project(project, jobs, since)
-            discovery.poll_project(project, jobs, since)
-        self.assertTrue(jobs.recorded(project.key, 3, 82))
+            for _ in range(4):  # Polls without candidates in between change nothing.
+                discovery.poll_project(project, jobs, since)
         self.assertEqual(lookup.call_count, 2)
+        with sqlite3.connect(jobs.path) as db:
+            self.assertEqual(db.execute("SELECT status FROM requests").fetchall(), [("ignored",)])
+
+    def test_pending_checks_that_stay_unavailable_cannot_starve_one_that_was_tried_once(self):
+        project = self.github
+        since = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        jobs = Jobs(self.state)
+        cap = discovery.ROLE_LOOKUPS_PER_PROJECT
+        notes = [self.review_note(project, 3, author, 100 + author) for author in range(1, cap + 2)]
+        target = cap  # Its first check was unavailable; it is placed where the old order starved it.
+        tries = {}
+
+        def lookup(project, number, author):
+            tries[author] = tries.get(author, 0) + 1
+            return True if author == target and tries[author] > 1 else None
+
+        with patch.object(discovery, "open_changes", return_value=([3], True)), \
+             patch.object(discovery, "comment_threads", return_value=({3: notes}, True)), \
+             patch.object(requester_access, "allowed", side_effect=lookup):
+            for _ in range(3):
+                discovery.poll_project(project, jobs, since)
+        self.assertTrue(jobs.recorded(project.key, 3, 100 + target))
+
+    def test_a_new_request_is_queued_behind_many_checks_that_stay_unavailable(self):
+        project = self.github
+        since = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        jobs = Jobs(self.state)
+        cap = discovery.ROLE_LOOKUPS_PER_PROJECT
+        stuck = [self.review_note(project, 3, author, 100 + author) for author in range(1, 2 * cap + 5)]
+        new = self.review_note(project, 4, 99, 999)
+        threads = [({3: stuck}, True)] * 3 + [({3: stuck, 4: [new]}, True)] * 3
+        with patch.object(discovery, "open_changes", return_value=([3, 4], True)), \
+             patch.object(discovery, "comment_threads", side_effect=threads), \
+             patch.object(requester_access, "allowed",
+                          side_effect=lambda project, number, author: True if author == 99 else None):
+            for poll in range(6):
+                discovery.poll_project(project, jobs, since)
+                if poll == 3:
+                    self.assertTrue(jobs.recorded(project.key, 4, 999))  # On its first poll.
+        self.assertFalse(any(jobs.recorded(project.key, 3, 100 + author) for author in range(1, 2 * cap + 5)))
 
     def test_gitlab_note_reads_per_poll_are_bounded_and_the_rest_wait_in_order(self):
         project = self.gitlab
@@ -545,7 +566,7 @@ class RequesterAccessTests(unittest.TestCase):
             discovery.poll_project(project, jobs, since)
         self.assertEqual(read, [81, 82, 83])
         self.assertTrue(jobs.recorded(project.key, 3, 83))
-        self.assertEqual(lookup.call_count, 1)
+        self.assertEqual(lookup.call_count, 2)  # Each intake reads the role again.
 
     def test_persistently_unknown_checks_cannot_hold_back_a_new_request(self):
         project = self.github
@@ -699,7 +720,7 @@ class RequesterAccessTests(unittest.TestCase):
         self.assertEqual([call.args[2] for call in lookup.call_args_list], [41, 42])
         self.assertTrue(jobs.recorded(project.key, 3, 82))
         self.assertFalse(jobs.recorded(project.key, 3, 81))
-        self.assertEqual(jobs.role_pending[project.key], ((), ((3, 41, 81),)))
+        self.assertEqual(list(jobs.role_order[project.key]), [(3, 41, 81)])
 
     def test_unresolved_permission_reads_do_not_starve_other_authors(self):
         project = self.github

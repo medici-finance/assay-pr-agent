@@ -279,43 +279,40 @@ def record_review(project, jobs, number, note, acknowledge, *, bounded=False):
     return True
 
 
-def record_writer_reviews(project, jobs, candidates, acknowledge):
-    # Notes not reached yet keep the front, new notes come next, and notes whose check or read was
-    # unavailable go last, so neither new requests nor retries can hold back the others for good.
-    # Each poll looks up at most ROLE_LOOKUPS_PER_PROJECT identities and reads at most
-    # NOTE_READS_PER_PROJECT GitLab notes; the rest wait in this order for the next poll.
-    jobs.begin_role_poll(project.key)
-    waiting, retried = jobs.role_pending.get(project.key, ((), ()))
-    known = {*waiting, *retried}
-    order = [key for key in waiting if key in candidates] + [key for key in candidates if key not in known]
-    order += [key for key in retried if key in candidates]
-    retried = set(retried)
-    checked, skipped, retry, lookups, reads = {}, [], [], 0, 0
-    for key in order:
+def record_writer_reviews(project, jobs, candidates, listed, acknowledge):
+    """Check current writer access for listed requests, at most ROLE_LOOKUPS_PER_PROJECT identities and
+    NOTE_READS_PER_PROJECT GitLab notes per poll. Every intake reads the role afresh.
+
+    One fair order: requests never attempted come first, by when they were first seen, then the rest by
+    when they were last attempted. Every request that gets a forge read moves to the back, whatever the
+    outcome, so no group of unavailable checks can hold the others back."""
+    order = jobs.role_order.setdefault(project.key, {})
+    for key in list(order):
+        if key not in candidates and key[0] in listed:
+            del order[key]  # Its change was read and the request is settled, edited or gone.
+    for key in candidates:
+        order.setdefault(key, (0, jobs.next_role_turn()))
+    checked, lookups, reads = {}, 0, 0
+    for key in sorted(candidates, key=order.__getitem__):
         number, author, comment = key
         identity = number, author
         if identity not in checked:
-            if jobs.role_cached(project.key, number, author):
-                checked[identity] = True
-            elif lookups >= ROLE_LOOKUPS_PER_PROJECT:
-                (retry if key in retried else skipped).append(key)
+            if lookups >= ROLE_LOOKUPS_PER_PROJECT:
                 continue
-            else:
-                lookups += 1
-                checked[identity] = requester_access.allowed(project, number, author)
-                jobs.cache_role(project.key, number, author, checked[identity])
+            lookups += 1
+            checked[identity] = requester_access.allowed(project, number, author)
         decision = checked[identity]
         if decision is True and project.provider == "gitlab":
             if reads >= NOTE_READS_PER_PROJECT:
-                (retry if key in retried else skipped).append(key)
                 continue
             reads += 1
+        order[key] = 1, jobs.next_role_turn()
         if decision is False:
             jobs.enqueue(project.key, number, comment, "ignored")
-        elif decision is not True or record_review(
-                project, jobs, number, candidates[key], acknowledge, bounded=True) is None:
-            retry.append(key)
-    jobs.role_pending[project.key] = tuple(skipped), tuple(retry)
+            del order[key]
+        elif decision is True and record_review(
+                project, jobs, number, candidates[key], acknowledge, bounded=True) is not None:
+            del order[key]
 
 
 def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, review_numbers=(), seen=None):
@@ -348,7 +345,7 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
             handoff_failed = True
     due = [number for number in numbers if number not in waiting]
     read = 0
-    candidates = {}
+    candidates, listed = {}, set()
     for numbers in batched(due, 16):
         try:
             threads, complete = comment_threads(project, numbers)
@@ -356,6 +353,7 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
             log.exception("Comment read failed for %s changes %s", project.key, numbers)
             continue
         read += len(threads)
+        listed.update(threads)
         active = set()
         for number, notes in threads.items():
             if shepherd is not None:
@@ -391,7 +389,7 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
                                         for number, notes in threads.items() if complete or number in active],
                           time.time(), *idle)
     if candidates:
-        record_writer_reviews(project, jobs, candidates, ack is not None)
+        record_writer_reviews(project, jobs, candidates, listed, ack is not None)
     if handoff_failed:
         # Public requests from this read have been recorded. A discovered stop may still
         # be uncommitted, so the caller must defer this project's private inference until the next read.

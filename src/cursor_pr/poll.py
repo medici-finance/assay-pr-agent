@@ -60,12 +60,9 @@ class Jobs:
         # When this process last read each change, by the steady clock. Not kept across a restart,
         # after which the saved wall-clock times are all there is.
         self.read = {}
-        self.role_pending = {}
-        # Writer checks that passed at intake, by (project, change, author), with the project's intake
-        # pass that made them. One is reused only on the next pass, so retrying a note read there does not
-        # repeat it. Only intake uses it: dispatch and every model pass check the current role again.
-        self.role_passed = {}
-        self.role_polls = {}
+        # Each project's intake order of writer requests: (attempted, turn) by (change, author, comment).
+        self.role_order = {}
+        self.role_turns = 0
         settled = []
         with closing(sqlite3.connect(self.path)) as db, db:
             # One transaction for the schema and the recovery: sqlite3 opens none for DDL by itself,
@@ -148,19 +145,9 @@ class Jobs:
                 db.execute("INSERT INTO acknowledgements (project, number, comment) VALUES (?,?,?)",
                            (project, number, comment))
 
-    def begin_role_poll(self, project):
-        current = self.role_polls[project] = self.role_polls.get(project, 0) + 1
-        self.role_passed = {key: made for key, made in self.role_passed.items()
-                            if key[0] != project or made >= current - 1}
-
-    def role_cached(self, project, number, author):
-        return (project, number, author) in self.role_passed
-
-    def cache_role(self, project, number, author, decision):
-        if decision is True:
-            self.role_passed[project, number, author] = self.role_polls.get(project, 0)
-        else:
-            self.role_passed.pop((project, number, author), None)
+    def next_role_turn(self):
+        self.role_turns += 1
+        return self.role_turns
 
     def set_requester(self, job, author):
         """Record the author recovered for a queued row kept from before authors were stored."""
