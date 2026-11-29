@@ -65,7 +65,10 @@ class ManualInstallTests(TestCase):
                 return CompletedProcess(args, 0, stdout=json.dumps({"status": {"phase": phase}}), stderr="")
             if verb == "exec":
                 role = cluster["pods"][args[2]]["metadata"]["labels"]["app.kubernetes.io/name"]
-                self.assertEqual(args[args.index("--") + 1:][:2], [installer.PYTHON, "-c"])
+                command = args[args.index("--") + 1:]
+                self.assertEqual(command[:2], [installer.PYTHON, "-c"])
+                # Only the control pod skips the DNS lookup, which its policy does not allow.
+                self.assertEqual(command[3:], ["control"] if role == "pr-agent-isolation-control" else [])
                 cluster["checks"].append(role)
                 result = {"target": "10.96.0.1:443", "dns": take(cluster["dns"], role, True),
                           "reach": take(cluster["reach"], role, True)}
@@ -203,6 +206,30 @@ class ManualInstallTests(TestCase):
         cluster = self.cluster()
         self.install(cluster, self.rendered_objects())
         self.assertNotIn("pr-agent-shepherd", cluster["checks"])
+        # A KEDA scaler could start a zero-replica shepherd, so it is probed too.
+        scaler = {"apiVersion": "keda.sh/v1alpha1", "kind": "ScaledObject",
+                  "metadata": {"name": "shepherd", "namespace": "pr-agent-isolated"},
+                  "spec": {"scaleTargetRef": {"name": "pr-agent-shepherd"}}}
+        cluster = self.cluster(reach={"pr-agent-shepherd": True})
+        self.fail_install(cluster, self.rendered_objects() + [scaler], "pr-agent-shepherd: .*reachable")
+
+    def test_runtimes_in_different_namespaces_are_refused_before_writing(self):
+        objects = self.with_shepherd(self.rendered_objects())
+        for doc in objects:
+            if (doc["kind"], doc["metadata"]["name"]) == ("Deployment", "pr-agent-shepherd"):
+                doc["metadata"]["namespace"] = "elsewhere"
+        with patch.object(installer.subprocess, "run") as kubectl, self.assertRaisesRegex(ValueError, "namespace"):
+            installer.reconcile(yaml.safe_dump_all(objects))
+        kubectl.assert_not_called()
+
+    def test_control_pod_keeps_the_runtime_node_pool_only(self):
+        reviewer = next(doc for doc in self.rendered_objects()
+                        if (doc["kind"], doc["metadata"]["name"]) == ("Deployment", "pr-agent-reviewer"))
+        nodes = {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [
+            {"matchExpressions": [{"key": "kubernetes.io/arch", "operator": "In", "values": ["arm64"]}]}]}}
+        reviewer["spec"]["template"]["spec"]["affinity"] = {"nodeAffinity": nodes, "podAffinity": {"x": 1}}
+        control = installer.probe_pod(reviewer, 60, {"app.kubernetes.io/name": "pr-agent-isolation-control"})
+        self.assertEqual(control["spec"]["affinity"], {"nodeAffinity": nodes})
 
     def test_every_probe_call_is_bounded_by_the_deadline(self):
         cluster = self.cluster()
@@ -429,11 +456,11 @@ class ManualInstallTests(TestCase):
 class CheckScriptTests(TestCase):
     """Run the probe pods' check script locally against a listening or a closed port."""
 
-    def check(self, port, name="localhost"):
+    def check(self, port, name="localhost", *options):
         env = {"KUBERNETES_SERVICE_HOST": "127.0.0.1", "KUBERNETES_SERVICE_PORT": str(port),
                "PROBE_DNS_NAME": name, "PATH": os.environ.get("PATH", "")}
-        result = run([sys.executable, "-I", "-c", installer.CHECK_SCRIPT], env=env, capture_output=True,
-                     text=True, timeout=30)
+        result = run([sys.executable, "-I", "-c", installer.CHECK_SCRIPT, *options], env=env,
+                     capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
 
@@ -457,3 +484,16 @@ class CheckScriptTests(TestCase):
     def test_failed_dns_is_reported(self):
         result = self.check(self.closed_port(), name="probe.invalid")
         self.assertFalse(result["dns"])
+
+    def test_control_skips_the_dns_lookup(self):
+        self.assertTrue(self.check(self.closed_port(), "probe.invalid", "control")["dns"])
+
+    def test_a_lookup_that_hangs_is_cut_off_and_reported(self):
+        script = installer.CHECK_SCRIPT.replace("socket.getaddrinfo(name, 443, proto=socket.IPPROTO_TCP)",
+                                                "__import__('time').sleep(60)")
+        script = script.replace("worker.join(10)", "worker.join(0.2)")
+        env = {"KUBERNETES_SERVICE_HOST": "127.0.0.1", "KUBERNETES_SERVICE_PORT": str(self.closed_port()),
+               "PATH": os.environ.get("PATH", "")}
+        self.assertIn("worker.join(0.2)", script)
+        result = run([sys.executable, "-I", "-c", script], env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(json.loads(result.stdout)["dns_error"], "timed out after 10s", result.stderr)

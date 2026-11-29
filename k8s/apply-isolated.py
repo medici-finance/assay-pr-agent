@@ -44,15 +44,26 @@ SCALABLE = {("apps", "Deployment"), ("apps", "StatefulSet"), ("apps", "ReplicaSe
 # must not reach the API server. The control pod, under a temporary allow policy, must reach the
 # same address just before and just after, which shows the API server was up during the check.
 CHECK_SCRIPT = r"""
-import json, os, socket
+import json, os, socket, sys, threading
 host = os.environ["KUBERNETES_SERVICE_HOST"]
 port = int(os.environ.get("KUBERNETES_SERVICE_PORT", "443"))
 name = os.environ.get("PROBE_DNS_NAME", "kubernetes.default.svc")
 result = {"target": "%s:%d" % (host, port), "dns": True, "reach": True}
-try:
-    socket.getaddrinfo(name, 443, proto=socket.IPPROTO_TCP)
-except OSError as err:
-    result.update(dns=False, dns_error=str(err))
+def lookup():
+    try:
+        socket.getaddrinfo(name, 443, proto=socket.IPPROTO_TCP)
+        lookup.ok = True
+    except OSError as err:
+        lookup.error = str(err)
+lookup.ok, lookup.error = False, "timed out after 10s"
+# The control pod has no DNS rule, so it skips the lookup. A dropped lookup is cut off at 10s,
+# well inside the installer's per-call bound, so it is reported rather than timing out the call.
+if sys.argv[1:] != ["control"]:
+    worker = threading.Thread(target=lookup, daemon=True)
+    worker.start()
+    worker.join(10)
+    if not lookup.ok:
+        result.update(dns=False, dns_error=lookup.error)
 try:
     socket.create_connection((host, port), timeout=3).close()
 except OSError as err:
@@ -127,6 +138,9 @@ def probe_pod(runtime, timeout, labels=None, run=None):
         if "sidecar.istio.io/inject" in labels:
             labels["sidecar.istio.io/inject"] = "false"
     pod_spec = {key: copy.deepcopy(spec[key]) for key in fields if key in spec}
+    if "affinity" not in fields and "nodeAffinity" in spec.get("affinity", {}):
+        # The control pod stays in the runtime's node pool, where its image is known to run.
+        pod_spec["affinity"] = {"nodeAffinity": copy.deepcopy(spec["affinity"]["nodeAffinity"])}
     # The probe carries the runtime's labels, so a one-per-node anti-affinity rule would keep it
     # off the running runtime's node, and possibly off every node.
     pod_spec.get("affinity", {}).pop("podAntiAffinity", None)
@@ -207,8 +221,9 @@ def wait_running(name, namespace, deadline):
         time.sleep(2)
 
 
-def check(name, namespace, deadline):
-    out = bounded(deadline, "exec", name, "-n", namespace, "-c", "probe", "--", PYTHON, "-c", CHECK_SCRIPT)
+def check(name, namespace, deadline, *options):
+    out = bounded(deadline, "exec", name, "-n", namespace, "-c", "probe", "--", PYTHON, "-c", CHECK_SCRIPT,
+                  *options)
     try:
         return json.loads(out.strip().splitlines()[-1])
     except (ValueError, IndexError):
@@ -217,9 +232,9 @@ def check(name, namespace, deadline):
 
 def isolated(probe_name, control_name, namespace, deadline):
     """One round: control reaches the API server, the runtime cannot, the control still can."""
-    before = check(control_name, namespace, deadline)
+    before = check(control_name, namespace, deadline, "control")
     seen = check(probe_name, namespace, deadline)
-    after = check(control_name, namespace, deadline)
+    after = check(control_name, namespace, deadline, "control")
     for control in (before, after):
         if not control["reach"]:
             raise Inconclusive(f"the control pod could not reach {control['target']} ({control.get('error')}),"
@@ -320,8 +335,14 @@ def reconcile(stream, timeout=PROBE_TIMEOUT):
     reviewer, shepherd = runtime(REVIEWER), runtime(SHEPHERD)
     if workloads and reviewer is None:
         raise ValueError(f"Expected one namespaced {REVIEWER} Deployment or Rollout for the isolation probe")
-    # Each isolated runtime is probed under its own labels; the shepherd only when it is enabled.
-    runtimes = [reviewer] + ([shepherd] if shepherd and shepherd["spec"].get("replicas", 1) != 0 else [])
+    if reviewer and shepherd and shepherd["metadata"]["namespace"] != reviewer["metadata"]["namespace"]:
+        raise ValueError(f"Expected {SHEPHERD} in the same namespace as {REVIEWER}")
+    # Each isolated runtime is probed under its own labels; the shepherd only when it is enabled,
+    # by its replica count or by an autoscaler that could start it.
+    scaled = {doc.get("spec", {}).get("scaleTargetRef", {}).get("name") for doc in workloads
+              if group(doc) == "keda.sh"}
+    enabled = shepherd and (shepherd["spec"].get("replicas", 1) != 0 or SHEPHERD in scaled)
+    runtimes = [reviewer] + ([shepherd] if enabled else [])
     for namespace in namespaces:
         apply(namespace)
     ensure_seed(seeds[0])

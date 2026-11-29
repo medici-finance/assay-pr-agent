@@ -182,24 +182,27 @@ does not start workloads until it has seen the policies take effect:
 1. It creates each new Deployment (or other workload with a replica count)
    with `replicas: 0`. It does not touch workloads that already exist.
 2. It starts one probe pod for each isolated runtime it is about to run:
-   the reviewer, and the shepherd when the overlay gives it replicas. Each
+   the reviewer, and the shepherd when the overlay gives it replicas or a
+   KEDA scaler targets it. Both must be in the same namespace. Each
    probe pod has its runtime's labels, ServiceAccount, image, node placement,
    DNS settings, runtime class and security settings, so that runtime's
    policies select it. The runtime's pod anti-affinity is left out, so the
    probe can share a node with a running replica. Each runtime must be a
    Deployment or an Argo `Rollout`, whose controllers never adopt a pod
    without their template hash.
-3. It also starts a control pod with the reviewer's image and security
-   settings but none of its labels or its ServiceAccount, together with a
+3. It also starts a control pod with the reviewer's image, node affinity
+   and security settings but none of its labels or its ServiceAccount, together with a
    temporary NetworkPolicy, `pr-agent-isolation-probe-control-<run>`, that
    lets only that pod open TCP connections. No pod has Secrets, volumes or a
    Kubernetes API token, and all of them opt out of Istio and Linkerd sidecars.
 4. Using `kubectl exec`, it checks each runtime in rounds. In a round the
    control pod must reach the API server at `KUBERNETES_SERVICE_HOST`, then
    the runtime's pod must resolve `kubernetes.default.svc` through the
-   cluster DNS (its policy allows this) and must fail to connect to that
+   cluster DNS within 10 seconds (its policy allows this) and must fail to
+   connect to that
    address (its policy must block this), then the control pod must reach
-   the API server again. The control checks show the API server was up, so
+   the API server again. The control pod skips the DNS lookup, which its
+   policy does not allow. The control checks show the API server was up, so
    a refused connection during a control-plane restart is not taken as
    proof. An inconclusive round is retried until the deadline.
 5. Only after every runtime passes does the helper apply the workload batch
