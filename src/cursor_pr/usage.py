@@ -58,12 +58,13 @@ def observe(state, request, provider, report=None):
                                  cache_hit=report.get("cache_hit", False), missing_usage=missing_usage))
     try:
         with ledger(state) as db:
-            db.execute("INSERT OR IGNORE INTO reviews VALUES (?,?,?,?,?,0,NULL)", (*request, provider, now))
             if result is None:
-                db.execute("""UPDATE reviews SET attempts=attempts+1
-                    WHERE project=? AND number=? AND request=? AND provider=? AND result IS NULL""", (*request, provider))
+                db.execute("""INSERT INTO reviews VALUES (?,?,?,?,?,1,NULL)
+                    ON CONFLICT (project,number,request,provider) DO UPDATE SET attempts=attempts+1
+                    WHERE result IS NULL""", (*request, provider, now))
             else:
-                db.execute("""UPDATE reviews SET result=?, attempts=MAX(attempts,1)
+                # Never date a review from before install to the day its publication is retried.
+                db.execute("""UPDATE reviews SET result=?
                     WHERE project=? AND number=? AND request=? AND provider=? AND result IS NULL""", (result, *request, provider))
     except (OSError, sqlite3.Error):
         # A local reporting failure must not block inference or publication.

@@ -40,8 +40,11 @@ class ReviewUsageTests(unittest.TestCase):
         self.observe(2, first, "codex")
         self.observe(2, first, "codex", completed)
         self.observe(3, first, "codex", completed)
+        self.observe(3, (self.project, 3, 82), "codex")
         self.observe(3, (self.project, 3, 82), "codex", cached)
+        self.observe(5, (self.project, 4, 89), "cursor")
         self.observe(5, (self.project, 4, 89), "cursor", cached)
+        self.observe(3, ("gitlab/gitlab.com/acme/other", 3, 81), "codex")
         self.observe(3, ("gitlab/gitlab.com/acme/other", 3, 81), "codex", cached)
         report = self.report()
         row, other = report["repositories"]
@@ -71,6 +74,12 @@ class ReviewUsageTests(unittest.TestCase):
                             (address, 3, "second", "old-sha", "fixed"),
                             (address, 3, "third", "sha", "dismissed")])
         self.assertEqual(self.report()["repositories"][0]["confirmed_dispositions"], {"fixed": 1, "dismissed": 1})
+
+    def test_pre_install_publication_retry_is_not_backdated_to_the_replay_day(self):
+        completed = {"receipt": {"model_calls": 1, "usage": {"input": 88}},
+                     "estimated_input_tokens": 70, "findings": []}
+        self.observe(4, (self.project, 24, 81), "cursor", completed)
+        self.assertEqual(self.report()["repositories"], [])
 
     def test_missing_ledger_is_reported_without_creating_a_file(self):
         output = self.report()
