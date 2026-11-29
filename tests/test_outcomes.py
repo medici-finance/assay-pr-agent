@@ -214,6 +214,33 @@ class OutcomeTests(unittest.TestCase):
         summary = self.record("b" * 40, [issue], edited)
         self.assertEqual((summary["fixed"], summary["repeated"]), (0, 1))
 
+    def test_prepared_repeat_supersedes_an_intervening_same_head_fix(self):
+        first = anchors({"a.py": ["before()", "suspect(a)", "after()"]})
+        edited = anchors({"a.py": ["before()", "suspect(b)", "after()"]})
+        issue = finding("a.py", 2)
+        self.record("a" * 40, [issue], first)
+        _, plan = outcomes.prepare(self.tmp, CHANGE_URL, "b" * 40, [issue], edited)
+        self.assertEqual(self.record("b" * 40, [], edited)["fixed"], 1)
+        summary = outcomes.commit(self.tmp, plan)
+        self.assertEqual((summary["fixed"], summary["repeated"], summary["open"]), (0, 1, 1))
+
+    def test_same_head_reviews_enrich_an_existing_citation(self):
+        issue = finding("a.py", 2)
+        self.record("a" * 40, [issue], {"a.py": {2: "suspect()"}})
+        broader = anchors({"a.py": ["before()", "suspect()", "after()"]})
+        self.assertEqual(self.record("a" * 40, [issue], broader)["open"], 1)
+        self.record("a" * 40, [issue], {"a.py": {2: "suspect()"}})
+        edited = anchors({"a.py": ["before()", "fixed()", "after()"]})
+        summary = self.record("b" * 40, [], edited)
+        self.assertEqual((summary["fixed"], summary["gone"], summary["open"]), (1, 0, 0))
+
+    def test_repeat_can_expand_its_citation_to_include_a_neighbor(self):
+        first = anchors({"a.py": ["before()", "suspect(a)", "after()"]})
+        edited = anchors({"a.py": ["before()", "suspect(b)", "after()"]})
+        self.record("a" * 40, [finding("a.py", 2)], first)
+        summary = self.record("b" * 40, [finding("a.py", 2, end=3)], edited)
+        self.assertEqual((summary["fixed"], summary["repeated"], summary["open"]), (0, 1, 1))
+
     def test_warning_on_an_inserted_call_does_not_replace_the_original_warning(self):
         first = anchors({"a.py": ["before()", "log(secret_a)", "after()"]})
         edited = anchors({"a.py": ["before()", "log(secret_b)", "log(secret_a)", "after()"]})
@@ -296,10 +323,45 @@ class OutcomeTests(unittest.TestCase):
         self.assertEqual(posted["outcomes"]["open"], 1)
         self.assertNotIn("_outcome_plan", posted)
 
+    def test_prepared_retry_refreshes_comment_counts_and_preserves_dedupe_bodies(self):
+        head = "b" * 40
+        shown = anchors({"a.py": ["before()", "suspect()", "after()"]})
+        issue = finding("a.py", 2)
+        self.record("a" * 40, [issue], shown)
+        tracked, plan = outcomes.prepare(self.tmp, CHANGE_URL, head, [], shown)
+        prepared = json.dumps({
+            "provider": "cursor", "source": CHANGE_URL, "state": "reviewed", "head": head,
+            "cursor_invocations": 1, "cursor_usage": None, "outcomes": tracked, "_outcome_plan": plan,
+            "findings": [], "checks": [], "omitted": [],
+        })
+        args = cli.parser().parse_args(["--change", "org/repo#7", "--post"])
+        with patch.object(cli, "execute", side_effect=lambda args: (json.loads(prepared), 0)), \
+             patch.object(cli.receipt, "build", return_value={}), \
+             patch.object(cli.receipt, "render", return_value=("Cost", "Coverage")), \
+             patch.object(cli, "post_comment", side_effect=[source.ReviewError("Head moved"), None]) as post:
+            cli.run_request(args)
+            self.record(head, [issue], shown)
+            result, _ = cli.run_request(args)
+        original, retry = post.call_args_list
+        self.assertIn("1 left unchanged", original.args[3])
+        self.assertIn("0 left unchanged", retry.args[3])
+        self.assertIn("1 raised again", retry.args[3])
+        self.assertEqual(original.kwargs, retry.kwargs)
+        self.assertEqual(result["outcomes"]["repeated"], 1)
+
     def test_blank_cited_lines_do_not_count_as_a_change(self):
         self.record("a" * 40, [finding("a.py", 1, end=2)], anchors({"a.py": ["", "y = 2"]}))
         later = self.record("b" * 40, [], anchors({"a.py": ["y = 2"]}))
         self.assertEqual((later["unaddressed"], later["fixed"]), (1, 0))
+
+    def test_whitespace_only_lines_inside_a_citation_are_source(self):
+        self.record("a" * 40, [finding("a.py", 2, end=4)], anchors({
+            "a.py": ["before()", 'script = """first', "    ", 'last"""', "after()"],
+        }))
+        later = self.record("b" * 40, [], anchors({
+            "a.py": ["before()", 'script = """first', 'last"""', "after()"],
+        }))
+        self.assertEqual((later["unaddressed"], later["fixed"]), (0, 1))
 
     def test_reviews_of_one_change_track_what_happens_to_findings(self):
         first, body = self.review("a" * 40, ["x = 1", "y = 2"], [finding("app.py", 2)], "--post")
