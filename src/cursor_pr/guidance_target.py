@@ -7,7 +7,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx
 
@@ -163,8 +163,7 @@ def ci_target_tip(root, target):
         return None
     if reported := os.getenv("CI_MERGE_REQUEST_TARGET_BRANCH_SHA"):
         return reported
-    if not target or not branch_name_valid(root, target) or not git_output(root, "config", "--get",
-                                                                            "remote.origin.url"):
+    if not target or not branch_name_valid(root, target) or not origin_is_ci_project(root):
         return None
     ref = "refs/heads/" + target
     quiet = {"GIT_TERMINAL_PROMPT": "0"}
@@ -182,6 +181,33 @@ def ci_target_tip(root, target):
     # The remote could not be asked, or has no such branch. A local remote-tracking ref is never used
     # in its place: it can still name a commit the default branch was force-pushed away from.
     return None
+
+
+def project_address(url):
+    """A repository URL as scheme, host and path, without credentials, port or `.git`, or None."""
+    try:
+        parts = urlsplit(url.strip())
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        return None
+    if parts.scheme not in ("https", "http", "file") or not parts.path.strip("/"):
+        return None
+    scheme = "https" if parts.scheme == "http" else parts.scheme
+    return scheme, host, parts.path.rstrip("/").removesuffix(".git")
+
+
+def origin_is_ci_project(root):
+    """Whether the checkout's `origin` fetches from the project this pipeline runs in.
+
+    A mirror or another project behind `origin` could otherwise supply a branch tip of its own.
+    """
+    url = git_output(root, "config", "--get", "remote.origin.url")
+    if not url:
+        return False
+    origin = project_address(url)
+    expected = {project_address(os.getenv(name, "")) for name in ("CI_PROJECT_URL", "CI_REPOSITORY_URL")}
+    expected.discard(None)
+    return origin is not None and origin in expected
 
 
 def has_commit(root, commit):

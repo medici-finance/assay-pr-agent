@@ -358,44 +358,45 @@ class TierTests(unittest.TestCase):
 
     def test_verification_takes_back_guidance_tokens_when_the_floor_undercounts(self):
         self.git("switch", "-q", "main")
-        self.write("src/.assay-review.md", "BASE SRC: check every multiplier and its callers.")
+        self.write(".assay-review.md", "ROOT: " + "keep identifiers opaque and check callers. " * 45)
+        self.write("src/.assay-review.md", "BASE SRC: " + "check every multiplier and its callers. " * 48)
         self.commit("Set trusted rules")
         self.default_branch()
         self.git("switch", "-q", "feature")
         self.git("merge", "-q", "main")
+        # A finding whose message is far longer than the estimate's stand-ins.
+        long = dict(finding(42, "Real"), issue_content="Real detail. " + " ".join(str(n) for n in range(2500)))
+        self.answers(review=answer(long), verification=verified_answer(long))
         unguided = ([], {"passes": {}, "state": "available", "files": [], "omitted": [], "unread_matching_rules": 0,
                          "tree_capped": False, "timed_out": False})
-        with patch.object(cli.review_rules, "load", return_value=unguided):
-            _, plain = self.check("--tier", "mid", "--max-input-tokens", "6000",
-                                  "--cache-dir", str(self.root.parent / "plain"))
-        self.assertEqual(plain["verification"]["state"], "filtered")
-        fit, limits = cli.fit_verification, []
-
-        def undercounted(findings, files, limit, comparison, **options):
-            # The findings need more than the guided remainder, as when they cite more than the estimate.
-            limits.append(limit)
-            return (None, 0, False) if len(limits) == 1 else fit(findings, files, limit, comparison, **options)
-
-        with patch.object(cli, "fit_verification", side_effect=undercounted):
-            _, guided = self.check("--tier", "mid", "--max-input-tokens", "6000",
+        # An estimate that undercounts, so guidance takes room the real status-only prompt needs.
+        with patch.object(cli, "verification_floor", return_value=0):
+            with patch.object(cli.review_rules, "load", return_value=unguided):
+                _, plain = self.check("--tier", "mid", "--max-input-tokens", "4600",
+                                      "--cache-dir", str(self.root.parent / "plain"))
+            _, guided = self.check("--tier", "mid", "--max-input-tokens", "4600",
                                    "--cache-dir", str(self.root.parent / "guided"))
-        self.assertEqual(guided["review_rules"]["passes"]["review"]["applied"], ["src/.assay-review.md"])
+        self.assertEqual(plain["verification"]["state"], "filtered")
+        self.assertEqual(guided["review_rules"]["passes"]["review"]["applied"],
+                         [".assay-review.md", "src/.assay-review.md"])
         self.assertEqual(guided["verification"]["state"], "filtered")
         self.assertEqual([f["verification_status"] for f in guided["findings"]],
                          [f["verification_status"] for f in plain["findings"]])
-        self.assertEqual(len(limits), 1)
         added = guided["passes"][0]["estimated_input_tokens"] - plain["passes"][0]["estimated_input_tokens"]
-        self.assertGreater(added, 0)
+        row = next(row for row in guided["passes"] if row["name"] == "verification")
+        guided_remainder = guided["max_input_tokens"] - guided["passes"][0]["estimated_input_tokens"]
+        # The status-only prompt fits only the unguided remainder, and takes back part of what guidance added.
+        self.assertGreater(row["estimated_input_tokens"], guided_remainder)
+        self.assertLessEqual(row["estimated_input_tokens"], guided_remainder + added)
+        self.assertGreater(row["reclaimed_guidance_tokens"], 0)
+        self.assertEqual(row["reclaimed_guidance_tokens"], row["estimated_input_tokens"] - guided_remainder)
+        self.assertEqual(guided["review_rules"]["passes"]["verification"]["state"], "reclaimed")
+        self.assertEqual(guided["estimated_input_tokens"],
+                         guided["max_input_tokens"] + row["reclaimed_guidance_tokens"])
         # Only the smallest, status-only prompt is sent, so nothing optional rides on the reclaimed tokens.
         sent = [prompt for kind, prompt in self.prompts() if kind == "verification"][-1]
         self.assertNotIn("Exact head quote choices", sent)
         self.assertNotIn("BASE SRC", sent)
-        row = next(row for row in guided["passes"] if row["name"] == "verification")
-        self.assertLessEqual(row["reclaimed_guidance_tokens"], added)
-        self.assertEqual(row["reclaimed_guidance_tokens"], max(0, row["estimated_input_tokens"] - limits[0]))
-        self.assertEqual(guided["review_rules"]["passes"]["verification"]["state"], "reclaimed")
-        self.assertLessEqual(guided["estimated_input_tokens"],
-                             guided["max_input_tokens"] + row["reclaimed_guidance_tokens"])
 
     def test_the_verification_floor_counts_text_at_a_prose_like_density(self):
         local = source.local_change(self.root, "main", "HEAD")

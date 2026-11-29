@@ -231,7 +231,8 @@ class GuidanceTargetTests(unittest.TestCase):
         # A detached merge request pipeline: no target tip in the environment.
         gitlab = {"CI_PIPELINE_SOURCE": "merge_request_event", "CI_MERGE_REQUEST_TARGET_BRANCH_NAME": "main",
                   "CI_DEFAULT_BRANCH": "main", "CI_PROJECT_ID": "5", "CI_MERGE_REQUEST_PROJECT_ID": "5",
-                  "CI_MERGE_REQUEST_SOURCE_PROJECT_ID": "5", "PATH": os.environ["PATH"]}
+                  "CI_MERGE_REQUEST_SOURCE_PROJECT_ID": "5", "PATH": os.environ["PATH"],
+                  "CI_PROJECT_URL": f"file://{source}"}
         with patch.dict(os.environ, gitlab, clear=True):
             self.assertIsNone(guidance_target.withheld(ci, SimpleNamespace(base=on_main), clone))
             self.assertEqual(guidance_target.withheld(ci, SimpleNamespace(base=side), clone),
@@ -295,7 +296,8 @@ class GuidanceTargetTests(unittest.TestCase):
         ci = SimpleNamespace(change=None, ci=True, base=None)
         gitlab = {"CI_PIPELINE_SOURCE": "merge_request_event", "CI_MERGE_REQUEST_TARGET_BRANCH_NAME": "main",
                   "CI_DEFAULT_BRANCH": "main", "CI_PROJECT_ID": "5", "CI_MERGE_REQUEST_PROJECT_ID": "5",
-                  "CI_MERGE_REQUEST_SOURCE_PROJECT_ID": "5", "PATH": os.environ["PATH"]}
+                  "CI_MERGE_REQUEST_SOURCE_PROJECT_ID": "5", "PATH": os.environ["PATH"],
+                  "CI_PROJECT_URL": f"file://{source}"}
         run = guidance_target.git_output
 
         def no_fetch(root, *args, **options):
@@ -310,6 +312,38 @@ class GuidanceTargetTests(unittest.TestCase):
         git(clone, "update-ref", "refs/remotes/origin/gone", dropped)
         with patch.dict(os.environ, gitlab, clear=True):
             self.assertIsNone(guidance_target.ci_target_tip(clone, "gone"))
+
+    def test_an_origin_that_is_not_the_ci_project_supplies_no_tip(self):
+        source = self.root / "source"
+        source.mkdir()
+
+        def git(cwd, *args):
+            return subprocess.check_output(["git", "-c", "user.name=T", "-c", "user.email=t@example.org", *args],
+                                           cwd=cwd, text=True).strip()
+
+        git(source, "init", "-qb", "main")
+        git(source, "commit", "-q", "--allow-empty", "-m", "start")
+        clone = self.root / "clone"
+        subprocess.check_call(["git", "clone", "-q", f"file://{source}", str(clone)])
+        gitlab = {"CI_PIPELINE_SOURCE": "merge_request_event", "PATH": os.environ["PATH"]}
+        # A mirror or another project behind origin: its branch tip is never trusted.
+        for project in ("file:///elsewhere/mirror", "", "not a url"):
+            with self.subTest(project=project), patch.dict(os.environ, dict(gitlab, CI_PROJECT_URL=project),
+                                                           clear=True):
+                self.assertIsNone(guidance_target.ci_target_tip(clone, "main"))
+        with patch.dict(os.environ, dict(gitlab, CI_REPOSITORY_URL=f"file://{source}.git/"), clear=True):
+            self.assertEqual(guidance_target.ci_target_tip(clone, "main"), git(source, "rev-parse", "HEAD"))
+
+    def test_project_addresses_ignore_credentials_port_case_and_git_suffix(self):
+        same = guidance_target.project_address("https://gitlab.example/group/app")
+        for url in ("https://gitlab-ci-token:secret@GitLab.Example/group/app.git",
+                    "http://gitlab.example:80/group/app/", "https://gitlab.example:443/group/app.git"):
+            with self.subTest(url=url):
+                self.assertEqual(guidance_target.project_address(url), same)
+        for url in ("https://gitlab.example/group/other", "https://other.example/group/app",
+                    "git@gitlab.example:group/app.git", "https://gitlab.example/"):
+            with self.subTest(url=url):
+                self.assertNotEqual(guidance_target.project_address(url), same)
 
 if __name__ == "__main__":
     unittest.main()
