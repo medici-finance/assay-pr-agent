@@ -352,23 +352,16 @@ def writer_reads(jobs, intake, acknowledge, queued=(), dispatch=None):
             gitlab = project.provider == "gitlab"
 
             def dispatch_queued():
-                # A review dispatched on a passed read can run for minutes, so each further dispatch gets
-                # its own read, or waits for the next cycle.
-                nonlocal decision, reads, settled, ran
-                passed = False
-                for job in jobs.queued_for(project.key, number, author):
-                    if passed:
-                        if reads + ROLE_REQUESTS > REQUESTS_PER_CYCLE:
-                            settled = False
-                            return
-                        reads += ROLE_REQUESTS
-                        decision = requester_access.allowed(project, number, author)
-                        if decision is None:
-                            settled = False
-                            return
+                # A denial fails every queued request at once. A passed read starts one review per turn:
+                # the group then goes to the back, so other groups interleave and each further review
+                # gets its own fresh read in a later turn.
+                nonlocal settled, ran
+                queued = jobs.queued_for(project.key, number, author)
+                for job in queued if decision is False else queued[:1]:
                     dispatch(project, job, decision)
-                    passed = decision is True
-                    ran = ran or passed
+                if decision is True and queued:
+                    ran = True
+                    settled = settled and len(queued) == 1
 
             # GitLab note reads can take minutes, so queued requests are dispatched on the role read first;
             # a request a note read records here is dispatched on a fresh read next cycle.

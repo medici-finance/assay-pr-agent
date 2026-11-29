@@ -921,6 +921,8 @@ class RequesterAccessTests(unittest.TestCase):
              patch.object(requester_access, "allowed", side_effect=[True, False]) as access, \
              self.assertLogs("cursor_pr.poll", level="WARNING"):
             cycle({self.github.key: self.github}, self.state, jobs, since, runner)
+            runner.assert_called_once()  # One review per turn; the next one waits for its own read.
+            cycle({self.github.key: self.github}, self.state, jobs, since, runner)
         self.assertEqual(access.call_count, 2)
         runner.assert_called_once()
         with sqlite3.connect(jobs.path) as db:
@@ -956,6 +958,22 @@ class RequesterAccessTests(unittest.TestCase):
         with sqlite3.connect(jobs.path) as db:
             states = dict(db.execute("SELECT comment, status FROM requests").fetchall())
         self.assertEqual(states, {81: "reviewed", 82: "ignored"})
+
+    def test_one_author_with_many_queued_reviews_cannot_monopolize_a_cycle(self):
+        since = {self.github.key: datetime(2026, 1, 1, tzinfo=timezone.utc)}
+        jobs = Jobs(self.state)
+        for comment in range(16):
+            jobs.enqueue(self.github.key, 3, 100 + comment, author=41)  # Group A, first in line.
+        jobs.enqueue(self.github.key, 4, 200, author=42)  # Group B.
+        jobs.enqueue(self.github.key, 5, 300, author=43)  # Group C.
+        runner = Mock(return_value="reviewed")
+        with patch.object(discovery, "open_changes", return_value=([], True)), \
+             patch.object(requester_access, "allowed", return_value=True):
+            cycle({self.github.key: self.github}, self.state, jobs, since, runner)
+        self.assertEqual([call.args[1] for call in runner.call_args_list], [3, 4, 5])
+        with sqlite3.connect(jobs.path) as db:
+            left = db.execute("SELECT count(*) FROM requests WHERE status='queued' AND number=3").fetchone()[0]
+        self.assertEqual(left, 15)
 
     def test_a_further_queued_request_waits_when_its_read_is_unavailable(self):
         since = {self.github.key: datetime(2026, 1, 1, tzinfo=timezone.utc)}
