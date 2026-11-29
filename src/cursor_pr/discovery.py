@@ -18,6 +18,7 @@ from .source import ReviewError, reviewer_token, run_forge
 
 log = logging.getLogger(__name__)
 ROLE_LOOKUPS_PER_PROJECT = 16
+NOTE_READS_PER_PROJECT = 16
 # Each forge call has its own time limit, so no lookup can use up the time of the next one.
 NOTE_SECONDS = 15
 # A writer check that passed at intake is kept briefly, so retrying a note read does not repeat it.
@@ -283,10 +284,11 @@ def record_review(project, jobs, number, note, acknowledge, *, bounded=False):
 
 def record_writer_reviews(project, jobs, candidates, acknowledge):
     # Keep earlier untried notes at the front even when new changes are listed first.
-    # Retried notes go to the end, and at most ROLE_LOOKUPS_PER_PROJECT identities are looked up per poll.
+    # Retried notes go to the end. Each poll looks up at most ROLE_LOOKUPS_PER_PROJECT identities
+    # and reads at most NOTE_READS_PER_PROJECT GitLab notes; the rest wait in order for the next poll.
     pending = dict.fromkeys(key for key in jobs.role_pending.get(project.key, ()) if key in candidates)
     pending.update(dict.fromkeys(candidates))
-    checked, retry, lookups = {}, [], 0
+    checked, retry, lookups, reads = {}, [], 0, 0
     for key in list(pending):
         number, author, comment = key
         identity = number, author
@@ -299,8 +301,12 @@ def record_writer_reviews(project, jobs, candidates, acknowledge):
                 lookups += 1
                 checked[identity] = requester_access.allowed(project, number, author)
                 jobs.cache_role(project.key, number, author, checked[identity])
-        pending.pop(key)
         decision = checked[identity]
+        if decision is True and project.provider == "gitlab":
+            if reads >= NOTE_READS_PER_PROJECT:
+                continue
+            reads += 1
+        pending.pop(key)
         if decision is False:
             jobs.enqueue(project.key, number, comment, "ignored")
         elif decision is not True or record_review(

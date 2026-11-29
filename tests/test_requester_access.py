@@ -524,6 +524,30 @@ class RequesterAccessTests(unittest.TestCase):
         self.assertTrue(jobs.recorded(project.key, 3, 82))
         self.assertEqual(lookup.call_count, 2)
 
+    def test_gitlab_note_reads_per_poll_are_bounded_and_the_rest_wait_in_order(self):
+        project = self.gitlab
+        since = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        jobs = Jobs(self.state)
+        notes = [self.review_note(project, 3, 42, comment) for comment in (81, 82, 83)]
+        read = []
+
+        def note_read(project, number, note, *, deadline):
+            read.append(note["databaseId"])
+            return dict(id=note["databaseId"])
+
+        with patch.object(discovery, "open_changes", return_value=([3], True)), \
+             patch.object(discovery, "comment_threads", return_value=({3: notes}, True)), \
+             patch.object(discovery, "NOTE_READS_PER_PROJECT", 2), \
+             patch.object(discovery, "verified_gitlab_note", side_effect=note_read), \
+             patch.object(requester_access, "allowed", return_value=True) as lookup:
+            discovery.poll_project(project, jobs, since)
+            self.assertEqual(read, [81, 82])
+            self.assertFalse(jobs.recorded(project.key, 3, 83))
+            discovery.poll_project(project, jobs, since)
+        self.assertEqual(read, [81, 82, 83])
+        self.assertTrue(jobs.recorded(project.key, 3, 83))
+        self.assertEqual(lookup.call_count, 1)
+
     def test_allowlist_intake_keeps_the_author_for_a_later_switch_to_forge_write(self):
         allowlist = project_from(dict(provider="github", url=self.github.url, checkout=str(self.state),
                                       requester_ids=[42]))
