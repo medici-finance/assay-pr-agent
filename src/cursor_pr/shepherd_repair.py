@@ -53,9 +53,9 @@ def eligible(path):
                              "build.rs", "hatch_build.py", "gatsby-node.js", "gatsby-node.ts"})
 
 
-def read_lines(repo, commit, path, deadline):
+def read_lines(repo, commit, path, deadline, modes=(b"100644",)):
     entry = blob_entry(repo, commit, path, deadline).split()
-    if len(entry) != 3 or entry[:2] != [b"100644", b"blob"]:
+    if len(entry) != 3 or entry[0] not in modes or entry[1] != b"blob":
         return None
     raw = blob_prefix(repo, entry[2].decode("ascii"), MAX_BLOB + 1, deadline)
     if raw is None or len(raw) > MAX_BLOB or (raw and not raw.endswith(b"\n")):
@@ -131,7 +131,8 @@ def capture(repo, base, head, allowed_paths):
     sources, patches = {}, {}
     diff_bytes = 0
     for status, path in entries:
-        old = [] if status == b"A" else read_lines(repo, base, path, deadline)
+        # The head file must be a regular file; the base side may have been executable.
+        old = [] if status == b"A" else read_lines(repo, base, path, deadline, (b"100644", b"100755"))
         new = read_lines(repo, head, path, deadline)
         if old is None or not new:
             continue

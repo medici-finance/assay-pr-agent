@@ -161,6 +161,19 @@ class RepairTest(unittest.TestCase):
         self.git("update-ref", "HEAD", head)
         self.assertIsNone(repair.capture(self.repo, self.base, head, ["value.py", "other.py"]))
 
+    def test_a_file_that_loses_its_executable_bit_and_changes_stays_repairable(self):
+        self.git("update-index", "--chmod=+x", "value.py")
+        self.git("commit", "-qm", "executable")
+        base = self.git("rev-parse", "HEAD").decode().strip()
+        self.repo.joinpath("value.py").write_text("def value():\n    return 5\n")
+        self.git("add", "value.py")
+        self.git("update-index", "--chmod=-x", "value.py")
+        self.git("commit", "-qm", "regular again")
+        head = self.git("rev-parse", "HEAD").decode().strip()
+        sources, patches = repair.capture(self.repo, base, head, ["value.py"])
+        self.assertEqual(list(sources), ["value.py"])
+        self.assertIn("+    return 5", patches["value.py"])
+
     def test_environment_pathspec_settings_do_not_change_the_capture(self):
         # The other settings already make ls-tree refuse its pathspec, which fails closed.
         for name in ("GIT_LITERAL_PATHSPECS", "GIT_NOGLOB_PATHSPECS"):
