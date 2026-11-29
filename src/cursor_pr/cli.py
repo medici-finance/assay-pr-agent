@@ -18,7 +18,7 @@ import httpx
 from unidiff.errors import UnidiffParseError
 import yaml
 
-from . import context, drift, engine, history, providers, receipt, sarif, scanners
+from . import context, drift, engine, history, providers, receipt, sarif, scanners, usage
 from .scanners import fence
 from .login import auth_mode, login_directory
 from .setup import (locked, apply_saved_setup, load_provider_key, max_findings, max_input_tokens, state_dir,
@@ -848,6 +848,7 @@ def execute_review(args, verification_resources):
         if prepared is not None:
             report, code = json.loads(prepared)
             return report, code
+        usage.observe(args.queue.parent, request_row(args), providers.provider())
 
     # A visual review reports no findings, so a cap that is set wrongly is not its problem.
     caps = {} if args.visual else max_findings(state_dir().resolve(), tier=args.tier, override=args.max_findings)
@@ -1184,6 +1185,8 @@ def run_request(args):
     if "help" not in report:
         # The answer to /help reviews nothing, so it has no cost or coverage to account for.
         report["receipt"] = receipt.build(report)
+        if args.request:
+            usage.observe(args.queue.parent, request_row(args), backend, report)
     if args.post:
         try:
             publish(args.change, report["head"], report, project=getattr(args, "forge_project", None),
