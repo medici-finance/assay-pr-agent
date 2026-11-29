@@ -19,7 +19,7 @@ from . import gitlab_tls
 from .config import load_config
 from .credentials import private_file, validate_token
 from .setup import max_input_tokens, state_dir
-from .shepherd_forge import Forge, Handoff
+from .shepherd_forge import TEST_REPORT, Forge, Handoff
 from .shepherd_git import Workspace
 from .shepherd_queue import ShepherdQueue
 from .shepherd_repair import propose
@@ -81,8 +81,18 @@ class Worker:
             if snap.head != record["expected"]:
                 if snap.head == record.get("candidate"):
                     self.landed(job, record, snap.head)
+                elif snap.head == record.get("previous") and record.get("stale_reads", 0) < 3:
+                    # The forge can briefly report the head this worker just replaced.
+                    record["stale_reads"] = record.get("stale_reads", 0) + 1
+                    self.save(job, record)
+                    return
                 else:
                     raise Handoff("Another writer moved the source branch.")
+            elif "previous" in record or "stale_reads" in record:
+                # The forge has confirmed the push: a later return to the old head is a human's.
+                record.pop("previous", None)
+                record.pop("stale_reads", None)
+                self.save(job, record)
             if record.get("candidate") and not self.queue.admitted(job, record["candidate"]):
                 # The worker stopped after saving the candidate but before admission committed,
                 # so no push started. Resume from the journal as it was before the candidate.
@@ -132,7 +142,8 @@ class Worker:
                         return
                     blob = json.dumps(evidence, ensure_ascii=True)
                     feedback_keys = [hashlib.sha256(json.dumps(item, sort_keys=True).encode()).hexdigest()
-                                     for item in evidence]
+                                     for item in evidence
+                                     if not (isinstance(item, str) and item.startswith(TEST_REPORT))]
                     feedback_keys.extend(hashlib.sha256(key.encode()).hexdigest() for key in snap.ci_identities)
                     if set(record.get("repaired_feedback", [])).intersection(feedback_keys):
                         raise Handoff("Remaining feedback matches a previous repair. A maintainer must check the unresolved cause.")
@@ -195,7 +206,8 @@ class Worker:
         disposition = ("Readiness requires an independent review of this commit."
                        if self.queue.requester(job) is not None else "Adoption ended.")
         self.notify(job, f"Pushed {kind} commit `{commit}`. {disposition} Undo with `{undo}`.")
-        record.update(expected=commit, undo=undo)
+        record.update(previous=record["expected"], expected=commit, undo=undo)
+        record.pop("stale_reads", None)
         record["commits"].append(commit)
         record.pop("candidate")
         record.pop("unprepared", None)

@@ -19,6 +19,7 @@ MAX_BLOB = 48 * 1024
 MAX_DIFF = 48 * 1024
 MAX_LINES = 2048
 MAX_EDIT = 4096
+MAX_LISTING = 1024 * 1024
 PATHSPEC_SETTINGS = {"GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"}
 
 INSTRUCTION = """Propose one small edit to address the supplied review or CI evidence.
@@ -81,29 +82,30 @@ def capture(repo, base, head, allowed_paths):
     if not selected or sum(len(path) + 1 for path in selected) > 128 * 1024:
         return None
     # Compare Git objects only. Avoid checkout filters, textconv drivers and untrusted file contents.
-    # A pathspec also matches a directory of that name: exclude descendants, so a file replaced
-    # by a directory (or the reverse) cannot fill the limits either. An allowlisted path inside
-    # another one keeps its own entry. eligible() admits no glob or magic characters, and the
-    # environment's pathspec settings are removed so only this per-path magic applies.
-    def pathspecs(paths):
-        return [f":(literal){path}" for path in paths] + [
-            f":(exclude,glob){path}/**" for path in paths
-            if not any(other.startswith(path + "/") for other in selected)]
+    # A pathspec also matches a directory of that name, so the listing can include descendants
+    # of an allowlisted name. They are dropped before anything is counted: only exact allowlisted
+    # entries count toward the 32-file limit. eligible() admits no glob or magic characters, and
+    # the environment's pathspec settings are removed so only this per-path magic applies.
     env = {key: value for key, value in child_env().items() if key not in PATHSPEC_SETTINGS}
     names = command_prefix(["git", "--no-replace-objects", "-C", str(repo), "diff-tree",
                             "-r", "-z", "--no-commit-id", "--name-status", "--no-renames", "--diff-filter=AM",
-                            base, head, "--", *pathspecs(selected)], 8193,
+                            base, head, "--", *(f":(literal){path}" for path in selected)], MAX_LISTING + 1,
                            timeout=max(0, deadline - time.monotonic()), env=env)
     if names == b"":
         return {}, {}
-    if not names or len(names) > 8192 or not names.endswith(b"\0"):
+    if not names or len(names) > MAX_LISTING or not names.endswith(b"\0"):
         return None
     fields = names[:-1].split(b"\0")
-    if len(fields) > 64 or len(fields) % 2:
+    if len(fields) % 2:
+        return None
+    chosen = set(selected)
+    entries = [(status, raw) for status, raw in zip(fields[::2], fields[1::2])
+               if raw.decode("utf-8", "replace") in chosen]
+    if len(entries) > 32:
         return None
     sources, patches = {}, {}
     diff_bytes = 0
-    for status, raw in zip(fields[::2], fields[1::2]):
+    for status, raw in entries:
         path = raw.decode("utf-8", "replace")
         if path not in allowed_paths or not eligible(path):
             continue
@@ -115,7 +117,8 @@ def capture(repo, base, head, allowed_paths):
         # can emit an entire run of identical unchanged lines as replacements.
         raw_patch = command_prefix(["git", "--no-replace-objects", "-C", str(repo),
                                     "diff", "--no-ext-diff", "--no-textconv", "--text", "--no-color",
-                                    "--no-renames", "--unified=3", base, head, "--", *pathspecs([path])],
+                                    "--no-renames", "--unified=3", base, head, "--", f":(literal){path}",
+                                    f":(exclude,glob){path}/**"],
                                    MAX_DIFF + 1, timeout=max(0, deadline - time.monotonic()), env=env)
         if raw_patch is None or len(raw_patch) > MAX_DIFF:
             return None
