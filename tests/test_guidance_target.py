@@ -365,7 +365,7 @@ class GuidanceTargetTests(unittest.TestCase):
             if "check-ref-format" in args:
                 return "main\n"
             if "get-url" in args:
-                return "https://gitlab.example/group/app.git\n"
+                return "https://gitlab-ci-token:secret@gitlab.example/group/app.git\n"
             if "ls-remote" in args:
                 return f"{commit}\trefs/heads/main\n"
             return None
@@ -381,8 +381,20 @@ class GuidanceTargetTests(unittest.TestCase):
                          {"ls-remote", "fetch"})
         for args in remote:
             with self.subTest(command=args):
-                self.assertIn("http.followRedirects=false", args)
-                self.assertEqual(args[args.index("http.followRedirects=false") - 1], "-c")
+                for setting in ("http.followRedirects=false",
+                                "http.https://gitlab.example/group/app.followRedirects=false"):
+                    self.assertIn(setting, args)
+                    self.assertEqual(args[args.index(setting) - 1], "-c")
+                self.assertFalse(any("secret" in arg for arg in args))
+
+    def test_the_redirect_options_outrank_a_setting_scoped_to_the_project_url(self):
+        subprocess.check_call(["git", "init", "-q", str(self.root)])
+        url = "https://gitlab.example/group/app"
+        subprocess.check_call(["git", "-C", str(self.root), "config", f"http.{url}.followRedirects", "true"])
+        options = guidance_target.redirect_options(guidance_target.project_address(url + ".git"))
+        effective = subprocess.check_output(["git", "-C", str(self.root), *options, "config", "--get-urlmatch",
+                                             "http.followRedirects", url], text=True).strip()
+        self.assertEqual(effective, "false")
 
 if __name__ == "__main__":
     unittest.main()

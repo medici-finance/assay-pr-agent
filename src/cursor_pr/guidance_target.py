@@ -163,18 +163,20 @@ def ci_target_tip(root, target):
         return None
     if reported := os.getenv("CI_MERGE_REQUEST_TARGET_BRANCH_SHA"):
         return reported
-    if not target or not branch_name_valid(root, target) or not origin_is_ci_project(root):
+    address = ci_project_origin(root)
+    if not target or not branch_name_valid(root, target) or address is None:
         return None
     ref = "refs/heads/" + target
     quiet = {"GIT_TERMINAL_PROMPT": "0"}
     # A redirect could hand the request to another repository behind the matching project URL.
-    listed = git_output(root, *NO_REDIRECTS, "ls-remote", "--", "origin", ref, env=quiet)
+    no_redirects = redirect_options(address)
+    listed = git_output(root, *no_redirects, "ls-remote", "--", "origin", ref, env=quiet)
     for line in (listed or "").splitlines():
         commit, _, name = line.partition("\t")
         if name == ref and valid_sha(commit):
             # A shallow checkout cannot list the whole first-parent history anyway, so nothing is fetched.
             if not has_commit(root, commit) and not shallow(root):
-                git_output(root, *NO_REDIRECTS, "-c", "maintenance.auto=false", "-c", "gc.auto=0", "fetch", "-q",
+                git_output(root, *no_redirects, "-c", "maintenance.auto=false", "-c", "gc.auto=0", "fetch", "-q",
                            "--no-tags",
                            "--no-write-fetch-head", "--recurse-submodules=no", "--refmap=", "origin", ref, env=quiet)
             # Once the remote has answered, its tip is the only authority: an older local ref could
@@ -205,22 +207,27 @@ def project_address(url):
     return parts.scheme, host, port, parts.path.rstrip("/").removesuffix(".git")
 
 
-def origin_is_ci_project(root):
-    """Whether the checkout's `origin` fetches from the project this pipeline runs in.
+def ci_project_origin(root):
+    """The address of the checkout's `origin` when it is the project this pipeline runs in, or None.
 
     A mirror or another project behind `origin` could otherwise supply a branch tip of its own.
     """
     # The URL Git will contact: the first one configured, after any insteadOf rewrite.
     url = git_output(root, "remote", "get-url", "origin")
-    if not url:
-        return False
-    origin = project_address(url)
+    origin = project_address(url) if url else None
     expected = {project_address(os.getenv(name, "")) for name in ("CI_PROJECT_URL", "CI_REPOSITORY_URL")}
-    expected.discard(None)
-    return origin is not None and origin in expected
+    return origin if origin is not None and origin in expected else None
 
 
-NO_REDIRECTS = ("-c", "http.followRedirects=false")
+def redirect_options(address):
+    """Git options that stop HTTP redirects, generically and for this URL.
+
+    A setting scoped to the project's URL in the runner's Git config would outrank the generic key, so
+    the same key is also given for the URL itself, without credentials.
+    """
+    scheme, host, port, path = address
+    scoped = f"{scheme}://{host}{f':{port}' if port else ''}{path}"
+    return ("-c", "http.followRedirects=false", "-c", f"http.{scoped}.followRedirects=false")
 
 
 def has_commit(root, commit):
