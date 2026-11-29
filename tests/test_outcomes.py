@@ -304,6 +304,19 @@ class OutcomeTests(unittest.TestCase):
         self.assertNotIn("outcomes", posted)
         self.assertFalse((self.tmp / outcomes.NAME).exists())
 
+    def test_a_malformed_prepared_plan_does_not_block_posting(self):
+        head = "a" * 40
+        report = {"provider": "cursor", "source": CHANGE_URL, "state": "reviewed", "head": head,
+                  "cursor_invocations": 1, "cursor_usage": None,
+                  "_outcome_plan": dict(project="https://github.com/org/repo/pull", number=7, head=head, rows=None)}
+        args = cli.parser().parse_args(["--change", "org/repo#7", "--post"])
+        with patch.object(cli, "execute", return_value=(report, 0)), \
+             patch.object(cli.receipt, "build", return_value={}), patch.object(cli, "publish") as publish:
+            posted, code = cli.run_request(args)
+        publish.assert_called_once()
+        self.assertEqual((posted["publication"], code), ("posted-or-already-present", 0))
+        self.assertNotIn("outcomes", posted)
+
     def test_outcome_counts_do_not_change_the_publication_identity(self):
         head = "b" * 40
         report = {"provider": "cursor", "state": "reviewed", "findings": [], "checks": [], "omitted": [],

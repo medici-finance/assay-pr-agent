@@ -80,8 +80,10 @@ def ledger(state, *, persist):
     if database.is_symlink() or (database.exists() and not database.is_file()):
         raise OSError("The finding ledger must be a regular database file, not a symlink")
     if persist:
-        fd = os.open(database, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        fd = os.open(database, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
         try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError("The finding ledger must be a regular database file")
             os.fchmod(fd, 0o600)
         finally:
             os.close(fd)
@@ -169,10 +171,13 @@ def apply(db, plan):
     for previous, target in links:
         if target not in added:
             continue
-        predecessor = db.execute("""UPDATE findings SET status='repeated'
-            WHERE project=? AND number=? AND head=? AND path=? AND start=? AND "end"=? AND digest=? AND status='open'
-            RETURNING thread""", (project, number, *previous)).fetchone()
+        prior_key = (project, number, *previous)
+        predecessor = db.execute("""SELECT thread FROM findings
+            WHERE project=? AND number=? AND head=? AND path=? AND start=? AND "end"=? AND digest=? AND status='open'""",
+            prior_key).fetchone()
         if predecessor is not None:
+            db.execute("""UPDATE findings SET status='repeated'
+                WHERE project=? AND number=? AND head=? AND path=? AND start=? AND "end"=? AND digest=?""", prior_key)
             db.execute("""UPDATE findings SET thread=?
                 WHERE project=? AND number=? AND head=? AND path=? AND start=? AND "end"=? AND digest=?""",
                 (predecessor[0], project, number, head, *target))
