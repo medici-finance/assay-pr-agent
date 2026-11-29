@@ -358,7 +358,6 @@ class ReviewRulesTests(unittest.TestCase):
                                f"file://{self.root}", str(primary)])
         return primary
 
-    @unittest.skipUnless(review_rules.lazy_fetch_option_supported(), "Git lacks --no-lazy-fetch")
     def test_without_the_local_only_option_a_full_checkout_is_read_before_a_partial_clone(self):
         self.write("src/.assay-review.md", "from the trusted target")
         base = self.commit()

@@ -236,7 +236,7 @@ class ForgeStatusRequestTests(unittest.TestCase):
         self.assertEqual(self.requests, [])
 
     def test_refusal_is_recorded_and_logged_without_changing_the_exit_code(self):
-        for model in (None, engine.CursorFailure("Cursor CLI is not installed", 0)):
+        for model in (None, engine.ModelFailure("Cursor CLI is not installed", 0)):
             with self.subTest(model_failed=bool(model)):
                 self.status = 403
                 with self.assertLogs("cursor_pr.forge_status", level="WARNING") as logs:

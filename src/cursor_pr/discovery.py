@@ -1,20 +1,27 @@
 """Discover review requests in the current open forge conversations."""
+import asyncio
 from datetime import datetime
 from itertools import batched
 import logging
 import os
 import sqlite3
+import subprocess
 import time
 from urllib.parse import quote
 
 import httpx
 
+from . import requester_access
 from .gitlab_tls import client_options
 from .providers import ATTRIBUTION
 from .shepherd_settings import SettingsUnavailable, locked_settings
 from .source import ReviewError, reviewer_token, run_forge
 
 log = logging.getLogger(__name__)
+# Forge reads for writer requests per cycle, for intake and queued requests together.
+READS_PER_CYCLE = 16
+# Each forge call has its own time limit, so no lookup can use up the time of the next one.
+NOTE_SECONDS = 15
 # A request is a comment holding exactly one of these commands. The value is the review tier, or
 # "visual" for the comment that explains the change instead of looking for defects in it.
 # "help" is the comment that lists these commands, which no model takes part in.
@@ -96,8 +103,9 @@ def signature(notes):
 
 def is_request(project, number, note, since, commands=COMMANDS):
     author, comment = note.get("authorId"), note.get("databaseId")
-    if (type(author) is not int or author not in project.requesters
-            or type(comment) is not int or comment < 1 or not isinstance(note.get("body"), str)
+    live_policy = commands is COMMANDS and project.requester_policy == requester_access.FORGE_WRITE
+    if (type(author) is not int or not 0 < author < 2**63 or (not live_policy and author not in project.requesters)
+            or type(comment) is not int or not 0 < comment < 2**63 or not isinstance(note.get("body"), str)
             or note["body"].strip() not in commands or not note.get("createdAt")
             or note["createdAt"] != note.get("updatedAt")):
         return False
@@ -114,11 +122,11 @@ def is_request(project, number, note, since, commands=COMMANDS):
     return note.get("authorType") in (None, "", "User")
 
 
-def gitlab_notes(project, number):
+def gitlab_notes(project, number, *, deadline=None):
     base = os.environ.get("GITLAB_API_BASE", "").rstrip("/")
     if base != project.url.removesuffix("/" + project.slug) + "/api/v4":
         raise ReviewError("GITLAB_API_BASE must match the project's HTTPS instance /api/v4")
-    token = reviewer_token("gitlab", project.slug, project.checkout)
+    token = reviewer_token("gitlab", project.slug, project.checkout, deadline=deadline)
     return f"{base}/projects/{quote(project.slug, safe='')}/merge_requests/{number}/notes", token
 
 
@@ -152,20 +160,29 @@ def context_comments(project, number):
             and author["id"] in project.requesters and not author.get("bot")]
 
 
-def verified_gitlab_note(project, number, note):
+def verified_gitlab_note(project, number, note, *, seconds=None):
     """GitLab's own copy of a listed command note, or None unless it is a public, unedited note by the same human."""
     # The list adapter omits note visibility and rounds GitLab timestamps to
     # seconds. Check both on this single candidate before a public response.
-    notes_url, token = gitlab_notes(project, number)
+    # A bounded read also bounds its token wait, as a role check does.
+    notes_url, token = gitlab_notes(
+        project, number, deadline=None if seconds is None else time.monotonic() + requester_access.TOKEN_SECONDS)
     url = f"{notes_url}/{note['databaseId']}"
-    response = httpx.get(url, headers={"PRIVATE-TOKEN": token}, follow_redirects=False, timeout=15, **client_options())
-    if response.status_code == 404:
+    if seconds is None:
+        response = httpx.get(url, headers={"PRIVATE-TOKEN": token}, follow_redirects=False, timeout=15, **client_options())
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        latest = response.json()
+    else:
+        # The time limit starts after the token is in hand, so a credential wait cannot use it up.
+        latest = asyncio.run(requester_access.gitlab_note(url, token, time.monotonic() + seconds))
+    if not isinstance(latest, dict):
         return None
-    response.raise_for_status()
-    latest = response.json()
-    if (visible_gitlab_note(latest, number) and latest.get("id") == note["databaseId"]
-            and latest.get("author", {}).get("id") == note["authorId"]
-            and not latest["author"].get("bot") and latest.get("body", "").strip() == note["body"].strip()
+    author, body = latest.get("author"), latest.get("body")
+    if (visible_gitlab_note(latest, number) and type(latest.get("id")) is int and latest["id"] == note["databaseId"]
+            and isinstance(author, dict) and type(author.get("id")) is int and author["id"] == note["authorId"]
+            and not author.get("bot") and isinstance(body, str) and body.strip() == note["body"].strip()
             and bool(latest.get("created_at")) and latest["created_at"] == latest.get("updated_at")):
         return latest
     return None
@@ -244,7 +261,117 @@ def refresh_shepherd_commands(queue, project, number):
     return shepherd_commands(queue, project, number, notes, queue.activated(project.key), True)[1]
 
 
-def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, review_numbers=(), seen=None):
+def record_review(project, jobs, number, note, acknowledge, *, bounded=False):
+    """Queue a confirmed review, return None for a retry or False for a refused note."""
+    comment = note["databaseId"]
+    if project.provider == "gitlab":
+        try:
+            if not bounded:
+                public = public_gitlab_request(project, number, note)
+            else:
+                public = verified_gitlab_note(project, number, note, seconds=NOTE_SECONDS) is not None
+        except (OSError, ValueError, ReviewError, httpx.HTTPError, RecursionError, subprocess.SubprocessError, KeyError,
+                TypeError, AttributeError):
+            # A slow or malformed token mint is as unknown as a failed note read.
+            log.exception("Could not verify GitLab note %s!%d/%d", project.slug, number, comment)
+            return None
+        if not public:
+            jobs.enqueue(project.key, number, comment, "ignored")
+            return False
+    tier = COMMANDS[note["body"].strip()]
+    if tier == "default":
+        tier = project.default_tier
+    # Marked by the cycle once the reading is done, within a time budget: see Acknowledgement.mark.
+    # The author is kept under either policy, so a later switch to forge write access can check it.
+    jobs.enqueue(project.key, number, comment, tier=tier, acknowledge=acknowledge, author=note["authorId"])
+    return True
+
+
+def writer_reads(jobs, intake, acknowledge, queued=(), dispatch=None):
+    """Check current writer access for new and queued writer requests, in one fair queue with one cap.
+
+    intake holds (project, candidates, listed, still_open) per project read this cycle; queued holds
+    (project, job, author) for rows already queued. Work is grouped by (project, change, author), the
+    identity a permission read decides. Items are served by when each was last attempted, a new item
+    counting from when it was first seen, and every item that gets a read moves to the back. At most
+    READS_PER_CYCLE forge reads run: role checks, author recoveries and GitLab note reads. The rest wait
+    for the next cycle. dispatch(project, job, allowed) settles or starts a queued request."""
+    order = jobs.read_order
+    present, notes = {}, {}  # Dicts, so arrival turns follow the listing order.
+    for project, candidates, _, _ in intake:
+        for (number, author, comment), note in candidates.items():
+            present.setdefault((project.key, number, author), (project, {}))[1][comment] = note
+            if project.provider == "gitlab":
+                # Each GitLab note read is its own item within its author's group, so notes whose
+                # verification keeps failing cannot hold back a later one.
+                notes[project.key, number, author, comment] = None
+    for project, job, author in queued:
+        # A row queued before authors were stored is its own item until its author is read again.
+        present.setdefault((project.key, job[1], author if author is not None else ("comment", job[2])),
+                           (project, {}))
+    read = {project.key: (listed, still_open) for project, _, listed, still_open in intake}
+    for key in list(order):
+        if key not in present and key not in notes and key[0] in read:
+            listed, still_open = read[key[0]]
+            if key[1] in listed or (still_open is not None and key[1] not in still_open):
+                del order[key]  # Its change was read and nothing is left of it, or the change is closed.
+    for key in (*present, *notes):
+        order.setdefault(key, jobs.next_read_turn())
+    reads = 0
+    for key in sorted(present, key=order.__getitem__):
+        if reads >= READS_PER_CYCLE:
+            break
+        project, comments = present[key]
+        _, number, author = key
+        if project.provider == "gitlab" and comments and reads + 2 > READS_PER_CYCLE:
+            # A role read without room for one of its notes would be spent for nothing. The group keeps
+            # its place, so it comes first next cycle; work needing one read may still use the last one.
+            continue
+        order[key] = jobs.next_read_turn()
+        reads += 1
+        try:
+            if type(author) is not int:
+                job = project.key, number, author[1]
+                recovered = requester_access.comment_author(project, number, author[1])
+                if recovered is False and dispatch is not None:
+                    dispatch(project, job, False)
+                elif type(recovered) is int:
+                    jobs.set_requester(job, recovered)  # Checked as its author's item from the next cycle.
+                if recovered is not None:
+                    del order[key]
+                continue
+            decision = requester_access.allowed(project, number, author)
+            settled = decision is not None
+            gitlab = project.provider == "gitlab"
+            # Within the group, notes are served by when each was last read, new ones from their arrival.
+            ordered = sorted(comments, key=lambda comment: order[key + (comment,)]) if gitlab else list(comments)
+            for comment in ordered:
+                note_key = key + (comment,)
+                if decision is False:
+                    jobs.enqueue(project.key, number, comment, "ignored")
+                    order.pop(note_key, None)
+                elif decision is True:
+                    if gitlab:
+                        if reads >= READS_PER_CYCLE:
+                            settled = False
+                            continue
+                        reads += 1
+                        order[note_key] = jobs.next_read_turn()
+                    if record_review(project, jobs, number, comments[comment], acknowledge, bounded=True) is None:
+                        settled = False
+                    else:
+                        order.pop(note_key, None)
+            if decision is not None and dispatch is not None:
+                for job in jobs.queued_for(project.key, number, author):
+                    dispatch(project, job, decision)
+            if settled:
+                del order[key]
+        except Exception:
+            log.exception("Writer authorization failed for %s #%d; will retry next cycle", project.key, number)
+
+
+def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, review_numbers=(), seen=None,
+                 writer_intake=None):
     """Read new requests; return how many open changes were read and how many were left for a later cycle.
 
     idle is (poll interval, cap). A change whose complete read found nothing new waits twice as long
@@ -252,8 +379,12 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
 
     review_numbers are changes with a queued private review. Each one whose commands this read
     verified is added to seen; only those may have their private review dispatched this cycle.
+
+    With writer_intake, a list, the forge permission checks of new writer requests are added to it for
+    the caller to run with the queued writer requests after the reviews already queued, instead of here.
     """
     numbers, listing_complete = open_changes(project)
+    opened = numbers
     waiting = (jobs.waiting(project.key, numbers, time.time(), idle[1], listing_complete)
                if idle is not None else set())
     review_numbers = set(review_numbers)
@@ -274,6 +405,7 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
             handoff_failed = True
     due = [number for number in numbers if number not in waiting]
     read = 0
+    candidates, listed = {}, set()
     for numbers in batched(due, 16):
         try:
             threads, complete = comment_threads(project, numbers)
@@ -281,6 +413,7 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
             log.exception("Comment read failed for %s changes %s", project.key, numbers)
             continue
         read += len(threads)
+        listed.update(threads)
         active = set()
         for number, notes in threads.items():
             if shepherd is not None:
@@ -303,22 +436,11 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
                 comment = note["databaseId"]
                 if jobs.recorded(project.key, number, comment):
                     continue
-                if project.provider == "gitlab":
-                    try:
-                        public = public_gitlab_request(project, number, note)
-                    except (OSError, ValueError, ReviewError, httpx.HTTPError):
-                        log.exception("Could not verify GitLab note %s!%d/%d", project.slug, number, comment)
-                        active.add(number)  # Look again next cycle, as before there was a schedule.
-                        continue
-                    if not public:
-                        jobs.enqueue(project.key, number, comment, "ignored")
-                        continue
-                tier = COMMANDS[note["body"].strip()]
-                if tier == "default":
-                    tier = project.default_tier
-                # Marked by the cycle once the reading is done, within a time budget: see Acknowledgement.mark.
-                jobs.enqueue(project.key, number, comment, tier=tier, acknowledge=ack is not None)
-                active.add(number)
+                if project.requester_policy == requester_access.FORGE_WRITE:
+                    candidates[number, note["authorId"], comment] = note
+                    active.add(number)  # Keep deferred writer checks on the next poll after this read.
+                elif record_review(project, jobs, number, note, ack is not None) is not False:
+                    active.add(number)
         # An incomplete read says nothing about the changes it asked for, so it never advances the schedule.
         # A request it did return is the exception: it is recorded now and will not count as new again,
         # so its change goes back to the poll interval here or never.
@@ -326,6 +448,12 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
             jobs.observed(project.key, [(number, *signature(notes), number in active)
                                         for number, notes in threads.items() if complete or number in active],
                           time.time(), *idle)
+    if project.requester_policy == requester_access.FORGE_WRITE:
+        intake = project, candidates, listed, set(opened) if listing_complete else None
+        if writer_intake is None:
+            writer_reads(jobs, [intake], ack is not None)
+        else:
+            writer_intake.append(intake)
     if handoff_failed:
         # Public requests from this read have been recorded. A discovered stop may still
         # be uncommitted, so the caller must defer this project's private inference until the next read.
