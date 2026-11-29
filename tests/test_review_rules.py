@@ -50,6 +50,15 @@ class ReviewRulesTests(unittest.TestCase):
         self.assertEqual(report["base"], base)
         self.assertEqual(report["unsearched"], 0)
 
+    def test_changed_directories_without_target_rules_do_not_crowd_out_a_nested_rule(self):
+        self.write("z/enforced/.assay-review.md", "source rules")
+        base = self.commit()
+        paths = {f"noise/{number:03d}/a.py" for number in range(100)}
+        paths.add("z/enforced/a.py")
+        rules, report = review_rules.load(self.root, self.root, base, paths)
+        self.assertEqual(report["unsearched"], 0)
+        self.assertEqual([rule.path for rule in rules], ["z/enforced/.assay-review.md"])
+
     def test_missing_base_never_reads_checkout_or_resolves_a_branch(self):
         self.write(".assay-review.md", "untrusted")
         self.commit()

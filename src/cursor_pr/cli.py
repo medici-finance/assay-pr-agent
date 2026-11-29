@@ -452,6 +452,8 @@ def evidence(report):
             if names or details["omitted"]:
                 body.append(f"Repository guidance, {name}: {names or 'none applied'}. "
                             f"{len(details['omitted'])} omitted for token budget.")
+        if rule_report["tree_capped"]:
+            body.append("Repository guidance discovery reached its target-tree scan limit.")
         if rule_report["omitted"] or rule_report["unsearched"]:
             body.append(f"Repository guidance files skipped: {len(rule_report['omitted'])}. "
                         f"Candidate paths left unchecked: {rule_report['unsearched']}.")
@@ -635,6 +637,8 @@ def publish(address, head, report, *, project=None, state=None):
             if names or details["omitted"]:
                 body.append(f"Repository guidance, {name}: {names or 'none applied'}. "
                             f"{len(details['omitted'])} omitted for token budget.")
+        if rule_report["tree_capped"]:
+            body.append("Repository guidance discovery reached its target-tree scan limit.")
         if rule_report["omitted"] or rule_report["unsearched"]:
             body.append(f"Repository guidance files skipped: {len(rule_report['omitted'])}. "
                         f"Candidate paths left unchecked: {rule_report['unsearched']}.")
@@ -892,7 +896,7 @@ def execute_review(args, verification_resources):
             number = args.change.rsplit("#", 1)[1]
             if args.expected_change_url != project.change_url(number):
                 raise ReviewError("Managed checkout and reviewed project differ")
-            resources = getattr(args, "sarif_resources", verification_resources if args.tier != "regular" else stack)
+            resources = getattr(args, "sarif_resources", stack if args.visual else verification_resources)
             checkout = resources.enter_context(scan_checkout(root, project, number, change.head))
             if hasattr(args, "sarif_resources"):
                 args.sarif_checkout = checkout
@@ -924,8 +928,6 @@ def execute_review(args, verification_resources):
                     subprocess.TimeoutExpired, httpx.HTTPError):
                 notes = None
         raw = context.gather(args.tier, root, checkout, change, files, drifted, notes)
-        if not args.visual:
-            guidance, rule_report = review_rules.load(root, checkout, change.base, selected)
     go = None
     if args.go_report:
         go = go_report(args.go_report, change.head)
@@ -1039,9 +1041,10 @@ def execute_review(args, verification_resources):
     counts = receipt.count_files(all_files, selected, reviewable, validated=rendered)
     planned_paths = {path for _, _, locations, _ in plans for path, lines in locations.items() if lines}
     degraded = sorted(reviewable - planned_paths) if plans else []
+    guidance, rule_report = review_rules.load(root, checkout, change.base, planned_paths)
     if guidance:
         planned = sum(row["estimated_input_tokens"] for row, *_ in plans)
-        reserve = base // 2 if tier == "max" else 0
+        reserve = {"regular": 0, "mid": base // 4, "max": base // 2}[tier]
         for index, (row, original, locations, blocks) in enumerate(plans):
             old_size = row["estimated_input_tokens"]
             cap_for_pass = deep_limit if row["name"] == "deep" else limit

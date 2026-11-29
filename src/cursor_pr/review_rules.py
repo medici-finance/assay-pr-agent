@@ -1,14 +1,16 @@
 """Review guidance read only from the immutable target commit."""
+from bisect import bisect_left
 from dataclasses import dataclass
 import json
 import subprocess
 import time
 
 from .engine import tokens
-from .source import ReviewError, blob_entry, blob_prefix, coverage_git, valid_sha
+from .source import ReviewError, blob_prefix, command_prefix, coverage_git, valid_sha
 
 RULE_FILE = ".assay-review.md"
-MAX_LOOKUPS = 64
+MAX_RULE_FILES = 64
+MAX_TREE_BYTES = 2 * 1024 * 1024
 MAX_FILE_BYTES = 2_048
 MAX_TOTAL_BYTES = 8_192
 READ_SECONDS = 5
@@ -25,21 +27,42 @@ class Rule:
             path.startswith(directory + "/") for path in reviewed_paths))
 
 
-def candidates(paths):
-    directories = {""}
-    for path in paths:
-        parts = path.split("/")
-        if any(part in ("", ".", "..") for part in parts) or "\x00" in path:
+def candidate_entries(repo, base, paths, deadline):
+    """Index actual rule files from the trusted tree, independent of added path names."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return None, False
+    tree = command_prefix(["git", "--no-replace-objects", "-C", str(repo), "ls-tree", "-rz", "--full-tree", base],
+                          MAX_TREE_BYTES + 1, timeout=remaining)
+    if tree is None:
+        return None, False
+    clipped = len(tree) > MAX_TREE_BYTES
+    paths = sorted(paths)
+    entries = []
+    for entry in tree[:MAX_TREE_BYTES].split(b"\0")[:-1]:
+        metadata, _, path = entry.partition(b"\t")
+        if not (path == RULE_FILE.encode() or path.endswith(b"/" + RULE_FILE.encode())):
             continue
-        for end in range(1, len(parts)):
-            directories.add("/".join(parts[:end]) + "/")
-    return [directory + RULE_FILE for directory in sorted(directories, key=lambda name: (name.count("/"), name))]
+        try:
+            name = path.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        directory, slash, _ = name.rpartition("/")
+        prefix = directory + slash
+        index = bisect_left(paths, prefix)
+        if index < len(paths) and paths[index].startswith(prefix):
+            mode, _, oid = metadata.split()
+            entries.append((name, mode, oid))
+    return sorted(entries, key=lambda item: (item[0].count("/"), item[0])), clipped
 
 
 def load(root, checkout, base, paths):
     """Resolve the trusted commit before any rule lookup. There is no ref or worktree fallback."""
     report = {"base": base or None, "state": "base-unavailable", "files": [], "omitted": [],
-              "unsearched": 0, "passes": {}}
+              "unsearched": 0, "tree_capped": False, "passes": {}}
+    if not paths:
+        report["state"] = "no-review-scope"
+        return [], report
     if not valid_sha(base):
         return [], report
     deadline = time.monotonic() + READ_SECONDS
@@ -53,17 +76,16 @@ def load(root, checkout, base, paths):
         return [], report
 
     found, total = [], 0
-    paths = candidates(paths)
+    entries, report["tree_capped"] = candidate_entries(repo, base, paths, deadline)
+    if entries is None:
+        report["state"] = "tree-unavailable"
+        return [], report
     report["state"] = "available"
     searched = 0
-    for path in paths[:MAX_LOOKUPS]:
+    for path, mode, oid in entries[:MAX_RULE_FILES]:
         if time.monotonic() >= deadline:
             break
         searched += 1
-        entry = blob_entry(repo, base, path, deadline)
-        if not entry:
-            continue
-        mode, _, oid = entry.split()
         if mode not in (b"100644", b"100755"):
             report["omitted"].append({"path": path, "reason": "not a regular file"})
             continue
@@ -84,7 +106,7 @@ def load(root, checkout, base, paths):
                 found.append(Rule(path, text))
                 total += len(data)
     report["files"] = [rule.path for rule in found]
-    report["unsearched"] = len(paths) - searched
+    report["unsearched"] = len(entries) - searched
     return found, report
 
 
