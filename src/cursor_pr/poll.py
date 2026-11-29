@@ -22,6 +22,7 @@ from .shepherd_settings import SettingsUnavailable, locked_settings
 from .credentials import SETUP_INPUTS, forge_credentials
 from .discovery import poll_project, refresh_shepherd_commands
 from .manager import ConfigurationWatch
+from .source import receipt_state, replacement_receipt
 from .login import auth_mode, ensure_session, login_directory
 from . import acknowledge, buildinfo, history, setup, providers
 
@@ -30,10 +31,6 @@ log = logging.getLogger(__name__)
 # How a restart settles a review it found running.
 GIVEN_UP = "marked failed, a new /review retries it"
 UNRECORDED = "marked failed, the head it started at was not recorded, a new /review retries it"
-
-RECOVER_PUBLISHED = """UPDATE requests SET status=fallback_status, head=fallback_head,
-    prepared=NULL, fallback_head=NULL, fallback_status=NULL
-    WHERE status='started' AND fallback_status IS NOT NULL"""
 
 # The longest a review may run. Its waits on the forge, the model and the scanners have timeouts of
 # their own. This is for one that hangs anyway.
@@ -64,7 +61,7 @@ class Jobs:
         # When this process last read each change, by the steady clock. Not kept across a restart,
         # after which the saved wall-clock times are all there is.
         self.read = {}
-        settled = []
+        settled, receipts = [], []
         with closing(sqlite3.connect(self.path)) as db, db:
             # One transaction for the schema and the recovery: sqlite3 opens none for DDL by itself,
             # and a poller that stops halfway must leave nothing behind.
@@ -109,19 +106,24 @@ class Jobs:
                 # marked and, when one fails, reported like any other.
                 db.execute("""INSERT INTO acknowledgements (project, number, comment)
                     SELECT project, number, comment FROM requests WHERE status IN ('queued','started')""")
-            for *job, status, head in db.execute(RECOVER_PUBLISHED + " RETURNING project, number, comment, status, head"):
-                settled.append((job, status, f"kept its published summary at {head}"))
             # Only the process holding the instance lock opens the queue, and a review child holds
             # that lock until it exits and settles its own row before it does. So a row still started
             # belongs to a review that was cut off. It runs once more, held to the head in its row if
             # it had resolved one. A request that keeps killing the poller must not loop.
             for *job, attempts in db.execute(
                     "SELECT project, number, comment, attempts FROM requests WHERE status='started'").fetchall():
+                if recovered := self.recover_published(db, job):
+                    status, head, receipt = recovered
+                    receipts.append(receipt)
+                    settled.append((job, status, f"kept its published summary at {head}"))
+                    continue
                 settled.append((job, "failed", GIVEN_UP) if attempts >= 2 else (job, "queued", "queued again"))
                 db.execute("""UPDATE requests SET status=?, prepared=CASE WHEN ?='failed' THEN NULL ELSE prepared END
                     WHERE project=? AND number=? AND comment=?""", (settled[-1][1], settled[-1][1], *job))
             db.executemany("INSERT OR IGNORE INTO acknowledgements (project, number, comment) VALUES (?,?,?)",
                            [job for job, status, _ in settled if status == "failed"])
+        for receipt in receipts:
+            self.clear_receipt(receipt)
         for job, _, reason in settled:
             log.warning("Review of %s #%d comment %d was interrupted by a restart; %s", *job, reason)
 
@@ -254,19 +256,41 @@ class Jobs:
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("DELETE FROM acknowledgements WHERE project=? AND number=? AND comment=?", job)
 
+    def recover_published(self, db, job):
+        row = db.execute("""SELECT head, attempts, fallback_head, fallback_status FROM requests
+            WHERE project=? AND number=? AND comment=? AND status='started'""", job).fetchone()
+        if row is None:
+            return None
+        head, attempts, original, original_state = row
+        receipt = replacement_receipt(self.path.parent, job, head)
+        state = receipt_state(receipt) if attempts == 2 else None
+        if state is None:
+            head, state = original, original_state
+        if state is None:
+            return None
+        db.execute("""UPDATE requests SET status=?, head=?, prepared=NULL, fallback_head=NULL, fallback_status=NULL
+            WHERE project=? AND number=? AND comment=? AND status='started'""", (state, head, *job))
+        return state, head, receipt
+
+    @staticmethod
+    def clear_receipt(receipt):
+        try:
+            receipt.unlink(missing_ok=True)
+        except OSError as err:
+            log.warning("Could not remove the settled replacement receipt (%s)", type(err).__name__)
+
     def finish(self, job, status):
         """Settle a review the child did not settle itself, and return how the request ended."""
         recovered = None
         with closing(sqlite3.connect(self.path)) as db, db:
             # The review child settles its own row. This is for a review that did not get that far.
-            if status == "failed":
-                recovered = db.execute(RECOVER_PUBLISHED + " AND project=? AND number=? AND comment=? RETURNING status, head",
-                                       job).fetchone()
+            recovered = self.recover_published(db, job)
             db.execute("""UPDATE requests SET status=?, prepared=NULL, fallback_head=NULL, fallback_status=NULL
                 WHERE project=? AND number=? AND comment=? AND status='started'""", (status, *job))
             row = db.execute("SELECT status, attempts FROM requests WHERE project=? AND number=? AND comment=?",
                              job).fetchone()
         if recovered:
+            self.clear_receipt(recovered[2])
             log.warning("Review of %s #%d comment %d was interrupted during replacement; kept its published summary at %s",
                         *job, recovered[1])
         elif row and row[0] == "failed" and row[1] > 1:

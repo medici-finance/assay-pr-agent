@@ -34,7 +34,7 @@ from .discovery import COMMANDS, DROPPED_COMMANDS, context_comments, help_text
 from .engine import (MAX_FINDINGS, CursorFailure, fit_verification, merge_findings, pack, prompt_advisories, rank,
                      render_sections, review, token_counts, tokens, visible_advisories)
 from .source import (ReviewError, ci_refs, classify_absent, commit, forge_change, local_change, open_change, post_comment,
-                     valid_sha, withheld_identifiers)
+                     receipt_state, replacement_receipt, valid_sha, withheld_identifiers)
 from . import visual
 
 
@@ -558,7 +558,7 @@ def render_publication(format_summary, report, max_bytes):
     return text, {"dedupe_body": visible, "legacy_dedupe_body": legacy_body}
 
 
-def publish(address, head, report, *, project=None, state=None):
+def publish(address, head, report, *, project=None, state=None, recovery=None):
     _, number = address.rsplit("#", 1)
     state = state if state is not None else state_dir()
     if "help" in report:
@@ -723,6 +723,8 @@ def publish(address, head, report, *, project=None, state=None):
     text, options = render_publication(format_comment, report, FORGE_COMMENT_BYTES)
     if size_of(text) > FORGE_COMMENT_BYTES:
         raise ReviewError("Review exceeded the forge comment limit")
+    if recovery is not None:
+        options["recovery"] = recovery
     post_comment(project, int(number), head, text, state, **options)
 
 
@@ -826,10 +828,12 @@ def settle(args, status, *, head=None):
         return  # Not shown to be this review's row. The failure being reported is what stands.
     try:
         with open_queue(args) as db, db:
-            db.execute("""UPDATE requests SET status=?, head=COALESCE(?, head), prepared=NULL,
+            updated = db.execute("""UPDATE requests SET status=?, head=COALESCE(?, head), prepared=NULL,
                 fallback_head=NULL, fallback_status=NULL
                 WHERE project=? AND number=? AND comment=? AND status='started'""",
-                       (status, head, *request_row(args)))
+                                 (status, head, *request_row(args)))
+        if updated.rowcount == 1 and (attempt_receipt := getattr(args, "replacement_receipt", None)):
+            attempt_receipt.unlink(missing_ok=True)
     except (sqlite3.Error, ValueError, OSError) as err:
         print(f"cursor-review: could not record how the review ended: {err}", file=sys.stderr)
 
@@ -1381,13 +1385,20 @@ def review_and_publish(args, *, replacement=False):
         # The answer to /help reviews nothing, so it has no cost or coverage to account for.
         report["receipt"] = receipt.build(report)
     if args.post:
+        options = {}
+        if replacement and args.request:
+            args.replacement_receipt = replacement_receipt(args.queue.parent, request_row(args), report["head"])
+            options["recovery"] = (args.replacement_receipt, report["state"])
         try:
             publish(args.change, report["head"], report, project=getattr(args, "forge_project", None),
-                    state=getattr(args, "forge_state", None))
+                    state=getattr(args, "forge_state", None), **options)
         except (ReviewError, OSError, ValueError, subprocess.TimeoutExpired) as err:
-            return dict(report, publication="failed", publication_error=str(err) or type(err).__name__), 2
+            if not options or receipt_state(args.replacement_receipt) != report["state"]:
+                return dict(report, publication="failed", publication_error=str(err) or type(err).__name__), 2
+            print(f"cursor-review: replacement summary posted but its deduplication receipt failed: {err}", file=sys.stderr)
         report["publication"] = "posted-or-already-present"
-        if replacement and args.request and not remember_published_summary(args, report["head"], report["state"], attempt=2):
+        if (options and receipt_state(args.replacement_receipt) != report["state"]
+                and not remember_published_summary(args, report["head"], report["state"], attempt=2)):
             # Give the child a chance to settle the confirmed result before any more forge waits.
             return dict(report, forge_status="skipped", inline_publication="skipped"), code
     # The check says how a review for defects ended, and a visual review is none: posted under the

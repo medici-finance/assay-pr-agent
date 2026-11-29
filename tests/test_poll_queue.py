@@ -15,7 +15,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from cursor_pr import cli, poll
+from cursor_pr import cli, poll, source
 from cursor_pr.config import project_from
 from cursor_pr.poll import Jobs, cycle, instance_lock, main, run_review, supervised
 from cursor_pr.source import Change, ReviewError
@@ -419,7 +419,7 @@ class QueueRestartTests(unittest.TestCase):
                     if restart:
                         jobs = Jobs(self.state)
                     else:
-                        self.assertEqual(jobs.finish(job, "failed"), "reviewed")
+                        self.assertEqual(jobs.finish(job, "reviewed"), "reviewed")
                 self.assertIn("kept its published summary", logged.output[0])
                 self.assertEqual(self.sql("""SELECT status, attempts, head, prepared, fallback_head, fallback_status
                     FROM requests WHERE comment=?""", comment), [("reviewed", 2, original, None, None, None)])
@@ -428,8 +428,10 @@ class QueueRestartTests(unittest.TestCase):
     def test_interruption_after_replacement_publication_recovers_the_new_head(self):
         original, replacement = "a" * 40, "b" * 40
         jobs = Jobs(self.state)
-        for comment, original_posted in ((81, True), (82, False)):
-            with self.subTest(original_posted=original_posted):
+        write_receipt = source.durable_private_file
+        cases = ((81, True, "receipt"), (82, False, "inline"), (83, True, "inline"))
+        for comment, original_posted, interrupted_at in cases:
+            with self.subTest(original_posted=original_posted, interrupted_at=interrupted_at):
                 job = (self.gh.key, 3, comment)
                 jobs.enqueue(*job)
                 self.assertEqual(jobs.next(), job)
@@ -446,6 +448,13 @@ class QueueRestartTests(unittest.TestCase):
                 def publish(address, head, report, **options):
                     if head == original and not original_posted:
                         raise ReviewError("head moved before the first summary")
+                    source.post_comment(self.gh, 3, head, f"Summary at {head}", self.state,
+                                        recovery=options.get("recovery"))
+
+                def confirm(path, value):
+                    write_receipt(path, value)
+                    if interrupted_at == "receipt":
+                        raise cli.Stopped("interrupted before the publication call returned")
 
                 def inline_outcome(review_args, report):
                     if report["head"] == replacement:
@@ -454,6 +463,8 @@ class QueueRestartTests(unittest.TestCase):
 
                 with patch.object(cli, "execute", side_effect=execute), \
                      patch.object(cli, "publish", side_effect=publish) as summaries, \
+                     patch.object(source, "run_forge"), \
+                     patch.object(source, "durable_private_file", side_effect=confirm), \
                      patch.object(cli.receipt, "build", return_value={}), \
                      patch.object(cli.forge_status, "outcome", return_value="skipped"), \
                      patch.object(cli.inline, "outcome", side_effect=inline_outcome), \
@@ -470,6 +481,7 @@ class QueueRestartTests(unittest.TestCase):
                 self.assertEqual(self.sql("""SELECT status, attempts, head, prepared, fallback_head, fallback_status
                     FROM requests WHERE comment=?""", comment), [("partial", 2, replacement, None, None, None)])
                 self.assertIsNone(jobs.next())
+                self.assertFalse(source.replacement_receipt(self.state, job, replacement).exists())
 
     def test_replacement_failure_is_logged_without_losing_the_published_outcome(self):
         original, replacement = "a" * 40, "b" * 40

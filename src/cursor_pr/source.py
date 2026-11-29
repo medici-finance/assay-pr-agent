@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -14,8 +15,10 @@ import time
 
 from unidiff import PatchSet
 
-from .credentials import SECRET_INPUTS, private_file, validate_token
+from .credentials import SECRET_INPUTS, durable_private_file, private_file, validate_token
 from .providers import KEYS
+
+log = logging.getLogger(__name__)
 
 class ReviewError(Exception):
     pass
@@ -127,7 +130,19 @@ def check_publication(project, number, head, body):
     run_forge("check-publication", project, publication=publication(project, number, head, body))
 
 
-def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy_dedupe_body=None):
+def replacement_receipt(state, request, head):
+    key = hashlib.sha256(json.dumps([*request, head]).encode()).hexdigest()
+    return state / "publications" / (key + ".replacement")
+
+
+def receipt_state(path):
+    try:
+        return path.read_text(encoding="utf-8").strip() or None
+    except (OSError, ValueError):
+        return None
+
+
+def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy_dedupe_body=None, recovery=None):
     if project is None:
         raise ReviewError("Use a --change address from the configured review projects")
     directory = state / "publications"
@@ -148,6 +163,13 @@ def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy
         if not posted and legacy is not None and legacy.is_file():
             posted = legacy.read_text() in ("posted\n", keys[0] + "\n")
         run_forge("comment", project, publication=publication(project, number, head, body, posted))
+        if recovery is not None:
+            path, outcome = recovery
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                durable_private_file(path, outcome)
+            except OSError as err:
+                log.warning("Could not record the confirmed replacement summary (%s)", type(err).__name__)
         if not posted:
             private_file(primary, "posted")
         if legacy is not None and (not posted or (fitted_posted and not legacy.is_file())):
