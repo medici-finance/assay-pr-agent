@@ -16,6 +16,9 @@ from .artifacts import LIMIT, fetch_report
 from .source import ReviewError, git
 
 TOOLS = ("hadolint", "zizmor", "osv-scanner")
+ADVISORY_SUMMARY_LIMIT = 300
+# Characters of one static-check row in the posted comment.
+ROW_LIMIT = 450
 LOCKFILES = set("""conan.lock package_config.json pubspec.lock cabal.project.freeze mix.lock go.mod gradle.lockfile buildscript-gradle.lockfile
 package-lock.json pnpm-lock.yaml yarn.lock bun.lock packages.lock.json packages.config pom.xml composer.lock Pipfile.lock
 poetry.lock requirements.txt pdm.lock pylock.toml uv.lock Gemfile.lock gems.locked Cargo.lock
@@ -80,12 +83,15 @@ def native_report(tool, value):
     """Map actual source paths to findings. An absent path has no implied coverage."""
     result = defaultdict(list)
 
-    def add(path, rule, message, line=None):
+    def add(path, rule, message, line=None, *, advisory_summary=""):
         if not all(isinstance(v, str) and v.strip() for v in (path, rule, message)):
             raise ValueError("Invalid scanner finding")
         if line is not None and (type(line) is not int or line < 1):
             raise ValueError("Invalid scanner finding line")
-        result[path].append({"rule": rule, "message": message, "line": line})
+        row = {"rule": rule, "message": message, "line": line}
+        if advisory_summary:
+            row["advisory_summary"] = advisory_summary
+        result[path].append(row)
 
     if tool == "hadolint":
         for r in array(value):
@@ -109,7 +115,18 @@ def native_report(tool, value):
             for item in array(entry["packages"]):
                 package = item["package"]
                 for vuln in array(item.get("vulnerabilities", [])):
-                    add(path, vuln["id"], f"{package['name']} {package['version']}")
+                    text = ""
+                    for field in ("summary", "details"):
+                        value = vuln.get(field)
+                        if isinstance(value, str) and (text := " ".join(value.split(maxsplit=ADVISORY_SUMMARY_LIMIT))):
+                            # Checked whole, before clipping: a refused name cut at the limit would no
+                            # longer match, and its prefix would be published.
+                            if withheld(text):
+                                text = ""
+                            elif len(text) > ADVISORY_SUMMARY_LIMIT:
+                                text = text[:ADVISORY_SUMMARY_LIMIT - 1].rstrip() + "…"
+                            break
+                    add(path, vuln["id"], f"{package['name']} {package['version']}", advisory_summary=text)
     return result
 
 
@@ -227,16 +244,51 @@ def fence(value, limit=None):
     return f"{marks} {text} {marks}"
 
 
+# The personal-data shapes Assay's forge library refuses (personaldata.go): an e-mail address and a
+# telephone number in international shape. Its allow-list is not mirrored, so this errs toward leaving out.
+REFUSED_SHAPES = re.compile(r"[A-Za-z0-9._%+\[\]-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|\+[0-9](?:[ .()-]?[0-9]){5,20}")
+
+
+def withheld(text):
+    """Whether text holds what the forge helper refuses to publish.
+
+    A configured withheld identifier or private repository (refused on an internal or public project),
+    or a personal-data shape (refused everywhere). A description holding one would make the helper refuse
+    the whole comment, so the description is left out instead.
+    """
+    names = [*os.getenv("REVIEW_WITHHELD_IDENTIFIERS", "").split(","),
+             *os.getenv("REVIEW_PRIVATE_REPOSITORIES", "").split(",")]
+    lowered = text.lower()
+    return bool(REFUSED_SHAPES.search(text)) or any(name.strip() and name.strip().lower() in lowered for name in names)
+
+
+def with_description(finding, text):
+    """An advisory row with its description in the room the row cap leaves, cut visibly if it must be.
+
+    The advisory ID, package and version come first and are never shortened for the description.
+    """
+    room = ROW_LIMIT - len(finding) - len(" — ")
+    if not text or room < 2 or withheld(text):
+        return finding
+    if len(text) > room:
+        text = text[:room - 1].rstrip() + "…"
+    return f"{finding} — {text}"
+
+
 def summary(checks):
     lines = ["Static checks"]
-    findings = []
+    unavailable, advisories, findings = [], [], []
     for check in checks:
         label = f"{check['tool']} ({check['source']})"
         if check["state"] != "complete":
-            findings.append(f"{label} {check['path']} — could not check: {check['reason']}")
+            unavailable.append(f"{label} {check['path']} — could not check: {check['reason']}")
         for row in check["findings"]:
             location = check["path"] + (f":{row['line']}" if row["line"] else "")
-            findings.append(f"{label} {location} — {row['rule']} {row['message']}")
+            finding = f"{label} {location} — {row['rule']} {row['message']}"
+            if check["tool"] == "osv-scanner":
+                advisories.append(with_description(finding, row.get("advisory_summary")))
+            else:
+                findings.append(finding)
     for tool in TOOLS:
         group = [c for c in checks if c["tool"] == tool]
         if group:
@@ -244,8 +296,9 @@ def summary(checks):
             count = sum(len(c["findings"]) for c in group)
             incomplete = sum(c["state"] != "complete" for c in group)
             lines.append(f"- {tool}: {ci} CI, {len(group)-ci} local, {count} findings, {incomplete} incomplete.")
-    for finding in findings[:30]:
-        lines.append(f"- {fence(finding, 450)}")
-    if len(findings) > 30:
-        lines.append(f"{len(findings)-30} additional entries omitted.")
+    entries = unavailable + advisories + findings
+    for finding in entries[:30]:
+        lines.append(f"- {fence(finding, ROW_LIMIT)}")
+    if len(entries) > 30:
+        lines.append(f"{len(entries)-30} additional entries omitted.")
     return lines
