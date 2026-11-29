@@ -77,12 +77,16 @@ class LayaManifestTests(unittest.TestCase):
         [to] = rule["to"]
         self.assertEqual(list(to), ["ipBlock"])
         self.assertNotIn("except", to["ipBlock"])
-        # The shipped value is a placeholder that is not an address, so enabling the component
-        # without filling it in fails at apply time instead of admitting nothing in silence.
+        # Either the shipped placeholder, which is not an address (so enabling the component
+        # unfilled fails at apply time instead of admitting nothing in silence), or the one
+        # address an operator filled in: /32 for IPv4, /128 for IPv6, never a range.
         address, _, prefix = to["ipBlock"]["cidr"].partition("/")
-        self.assertEqual(prefix, "32")
-        with self.assertRaises(ValueError):
-            ipaddress.ip_address(address)
+        try:
+            parsed = ipaddress.ip_address(address)
+        except ValueError:
+            self.assertEqual(to["ipBlock"]["cidr"], "SET-LAYA-CLUSTERIP/32")
+        else:
+            self.assertEqual(prefix, str(parsed.max_prefixlen), "a single address, not a range")
 
     @unittest.skipUnless(shutil.which("kubectl"), "kubectl renders the component")
     def test_enabling_the_component_as_documented_renders_both_rules(self):

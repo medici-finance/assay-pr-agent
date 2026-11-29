@@ -147,8 +147,8 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
   on CNIs that apply egress policy after Service DNAT (Cilium, Calico). A CNI
   that applies it before DNAT sees the Service's ClusterIP instead. For that
   case enable the optional component `k8s/laya/components/pre-dnat-egress`. It
-  adds `pr-agent-to-laya-clusterip`, which admits that one address as a `/32`
-  on 8080. The cluster assigns the address when the Service is created, so a
+  adds `pr-agent-to-laya-clusterip`, which admits that one address (a `/32`
+  for IPv4, a `/128` for IPv6) on 8080. The cluster assigns the address when the Service is created, so a
   first install takes two passes:
 
   ```sh
