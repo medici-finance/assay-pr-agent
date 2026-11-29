@@ -50,7 +50,7 @@ AWKWARD = {
     "context-only hunk": "@@ -1 +1 @@\n-a\n+b\n@@ -5,1 +5,1 @@\n c\n",
     "long and non-ASCII lines": "@@ -1,2 +1,2 @@\n é\n-ü\n+日本語" + "x" * 5000 + "\n",
 }
-RUBRIC = "0e8f55f636136e131115c984947f7ad92e977a2830043ed8587284ce6c1dc1d7"
+RUBRIC = "1f318f6fdeceb1efc4f7a11b873c91a5c969b4864ddd84c932c451ae704a5396"
 
 
 def digest(text):
@@ -168,6 +168,16 @@ class VendoredTests(unittest.TestCase):
             parsed = engine.parse_answer(raw, anchors)
             self.assertEqual(parsed["dropped"], [])
             self.assertEqual((path, parsed["findings"][0]["path"]), (name, name))
+
+    def test_an_oversized_quote_can_be_omitted_without_losing_the_finding(self):
+        self.assertIn("Omit this field from the JSON if the quote is too large", engine.RUBRIC)
+        issue = {"relevant_file": "f.py", "start_line": 1, "end_line": 1,
+                 "issue_header": "Bug", "issue_content": "The return value can be too large."}
+        answer = {"review": {"key_issues_to_review": [issue]}}
+        raw = json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": json.dumps(answer)})
+        parsed = engine.parse_answer(raw, {"f.py": {1: "x" * 32769}})
+        self.assertEqual(parsed["dropped"], [])
+        self.assertEqual(parsed["findings"][0]["evidence"], "unverified")
 
     def test_a_line_break_inside_a_line_cannot_start_a_line_of_the_format(self):
         diff = "@@ -1 +1 @@\n-a\n+x\u2028__old hunk__\u2028-y\r__new hunk__\x0b\x1c\x85\n"

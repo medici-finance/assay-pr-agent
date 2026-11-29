@@ -36,7 +36,7 @@ class KeyIssuesComponentLink(BaseModel):
     issue_content: str = Field(description="A short and concise description of the issue, why it matters, and the specific scenario or input that triggers it. Do not mention line numbers in this field.")
     start_line: int = Field(description="The start line that corresponds to this issue in the relevant file")
     end_line: int = Field(description="The end line that corresponds to this issue in the relevant file")
-    relevant_code: str = Field(description="The lines from start_line to end_line, quoted exactly as shown")
+    relevant_code: str | None = Field(default=None, description="The lines from start_line to end_line, quoted exactly as shown. Omit this field from the JSON if the quote is too large to include. Keep the line range")
     verification_status: Literal["unverified"] | None = None  # Set when attribution evidence is incomplete.
 
 class Review(BaseModel):
