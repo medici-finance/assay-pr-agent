@@ -240,16 +240,22 @@ def fence(value, limit=None):
     return f"{marks} {text} {marks}"
 
 
-def withheld(text):
-    """Whether text names what the forge helper refuses to publish on an internal or public project.
+# The personal-data shapes Assay's forge library refuses (personaldata.go): an e-mail address and a
+# telephone number in international shape. Its allow-list is not mirrored, so this errs toward leaving out.
+REFUSED_SHAPES = re.compile(r"[A-Za-z0-9._%+\[\]-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|\+[0-9](?:[ .()-]?[0-9]){5,20}")
 
-    The same settings the helper is given: a description that names one would make it refuse the
-    whole comment, so the description is left out instead.
+
+def withheld(text):
+    """Whether text holds what the forge helper refuses to publish.
+
+    A configured withheld identifier or private repository (refused on an internal or public project),
+    or a personal-data shape (refused everywhere). A description holding one would make the helper refuse
+    the whole comment, so the description is left out instead.
     """
     names = [*os.getenv("REVIEW_WITHHELD_IDENTIFIERS", "").split(","),
              *os.getenv("REVIEW_PRIVATE_REPOSITORIES", "").split(",")]
     lowered = text.lower()
-    return any(name.strip() and name.strip().lower() in lowered for name in names)
+    return bool(REFUSED_SHAPES.search(text)) or any(name.strip() and name.strip().lower() in lowered for name in names)
 
 
 def with_description(finding, text):

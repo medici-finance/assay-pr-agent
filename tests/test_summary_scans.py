@@ -230,6 +230,11 @@ class SummaryScannerTests(unittest.TestCase):
                 with self.subTest(text=text):
                     self.assertTrue(row(text).endswith("OSV-FIXTURE-7 fixturelib 1.0.0 `"), row(text))
             self.assertIn("— Incomplete validation", row("Incomplete validation"))
+        # The forge library's personal-data shapes are left out too, whatever is configured.
+        for text in ("Reported by jane.doe@corp.example.com", "Call +1 415 555 0100 for the patch"):
+            with self.subTest(text=text):
+                self.assertTrue(row(text).endswith("OSV-FIXTURE-7 fixturelib 1.0.0 `"), row(text))
+        self.assertIn("— Fixed in 1.2.3 (CVE-2024-1234)", row("Fixed in 1.2.3 (CVE-2024-1234)"))
 
     def files_sorted(self):
         return sorted(self.files, key=lambda item:item.path)
