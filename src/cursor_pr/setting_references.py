@@ -87,12 +87,21 @@ def literal(node):
     return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
 
 
+def environ_method(node, name):
+    return (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and node.func.attr == name and os_attribute(node.func.value, "environ"))
+
+
+def call_key(node):
+    if node.args:
+        return literal(node.args[0])
+    return next((literal(keyword.value) for keyword in node.keywords if keyword.arg == "key"), None)
+
+
 def declaration(node):
-    if isinstance(node, ast.Expr):
+    if isinstance(node, ast.Expr) and environ_method(node.value, "setdefault"):
         call = node.value
-        if (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
-                and call.func.attr == "setdefault" and os_attribute(call.func.value, "environ")
-                and len(call.args) == 2 and not call.keywords):
+        if len(call.args) == 2 and not call.keywords:
             if key := literal(call.args[0]):
                 return key, call.args[1]
     return None
@@ -116,14 +125,19 @@ def declaration_blob(root, revision, path, deadline):
     return source_tree(root, entry[2].decode("ascii"), path, deadline)[0]
 
 
-def direct_read(node):
-    if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load) and os_attribute(node.value, "environ"):
+def subscript_key(node):
+    if isinstance(node, ast.Subscript) and os_attribute(node.value, "environ"):
         return literal(node.slice)
-    if isinstance(node, ast.Call) and node.args:
-        func = node.func
-        if os_attribute(func, "getenv") or (isinstance(func, ast.Attribute) and func.attr == "get"
-                                            and os_attribute(func.value, "environ")):
-            return literal(node.args[0])
+    return None
+
+
+def direct_read(node):
+    if isinstance(node, ast.AugAssign):
+        return subscript_key(node.target)
+    if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
+        return subscript_key(node)
+    if isinstance(node, ast.Call) and (os_attribute(node.func, "getenv") or environ_method(node, "get")):
+        return call_key(node)
     return None
 
 
@@ -197,9 +211,9 @@ def scan(root, head, files, *, base_root, base):
         result["checked"] += 1
         locations = {}
         for statement in body:
-            if definition := declaration(statement):
-                existing_keys.add(definition[0])
             for node in ast.walk(statement):
+                if environ_method(node, "setdefault") and (key := call_key(node)):
+                    existing_keys.add(key)
                 if key := direct_read(node):
                     locations.setdefault(key, set()).add(node.lineno)
         for group in groups:

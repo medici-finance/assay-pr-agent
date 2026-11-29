@@ -88,12 +88,26 @@ class SettingReferenceTests(unittest.TestCase):
         self.assertEqual(3, report["groups"][0]["reference_count"])
 
     def test_second_environment_default_leaves_references_ungrouped(self):
-        self.write("second.py", 'import os\nos.environ.setdefault("OLD_SETTING", "off")\n')
-        report = self.scan(self.commit("separate app still uses old setting"))
-        group, = report["groups"]
-        self.assertEqual((0, []), (group["reference_count"], group["references"]))
-        self.assertIn("another default", group["ambiguous"])
-        self.assertIn("Reads left ungrouped", "\n".join(setting_references.summary(report)))
+        for definition in ('os.environ.setdefault("OLD_SETTING", "off")\n',
+                           'value = os.environ.setdefault("OLD_SETTING", "off")\n',
+                           'if DEBUG:\n    os.environ.setdefault(key="OLD_SETTING", default="off")\n'):
+            with self.subTest(definition=definition):
+                self.write("second.py", "import os\n" + definition)
+                report = self.scan(self.commit("separate app still uses old setting"))
+                group, = report["groups"]
+                self.assertEqual((0, []), (group["reference_count"], group["references"]))
+                self.assertIn("another default", group["ambiguous"])
+                self.assertIn("Reads left ungrouped", "\n".join(setting_references.summary(report)))
+
+    def test_detects_keyword_and_augmented_reads_but_does_not_count_plain_writes(self):
+        self.write("extra.py", 'import os\n'
+                   'value = os.getenv(key="OLD_SETTING", default="off")\n'
+                   'current = os.environ.get(key="OLD_SETTING")\n'
+                   'os.environ["OLD_SETTING"] += "-mode"\n'
+                   'os.environ["OLD_SETTING"] = "on"\n')
+        report = self.scan(self.commit("keyword and read-write lookups"))
+        refs = report["groups"][0]["references"]
+        self.assertEqual([2, 3, 4], [ref["line"] for ref in refs if ref["path"] == "extra.py"])
 
     def test_discovery_limits_finish_before_parsing_hunks(self):
         limits = ("MAX_CHANGED_FILES", "MAX_PATCH_BYTES", "MAX_REQUEST_PATCH_BYTES", "SCAN_SECONDS")
