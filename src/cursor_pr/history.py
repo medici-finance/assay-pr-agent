@@ -76,7 +76,8 @@ def screened(output):
     """
     try:
         answer = json.loads(output, object_pairs_hook=_unique)
-    except ValueError:
+    except (ValueError, RecursionError):
+        # Nesting too deep for the decoder is no more readable than text that is not JSON.
         raise Unsupported("not JSON") from None
     if not isinstance(answer, dict) or answer.get("schema_version") != SCHEMA:
         raise Unsupported("another schema version")

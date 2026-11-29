@@ -139,7 +139,10 @@ class HistoryTests(unittest.TestCase):
                    # A member said twice, here could_not_screen true then false, is not resolved either way.
                    self.answer(head, entry | {"could_not_screen": True, "reason": "r"}).replace(
                        '"could_not_screen": true', '"could_not_screen": true, "could_not_screen": false'),
-                   self.answer(head, entry).replace('"schema_version"', '"schema_version": "qualgen-check-v2", "schema_version"')]
+                   self.answer(head, entry).replace('"schema_version"', '"schema_version": "qualgen-check-v2", "schema_version"'),
+                   # An extension nested deeper than the decoder can follow, which would otherwise end the review.
+                   self.answer(head, entry, extensions={"deep": {"version": 1, "data": {"x": "PRIVATE-MARKER"}}}).replace(
+                       '"x": "PRIVATE-MARKER"', '"x": ' + "[" * 100000 + "]" * 100000)]
         for output in outputs:
             with self.subTest(output=output[:60]):
                 with patch.object(history, "qualgen", return_value=output), self.assertLogs(history.log, level="WARNING") as logs:
