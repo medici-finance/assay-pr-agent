@@ -902,13 +902,13 @@ def claim_row(args, head, provider):
         return row[1]
 
 
-def remember_published_summary(args, head, state, *, attempt=1):
+def remember_published_summary(args, head, state):
     """Keep the latest confirmed summary for recovery if the replacement is interrupted."""
     try:
         with open_queue(args) as db, db:
             updated = db.execute("""UPDATE requests SET fallback_head=?, fallback_status=?
-                WHERE project=? AND number=? AND comment=? AND status='started' AND head=? AND attempts=?""",
-                                 (head, state, *request_row(args), head, attempt))
+                WHERE project=? AND number=? AND comment=? AND status='started' AND head=?""",
+                                 (head, state, *request_row(args), head))
             return updated.rowcount == 1
     except sqlite3.Error as err:
         print(f"cursor-review: could not record the published summary for replacement: {err}", file=sys.stderr)
@@ -1633,11 +1633,11 @@ def review_and_publish(args, *, replacement=False, keep_original=False):
             print(f"cursor-review: finding ledger plan failed: {type(err).__name__}", file=sys.stderr)
     # A posted diagnostic still describes the new SHA. It cannot replace a usable result
     # in either the live report or restart recovery.
-    recover_replacement = replacement and (not keep_original or has_review_result(report))
-    return finish_request(args, report, code, replacement=recover_replacement)
+    diagnostic_only = keep_original and not has_review_result(report)
+    return finish_request(args, report, code, replacement=replacement, diagnostic_only=diagnostic_only)
 
 
-def finish_request(args, report, code, *, replacement=False):
+def finish_request(args, report, code, *, replacement=False, diagnostic_only=False):
     if args.explain_dropped:
         report["explain_dropped"] = True
         if args.request:
@@ -1676,7 +1676,8 @@ def finish_request(args, report, code, *, replacement=False):
                     publication_failure_stage="queue"), 2
     if args.post:
         options = {}
-        if replacement:
+        recover_replacement = replacement and not diagnostic_only
+        if recover_replacement:
             path = replacement_receipt(args.queue.parent, request_row(args), report["head"]) if args.request else None
             args.replacement_receipt = path
             options["recovery"] = (path, report["state"])
@@ -1687,12 +1688,11 @@ def finish_request(args, report, code, *, replacement=False):
             return dict(report, publication="failed", publication_error=str(err) or type(err).__name__,
                         publication_failure_stage="forge" if isinstance(err, ForgeCommentError) else "summary"), 2
         report["publication"] = "posted-or-already-present"
-        if args.request and (replacement or replacement_allowed(args)):
+        if args.request and not diagnostic_only:
             # Record the confirmed result before optional work. A readable link alone cannot show
             # that its directory was synced, so try the queue checkpoint even with a receipt.
-            recorded = remember_published_summary(args, report["head"], report["state"],
-                                                 attempt=2 if replacement else 1)
-            if replacement and not recorded and receipt_state(args.replacement_receipt) != report["state"]:
+            recorded = remember_published_summary(args, report["head"], report["state"])
+            if not recorded and (not recover_replacement or receipt_state(args.replacement_receipt) != report["state"]):
                 return dict(report, forge_status="skipped", inline_publication="skipped"), code
         if outcome_plan is not None:
             # Read after the post, so the comment never shows the counts or the accept rate.

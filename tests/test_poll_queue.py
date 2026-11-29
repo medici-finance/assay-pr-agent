@@ -395,14 +395,37 @@ class QueueRestartTests(unittest.TestCase):
                                        "--queue", str(jobs.path), "--request", self.gh.key, "3", "81"])
         args.own_row = True
         cli.claim_head(args, head)
-        report = dict(head=head, state="reviewed", publication="posted-or-already-present", inline_publication="stale")
-        with patch.object(cli, "review_and_publish", return_value=(report, 0)), \
+        report = dict(head=head, state="reviewed", provider="cursor", cursor_invocations=0, cursor_usage=None)
+        with patch.object(cli, "execute", return_value=(report, 0)), patch.object(cli, "publish"), \
+             patch.object(cli.receipt, "build", return_value={}), patch.object(cli.forge_status, "outcome"), \
+             patch.object(cli.inline, "outcome", return_value={"inline_publication": "stale"}), \
              patch.object(cli, "open_change", side_effect=cli.Stopped("interrupted")), \
              self.assertRaises(cli.Stopped):
             cli.run_request(args)
         jobs, logged = self.restart()
         self.assertIn("kept its published summary", logged[0])
         self.assertEqual(self.sql("SELECT status, attempts, head FROM requests"), [("reviewed", 1, head)])
+        self.assertIsNone(jobs.next())
+
+    def test_a_review_replayed_on_its_saved_head_checkpoints_publication_before_status(self):
+        head = "a" * 40
+        jobs = Jobs(self.state)
+        jobs.enqueue(*self.job)
+        self.assertEqual(jobs.next(), self.job)
+        cli.claim_head(child_of(self.state, self.job), head)
+        jobs, _ = self.restart()
+        self.assertEqual(jobs.next(), self.job)
+        args = cli.parser().parse_args(["--change", f"{self.gh.slug}#3", "--post", "--expected-head", head,
+                                       "--queue", str(jobs.path), "--request", self.gh.key, "3", "81"])
+        args.own_row = True
+        report = dict(head=head, state="reviewed", provider="cursor", cursor_invocations=0, cursor_usage=None)
+        with patch.object(cli, "execute", return_value=(report, 0)), patch.object(cli, "publish"), \
+             patch.object(cli.receipt, "build", return_value={}), \
+             patch.object(cli.forge_status, "outcome", side_effect=cli.Stopped("interrupted posting status")), \
+             self.assertRaises(cli.Stopped):
+            cli.run_request(args)
+        jobs, _ = self.restart()
+        self.assertEqual(self.sql("SELECT status, attempts, head FROM requests"), [("reviewed", 2, head)])
         self.assertIsNone(jobs.next())
 
     def test_interrupted_replacement_keeps_the_original_publication(self):
