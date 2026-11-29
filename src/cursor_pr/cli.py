@@ -453,10 +453,10 @@ def evidence(report):
                 body.append(f"Repository guidance, {name}: {names or 'none applied'}. "
                             f"{len(details['omitted'])} omitted for token budget.")
         if rule_report["tree_capped"]:
-            body.append("Repository guidance discovery reached its target-tree scan limit.")
-        if rule_report["omitted"] or rule_report["unsearched"]:
+            body.append("Repository guidance discovery reached its scope limit. Remaining paths are unknown.")
+        if rule_report["omitted"] or rule_report["unread_matching_rules"]:
             body.append(f"Repository guidance files skipped: {len(rule_report['omitted'])}. "
-                        f"Candidate paths left unchecked: {rule_report['unsearched']}.")
+                        f"Matching rule files left unread: {rule_report['unread_matching_rules']}.")
     return body
 
 
@@ -638,10 +638,10 @@ def publish(address, head, report, *, project=None, state=None):
                 body.append(f"Repository guidance, {name}: {names or 'none applied'}. "
                             f"{len(details['omitted'])} omitted for token budget.")
         if rule_report["tree_capped"]:
-            body.append("Repository guidance discovery reached its target-tree scan limit.")
-        if rule_report["omitted"] or rule_report["unsearched"]:
+            body.append("Repository guidance discovery reached its scope limit. Remaining paths are unknown.")
+        if rule_report["omitted"] or rule_report["unread_matching_rules"]:
             body.append(f"Repository guidance files skipped: {len(rule_report['omitted'])}. "
-                        f"Candidate paths left unchecked: {rule_report['unsearched']}.")
+                        f"Matching rule files left unread: {rule_report['unread_matching_rules']}.")
     if not_reviewable := report.get("not_reviewable"):
         listed = ", ".join(fence(path, 200) for path in not_reviewable[:20])
         extra_files = len(not_reviewable) - 20

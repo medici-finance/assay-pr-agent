@@ -78,7 +78,7 @@ def candidate_entries(repo, base, candidates, deadline):
 def load(root, checkout, base, paths):
     """Resolve the trusted commit before any rule lookup. There is no ref or worktree fallback."""
     report = {"base": base or None, "state": "base-unavailable", "files": [], "omitted": [],
-              "unsearched": 0, "tree_capped": False, "passes": {}}
+              "unread_matching_rules": 0, "tree_capped": False, "passes": {}}
     if not paths:
         report["state"] = "no-review-scope"
         return [], report
@@ -126,7 +126,7 @@ def load(root, checkout, base, paths):
                 found.append(Rule(path, text))
                 total += len(data)
     report["files"] = [rule.path for rule in found]
-    report["unsearched"] = len(entries) - searched
+    report["unread_matching_rules"] = len(entries) - searched
     return found, report
 
 

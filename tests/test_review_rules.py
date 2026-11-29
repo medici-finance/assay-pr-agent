@@ -49,7 +49,7 @@ class ReviewRulesTests(unittest.TestCase):
             {"path": "src/sub/.assay-review.md", "reason": "byte limit"},
         ])
         self.assertEqual(report["base"], base)
-        self.assertEqual(report["unsearched"], 0)
+        self.assertEqual(report["unread_matching_rules"], 0)
 
     def test_changed_directories_without_target_rules_do_not_crowd_out_a_nested_rule(self):
         self.write("z/enforced/.assay-review.md", "source rules")
@@ -57,7 +57,7 @@ class ReviewRulesTests(unittest.TestCase):
         paths = {f"noise/{number:03d}/a.py" for number in range(100)}
         paths.add("z/enforced/a.py")
         rules, report = review_rules.load(self.root, self.root, base, paths)
-        self.assertEqual(report["unsearched"], 0)
+        self.assertEqual(report["unread_matching_rules"], 0)
         self.assertEqual([rule.path for rule in rules], ["z/enforced/.assay-review.md"])
 
     def test_unrelated_tree_and_non_regular_entries_leave_room_for_applicable_rules(self):
@@ -71,7 +71,7 @@ class ReviewRulesTests(unittest.TestCase):
         paths = {"z/app.py", *(f"a{index:03d}/app.py" for index in range(66))}
         rules, report = review_rules.load(self.root, self.root, base, paths)
         self.assertEqual([rule.path for rule in rules], ["z/.assay-review.md"])
-        self.assertGreater(report["unsearched"], 0)
+        self.assertGreater(report["unread_matching_rules"], 0)
         with patch.object(review_rules, "MAX_TREE_BYTES", 160):
             rules, report = review_rules.load(self.root, self.root, base, {"z/app.py"})
         self.assertEqual([rule.path for rule in rules], ["z/.assay-review.md"])
@@ -92,6 +92,15 @@ class ReviewRulesTests(unittest.TestCase):
         with patch.object(review_rules, "blob_prefix", side_effect=blob):
             rules, report = review_rules.load(self.root, absent, base, {"src/a.py"})
         self.assertEqual([rule.text for rule in rules], ["from the trusted target"])
+
+    def test_capped_candidate_search_discloses_unknown_scope(self):
+        self.write("src/.assay-review.md", "nested")
+        base = self.commit()
+        with patch.object(review_rules, "MAX_PATH_ARGUMENT_BYTES", len(review_rules.RULE_FILE) + 1):
+            rules, report = review_rules.load(self.root, self.root, base, {"src/app.py"})
+        self.assertEqual(rules, [])
+        self.assertTrue(report["tree_capped"])
+        self.assertEqual(report["unread_matching_rules"], 0)
 
     def test_missing_base_never_reads_checkout_or_resolves_a_branch(self):
         self.write(".assay-review.md", "untrusted")
