@@ -34,8 +34,8 @@ from . import forge_status, inline
 from .discovery import COMMANDS, DROPPED_COMMANDS, context_comments, help_text
 from .engine import (MAX_FINDINGS, ModelFailure, fit_verification, merge_findings, pack, prompt_advisories, rank,
                      render_sections, review, token_counts, tokens, visible_advisories)
-from .source import (ReviewError, ci_refs, classify_absent, commit, forge_change, local_change, open_change, post_comment,
-                     valid_sha, withheld_identifiers)
+from .source import (ForgeCommentError, ReviewError, ci_refs, classify_absent, commit, forge_change, local_change,
+                     open_change, post_comment, receipt_state, replacement_receipt, valid_sha, withheld_identifiers)
 from . import guidance_target, visual
 
 
@@ -43,6 +43,8 @@ MAX_DEGRADED_ROWS = 50
 FORGE_COMMENT_BYTES = 16 * 1024
 RECEIPT_COST_BYTES = 512
 COMPACT_FINDING_MESSAGE = 140
+REQUEST_ERRORS = (ReviewError, OSError, ValueError, TypeError, KeyError, AttributeError,
+                  UnidiffParseError, yaml.YAMLError, subprocess.TimeoutExpired)
 # Each tier's whole budget is this multiple of the configured input-token limit.
 TIERS = {"regular": 1, "mid": 2, "max": 10}
 TIMEOUTS = {"regular": 120, "mid": 240, "max": 480}
@@ -900,7 +902,7 @@ def render_publication(format_summary, report, max_bytes):
     return text, {"dedupe_body": visible, "legacy_dedupe_body": legacy_body}
 
 
-def publish(address, head, report, *, project=None, state=None):
+def publish(address, head, report, *, project=None, state=None, recovery=None):
     _, number = address.rsplit("#", 1)
     state = state if state is not None else state_dir()
     if "help" in report:
@@ -1073,6 +1075,8 @@ def publish(address, head, report, *, project=None, state=None):
     text, options = render_publication(format_comment, report, FORGE_COMMENT_BYTES)
     if size_of(text) > FORGE_COMMENT_BYTES:
         raise ReviewError("Review exceeded the forge comment limit")
+    if recovery is not None:
+        options["recovery"] = recovery
     post_comment(project, int(number), head, text, state, **options)
 
 
@@ -1134,12 +1138,14 @@ def claim_head(args, head, provider=None):
 def claim_row(args, head, provider):
     with open_queue(args) as db, db:
         db.execute("BEGIN IMMEDIATE")
-        row = db.execute("""SELECT head, prepared FROM requests WHERE project=? AND number=? AND comment=?
+        row = db.execute("""SELECT head, prepared, fallback_head, fallback_status FROM requests
+            WHERE project=? AND number=? AND comment=?
             AND status='started'""", request_row(args)).fetchone()
         if row is None:
             raise ReviewError("The queue has no running request for this review")
         if row[0] and row[0] != head:
             raise ReviewError(f"Change is at {head}, not at {row[0]}, the head of its interrupted start")
+        args.confirmed_summary = (row[2], row[3]) if row[1] is not None else None
         db.execute("UPDATE requests SET head=? WHERE project=? AND number=? AND comment=?",
                    (head, *request_row(args)))
         if provider is not None and row[1] is None:
@@ -1152,6 +1158,32 @@ def claim_row(args, head, provider):
             if name is not None and (attempt := usage.start(db, request_row(args), name)) is not None:
                 args.usage_attempt = attempt
         return row[1]
+
+
+def remember_published_summary(args, head, state):
+    """Keep the latest confirmed summary for recovery if the replacement is interrupted."""
+    try:
+        with open_queue(args) as db, db:
+            updated = db.execute("""UPDATE requests SET fallback_head=?, fallback_status=?
+                WHERE project=? AND number=? AND comment=? AND status='started' AND head=?""",
+                                 (head, state, *request_row(args), head))
+            return updated.rowcount == 1
+    except sqlite3.Error as err:
+        print(f"cursor-review: could not record the published summary for replacement: {err}", file=sys.stderr)
+        return False
+
+
+def retarget_request(args, previous, head, *, summary_posted=False):
+    """Use the request's remaining attempt to replace its head and discard its prepared report."""
+    try:
+        with open_queue(args) as db, db:
+            updated = db.execute("""UPDATE requests SET head=?, prepared=NULL, attempts=attempts+1
+                WHERE project=? AND number=? AND comment=? AND status='started' AND head=? AND attempts=1
+                AND (NOT ? OR (fallback_head=head AND fallback_status IS NOT NULL))""",
+                                 (head, *request_row(args), previous, summary_posted))
+            return updated.rowcount == 1
+    except sqlite3.Error as err:
+        raise ReviewError(f"Review queue: {err}") from err
 
 
 def confirm_queued_writer(args):
@@ -1207,16 +1239,22 @@ def save_prepared(args, report, code, publication, attempt):
             usage.record(db, request_row(args), attempt, report)
 
 
-def settle(args, status):
+def settle(args, status, *, head=None):
     # How the review ended, on the request's row and before the lock is released, so that a poller
     # that has stopped reading finds it there. The first one stands: a report that only failed to
-    # print did not fail. Never raises, because it also runs while a failure is being reported.
+    # print did not fail. If a replay or replacement fails, the poller can recover a confirmed
+    # summary before settling. Never raises, because it also runs while a failure is being reported.
     if not getattr(args, "own_row", False):
         return  # Not shown to be this review's row. The failure being reported is what stands.
     try:
         with open_queue(args) as db, db:
-            db.execute("""UPDATE requests SET status=?, prepared=NULL WHERE project=? AND number=? AND comment=?
-                AND status='started'""", (status, *request_row(args)))
+            updated = db.execute("""UPDATE requests SET status=?, head=COALESCE(?, head), prepared=NULL,
+                fallback_head=NULL, fallback_status=NULL
+                WHERE project=? AND number=? AND comment=? AND status='started'
+                AND (? != 'failed' OR fallback_status IS NULL)""",
+                                 (status, head, *request_row(args), status))
+        if updated.rowcount == 1 and (attempt_receipt := getattr(args, "replacement_receipt", None)):
+            attempt_receipt.unlink(missing_ok=True)
     except (sqlite3.Error, ValueError, OSError) as err:
         print(f"cursor-review: could not record how the review ended: {err}", file=sys.stderr)
 
@@ -1819,7 +1857,85 @@ def visual_review(args, change, files, all_files, checks, static, qualgen, drift
     return report, 2 if incomplete else 0
 
 
+def account_review_attempts(result, other):
+    """Report request-wide model use while retaining the selected head's receipt and findings."""
+    calls = result["model_invocations"] + other["model_invocations"]
+    usage = total_usage(attempt for attempt in (result, other) if attempt.get("model_usage") is not None)
+    combined = dict(result, model_invocations=calls, model_usage=usage)
+    if result["provider"] == "cursor":
+        combined.update(cursor_invocations=calls, cursor_usage=usage)
+    return combined
+
+
+def has_review_result(report):
+    return report["state"] in ("reviewed", "empty", "degraded", "partial")
+
+
+def replacement_allowed(args):
+    return inline.requested(args) and args.expected_head is None and not args.help_comment and not args.visual
+
+
 def run_request(args):
+    report, code = review_and_publish(args)
+    if not replacement_allowed(args):
+        return report, code
+    original_published = report.get("publication") == "posted-or-already-present"
+    if original_published:
+        interrupted = report.get("inline_publication") == "stale" or report.get("inline_publication_interrupted")
+    else:
+        interrupted = report.get("publication_failure_stage") == "forge"
+    if not interrupted:
+        return report, code
+
+    # A refused publication can have many causes. Retarget only when the same open change
+    # confirms a different SHA. The forge still checks the SHA of every write independently.
+    previous = report["head"]
+    keep_original = original_published and has_review_result(report)
+    try:
+        _, live = open_change(args.change, args.expected_change_url, getattr(args, "forge_project", None))
+        head = live["headSha"]
+    except REQUEST_ERRORS:
+        return report, code
+    if head == previous:
+        return report, code
+
+    original_checkout = getattr(args, "sarif_checkout", args.repo)
+    fresh = None
+    try:
+        if args.request and not retarget_request(args, previous, head, summary_posted=original_published):
+            return report, code
+        args.expected_head = head
+        args.usage_attempt = None  # The replacement has its own usage record, if admission succeeds.
+        fresh, fresh_code = review_and_publish(args, replacement=True, keep_original=keep_original)
+    except REQUEST_ERRORS as err:
+        if stopping:
+            raise
+        reason = str(err) or type(err).__name__
+    else:
+        if fresh["publication"] == "posted-or-already-present":
+            if has_review_result(fresh):
+                return dict(account_review_attempts(fresh, report), superseded_head=previous), fresh_code
+            if not keep_original:
+                return account_review_attempts(fresh, report), fresh_code
+            reason = fresh["state"]
+        elif not original_published:
+            return account_review_attempts(fresh, report), fresh_code
+        else:
+            reason = fresh["publication_error"]
+    finally:
+        args.expected_head = None
+
+    # Keep the first attempt's report, exit code and SARIF source when no replacement report can take over.
+    if args.sarif:
+        args.sarif_checkout = original_checkout
+    failure = {"head": head, "reason": reason}
+    if fresh is not None and "publication_failure_stage" in fresh:
+        failure["publication_failure_stage"] = fresh["publication_failure_stage"]
+    result = dict(report, replacement_failure=failure)
+    return (account_review_attempts(result, fresh) if fresh is not None else result), code
+
+
+def review_and_publish(args, *, replacement=False, keep_original=False):
     args.outcome_evidence = args.outcome_seen = None
     report, code = execute(args)
     # Counts come only from this run's ledger commit after the post.
@@ -1832,10 +1948,13 @@ def run_request(args):
             report["_outcome_plan"] = outcomes.publication_plan(*args.outcome_evidence, seen=args.outcome_seen)
         except Exception as err:  # Tracking is optional; no ledger failure may block publication.
             print(f"cursor-review: finding ledger plan failed: {type(err).__name__}", file=sys.stderr)
-    return finish_request(args, report, code)
+    # A posted diagnostic still describes the new SHA. It cannot replace a usable result
+    # in either the live report or restart recovery.
+    diagnostic_only = keep_original and not has_review_result(report)
+    return finish_request(args, report, code, replacement=replacement, diagnostic_only=diagnostic_only)
 
 
-def finish_request(args, report, code):
+def finish_request(args, report, code, *, replacement=False, diagnostic_only=False):
     if args.explain_dropped:
         report["explain_dropped"] = True
         if args.request:
@@ -1847,10 +1966,14 @@ def finish_request(args, report, code):
     # answer from a new worker can also have leaked its model_usage into that older report.
     if "model_invocations" not in report:
         report.update(model_invocations=report.get("cursor_invocations"), model_usage=report.get("cursor_usage"))
+    preparation_error = None
     if args.request and args.post:
         # Older workers read raw provider metrics from these names when resuming a queued post.
-        prepare_publication(args, dict(report, cursor_invocations=report["model_invocations"],
-                                       cursor_usage=report["model_usage"]), code)
+        try:
+            prepare_publication(args, dict(report, cursor_invocations=report["model_invocations"],
+                                           cursor_usage=report["model_usage"]), code)
+        except ReviewError as err:
+            preparation_error = err
     elif args.request and getattr(args, "usage_attempt", None):
         # Nothing is published, so the usage record is advisory and a queue error must not cost the result.
         try:
@@ -1864,13 +1987,31 @@ def finish_request(args, report, code):
     if "help" not in report:
         # The answer to /help reviews nothing, so it has no cost or coverage to account for.
         report["receipt"] = receipt.build(report)
+    if preparation_error is not None:
+        # The model has already run. Preserve its accounting even when preparing the post failed.
+        return dict(report, publication="failed", publication_error=str(preparation_error),
+                    publication_failure_stage="queue"), 2
     if args.post:
-        try:
-            publish(args.change, report["head"], report, project=getattr(args, "forge_project", None),
-                    state=getattr(args, "forge_state", None))
-        except (ReviewError, OSError, ValueError, subprocess.TimeoutExpired) as err:
-            return dict(report, publication="failed", publication_error=str(err) or type(err).__name__), 2
+        options = {}
+        recover_replacement = replacement and not diagnostic_only
+        if recover_replacement:
+            path = replacement_receipt(args.queue.parent, request_row(args), report["head"]) if args.request else None
+            args.replacement_receipt = path
+            options["recovery"] = (path, report["state"])
+        if getattr(args, "confirmed_summary", None) != (report["head"], report["state"]):
+            try:
+                publish(args.change, report["head"], report, project=getattr(args, "forge_project", None),
+                        state=getattr(args, "forge_state", None), **options)
+            except (ReviewError, OSError, ValueError, subprocess.TimeoutExpired) as err:
+                return dict(report, publication="failed", publication_error=str(err) or type(err).__name__,
+                            publication_failure_stage="forge" if isinstance(err, ForgeCommentError) else "summary"), 2
         report["publication"] = "posted-or-already-present"
+        if args.request and not diagnostic_only:
+            # A prepared first attempt can replay optional work without reposting its confirmed summary.
+            # For a replacement, try this checkpoint even when the receipt is readable.
+            recorded = remember_published_summary(args, report["head"], report["state"])
+            if recover_replacement and not recorded and receipt_state(args.replacement_receipt) != report["state"]:
+                return dict(report, forge_status="skipped", inline_publication="skipped"), code
         if outcome_plan is not None:
             # Read after the post, so the comment never shows the counts or the accept rate.
             accepted = {}
@@ -1965,7 +2106,7 @@ def main():
             report, status = run_request(args)
             if args.request:
                 # At once, before the cleanup or the report can fail.
-                settle(args, review_outcome(report))
+                settle(args, review_outcome(report), head=report.get("head"))
             if args.sarif:
                 # Print the report first, then export while the reviewed checkout is still available.
                 print(json.dumps(report, ensure_ascii=True, indent=2), flush=True)
@@ -1977,8 +2118,7 @@ def main():
     except WriterRecheckDeferred as err:
         print(f"cursor-review: {err}", file=sys.stderr)
         return 2
-    except (ReviewError, OSError, ValueError, TypeError, KeyError, AttributeError,
-            UnidiffParseError, yaml.YAMLError, subprocess.TimeoutExpired) as err:
+    except REQUEST_ERRORS as err:
         if stopping:
             # Something failed while leaving because the supervisor asked. That is still an interrupted
             # review, whose row stays started, not one that ran and failed.
