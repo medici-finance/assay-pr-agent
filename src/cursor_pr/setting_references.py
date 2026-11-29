@@ -42,7 +42,9 @@ def replacements(file):
             if not (row.is_removed or row.is_added) or "setdefault" not in row.value:
                 continue
             try:
-                statements = ast.parse(row.value.strip()).body
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    statements = ast.parse(row.value.strip()).body
             except (SyntaxError, ValueError, RecursionError):
                 continue
             if (len(statements) != 1 or not isinstance(statements[0], ast.Expr)
@@ -59,7 +61,9 @@ def replacements(file):
         if len(before) == len(after) == 1 and before[0][0] != after[0][0]:
             pairs.append((before[0], after[0]))
         elif Counter(key for key, _ in before) != Counter(key for key, _ in after):
-            unpaired.append((hunk.target_start, {key for key, _ in before}))
+            # A hunk with no head lines, as in a deleted file, is located in the base revision.
+            location = ((hunk.source_start, True) if not hunk.target_length else (hunk.target_start, False))
+            unpaired.append((location, {key for key, _ in before}))
     return pairs, unpaired
 
 
@@ -261,7 +265,11 @@ def scan(root, head, files, *, base_root, base):
         pairs, unpaired = result
         discovery["unpaired_hunks"] += len(unpaired)
         left = 10 - len(discovery["unpaired_locations"])
-        discovery["unpaired_locations"].extend(dict(path=file.path, line=line) for line, _ in unpaired[:left])
+        for (line, in_base), _ in unpaired[:left]:
+            if in_base:
+                discovery["unpaired_locations"].append(dict(path=old_path or file.path, line=line, base=True))
+            else:
+                discovery["unpaired_locations"].append(dict(path=file.path, line=line))
         for _, keys in unpaired:
             ambiguous_keys.update(keys)
         if file.status in RENAMED:
@@ -456,7 +464,8 @@ def summary(result):
         rows.append(f"Coverage incomplete. Did not group {moved} declaration renames in moved Python files.")
     if unpaired := result.get("unpaired_hunks"):
         rows.append(f"Coverage incomplete. Could not pair changed declarations in {unpaired} Python hunks.")
-        rows.extend(f"- Unpaired setting declarations near {shown_path(item['path'])}:{item['line']}."
+        rows.extend(f"- Unpaired setting declarations near {shown_path(item['path'])}:{item['line']}"
+                    + (" in the base revision." if item.get("base") else ".")
                     for item in result["unpaired_locations"])
     for item in result.get("skipped_paths", ()):
         rows.append(f"- Skipped {shown_path(item['path'])} ({item['reason']}).")

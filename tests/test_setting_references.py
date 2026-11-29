@@ -264,6 +264,27 @@ class SettingReferenceTests(unittest.TestCase):
         self.assertIn({"path": "pattern.py", "line": 3}, report["groups"][0]["references"])
         self.assertEqual("", stderr.getvalue())
 
+    def test_deleted_declaration_is_located_in_the_base_revision(self):
+        self.write("other.py", 'import os\nos.environ.setdefault("OTHER_SETTING", "on")\n')
+        self.base = self.commit("separate declaration file")
+        (self.root / "other.py").unlink()
+        self.write("settings.py", 'import os\nos.environ.setdefault("NEW_SETTING", "off")\n')
+        report = self.scan(self.commit("delete a declaration file"))
+        self.assertEqual([{"path": "other.py", "line": 1, "base": True}], report["unpaired_locations"])
+        self.assertIn("other.py `:1 in the base revision.", "\n".join(setting_references.summary(report)))
+
+    def test_declaration_patch_rows_do_not_leak_parser_warnings(self):
+        self.write("settings.py", 'import os\nos.environ.setdefault("OLD_SETTING", "\\d+")\n')
+        self.base = self.commit("pattern default")
+        self.write("settings.py", 'import os\nos.environ.setdefault("NEW_SETTING", "\\d+")\n')
+        head = self.commit("rename pattern default")
+        stderr = io.StringIO()
+        with warnings.catch_warnings(), contextlib.redirect_stderr(stderr):
+            warnings.simplefilter("error")
+            report = self.scan(head)
+        self.assertEqual("NEW_SETTING", report["groups"][0]["new"])
+        self.assertEqual("", stderr.getvalue())
+
     def test_dotted_os_import_binds_os_for_the_search(self):
         self.write("dotted.py", 'import os.path\nvalue = os.getenv("OLD_SETTING")\n')
         self.write("both.py", 'import os, os.path\nvalue = os.environ["OLD_SETTING"]\n')
