@@ -1,0 +1,60 @@
+# Add to compose.yaml only for a site enabling shepherd intake. See k8s/shepherd/README.md.
+x-shepherd-runtime: &shepherd-runtime
+  image: ${REVIEW_IMAGE:-assay-pr-agent:local}
+  platform: linux/amd64
+  read_only: true
+  cap_drop: ["ALL"]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs: ["/tmp:mode=1777,size=1g,exec"]
+  restart: unless-stopped
+
+services:
+  reviewer:
+    env_file: ["${SHEPHERD_SITE:?path to the operator bundle}/site.env"]
+    environment:
+      SHEPHERD_SETTINGS_FILE: /etc/assay/settings/settings.json
+      SHEPHERD_STATE_DIR: /var/lib/assay-ledger/private
+    volumes:
+      - shepherd-ledger:/var/lib/assay-ledger
+      - ${SHEPHERD_SITE}/settings:/etc/assay/settings:ro
+  handoff:
+    <<: *shepherd-runtime
+    entrypoint: ["python", "-m", "cursor_pr.shepherd_handoff"]
+    env_file: ["${SHEPHERD_SITE}/site.env"]
+    environment:
+      SHEPHERD_SETTINGS_FILE: /etc/assay/settings/settings.json
+      SHEPHERD_STATE_DIR: /var/lib/assay-ledger/private
+      SHEPHERD_HANDOFF_CERT_FILE: /run/handoff/tls.crt
+      SHEPHERD_HANDOFF_KEY_FILE: /run/handoff/tls.key
+      SHEPHERD_HANDOFF_IDENTITIES_FILE: /run/handoff/identities.json
+    volumes:
+      - shepherd-ledger:/var/lib/assay-ledger
+      - ${SHEPHERD_SITE}/settings:/etc/assay/settings:ro
+      - ${SHEPHERD_SITE}/server:/run/handoff:ro
+    networks: [shepherd-handoff]
+  shepherd:
+    <<: *shepherd-runtime
+    profiles: [shepherd]
+    entrypoint: ["python", "-m", "cursor_pr.shepherd_worker"]
+    env_file:
+      - ${SHEPHERD_SITE}/site.env
+      - ${SHEPHERD_SITE}/worker.env
+    environment:
+      SHEPHERD_SETTINGS_FILE: /etc/assay/settings/settings.json
+      SHEPHERD_STATE_DIR: /var/lib/assay-journal/private
+      SHEPHERD_HANDOFF_URL: https://handoff:8443
+      SHEPHERD_HANDOFF_CA_FILE: /run/worker/handoff-ca.crt
+      SHEPHERD_HANDOFF_TOKEN_FILE: /run/worker/handoff-token
+      SHEPHERD_TOKEN_FILE: /run/worker/forge-token
+    volumes:
+      - shepherd-journal:/var/lib/assay-journal
+      - ${SHEPHERD_SITE}/settings:/etc/assay/settings:ro
+      - ${SHEPHERD_SITE}/worker:/run/worker:ro
+    networks: [default, shepherd-handoff]
+    depends_on: [handoff]
+volumes:
+  shepherd-ledger:
+  shepherd-journal:
+networks:
+  shepherd-handoff:
+    internal: true
