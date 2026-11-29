@@ -1,6 +1,6 @@
 ARG GIT_VERSION=2.56.1
 FROM golang:1.27.4-bookworm AS forge
-ARG ASSAY_FORGE_COMMIT=273d62d941b34d8249a1e1889d838a3fc8e5010f
+ARG ASSAY_FORGE_COMMIT=3d25f1e0856cbfa4a294235d5488fb1fbfb938cf
 RUN git init -q /assay \
     && git -C /assay fetch --depth=1 https://github.com/medici-finance/assay.git "$ASSAY_FORGE_COMMIT" \
     && test "$(git -C /assay rev-parse FETCH_HEAD)" = "$ASSAY_FORGE_COMMIT" \

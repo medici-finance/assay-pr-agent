@@ -1,0 +1,119 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/medici-finance/assay/tools/desk/forgechange"
+)
+
+// githubInline answers the reads PublishReviewComments makes on a GitHub pull request,
+// with the head the pull request currently has, and records each review it is sent.
+func githubInline(t *testing.T, current string, reviews *[]map[string]any) {
+	t.Helper()
+	defaultTransport := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = defaultTransport })
+	http.DefaultTransport = testTransport(func(req *http.Request) (*http.Response, error) {
+		reply := func(status int, body string) (*http.Response, error) {
+			return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {"application/json"}},
+				Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+		}
+		switch path := req.URL.Path; {
+		case req.Method == http.MethodGet && path == "/repos/org/repo":
+			return reply(200, `{"full_name":"org/repo","private":true,"visibility":"private"}`)
+		case req.Method == http.MethodGet && path == "/repos/org/repo/pulls/7":
+			return reply(200, `{"number":7,"state":"open","changed_files":1,"html_url":"https://github.com/org/repo/pull/7",`+
+				`"head":{"sha":"`+current+`"},"base":{"ref":"main","sha":"`+strings.Repeat("b", 40)+`"}}`)
+		case req.Method == http.MethodGet && path == "/repos/org/repo/pulls/7/comments":
+			return reply(200, `[]`)
+		case req.Method == http.MethodPost && path == "/repos/org/repo/pulls/7/reviews":
+			var sent map[string]any
+			if err := json.NewDecoder(req.Body).Decode(&sent); err != nil {
+				t.Fatal(err)
+			}
+			*reviews = append(*reviews, sent)
+			return reply(200, `{"id":91,"commit_id":"`+current+`","user":{"id":4242}}`)
+		}
+		t.Fatalf("unexpected %s request to %s", req.Method, req.URL)
+		return nil, nil
+	})
+}
+
+func reviewRequest(head string, receipts []string) []byte {
+	payload, _ := json.Marshal(map[string]any{
+		"Forge": "github", "ProjectURL": "https://github.com/org/repo", "Repository": "org/repo", "Token": "fixture",
+		"Review": map[string]any{"Number": 7, "Head": head, "MaxVisibility": "private", "AuthorID": 4242,
+			"HumanLogins": []string{}, "PrivateRepositories": []string{""}, "WithheldIdentifiers": []string{},
+			"Comments": []map[string]any{
+				{"Path": "a.go", "Line": 3, "Body": "`first`"},
+				{"Path": "b.go", "Line": 5, "Body": "`second`"},
+			}},
+		"Receipts": receipts,
+	})
+	return payload
+}
+
+func decodeReview(t *testing.T, input []byte) reviewComments {
+	t.Helper()
+	var output bytes.Buffer
+	if err := run([]string{"review-comments"}, bytes.NewReader(input), &output); err != nil {
+		t.Fatal(err)
+	}
+	var out reviewComments
+	if err := json.Unmarshal(output.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func TestReviewCommentsPublishesThroughTheLibraryWithReceipts(t *testing.T) {
+	head := strings.Repeat("a", 40)
+	var reviews []map[string]any
+	githubInline(t, head, &reviews)
+	held := forgechange.InlineCommentKey(head, forgechange.InlineComment{Path: "a.go", Line: 3, Body: "`first`"})
+	out := decodeReview(t, reviewRequest(head, []string{held}))
+	if out.Error != "" || len(out.Outcomes) != 2 {
+		t.Fatalf("unexpected answer %+v", out)
+	}
+	if first := out.Outcomes[0]; first.Result != forgechange.ResultPresent || first.Key != held || first.Path != "a.go" {
+		t.Fatalf("the held receipt was not honoured: %+v", first)
+	}
+	if second := out.Outcomes[1]; second.Result != forgechange.ResultPosted || second.ForgeID != 91 || second.Line != 5 {
+		t.Fatalf("the second comment was not posted: %+v", second)
+	}
+	if len(reviews) != 1 || reviews[0]["commit_id"] != head || reviews[0]["event"] != "COMMENT" {
+		t.Fatalf("unexpected reviews %v", reviews)
+	}
+	comments, _ := reviews[0]["comments"].([]any)
+	if len(comments) != 1 || !strings.HasPrefix(comments[0].(map[string]any)["body"].(string), "`second`\n\n<!-- assay:inline-comment key=") {
+		t.Fatalf("unexpected review comments %v", comments)
+	}
+	if len(out.Audit) != 2 || out.Audit[0].Result != forgechange.ResultPresent || out.Audit[1].Result != forgechange.ResultPosted ||
+		out.Audit[1].Repository != "org/repo" || out.Audit[1].Head != head {
+		t.Fatalf("unexpected audit records %+v", out.Audit)
+	}
+}
+
+func TestReviewCommentsReturnsTheRefusalWithItsAudit(t *testing.T) {
+	head := strings.Repeat("a", 40)
+	var reviews []map[string]any
+	githubInline(t, strings.Repeat("c", 40), &reviews)
+	out := decodeReview(t, reviewRequest(head, nil))
+	if !strings.Contains(out.Error, "differs from current head") || len(out.Outcomes) != 0 || len(reviews) != 0 {
+		t.Fatalf("a moved head was not refused before any write: %+v, %d reviews", out, len(reviews))
+	}
+	if len(out.Audit) != 2 || out.Audit[0].Result != forgechange.ResultRefused || out.Audit[1].Path != "b.go" {
+		t.Fatalf("the refusal was not audited per comment: %+v", out.Audit)
+	}
+}
+
+func TestReviewCommentsKeepsUnknownFieldsOut(t *testing.T) {
+	input := bytes.Replace(reviewRequest(strings.Repeat("a", 40), nil), []byte(`"Line":3`), []byte(`"Line":3,"Side":"LEFT"`), 1)
+	if err := run([]string{"review-comments"}, bytes.NewReader(input), io.Discard); err == nil || err.Error() != "invalid forge request" {
+		t.Fatalf("an unknown comment field was accepted: %v", err)
+	}
+}

@@ -22,6 +22,8 @@ type request struct {
 	AppID, InstallationID, PrivateKey                    string
 	Numbers                                              []int
 	Publication                                          forgechange.Publication
+	Review                                               forgechange.InlineReview
+	Receipts                                             []string
 }
 
 type thread struct {
@@ -59,10 +61,15 @@ func execute(verb string, in request) (any, error) {
 		}
 		transport.Transport = capture
 	}
-	client, err := forgechange.New(forgechange.Config{
+	var audit []forgechange.AuditRecord
+	cfg := forgechange.Config{
 		Forge: in.Forge, ProjectURL: in.ProjectURL, Repository: in.Repository,
 		Token: in.Token, GitLabLoopback: in.GitLabLoopback, HTTPClient: transport,
-	})
+	}
+	if verb == "review-comments" {
+		cfg.Audit = func(record forgechange.AuditRecord) { audit = append(audit, record) }
+	}
+	client, err := forgechange.New(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -123,6 +130,8 @@ func execute(verb string, in request) (any, error) {
 	case "comment":
 		err := client.PublishComment(in.Publication)
 		return nil, err
+	case "review-comments":
+		return publishReviewComments(client, in.Review, in.Receipts, &audit), nil
 	default:
 		return nil, errors.New("unknown forge operation")
 	}
