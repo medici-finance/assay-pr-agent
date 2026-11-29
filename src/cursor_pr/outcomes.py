@@ -19,13 +19,13 @@ def digest(finding):
     return hashlib.sha256(json.dumps([finding["title"], finding["message"]]).encode()).hexdigest()[:16]
 
 
-def thread_id(head, path, start, key):
-    return hashlib.sha256(json.dumps([head, path, start, key]).encode()).hexdigest()[:24]
+def thread_id(head, path, start, end, key):
+    return hashlib.sha256(json.dumps([head, path, start, end, key]).encode()).hexdigest()[:24]
 
 
 def citation(finding, anchors, complete):
     start, end = finding["line"], finding["end_line"]
-    result = {"title": finding["title"], "source": [], "unique": False, "context": None}
+    result = {"title": finding["title"], "source": [], "unique": False, "context": [], "anchored": False}
     if end - start >= len(anchors) or any(n not in anchors for n in range(start, end + 1)):
         return result
     source = [anchors[n].removesuffix("\n") for n in range(start, end + 1)]
@@ -44,42 +44,41 @@ def citation(finding, anchors, complete):
             if occurrences > 1:
                 return result
     result["unique"] = True
-    neighbors = [lines.get(n, "") for n in (start - 1, end + 1)]
-    if all(line.strip() for line in neighbors):
+    neighbors = [lines.get(n) for n in (start - 1, end + 1)]
+    result["context"] = neighbors
+    if all(line and line.strip() for line in neighbors):
         counts = Counter(lines.values())
-        if all(counts[line] == 1 for line in neighbors):
-            result["context"] = neighbors
+        result["anchored"] = all(counts[line] == 1 for line in neighbors)
     return result
 
 
 def matches(earlier, sightings):
     """Link two sightings when each is the other's only candidate."""
     by_source = defaultdict(list)
-    for previous, path, start, key, raw in earlier:
+    for previous, path, start, end, key, raw in earlier:
         prior = json.loads(raw)
         if isinstance(prior, dict) and prior.get("unique"):
-            by_source[path, key, tuple(prior["source"])].append((previous, start, prior["context"]))
+            by_source[path, key, tuple(prior["source"])].append(((previous, path, start, end, key), prior))
 
     pairs = []
-    for path, start, _, key, raw in sightings:
+    for path, start, end, key, raw in sightings:
         current = json.loads(raw)
         if isinstance(current, dict) and current.get("unique"):
-            for previous, old_start, neighbors in by_source[path, key, tuple(current["source"])]:
-                context = current["context"]
-                if neighbors and context:
-                    same_location = neighbors == context
-                else:
-                    same_location = start == old_start
-                if same_location:
-                    pairs.append((previous, path, old_start, key, start))
-    old_counts = Counter(pair[:4] for pair in pairs)
-    new_counts = Counter((path, start, key) for _, path, _, key, start in pairs)
-    return [pair for pair in pairs if old_counts[pair[:4]] == new_counts[pair[1], pair[4], pair[3]] == 1]
+            for identity, prior in by_source[path, key, tuple(current["source"])]:
+                context = zip(prior["context"], current["context"], strict=True)
+                conflict = any(old is not None and new is not None and old != new for old, new in context)
+                if not conflict and (start == identity[2] or (prior["anchored"] and current["anchored"])):
+                    pairs.append((identity, (path, start, end, key)))
+    old_counts = Counter(old for old, _ in pairs)
+    new_counts = Counter(new for _, new in pairs)
+    return [(old, new) for old, new in pairs if old_counts[old] == new_counts[new] == 1]
 
 
 @contextmanager
 def ledger(state, *, persist):
     database = state / NAME
+    if database.is_symlink():
+        raise OSError("The finding ledger must be a regular database file, not a symlink")
     if persist:
         fd = os.open(database, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
         try:
@@ -89,17 +88,27 @@ def ledger(state, *, persist):
     # A preview for the first post does not create a database file.
     with closing(sqlite3.connect(database if persist or database.exists() else ":memory:")) as db:
         db.execute("BEGIN IMMEDIATE")
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        legacy = version < 2 and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='findings'").fetchone()
+        if legacy:
+            db.execute("ALTER TABLE findings RENAME TO original_findings")
         db.execute("""CREATE TABLE IF NOT EXISTS findings (
             project TEXT NOT NULL, number INTEGER NOT NULL, head TEXT NOT NULL, path TEXT NOT NULL,
             start INTEGER NOT NULL, "end" INTEGER NOT NULL, digest TEXT NOT NULL, cited TEXT NOT NULL,
-            status TEXT NOT NULL, later_head TEXT, PRIMARY KEY(project, number, head, path, start, digest))""")
-        if db.execute("PRAGMA user_version").fetchone()[0] < 2:
-            db.execute("ALTER TABLE findings ADD COLUMN thread TEXT NOT NULL DEFAULT ''")
-            # Older classifications were inferred and had no durable successor identity.
-            for rowid, head, path, start, key in db.execute("SELECT rowid, head, path, start, digest FROM findings"):
-                db.execute("UPDATE findings SET status='open', later_head=NULL, thread=? WHERE rowid=?",
-                           (thread_id(head, path, start, key), rowid))
+            status TEXT NOT NULL, thread TEXT NOT NULL,
+            PRIMARY KEY(project, number, head, path, start, "end", digest))""")
+        if legacy:
+            # Keep the earlier sightings and reopen classifications inferred without a reliable successor.
+            db.executemany("INSERT INTO findings VALUES (?,?,?,?,?,?,?,?,'open',?)", (
+                (project, number, head, path, start, end, key, raw, thread_id(head, path, start, end, key))
+                for project, number, head, path, start, end, key, raw in db.execute(
+                    'SELECT project, number, head, path, start, "end", digest, cited FROM original_findings')
+            ))
+            db.execute("DROP TABLE original_findings")
+        if version < 2:
             db.execute("PRAGMA user_version=2")
+        db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS one_open_sighting
+                      ON findings(project, number, thread) WHERE status='open'""")
         yield db
         if persist:
             db.commit()
@@ -122,34 +131,33 @@ def apply(db, plan):
     else:
         project, number, head, rows = (plan[key] for key in ("project", "number", "head", "rows"))
 
-    recorded = set(db.execute("SELECT path, start, digest FROM findings WHERE project=? AND number=? AND head=?",
+    recorded = set(db.execute('SELECT path, start, "end", digest FROM findings WHERE project=? AND number=? AND head=?',
                               (project, number, head)))
-    earlier = db.execute("""SELECT head, path, start, digest, cited FROM findings
+    earlier = db.execute("""SELECT head, path, start, "end", digest, cited FROM findings
                          WHERE project=? AND number=? AND head<>? AND status='open'""",
                          (project, number, head))
-    new = [row for row in rows if (row[0], row[1], row[3]) not in recorded]
+    new = [row for row in rows if tuple(row[:4]) not in recorded]
     # Recompute from the ledger on a queued retry. The stored plan contains the original sightings.
     links = matches(earlier, new)
 
     added = set()
-    for path, start, end, key, raw in rows:
+    for path, start, end, key, raw in new:
         inserted = db.execute("""INSERT OR IGNORE INTO findings
             (project, number, head, path, start, "end", digest, cited, status, thread)
             VALUES (?,?,?,?,?,?,?,?,'open',?)""",
-            (project, number, head, path, start, end, key, raw, thread_id(head, path, start, key)))
+            (project, number, head, path, start, end, key, raw, thread_id(head, path, start, end, key)))
         if inserted.rowcount:
-            added.add((path, start, key))
+            added.add((path, start, end, key))
 
-    for previous, path, old_start, key, start in links:
-        target = (path, start, key)
+    for previous, target in links:
         if target not in added:
-            continue  # The same head, path, start and digest already have a recorded sighting.
-        predecessor = db.execute("""UPDATE findings SET status='repeated', later_head=?
-            WHERE project=? AND number=? AND head=? AND path=? AND start=? AND digest=? AND status='open'
-            RETURNING thread""", (head, project, number, previous, path, old_start, key)).fetchone()
+            continue
+        predecessor = db.execute("""UPDATE findings SET status='repeated'
+            WHERE project=? AND number=? AND head=? AND path=? AND start=? AND "end"=? AND digest=? AND status='open'
+            RETURNING thread""", (project, number, *previous)).fetchone()
         if predecessor is not None:
             db.execute("""UPDATE findings SET thread=?
-                WHERE project=? AND number=? AND head=? AND path=? AND start=? AND digest=?""",
+                WHERE project=? AND number=? AND head=? AND path=? AND start=? AND "end"=? AND digest=?""",
                 (predecessor[0], project, number, head, *target))
             added.remove(target)
 
