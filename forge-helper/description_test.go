@@ -24,12 +24,12 @@ func TestChangeDescriptionUsesTheValidatedForgeResponse(t *testing.T) {
 		{
 			"github", "https://github.com/org/repo", "https://api.github.com/repos/org/repo/pulls/7",
 			"Authorization", "token fixture",
-			`{"number":7,"state":"open","changed_files":2,"html_url":"https://github.com/org/repo/pull/7","head":{"sha":"%HEAD%"},"base":{"ref":"main","sha":"%BASE%"},"title":"Short title","body":"Acceptance criteria"}`,
+			`{"number":7,"state":"open","changed_files":2,"html_url":"https://github.com/org/repo/pull/7","draft":false,"user":{"id":7,"type":"User"},"head":{"sha":"%HEAD%","repo":{"id":31}},"base":{"ref":"main","sha":"%BASE%","repo":{"id":31}},"title":"Short title","body":"Acceptance criteria"}`,
 		},
 		{
 			"gitlab", "https://gitlab.example/prefix/org/repo", "https://gitlab.example/prefix/api/v4/projects/org%2Frepo/merge_requests/7",
 			"Private-Token", "fixture",
-			`{"iid":7,"state":"opened","changes_count":"2","web_url":"https://gitlab.example/prefix/org/repo/-/merge_requests/7","sha":"%HEAD%","target_branch":"main","diff_refs":{"head_sha":"%HEAD%","base_sha":"%BASE%"},"title":"Short title","description":"Acceptance criteria"}`,
+			`{"iid":7,"state":"opened","changes_count":"2","web_url":"https://gitlab.example/prefix/org/repo/-/merge_requests/7","sha":"%HEAD%","target_branch":"main","draft":false,"author":{"id":7},"project_id":31,"source_project_id":31,"target_project_id":31,"diff_refs":{"head_sha":"%HEAD%","base_sha":"%BASE%"},"title":"Short title","description":"Acceptance criteria"}`,
 		},
 	} {
 		t.Run(fixture.forge, func(t *testing.T) {
@@ -72,6 +72,15 @@ func TestChangeDescriptionUsesTheValidatedForgeResponse(t *testing.T) {
 			}
 			if strings.Contains(string(encoded), "Acceptance criteria") || calls != 2 {
 				t.Fatalf("regular change exposed description: %s", encoded)
+			}
+			value, err = execute("automatic-review-context", in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			automatic, ok := value.(automaticContext)
+			if !ok || automatic.HeadSHA != head || automatic.BaseRef != "main" || automatic.AuthorID != 7 ||
+				automatic.Draft == nil || *automatic.Draft || automatic.SourceRepoID != 31 || automatic.TargetRepoID != 31 || calls != 3 {
+				t.Fatalf("unexpected automatic review context %#v (%d calls)", value, calls)
 			}
 		})
 	}

@@ -12,7 +12,7 @@ import httpx
 from .gitlab_tls import client_options
 from .providers import ATTRIBUTION
 from .shepherd_settings import SettingsUnavailable, locked_settings
-from .source import ReviewError, reviewer_token, run_forge
+from .source import ReviewError, reviewer_token, run_forge, valid_sha
 
 log = logging.getLogger(__name__)
 # A request is a comment holding exactly one of these commands. The value is the review tier, or
@@ -62,6 +62,36 @@ def open_changes(project):
         # Keep polling the returned changes, and surface the coverage limit.
         log.warning("Open change list capped for %s", project.key)
     return numbers, complete
+
+
+def automatic_head(project, number):
+    """Return a verified, eligible current head. No forge read is made in manual mode."""
+    policy = project.auto_review
+    if policy.mode == "manual":
+        return None
+    context = run_forge("automatic-review-context", project, numbers=[number])
+    author = context.get("authorId")
+    source, target = context.get("sourceRepoId"), context.get("targetRepoId")
+    head, base = context.get("headSha"), context.get("baseRef")
+    if (context.get("url") == project.change_url(number)
+            and context.get("state") in ("open", "opened") and context.get("draft") is False
+            and type(author) is int and author in policy.contributors
+            and type(source) is int and type(target) is int and source == target and target > 0
+            and isinstance(base, str) and base in policy.target_branches and valid_sha(head)):
+        return head
+
+
+def discover_automatic(project, numbers, jobs):
+    for number in numbers:
+        if project.auto_review.mode == "once-when-ready" and jobs.automatic_spent(project.key, number):
+            continue
+        try:
+            head = automatic_head(project, number)
+        except Exception:
+            log.exception("Could not verify automatic review eligibility for %s #%d", project.key, number)
+            continue
+        if head:
+            jobs.enqueue_automatic(project.key, number, head, once=project.auto_review.mode == "once-when-ready")
 
 
 def comment_threads(project, numbers, *, verb="comments"):
@@ -271,6 +301,8 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
             shepherd = None
             handoff_failed = True
     due = [number for number in numbers if number not in waiting]
+    if project.auto_review.mode != "manual":
+        discover_automatic(project, due, jobs)
     read = 0
     for numbers in batched(due, 16):
         try:

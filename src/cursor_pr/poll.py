@@ -20,7 +20,7 @@ from .config import FINDINGS_SETTINGS, load_config
 from .shepherd_queue import ShepherdQueue
 from .shepherd_settings import SettingsUnavailable, locked_settings
 from .credentials import SETUP_INPUTS, forge_credentials
-from .discovery import poll_project, refresh_shepherd_commands
+from .discovery import automatic_head, poll_project, refresh_shepherd_commands
 from .manager import ConfigurationWatch
 from .login import auth_mode, ensure_session, login_directory
 from . import acknowledge, buildinfo, history, setup, providers
@@ -82,6 +82,12 @@ class Jobs:
                 db.execute("UPDATE requests SET status='failed' WHERE status='started'")
             if "prepared" not in columns:
                 db.execute("ALTER TABLE requests ADD COLUMN prepared TEXT")
+            db.execute("""CREATE TABLE IF NOT EXISTS automatic_review_attempts (
+                project TEXT NOT NULL, number INTEGER NOT NULL, head TEXT NOT NULL,
+                PRIMARY KEY(project, number, head))""")
+            # An automatic dispatch may already have spent tokens. Never replay it after a restart.
+            db.execute("""UPDATE requests SET status='failed', prepared=NULL
+                WHERE comment=0 AND status='started'""")
             db.execute("""CREATE TABLE IF NOT EXISTS activations (
                 project TEXT PRIMARY KEY, since TEXT NOT NULL)""")
             db.execute("""CREATE TABLE IF NOT EXISTS schedule (
@@ -103,7 +109,7 @@ class Jobs:
                 # Requests a version without acknowledgements left waiting. With a record, they are
                 # marked and, when one fails, reported like any other.
                 db.execute("""INSERT INTO acknowledgements (project, number, comment)
-                    SELECT project, number, comment FROM requests WHERE status IN ('queued','started')""")
+                    SELECT project, number, comment FROM requests WHERE comment>0 AND status IN ('queued','started')""")
             # Only the process holding the instance lock opens the queue, and a review child holds
             # that lock until it exits and settles its own row before it does. So a row still started
             # belongs to a review that was cut off. It runs once more, held to the head in its row if
@@ -138,6 +144,35 @@ class Jobs:
                 db.execute("INSERT INTO acknowledgements (project, number, comment) VALUES (?,?,?)",
                            (project, number, comment))
 
+    def automatic_spent(self, project, number):
+        with closing(sqlite3.connect(self.path)) as db:
+            return db.execute("SELECT 1 FROM automatic_review_attempts WHERE project=? AND number=?",
+                              (project, number)).fetchone() is not None
+
+    def enqueue_automatic(self, project, number, head, *, once):
+        # Zero identifies the automatic slot. Actual comments are positive and native check IDs use
+        # negative keys. Attempts remain in their own immutable, full-head ledger as the slot changes.
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("""INSERT INTO requests(project, number, comment, status, head)
+                SELECT ?1, ?2, 0, 'queued', ?3 WHERE NOT EXISTS(
+                    SELECT 1 FROM automatic_review_attempts WHERE project=?1 AND number=?2 AND (?4 OR head=?3))
+                ON CONFLICT(project, number, comment) DO UPDATE
+                    SET status='queued', head=excluded.head, attempts=0, prepared=NULL
+                    WHERE requests.status!='started'""", (project, number, head, once))
+
+    def automatic_pin(self, job):
+        with closing(sqlite3.connect(self.path)) as db:
+            return db.execute("""SELECT head FROM requests WHERE project=? AND number=? AND comment=?
+                AND status='started'""", job).fetchone()[0]
+
+    def reserve_automatic(self, job, head, *, once):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            return bool(db.execute("""INSERT OR IGNORE INTO automatic_review_attempts
+                SELECT project, number, head FROM requests WHERE project=?1 AND number=?2
+                    AND comment=?3 AND head=?4 AND status='started' AND (NOT ?5 OR NOT EXISTS (
+                        SELECT 1 FROM automatic_review_attempts WHERE project=?1 AND number=?2))""",
+                (*job, head, once)).rowcount)
+
     def next(self):
         with closing(sqlite3.connect(self.path)) as db, db:
             return db.execute("""UPDATE requests SET status='started', attempts=attempts+1 WHERE rowid=(
@@ -146,7 +181,7 @@ class Jobs:
 
     def pending(self, project, number):
         with closing(sqlite3.connect(self.path)) as db:
-            return db.execute("SELECT 1 FROM requests WHERE project=? AND number=? AND status IN ('queued','started')",
+            return db.execute("SELECT 1 FROM requests WHERE project=? AND number=? AND comment>0 AND status IN ('queued','started')",
                               (project, number)).fetchone() is not None
 
     def waiting(self, project, numbers, now, cap, listing_complete):
@@ -241,7 +276,7 @@ class Jobs:
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("""INSERT OR IGNORE INTO acknowledgements (project, number, comment)
                 SELECT project, number, comment FROM requests
-                WHERE project=? AND number=? AND status IN ('queued','started')""", (project, number))
+                WHERE project=? AND number=? AND comment>0 AND status IN ('queued','started')""", (project, number))
 
     def clear_acknowledgement(self, job):
         with closing(sqlite3.connect(self.path)) as db, db:
@@ -303,15 +338,16 @@ def review_options(project, state, tier, private_budget=None):
     return argv
 
 
-def run_review(project, number, state, tier="regular", comment=None, *, private_head=None, private_budget=None):
+def run_review(project, number, state, tier="regular", comment=None, *, private_head=None, private_budget=None,
+               automatic_pin=None):
     address = f"{project.slug}#{number}"
     argv = [sys.executable, "-I", "-m", "cursor_pr.cli", "--repo", str(project.checkout),
             "--change", address, "--expected-change-url", project.change_url(number),
             "--cache-dir", str(state / "cache")]
     if private_head is None:
         argv.append("--post")
-    else:
-        argv.extend(["--expected-head", private_head])
+    if expected := private_head or automatic_pin:
+        argv.extend(["--expected-head", expected])
     if tier == "help":
         # Answered from the command table: no history, scanner, budget, cap or model is its concern.
         argv.append("--help-comment")
@@ -528,7 +564,18 @@ def read_all(descriptor, seconds):
     return None
 
 
-def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
+def dispatch_automatic(project, state, jobs, job, setup_changed):
+    _, number, comment = job
+    pinned = jobs.automatic_pin(job)
+    if setup_changed() or automatic_head(project, number) != pinned or setup_changed():
+        return "ignored"
+    if not jobs.reserve_automatic(job, pinned, once=project.auto_review.mode == "once-when-ready"):
+        return "ignored"
+    tier = getattr(project, "default_tier", "regular")
+    return run_review(project, number, state, tier, comment, automatic_pin=pinned)
+
+
+def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None, *, setup_changed=lambda: False):
     if ack is not None:
         ack.settle(projects)
     queue = jobs.shepherd
@@ -577,18 +624,21 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
         key, number, comment = job
         status = "failed"
         if key in projects:
-            if ack is not None:
+            if ack is not None and comment > 0:
                 ack.starting(projects[key], number, comment)
             try:
-                tier = jobs.tier(job)
-                extra = () if tier == "regular" else (tier,)
-                status = (runner(projects[key], number, state, *extra) if runner
-                          else run_review(projects[key], number, state, tier, comment))
+                if comment == 0:
+                    status = dispatch_automatic(projects[key], state, jobs, job, setup_changed)
+                else:
+                    tier = jobs.tier(job)
+                    extra = () if tier == "regular" else (tier,)
+                    status = (runner(projects[key], number, state, *extra) if runner
+                              else run_review(projects[key], number, state, tier, comment))
             except Exception:
                 log.exception("Review failed for %s #%d comment %d", key, number, comment)
         # The row, not the report, says how it ended: the child settles it before its report can fail.
         status = jobs.finish(job, status)
-        if ack is not None and key in projects:
+        if ack is not None and key in projects and comment > 0:
             ack.finished(projects[key], number, comment, status)
     if queue is not None:
         try:
@@ -714,7 +764,7 @@ def main():
             if watch.enabled and any(p.managed and not p.checkout.is_dir() for p in projects.values()):
                 watch.wait(2)
                 continue
-            cycle(projects, state, jobs, since, ack=ack, idle=idle)
+            cycle(projects, state, jobs, since, ack=ack, idle=idle, setup_changed=watch.changed)
             watch.wait(args.interval)
 
 

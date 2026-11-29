@@ -190,6 +190,22 @@ The worker adopts same-repository source branches under the configured prefix. I
 
 Progress and terminal reasons survive in JSON files beside the private queue. A forge notice contains the reviewed SHA or repair commit and reserved input-token count. When the forge is unreachable, inspect the journal for the local receipt. A stop takes effect once the poller records it; a push already accepted by the forge remains in branch history. To disable the feature, stop the worker first, then remove the poller's handoff-directory setting and rotate or revoke the worker credential. Preserve the private volume to retain accounting history.
 
+### Review changes automatically
+
+The default `manual` mode accepts review comments only. Set `auto_review` on a project entry in `REVIEW_PROJECTS` or the persisted project roster to run automatic reviews for specific PR or MR authors and target branches.
+
+```json
+"auto_review": {
+  "mode": "on-push",
+  "contributors": [12345],
+  "target_branches": ["main", "release/stable"]
+}
+```
+
+`once-when-ready` starts one automatic review when the poller first sees an eligible non-draft change, including changes already open when you enable the mode. `on-push` reviews the first eligible head and each new eligible head the poller observes. The two modes use the same history. A previously attempted head is skipped even if the branch later returns to it. An interrupted attempt is not replayed after a restart, so a manual request can retry it. Explicit comment requests are independent of this history.
+
+Use exact target branch names and numeric author IDs. Only open, non-draft changes with a source branch in the target repository qualify. The allowlist checks the change author because polling observes the current head without reliably identifying the push actor. Automatic requests use the configured project review depth when available. Set the project to `manual` to disable new automatic attempts when the poller loads the changed roster. Restart after editing environment settings or a standalone roster.
+
 ### Diagnose dropped findings
 
 When a review reports `findings-dropped`, post a comment containing just `/review-dropped` to run a fresh review of the current head. The summary of a review requested by comment names this command. One posted from a pipeline or the command line does not, because no poller may be reading that change's comments. Use `/review-dropped mid` or `/review-dropped max` to rerun the corresponding tier with its usual token budget. The reviewer skips the shared cache, applies the same validation, and adds details for up to five distinct rejections, counting the rest. Rejections that would show the same detail are shown once. It explains at most 50 rejections; past that, a repeat can be counted as one more omitted detail. Findings dropped only because the reply exceeded the finding limit passed the checks, so they appear in the counts but get no detail row. A diagnostic lists the recorded file and cited lines where available, plus the first unmatched row in a quoted snippet or a hint when removing copied diff markers makes the rows match. Rejected replies from earlier runs are discarded. The comment describes the new reply and can therefore report different findings or none at all.
