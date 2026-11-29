@@ -379,6 +379,40 @@ class OutcomeTests(unittest.TestCase):
         self.assertEqual(report["publication"], "posted-or-already-present")
         self.assertEqual(report["outcomes"], {"open": 2, "repeated": 0})
 
+    def test_a_ledger_from_a_newer_build_is_refused_not_set_aside(self):
+        with sqlite3.connect(self.tmp / outcomes.NAME) as db:
+            db.execute("CREATE TABLE findings (x)")
+            db.execute(f"PRAGMA user_version={outcomes.VERSION + 1}")
+        with self.assertRaisesRegex(OSError, "unsupported"):
+            self.record("a", [finding("a.py", 1)], anchors({"a.py": ["suspect()"]}))
+        self.assertEqual(list(self.tmp.glob(outcomes.NAME + ".unsupported-*")), [])
+
+    def test_a_file_that_is_not_a_database_is_set_aside(self):
+        (self.tmp / outcomes.NAME).write_bytes(b"not a database" * 100)
+        self.assertEqual(self.record("a", [finding("a.py", 1)], anchors({"a.py": ["suspect()"]})),
+                         {"open": 1, "repeated": 0})
+        self.assertEqual(len(list(self.tmp.glob(outcomes.NAME + ".unsupported-*"))), 1)
+
+    def test_setting_aside_never_moves_a_ledger_another_run_just_started(self):
+        with sqlite3.connect(self.tmp / outcomes.NAME) as db:
+            db.execute("CREATE TABLE findings (x)")
+            db.execute("PRAGMA user_version=2")
+        connect, calls = sqlite3.connect, []
+
+        def after_another_run(path, *args, **kwargs):
+            connection = connect(path, *args, **kwargs)
+            calls.append(path)
+            if len(calls) == 1:
+                # Another run sets the old ledger aside and starts a fresh one before this run's lock.
+                os.rename(path, str(path) + ".unsupported-other")
+                self.record("a", [finding("a.py", 1)], anchors({"a.py": ["suspect()"]}))
+            return connection
+
+        with patch.object(outcomes.sqlite3, "connect", side_effect=after_another_run):
+            outcomes.set_aside_unsupported(self.tmp / outcomes.NAME)
+        with closing(sqlite3.connect(self.tmp / outcomes.NAME)) as db:
+            self.assertEqual(db.execute("SELECT head FROM reviewed_heads").fetchall(), [("a",)])
+
     def test_a_posted_review_without_findings_records_its_head(self):
         self.review("a" * 40, ["fine()"], [], "--post")
         with sqlite3.connect(self.tmp / outcomes.NAME) as db:

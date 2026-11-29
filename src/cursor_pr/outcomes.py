@@ -78,14 +78,25 @@ def linkable(raw):
 
 
 def set_aside_unsupported(database):
-    """Move a ledger written by a pre-release build out of the way. It is not migrated."""
+    """Move a ledger written by a pre-release build, or a file that is not a database, out of the way.
+
+    Nothing is migrated. A ledger from a newer build is left alone and refused when it is opened.
+    """
+    checked = os.stat(database)
     with closing(sqlite3.connect(database)) as db:
-        db.execute("BEGIN IMMEDIATE")
-        version = db.execute("PRAGMA user_version").fetchone()[0]
-        tables = db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table'").fetchone()[0]
-        if version == VERSION or not tables:
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            unsupported = version < VERSION and db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table'").fetchone()[0]
+        except sqlite3.DatabaseError as err:
+            if type(err) is not sqlite3.DatabaseError:  # A busy or locked ledger is not set aside.
+                raise
+            unsupported = True
+        current = os.stat(database)
+        # Another run may have set the old file aside and started a fresh ledger meanwhile.
+        if not unsupported or (current.st_dev, current.st_ino) != (checked.st_dev, checked.st_ino):
             return
-        aside = database.with_name(f"{database.name}.unsupported-{int(time.time())}")
+        aside = database.with_name(f"{database.name}.unsupported-{time.time_ns()}")
         os.rename(database, aside)
     print(f"cursor-review: set aside an unsupported finding ledger as {aside.name}", file=sys.stderr)
 
