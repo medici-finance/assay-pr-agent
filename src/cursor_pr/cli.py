@@ -1321,8 +1321,14 @@ def run_request(args):
     if args.request:
         # Only a review asked for by comment can point at another comment command: a poller reads it.
         report["comment_request"] = True
-    if args.request and (args.post or getattr(args, "usage_attempt", None)):
-        prepare_publication(args, report, code, publication=args.post)
+    if args.request and args.post:
+        prepare_publication(args, report, code)
+    elif args.request and getattr(args, "usage_attempt", None):
+        # Nothing is published, so the usage record is advisory and a queue error must not cost the result.
+        try:
+            prepare_publication(args, report, code, publication=False)
+        except ReviewError as err:
+            print(f"cursor-review: could not record review usage: {err}", file=sys.stderr)
     backend = report["provider"]
     if backend != "cursor":
         report["model_invocations"] = report["cursor_invocations"]

@@ -153,6 +153,16 @@ class ReviewUsageTests(unittest.TestCase):
         publish.assert_called_once()
         self.assertNotIn("usage_attempt", json.loads(saved)[0])
 
+    def test_a_non_posting_review_survives_a_refused_usage_write(self):
+        args = self.started()
+        args.post = False
+        cli.claim_head(args, "a" * 40, provider="codex")
+        with patch.object(cli, "execute", return_value=(raw(1, {"input_tokens": 81}), 0)), \
+             patch.object(usage, "record", side_effect=sqlite3.OperationalError("database is locked")), \
+             patch.object(cli.forge_status, "outcome"), patch("sys.stderr"):
+            report, _ = cli.run_request(args)
+        self.assertEqual(report["model_invocations"], 1)
+
     def test_a_refused_queue_write_saves_neither_the_publication_nor_its_usage(self):
         args = self.started()
         cli.claim_head(args, "a" * 40, provider="codex")
