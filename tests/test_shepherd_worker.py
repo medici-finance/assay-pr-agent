@@ -172,7 +172,7 @@ class WorkerTests(unittest.TestCase):
         self.repo.fetch.return_value = "d"*40
         self.repo.merge_base_tip.return_value = candidate = "c"*40
         admit = self.queue.admit_push
-        def reload(*args):
+        def reload(*args, **kwargs):
             # A second process cannot accept a different revision during this admission.
             directory = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
             try:
@@ -180,7 +180,7 @@ class WorkerTests(unittest.TestCase):
                     fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
             finally:
                 os.close(directory)
-            granted = admit(*args)
+            granted = admit(*args, **kwargs)
             settings.write_text(json.dumps(original | {"revision": 2, "enabled": False}))
             return granted
         with patch.dict(os.environ, SHEPHERD_STATE_DIR=str(self.root), SHEPHERD_SETTINGS_FILE=str(settings)), \
