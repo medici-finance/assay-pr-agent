@@ -279,7 +279,7 @@ def record_review(project, jobs, number, note, acknowledge, *, bounded=False):
     return True
 
 
-def record_writer_reviews(project, jobs, candidates, listed, acknowledge):
+def record_writer_reviews(project, jobs, candidates, listed, still_open, acknowledge):
     """Check current writer access for listed requests, at most ROLE_LOOKUPS_PER_PROJECT identities and
     NOTE_READS_PER_PROJECT GitLab notes per poll. Every intake reads the role afresh.
 
@@ -288,8 +288,10 @@ def record_writer_reviews(project, jobs, candidates, listed, acknowledge):
     outcome, so no group of unavailable checks can hold the others back."""
     order = jobs.role_order.setdefault(project.key, {})
     for key in list(order):
-        if key not in candidates and key[0] in listed:
-            del order[key]  # Its change was read and the request is settled, edited or gone.
+        # Its change was read and the request is settled, edited or gone, or a complete listing
+        # shows the change is no longer open.
+        if key not in candidates and (key[0] in listed or (still_open is not None and key[0] not in still_open)):
+            del order[key]
     for key in candidates:
         order.setdefault(key, (0, jobs.next_role_turn()))
     checked, lookups, reads = {}, 0, 0
@@ -325,6 +327,7 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
     verified is added to seen; only those may have their private review dispatched this cycle.
     """
     numbers, listing_complete = open_changes(project)
+    opened = numbers
     waiting = (jobs.waiting(project.key, numbers, time.time(), idle[1], listing_complete)
                if idle is not None else set())
     review_numbers = set(review_numbers)
@@ -388,8 +391,9 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
             jobs.observed(project.key, [(number, *signature(notes), number in active)
                                         for number, notes in threads.items() if complete or number in active],
                           time.time(), *idle)
-    if candidates:
-        record_writer_reviews(project, jobs, candidates, listed, ack is not None)
+    if project.requester_policy == requester_access.FORGE_WRITE:
+        record_writer_reviews(project, jobs, candidates, listed, set(opened) if listing_complete else None,
+                              ack is not None)
     if handoff_failed:
         # Public requests from this read have been recorded. A discovered stop may still
         # be uncommitted, so the caller must defer this project's private inference until the next read.

@@ -631,6 +631,19 @@ class RequesterAccessTests(unittest.TestCase):
             self.assertIsNone(discovery.verified_gitlab_note(project, 3, note, seconds=discovery.NOTE_SECONDS))
         reader.assert_called_once()
 
+    def test_a_closed_change_leaves_the_intake_order(self):
+        project = self.github
+        since = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        jobs = Jobs(self.state)
+        with patch.object(discovery, "open_changes", side_effect=[([3], True), ([], False), ([], True)]), \
+             patch.object(discovery, "comment_threads", return_value=({3: [self.review_note(project, 3, 42, 81)]}, True)), \
+             patch.object(requester_access, "allowed", return_value=None):
+            discovery.poll_project(project, jobs, since)
+            discovery.poll_project(project, jobs, since)
+            self.assertEqual(list(jobs.role_order[project.key]), [(3, 42, 81)])  # An incomplete listing proves nothing.
+            discovery.poll_project(project, jobs, since)
+        self.assertEqual(jobs.role_order[project.key], {})
+
     def test_allowlist_intake_keeps_the_author_for_a_later_switch_to_forge_write(self):
         allowlist = project_from(dict(provider="github", url=self.github.url, checkout=str(self.state),
                                       requester_ids=[42]))
