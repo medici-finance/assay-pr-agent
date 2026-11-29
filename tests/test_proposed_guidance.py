@@ -207,6 +207,14 @@ class ProposedGuidanceTests(unittest.TestCase):
         proposed = [prompt for kind, prompt in self.prompts() if kind == "proposed"]
         self.assertIn("HEAD SRC", proposed[0])
 
+    def test_a_wide_finding_does_not_take_the_counterpart_of_a_narrower_one(self):
+        def item(line, end, title):
+            return {"path": "src/app.py", "line": line, "end_line": end, "title": title, "message": title}
+        decisive = [item(10, 50, "Wide"), item(45, 45, "Narrow")]
+        proposed = [item(45, 45, "Narrow, reworded"), item(12, 48, "Wide, reworded")]
+        self.assertEqual(cli.unmatched(decisive, proposed), ([], []))
+        self.assertEqual(cli.unmatched(decisive, proposed[:1]), ([decisive[0]], []))
+
     def test_the_comment_has_a_separate_collapsed_advisory_section(self):
         self.propose()
         self.answers(proposed=answer())

@@ -579,15 +579,18 @@ def unmatched(left, right):
             lonely.append(issue)
         else:
             used.add(hit)
-    rest = []
-    for issue in lonely:
-        hit = next((index for index, other in enumerate(right) if index not in used and other["path"] == issue["path"]
-                    and other["line"] <= issue["end_line"] and issue["line"] <= other["end_line"]), None)
-        if hit is None:
-            rest.append(issue)
-        else:
-            used.add(hit)
-    return rest, [other for index, other in enumerate(right) if index not in used]
+    # Closest pairs first, so a wide finding cannot take the counterpart of a narrower one it overlaps.
+    pairs = sorted((abs(issue["line"] - other["line"]) + abs(issue["end_line"] - other["end_line"]), mine, theirs)
+                   for mine, issue in enumerate(lonely) for theirs, other in enumerate(right)
+                   if theirs not in used and other["path"] == issue["path"]
+                   and other["line"] <= issue["end_line"] and issue["line"] <= other["end_line"])
+    paired = set()
+    for _, mine, theirs in pairs:
+        if mine not in paired and theirs not in used:
+            paired.add(mine)
+            used.add(theirs)
+    return ([issue for mine, issue in enumerate(lonely) if mine not in paired],
+            [other for index, other in enumerate(right) if index not in used])
 
 
 def run_proposed(result, prompt, locations, args, source, *, cap, timeout, left, first, decisive):
