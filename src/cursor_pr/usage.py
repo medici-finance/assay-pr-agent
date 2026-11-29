@@ -183,8 +183,9 @@ def outcome_counts(state, changes):
         with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
             if db.execute("PRAGMA user_version").fetchone()[0] != outcomes.VERSION:
                 return None
-            for address, number in changes:
-                for status, _ in outcomes.derive(db, address, number).values():
+            # Two spellings of one change name one ledger history; count it once.
+            for project, number in {(outcomes.resolve(db, address, number), number) for address, number in changes}:
+                for status, _ in outcomes.derive(db, project, number).values():
                     if status in counts:
                         counts[status] += 1
     except (OSError, sqlite3.Error):

@@ -93,6 +93,7 @@ def build(report):
         "excluded": coverage.get("excluded", 0), "unavailable": coverage.get("unavailable", 0),
         "counted_only": coverage.get("counted_only", 0),
         "findings": {"model": len(report["findings"]), "static": sum(len(c["findings"]) for c in checks),
+                     "policy": len(report.get("policy_findings") or []),
                      "dropped": len(report.get("dropped") or []),
                      "unchecked": sum(f.get("evidence") == "unverified" for f in report["findings"])},
         "checks": {"complete": sum(c["state"] == "complete" for c in checks), "total": len(checks)},
@@ -140,6 +141,7 @@ def render(receipt):
         if receipt["counted_only"]:
             foot += f" Text counted only: {receipt['counted_only']}."
     findings, checks = receipt["findings"], receipt["checks"]
-    foot += (f" Findings: {findings['model']} model and {findings['static']} static; {findings['dropped']} dropped; "
+    policy = f", {findings['policy']} review policy" if findings.get("policy") else ""
+    foot += (f" Findings: {findings['model']} model{policy} and {findings['static']} static; {findings['dropped']} dropped; "
              f"{findings['unchecked']} without a quote to check. Checks: {checks['complete']} of {checks['total']} complete.")
     return [head + ".", foot]
