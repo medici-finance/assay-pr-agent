@@ -809,6 +809,33 @@ class RequesterAccessTests(unittest.TestCase):
                 self.assertLessEqual(current - started, cap * requester_access.REQUEST_SECONDS)
         self.assertEqual(sorted(set(checked)), list(range(1, 101)))
 
+    def test_failing_gitlab_notes_cannot_starve_a_later_note_from_the_same_author(self):
+        project = self.gitlab
+        since = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        jobs = Jobs(self.state)
+        cap = discovery.READS_PER_CYCLE
+        failing = [self.review_note(project, 3, 42, 100 + index) for index in range(cap - 1)]
+        valid = self.review_note(project, 3, 42, 999)
+
+        def note_read(project, number, note, *, seconds):
+            if note["databaseId"] != 999:
+                raise httpx.ConnectError("note read failed")
+            return dict(id=999)
+
+        polls = 0
+        with patch.object(discovery, "open_changes", return_value=([3], True)), \
+             patch.object(discovery, "comment_threads", side_effect=lambda *_: ({3: [*failing, valid]}, True)), \
+             patch.object(discovery, "verified_gitlab_note", side_effect=note_read), \
+             patch.object(requester_access, "allowed", return_value=True), \
+             self.assertLogs("cursor_pr.discovery", level="ERROR"):
+            # The first cap - 1 notes fill each poll's reads after the role read; the later one must still come.
+            with patch.object(discovery, "READS_PER_CYCLE", cap - 1):
+                while not jobs.recorded(project.key, 3, 999) and polls < 3:
+                    discovery.poll_project(project, jobs, since)
+                    polls += 1
+        self.assertTrue(jobs.recorded(project.key, 3, 999))
+        self.assertLessEqual(polls, 2)
+
     def test_a_closed_change_leaves_the_intake_order(self):
         project = self.github
         since = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -923,7 +950,7 @@ class RequesterAccessTests(unittest.TestCase):
         self.assertEqual([call.args[2] for call in lookup.call_args_list], [41, 42])
         self.assertTrue(jobs.recorded(project.key, 3, 82))
         self.assertFalse(jobs.recorded(project.key, 3, 81))
-        self.assertEqual(list(jobs.read_order), [(project.key, 3, 41)])
+        self.assertEqual(set(jobs.read_order), {(project.key, 3, 41), (project.key, 3, 41, 81)})  # Its group and its note.
 
     def test_unresolved_permission_reads_do_not_starve_other_authors(self):
         project = self.github

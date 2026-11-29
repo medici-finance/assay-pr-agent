@@ -296,21 +296,25 @@ def writer_reads(jobs, intake, acknowledge, queued=(), dispatch=None):
     READS_PER_CYCLE forge reads run: role checks, author recoveries and GitLab note reads. The rest wait
     for the next cycle. dispatch(project, job, allowed) settles or starts a queued request."""
     order = jobs.read_order
-    present = {}
+    present, notes = {}, set()
     for project, candidates, _, _ in intake:
         for (number, author, comment), note in candidates.items():
             present.setdefault((project.key, number, author), (project, {}))[1][comment] = note
+            if project.provider == "gitlab":
+                # Each GitLab note read is its own item within its author's group, so notes whose
+                # verification keeps failing cannot hold back a later one.
+                notes.add((project.key, number, author, comment))
     for project, job, author in queued:
         # A row queued before authors were stored is its own item until its author is read again.
         present.setdefault((project.key, job[1], author if author is not None else ("comment", job[2])),
                            (project, {}))
     read = {project.key: (listed, still_open) for project, _, listed, still_open in intake}
     for key in list(order):
-        if key not in present and key[0] in read:
+        if key not in present and key not in notes and key[0] in read:
             listed, still_open = read[key[0]]
             if key[1] in listed or (still_open is not None and key[1] not in still_open):
                 del order[key]  # Its change was read and nothing is left of it, or the change is closed.
-    for key in present:
+    for key in (*present, *notes):
         order.setdefault(key, jobs.next_read_turn())
     reads = 0
     for key in sorted(present, key=order.__getitem__):
@@ -333,17 +337,25 @@ def writer_reads(jobs, intake, acknowledge, queued=(), dispatch=None):
                 continue
             decision = requester_access.allowed(project, number, author)
             settled = decision is not None
-            for comment, note in comments.items():
+            gitlab = project.provider == "gitlab"
+            # Within the group, notes are served by when each was last read, new ones from their arrival.
+            ordered = sorted(comments, key=lambda comment: order[key + (comment,)]) if gitlab else list(comments)
+            for comment in ordered:
+                note_key = key + (comment,)
                 if decision is False:
                     jobs.enqueue(project.key, number, comment, "ignored")
+                    order.pop(note_key, None)
                 elif decision is True:
-                    if project.provider == "gitlab":
+                    if gitlab:
                         if reads >= READS_PER_CYCLE:
                             settled = False
                             continue
                         reads += 1
-                    if record_review(project, jobs, number, note, acknowledge, bounded=True) is None:
+                        order[note_key] = jobs.next_read_turn()
+                    if record_review(project, jobs, number, comments[comment], acknowledge, bounded=True) is None:
                         settled = False
+                    else:
+                        order.pop(note_key, None)
             if decision is not None and dispatch is not None:
                 for job in jobs.queued_for(project.key, number, author):
                     dispatch(project, job, decision)
