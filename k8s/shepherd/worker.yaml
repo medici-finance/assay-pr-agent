@@ -1,0 +1,31 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pr-agent-shepherd
+spec:
+  template:
+    spec:
+      containers:
+        - name: shepherd
+          env:
+            - name: SHEPHERD_STATE_DIR
+              value: /worker/private
+            - name: SHEPHERD_HANDOFF_URL
+              value: https://pr-agent-handoff:8443
+            - name: SHEPHERD_HANDOFF_CA_FILE
+              value: /run/handoff/ca.crt
+            - name: SHEPHERD_HANDOFF_TOKEN_FILE
+              value: /run/handoff/token
+          volumeMounts:
+            - name: handoff-client
+              mountPath: /run/handoff
+              readOnly: true
+      volumes:
+        - name: handoff-client
+          secret:
+            secretName: pr-agent-handoff-client
+            items:
+              - key: ca.crt
+                path: ca.crt
+              - key: token
+                path: token
