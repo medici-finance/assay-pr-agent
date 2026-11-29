@@ -45,7 +45,8 @@ def replacements(file):
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore")
                     statements = ast.parse(row.value.strip()).body
-            except (SyntaxError, ValueError, RecursionError):
+            except (SyntaxError, ValueError, RecursionError, MemoryError):
+                # The parser raises MemoryError for source nested past its stack limit.
                 continue
             if (len(statements) != 1 or not isinstance(statements[0], ast.Expr)
                     or not environ_method(statements[0].value, "setdefault")):
@@ -79,7 +80,7 @@ def source_tree(repo, oid, filename, deadline):
             warnings.simplefilter("ignore")
             tree = ast.parse(text, filename=filename)
             symbols = symtable.symtable(text, filename, "exec")
-    except (SyntaxError, UnicodeDecodeError, LookupError, RecursionError, ValueError):
+    except (SyntaxError, UnicodeDecodeError, LookupError, RecursionError, ValueError, MemoryError):
         return None, "Python source could not be parsed", ""
     top_level = {node for node in tree.body if isinstance(node, ast.Import)}
     direct_imports = 0

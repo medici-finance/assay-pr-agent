@@ -314,6 +314,18 @@ class SettingReferenceTests(unittest.TestCase):
         self.assertEqual("NEW_SETTING", report["groups"][0]["new"])
         self.assertEqual("", stderr.getvalue())
 
+    def test_parser_stack_overflow_is_a_skip_not_a_failed_review(self):
+        nested = "-" * 8000 + "1"
+        self.write("settings.py", 'import os\nos.environ.setdefault("OLD_SETTING", "off")\n')
+        self.write("other.py", "import os\n")
+        self.base = self.commit("module that later gains a deep declaration")
+        self.write("settings.py", 'import os\nos.environ.setdefault("NEW_SETTING", "off")\n')
+        self.write("deep.py", f"import os\nvalue = {nested}\n")
+        self.write("other.py", f'import os\nos.environ.setdefault("A", {nested})\n')
+        report = self.scan(self.commit("parser stack overflow in a source and a declaration row"))
+        self.assertIn({"path": "deep.py", "reason": "Python source could not be parsed"}, report["skipped_paths"])
+        self.assertEqual(3, report["groups"][0]["reference_count"])
+
     def test_dotted_os_import_binds_os_for_the_search(self):
         self.write("dotted.py", 'import os.path\nvalue = os.getenv("OLD_SETTING")\n')
         self.write("both.py", 'import os, os.path\nvalue = os.environ["OLD_SETTING"]\n')
