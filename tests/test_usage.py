@@ -182,6 +182,21 @@ class ReviewUsageTests(unittest.TestCase):
         self.assertEqual(output["deferred_results"], 0)
         self.assertEqual(sorted(path.name for path in directory.iterdir()), ["bad.rejected", "worse.rejected"])
 
+    def test_settled_file_that_cannot_be_removed_does_not_defer_a_recorded_result(self):
+        request, later = (self.project, 3, 81), (self.project, 4, 90)
+        self.observe(2, request, "codex")
+        self.observe(3, later, "codex")
+        with patch.object(usage, "ledger", side_effect=sqlite3.OperationalError("database is locked")):
+            self.observe(2, request, "codex", {"receipt": {"model_calls": 0, "usage": {}}, "findings": []})
+        with patch.object(Path, "unlink", side_effect=PermissionError("denied")):
+            self.observe(3, later, "codex", {"receipt": {"model_calls": 0, "usage": {}}, "findings": []})
+        self.assertEqual(self.report()["deferred_results"], 1)
+        self.observe(4, (self.project, 5, 91), "cursor")
+        output = self.report()
+        self.assertEqual(output["deferred_results"], 0)
+        codex = next(row for row in output["repositories"][0]["providers"] if row["provider"] == "codex")
+        self.assertEqual(codex["incomplete_attempts"], 0)
+
     def test_transient_read_failure_keeps_a_deferred_result_pending(self):
         request = (self.project, 3, 81)
         self.observe(2, request, "codex")

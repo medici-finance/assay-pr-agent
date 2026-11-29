@@ -120,7 +120,11 @@ def write(state, statement):
         statement(db)
         settled = settle(state, db)
     for path in settled:
-        path.unlink(missing_ok=True)
+        # The results are committed. A file left behind is a no-op the next write removes.
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            log.warning("A settled review usage result could not be removed")
 
 
 def start(state, request, provider):
