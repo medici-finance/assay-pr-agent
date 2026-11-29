@@ -2,6 +2,7 @@
 import ast
 from collections import Counter
 import hashlib
+import importlib.util
 import json
 import re
 import symtable
@@ -66,10 +67,11 @@ def source_tree(repo, oid, filename, deadline):
     if raw is None or len(raw) > MAX_BYTES:
         return None, "blob unavailable or too large", ""
     try:
-        text = raw.decode("utf-8")
+        # Apply Python's BOM and coding-cookie rules, as the interpreter does when it imports the file.
+        text = importlib.util.decode_source(raw)
         tree = ast.parse(text, filename=filename)
         symbols = symtable.symtable(text, filename, "exec")
-    except (SyntaxError, UnicodeDecodeError, RecursionError, ValueError):
+    except (SyntaxError, UnicodeDecodeError, LookupError, RecursionError, ValueError):
         return None, "Python source could not be parsed", ""
     top_level = {node for node in tree.body if isinstance(node, ast.Import)}
     direct_imports = 0

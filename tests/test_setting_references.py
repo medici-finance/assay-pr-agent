@@ -229,6 +229,20 @@ class SettingReferenceTests(unittest.TestCase):
                 self.assertIn("unavailable old Python sources", group["ambiguous"])
                 self.assertEqual([], setting_references.continuity(report))
 
+    def test_bom_and_coding_cookie_sources_are_searched(self):
+        (self.root / "bom.py").write_bytes(b'\xef\xbb\xbfimport os\nvalue = os.getenv("OLD_SETTING")\n')
+        (self.root / "latin.py").write_bytes(b'# -*- coding: latin-1 -*-\nimport os\n'
+                                             b'note = "\xe9\xe9"; value = (os.getenv("OLD_SETTING"), os.environ["OLD_SETTING"])\n')
+        report = self.scan(self.commit("BOM and latin-1 sources"))
+        group, = report["groups"]
+        self.assertEqual([], report["skipped_paths"])
+        self.assertIn({"path": "bom.py", "line": 2}, group["references"])
+        line = 'note = "\u00e9\u00e9"; value = (os.getenv("OLD_SETTING"), os.environ["OLD_SETTING"])'
+        first = line.index('"OLD_SETTING"')
+        self.assertEqual([first + 1, line.index('"OLD_SETTING"', first + 1) + 1],
+                         [ref["column"] for ref in group["references"] if ref["path"] == "latin.py"])
+        self.assertEqual(1, len(setting_references.continuity(report)))
+
     def test_dotted_os_import_binds_os_for_the_search(self):
         self.write("dotted.py", 'import os.path\nvalue = os.getenv("OLD_SETTING")\n')
         self.write("both.py", 'import os, os.path\nvalue = os.environ["OLD_SETTING"]\n')
