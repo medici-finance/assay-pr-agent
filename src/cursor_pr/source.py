@@ -89,7 +89,7 @@ def reviewer_token(provider, slug, checkout):
     return validate_token(reviewer_token_file(provider, slug, checkout).read_text().strip())
 
 
-def run_forge(verb, project, *, numbers=(), publication=None, timeout=45):
+def run_forge(verb, project, *, numbers=(), publication=None, review=None, receipts=None, timeout=45):
     if project is None:
         raise ReviewError("Use a --change address from the configured review projects")
     if project.provider == "gitlab":
@@ -104,6 +104,8 @@ def run_forge(verb, project, *, numbers=(), publication=None, timeout=45):
         request["GitLabLoopback"] = env["REVIEW_GITLAB_LOCAL_ORIGIN"]
     if publication is not None:
         request["Publication"] = publication
+    if review is not None:
+        request["Review"], request["Receipts"] = review, list(receipts or ())
     return json.loads(run(["pr-agent-forge", verb], data=json.dumps(request).encode(), env=env, timeout=timeout))
 
 

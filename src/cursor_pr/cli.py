@@ -846,9 +846,6 @@ def execute_review(args, verification_resources):
     if args.request:
         if not getattr(args, "own_row", False):
             raise ReviewError("The request's row was not checked against the change")
-        # Before a prepared report is handed back: its inline comments still need the old path of
-        # a renamed file, and nothing after this point runs for it.
-        args.inline_previous_paths = {file.path: file.previous for file in change.files if file.previous}
         prepared = claim_head(args, change.head)
         if prepared is not None:
             report, code = json.loads(prepared)
@@ -862,8 +859,6 @@ def execute_review(args, verification_resources):
         raise ReviewError("--path must name a file changed in this review")
     files = sorted((f for f in change.files if f.path in selected), key=lambda f: f.path)
     all_files = files + [f for f in change.files if f.path not in selected]
-    if args.change:
-        args.inline_previous_paths = {file.path: file.previous for file in files if file.previous}
     project = getattr(args, "managed_project", None)
     wanted = scanners.inputs(files) if args.change else set()
     static = scanners.ci_results(args.expected_change_url, change.head, root, wanted, args.scanner_ci or {})
