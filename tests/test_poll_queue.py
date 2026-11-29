@@ -1,5 +1,5 @@
 import argparse
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 import errno
 from datetime import datetime, timezone
 import io
@@ -477,15 +477,20 @@ class RequestRowTests(unittest.TestCase):
             with self.subTest(options=options), self.assertRaises(ReviewError):
                 self.review(*options)
 
-    def enter(self, *options, failing=None, leaving=None):
+    def enter(self, *options, failing=None, cleanup=None):
         # The review child's entry point, as the poller starts it, with the review itself replaced.
         project = dict(provider="github", url="https://github.com/acme/api", checkout=str(self.state),
                        requester_ids=[7])
         argv = ["cursor-review", "--change", "acme/api#3", "--expected-change-url",
                 project_from(project).change_url(3), "--max-input-tokens", "6000", *options]
+        def resources():
+            stack = ExitStack()
+            if cleanup:
+                stack.callback(cleanup)
+            return stack
         with patch("sys.argv", argv), patch("cursor_pr.cli.run_request", side_effect=failing, return_value=(
                 {"state": "reviewed", "publication": "posted-or-already-present"}, 0)) as request, \
-                patch("cursor_pr.cli.tempfile.TemporaryDirectory", side_effect=leaving or tempfile.TemporaryDirectory), \
+                patch("cursor_pr.cli.ExitStack", side_effect=resources), \
                 patch.dict(os.environ, {"CURSOR_REVIEW_POLLER_CHILD": "1", "REVIEW_STATE_DIR": str(self.state),
                                         "REVIEW_FORGE_PROJECT": json.dumps(project)}), \
                 patch("sys.stderr", new_callable=io.StringIO) as err:
@@ -508,17 +513,10 @@ class RequestRowTests(unittest.TestCase):
         self.assertEqual(self.row()[0], "reviewed")  # Not a failed review.
 
     def test_review_settles_its_row_before_its_cleanup_can_fail(self):
-        state = self.state  # A directory of the test's own, so nothing lands in the shared temporary one.
+        def cleanup():
+            raise OSError("Directory not empty")
 
-        class Stuck:
-            # The settings directory of the review, which cannot be removed afterwards.
-            def __enter__(self):
-                return str(state)
-
-            def __exit__(self, *raised):
-                raise OSError("Directory not empty")
-
-        code, request, err = self.enter(*self.options, leaving=lambda **kwargs: Stuck())
+        code, request, err = self.enter(*self.options, cleanup=cleanup)
         request.assert_called_once()
         self.assertEqual((code, "Directory not empty" in err), (2, True))
         self.assertEqual(self.row()[0], "reviewed")
@@ -600,22 +598,22 @@ class RequestRowTests(unittest.TestCase):
         # The review child as the poller starts it, waiting on a command, when its supervisor asks it
         # to stop. The command holds a lock while it runs and the review says when its cleanup ran.
         waiting = f"""import subprocess, sys
-from contextlib import contextmanager
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 from cursor_pr import cli
 state = Path({str(self.state)!r})
-@contextmanager
-def settings(**kwargs):
-    try:
-        yield str(state)
-    finally:
-        (state / "cleaned").touch()
-        {cleanup}
+def clean():
+    (state / "cleaned").touch()
+    {cleanup}
+def resources():
+    stack = ExitStack()
+    stack.callback(clean)
+    return stack
 def wait(args):
     subprocess.run([sys.executable, "-c", {BUSY!r}, str(state / "command")])
 sys.argv[0] = "cursor-review"
-with patch("cursor_pr.cli.tempfile.TemporaryDirectory", side_effect=settings), \\
+with patch("cursor_pr.cli.ExitStack", side_effect=resources), \\
         patch("cursor_pr.cli.run_request", side_effect=wait):
     sys.exit(cli.main())
 """

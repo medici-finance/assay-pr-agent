@@ -39,6 +39,12 @@ def well_formed(value):
             and type(value["cache_hit"]) is bool and type(value["missing_usage"]) is bool)
 
 
+class TransactionEnded(Exception):
+    """A usage statement failed in a way that made SQLite end the caller's whole transaction.
+
+    The caller repeats its own queue operation without usage, so usage never costs it."""
+
+
 def isolated(db, statements, failure):
     """Run usage statements in a savepoint of the caller's transaction.
 
@@ -52,10 +58,9 @@ def isolated(db, statements, failure):
         try:
             db.execute("ROLLBACK TO usage")
             db.execute("RELEASE usage")
-        except sqlite3.Error as lost:
-            # SQLite has already ended the whole transaction: the caller's error handling applies,
-            # with the cause that ended it.
-            raise error from lost
+        except sqlite3.Error:
+            # SQLite has already ended the whole transaction, for example on SQLITE_FULL.
+            raise TransactionEnded(str(error)) from error
         log.warning(failure)
         return False
     db.execute("RELEASE usage")
@@ -118,9 +123,10 @@ def provider_attempts(report, billed):
 def summary(report):
     """Numeric metadata only: no patch, source, model text or credential.
 
-    It reads the raw result that is saved for replay, where `cursor_*` carries every backend's counts."""
-    calls = report["cursor_invocations"]
-    billed = usage_totals(report.get("cursor_usage"))
+    It reads the raw result that is saved for replay. Results from older workers carry every
+    backend's counts under the deprecated `cursor_*` names."""
+    calls = report["model_invocations"] if "model_invocations" in report else report["cursor_invocations"]
+    billed = usage_totals(report.get("model_usage") if "model_invocations" in report else report.get("cursor_usage"))
     # An unknown call count (None) still keeps the reservations the passes record.
     attempts = provider_attempts(report, billed) if calls != 0 else []
     if calls and not attempts:
