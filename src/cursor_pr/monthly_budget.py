@@ -36,13 +36,13 @@ def reserve(state, scopes, tokens):
     """Take both allowances or neither. Interrupted calls retain their reservation."""
     if type(tokens) is not int or not 0 < tokens <= MAX_TOKENS:
         raise Denied("The estimated input size cannot be reserved")
-    month = datetime.now(timezone.utc).strftime("%Y-%m")
     try:
         database = state / NAME
         fd = os.open(database, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
         os.close(fd)
         with closing(sqlite3.connect(database, timeout=2)) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            month = datetime.now(timezone.utc).strftime("%Y-%m")
             db.execute("""CREATE TABLE IF NOT EXISTS allowances (
                 scope TEXT NOT NULL, month TEXT NOT NULL, reserved INTEGER NOT NULL,
                 PRIMARY KEY (scope, month))""")

@@ -28,7 +28,8 @@ class MonthlyBudgetTests(unittest.TestCase):
             except monthly_budget.Denied:
                 return False
 
-        with ThreadPoolExecutor(max_workers=6) as threads:
+        with patch.object(monthly_budget, "datetime") as clock, ThreadPoolExecutor(max_workers=6) as threads:
+            clock.now.return_value = datetime(2026, 11, 1, tzinfo=timezone.utc)
             self.assertEqual(sum(threads.map(reserve, range(12))), 4)
         with closing(sqlite3.connect(self.state / monthly_budget.NAME)) as db:
             self.assertEqual(dict(db.execute("SELECT scope,reserved FROM allowances")), {
