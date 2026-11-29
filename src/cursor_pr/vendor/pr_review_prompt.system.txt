@@ -31,7 +31,7 @@ The output must be a JSON object equivalent to type $PRReview, according to the 
 =====
 
 class KeyIssuesComponentLink(BaseModel):
-    relevant_file: str = Field(description="The JSON string after `## File:`, using its exact value including whitespace and escaped characters")
+    relevant_file: str = Field(description="Decode the JSON string after `## File:` to get the exact filename, including whitespace. Encode that filename as a JSON string in the answer")
     issue_header: str = Field(description="One or two word title for the issue. For example: 'Possible Bug', etc.")
     issue_content: str = Field(description="A short and concise description of the issue, why it matters, and the specific scenario or input that triggers it. Do not mention line numbers in this field.")
     start_line: int = Field(description="The start line that corresponds to this issue in the relevant file")
