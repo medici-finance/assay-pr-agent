@@ -425,6 +425,10 @@ def reconcile(stream, timeout=PROBE_TIMEOUT):
     # KEDA scalers and HPAs (which can scale from zero where HPAScaleToZero is enabled).
     scaled = {doc.get("spec", {}).get("scaleTargetRef", {}).get("name") for doc in workloads
               if group(doc) in ("keda.sh", "autoscaling")}
+    # An Argo Rollout with a workloadRef runs pods from a zero-replica Deployment's template, so
+    # that Deployment counts as scaled: it is probed and never applied before the probe.
+    scaled |= {(doc.get("spec") or {}).get("workloadRef", {}).get("name") for doc in workloads
+               if (group(doc), doc["kind"]) == ("argoproj.io", "Rollout")}
     enabled = shepherd and (shepherd["spec"].get("replicas", 1) != 0 or SHEPHERD in scaled)
     runtimes = [reviewer] + ([shepherd] if enabled else [])
     for namespace in namespaces:

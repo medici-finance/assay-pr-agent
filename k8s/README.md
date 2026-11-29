@@ -239,7 +239,8 @@ KEDA scalers it pauses at zero, are applied before the probe. A workload that
 a KEDA scaler targets is never applied before the probe, even at zero
 replicas; only the scaler's pause is, and KEDA then scales the workload down.
 HorizontalPodAutoscalers, and KEDA `ScaledJob`s even when paused, are
-applied only after the probe. The helper reads scalers only from the
+applied only after the probe. A Deployment that an Argo Rollout names in
+`workloadRef` is treated the same way, and gets probed. The helper reads scalers only from the
 rendered overlay. A ScaledObject you removed from the overlay stays live in
 the cluster (the helper never deletes), and its target is then treated as
 unscaled. Delete such a scaler before reconciling: a live scaler that

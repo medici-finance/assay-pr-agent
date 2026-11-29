@@ -109,7 +109,8 @@ class ManualInstallTests(TestCase):
                 kinds = {item["kind"] for item in doc["items"]}
                 if kinds == {"NetworkPolicy"}:
                     events.append("policies")
-                elif "Deployment" in kinds and kinds <= {"Deployment", "ScaledObject", "HorizontalPodAutoscaler"}:
+                elif "Deployment" in kinds and kinds <= {"Deployment", "ScaledObject", "HorizontalPodAutoscaler",
+                                                         "Rollout"}:
                     events.append(("workloads", {item["metadata"]["name"]: item["spec"]["replicas"]
                                                  for item in doc["items"] if item["kind"] == "Deployment"}))
                 else:
@@ -324,6 +325,26 @@ class ManualInstallTests(TestCase):
         cluster = self.cluster(reach={"pr-agent-shepherd": True})
         self.fail_install(cluster, self.rendered_objects() + [hpa], "pr-agent-shepherd: .*reachable")
         self.assertNotIn(("HorizontalPodAutoscaler", "pr-agent-shepherd"), cluster["objects"])
+
+    def test_a_rollout_workload_ref_counts_as_running_its_deployment(self):
+        rollout = {"apiVersion": "argoproj.io/v1alpha1", "kind": "Rollout",
+                   "metadata": {"name": "shepherd-rollout", "namespace": "pr-agent-isolated"},
+                   "spec": {"replicas": 1, "workloadRef": {"apiVersion": "apps/v1", "kind": "Deployment",
+                                                           "name": "pr-agent-shepherd"}}}
+        objects = self.rendered_objects() + [rollout]
+        cluster = self.cluster()
+        self.install(cluster, objects)
+        self.assertIn("pr-agent-shepherd", cluster["checks"])
+        # A changed template for the referenced Deployment waits for the probe.
+        cluster["events"].clear()
+        cluster["reach"]["pr-agent-shepherd"] = True
+        for doc in objects:
+            if (doc["kind"], doc["metadata"]["name"]) == ("Deployment", "pr-agent-shepherd"):
+                doc["spec"]["template"]["metadata"]["annotations"] = {"site/revision": "2"}
+        with self.assertRaises(RuntimeError):
+            self.install(cluster, objects, clock=count(0, 1).__next__, timeout=20)
+        shepherd = cluster["objects"]["Deployment", "pr-agent-shepherd"]
+        self.assertNotIn("annotations", shepherd["spec"]["template"]["metadata"])
 
     def test_horizontal_pod_autoscalers_wait_for_the_probe(self):
         hpa = {"apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler",
