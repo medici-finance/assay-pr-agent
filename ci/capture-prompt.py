@@ -95,7 +95,7 @@ def main(argv):
 
     def capture(prompt, model, anchors, cache, source, **_):
         captured.append((prompt, anchors))
-        return {"findings": [], "cursor_usage": None}, False
+        return {"findings": [], "model_usage": None}, False
 
     def refuse(*_, **__):
         raise RuntimeError("capture-prompt must not start a model CLI")

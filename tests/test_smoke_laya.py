@@ -70,6 +70,12 @@ class SmokeTests(unittest.TestCase):
     def test_a_well_formed_answer_passes(self):
         self.run_smoke(GOOD)
 
+    def test_an_answer_tied_for_the_maximum_passes(self):
+        body = json.loads(json.dumps(GOOD))
+        body["answers"][0]["probabilities"] = {"nit": 0.1, "low": 0.4, "medium": 0.4, "high": 0.1}
+        body["answers"][0]["answer"] = "medium"
+        self.run_smoke(body)
+
     def test_malformed_answers_fail(self):
         def changed(edit):
             body = json.loads(json.dumps(GOOD))
@@ -85,6 +91,7 @@ class SmokeTests(unittest.TestCase):
             "no revision": changed(lambda b: b["model"].pop("revision")),
             "boolean probabilities": changed(lambda b: b["answers"][1].update(
                 probabilities={"yes": True, "no": False})),
+            "answer is not the most probable option": changed(lambda b: b["answers"][0].update(answer="nit")),
         }
         for name, body in cases.items():
             with self.subTest(name), self.assertRaises(SystemExit):

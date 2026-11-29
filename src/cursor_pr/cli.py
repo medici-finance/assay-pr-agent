@@ -18,8 +18,8 @@ import httpx
 from unidiff.errors import UnidiffParseError
 import yaml
 
-from . import (context, drift, engine, history, monthly_budget, outcomes, providers, receipt, sarif, scanners,
-               setting_references, severity)
+from . import (context, drift, engine, history, monthly_budget, outcomes, providers, receipt, requester_access,
+               review_rules, sarif, scanners, setting_references, severity, usage)
 from .scanners import fence
 from .login import auth_mode, login_directory
 from .setup import (locked, apply_saved_setup, load_provider_key, max_findings, max_input_tokens, state_dir,
@@ -32,11 +32,11 @@ from .checks import blob, go_report, scan_files
 from .sync import scan_checkout
 from . import forge_status, inline
 from .discovery import COMMANDS, DROPPED_COMMANDS, context_comments, help_text
-from .engine import (MAX_FINDINGS, CursorFailure, fit_verification, merge_findings, pack, prompt_advisories, rank,
+from .engine import (MAX_FINDINGS, ModelFailure, fit_verification, merge_findings, pack, prompt_advisories, rank,
                      render_sections, review, token_counts, tokens, visible_advisories)
 from .source import (ReviewError, ci_refs, classify_absent, commit, forge_change, local_change, open_change, post_comment,
                      valid_sha, withheld_identifiers)
-from . import visual
+from . import guidance_target, visual
 
 
 MAX_DEGRADED_ROWS = 50
@@ -264,6 +264,7 @@ def with_context(files, checks, packed, estimated, dropped, limit, cap, names, r
 
 def run_attempt(row, prompt, anchors, args, source, *, cap, timeout, originals=None, **options):
     """Run one pass and record billing data only for fresh provider calls."""
+    confirm_queued_writer(args)
     before = engine.started
     if args.explain_dropped and originals is None:
         options["explain_dropped"] = True
@@ -277,7 +278,7 @@ def run_attempt(row, prompt, anchors, args, source, *, cap, timeout, originals=N
     except monthly_budget.Denied as err:
         row.update(state="monthly-budget-skipped", model_invocations=0, budget_reason=str(err))
         return None, str(err), False
-    except CursorFailure as err:
+    except ModelFailure as err:
         row.update(state="failed", model_invocations=engine.started - before)
         if row["model_invocations"] and err.usage is not None:
             row["model_usage"] = err.usage
@@ -287,9 +288,15 @@ def run_attempt(row, prompt, anchors, args, source, *, cap, timeout, originals=N
         row.update(state="failed", model_invocations=engine.started - before)
         return None, str(err) if isinstance(err, ReviewError) else type(err).__name__, False
     row.update(state="cached" if cached else "called", model_invocations=engine.started - before)
-    if not cached and answer.get("cursor_usage") is not None:
-        row["model_usage"] = answer["cursor_usage"]
+    usage = answer.get("model_usage", answer.get("cursor_usage"))
+    if not cached and usage is not None:
+        row["model_usage"] = usage
     return answer, None, False
+
+
+def attempt_record(row):
+    totals = receipt.usage_totals(row.get("model_usage"))
+    return {"model_invocations": row["model_invocations"], "usage_complete": {"input", "output"} <= totals.keys()}
 
 
 def run_pass(row, prompt, anchors, args, source, *, cap, timeout, originals=None, retry_head=None, remaining=0, **options):
@@ -300,13 +307,16 @@ def run_pass(row, prompt, anchors, args, source, *, cap, timeout, originals=None
     cost = row["estimated_input_tokens"]
     decision = retry_head() if cost <= remaining else "budget-unavailable"
     row["retry"] = {"state": decision, "first_usage_reported": "model_usage" in row}
+    # Per provider attempt: whether it called the provider and reported both input and output.
+    attempts = [attempt_record(row)]
     if decision != "admitted":
         return answer, error
 
     # The second attempt reserves its own prompt against any monthly allowance.
     second = {"estimated_input_tokens": cost}
     retried, retry_error, _ = run_attempt(second, prompt, anchors, args, source, cap=cap, timeout=timeout, **options)
-    row["retry"].update(state=second["state"], second_usage_reported="model_usage" in second)
+    row["retry"].update(state=second["state"], second_usage_reported="model_usage" in second,
+                        attempts=[*attempts, attempt_record(second)])
     if second["state"] == "monthly-budget-skipped":
         # Nothing was reserved or called, so the pass keeps its first estimate and the timeout error.
         row["budget_reason"] = second["budget_reason"]
@@ -490,6 +500,62 @@ def fit_tier_comment(header, findings, coverage, extra_coverage, outside, detail
     return body + "".join(model) + skipped + outside_text + evidence + end
 
 
+GUIDANCE_UNAVAILABLE = {
+    "not-default-branch": "Repository guidance not applied: the change does not target the default branch.",
+    "default-branch-unknown": "Repository guidance not applied: the default branch could not be determined.",
+    "timed-out": "Repository guidance was not read: the lookup ran out of time.",
+    "base-unavailable": "Repository guidance was not read: the target commit could not be resolved or listed."}
+
+
+def verification_floor(plans, files, cap, model):
+    """Tokens of a status-only verification prompt for as many findings as the passes may return.
+
+    Findings are unknown until the passes answer, so each stands in as a finding on a planned line
+    with a title and message of VERIFICATION_FLOOR_TEXT characters, cited without surrounding lines.
+    """
+    lines = [(path, line) for _, _, locations, _ in plans for path, rows in sorted(locations.items())
+             for line in sorted(rows)[:1]]
+    if not lines:
+        return 0
+    count = cap * len(plans)
+    # Distinct numbers tokenize densely, unlike a run of one character, so the floor is not understated.
+    text = " ".join(str(number) for number in range(VERIFICATION_FLOOR_TEXT))
+    stand_ins = [{"path": path, "line": line, "end_line": line, "title": text[:60],
+                  "message": text[:VERIFICATION_FLOOR_TEXT]} for path, line in (lines * count)[:count]]
+    return tokens(engine.verification(stand_ins, files, 0, with_summary=False), model)
+
+
+VERIFICATION_FLOOR_TEXT = 600
+
+def guidance_rows(rule_report):
+    """Summary rows for repository guidance. A pass that failed before an answer did not apply its rules."""
+    if not rule_report:
+        return []
+    body = []
+    for name, details in rule_report["passes"].items():
+        if details.get("state") == "not sent":
+            if details["applied"]:
+                body.append(f"Repository guidance, {name}: not sent, the pass did not complete.")
+            continue
+        names = ", ".join(fence(path, 96) for path in details["applied"][:3])
+        remaining = max(0, len(details["applied"]) - 3)
+        if remaining:
+            names += f" and {remaining} more"
+        if names or details["omitted"]:
+            body.append(f"Repository guidance, {name}: {names or 'none applied'}. "
+                        f"{len(details['omitted'])} omitted for token budget.")
+    if rule_report["state"] in GUIDANCE_UNAVAILABLE:
+        body.append(GUIDANCE_UNAVAILABLE[rule_report["state"]])
+    if rule_report.get("timed_out"):
+        body.append("Repository guidance lookup ran out of time. Later rule files were not read.")
+    if rule_report["tree_capped"]:
+        body.append("Repository guidance discovery could not cover every reviewed path. Remaining paths are unknown.")
+    if rule_report["omitted"] or rule_report["unread_matching_rules"]:
+        body.append(f"Repository guidance files skipped: {len(rule_report['omitted'])}. "
+                    f"Matching rule files left unread: {rule_report['unread_matching_rules']}.")
+    return body
+
+
 def evidence(report):
     """Scanner, history and drift rows. None of it comes from the model or enters a prompt."""
     body = []
@@ -505,6 +571,7 @@ def evidence(report):
         body.extend(["", *history.summary(report["qualgen"]), ""])
     if "drift" in report:
         body.extend(["", *drift.summary(report["drift"]), ""])
+    body.extend(guidance_rows(report.get("review_rules")))
     return body
 
 
@@ -690,6 +757,7 @@ def publish(address, head, report, *, project=None, state=None):
         body.extend(["", *history.summary(report["qualgen"]), ""])
     if "drift" in report:
         body.extend(["", *drift.summary(report["drift"]), ""])
+    body.extend(guidance_rows(report.get("review_rules")))
     if "setting_references" in report:
         body.extend(setting_references.summary(report["setting_references"]))
     if not_reviewable := report.get("not_reviewable"):
@@ -740,6 +808,10 @@ class Stopped(SystemExit):
     pass
 
 
+class WriterRecheckDeferred(ReviewError):
+    """The first unpaid writer permission check was inconclusive and the request is back in the queue."""
+
+
 # Set once the supervisor has asked this review to stop.
 stopping = False
 
@@ -764,35 +836,95 @@ def open_queue(args):
     return closing(sqlite3.connect(args.queue.resolve().as_uri() + "?mode=rw", uri=True))
 
 
-def claim_head(args, head):
+def claim_head(args, head, provider=None):
     # The row of the request under review takes the head before any other work. A repeat of the
     # request finds the head of its interrupted start there and is refused at another. Read and
     # written in one transaction on the row the poller reads, so the two cannot disagree.
     try:
-        with open_queue(args) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            row = db.execute("""SELECT head, prepared FROM requests WHERE project=? AND number=? AND comment=?
-                AND status='started'""", request_row(args)).fetchone()
-            if row is None:
-                raise ReviewError("The queue has no running request for this review")
-            if row[0] and row[0] != head:
-                raise ReviewError(f"Change is at {head}, not at {row[0]}, the head of its interrupted start")
-            db.execute("UPDATE requests SET head=? WHERE project=? AND number=? AND comment=?",
-                       (head, *request_row(args)))
-            return row[1]
+        try:
+            return claim_row(args, head, provider)
+        except usage.TransactionEnded as err:
+            # The usage write ended the transaction. The claim does not depend on it: claim again without it.
+            print(f"cursor-review: review usage was not recorded: {err}", file=sys.stderr)
+            return claim_row(args, head, None)
     except sqlite3.Error as err:
         raise ReviewError(f"Review queue: {err}") from err
 
 
-def prepare_publication(args, report, code):
-    # A restart can retry the same publication without repeating a model call or changing its text.
-    try:
+def claim_row(args, head, provider):
+    with open_queue(args) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("""SELECT head, prepared FROM requests WHERE project=? AND number=? AND comment=?
+            AND status='started'""", request_row(args)).fetchone()
+        if row is None:
+            raise ReviewError("The queue has no running request for this review")
+        if row[0] and row[0] != head:
+            raise ReviewError(f"Change is at {head}, not at {row[0]}, the head of its interrupted start")
+        db.execute("UPDATE requests SET head=? WHERE project=? AND number=? AND comment=?",
+                   (head, *request_row(args)))
+        if provider is not None and row[1] is None:
+            # A fresh execution is admitted with the head it claims. A prepared replay keeps its own
+            # and never consults the provider setting.
+            try:
+                name = provider()
+            except ValueError:
+                name = None  # The review reports the setting itself; the claim stands without usage.
+            if name is not None and (attempt := usage.start(db, request_row(args), name)) is not None:
+                args.usage_attempt = attempt
+        return row[1]
+
+
+def confirm_queued_writer(args):
+    project = getattr(args, "forge_project", None)
+    if not getattr(args, "request", None) or project is None or project.requester_policy != requester_access.FORGE_WRITE:
+        return
+    job = request_row(args)
+    with open_queue(args) as db:
+        row = db.execute("""SELECT requester FROM requests WHERE project=? AND number=? AND comment=?
+            AND status='started'""", job).fetchone()
+    decision = requester_access.allowed(project, job[1], row[0]) if row is not None else False
+    if decision is True:
+        # Once a pass has been authorized, it may have reserved tokens even if it produced no result.
+        args.writer_pass_authorized = True
+        return
+    if (decision is None and job[2] > 0 and getattr(args, "own_row", False)
+            and not getattr(args, "writer_pass_authorized", False)):
         with open_queue(args) as db, db:
+            # A prior interrupted start can also have spent. Restore the attempt counter only on
+            # this process's first definitely unpaid start, and record the deferral across restarts.
+            deferred = db.execute("""UPDATE requests SET status='queued', attempts=attempts-1,
+                writer_recheck_deferred=1 WHERE project=? AND number=? AND comment=? AND status='started'
+                AND requester=? AND attempts=1 AND head!='' AND prepared IS NULL AND writer_recheck_deferred=0""",
+                                  (*job, row[0])).rowcount
+        if deferred:
+            raise WriterRecheckDeferred("The requester's permission check was unavailable. The request was queued again.")
+    raise ReviewError("The requester could not be authorized before inference")
+
+
+def prepare_publication(args, report, code, *, publication=True):
+    # A restart can retry the same publication without repeating a model call or changing its text.
+    # The execution's usage settles in the same transaction, so a saved publication is never unaccounted.
+    try:
+        try:
+            save_prepared(args, report, code, publication, getattr(args, "usage_attempt", None))
+        except usage.TransactionEnded as err:
+            # The usage write ended the transaction. The publication does not depend on it: save it without usage.
+            print(f"cursor-review: review usage was not recorded: {err}", file=sys.stderr)
+            if publication:
+                save_prepared(args, report, code, publication, None)
+    except sqlite3.Error as err:
+        raise ReviewError(f"Review queue: {err}") from err
+
+
+def save_prepared(args, report, code, publication, attempt):
+    with open_queue(args) as db, db:
+        if publication:
             db.execute("""UPDATE requests SET prepared=? WHERE project=? AND number=? AND comment=?
                 AND status='started' AND head=? AND prepared IS NULL""",
                        (json.dumps([report, code]), *request_row(args), report["head"]))
-    except sqlite3.Error as err:
-        raise ReviewError(f"Review queue: {err}") from err
+        # Only a fresh execution carries an attempt. A replay's usage was settled with its publication.
+        if attempt:
+            usage.record(db, request_row(args), attempt, report)
 
 
 def settle(args, status):
@@ -898,7 +1030,7 @@ def help_answer(args):
         # A prepared report is not looked for: the answer is the same text every time.
         claim_head(args, change["headSha"])
     return {"provider": providers.provider(), "source": change["url"], "head": change["headSha"], "state": "reviewed",
-            "help": sorted(COMMANDS), "findings": [], "cursor_invocations": 0, "cursor_usage": None}, 0
+            "help": sorted(COMMANDS), "findings": [], "model_invocations": 0, "model_usage": None}, 0
 
 
 def execute_review(args, verification_resources):
@@ -944,7 +1076,7 @@ def execute_review(args, verification_resources):
     if args.request:
         if not getattr(args, "own_row", False):
             raise ReviewError("The request's row was not checked against the change")
-        prepared = claim_head(args, change.head)
+        prepared = claim_head(args, change.head, provider=providers.provider)
         if prepared is not None:
             report, code = json.loads(prepared)
             return report, code
@@ -968,7 +1100,7 @@ def execute_review(args, verification_resources):
             number = args.change.rsplit("#", 1)[1]
             if args.expected_change_url != project.change_url(number):
                 raise ReviewError("Managed checkout and reviewed project differ")
-            resources = getattr(args, "sarif_resources", verification_resources if args.tier != "regular" else stack)
+            resources = getattr(args, "sarif_resources", stack if args.visual else verification_resources)
             checkout = resources.enter_context(scan_checkout(root, project, number, change.head))
             if hasattr(args, "sarif_resources"):
                 args.sarif_checkout = checkout
@@ -1121,6 +1253,30 @@ def execute_review(args, verification_resources):
     counts = receipt.count_files(all_files, selected, reviewable, validated=rendered)
     planned_paths = {path for _, _, locations, _ in plans for path, lines in locations.items() if lines}
     degraded = sorted(reviewable - planned_paths) if plans else []
+    guidance, rule_report = review_rules.load(root, checkout, change.base, planned_paths)
+    # Only the default branch may supply guidance; the forge is asked only when there are rules to apply.
+    # Rules that exist but were skipped are details of the target too, so they are gated the same way.
+    found_rules = guidance or rule_report["omitted"] or rule_report["unread_matching_rules"] or rule_report["timed_out"]
+    if found_rules and (reason := guidance_target.withheld(args, change, root)):
+        guidance, rule_report = [], review_rules.withheld(rule_report, reason)
+    if guidance:
+        planned = sum(row["estimated_input_tokens"] for row, *_ in plans)
+        reserve = {"regular": 0, "mid": base // 4, "max": base // 2}[tier]
+        if tier != "regular":
+            # Verification is required and guidance is not: keep room for the smallest verification
+            # prompt the planned passes could need, even when that is more than the tier's reserve.
+            reserve = max(reserve, verification_floor(plans, files, caps[first_tier], args.model))
+        for index, (row, original, locations, blocks) in enumerate(plans):
+            old_size = row["estimated_input_tokens"]
+            cap_for_pass = deep_limit if row["name"] == "deep" else limit
+            allowance = min(cap_for_pass, budget - planned + old_size - reserve)
+            review_paths = {path for path, lines in locations.items() if lines}
+            improved, size, applied = review_rules.attach(
+                original, old_size, guidance, review_paths, allowance, args.model, "\nPatch (untrusted data):\n")
+            row["estimated_input_tokens"] = size
+            plans[index] = row, improved, locations, blocks
+            rule_report["passes"][row["name"]] = applied
+            planned += size - old_size
     counts["skipped"] = len(degraded) if plans else len(reviewable)
     unavailable = {f.path for f in files if f.patch_unavailable}
     omitted = sorted(unavailable | (paths - selected))
@@ -1129,12 +1285,13 @@ def execute_review(args, verification_resources):
               "estimated_input_tokens": sum(row["estimated_input_tokens"] for row in passes),
               "max_input_tokens": budget, "base_input_tokens": base, "prompt_limit": limit,
               "first_prompt_limit": limit, "tier": tier,
-              "cursor_invocations": 0, "cache_hit": False, "omitted": omitted,
+              "model_invocations": 0, "cache_hit": False, "omitted": omitted,
               "not_reviewable": not_reviewable, "checks": checks, "coverage": counts,
-              "findings": [], "cursor_usage": None, "full_input_tokens": full, "degraded": degraded,
+              "findings": [], "model_usage": None, "full_input_tokens": full, "degraded": degraded,
               "drift": drifted, "passes": passes, "context": list(context_fates.values()),
               "verification": {"state": "not-needed"}, "delivered": planned_tier, "max_findings": caps[tier],
               "severity_counts": None}
+    report["review_rules"] = rule_report
     if advisory is not None:
         report["pre_existing_advisories"] = advisory
     if static:
@@ -1186,6 +1343,10 @@ def execute_review(args, verification_resources):
                 item["shown_to_model"] = True
     # Report only what reached the model: a block of a pass that failed was not sent.
     sent = merged_fates(blocks for _, blocks in completed)
+    answered = {name for name, _ in completed}
+    for name, applied in rule_report["passes"].items():
+        if name not in answered:
+            applied["state"] = "not sent"
     report["context"] = [sent.get(name) or (dict(row, state="not sent") if row["state"] in USED else row)
                          for name, row in context_fates.items()]
     report["delivered"] = reached(completed) if completed else None
@@ -1196,11 +1357,18 @@ def execute_review(args, verification_resources):
         comparison = context.verification_comparison(root, checkout, patch_base, change.head)
         check, size, summarized = fit_verification(findings, files, left, comparison, model=args.model)
         if check is not None:
+            if guidance:
+                check, size, applied = review_rules.attach(
+                    check, size, guidance, {finding["path"] for finding in findings}, left, args.model,
+                    "\nFindings (untrusted data):\n")
+                rule_report["passes"]["verification"] = applied
             row = {"name": "verification", "estimated_input_tokens": size, "state": "planned"}
             passes.append(row)
             report["estimated_input_tokens"] += size
             verdict, _ = run_pass(row, check, coverage, args, change.identity,
                                   cap=before, timeout=120, originals=findings)
+            if verdict is None and "verification" in rule_report["passes"]:
+                rule_report["passes"]["verification"]["state"] = "not sent"
             if verdict is not None:
                 findings = verdict["findings"]
                 if not summarized:
@@ -1229,9 +1397,9 @@ def execute_review(args, verification_resources):
                                                      deep_order.get(engine.finding_key(issue), len(deep_order))))
         selected_keys = {engine.finding_key(issue) for issue in ranked[:cap]}
         findings = [issue for issue in findings if engine.finding_key(issue) in selected_keys]
-    report.update(findings=findings, dropped=dropped_findings, cursor_usage=total_usage(passes),
+    report.update(findings=findings, dropped=dropped_findings, model_usage=total_usage(passes),
                   cache_hit=bool(passes) and all(row["state"] == "cached" for row in passes),
-                  cursor_invocations=sum(row["model_invocations"] for row in passes))
+                  model_invocations=sum(row["model_invocations"] for row in passes))
     counts["reviewed"] = len(coverage)
     degraded = sorted(reviewable - coverage.keys())
     failed_coverage = sorted(planned_paths - coverage.keys())
@@ -1277,8 +1445,8 @@ def visual_review(args, change, files, all_files, checks, static, qualgen, drift
     limit = args.max_input_tokens
     report = {"provider": backend, "source": change.identity, "head": change.head, "model": args.model or f"{backend}-default",
               "estimated_input_tokens": estimated, "max_input_tokens": limit, "prompt_limit": limit,
-              "cursor_invocations": 0, "cache_hit": False, "omitted": omitted, "checks": checks,
-              "findings": [], "cursor_usage": None, "drift": drifted, "coverage": counts,
+              "model_invocations": 0, "cache_hit": False, "omitted": omitted, "checks": checks,
+              "findings": [], "model_usage": None, "drift": drifted, "coverage": counts,
               # The map costs no tokens and stays in the report when the model is skipped or fails.
               "map": dict(visual.survey(files), shown=sorted(shown))}
     if static:
@@ -1297,7 +1465,7 @@ def visual_review(args, change, files, all_files, checks, static, qualgen, drift
         # The visual prompt has its own parser and cache namespace.
         answer, error = run_pass(row, prompt, anchors, args, change.identity, cap=MAX_FINDINGS, timeout=TIMEOUTS["regular"],
                                  parse=visual.parse_answer, version=visual.VERSION)
-        report.update(cursor_invocations=row["model_invocations"], cursor_usage=row.get("model_usage"))
+        report.update(model_invocations=row["model_invocations"], model_usage=row.get("model_usage"))
         if row["state"] == "monthly-budget-skipped":
             report["monthly_budget"] = row["budget_reason"]
         if answer is None:
@@ -1305,7 +1473,7 @@ def visual_review(args, change, files, all_files, checks, static, qualgen, drift
             counts["failed"] = len(shown)
             return dict(report, state="model-unavailable", error=error), 2
         counts["reviewed"] = len(shown)
-        report.update({name: value for name, value in answer.items() if name != "cursor_usage"}, cache_hit=row["state"] == "cached")
+        report.update({name: value for name, value in answer.items() if name not in ("model_usage", "cursor_usage")}, cache_hit=row["state"] == "cached")
     incomplete = bool(omitted or any(c["state"] != "complete" for c in [*checks, *static.values()]))
     report["state"] = "partial" if incomplete else ("reviewed" if has_text else "empty")
     return report, 2 if incomplete else 0
@@ -1335,16 +1503,24 @@ def finish_request(args, report, code):
     if args.request:
         # Only a review asked for by comment can point at another comment command: a poller reads it.
         report["comment_request"] = True
+    # Older workers recorded authoritative metrics under the Cursor names. A cached visual
+    # answer from a new worker can also have leaked its model_usage into that older report.
+    if "model_invocations" not in report:
+        report.update(model_invocations=report.get("cursor_invocations"), model_usage=report.get("cursor_usage"))
     if args.request and args.post:
-        prepare_publication(args, report, code)
+        # Older workers read raw provider metrics from these names when resuming a queued post.
+        prepare_publication(args, dict(report, cursor_invocations=report["model_invocations"],
+                                       cursor_usage=report["model_usage"]), code)
+    elif args.request and getattr(args, "usage_attempt", None):
+        # Nothing is published, so the usage record is advisory and a queue error must not cost the result.
+        try:
+            prepare_publication(args, report, code, publication=False)
+        except (ReviewError, OSError, RuntimeError) as err:  # RuntimeError: a symlink loop before Python 3.13.
+            print(f"cursor-review: could not record review usage: {err}", file=sys.stderr)
     outcome_plan = report.pop("_outcome_plan", None)
-    backend = report["provider"]
-    if backend != "cursor":
-        report["model_invocations"] = report["cursor_invocations"]
-        report["model_usage"] = report["cursor_usage"]
-        report.update(cursor_invocations=0, cursor_usage=None)
-    else:
-        report.update(model_invocations=report["cursor_invocations"], model_usage=report["cursor_usage"])
+    cursor = report["provider"] == "cursor"
+    report["cursor_invocations"] = report["model_invocations"] if cursor else 0
+    report["cursor_usage"] = report["model_usage"] if cursor else None
     if "help" not in report:
         # The answer to /help reviews nothing, so it has no cost or coverage to account for.
         report["receipt"] = receipt.build(report)
@@ -1438,10 +1614,6 @@ def main():
                 args.forge_project = project
                 args.forge_state = state
                 args.managed_project = project if project.managed else None
-            clean = stack.enter_context(tempfile.TemporaryDirectory(prefix="pr-agent-settings-"))
-            os.chdir(clean)
-            from pr_agent.algo.git_patch_processing import to_hunk_only_patch  # noqa: F401
-            from pr_agent.algo.token_handler import TokenEncoder  # noqa: F401
             os.chdir(args.repo)
             if args.sarif:
                 args.sarif_resources = stack
@@ -1457,6 +1629,9 @@ def main():
                 return status
         print(json.dumps(report, ensure_ascii=True, indent=2), flush=True)
         return status
+    except WriterRecheckDeferred as err:
+        print(f"cursor-review: {err}", file=sys.stderr)
+        return 2
     except (ReviewError, OSError, ValueError, TypeError, KeyError, AttributeError,
             UnidiffParseError, yaml.YAMLError, subprocess.TimeoutExpired) as err:
         if stopping:
