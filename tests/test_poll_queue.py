@@ -427,13 +427,15 @@ class QueueRestartTests(unittest.TestCase):
                     FROM requests WHERE comment=?""", comment), [("reviewed", 2, original, None, None, None)])
                 self.assertIsNone(jobs.next())
 
-    def test_interruption_after_replacement_publication_recovers_the_new_head(self):
+    def test_replacement_publication_preserves_the_review_result_including_after_interruption(self):
         original, replacement = "a" * 40, "b" * 40
         jobs = Jobs(self.state)
         write_receipt, write_marker = source.durable_private_file, source.private_file
-        cases = ((81, True, "receipt"), (82, False, "inline"), (83, True, "marker"))
-        for comment, original_posted, interrupted_at in cases:
-            with self.subTest(original_posted=original_posted, interrupted_at=interrupted_at):
+        cases = ((81, True, "receipt", "partial"), (82, False, "inline", "partial"), (83, True, "marker", "partial"),
+                 (84, True, "inline", "over-budget"), (85, True, None, "model-unavailable"),
+                 (86, False, None, "over-budget"))
+        for comment, original_posted, interrupted_at, replacement_state in cases:
+            with self.subTest(original_posted=original_posted, interrupted_at=interrupted_at, state=replacement_state):
                 job = (self.gh.key, 3, comment)
                 jobs.enqueue(*job)
                 self.assertEqual(jobs.next(), job)
@@ -448,7 +450,7 @@ class QueueRestartTests(unittest.TestCase):
                 def execute(review_args):
                     head = review_args.expected_head or original
                     cli.claim_head(review_args, head)
-                    return (dict(head=head, state="reviewed" if head == original else "partial",
+                    return (dict(head=head, state="reviewed" if head == original else replacement_state,
                                  provider="cursor", cursor_invocations=0, cursor_usage=None), 0 if head == original else 2)
 
                 def publish(address, head, report, **options):
@@ -470,9 +472,12 @@ class QueueRestartTests(unittest.TestCase):
 
                 def inline_outcome(review_args, report):
                     if report["head"] == replacement:
-                        raise cli.Stopped("interrupted during replacement inline publication")
+                        if interrupted_at:
+                            raise cli.Stopped("interrupted after replacement publication")
+                        return {"inline_publication": "skipped"}
                     return {"inline_publication": "stale"}
 
+                expect_stop = self.assertRaises(cli.Stopped) if interrupted_at else nullcontext()
                 with patch.object(cli, "execute", side_effect=execute), \
                      patch.object(cli, "publish", side_effect=publish) as summaries, \
                      patch.object(source, "run_forge"), \
@@ -482,17 +487,25 @@ class QueueRestartTests(unittest.TestCase):
                      patch.object(cli.forge_status, "outcome", return_value="skipped"), \
                      patch.object(cli.inline, "outcome", side_effect=inline_outcome), \
                      patch.object(cli, "open_change", return_value=([3], {"headSha": replacement})), \
-                     self.assertRaises(cli.Stopped):
-                    cli.run_request(args)
+                     expect_stop:
+                    report, code = cli.run_request(args)
                 self.assertEqual([call.args[1] for call in summaries.call_args_list], [original, replacement])
-                if original_posted:
+                keep_original = original_posted and replacement_state != "partial"
+                final_head, final_state = (original, "reviewed") if keep_original else (replacement, replacement_state)
+                if not interrupted_at:
+                    self.assertEqual((report["head"], report["state"], code), (final_head, final_state, 0 if keep_original else 2))
+                    self.assertNotIn("superseded_head", report)
+                    if keep_original:
+                        self.assertEqual(report["replacement_failure"], {"head": replacement, "reason": replacement_state})
+                    cli.settle(args, cli.review_outcome(report), head=report["head"])
+                elif original_posted:
                     jobs, logged = self.restart()
-                    self.assertIn(f"kept its published summary at {replacement}", logged[0])
+                    self.assertIn(f"kept its published summary at {final_head}", logged[0])
                 else:
                     with self.assertLogs("cursor_pr.poll", level="WARNING"):
-                        self.assertEqual(jobs.finish(job, "failed"), "partial")
+                        self.assertEqual(jobs.finish(job, "failed"), final_state)
                 self.assertEqual(self.sql("""SELECT status, attempts, head, prepared, fallback_head, fallback_status
-                    FROM requests WHERE comment=?""", comment), [("partial", 2, replacement, None, None, None)])
+                    FROM requests WHERE comment=?""", comment), [(final_state, 2, final_head, None, None, None)])
                 self.assertIsNone(jobs.next())
                 self.assertFalse(source.replacement_receipt(self.state, job, replacement).exists())
                 self.assertEqual(marker.is_file(), interrupted_at != "receipt")

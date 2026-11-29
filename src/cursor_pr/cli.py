@@ -1522,16 +1522,26 @@ def account_review_attempts(result, other):
     return combined
 
 
+def has_review_result(report):
+    return report["state"] in ("reviewed", "empty", "degraded", "partial")
+
+
 def run_request(args):
     report, code = review_and_publish(args)
-    if (not inline.requested(args) or args.expected_head is not None or args.help_comment or args.visual
-            or (report.get("publication") != "failed" and report.get("inline_publication") not in ("failed", "stale"))):
+    if not inline.requested(args) or args.expected_head is not None or args.help_comment or args.visual:
+        return report, code
+    original_published = report.get("publication") == "posted-or-already-present"
+    if original_published:
+        interrupted = report.get("inline_publication") in ("failed", "stale")
+    else:
+        interrupted = report.get("publication_failure_stage") == "summary"
+    if not interrupted:
         return report, code
 
     # A refused publication can have many causes. Retarget only when the same open change
     # confirms a different SHA. The forge still checks the SHA of every write independently.
     previous = report["head"]
-    original_published = report.get("publication") == "posted-or-already-present"
+    keep_original = original_published and has_review_result(report)
     if args.request and original_published and not remember_published_summary(args, previous, report["state"]):
         return report, code
     try:
@@ -1549,17 +1559,22 @@ def run_request(args):
             return report, code
         args.expected_head = head
         args.usage_attempt = None  # The replacement has its own usage record, if admission succeeds.
-        fresh, fresh_code = review_and_publish(args, replacement=True)
+        fresh, fresh_code = review_and_publish(args, replacement=True, keep_original=keep_original)
     except REQUEST_ERRORS as err:
         if stopping:
             raise
         reason = str(err) or type(err).__name__
     else:
         if fresh["publication"] == "posted-or-already-present":
-            return dict(account_review_attempts(fresh, report), superseded_head=previous), fresh_code
-        if not original_published:
+            if has_review_result(fresh):
+                return dict(account_review_attempts(fresh, report), superseded_head=previous), fresh_code
+            if not keep_original:
+                return account_review_attempts(fresh, report), fresh_code
+            reason = fresh["state"]
+        elif not original_published:
             return account_review_attempts(fresh, report), fresh_code
-        reason = fresh["publication_error"]
+        else:
+            reason = fresh["publication_error"]
     finally:
         args.expected_head = None
 
@@ -1570,7 +1585,7 @@ def run_request(args):
     return (account_review_attempts(result, fresh) if fresh is not None else result), code
 
 
-def review_and_publish(args, *, replacement=False):
+def review_and_publish(args, *, replacement=False, keep_original=False):
     args.outcome_evidence = args.outcome_seen = None
     report, code = execute(args)
     # Counts come only from this run's ledger commit after the post.
@@ -1583,7 +1598,10 @@ def review_and_publish(args, *, replacement=False):
             report["_outcome_plan"] = outcomes.publication_plan(*args.outcome_evidence, seen=args.outcome_seen)
         except Exception as err:  # Tracking is optional; no ledger failure may block publication.
             print(f"cursor-review: finding ledger plan failed: {type(err).__name__}", file=sys.stderr)
-    return finish_request(args, report, code, replacement=replacement)
+    # A posted diagnostic still describes the new SHA. It cannot replace a usable result
+    # in either the live report or restart recovery.
+    recover_replacement = replacement and (not keep_original or has_review_result(report))
+    return finish_request(args, report, code, replacement=recover_replacement)
 
 
 def finish_request(args, report, code, *, replacement=False):
@@ -1621,7 +1639,8 @@ def finish_request(args, report, code, *, replacement=False):
         report["receipt"] = receipt.build(report)
     if preparation_error is not None:
         # The model has already run. Preserve its accounting even when preparing the post failed.
-        return dict(report, publication="failed", publication_error=str(preparation_error)), 2
+        return dict(report, publication="failed", publication_error=str(preparation_error),
+                    publication_failure_stage="queue"), 2
     if args.post:
         options = {}
         if replacement:
@@ -1632,7 +1651,8 @@ def finish_request(args, report, code, *, replacement=False):
             publish(args.change, report["head"], report, project=getattr(args, "forge_project", None),
                     state=getattr(args, "forge_state", None), **options)
         except (ReviewError, OSError, ValueError, subprocess.TimeoutExpired) as err:
-            return dict(report, publication="failed", publication_error=str(err) or type(err).__name__), 2
+            return dict(report, publication="failed", publication_error=str(err) or type(err).__name__,
+                        publication_failure_stage="summary"), 2
         report["publication"] = "posted-or-already-present"
         if (replacement and args.request and receipt_state(args.replacement_receipt) != report["state"]
                 and not remember_published_summary(args, report["head"], report["state"], attempt=2)):

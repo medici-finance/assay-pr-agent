@@ -179,15 +179,23 @@ class ReviewUsageTests(unittest.TestCase):
 
     def test_a_refused_publication_write_saves_neither_the_publication_nor_its_usage(self):
         args = self.started()
+        args.inline_comments = True
         cli.claim_head(args, "a" * 40, provider=lambda: "codex")
         with closing(sqlite3.connect(self.queue)) as db, db:
+            db.execute("UPDATE requests SET attempts=1")
             db.execute("""CREATE TRIGGER refuse BEFORE UPDATE OF prepared ON requests
                 WHEN NEW.prepared IS NOT NULL BEGIN SELECT RAISE(ABORT, 'refused'); END""")
-        with patch.object(cli, "execute", return_value=(raw(1, {"input_tokens": 81}), 0)), \
+        first = raw(1, {"input_tokens": 81})
+        second = dict(first, head="b" * 40)
+        with patch.object(cli, "execute", side_effect=[(first, 0), (second, 0)]) as execute, \
+             patch.object(cli, "open_change", return_value=(None, {"headSha": second["head"]})) as read_head, \
              patch.object(cli, "publish") as publish:
             report, code = cli.run_request(args)
         self.assertEqual((report["publication"], code, report["model_invocations"]), ("failed", 2, 1))
         self.assertIn("refused", report["publication_error"])
+        self.assertEqual(report["publication_failure_stage"], "queue")
+        execute.assert_called_once_with(args)
+        read_head.assert_not_called()
         publish.assert_not_called()
         self.assertIsNone(self.prepared())
         scope = usage.report(self.state, date(2000, 1, 1), date(2100, 1, 1))["repositories"][0]["providers"][0]
