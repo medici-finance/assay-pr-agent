@@ -496,12 +496,9 @@ def render_publication(format_summary, report, max_bytes):
 
 
 def tracked_summary(tracked):
-    if not tracked or not any(tracked[key] for key in ("fixed", "unaddressed", "gone", "repeated")):
+    if not tracked or not any(tracked.values()):
         return []
-    rate = f"{tracked['accept_rate']}%" if tracked["accept_rate"] is not None else "not available"
-    return [f"Tracked findings for this change: {tracked['fixed']} fixed and {tracked['unaddressed']} left unchanged "
-            f"at a later review (accept rate {rate}). {tracked['gone']} gone from the change with no sign of a fix. "
-            f"{tracked['repeated']} raised again. {tracked['open']} awaiting a later review."]
+    return [f"Tracked findings for this change: {tracked['open']} open. {tracked['repeated']} repeat sightings."]
 
 
 def publish(address, head, report, *, project=None, state=None):
@@ -1133,8 +1130,7 @@ def execute_review(args, verification_resources):
         # Only successfully completed passes provide evidence about what was shown.
         shown = {path: {line: rendered[path][1][line] for line in lines} for path, lines in coverage.items()}
         complete = {path for path, lines in coverage.items() if lines == rendered[path][1].keys() and path not in unavailable}
-        present = {f.path for f in change.files if f.status not in ("removed", "deleted", "D")}
-        args.outcome_evidence = change.identity, change.head, findings, shown, present, complete
+        args.outcome_evidence = change.identity, change.head, findings, shown, complete
     return report, 2 if incomplete or degraded or lowered else 0
 
 
