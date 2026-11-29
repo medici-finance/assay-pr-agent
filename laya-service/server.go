@@ -92,25 +92,26 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) classify(w http.ResponseWriter, r *http.Request) {
+	// Every refusal before the body is read closes the connection: otherwise net/http reads the
+	// unread body before it sends the answer, and a slow upload holds the refusal back until the
+	// read deadline.
 	if mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mt != "application/json" {
-		writeError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
+		refuseUnread(w, http.StatusUnsupportedMediaType, "", "Content-Type must be application/json")
 		return
 	}
 	if r.ContentLength > s.limits.MaxBodyBytes {
-		writeError(w, http.StatusRequestEntityTooLarge, "request body is too large")
+		refuseUnread(w, http.StatusRequestEntityTooLarge, "", "request body is too large")
 		return
 	}
 	c := s.loaded()
 	if c == nil {
-		w.Header().Set("Retry-After", "10")
-		writeError(w, http.StatusServiceUnavailable, "model is loading")
+		refuseUnread(w, http.StatusServiceUnavailable, "10", "model is loading")
 		return
 	}
 	// After SIGTERM only requests already admitted finish; a new one on a kept-alive connection
 	// goes to another replica.
 	if s.draining.Load() {
-		w.Header().Set("Retry-After", "5")
-		writeError(w, http.StatusServiceUnavailable, "shutting down")
+		refuseUnread(w, http.StatusServiceUnavailable, "5", "shutting down")
 		return
 	}
 	// Admission is bounded before the body is read, so a burst cannot pile up decoded requests
@@ -119,8 +120,7 @@ func (s *Server) classify(w http.ResponseWriter, r *http.Request) {
 	case s.admitted <- struct{}{}:
 		defer func() { <-s.admitted }()
 	default:
-		w.Header().Set("Retry-After", "5")
-		writeError(w, http.StatusServiceUnavailable, "busy: too many requests waiting")
+		refuseUnread(w, http.StatusServiceUnavailable, "5", "busy: too many requests waiting")
 		return
 	}
 	req, err := decodeRequest(http.MaxBytesReader(w, r.Body, s.limits.MaxBodyBytes+1), s.limits)
@@ -203,6 +203,20 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_, _ = w.Write(append(body, '\n'))
+}
+
+// refuseUnread answers a request whose body was not read and closes the connection afterwards.
+// The answer is sent at once. When the unread rest of the body is at most 256 KiB (net/http's
+// fixed post-handler limit, independent of MaxBodyBytes) net/http then reads it, within the
+// server's read timeout, before it closes, so a client that writes its whole body before reading
+// still gets the answer. A larger remainder is not read and the connection closes on unread
+// data, as net/http does for any oversized body.
+func refuseUnread(w http.ResponseWriter, status int, retryAfter, msg string) {
+	if retryAfter != "" {
+		w.Header().Set("Retry-After", retryAfter)
+	}
+	w.Header().Set("Connection", "close")
+	writeError(w, status, msg)
 }
 
 func writeError(w http.ResponseWriter, status int, msg string) {
