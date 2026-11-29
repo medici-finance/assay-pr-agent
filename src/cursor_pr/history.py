@@ -59,6 +59,15 @@ class Unsupported(ValueError):
     """Qualgen did not answer in the format this reviewer reads."""
 
 
+def _unique(pairs):
+    # json keeps the last of two equal keys. An answer that says two things about one member is
+    # not one this reviewer can read, so it is refused rather than resolved either way.
+    answer = dict(pairs)
+    if len(answer) != len(pairs):
+        raise ValueError("repeated member")
+    return answer
+
+
 def screened(output):
     """(checkout commit, {path: entry}) from one `check --json` answer, or Unsupported.
 
@@ -66,7 +75,7 @@ def screened(output):
     know are left alone, as the format allows.
     """
     try:
-        answer = json.loads(output)
+        answer = json.loads(output, object_pairs_hook=_unique)
     except ValueError:
         raise Unsupported("not JSON") from None
     if not isinstance(answer, dict) or answer.get("schema_version") != SCHEMA:

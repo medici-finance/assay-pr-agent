@@ -135,7 +135,11 @@ class HistoryTests(unittest.TestCase):
                    self.answer(head, entry | {"path": 7}), self.answer(head, entry | {"advisories": [{"kind": "", "detail": "x"}]}),
                    self.answer(head, entry | {"advisories": [{"kind": "coupling-partner"}]}), self.answer(head, "PRIVATE-MARKER"),
                    json.dumps({k: v for k, v in good.items() if k != "extensions"}), self.answer(head, entry, extensions=[]),
-                   self.answer(head, entry, entry | {"advisories": []})]
+                   self.answer(head, entry, entry | {"advisories": []}),
+                   # A member said twice, here could_not_screen true then false, is not resolved either way.
+                   self.answer(head, entry | {"could_not_screen": True, "reason": "r"}).replace(
+                       '"could_not_screen": true', '"could_not_screen": true, "could_not_screen": false'),
+                   self.answer(head, entry).replace('"schema_version"', '"schema_version": "qualgen-check-v2", "schema_version"')]
         for output in outputs:
             with self.subTest(output=output[:60]):
                 with patch.object(history, "qualgen", return_value=output), self.assertLogs(history.log, level="WARNING") as logs:
