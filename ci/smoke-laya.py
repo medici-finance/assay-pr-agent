@@ -48,6 +48,10 @@ def check_probabilities(answer, labels):
         fail("probabilities of %r sum to %f" % (answer.get("id"), sum(values)))
     if answer.get("answer") not in labels:
         fail("answer of %r is not one of its options: %r" % (answer.get("id"), answer.get("answer")))
+    # Ties after rounding are allowed: laya picks before it rounds.
+    if probabilities[answer["answer"]] < max(values):
+        fail("answer of %r is %r, not a most probable option: %r"
+             % (answer.get("id"), answer["answer"], probabilities))
 
 
 def main(ready_seconds=300):

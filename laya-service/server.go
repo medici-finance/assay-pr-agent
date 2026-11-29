@@ -98,6 +98,13 @@ func (s *Server) classify(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "model is loading")
 		return
 	}
+	// After SIGTERM only requests already admitted finish; a new one on a kept-alive connection
+	// goes to another replica.
+	if s.draining.Load() {
+		w.Header().Set("Retry-After", "5")
+		writeError(w, http.StatusServiceUnavailable, "shutting down")
+		return
+	}
 	// Admission is bounded before the body is read, so a burst cannot pile up decoded requests
 	// in memory behind the single inference slot.
 	select {

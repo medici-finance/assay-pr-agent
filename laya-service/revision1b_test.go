@@ -74,3 +74,14 @@ func TestChoiceOutsideTheOptionsIsAnError(t *testing.T) {
 		t.Error("a choice that is none of the options was accepted")
 	}
 }
+
+func TestDrainingRefusesNewClassifications(t *testing.T) {
+	st := &stub{}
+	s := newTestServer(st, DefaultLimits)
+	s.Drain()
+	w := post(t, s.Handler(), severityRequest)
+	if w.Code != 503 || w.Header().Get("Retry-After") == "" || st.calls != 0 {
+		t.Errorf("classify while draining: got %d (Retry-After %q, %d model calls), want 503 with Retry-After and no call",
+			w.Code, w.Header().Get("Retry-After"), st.calls)
+	}
+}
