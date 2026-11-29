@@ -33,7 +33,9 @@ class PolicyPathTests(unittest.TestCase):
                      WORKFLOW, ".github/workflows/sub/x.yaml", ".github/CODEOWNERS", "CODEOWNERS",
                      "docs/CODEOWNERS", ".gitlab-ci.yml", ".shellcheckrc", ".eslintrc", ".eslintrc.json",
                      "web/.eslintrc.cjs", ".semgrepignore", "osv-scanner.toml", ".hadolint.yaml",
-                     "zizmor.yml", ".github/zizmor.yml", "actionlint.yaml", ".github/actionlint.yaml", "pytest.ini"):
+                     "zizmor.yml", ".github/zizmor.yml", "actionlint.yaml", ".github/actionlint.yaml", "pytest.ini",
+                     "eslint.config.js", "web/eslint.config.mjs", ".semgrep.yml", ".semgrep/rules/a.yml",
+                     ".github/actions/lint/action.yml"):
             with self.subTest(path=path):
                 self.assertTrue(policy.matches(path, policy.patterns()))
 
@@ -120,6 +122,21 @@ class PolicyFindingTests(unittest.TestCase):
                 [row] = policy.findings([edited(WORKFLOW, patch_text, status=status, previous="docs/ci.yml")])
                 self.assertEqual(row["severity"], "high")
                 self.assertIn("docs/ci.yml", row["message"])
+
+    def test_a_copy_within_the_policy_paths_is_judged_on_its_own_diff(self):
+        for line, level in (("# extra", "medium"), ("    continue-on-error: true", "high")):
+            with self.subTest(line=line):
+                patch_text = f"@@ -1 +1,2 @@\n name: ci\n+{line}\n"
+                [row] = policy.findings([edited(".github/workflows/extra.yml", patch_text, status="copied",
+                                                previous=WORKFLOW)])
+                self.assertEqual(row["severity"], level)
+                self.assertNotIn("outside the policy paths", row["message"])
+
+    def test_weakening_words_inside_other_words_do_not_count(self):
+        for line in ("fetch-depth: 1  # shallow clone", "# follow the docs", "uses: actions/checkout@v4"):
+            with self.subTest(line=line):
+                [row] = policy.findings([added(WORKFLOW, "name: ci", line)])
+                self.assertEqual(row["severity"], "medium")
 
     def test_a_copy_of_a_policy_file_is_not_a_rename(self):
         self.assertEqual(policy.findings([edited("templates/ci.yml", "@@ -0,0 +1 @@\n+x\n", status="copied",

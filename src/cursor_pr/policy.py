@@ -21,12 +21,14 @@ DEFAULTS = (
     ".github/workflows/**", "CODEOWNERS", ".gitlab-ci.yml",
     ".shellcheckrc", ".eslintrc*", ".semgrepignore", "osv-scanner.toml",
     ".hadolint.yaml", ".hadolint.yml", "zizmor.yml", "zizmor.yaml", "actionlint.yaml", "actionlint.yml",
-    "pytest.ini",
+    "pytest.ini", "eslint.config.*", ".semgrep.yml", ".semgrep.yaml", ".semgrep/**", ".github/actions/**",
 )
-# Added text that loosens a check, matched anywhere in the line so `CI_SKIP` and `-DskipTests` count.
+# Added text that loosens a check. A keyword must start a word, where `_` also ends one, so `CI_SKIP`
+# and `LINT_DISABLE` count and "shallow" does not; `-Dskip` covers Maven's `-DskipTests`.
 # It errs toward high: any removed line counts as weakening on its own.
-WEAKENING = re.compile(r"ignore|skip|disable|allow|exclud|continue-on-error|pull_request_target|write-all"
-                       r"|\bif:\s*(\$\{\{\s*)?false\b|\|\|\s*true\b|--no-verify|secrets:\s*inherit", re.IGNORECASE)
+WEAKENING = re.compile(r"(?<![a-z0-9])(ignore|skip|disable|allow|exclud)|-Dskip|continue-on-error|pull_request_target"
+                       r"|write-all|\bif:\s*(\$\{\{\s*)?false\b|\|\|\s*true\b|--no-verify|secrets:\s*inherit",
+                       re.IGNORECASE)
 RUBRIC = ("Changes to files that control review, CI, ownership or scanner policy are in scope; "
           "flag any that weaken checks.")
 REMOVED = ("removed", "deleted", "D")
@@ -150,7 +152,9 @@ def findings(files):
         moved = file.previous if (file.previous and file.previous != file.path and file.status != "copied"
                                   and matches(file.previous, compiled)) else ""
         # A file renamed or copied in from elsewhere brings content the patch does not show.
+        # A copy within the policy paths is judged on its own diff.
         brought = file.previous if (file.previous and file.previous != file.path and not moved
+                                    and not matches(file.previous, compiled)
                                     and matches(file.path, compiled)) else ""
         if moved or matches(file.path, compiled):
             rows.append(finding(file, file.path, renamed_from=moved, brought_from=brought))
