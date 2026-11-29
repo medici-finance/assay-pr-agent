@@ -38,7 +38,8 @@ class PolicyPathTests(unittest.TestCase):
                      ".github/actions/lint/action.yml", ".cursor/rules/review.mdc", ".cursorrules", "GEMINI.md",
                      ".github/copilot-instructions.md", ".eslintignore", "web/.eslintignore",
                      "packages/api/.cursor/rules/review.mdc", ".github/instructions/review.instructions.md",
-                     ".gemini/config.yaml", ".gemini/styleguide.md"):
+                     ".gemini/config.yaml", ".gemini/styleguide.md", ".gitlab/ci/lint.yml", ".gitlab/ci/jobs/test.yml",
+                     ".pre-commit-config.yaml"):
             with self.subTest(path=path):
                 self.assertTrue(policy.matches(path, policy.patterns()))
 

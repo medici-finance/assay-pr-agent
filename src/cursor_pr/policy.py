@@ -18,7 +18,7 @@ RULE = "review-policy-change"
 # repository root. `*` and `?` stay within one path segment, `**` spans any number of them.
 DEFAULTS = (
     ".assay-review.md", "AGENTS.md", "CLAUDE.md", ".claude/**",
-    ".github/workflows/**", "CODEOWNERS", ".gitlab-ci.yml",
+    ".github/workflows/**", "CODEOWNERS", ".gitlab-ci.yml", ".gitlab/ci/**", ".pre-commit-config.yaml",
     ".shellcheckrc", ".eslintrc*", ".semgrepignore", "osv-scanner.toml",
     ".hadolint.yaml", ".hadolint.yml", "zizmor.yml", "zizmor.yaml", "actionlint.yaml", "actionlint.yml",
     "pytest.ini", "eslint.config.*", ".semgrep.yml", ".semgrep.yaml", ".semgrep/**", ".github/actions/**",
