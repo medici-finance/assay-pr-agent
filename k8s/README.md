@@ -164,7 +164,8 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
 
   Put the address in `k8s/laya/components/pre-dnat-egress/network.yaml`
   (`cidr: <ip>/32` for IPv4, `<ip>/128` for IPv6), uncomment the components
-  entry in `k8s/laya/kustomization.yaml`, then apply again:
+  entry in `k8s/laya/kustomization.yaml`, then apply again (kustomize
+  components need kubectl 1.21 or newer, or kustomize v3.7 or newer):
 
   ```sh
   kubectl apply -k k8s/laya
