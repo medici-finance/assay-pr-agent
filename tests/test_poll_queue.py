@@ -425,6 +425,52 @@ class QueueRestartTests(unittest.TestCase):
                     FROM requests WHERE comment=?""", comment), [("reviewed", 2, original, None, None, None)])
                 self.assertIsNone(jobs.next())
 
+    def test_interruption_after_replacement_publication_recovers_the_new_head(self):
+        original, replacement = "a" * 40, "b" * 40
+        jobs = Jobs(self.state)
+        for comment, original_posted in ((81, True), (82, False)):
+            with self.subTest(original_posted=original_posted):
+                job = (self.gh.key, 3, comment)
+                jobs.enqueue(*job)
+                self.assertEqual(jobs.next(), job)
+                args = cli.parser().parse_args(["--change", f"{self.gh.slug}#3", "--post", "--inline-comments",
+                                               "--queue", str(jobs.path), "--request", self.gh.key, "3", str(comment)])
+                args.own_row = True
+
+                def execute(review_args):
+                    head = review_args.expected_head or original
+                    cli.claim_head(review_args, head)
+                    return (dict(head=head, state="reviewed" if head == original else "partial",
+                                 provider="cursor", cursor_invocations=0, cursor_usage=None), 0 if head == original else 2)
+
+                def publish(address, head, report, **options):
+                    if head == original and not original_posted:
+                        raise ReviewError("head moved before the first summary")
+
+                def inline_outcome(review_args, report):
+                    if report["head"] == replacement:
+                        raise cli.Stopped("interrupted during replacement inline publication")
+                    return {"inline_publication": "stale"}
+
+                with patch.object(cli, "execute", side_effect=execute), \
+                     patch.object(cli, "publish", side_effect=publish) as summaries, \
+                     patch.object(cli.receipt, "build", return_value={}), \
+                     patch.object(cli.forge_status, "outcome", return_value="skipped"), \
+                     patch.object(cli.inline, "outcome", side_effect=inline_outcome), \
+                     patch.object(cli, "open_change", return_value=([3], {"headSha": replacement})), \
+                     self.assertRaises(cli.Stopped):
+                    cli.run_request(args)
+                self.assertEqual([call.args[1] for call in summaries.call_args_list], [original, replacement])
+                if original_posted:
+                    jobs, logged = self.restart()
+                    self.assertIn(f"kept its published summary at {replacement}", logged[0])
+                else:
+                    with self.assertLogs("cursor_pr.poll", level="WARNING"):
+                        self.assertEqual(jobs.finish(job, "failed"), "partial")
+                self.assertEqual(self.sql("""SELECT status, attempts, head, prepared, fallback_head, fallback_status
+                    FROM requests WHERE comment=?""", comment), [("partial", 2, replacement, None, None, None)])
+                self.assertIsNone(jobs.next())
+
     def test_replacement_failure_is_logged_without_losing_the_published_outcome(self):
         original, replacement = "a" * 40, "b" * 40
         report = dict(state="reviewed", publication="posted-or-already-present", head=original,

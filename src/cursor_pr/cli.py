@@ -782,13 +782,13 @@ def claim_head(args, head):
         raise ReviewError(f"Review queue: {err}") from err
 
 
-def remember_published_summary(args, head, state):
-    """Keep the confirmed outcome before waiting on the forge for a replacement head."""
+def remember_published_summary(args, head, state, *, attempt=1):
+    """Keep the latest confirmed summary for recovery if the replacement is interrupted."""
     try:
         with open_queue(args) as db, db:
             updated = db.execute("""UPDATE requests SET fallback_head=?, fallback_status=?
-                WHERE project=? AND number=? AND comment=? AND status='started' AND head=? AND attempts=1""",
-                                 (head, state, *request_row(args), head))
+                WHERE project=? AND number=? AND comment=? AND status='started' AND head=? AND attempts=?""",
+                                 (head, state, *request_row(args), head, attempt))
             return updated.rowcount == 1
     except sqlite3.Error as err:
         print(f"cursor-review: could not record the published summary for replacement: {err}", file=sys.stderr)
@@ -1319,7 +1319,7 @@ def visual_review(args, change, files, all_files, checks, static, qualgen, drift
 def run_request(args):
     report, code = review_and_publish(args)
     if (not inline.requested(args) or args.expected_head is not None or args.help_comment or args.visual
-            or (report.get("publication") != "failed" and report.get("inline_publication") != "stale")):
+            or (report.get("publication") != "failed" and report.get("inline_publication") not in ("failed", "stale"))):
         return report, code
 
     # A refused publication can have many causes. Retarget only when the same open change
@@ -1330,9 +1330,9 @@ def run_request(args):
         return report, code
     try:
         _, live = open_change(args.change, args.expected_change_url, getattr(args, "forge_project", None))
-    except (ReviewError, OSError, ValueError, subprocess.TimeoutExpired):
+        head = live["headSha"]
+    except REQUEST_ERRORS:
         return report, code
-    head = live["headSha"]
     if head == previous:
         return report, code
 
@@ -1341,7 +1341,7 @@ def run_request(args):
         if args.request and not retarget_request(args, previous, head):
             return report, code
         args.expected_head = head
-        fresh, fresh_code = review_and_publish(args)
+        fresh, fresh_code = review_and_publish(args, replacement=True)
     except REQUEST_ERRORS as err:
         if not original_published or stopping:
             raise
@@ -1359,7 +1359,7 @@ def run_request(args):
     return dict(report, replacement_failure={"head": head, "reason": reason}), code
 
 
-def review_and_publish(args):
+def review_and_publish(args, *, replacement=False):
     report, code = execute(args)
     if args.explain_dropped:
         report["explain_dropped"] = True
@@ -1387,6 +1387,9 @@ def review_and_publish(args):
         except (ReviewError, OSError, ValueError, subprocess.TimeoutExpired) as err:
             return dict(report, publication="failed", publication_error=str(err) or type(err).__name__), 2
         report["publication"] = "posted-or-already-present"
+        if replacement and args.request and not remember_published_summary(args, report["head"], report["state"], attempt=2):
+            # Give the child a chance to settle the confirmed result before any more forge waits.
+            return dict(report, forge_status="skipped", inline_publication="skipped"), code
     # The check says how a review for defects ended, and a visual review is none: posted under the
     # same name it would replace that review's findings, or pass for one that never ran.
     # The answer to /help is no review at all.

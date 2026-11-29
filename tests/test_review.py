@@ -376,7 +376,7 @@ class ReviewTest(unittest.TestCase):
         revised = self.git("rev-parse", "HEAD")
         self.assertEqual(self.git("merge-base", self.head, revised), self.base)
 
-        for when in ("model", "inline", "twice", "pinned", "retry-post-failed", "retry-read-failed"):
+        for when in ("model", "inline", "inline-timeout", "twice", "pinned", "retry-post-failed", "retry-read-failed"):
             with self.subTest(when=when):
                 self.git("push", "-q", "--force", str(remote), f"{self.head}:{ref}")
                 state = self.root / when
@@ -401,7 +401,7 @@ class ReviewTest(unittest.TestCase):
                     "retry-post-failed": "forge refused replacement summary",
                     "retry-read-failed": "forge refused replacement diff",
                 }.get(when)
-                push_at_inline = when == "inline" or retry_failure is not None
+                push_at_inline = when in ("inline", "inline-timeout") or retry_failure is not None
 
                 def head():
                     return self.git(f"--git-dir={remote}", "rev-parse", ref)
@@ -426,6 +426,8 @@ class ReviewTest(unittest.TestCase):
                     if verb == "review-comments":
                         if push_at_inline and head() == self.head:
                             force_push()
+                            if when == "inline-timeout":
+                                raise subprocess.TimeoutExpired("fixture forge helper", 1)
                         if review["Head"] != head():
                             return dict(outcomes=[], audit=[], error="reviewed head differs from current head")
                         [comment] = review["Comments"]

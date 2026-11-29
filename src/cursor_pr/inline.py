@@ -22,7 +22,7 @@ from . import forge_status, providers, severity
 from .credentials import private_file
 from .scanners import fence, safe_path
 from .setup import state_dir
-from .source import ReviewError, publication, reviewer_token, run_forge, withheld_identifiers
+from .source import ReviewError, publication, reviewer_token, run_forge, valid_sha, withheld_identifiers
 
 log = logging.getLogger(__name__)
 # Caps for the two code spans; the summary comment carries each finding in full.
@@ -233,10 +233,10 @@ def post(address, value, project, state, rows, progress):
     error = answer.get("error")
     if error:
         try:
-            moved = run_forge("change", project, numbers=[number]).get("headSha") != head
+            current = run_forge("change", project, numbers=[number]).get("headSha")
         except Exception:
-            moved = False
-        if moved:
+            current = None
+        if valid_sha(current) and current != head:
             raise Stale("the change moved on since the review")
         raise ReviewError(str(error))
     if progress.posted:

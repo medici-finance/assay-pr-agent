@@ -72,6 +72,8 @@ class InlineTests(unittest.TestCase):
         transport = httpx.MockTransport(self.respond)
         self.start(patch.object(forge_status.httpx, "Client", side_effect=lambda **opts: client(transport=transport, **opts)))
         self.start(patch.object(inline, "run_forge", side_effect=self.forge))
+        # The retry checks the live head separately from the immutable diff supplied by exercise().
+        self.start(patch.object(cli, "open_change", side_effect=lambda *args: ([7], {"headSha": self.head})))
         # No forge helper may run for real, whatever a later change to the mocks.
         self.start(patch("cursor_pr.source.subprocess.run", side_effect=AssertionError("a real forge helper was executed")))
 
