@@ -70,6 +70,10 @@ def source_tree(repo, oid, filename, deadline):
         elif isinstance(node, ast.ImportFrom):
             if any(alias.name == "*" or (alias.asname or alias.name) == "os" for alias in node.names):
                 return None, "os binding could not be established"
+        elif isinstance(node, ast.Attribute) and not isinstance(node.ctx, ast.Load):
+            if (os_attribute(node, "getenv") or os_attribute(node, "environ")
+                    or (node.attr in ("get", "setdefault") and os_attribute(node.value, "environ"))):
+                return None, "the environment lookup API is reassigned or deleted"
     if not direct_imports:
         return (), ""
 
@@ -156,7 +160,8 @@ def scan(root, head, files, *, base_root, base):
     changed_files = 0
     remaining_patch = MAX_REQUEST_PATCH_BYTES
     for file in files:
-        if not (file.path.endswith(".py") and file.status in ("M", "modified") and file.patch and not file.absent):
+        if not (file.path.endswith(".py") and file.status in ("M", "modified", "D", "removed", "deleted")
+                and file.patch and not file.absent):
             continue
         changed_files += 1
         if changed_files > MAX_CHANGED_FILES:
@@ -193,13 +198,15 @@ def scan(root, head, files, *, base_root, base):
         if before is None or after is None:
             return dict(discovery, reason="could not inspect possible declaration rename")
         default = default_at(before, old, old_line)
-        if default is not None and default == default_at(after, new, line):
-            candidate = path, old, new
-            if candidate not in seen:
-                seen.add(candidate)
-                group_id = hashlib.sha256(json.dumps([path, old]).encode()).hexdigest()
-                groups.append(dict(id=group_id, declaration=path, line=line, old=old, new=new,
-                                   references=[], reference_count=0))
+        if default is None or default != default_at(after, new, line):
+            ambiguous_keys.add(old)
+            continue
+        candidate = path, old, new
+        if candidate not in seen:
+            seen.add(candidate)
+            group_id = hashlib.sha256(json.dumps([path, old]).encode()).hexdigest()
+            groups.append(dict(id=group_id, declaration=path, line=line, old=old, new=new,
+                               references=[], reference_count=0))
     if not groups:
         return discovery if discovery["unpaired_hunks"] else None
 
@@ -245,7 +252,7 @@ def scan(root, head, files, *, base_root, base):
         old = group["old"]
         if old in existing_keys or claims[old] > 1 or old in ambiguous_keys:
             reason = ("another default for the old key remains" if old in existing_keys else
-                      "the old key has multiple rename candidates")
+                      "the old key has competing declaration changes")
             group.update(references=[], reference_count=0, ambiguous=reason)
     return result
 

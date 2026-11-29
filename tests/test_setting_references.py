@@ -156,7 +156,7 @@ class SettingReferenceTests(unittest.TestCase):
         report = self.scan(self.commit("change one setting and a competing pair"))
         self.assertEqual(1, report["unpaired_hunks"])
         group, = report["groups"]
-        self.assertIn("multiple rename candidates", group["ambiguous"])
+        self.assertIn("competing declaration changes", group["ambiguous"])
         self.assertEqual([], setting_references.continuity(report))
 
     def test_private_receipt_keeps_bounded_group_locations_without_turning_them_into_findings(self):
@@ -166,6 +166,30 @@ class SettingReferenceTests(unittest.TestCase):
         self.assertEqual([], private["findings"])
         group, = private["setting_groups"]
         self.assertEqual((3, 3), (group["reference_count"], len(group["references"])))
+
+    def test_other_app_removal_or_changed_default_leaves_shared_old_key_ungrouped(self):
+        self.write("settings.py", 'import os\nos.environ.setdefault("OLD_SETTING", "off")\n')
+        self.write("other.py", 'import os\nos.environ.setdefault("OLD_SETTING", "worker")\n')
+        self.base = self.commit("shared old key")
+        self.write("settings.py", 'import os\nos.environ.setdefault("NEW_SETTING", "off")\n')
+        self.write("other.py", 'import os\nos.environ.setdefault("WORKER_SETTING", "changed")\n')
+        updated = self.scan(self.commit("competing changed default"))
+        (self.root / "other.py").unlink()
+        deleted = self.scan(self.commit("remove the other declaration"))
+        for report in (updated, deleted):
+            with self.subTest(report=report):
+                group, = report["groups"]
+                self.assertIn("competing declaration changes", group["ambiguous"])
+                self.assertEqual([], group["references"])
+
+    def test_rebound_environment_api_is_outside_known_lookup_scope(self):
+        self.write("fake.py", 'import os\nos.getenv = lambda name: name\nvalue = os.getenv("OLD_SETTING")\n')
+        self.write("lost.py", 'import os\ndel os.environ.get\nvalue = os.environ.get("OLD_SETTING")\n')
+        report = self.scan(self.commit("replace imported environment helpers"))
+        self.assertEqual([("fake.py", "the environment lookup API is reassigned or deleted"),
+                          ("lost.py", "the environment lookup API is reassigned or deleted")],
+                         [(row["path"], row["reason"]) for row in report["skipped_paths"]])
+        self.assertEqual(3, report["groups"][0]["reference_count"])
 
     def test_comment_location_is_self_contained_and_normalizes_withheld_text(self):
         self.write("private\npath.py", 'import os\nvalue = os.getenv("OLD_SETTING")\n')
