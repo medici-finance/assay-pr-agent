@@ -433,3 +433,65 @@ func TestDrainFailsReadiness(t *testing.T) {
 		t.Errorf("/readyz while draining: got %d, want 503", w.Code)
 	}
 }
+
+func TestQueuedRequestGetsAWholeInferenceBudget(t *testing.T) {
+	// The first request holds the slot for 150 ms of a 200 ms timeout; the second waits that
+	// long and must then still get its own 200 ms, which a 100 ms pass fits in.
+	gate := make(chan struct{})
+	st := &slow{first: gate, pass: 100 * time.Millisecond, in: make(chan struct{}, 1)}
+	s := newTestServer(st, DefaultLimits)
+	s.timeout = 200 * time.Millisecond
+	h := s.Handler()
+	first := make(chan int)
+	go func() { first <- post(t, h, severityRequest).Code }()
+	<-st.entered()
+	second := make(chan int)
+	go func() { second <- post(t, h, severityRequest).Code }()
+	time.Sleep(150 * time.Millisecond)
+	close(gate)
+	if code := <-first; code != 200 {
+		t.Errorf("first: got %d", code)
+	}
+	if code := <-second; code != 200 {
+		t.Errorf("queued request: got %d, want 200 (inference budget consumed by the wait)", code)
+	}
+}
+
+// slow blocks its first call on first, then takes pass per call, honouring ctx.
+type slow struct {
+	first chan struct{}
+	pass  time.Duration
+	in    chan struct{}
+	calls int
+}
+
+func (s *slow) entered() chan struct{} { return s.in }
+
+func (s *slow) Predict(ctx context.Context, state string, qs schema.Questions) (schema.Prediction, error) {
+	s.calls++
+	if s.calls == 1 {
+		s.entered() <- struct{}{}
+		<-s.first
+	} else {
+		select {
+		case <-time.After(s.pass):
+		case <-ctx.Done():
+			return schema.Prediction{}, ctx.Err()
+		}
+	}
+	return (&stub{}).Predict(ctx, state, qs)
+}
+
+func TestBuildResponseRejectsReorderedProbabilities(t *testing.T) {
+	req, err := validate(&ClassifyRequest{State: ptr("s"), Questions: []RequestQuestion{
+		{ID: "a", Type: typeChoice, Instructions: "i", Options: []string{"x", "y"}},
+	}}, DefaultLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	swapped := schema.Probabilities{{Label: schema.Text("y"), P: 0.9}, {Label: schema.Text("x"), P: 0.1}}
+	pred := schema.Prediction{Answers: schema.Answers{{ID: "a", Answer: &schema.ChoiceAnswer{Probabilities: swapped}}}}
+	if _, err := buildResponse(req, pred, testModel); err == nil {
+		t.Error("probabilities in another order than the options were accepted")
+	}
+}

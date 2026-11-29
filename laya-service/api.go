@@ -375,6 +375,9 @@ func buildResponse(req *parsedRequest, pred schema.Prediction, model ResponseMod
 		if len(probs) != len(q.labels) {
 			return nil, fmt.Errorf("question %q: model returned %d probabilities for %d options", q.id, len(probs), len(q.labels))
 		}
+		if err := checkOrder(q, ans); err != nil {
+			return nil, err
+		}
 		best := 0
 		for i, p := range probs {
 			if math.IsNaN(p) || math.IsInf(p, 0) {
@@ -397,6 +400,31 @@ func buildResponse(req *parsedRequest, pred schema.Prediction, model ResponseMod
 		TruncatedQuestions: append([]string{}, u.TruncatedQuestions...),
 	}
 	return resp, nil
+}
+
+// checkOrder confirms that laya's probabilities are keyed in option order: the label itself for a
+// choice, the level index "0", "1", ... for a score. The response pairs them with the request's
+// labels by position.
+func checkOrder(q question, ans schema.Answer) error {
+	var ps schema.Probabilities
+	switch a := ans.(type) {
+	case *schema.ChoiceAnswer:
+		ps = a.Probabilities
+	case *schema.ScoreAnswer:
+		ps = a.Probabilities
+	default:
+		return nil
+	}
+	for i, p := range ps {
+		want := q.labels[i]
+		if q.typ == typeScore {
+			want = strconv.Itoa(i)
+		}
+		if p.Label.Key() != want {
+			return fmt.Errorf("question %q: probability %d is keyed %q, not %q", q.id, i, p.Label.Key(), want)
+		}
+	}
+	return nil
 }
 
 // probabilities reads laya's probabilities in label (level) order, which is the order the

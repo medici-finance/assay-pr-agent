@@ -16,7 +16,9 @@ spec:
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
-      terminationGracePeriodSeconds: 45
+      # 5 s drain, then up to 2 x LAYA_REQUEST_TIMEOUT_SECONDS (slot wait and forward
+      # pass) + 5 s for requests in flight. Raise it with the timeout.
+      terminationGracePeriodSeconds: 75
       # imagePullSecrets:
       #   - name: ghcr-pull
       securityContext:

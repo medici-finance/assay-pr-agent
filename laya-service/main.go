@@ -144,9 +144,10 @@ func main() {
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      c.timeout + 15*time.Second,
-		IdleTimeout:       60 * time.Second,
-		MaxHeaderBytes:    16 << 10,
+		// A slot wait and a forward pass, each up to the request timeout, plus the body read.
+		WriteTimeout:   2*c.timeout + 15*time.Second,
+		IdleTimeout:    60 * time.Second,
+		MaxHeaderBytes: 16 << 10,
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
@@ -173,11 +174,12 @@ func main() {
 		log.Fatal(err)
 	case <-ctx.Done():
 	}
+	stop() // a second signal now ends the process at once
 	// Endpoints are removed asynchronously after SIGTERM: fail readiness and keep serving for a
 	// few seconds so requests already routed here still find a listener.
 	srv.Drain()
 	time.Sleep(drainDelay)
-	shutdown, cancel := context.WithTimeout(context.Background(), c.timeout+5*time.Second)
+	shutdown, cancel := context.WithTimeout(context.Background(), 2*c.timeout+5*time.Second)
 	defer cancel()
 	if err := httpServer.Shutdown(shutdown); err != nil {
 		log.Printf("shutdown: %v", err)

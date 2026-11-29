@@ -91,8 +91,11 @@ func (s *Server) classify(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "model is loading")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), s.timeout)
-	defer cancel()
+	// Two budgets of s.timeout each: one for the wait for a slot, one for the forward pass, so
+	// a request that queued for a long time still gets a whole pass instead of a remainder that
+	// would end in a 504 and waste the slot.
+	wait, cancelWait := context.WithTimeout(r.Context(), s.timeout)
+	defer cancelWait()
 	req, err := decodeRequest(http.MaxBytesReader(w, r.Body, s.limits.MaxBodyBytes+1), s.limits)
 	if err != nil {
 		var re *RequestError
@@ -109,11 +112,13 @@ func (s *Server) classify(w http.ResponseWriter, r *http.Request) {
 	}
 	select {
 	case s.slots <- struct{}{}:
-	case <-ctx.Done():
+	case <-wait.Done():
 		w.Header().Set("Retry-After", "5")
 		writeError(w, http.StatusServiceUnavailable, "busy: no inference slot became free in time")
 		return
 	}
+	ctx, cancel := context.WithTimeout(r.Context(), s.timeout)
+	defer cancel()
 	start := time.Now()
 	pred, err := s.predict(ctx, c, req)
 	if err != nil {
