@@ -124,7 +124,14 @@ class RequesterAccessTests(unittest.TestCase):
         for status in (403, 500):
             with self.subTest(status=status):
                 self.assertIsNone(self.allowed(self.gitlab, {**gitlab, f"{root}/members/all/42": (status, {})}))
-        self.assertIsNone(self.allowed(self.gitlab, {f"{root}/merge_requests/3": (404, {})}))
+        # A missing change is gone only while the same token can still read the project.
+        self.assertIs(self.allowed(self.gitlab, {f"{root}/merge_requests/3": (404, {}), root: (200, {"id": 17})}), False)
+        for status in (404, 403, 500):
+            with self.subTest(project=status):
+                self.assertIsNone(self.allowed(self.gitlab, {f"{root}/merge_requests/3": (404, {}), root: (status, {})}))
+        self.assertIs(self.allowed(self.github, {"/repos/acme/app/pulls/3": (404, {}),
+                                                 "/repos/acme/app": (200, {"id": 17})}), False)
+        self.assertIsNone(self.allowed(self.github, {"/repos/acme/app/pulls/3": (404, {}), "/repos/acme/app": (404, {})}))
 
     def test_a_dispatched_writer_review_does_not_use_up_the_lookup_deadline(self):
         jobs = Jobs(self.state)
@@ -159,7 +166,7 @@ class RequesterAccessTests(unittest.TestCase):
         threads = {3: [self.review_note(self.github, 3, 42, 81)]}
         with patch.object(discovery, "open_changes", return_value=([3], True)), \
              patch.object(discovery, "comment_threads", return_value=(threads, True)), \
-             patch.object(discovery, "record_writer_reviews", side_effect=sqlite3.OperationalError("locked")), \
+             patch("cursor_pr.poll.record_writer_reviews", side_effect=sqlite3.OperationalError("locked")), \
              self.assertLogs("cursor_pr.poll", level="ERROR"):
             cycle(projects, self.state, jobs, since, runner)
         runner.assert_called_once()
@@ -632,6 +639,77 @@ class RequesterAccessTests(unittest.TestCase):
             self.assertIsNone(discovery.verified_gitlab_note(project, 3, note, seconds=discovery.NOTE_SECONDS))
         reader.assert_called_once()
 
+    def test_canonical_url_case_matches_a_configured_project_with_other_case(self):
+        project = project_from(dict(provider="github", url="https://github.com/Acme/App", checkout=str(self.state),
+                                    requester_ids=[], requester_policy="forge-write"))
+        repo = {"id": 17, "full_name": "acme/app"}
+        user = {"id": 42, "type": "User", "login": "writer"}
+        pr = {"state": "open", "html_url": "https://github.com/acme/app/pull/3", "base": {"repo": repo},
+              "head": {"repo": repo}}
+        paths = {"/repos/Acme/App/pulls/3": (200, pr), "/user/42": (200, user),
+                 "/repos/Acme/App/collaborators/writer/permission": (200, {"permission": "write", "user": user})}
+        self.assertIs(self.allowed(project, paths), True)
+        # The change number itself must match exactly.
+        for url in ("https://github.com/acme/app/pull/4", "https://github.com/acme/app/pull/03",
+                    "https://github.com/acme/other/pull/3"):
+            with self.subTest(url=url):
+                self.assertIs(self.allowed(project, {**paths, "/repos/Acme/App/pulls/3": (200, dict(pr, html_url=url))}),
+                              False)
+        gitlab = project_from(dict(provider="gitlab", url="https://gitlab.example/Acme/App", checkout=str(self.state),
+                                   requester_ids=[], requester_policy="forge-write"))
+        root = "/api/v4/projects/Acme%2FApp"
+        mr = {"state": "opened", "web_url": "https://gitlab.example/acme/app/-/merge_requests/3", "iid": 3,
+              "source_project_id": 17, "target_project_id": 17}
+        member = {"id": 42, "state": "active", "access_level": 30, "expires_at": None}
+        self.assertIs(self.allowed(gitlab, {f"{root}/merge_requests/3": (200, mr),
+                                            "/api/v4/users/42": (200, {"id": 42, "state": "active", "locked": False,
+                                                                       "bot": False}),
+                                            f"{root}/members/all/42": (200, member)}), True)
+
+    def test_a_deleted_change_settles_its_queued_writer_request(self):
+        since = {self.github.key: datetime(2026, 1, 1, tzinfo=timezone.utc)}
+        jobs = Jobs(self.state)
+        jobs.enqueue(self.github.key, 3, 81, author=42)
+        runner = Mock(return_value="reviewed")
+        ack = Mock()
+        forge = {"/repos/acme/app/pulls/3": (404, {}), "/repos/acme/app": (200, {"id": 17})}
+        with patch.object(discovery, "open_changes", return_value=([], True)), \
+             self.assertLogs("cursor_pr.poll", level="WARNING"):
+            self.forge(self.github, forge, lambda: cycle({self.github.key: self.github}, self.state, jobs, since,
+                                                         runner, ack))
+        runner.assert_not_called()
+        with sqlite3.connect(jobs.path) as db:
+            self.assertEqual(db.execute("SELECT status FROM requests").fetchall(), [("failed",)])
+        ack.finished.assert_called_once_with(self.github, 3, 81, "failed")
+
+    def test_slow_writer_intake_checks_wait_until_queued_reviews_have_run(self):
+        numeric = project_from(dict(provider="github", url="https://github.com/acme/numeric",
+                                    checkout=str(self.state), requester_ids=[7]))
+        projects = {project.key: project for project in (self.github, numeric)}
+        since = {key: datetime(2026, 1, 1, tzinfo=timezone.utc) for key in projects}
+        jobs = Jobs(self.state)
+        jobs.enqueue(numeric.key, 5, 90, author=7)
+        events = []
+        new = {number: [self.review_note(self.github, number, 40 + number, 100 + number)] for number in range(1, 17)}
+
+        def threads(project, numbers):
+            return ({number: new[number] for number in numbers} if project == self.github else {}), True
+
+        def lookup(project, number, author):
+            events.append("check")  # Each one slow, but all of them after the queued review.
+            return None
+
+        def run(project, number, state):
+            events.append(("run", project.key, number))
+            return "reviewed"
+
+        with patch.object(discovery, "open_changes",
+                          side_effect=lambda project: (list(new) if project == self.github else [], True)), \
+             patch.object(discovery, "comment_threads", side_effect=threads), \
+             patch.object(requester_access, "allowed", side_effect=lookup):
+            cycle(projects, self.state, jobs, since, run)
+        self.assertEqual(events, [("run", numeric.key, 5), *["check"] * 16])
+
     def test_a_closed_change_leaves_the_intake_order(self):
         project = self.github
         since = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -698,7 +776,9 @@ class RequesterAccessTests(unittest.TestCase):
                 self.assertIs(self.author(self.github, {**change, path: result}), False)
         self.assertIsNone(self.author(self.github, {**change, path: (500, {})}))
         # Without a visible change, a missing comment proves nothing: the token may not see the target.
-        self.assertIsNone(self.author(self.github, {"/repos/acme/app/pulls/3": (404, {}), path: (404, {})}))
+        self.assertIsNone(self.author(self.github, {"/repos/acme/app/pulls/3": (404, {}), "/repos/acme/app": (404, {}),
+                                                    path: (404, {})}))
+        self.assertIs(self.author(self.github, {"/repos/acme/app/pulls/3": (404, {}), "/repos/acme/app": (200, {})}), False)
         note = {"id": 81, "noteable_iid": 3, "system": False, "author": {"id": 42, "bot": False}}
         root = "/api/v4/projects/acme%2Fapp/merge_requests/3"
         change = {root: (200, {"iid": 3})}
@@ -708,7 +788,9 @@ class RequesterAccessTests(unittest.TestCase):
             with self.subTest(result=result):
                 self.assertIs(self.author(self.gitlab, {**change, path: result}), False)
         self.assertIsNone(self.author(self.gitlab, {**change, path: (503, {})}))
-        self.assertIsNone(self.author(self.gitlab, {root: (404, {}), path: (404, {})}))
+        project = "/api/v4/projects/acme%2Fapp"
+        self.assertIsNone(self.author(self.gitlab, {root: (404, {}), project: (404, {}), path: (404, {})}))
+        self.assertIs(self.author(self.gitlab, {root: (404, {}), project: (200, {})}), False)
 
     @staticmethod
     def review_note(project, number, author, comment):

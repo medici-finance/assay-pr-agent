@@ -56,10 +56,30 @@ def object_id(value):
     return key if type(key) is int and key > 0 else None
 
 
+def same_url(actual, expected):
+    """Whether two forge URLs name the same item. Both forges route owner and project paths without
+    regard to case, so only the last segment, the change or comment number, must match exactly."""
+    if not isinstance(actual, str):
+        return False
+    head, sep, last = actual.rpartition("/")
+    expected_head, _, expected_last = expected.rpartition("/")
+    return bool(sep) and last == expected_last and head.casefold() == expected_head.casefold()
+
+
+async def read_change(client, path, project_path, *, limit=MAX_METADATA_BYTES):
+    """The change, or False when it is gone: a missing change counts as gone only while the same token
+    can still read its project. Anything else raises, which leaves the check unknown."""
+    found = await get(client, path, limit=limit, missing_ok=True)
+    if found is None:
+        await get(client, project_path)
+        return False
+    return found
+
+
 async def github_writer(client, project, number, author):
     repo = f"/repos/{project.slug}"
-    pr = await get(client, f"{repo}/pulls/{number}")
-    if pr.get("state") != "open" or pr.get("html_url") != project.change_url(number):
+    pr = await read_change(client, f"{repo}/pulls/{number}", repo)
+    if pr is False or pr.get("state") != "open" or not same_url(pr.get("html_url"), project.change_url(number)):
         return False
     base = pr["base"]["repo"]
     source = pr["head"]["repo"]
@@ -89,9 +109,11 @@ async def github_writer(client, project, number, author):
 
 async def gitlab_writer(client, project, number, author):
     repo = f"/projects/{quote(project.slug, safe='')}"
-    mr = await get(client, f"{repo}/merge_requests/{number}", limit=MAX_GITLAB_MR_BYTES)
+    mr = await read_change(client, f"{repo}/merge_requests/{number}", repo, limit=MAX_GITLAB_MR_BYTES)
+    if mr is False:
+        return False
     target, source, iid = mr.get("target_project_id"), mr.get("source_project_id"), mr.get("iid")
-    if (mr.get("state") != "opened" or mr.get("web_url") != project.change_url(number)
+    if (mr.get("state") != "opened" or not same_url(mr.get("web_url"), project.change_url(number))
             or type(iid) is not int or iid != number or type(target) is not int or target < 1
             or type(source) is not int or source != target):
         return False
@@ -132,12 +154,14 @@ async def gitlab_note(url, token, deadline):
 
 async def github_comment_author(client, project, number, comment):
     # Reading the change first shows the token can see the target, so a missing comment is gone.
-    await get(client, f"/repos/{project.slug}/pulls/{number}")
+    if await read_change(client, f"/repos/{project.slug}/pulls/{number}", f"/repos/{project.slug}") is False:
+        return False
     note = await get(client, f"/repos/{project.slug}/issues/comments/{comment}", missing_ok=True)
     if note is None:
         return False
     user = note.get("user")
-    if (object_id(note) != comment or note.get("issue_url") != f"https://api.github.com/repos/{project.slug}/issues/{number}"
+    if (object_id(note) != comment
+            or not same_url(note.get("issue_url"), f"https://api.github.com/repos/{project.slug}/issues/{number}")
             or object_id(user) is None or user.get("type") != "User"):
         return False
     return object_id(user)
@@ -145,7 +169,8 @@ async def github_comment_author(client, project, number, comment):
 
 async def gitlab_comment_author(client, project, number, comment):
     repo = f"/projects/{quote(project.slug, safe='')}"
-    await get(client, f"{repo}/merge_requests/{number}", limit=MAX_GITLAB_MR_BYTES)
+    if await read_change(client, f"{repo}/merge_requests/{number}", repo, limit=MAX_GITLAB_MR_BYTES) is False:
+        return False
     note = await get(client, f"{repo}/merge_requests/{number}/notes/{comment}", limit=MAX_GITLAB_MR_BYTES,
                      missing_ok=True)
     if note is None:

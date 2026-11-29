@@ -20,7 +20,7 @@ from .config import FINDINGS_SETTINGS, load_config
 from .shepherd_queue import ShepherdQueue
 from .shepherd_settings import SettingsUnavailable, locked_settings
 from .credentials import SETUP_INPUTS, forge_credentials
-from .discovery import poll_project, refresh_shepherd_commands, retry_command
+from .discovery import poll_project, record_writer_reviews, refresh_shepherd_commands, retry_command
 from .manager import ConfigurationWatch
 from .login import auth_mode, ensure_session, login_directory
 from . import acknowledge, buildinfo, history, setup, providers, requester_access
@@ -642,11 +642,12 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
         queue = None
     polled = [0, 0]
     seen = set()
+    writer_intake = []
     for project in projects.values():
         try:
             numbers = {row[1] for row in pending if row[0] == project.key}
             counts = poll_project(project, jobs, since[project.key], ack, idle, shepherd=queue,
-                                  review_numbers=numbers, seen=seen)
+                                  review_numbers=numbers, seen=seen, writer_intake=writer_intake)
             if idle is not None:
                 polled = [total + count for total, count in zip(polled, counts)]
         except Exception:
@@ -660,13 +661,10 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
         log.info("Read the comments of %d open changes; %d quiet ones are due in a later cycle", *polled)
     if ack is not None:
         ack.mark(projects)
-    writer_waiting = {}
     for key, number, comment, author in jobs.queued():
         project = projects.get(key)
         job = key, number, comment
-        if project is not None and project.requester_policy == requester_access.FORGE_WRITE:
-            writer_waiting[job] = author
-        else:
+        if project is None or project.requester_policy != requester_access.FORGE_WRITE:
             allowed = project is not None and project.requester_policy == requester_access.ALLOWLIST and (
                 author is None or author in project.requesters)
             dispatch_review(project, state, jobs, job, runner, ack, allowed=allowed)
@@ -678,6 +676,16 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
             shepherd_reviews(queue, projects, state, pending)
         except (sqlite3.Error, OSError, SettingsUnavailable):
             log.exception("Shepherd review queue unavailable; will retry next cycle")
+    # Forge permission reads for new writer requests wait until the reviews already queued have run.
+    for intake in writer_intake:
+        try:
+            record_writer_reviews(*intake)
+        except Exception:
+            log.exception("Writer request intake failed for %s; will retry next cycle", intake[0].key)
+    if writer_intake and ack is not None:
+        ack.mark(projects)
+    writer_waiting = {(key, number, comment): author for key, number, comment, author in jobs.queued()
+                      if key in projects and projects[key].requester_policy == requester_access.FORGE_WRITE}
     if writer_waiting:
         dispatch_writer_reviews(projects, state, jobs, writer_waiting, runner, ack)
 

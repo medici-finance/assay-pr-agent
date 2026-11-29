@@ -322,7 +322,8 @@ def record_writer_reviews(project, jobs, candidates, listed, still_open, acknowl
             del order[key]
 
 
-def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, review_numbers=(), seen=None):
+def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, review_numbers=(), seen=None,
+                 writer_intake=None):
     """Read new requests; return how many open changes were read and how many were left for a later cycle.
 
     idle is (poll interval, cap). A change whose complete read found nothing new waits twice as long
@@ -330,6 +331,9 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
 
     review_numbers are changes with a queued private review. Each one whose commands this read
     verified is added to seen; only those may have their private review dispatched this cycle.
+
+    With writer_intake, a list, the forge permission checks of new writer requests are added to it for
+    the caller to run after the reviews already queued, instead of being run here.
     """
     numbers, listing_complete = open_changes(project)
     opened = numbers
@@ -397,8 +401,11 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
                                         for number, notes in threads.items() if complete or number in active],
                           time.time(), *idle)
     if project.requester_policy == requester_access.FORGE_WRITE:
-        record_writer_reviews(project, jobs, candidates, listed, set(opened) if listing_complete else None,
-                              ack is not None)
+        intake = project, jobs, candidates, listed, set(opened) if listing_complete else None, ack is not None
+        if writer_intake is None:
+            record_writer_reviews(*intake)
+        else:
+            writer_intake.append(intake)
     if handoff_failed:
         # Public requests from this read have been recorded. A discovered stop may still
         # be uncommitted, so the caller must defer this project's private inference until the next read.
