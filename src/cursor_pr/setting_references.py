@@ -32,7 +32,7 @@ def replacements(file):
     try:
         patch = hunks(file)
     except (ReviewError, UnidiffParseError, ValueError):
-        return [], []
+        return None
     pairs, unpaired = [], []
     for hunk in patch:
         before, after = [], []
@@ -106,10 +106,10 @@ def environ_method(node, name):
             and node.func.attr == name and os_attribute(node.func.value, "environ"))
 
 
-def call_key(node):
+def call_argument(node):
     if node.args:
-        return literal(node.args[0])
-    return next((literal(keyword.value) for keyword in node.keywords if keyword.arg == "key"), None)
+        return node.args[0]
+    return next((keyword.value for keyword in node.keywords if keyword.arg == "key"), None)
 
 
 def declaration(node):
@@ -139,19 +139,23 @@ def declaration_blob(root, revision, path, deadline):
     return source_tree(root, entry[2].decode("ascii"), path, deadline)[0]
 
 
-def subscript_key(node):
+def subscript_argument(node):
     if isinstance(node, ast.Subscript) and os_attribute(node.value, "environ"):
-        return literal(node.slice)
+        return node.slice
     return None
 
 
 def direct_read(node):
     if isinstance(node, ast.AugAssign):
-        return subscript_key(node.target)
-    if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
-        return subscript_key(node)
-    if isinstance(node, ast.Call) and (os_attribute(node.func, "getenv") or environ_method(node, "get")):
-        return call_key(node)
+        argument = subscript_argument(node.target)
+    elif isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
+        argument = subscript_argument(node)
+    elif isinstance(node, ast.Call) and (os_attribute(node.func, "getenv") or environ_method(node, "get")):
+        argument = call_argument(node)
+    else:
+        return None
+    if key := literal(argument):
+        return key, argument.lineno, argument.end_lineno
     return None
 
 
@@ -164,14 +168,16 @@ def scan(root, head, files, *, base_root, base):
     remaining_patch = MAX_REQUEST_PATCH_BYTES
     for file in files:
         python_path = file.path.endswith(".py") or bool(file.previous and file.previous.endswith(".py"))
-        if (not python_path or file.status not in (*MODIFIED, *RENAMED, "D", "removed", "deleted")
-                or not file.patch or file.absent):
+        if not python_path or file.status not in (*MODIFIED, *RENAMED, "D", "removed", "deleted"):
             continue
         changed_files += 1
         if changed_files > MAX_CHANGED_FILES:
             return dict(discovery, reason="changed Python file limit reached while looking for possible renames")
         if time.monotonic() >= deadline:
             return dict(discovery, reason="time limit reached while looking for possible renames")
+        if not file.patch or file.absent:
+            discovery["unavailable_patches"] = discovery.get("unavailable_patches", 0) + 1
+            continue
         patch_room = min(remaining_patch, MAX_PATCH_BYTES)
         if (len(file.patch) > patch_room
                 or (patch_bytes := len(file.patch.encode("utf-8", errors="surrogatepass"))) > patch_room):
@@ -179,7 +185,11 @@ def scan(root, head, files, *, base_root, base):
         remaining_patch -= patch_bytes
         if "os.environ.setdefault(" not in file.patch:
             continue
-        pairs, unpaired = replacements(file)
+        result = replacements(file)
+        if result is None:
+            discovery["unavailable_patches"] = discovery.get("unavailable_patches", 0) + 1
+            continue
+        pairs, unpaired = result
         discovery["unpaired_hunks"] += len(unpaired)
         left = 10 - len(discovery["unpaired_locations"])
         discovery["unpaired_locations"].extend(dict(path=file.path, line=line) for line, _ in unpaired[:left])
@@ -216,6 +226,10 @@ def scan(root, head, files, *, base_root, base):
                                references=[], reference_count=0))
     if not groups:
         return discovery if discovery["unpaired_hunks"] else None
+    if discovery.get("unavailable_patches"):
+        for group in groups:
+            group["ambiguous"] = "unavailable Python patches may contain competing declarations"
+        return dict(discovery, groups=groups)
 
     listing = command_prefix(["git", "--no-replace-objects", "-C", str(root),
                               "ls-tree", "-r", "-z", "--full-tree", head],
@@ -245,15 +259,20 @@ def scan(root, head, files, *, base_root, base):
         locations = {}
         for statement in body:
             for node in ast.walk(statement):
-                if environ_method(node, "setdefault") and (key := call_key(node)):
+                if environ_method(node, "setdefault") and (key := literal(call_argument(node))):
                     existing_keys.add(key)
-                if key := direct_read(node):
-                    locations.setdefault(key, set()).add(node.lineno)
+                if read := direct_read(node):
+                    key, start, end = read
+                    locations.setdefault(key, set()).add((start, end))
         for group in groups:
             rows = sorted(locations.get(group["old"], ()))
             group["reference_count"] += len(rows)
             left = MAX_LOCATIONS - len(group["references"])
-            group["references"].extend(dict(path=path, line=line) for line in rows[:left])
+            for start, end in rows[:left]:
+                reference = dict(path=path, line=start)
+                if end > start:
+                    reference["end_line"] = end
+                group["references"].append(reference)
     claims = Counter(group["old"] for group in groups)
     for group in groups:
         old = group["old"]
@@ -299,7 +318,7 @@ def touched_groups(groups, patch):
         changes = PatchSet(patch.decode("utf-8"))
     except (UnicodeDecodeError, UnidiffParseError, ValueError):
         return set()
-    removed = set()
+    removed = {}
     for change in changes:
         for hunk in change:
             retained = Counter(row.value for row in hunk if row.is_added)
@@ -309,10 +328,11 @@ def touched_groups(groups, patch):
                 if retained[row.value]:
                     retained[row.value] -= 1
                 else:
-                    removed.add((change.path, row.source_line_no))
+                    removed.setdefault(change.path, set()).add(row.source_line_no)
     return {group["id"] for group in groups
-            if ((group.get("declaration"), group.get("declaration_line")) in removed
-                or any((ref["path"], ref["line"]) in removed for ref in group["references"]))}
+            if (group.get("declaration_line") in removed.get(group.get("declaration"), ())
+                or any(ref["line"] <= line <= ref.get("end_line", ref["line"])
+                       for ref in group["references"] for line in removed.get(ref["path"], ())))}
 
 
 def repeated_notice(groups):
@@ -344,6 +364,9 @@ def summary(result):
         rows.append(f"Examined {result['checked']} tracked Python files and skipped {result['skipped']} paths.")
     if "reason" in result:
         rows.append(f"Coverage incomplete ({result['reason']}).")
+    if unavailable := result.get("unavailable_patches"):
+        rows.append(f"Coverage incomplete. Could not inspect {unavailable} changed Python patches for "
+                    "competing declarations.")
     if unpaired := result.get("unpaired_hunks"):
         rows.append(f"Coverage incomplete. Could not pair changed declarations in {unpaired} Python hunks.")
         rows.extend(f"- Unpaired setting declarations near {shown_path(item['path'])}:{item['line']}."

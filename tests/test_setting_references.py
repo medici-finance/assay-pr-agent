@@ -110,6 +110,15 @@ class SettingReferenceTests(unittest.TestCase):
         refs = report["groups"][0]["references"]
         self.assertEqual([2, 3, 4], [ref["line"] for ref in refs if ref["path"] == "extra.py"])
 
+    def test_literal_only_repair_matches_multiline_key_span(self):
+        self.write("extra.py", 'import os\nvalue = os.getenv(\n    "OLD_"\n    "SETTING",\n)\n')
+        head = self.commit("read with a multiline key")
+        group, = setting_references.continuity(self.scan(head))
+        self.assertIn({"path": "extra.py", "line": 3, "end_line": 4}, group["references"])
+        self.assertIn({"path": "app.py", "line": 2}, group["references"])
+        repair = b"--- a/extra.py\n+++ b/extra.py\n@@ -4 +4 @@\n-    \"SETTING\",\n+    \"OTHER\",\n"
+        self.assertEqual({group["id"]}, setting_references.touched_groups([group], repair))
+
     def test_discovery_limits_finish_before_parsing_hunks(self):
         limits = ("MAX_CHANGED_FILES", "MAX_PATCH_BYTES", "MAX_REQUEST_PATCH_BYTES", "SCAN_SECONDS")
         for limit in limits:
@@ -205,6 +214,28 @@ class SettingReferenceTests(unittest.TestCase):
         group, = report["groups"]
         self.assertIn("competing declaration changes", group["ambiguous"])
         self.assertEqual([], group["references"])
+
+    def test_unavailable_old_side_leaves_possible_competing_declarations_unknown(self):
+        self.write("settings.py", 'import os\nos.environ.setdefault("OLD_SETTING", "off")\n')
+        self.write("other.py", 'import os\nos.environ.setdefault("OLD_SETTING", "worker")\n')
+        self.base = self.commit("shared old setting")
+        self.write("settings.py", 'import os\nos.environ.setdefault("NEW_SETTING", "off")\n')
+        (self.root / "other.py").unlink()
+        head = self.commit("remove the competing declaration")
+        modified = next(file for file in local_change(self.root, self.base, head).files if file.path == "settings.py")
+        for unavailable in (File("other.py", "", "deleted", absent=True),
+                            File("worker.py", "", "renamed", absent=True, previous="other.py"),
+                            File("other.py", 'os.environ.setdefault("OLD_SETTING", "worker")', "modified")):
+            with self.subTest(status=unavailable.status):
+                report = setting_references.scan(self.root, head, [modified, unavailable],
+                                                 base_root=self.root, base=self.base)
+                group, = report["groups"]
+                self.assertEqual(1, report["unavailable_patches"])
+                self.assertIn("competing declarations", group["ambiguous"])
+                self.assertEqual([], group["references"])
+                self.assertEqual([], setting_references.continuity(report))
+                self.assertIn("Could not inspect 1 changed Python patches",
+                              "\n".join(setting_references.summary(report)))
 
     def test_comment_location_is_self_contained_and_normalizes_withheld_text(self):
         self.write("private\npath.py", 'import os\nvalue = os.getenv("OLD_SETTING")\n')
