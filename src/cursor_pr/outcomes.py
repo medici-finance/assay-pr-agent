@@ -121,13 +121,13 @@ def ledger(state, *, persist):
             db.commit()
 
 
-def publication_plan(address, head, findings, anchors, complete_paths):
+def publication_plan(address, head, findings, anchors, complete_paths, *, seen=None):
     """Capture the reviewed sightings without opening the ledger."""
     project, number = scope(address)
     rows = [(f["path"], f["line"], f["end_line"], digest(f),
              json.dumps(citation(f, anchors.get(f["path"], {}), f["path"] in complete_paths))) for f in findings]
-    # Captured before the post, so commits that arrive out of order keep the order of the reviews.
-    return dict(project=project, number=number, head=head, rows=rows, seen=time.time())
+    # When the review started, so reviews that finish or commit out of order keep their order.
+    return dict(project=project, number=number, head=head, rows=rows, seen=time.time() if seen is None else seen)
 
 
 def apply(db, plan):

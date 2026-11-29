@@ -436,6 +436,22 @@ class OutcomeTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(posted["outcomes"], {"open": 1, "repeated": 0})
 
+    def test_a_review_is_placed_by_when_it_started_not_when_it_finished(self):
+        import time
+
+        args = self.post_args()
+        execute, finished = cli.execute, []
+
+        def slow(args):
+            result = execute(args)
+            finished.append(time.time())
+            return result
+
+        with patch.object(cli, "execute", side_effect=slow), patch.object(cli, "post_comment"), \
+             patch.object(outcomes, "commit") as commit:
+            cli.run_request(args)
+        self.assertLess(commit.call_args.args[1]["seen"], finished[0])
+
     def test_the_ledger_is_touched_only_after_the_post(self):
         events, ledger = [], outcomes.ledger
 

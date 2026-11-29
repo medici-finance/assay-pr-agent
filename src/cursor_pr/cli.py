@@ -1304,6 +1304,8 @@ def visual_review(args, change, files, all_files, checks, static, qualgen, drift
 
 def run_request(args):
     args.outcome_evidence = None
+    # A review takes its place in the change's history when it starts and fetches the head.
+    started = time.time()
     report, code = execute(args)
     # Counts come only from this run's ledger commit after the post.
     report.pop("outcomes", None)
@@ -1312,7 +1314,7 @@ def run_request(args):
     elif args.post and args.outcome_evidence:
         try:
             # The plan reads no ledger. The ledger is touched only after the post.
-            report["_outcome_plan"] = outcomes.publication_plan(*args.outcome_evidence)
+            report["_outcome_plan"] = outcomes.publication_plan(*args.outcome_evidence, seen=started)
         except Exception as err:  # Tracking is optional; no ledger failure may block publication.
             print(f"cursor-review: finding ledger plan failed: {type(err).__name__}", file=sys.stderr)
     return finish_request(args, report, code)
