@@ -345,6 +345,15 @@ class TierTests(unittest.TestCase):
                                "--cache-dir", str(self.root.parent / "oversized"))
         self.assertEqual((report["review_rules"]["state"], report["review_rules"]["omitted"]),
                          ("not-default-branch", []))
+        # A lookup that listed rule files but ran out of time before reading one is gated as well.
+        listed = {"base": "a" * 40, "state": "available", "files": [], "omitted": [], "unread_matching_rules": 2,
+                  "tree_capped": False, "timed_out": True, "passes": {}}
+        with patch.object(cli.review_rules, "load", return_value=([], dict(listed))):
+            _, report = self.check("--tier", "mid", "--max-input-tokens", "6000", "--base", "release",
+                                   "--cache-dir", str(self.root.parent / "unread"))
+        self.assertEqual(report["review_rules"]["state"], "not-default-branch")
+        self.assertEqual((report["review_rules"]["unread_matching_rules"], report["review_rules"]["timed_out"]),
+                         (0, False))
 
     def test_the_verification_floor_counts_text_at_a_prose_like_density(self):
         local = source.local_change(self.root, "main", "HEAD")

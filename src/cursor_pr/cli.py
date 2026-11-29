@@ -1179,7 +1179,8 @@ def execute_review(args, verification_resources):
     guidance, rule_report = review_rules.load(root, checkout, change.base, planned_paths)
     # Only the default branch may supply guidance; the forge is asked only when there are rules to apply.
     # Rules that exist but were skipped are details of the target too, so they are gated the same way.
-    if (guidance or rule_report["omitted"]) and (reason := guidance_target.withheld(args, change, root)):
+    found_rules = guidance or rule_report["omitted"] or rule_report["unread_matching_rules"] or rule_report["timed_out"]
+    if found_rules and (reason := guidance_target.withheld(args, change, root)):
         guidance, rule_report = [], review_rules.withheld(rule_report, reason)
     if guidance:
         planned = sum(row["estimated_input_tokens"] for row, *_ in plans)
