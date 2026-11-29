@@ -267,9 +267,9 @@ def run_pass(row, prompt, anchors, args, source, *, cap, timeout, originals=None
     if args.explain_dropped and originals is None:
         options["explain_dropped"] = True
     project = getattr(args, "forge_project", None)
-    if project is not None and (allowances := monthly_budget.limits(project)):
+    if project is not None and (project.monthly_input_tokens is not None or monthly_budget.ENV in os.environ):
         state = getattr(args, "forge_state", None) or state_dir().resolve()
-        options["reserve_input"] = lambda: monthly_budget.reserve(state, allowances, row["estimated_input_tokens"])
+        options["reserve_input"] = lambda: monthly_budget.reserve_project(state, project, row["estimated_input_tokens"])
     try:
         answer, cached = review(prompt, args.model, anchors, args.cache_dir, source,
                                 limit=cap, timeout=timeout, originals=originals, **options)

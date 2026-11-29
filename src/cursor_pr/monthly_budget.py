@@ -32,6 +32,14 @@ def limits(project):
     return values
 
 
+def reserve_project(state, project, tokens):
+    try:
+        scopes = limits(project)
+    except ValueError as err:
+        raise Denied("Monthly review allowance configuration is invalid") from err
+    reserve(state, scopes, tokens)
+
+
 def reserve(state, scopes, tokens):
     """Take both allowances or neither. Interrupted calls retain their reservation."""
     if type(tokens) is not int or not 0 < tokens <= MAX_TOKENS:

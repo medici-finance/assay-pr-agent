@@ -118,7 +118,9 @@ class TierTests(unittest.TestCase):
             args.forge_state = state
             return cli.execute(args)
 
-        with patch.object(cli, "forge_change", return_value=local) as get_change:
+        with patch.object(cli, "forge_change", return_value=local) as get_change, \
+             patch.object(cli.monthly_budget, "datetime") as clock:
+            clock.now.return_value = datetime(2026, 11, 1, tzinfo=timezone.utc)
             with patch.dict(os.environ, {"REVIEW_MONTHLY_INPUT_TOKENS": "1"}):
                 estimate, code = check("--estimate")
                 self.assertEqual(code, 0)
@@ -131,11 +133,18 @@ class TierTests(unittest.TestCase):
                 self.assertEqual((code, allowed["cursor_invocations"]), (0, 1))
                 cached, code = check()
                 self.assertEqual((code, cached["cache_hit"], cached["cursor_invocations"]), (0, True, 0))
+                with patch.dict(os.environ, {"REVIEW_MONTHLY_INPUT_TOKENS": ""}):
+                    cached, code = check()
+                    self.assertEqual((code, cached["cache_hit"], cached["cursor_invocations"]), (0, True, 0))
                 self.write("src/app.py", "def compute(value):\n    return value + 1\n")
                 self.commit("Moved")
                 get_change.return_value = source.local_change(self.root, "main", "HEAD")
                 refused, code = check()
                 self.assertEqual((code, refused["passes"][0]["state"]), (2, "monthly-budget-skipped"))
+            with patch.dict(os.environ, {"REVIEW_MONTHLY_INPUT_TOKENS": ""}):
+                refused, code = check()
+                self.assertEqual((code, refused["passes"][0]["budget_reason"]),
+                                 (2, "Monthly review allowance configuration is invalid"))
 
     def test_budget_is_a_multiple_of_the_configured_limit(self):
         for limit in (6000, 9000):
