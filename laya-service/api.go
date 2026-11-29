@@ -106,6 +106,14 @@ func decodeRequest(body io.Reader, lim Limits) (*parsedRequest, error) {
 	if int64(len(data)) > lim.MaxBodyBytes {
 		return nil, &RequestError{Status: 413, Message: fmt.Sprintf("request body is larger than %d bytes", lim.MaxBodyBytes)}
 	}
+	// encoding/json would replace invalid bytes in a string with U+FFFD and classify altered text.
+	if !utf8.Valid(data) {
+		return nil, badRequest("request body is not valid UTF-8")
+	}
+	// It does the same with an escaped lone surrogate (\ud800), which is valid UTF-8 on the wire.
+	if loneSurrogate(data) {
+		return nil, badRequest("request body escapes a lone UTF-16 surrogate")
+	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	var req ClassifyRequest
@@ -116,6 +124,44 @@ func decodeRequest(body io.Reader, lim Limits) (*parsedRequest, error) {
 		return nil, badRequest("invalid JSON body: unexpected data after the request object")
 	}
 	return validate(&req, lim)
+}
+
+// loneSurrogate reports whether a JSON text escapes a UTF-16 surrogate that is not half of a
+// high-low pair. It reads escapes only inside strings; anything malformed is left to the decoder.
+func loneSurrogate(data []byte) bool {
+	hex4 := func(i int) (rune, bool) {
+		if i+6 > len(data) || data[i] != '\\' || data[i+1] != 'u' {
+			return 0, false
+		}
+		n, err := strconv.ParseUint(string(data[i+2:i+6]), 16, 16)
+		return rune(n), err == nil
+	}
+	inString := false
+	for i := 0; i < len(data); i++ {
+		switch c := data[i]; {
+		case c == '"':
+			inString = !inString
+		case inString && c == '\\':
+			r, ok := hex4(i)
+			if !ok {
+				i++ // a short escape such as \" or \\
+				continue
+			}
+			switch {
+			case r >= 0xD800 && r <= 0xDBFF:
+				low, ok := hex4(i + 6)
+				if !ok || low < 0xDC00 || low > 0xDFFF {
+					return true
+				}
+				i += 11
+			case r >= 0xDC00 && r <= 0xDFFF:
+				return true
+			default:
+				i += 5
+			}
+		}
+	}
+	return false
 }
 
 func validate(req *ClassifyRequest, lim Limits) (*parsedRequest, error) {
@@ -405,10 +451,14 @@ func buildResponse(req *parsedRequest, pred schema.Prediction, model ResponseMod
 		// A choice reports laya's own pick, which it made before rounding; probabilities
 		// that tie after rounding would otherwise name the first of them.
 		if a, ok := ans.(*schema.ChoiceAnswer); ok {
+			best = -1
 			for i, l := range q.labels {
 				if l == a.Choice.Key() {
 					best = i
 				}
+			}
+			if best < 0 {
+				return nil, fmt.Errorf("question %q: model chose %q, which is not one of the options", q.id, a.Choice.Key())
 			}
 		}
 		if t, ok := cal.Lookup(q.spec); ok && req.calibrate {

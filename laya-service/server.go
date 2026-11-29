@@ -27,6 +27,7 @@ type Server struct {
 	timeout    time.Duration
 	model      ResponseModel
 	slots      chan struct{}
+	admitted   chan struct{}
 	classifier atomic.Pointer[Classifier]
 	draining   atomic.Bool
 	logf       func(format string, args ...any)
@@ -36,13 +37,16 @@ type Server struct {
 
 // NewServer returns a server that runs at most concurrent predictions at once; a request waits
 // for a slot for at most its timeout.
-func NewServer(lim Limits, timeout time.Duration, concurrent int, model ResponseModel) *Server {
+func NewServer(lim Limits, timeout time.Duration, concurrent, queue int, model ResponseModel) *Server {
 	return &Server{
 		limits:  lim,
 		timeout: timeout,
 		model:   model,
 		slots:   make(chan struct{}, concurrent),
-		logf:    log.Printf,
+		// admitted holds every request past the cheap header checks: those running and
+		// those waiting for a slot.
+		admitted: make(chan struct{}, concurrent+queue),
+		logf:     log.Printf,
 	}
 }
 
@@ -52,6 +56,9 @@ func (s *Server) SetCalibration(f *calibration.File) { s.calibration = f }
 
 // Drain makes /readyz answer 503 so the Service stops sending new requests before shutdown.
 func (s *Server) Drain() { s.draining.Store(true) }
+
+// queued is how many requests hold an admission: running or waiting for a slot.
+func (s *Server) queued() int { return len(s.admitted) }
 
 // SetClassifier marks the model loaded.
 func (s *Server) SetClassifier(c Classifier) { s.classifier.Store(&c) }
@@ -99,6 +106,16 @@ func (s *Server) classify(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "model is loading")
 		return
 	}
+	// Admission is bounded before the body is read, so a burst cannot pile up decoded requests
+	// in memory behind the single inference slot.
+	select {
+	case s.admitted <- struct{}{}:
+		defer func() { <-s.admitted }()
+	default:
+		w.Header().Set("Retry-After", "5")
+		writeError(w, http.StatusServiceUnavailable, "busy: too many requests waiting")
+		return
+	}
 	req, err := decodeRequest(http.MaxBytesReader(w, r.Body, s.limits.MaxBodyBytes+1), s.limits)
 	if err != nil {
 		var re *RequestError
@@ -130,11 +147,12 @@ func (s *Server) classify(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	start := time.Now()
 	pred, err := s.predict(ctx, c, req)
+	// Checked whatever Predict returned: an answer that arrives after the deadline is still late.
+	if ctx.Err() != nil {
+		writeError(w, http.StatusGatewayTimeout, "inference did not finish in time")
+		return
+	}
 	if err != nil {
-		if ctx.Err() != nil {
-			writeError(w, http.StatusGatewayTimeout, "inference did not finish in time")
-			return
-		}
 		var qe *schema.QuestionError
 		if errors.As(err, &qe) {
 			writeError(w, http.StatusBadRequest, qe.Error())

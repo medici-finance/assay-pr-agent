@@ -57,7 +57,14 @@ func (s *stub) Predict(ctx context.Context, state string, qs schema.Questions) (
 			if ps == nil {
 				ps = uniform(e.Question.NumOptions())
 			}
-			a = &schema.ChoiceAnswer{Probabilities: probs(e.Question, ps), Common: schema.Common{AnswerConfidence: 0.7, Confidence: 0.4}}
+			pick := 0
+			for i, p := range ps {
+				if p > ps[pick] {
+					pick = i
+				}
+			}
+			a = &schema.ChoiceAnswer{Choice: e.Question.AnswerLabels()[pick], Probabilities: probs(e.Question, ps),
+				Common: schema.Common{AnswerConfidence: 0.7, Confidence: 0.4}}
 		case schema.TypeScore:
 			n := e.Question.NumOptions()
 			ps := make([]float64, n)
@@ -97,7 +104,7 @@ func probs(q schema.Question, ps []float64) schema.Probabilities {
 var testModel = ResponseModel{Name: "convaiinnovations/laya", Revision: "test"}
 
 func newTestServer(c Classifier, lim Limits) *Server {
-	s := NewServer(lim, 2*time.Second, 1, testModel)
+	s := NewServer(lim, 2*time.Second, 1, 4, testModel)
 	s.logf = func(string, ...any) {}
 	if c != nil {
 		s.SetClassifier(c)
@@ -436,19 +443,20 @@ func TestDrainFailsReadiness(t *testing.T) {
 }
 
 func TestQueuedRequestGetsAWholeInferenceBudget(t *testing.T) {
-	// The first request holds the slot for 1.8 s of a 2 s timeout; the second waits that long
-	// and must then still get its own 2 s, which a 0.3 s pass fits in.
+	// The first request holds the slot for 3 s of a 5 s timeout; the second waits that long and
+	// must then still get its own 5 s, which a 2.5 s pass fits in. Wait + pass exceeds one
+	// budget, and each phase keeps 2 s or more of margin for a slow builder.
 	gate := make(chan struct{})
-	st := &slow{first: gate, pass: 300 * time.Millisecond, in: make(chan struct{}, 1)}
+	st := &slow{first: gate, pass: 2500 * time.Millisecond, in: make(chan struct{}, 1)}
 	s := newTestServer(st, DefaultLimits)
-	s.timeout = 2 * time.Second
+	s.timeout = 5 * time.Second
 	h := s.Handler()
 	first := make(chan int)
 	go func() { first <- post(t, h, severityRequest).Code }()
 	<-st.entered()
 	second := make(chan int)
 	go func() { second <- post(t, h, severityRequest).Code }()
-	time.Sleep(1800 * time.Millisecond) // most of the second request's slot wait
+	time.Sleep(3 * time.Second) // most of the second request's slot wait
 	close(gate)
 	if code := <-first; code != 200 {
 		t.Errorf("first: got %d", code)

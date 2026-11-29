@@ -26,12 +26,32 @@ import (
 // drainDelay is how long the server keeps accepting after SIGTERM, with /readyz failing.
 const drainDelay = 5 * time.Second
 
+// bodyReadTimeout bounds reading one request, headers and body (http.Server.ReadTimeout).
+const bodyReadTimeout = 10 * time.Second
+
+// requestBudget is the longest one admitted request can take before its answer is written: the
+// body read, the wait for an inference slot and the inference, the last two each bounded by the
+// request timeout. With the default 30 s timeout: 10 + 30 + 30 = 70 s.
+func requestBudget(timeout time.Duration) time.Duration { return bodyReadTimeout + 2*timeout }
+
+// shutdownTimeout lets a request accepted just before the drain ended finish: 75 s by default.
+// The pod's terminationGracePeriodSeconds must exceed drainDelay + shutdownTimeout (80 s).
+func shutdownTimeout(timeout time.Duration) time.Duration {
+	return requestBudget(timeout) + 5*time.Second
+}
+
+// writeTimeout leaves time to write the answer after the longest request: 80 s by default.
+func writeTimeout(timeout time.Duration) time.Duration {
+	return requestBudget(timeout) + 10*time.Second
+}
+
 type config struct {
 	addr       string
 	checkpoint string
 	graph      string
 	threads    int
 	concurrent int
+	queue      int
 	perPass    int
 	timeout    time.Duration
 	limits     Limits
@@ -89,6 +109,8 @@ func loadConfig() (config, error) {
 	c.threads, err = envInt("LAYA_THREADS", 0)
 	collect(err)
 	c.concurrent, err = envPositive("LAYA_MAX_CONCURRENT", 1)
+	collect(err)
+	c.queue, err = envInt("LAYA_MAX_QUEUE", 4)
 	collect(err)
 	c.perPass, err = envPositive("LAYA_QUESTIONS_PER_PASS", 4)
 	collect(err)
@@ -167,28 +189,32 @@ func openModel(c config) (*agent.Agent, error) {
 	return agent.Open(os.DirFS(c.checkpoint), sess)
 }
 
+// newHTTPServer is the listener configuration main uses.
+func newHTTPServer(addr string, h http.Handler, timeout time.Duration) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           h,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       bodyReadTimeout,
+		WriteTimeout:      writeTimeout(timeout),
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    16 << 10,
+	}
+}
+
 func main() {
 	log.SetFlags(log.LstdFlags | log.LUTC)
 	c, err := loadConfig()
 	if err != nil {
 		log.Fatalf("configuration: %v", err)
 	}
-	srv := NewServer(c.limits, c.timeout, c.concurrent, c.model)
+	srv := NewServer(c.limits, c.timeout, c.concurrent, c.queue, c.model)
 	cal, note := loadCalibration(c.calibration, c.model)
 	if note != "" {
 		log.Print(note)
 	}
 	srv.SetCalibration(cal)
-	httpServer := &http.Server{
-		Addr:              c.addr,
-		Handler:           srv.Handler(),
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       15 * time.Second,
-		// A slot wait and a forward pass, each up to the request timeout, plus the body read.
-		WriteTimeout:   2*c.timeout + 15*time.Second,
-		IdleTimeout:    60 * time.Second,
-		MaxHeaderBytes: 16 << 10,
-	}
+	httpServer := newHTTPServer(c.addr, srv.Handler(), c.timeout)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
 
@@ -219,7 +245,7 @@ func main() {
 	// few seconds so requests already routed here still find a listener.
 	srv.Drain()
 	time.Sleep(drainDelay)
-	shutdown, cancel := context.WithTimeout(context.Background(), 2*c.timeout+5*time.Second)
+	shutdown, cancel := context.WithTimeout(context.Background(), shutdownTimeout(c.timeout))
 	defer cancel()
 	if err := httpServer.Shutdown(shutdown); err != nil {
 		log.Printf("shutdown: %v", err)

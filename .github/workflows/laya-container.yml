@@ -5,20 +5,51 @@ on:
     paths:
       - 'laya-service/**'
       - 'ci/publish-image.sh'
+      - 'ci/smoke-laya.*'
+      - '.github/workflows/laya-container.yml'
+  # A pull request that touches the service builds it (its Go tests run in the build) and
+  # smoke-tests it, without pushing, so a broken service does not first fail on main.
+  pull_request:
+    paths:
+      - 'laya-service/**'
+      - 'ci/publish-image.sh'
+      - 'ci/smoke-laya.*'
       - '.github/workflows/laya-container.yml'
   workflow_dispatch:
 
 permissions:
   contents: read
-  packages: write
 
+# Queued, not cancelled: a run cancelled inside the tag/push loop would leave the
+# aliases pointing at different images.
 concurrency:
   group: publish-laya-container-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
+  test:
+    if: github.event_name == 'pull_request'
+    # A hosted runner: pull request code never runs on the publishing runner.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and smoke-test
+        run: |
+          docker build --platform linux/amd64 -t laya-service:pr laya-service
+          ci/smoke-laya.sh laya-service:pr
+
   publish:
+    # The package-write token and the publishing runner are for main only: a manual run from
+    # any other ref, or any pull request, never reaches this job.
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ${{ vars.CONTAINER_RUNNER || 'ubuntu-latest' }}
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -31,6 +62,7 @@ jobs:
           REF_KIND: ${{ github.ref_type }}
           BUILD_CONTEXT: laya-service
           RUN_SUITE: '0'
+          SMOKE_TEST: ci/smoke-laya.sh
         run: |
           export DOCKER_CONFIG="$RUNNER_TEMP/docker-publish-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           mkdir -m 700 "$DOCKER_CONFIG"

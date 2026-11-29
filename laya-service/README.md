@@ -76,7 +76,9 @@ Request fields:
 
 Unknown fields are refused, so a misspelt field is an error rather than ignored.
 
-Response fields, per answer: `answer` is the most probable option; `probabilities` has one entry
+Response fields, per answer: `answer` is the most probable option (for a choice, the option laya
+picked; for a score or yesno whose rounded probabilities tie exactly, the first of the tied options,
+so `yes` on a 0.5/0.5 yesno); `probabilities` has one entry
 per option, in option order, each rounded to four decimals (they need not sum exactly to 1);
 `score` (score questions only) is the expected level index, `sum(i * p[i])`, which can fall between
 levels. `answer_confidence` is the probability of `answer`; `confidence` is Laya's per-type
@@ -97,11 +99,11 @@ Errors are `{"error": "..."}` with these statuses:
 
 | Status | When |
 | --- | --- |
-| `400` | Not JSON, an unknown field, or a question Laya would refuse. |
+| `400` | Not JSON, not valid UTF-8 (including an escaped lone surrogate such as `\ud800`), an unknown field, or a question Laya would refuse. |
 | `413` | Body, state or question count over the limits. |
 | `415` | `Content-Type` is not `application/json`. |
-| `503` | The model is still loading, or no inference slot became free within the request timeout (`Retry-After` is set). |
-| `504` | The forward pass did not finish within the request timeout. |
+| `503` | The model is still loading, the server is shutting down, more than `LAYA_MAX_CONCURRENT` + `LAYA_MAX_QUEUE` requests are already in (refused before the body is read), or no inference slot became free within the request timeout. `Retry-After` is set. |
+| `504` | The forward passes did not finish within the request timeout (also when an answer arrives after it). |
 
 The log carries sizes and timings only, never the state or the questions.
 
@@ -131,7 +133,8 @@ Environment variables; the image sets the paths.
 | `LAYA_LISTEN` | `:8080` | Listen address. |
 | `LAYA_THREADS` | the container's CPU limit (`GOMAXPROCS`) | Intra-op threads per forward pass; keep at or below the CPU limit. |
 | `LAYA_MAX_CONCURRENT` | `1` | Forward passes at once; other requests wait. |
-| `LAYA_REQUEST_TIMEOUT_SECONDS` | `30` | The longest a request waits for a slot, and separately the longest all of its forward passes together may take, so a request can take up to twice this. Keep the pod's `terminationGracePeriodSeconds` above twice this plus 10. |
+| `LAYA_MAX_QUEUE` | `4` | Requests allowed to wait for a slot; more get `503` before their body is read. |
+| `LAYA_REQUEST_TIMEOUT_SECONDS` | `30` | The longest a request waits for a slot, and separately the longest all of its forward passes together may take. With the 10 s body read a request takes at most 10 + 2 × this (70 s at the default). On SIGTERM the server drains for 5 s and then waits that long plus 5 s, so keep the pod's `terminationGracePeriodSeconds` above 5 + 10 + 2 × this + 5 (80 s at the default; `k8s/laya` sets 90). |
 | `LAYA_MAX_BODY_BYTES` | `262144` | Request body limit. |
 | `LAYA_MAX_STATE_BYTES` | `65536` | `state` limit. |
 | `LAYA_MAX_QUESTIONS` | `8` | Questions per request. |

@@ -86,6 +86,9 @@ spec:
             app.kubernetes.io/name: laya-calibrate
         spec:
           restartPolicy: Never
+          # The image is published for linux/amd64 only.
+          nodeSelector:
+            kubernetes.io/arch: amd64
           automountServiceAccountToken: false
           # Service links give the pod LAYA_SERVICE_HOST and LAYA_SERVICE_PORT, so it
           # reaches the Service by its cluster IP without DNS, which the network
