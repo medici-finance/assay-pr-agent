@@ -273,11 +273,41 @@ class OutcomeTests(unittest.TestCase):
         self.record("a", [finding("a.py", 1)], shown)
         with sqlite3.connect(self.tmp / outcomes.NAME) as db:
             db.execute("UPDATE findings SET cited='not json'")
-        with self.assertRaises(ValueError):
-            self.record("b", [finding("a.py", 1)], shown)
+        # A row that cannot be read is left unlinked; the change keeps its counts.
+        self.assertEqual(self.record("b", [finding("a.py", 1)], shown), {"open": 2, "repeated": 0})
         with sqlite3.connect(self.tmp / outcomes.NAME) as db:
-            self.assertEqual(db.execute("SELECT head FROM findings ORDER BY head").fetchall(), [("a",), ("b",)])
-            self.assertEqual(db.execute("SELECT head FROM reviewed_heads ORDER BY head").fetchall(), [("a",), ("b",)])
+            db.execute("""UPDATE findings SET cited='{"unique": true, "source": ["suspect()"]}' WHERE head='a'""")
+        self.assertEqual(self.record("c", [finding("a.py", 1)], shown), {"open": 2, "repeated": 1})
+        with patch.object(outcomes, "summary", side_effect=ValueError("broken")), self.assertRaises(ValueError):
+            self.record("d", [finding("a.py", 1)], shown)
+        with sqlite3.connect(self.tmp / outcomes.NAME) as db:
+            self.assertEqual(db.execute("SELECT head FROM findings ORDER BY head").fetchall(),
+                             [("a",), ("b",), ("c",), ("d",)])
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM reviewed_heads").fetchone(), (4,))
+
+    def test_a_plan_without_a_finite_start_time_is_placed_now(self):
+        shown = anchors({"a.py": ["suspect()"]})
+        issue = finding("a.py", 1)
+        self.record("a", [issue], shown)
+        for seen in (float("nan"), float("inf")):
+            with self.subTest(seen=seen):
+                plan = dict(outcomes.publication_plan(CHANGE_URL, str(seen), [issue], shown, set(shown)), seen=seen)
+                outcomes.commit(self.tmp, plan)
+        with sqlite3.connect(self.tmp / outcomes.NAME) as db:
+            self.assertTrue(all(0 < seen < 1e12 for seen, in db.execute("SELECT seen FROM reviewed_heads")))
+
+    def test_counts_are_read_without_taking_the_write_lock_again(self):
+        shown = anchors({"a.py": ["suspect()"]})
+        ledger = outcomes.ledger
+        opened = []
+
+        def counting(state, *, persist):
+            opened.append(persist)
+            return ledger(state, persist=persist)
+
+        with patch.object(outcomes, "ledger", side_effect=counting):
+            self.record("a", [finding("a.py", 1)], shown)
+        self.assertEqual(opened, [True])
 
     def test_any_arrival_order_of_the_same_facts_derives_the_same_links(self):
         import itertools
@@ -475,8 +505,7 @@ class OutcomeTests(unittest.TestCase):
 
         with patch.object(outcomes, "ledger", side_effect=opened), patch.object(cli, "post_comment", side_effect=post):
             report, code = cli.run_request(self.post_args())
-        # One write of the facts, then one read that derives the counts.
-        self.assertEqual(events, ["post", "ledger", "ledger"])
+        self.assertEqual(events, ["post", "ledger"])
         self.assertEqual(report["outcomes"], {"open": 1, "repeated": 0})
 
     def test_a_prepared_review_does_not_track_after_the_state_directory_is_cleared(self):

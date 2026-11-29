@@ -1,6 +1,7 @@
 """Record posted finding sightings. Link only unambiguous repeats."""
 import hashlib
 import json
+import math
 from collections import Counter, defaultdict
 from contextlib import closing, contextmanager
 import os
@@ -53,19 +54,29 @@ def citation(finding, anchors, complete):
     return result
 
 
+def linkable(raw):
+    """The citation if it can identify a repeat; a stored row that cannot be read stays unlinked."""
+    try:
+        cited = json.loads(raw)
+        if isinstance(cited, dict) and cited.get("unique"):
+            return dict(cited, source=tuple(cited["source"]), context=list(cited["context"]),
+                        anchored=bool(cited["anchored"]))
+    except (TypeError, ValueError, KeyError):
+        pass
+    return None
+
+
 def matches(earlier, sightings):
     """Link two sightings when each is the other's only candidate."""
     by_source = defaultdict(list)
     for previous, path, start, end, key, raw in earlier:
-        prior = json.loads(raw)
-        if isinstance(prior, dict) and prior.get("unique"):
-            by_source[path, key, tuple(prior["source"])].append(((previous, path, start, end, key), prior))
+        if prior := linkable(raw):
+            by_source[path, key, prior["source"]].append(((previous, path, start, end, key), prior))
 
     pairs = []
     for path, start, end, key, raw in sightings:
-        current = json.loads(raw)
-        if isinstance(current, dict) and current.get("unique"):
-            for identity, prior in by_source[path, key, tuple(current["source"])]:
+        if current := linkable(raw):
+            for identity, prior in by_source[path, key, current["source"]]:
                 if prior["context"] == current["context"] and (
                         start == identity[2] or (prior["anchored"] and current["anchored"])):
                     pairs.append((identity, (path, start, end, key)))
@@ -138,7 +149,7 @@ def apply(db, plan):
     else:
         project, number, head, rows = (plan[key] for key in ("project", "number", "head", "rows"))
     seen = plan.get("seen") if isinstance(plan, dict) else None
-    if not isinstance(seen, float):
+    if not isinstance(seen, float) or not math.isfinite(seen):
         seen = time.time()
 
     # The first review of a head places it in the change's history, even when it found nothing.
@@ -200,5 +211,6 @@ def commit(state, plan):
     """Record the plan's facts, then derive the counts. A derivation error never loses the facts."""
     with ledger(state, persist=True) as db:
         project, number = apply(db, plan)
-    with ledger(state, persist=False) as db:
+        db.commit()
+        # Read after the commit, in the same connection, without taking the write lock again.
         return summary(db, project, number)
