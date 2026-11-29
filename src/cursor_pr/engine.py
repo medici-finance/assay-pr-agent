@@ -17,7 +17,7 @@ from markdown_it import MarkdownIt
 import yaml
 from tiktoken import encoding_name_for_model
 
-from . import severity
+from . import policy, severity
 from .source import TRUNCATED, ReviewError, hunks
 from .login import auth_mode, login_directory, login_env
 from .setup import state_dir
@@ -286,7 +286,7 @@ def pack(files, checks, skip=frozenset(), title="", description="", *,
               "Rate demonstrated impact as critical for widespread loss or compromise, high for a major loss "
               "of correctness, availability or security, medium for a bounded functional regression, or low for "
               "a minor actionable defect. Give higher-severity defects priority within the finding limit. "
-              "A scanner baseline_match can have new reachability or impact. "
+              "A scanner baseline_match can have new reachability or impact. " + policy.RUBRIC + " "
               "Return one strict JSON object, "
               "without prose or fences. Example for no findings: "
               '{"review":{"key_issues_to_review":[]}}. Cite only head line numbers present in the shown hunks. '
