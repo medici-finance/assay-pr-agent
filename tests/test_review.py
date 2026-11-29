@@ -377,13 +377,14 @@ class ReviewTest(unittest.TestCase):
         self.assertEqual(self.git("merge-base", self.head, revised), self.base)
 
         for when in ("model", "inline", "inline-timeout", "twice", "pinned",
-                     "retry-post-failed", "retry-read-failed", "retry-queue-failed"):
+                     "retry-post-failed", "retry-read-failed", "retry-queue-failed", "writer-revoked"):
             with self.subTest(when=when):
                 self.git("push", "-q", "--force", str(remote), f"{self.head}:{ref}")
                 state = self.root / when
                 state.mkdir()
                 project = project_from(dict(provider="github", url=f"https://github.com/org/{when}",
-                                            checkout=str(self.root), requester_ids=[1]))
+                                            checkout=str(self.root), requester_ids=[1],
+                                            requester_policy="forge-write" if when == "writer-revoked" else "allowlist"))
                 url = project.change_url(1)
                 args = cli.parser().parse_args(["--change", f"{project.slug}#1", "--expected-change-url", url,
                                                "--inline-comments", "--post", "--max-input-tokens", "6000",
@@ -395,13 +396,14 @@ class ReviewTest(unittest.TestCase):
                     args.expected_head = self.head
                 jobs = poll.Jobs(state)
                 job = (project.key, 1, 81)
-                jobs.enqueue(*job)
+                jobs.enqueue(*job, author=1)
                 self.assertEqual(jobs.next(), job)
                 prompts, summaries, notes = [], [], []
                 retry_failure = {
                     "retry-post-failed": "forge refused replacement summary",
                     "retry-read-failed": "forge refused replacement diff",
                     "retry-queue-failed": "queue unavailable before replacement publication",
+                    "writer-revoked": "The requester could not be authorized before inference",
                 }.get(when)
                 push_at_inline = when in ("inline", "inline-timeout") or retry_failure is not None
 
@@ -467,11 +469,14 @@ class ReviewTest(unittest.TestCase):
                      patch.object(cli, "prepare_publication", side_effect=prepare_reports), \
                      patch.object(inline, "run_forge", side_effect=forge), \
                      patch.object(inline, "reviewer", return_value=17), \
+                     patch.object(cli.requester_access, "allowed", side_effect=[True, False]) as allowed, \
                      patch.object(cli, "scan_files", return_value=[]), \
                      patch.object(engine, "started", 0), \
                      patch.object(engine, "invoke", side_effect=provider):
                     report, code = cli.run_request(args)
-                calls = 1 if when in ("pinned", "retry-read-failed") else 2
+                if when == "writer-revoked":
+                    self.assertEqual([entry.args for entry in allowed.call_args_list], [(project, 1, 1)] * 2)
+                calls = 1 if when in ("pinned", "retry-read-failed", "writer-revoked") else 2
                 usage = {"input_tokens": 11, "output_tokens": 2} if calls == 1 else {"input_tokens": 28, "output_tokens": 5}
                 self.assertEqual((report["model_invocations"], report["model_usage"]), (calls, usage))
                 self.assertEqual((report["cursor_invocations"], report["cursor_usage"]), (calls, usage))
