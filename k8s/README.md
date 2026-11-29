@@ -471,24 +471,43 @@ The corresponding Deployment patch and Secret reads should each return `no`.
 
 ### Change the operating limits
 
-An operator with port-forward access to the setup Pod can read and replace its
-settings. Run the following tunnel in a separate terminal.
+An operator with port-forward and exec access to the setup Pod can read and
+replace its settings. Run the following tunnel in a separate terminal.
 
 ```sh
 kubectl -n pr-agent-isolated port-forward deployment/pr-agent-setup 8765:8765
 ```
 
+Every editor request, read or write, needs the editor token as
+`Authorization: Bearer <token>`. Without it, or with a wrong one, the editor
+answers HTTP 401 and reads and writes nothing. The setup process writes a new
+random token to `/run/pr-agent-setup/editor-token`, an in-memory volume of
+its own Pod, each time it starts, and the previous token stops working. The
+editor never returns it. Read it with `kubectl exec`, which your Kubernetes
+RBAC must allow for the setup Pod. Keep it out of command lines, which other
+users of a shared host can list. The commands below write it only to a
+header file that only you can read, and pass that file to curl:
+
+```sh
+umask 077
+printf 'Authorization: Bearer %s\n' "$(kubectl -n pr-agent-isolated exec deployment/pr-agent-setup -- \
+  cat /run/pr-agent-setup/editor-token)" > editor-auth
+```
+
+After the setup Pod restarts, read the token again. Delete `editor-auth`
+when you are done.
+
 For example, lower the cumulative input budget to 12,000 tokens. The read
 returns the settings and the Kubernetes resource version used for the save.
 
 ```sh
-curl -fsS http://127.0.0.1:8765/settings > current.json
+curl -fsS -H @editor-auth http://127.0.0.1:8765/settings > current.json
 python3 -c 'import json, sys
 body = json.load(sys.stdin)
 body["settings"]["revision"] += 1  # exact integer arithmetic, unlike jq doubles
 body["settings"]["max_total_tokens"] = 12000
 json.dump(body, sys.stdout)' < current.json > next.json
-curl --fail-with-body -X PUT -H 'Content-Type: application/json' \
+curl --fail-with-body -X PUT -H @editor-auth -H 'Content-Type: application/json' \
   --data-binary @next.json http://127.0.0.1:8765/settings
 ```
 
@@ -511,12 +530,13 @@ and a complete, valid document, then step up the same way past the last revision
 either runtime accepted. Only the editor enforces the step. A runtime accepts any
 higher revision, because a role that was stopped or lagging must accept the total
 of the saves it missed. Setup listens on loopback and accepts JSON writes only through
-the operator port-forward. The namespace Role limits the Kubernetes PATCH to
+the operator port-forward, with the editor token. The namespace Role limits the Kubernetes PATCH to
 the seeded ConfigMap. Known limit: the editor serves one request at a time, so a slow
 or stalled upload from one port-forward makes other editor requests wait until
 it finishes or the connection drops. Uploads are capped at 128 KiB and hold no
-lock while they stall, and anyone who can cause this already has port-forward
-access and can write any setting. The revision is a positive increasing integer. Schema
+lock while they stall. Only a client that can reach the port-forward can cause
+this: on a shared host, any local user who can connect to the loopback port,
+even without the token. The revision is a positive increasing integer. Schema
 1 requires `enabled` and accepts optional `max_input_tokens` (per model
 invocation), `max_total_tokens` (per adoption), `max_attempts` (one to five)
 and `requester_ids` (numeric IDs allowed to start a shepherd job). The

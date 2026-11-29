@@ -1,12 +1,14 @@
 """Loopback operator endpoint for the single pre-created shepherd settings ConfigMap."""
 import argparse
 import base64
+import hmac
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import ipaddress
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import ssl
 
 import httpx
@@ -25,6 +27,10 @@ SERVICE_ACCOUNT = Path("/var/run/secrets/kubernetes.io/serviceaccount")
 # Only this editor enforces the step: a runtime that was stopped or lagged behind the
 # projection must still accept the sum of many routine saves.
 MAX_REVISION_STEP = 1000
+# A fresh operator credential is written here at each start. Only the setup container can read it,
+# so an operator obtains it with `kubectl exec`, which Kubernetes RBAC grants per user. Anyone else
+# on the operator's host who reaches the port-forwarded loopback port gets no access without it.
+TOKEN_FILE = Path("/run/pr-agent-setup/editor-token")
 
 
 class Store:
@@ -103,14 +109,23 @@ class RevisionRefused(ValueError):
 class Handler(BaseHTTPRequestHandler):
     timeout = 10
 
-    def respond(self, status, body):
+    def respond(self, status, body, headers=None):
         data = json.dumps(body).encode()
         self.send_response(status)
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.send_header("Content-Type", "application/json")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
+    def authorized(self):
+        token = getattr(self.server, "token", None)
+        if not token:  # Without a credential to compare with, refuse every request.
+            return False
+        presented = self.headers.get("Authorization", "")
+        return hmac.compare_digest(presented.encode(), f"Bearer {token}".encode())
 
     def handle_settings(self, write):
         if self.path != "/settings":
@@ -118,6 +133,10 @@ class Handler(BaseHTTPRequestHandler):
         if (not re.fullmatch(r"(localhost|127\.0\.0\.1)(:[0-9]+)?", self.headers.get("Host", ""))
                 or self.headers.get("Origin") is not None):
             return self.respond(403, {"error": "Use an operator port-forward to localhost"})
+        # Before any read of the request body or of the ConfigMap.
+        if not self.authorized():
+            return self.respond(401, {"error": "Supply the editor token as a Bearer credential"},
+                                {"WWW-Authenticate": "Bearer"})
         try:
             if write:
                 if self.headers.get_content_type() != "application/json":
@@ -156,6 +175,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["serve"])
     parser.parse_args()
+    store = Store()
+    token = issue_token()
     with HTTPServer(("127.0.0.1", 8765), Handler) as server:
-        server.store = Store()
+        server.store = store
+        server.token = token
         server.serve_forever()
+
+
+def issue_token(path=TOKEN_FILE):
+    """Write a new editor credential, readable by this user only, and return it."""
+    token = secrets.token_urlsafe(32)
+    staged = path.with_name(path.name + ".new")
+    staged.unlink(missing_ok=True)
+    descriptor = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, "w") as stream:
+        stream.write(token + "\n")
+    # A restarted container replaces the previous credential, which stops working with it.
+    os.replace(staged, path)
+    return token

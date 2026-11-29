@@ -14,7 +14,10 @@ from unittest.mock import Mock, patch
 
 from cursor_pr.shepherd_settings import CHECKPOINT, MAX_BYTES, SettingsUnavailable, document, parse, read_settings
 from cursor_pr.shepherd_settings_setup import (Conflict, Handler, KEY, MAX_REVISION_STEP, RevisionRefused,
-                                               Store)
+                                               Store, issue_token)
+
+TOKEN = "editor-test-token"
+AUTH = {"Authorization": f"Bearer {TOKEN}"}
 
 
 class SettingsTests(unittest.TestCase):
@@ -105,13 +108,13 @@ class SettingsTests(unittest.TestCase):
 
     def put_over_http(self, store, body):
         with HTTPServer(("127.0.0.1", 0), Handler) as server:
-            server.store = store
+            server.store, server.token = store, TOKEN
             thread = Thread(target=server.handle_request)
             thread.start()
             conn = http.client.HTTPConnection(*server.server_address, timeout=3)
             try:
                 with patch.object(Handler, "log_message"):
-                    conn.request("PUT", "/settings", json.dumps(body), {"Content-Type": "application/json"})
+                    conn.request("PUT", "/settings", json.dumps(body), {"Content-Type": "application/json"} | AUTH)
                     response = conn.getresponse()
                     return response.status, json.loads(response.read())
             finally:
@@ -281,7 +284,7 @@ class SettingsTests(unittest.TestCase):
         settings["requester_ids"] = [1] * (space // 2)
         body = {"resourceVersion": "3", "settings": settings}
         with HTTPServer(("127.0.0.1", 0), Handler) as server:
-            server.store = store
+            server.store, server.token = store, TOKEN
             thread = Thread(target=server.handle_request)
             thread.start()
             conn = http.client.HTTPConnection(*server.server_address, timeout=3)
@@ -289,7 +292,7 @@ class SettingsTests(unittest.TestCase):
                 raw = json.dumps(body, indent=2)
                 self.assertGreater(len(raw), MAX_BYTES)
                 with patch.object(Handler, "log_message"):
-                    conn.request("PUT", "/settings", raw, {"Content-Type":"application/json"})
+                    conn.request("PUT", "/settings", raw, {"Content-Type":"application/json"} | AUTH)
                     response = conn.getresponse()
                     response.read()
                     self.assertEqual(response.status, 200)
@@ -303,11 +306,12 @@ class SettingsTests(unittest.TestCase):
     def test_short_request_body_is_refused_before_saving(self):
         body = json.dumps({"resourceVersion": "3", "settings": self.seed | {"revision": 2}}).encode()
         with HTTPServer(("127.0.0.1", 0), Handler) as server, patch.object(Handler, "log_message"):
-            server.store = Mock()
+            server.store, server.token = Mock(), TOKEN
             thread = Thread(target=server.handle_request)
             thread.start()
             with socket.create_connection(server.server_address, timeout=3) as conn:
                 conn.sendall(b"PUT /settings HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+                             b"Authorization: Bearer " + TOKEN.encode() + b"\r\n"
                              b"Content-Length: %d\r\n\r\n%s" % (len(body) + 10, body))
                 conn.shutdown(socket.SHUT_WR)
                 with conn.makefile("rb") as stream:
@@ -319,7 +323,7 @@ class SettingsTests(unittest.TestCase):
 
     def test_port_forward_http_refuses_browser_origins_and_handles_save_conflicts(self):
         with HTTPServer(("127.0.0.1", 0), Handler) as server:
-            server.store = Mock()
+            server.store, server.token = Mock(), TOKEN
             server.store.put.side_effect = Conflict()
             serving = Thread(target=server.serve_forever, daemon=True)
             serving.start()
@@ -336,9 +340,65 @@ class SettingsTests(unittest.TestCase):
                 with patch.object(Handler, "log_message"):
                     self.assertEqual(put({"Host": "remote.test"}), 403)
                     self.assertEqual(put({"Origin": "https://remote.test"}), 403)
-                    self.assertEqual(put({"Content-Type": "text/plain"}), 415)
-                    self.assertEqual(put({"Content-Type": "application/json"}), 409)
+                    self.assertEqual(put({"Content-Type": "text/plain"} | AUTH), 415)
+                    self.assertEqual(put({"Content-Type": "application/json"} | AUTH), 409)
                     self.assertEqual(server.store.put.call_count, 1)
             finally:
                 server.shutdown()
                 serving.join(2)
+
+    def test_editor_requires_its_token_before_reading_or_writing_settings(self):
+        with patch.dict(os.environ, self.cluster):
+            store = Store()
+        resource = {"metadata": {"resourceVersion": "5"}, "data": {KEY: json.dumps(self.seed)}}
+        store.request = Mock(return_value=resource)
+        save = json.dumps({"resourceVersion": "5", "settings": self.seed | {"revision": 2}})
+        with HTTPServer(("127.0.0.1", 0), Handler) as server:
+            server.store = store
+            serving = Thread(target=server.serve_forever, daemon=True)
+            serving.start()
+            def call(method, headers, token=TOKEN):
+                server.token = token
+                conn = http.client.HTTPConnection(*server.server_address, timeout=2)
+                try:
+                    body = save if method == "PUT" else None
+                    conn.request(method, "/settings", body, {"Content-Type": "application/json"} | headers)
+                    response = conn.getresponse()
+                    return response.status, response.getheader("WWW-Authenticate"), json.loads(response.read())
+                finally:
+                    conn.close()
+            try:
+                with patch.object(Handler, "log_message"):
+                    refused = [{}, {"Authorization": "Bearer wrong"}, {"Authorization": TOKEN},
+                               {"Authorization": f"bearer {TOKEN}"}, {"Authorization": f"Bearer {TOKEN}x"}]
+                    for method in ("GET", "PUT"):
+                        for headers in refused:
+                            with self.subTest(method=method, headers=headers):
+                                status, challenge, body = call(method, headers)
+                                self.assertEqual(status, 401)
+                                self.assertEqual(challenge, "Bearer")
+                                self.assertNotIn("resourceVersion", body)
+                        # A server without a credential refuses even an empty Bearer value.
+                        self.assertEqual(call(method, {"Authorization": "Bearer "}, token="")[0], 401)
+                        self.assertEqual(call(method, {"Authorization": "Bearer None"}, token=None)[0], 401)
+                    store.request.assert_not_called()
+                    status, _, body = call("GET", AUTH)
+                    self.assertEqual((status, body["resourceVersion"]), (200, "5"))
+                    status, _, body = call("PUT", AUTH)
+                    self.assertEqual((status, body["settings"]["revision"]), (200, 2))
+                    self.assertEqual([c.args[0] for c in store.request.call_args_list], ["GET", "GET", "PATCH"])
+            finally:
+                server.shutdown()
+                serving.join(2)
+
+    def test_each_start_issues_a_new_private_token(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "editor-token"
+            first = issue_token(path)
+            self.assertEqual(path.read_text(), first + "\n")
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertGreaterEqual(len(first), 40)
+            second = issue_token(path)
+            self.assertNotEqual(first, second)
+            self.assertEqual(path.read_text(), second + "\n")
+            self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()), ["editor-token"])
