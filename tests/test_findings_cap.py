@@ -148,6 +148,25 @@ class RegularCommentSizeTests(unittest.TestCase):
             self.assertIn(f"Finding {n} ", comment)
         self.assertIn("check and history rows omitted from this comment", comment)
 
+    def test_verification_rows_leave_existing_evidence_and_comment_fit_intact(self):
+        finding = dict(self.finding(1, "A finding"), verification_status="confirmed")
+        report = self.report([finding], scanner_rows=40)
+        report.update(tier="max", delivered="max", context=[], passes=[],
+                      verification={"state": "filtered", "before": 1, "after": 1},
+                      max_input_tokens=60000, base_input_tokens=6000, estimated_input_tokens=2000)
+        summary = {"line": 1, "quote": "example()", "trigger": "X" * 80, "consequence": "Y" * 80}
+        decorated = dict(report, findings=[dict(finding, verification_summary=summary)])
+        complete = self.post(report)
+        self.assertIn("Verification details", self.post(decorated))
+        with patch.object(cli, "FORGE_COMMENT_BYTES", len(complete.encode("utf-8"))):
+            self.assertEqual(self.post(decorated), complete)
+        with patch.object(cli, "FORGE_COMMENT_BYTES", 1024):
+            expected = self.post(report)
+            actual = self.post(decorated)
+        self.assertIn("check and history rows omitted from this comment", expected)
+        self.assertGreater(expected.count("SC2086"), 0)
+        self.assertEqual(actual.count("SC2086"), expected.count("SC2086"))
+
 
 class UpperBoundCommentTests(unittest.TestCase):
     def test_comment_posts_at_the_largest_cap_with_worst_case_text_in_every_tier(self):
@@ -177,8 +196,6 @@ class UpperBoundCommentTests(unittest.TestCase):
                 comment = post.call_args.args[3]
                 self.assertLessEqual(len(comment.encode("utf-8")), cli.FORGE_COMMENT_BYTES)
                 self.assertEqual(comment.count(" — "), cap)
-                if tier != "regular":
-                    self.assertIn("verification, check and history rows omitted from this comment", comment)
                 report.update(explain_dropped=True, dropped=[dict(path=wide * 300, line=99999, end_line=100000,
                     reason="quoted code does not match the cited lines", diff_markers=True)] * 5)
                 with patch.object(cli, "post_comment") as post:

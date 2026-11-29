@@ -407,8 +407,7 @@ def fit_comment_rows(rows, allowance, label, *, already_omitted=0):
     return "".join(included) + omission_notice(omitted, label)
 
 
-def fit_tier_comment(header, findings, coverage, extra_coverage, outside, details, footer, *, coverage_label,
-                     evidence_label):
+def fit_tier_comment(header, findings, coverage, extra_coverage, outside, details, footer, *, coverage_label):
     """Keep finding summaries and coverage before spending space on optional evidence."""
     body = comment_text(header + ["Some review details were shortened to fit the forge comment."])
     end = comment_text(footer)
@@ -420,6 +419,7 @@ def fit_tier_comment(header, findings, coverage, extra_coverage, outside, detail
              for full, short in zip(exact, abbreviated, strict=True)]
     space -= sum(len(row.encode("utf-8")) for row in model)
 
+    evidence_label = "check and history rows"
     outside_label = "files outside review coverage"
     evidence_notice = len(omission_notice(len(details), evidence_label).encode("utf-8"))
     outside_notice = len(omission_notice(len(outside), outside_label).encode("utf-8"))
@@ -636,19 +636,23 @@ def publish(address, head, report, *, project=None, state=None):
     extra = [f"- {extra_label}: {extra_coverage} more files"] if extra_coverage else []
     def format_comment(lines):
         footer = receipt.footer(lines)
-        details = verification + body
-        text = comment_text(intro + coverage + extra + header + findings + details + outside + footer)
+        text = comment_text(intro + coverage + extra + header + findings + body + outside + footer)
         # The forge helper refuses a body over 16 KiB: shorten rather than lose the whole comment.
         if tier == "regular" and findings and size_of(text) > FORGE_COMMENT_BYTES:
             before = comment_text(intro + coverage + extra + header + ["Some findings were shortened to fit the forge comment."])
-            after = comment_text(details + outside + footer)
+            after = comment_text(body + outside + footer)
             rows = bounded_findings(report["findings"], FORGE_COMMENT_BYTES - size_of(before + after))
             if rows is not None:
                 text = before + "".join(rows) + after
         if size_of(text) > FORGE_COMMENT_BYTES:
-            evidence_label = "verification, check and history rows" if verification else "check and history rows"
-            text = fit_tier_comment(intro + header, report["findings"], coverage, extra_coverage, outside, details,
-                                    footer, coverage_label=coverage_label, evidence_label=evidence_label)
+            text = fit_tier_comment(intro + header, report["findings"], coverage, extra_coverage, outside, body,
+                                    footer, coverage_label=coverage_label)
+        # Verification details use spare bytes after the original comment has been fitted.
+        spare = FORGE_COMMENT_BYTES - size_of(text)
+        label = "verification rows"
+        if verification and spare >= size_of(omission_notice(len(verification), label)):
+            ending = comment_text(footer)
+            text = text.removesuffix(ending) + fit_comment_rows(verification, spare, label) + ending
         return text
 
     text, options = render_publication(format_comment, report, FORGE_COMMENT_BYTES)

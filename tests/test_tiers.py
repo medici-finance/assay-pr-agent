@@ -189,10 +189,10 @@ class TierTests(unittest.TestCase):
 
     def test_verification_details_require_an_exact_cited_line_and_a_confirmed_verdict(self):
         original = finding(42, "Real")
-        quote = "    return value * 2 \t"
+        quote = "    return value * 2 \t\r"
         anchors = {"src/app.py": {41: "def compute(value):\n", 42: quote + "\r\n"}}
-        summary = {"line": 42, "quote": quote, "trigger": "The caller expects its input back",
-                   "consequence": "The return value is doubled"}
+        summary = {"line": 42, "quote": quote, "trigger": "Le texte contient\u00a0un espace",
+                   "consequence": "Le résultat est doublé\u202f!"}
 
         def parse(verdict, details, verification=True):
             result = answer(dict(original, verification_status=verdict, verification_summary=details))
@@ -205,9 +205,11 @@ class TierTests(unittest.TestCase):
                 ("confirmed", dict(summary, quote="return value"), True),
                 ("confirmed", dict(summary, quote=quote.lstrip(" ")), True),
                 ("confirmed", dict(summary, quote=quote.rstrip()), True),
+                ("confirmed", dict(summary, quote=quote.removesuffix("\r")), True),
                 ("confirmed", dict(summary, trigger=""), True),
                 ("confirmed", dict(summary, trigger="a" * (engine.VERIFICATION_TEXT_LIMIT + 1)), True),
                 ("confirmed", dict(summary, consequence="two\nlines"), True),
+                ("confirmed", dict(summary, consequence="two\u2028lines"), True),
                 ("unverified", summary, True), ("unverified", summary, False)):
             with self.subTest(verdict=verdict, details=details, verification=verification):
                 parsed = parse(verdict, details, verification)

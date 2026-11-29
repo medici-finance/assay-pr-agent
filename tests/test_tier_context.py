@@ -142,9 +142,10 @@ class TierContextTests(unittest.TestCase):
                 self.assertNotIn("verification_summary", original)
 
     def test_verification_preserves_cited_whitespace_when_asking_for_an_exact_quote(self):
-        line = "\tnew() \t"
+        line = "\tnew() \t\r"
         file = File("app.py", "@@ -1 +1 @@\n-old()\n+" + line + "\r\n", "modified")
         finding = dict(path="app.py", line=1, end_line=1, title="Example", message="Example defect")
+        self.assertEqual(engine.DiffAnchors(hunks(file))[1], line + "\r\n")
         self.assertTrue(engine.verification([finding], [file]).endswith("1 +" + line))
         self.assertTrue(engine.verification([finding], [file], with_summary=False).endswith("1 +\tnew()"))
 

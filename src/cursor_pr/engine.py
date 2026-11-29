@@ -330,6 +330,11 @@ def removed_excerpt(prefix, suffix, total, width, note, *, before, after):
     return rows
 
 
+def without_line_ending(value):
+    """Drop one patch line terminator while retaining any literal carriage return in the source."""
+    return value[:-2] if value.endswith("\r\n") else value.removesuffix("\n")
+
+
 def verification_rows(file, start, end, radius, *, exact_head=False):
     """Keep a small old-side excerpt next to an in-range head line."""
     rows = []
@@ -363,7 +368,7 @@ def verification_rows(file, start, end, radius, *, exact_head=False):
                 removed_note = None
             near = next_near
             if near:
-                text = line.value.rstrip("\r\n") if exact_head and number is not None else line.value.rstrip()
+                text = without_line_ending(line.value) if exact_head and number is not None else line.value.rstrip()
                 rows.append(f"{number if number is not None else '-'} {line.line_type}{text}")
         if near and removed_count:
             rows.extend(removed_excerpt(prefix, suffix, removed_count, removed_width, removed_note,
@@ -771,13 +776,15 @@ def verification_summary(value, lines, start, end):
     if (type(line) is not int or not start <= line <= end or not isinstance(quote, str)
             or len(quote) > VERIFICATION_QUOTE_LIMIT):
         return None
-    source = lines.get(line, "").rstrip("\r\n")
+    source = without_line_ending(lines.get(line, ""))
     if quote != source or not substantive(source):
         return None
     summary = {"line": line, "quote": source}
     for key in ("trigger", "consequence"):
         text = value.get(key)
-        if not isinstance(text, str) or not 0 < len(text) <= VERIFICATION_TEXT_LIMIT or not text.isprintable():
+        if not isinstance(text, str) or not 0 < len(text) <= VERIFICATION_TEXT_LIMIT:
+            return None
+        if any(not char.isprintable() and unicodedata.category(char) != "Zs" for char in text):
             return None
         text = text.strip()
         if not text:
