@@ -192,29 +192,81 @@ class OutcomeTests(unittest.TestCase):
         with sqlite3.connect(self.tmp / outcomes.NAME) as db:
             self.assertEqual(db.execute("SELECT COUNT(DISTINCT thread) FROM findings").fetchone(), (1,))
 
-    def test_a_rerun_of_an_older_head_does_not_close_a_newer_sighting(self):
+    def statuses(self):
+        with sqlite3.connect(self.tmp / outcomes.NAME) as db:
+            return db.execute("SELECT head, status FROM findings ORDER BY head").fetchall()
+
+    def threads(self):
+        with sqlite3.connect(self.tmp / outcomes.NAME) as db:
+            return db.execute("SELECT COUNT(DISTINCT thread) FROM findings").fetchone()[0]
+
+    def test_a_rerun_that_makes_an_older_citation_unique_joins_the_newer_sighting(self):
         shown = anchors({"a.py": ["suspect()"]})
         issue = finding("a.py", 1)
         self.record("a", [issue], shown, complete=set())
         self.record("b", [issue], shown)
-        self.assertEqual(self.record("a", [issue], shown), {"open": 2, "repeated": 0})
-        with sqlite3.connect(self.tmp / outcomes.NAME) as db:
-            self.assertEqual(db.execute("SELECT head, status FROM findings ORDER BY head").fetchall(),
-                             [("a", "open"), ("b", "open")])
-        # The older head's evidence stays partial, so a later head still has one candidate.
-        self.assertEqual(self.record("c", [issue], shown), {"open": 2, "repeated": 1})
+        # A force-reset rerun at a completes a's evidence. a was captured first, so it is the repeat.
+        self.assertEqual(self.record("a", [issue], shown), {"open": 1, "repeated": 1})
+        self.assertEqual(self.statuses(), [("a", "repeated"), ("b", "open")])
+        self.assertEqual(self.record("c", [issue], shown), {"open": 1, "repeated": 2})
+        self.assertEqual(self.threads(), 1)
 
-    def test_a_review_of_an_earlier_head_records_but_never_links(self):
+    def test_a_review_of_an_earlier_head_links_in_the_order_reviews_were_captured(self):
         shown = anchors({"a.py": ["suspect()"]})
         issue = finding("a.py", 1)
         self.record("a", [finding("a.py", 1, title="Other")], shown)
         self.record("b", [issue], shown)
-        # After a force-reset to a, a sighting first recorded at the newer b stays open.
-        self.assertEqual(self.record("a", [issue], shown), {"open": 3, "repeated": 0})
-        # Both open sightings now match a later head, so it is ambiguous and stays unlinked.
-        self.assertEqual(self.record("c", [issue], shown), {"open": 4, "repeated": 0})
+        # After a force-reset to a, a's new sighting is the later one: b is its repeat, never the reverse.
+        self.assertEqual(self.record("a", [issue], shown), {"open": 2, "repeated": 1})
+        self.assertEqual(self.record("c", [issue], shown), {"open": 2, "repeated": 2})
         with sqlite3.connect(self.tmp / outcomes.NAME) as db:
-            self.assertEqual(db.execute("SELECT COUNT(*) FROM findings WHERE status='repeated'").fetchone(), (0,))
+            self.assertEqual(db.execute("SELECT head FROM findings WHERE digest=? AND status='open'",
+                                        (outcomes.digest(issue),)).fetchall(), [("c",)])
+
+    def test_a_force_reset_rerun_completes_evidence_that_no_newer_sighting_shares(self):
+        shown = anchors({"a.py": ["suspect()"]})
+        issue = finding("a.py", 1)
+        self.record("a", [issue], shown, complete=set())
+        self.record("b", [finding("a.py", 1, title="Other")], shown)
+        self.record("a", [issue], shown)
+        self.assertEqual(self.record("c", [issue], shown), {"open": 2, "repeated": 1})
+
+    def test_a_head_whose_first_review_had_no_findings_links_in_capture_order(self):
+        shown = anchors({"a.py": ["suspect()"]})
+        issue = finding("a.py", 1)
+        self.record("a", [], shown)
+        self.record("b", [issue], shown)
+        self.assertEqual(self.record("a", [issue], shown), {"open": 1, "repeated": 1})
+        self.assertEqual(self.statuses(), [("a", "open"), ("b", "repeated")])
+
+    def test_a_review_that_commits_late_keeps_the_order_it_was_captured_in(self):
+        shown = anchors({"a.py": ["suspect()"]})
+        issue = finding("a.py", 1)
+        self.record("a", [issue], shown)
+        plan_b = outcomes.publication_plan(CHANGE_URL, "b", [issue], shown, set(shown))
+        plan_c = outcomes.publication_plan(CHANGE_URL, "c", [issue], shown, set(shown))
+        plan_c["seen"] = plan_b["seen"] + 1
+        outcomes.commit(self.tmp, plan_c)
+        self.assertEqual(outcomes.commit(self.tmp, plan_b), {"open": 1, "repeated": 2})
+        self.assertEqual(self.statuses(), [("a", "repeated"), ("b", "repeated"), ("c", "open")])
+        self.assertEqual(self.record("d", [issue], shown), {"open": 1, "repeated": 3})
+        self.assertEqual(self.threads(), 1)
+
+    def test_a_ledger_without_capture_times_gains_them(self):
+        shown = anchors({"a.py": ["suspect()"]})
+        issue = finding("a.py", 1)
+        self.record("a", [issue], shown)
+        with sqlite3.connect(self.tmp / outcomes.NAME) as db:
+            db.execute("CREATE TABLE copy AS SELECT project, number, head, path, start, \"end\", digest, cited, status, thread FROM findings")
+            db.execute("DROP TABLE findings")
+            db.execute("""CREATE TABLE findings (
+                project TEXT NOT NULL, number INTEGER NOT NULL, head TEXT NOT NULL, path TEXT NOT NULL,
+                start INTEGER NOT NULL, "end" INTEGER NOT NULL, digest TEXT NOT NULL, cited TEXT NOT NULL,
+                status TEXT NOT NULL, thread TEXT NOT NULL,
+                PRIMARY KEY(project, number, head, path, start, "end", digest))""")
+            db.execute("INSERT INTO findings SELECT * FROM copy")
+            db.execute("DROP TABLE copy")
+        self.assertEqual(self.record("b", [issue], shown), {"open": 1, "repeated": 1})
 
     def test_a_complete_same_head_review_can_fill_an_unshown_line(self):
         issue = finding("a.py", 1, end=3)

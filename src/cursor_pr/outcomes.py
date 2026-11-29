@@ -6,6 +6,7 @@ from contextlib import closing, contextmanager
 import os
 import sqlite3
 import stat
+import time
 
 NAME = "outcomes.sqlite3"
 
@@ -108,6 +109,9 @@ def ledger(state, *, persist):
             db.execute("DROP TABLE original_findings")
         if version < 2:
             db.execute("PRAGMA user_version=2")
+        if "seen" not in {column[1] for column in db.execute("PRAGMA table_info(findings)")}:
+            # When the sighting's review was captured for posting. Older rows sort first, by rowid.
+            db.execute("ALTER TABLE findings ADD COLUMN seen REAL")
         db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS one_open_sighting
                       ON findings(project, number, thread) WHERE status='open'""")
         yield db
@@ -120,7 +124,8 @@ def publication_plan(address, head, findings, anchors, complete_paths):
     project, number = scope(address)
     rows = [(f["path"], f["line"], f["end_line"], digest(f),
              json.dumps(citation(f, anchors.get(f["path"], {}), f["path"] in complete_paths))) for f in findings]
-    return dict(project=project, number=number, head=head, rows=rows)
+    # Captured before the post, so commits that arrive out of order keep the order of the reviews.
+    return dict(project=project, number=number, head=head, rows=rows, seen=time.time())
 
 
 def apply(db, plan):
@@ -129,6 +134,9 @@ def apply(db, plan):
         project, number, head, _, rows = plan
     else:
         project, number, head, rows = (plan[key] for key in ("project", "number", "head", "rows"))
+    seen = plan.get("seen") if isinstance(plan, dict) else None
+    if not isinstance(seen, float):
+        seen = time.time()
 
     recorded = {tuple(row[:4]): row[4] for row in db.execute(
         'SELECT path, start, "end", digest, cited FROM findings WHERE project=? AND number=? AND head=?',
@@ -138,13 +146,7 @@ def apply(db, plan):
                          (project, number, head)).fetchall()
     # One identity is one sighting, even if the review repeated a finding.
     new = list({tuple(row[:4]): row for row in rows if tuple(row[:4]) not in recorded}.values())
-    # Linking runs only forward: at a new head or at the head first recorded last. A review of an
-    # earlier head, as after a force-reset, records its sightings but never links or upgrades.
-    latest = db.execute("""SELECT head FROM findings WHERE project=? AND number=?
-                        GROUP BY head ORDER BY MIN(rowid) DESC LIMIT 1""", (project, number)).fetchone()
-    forward = not recorded or latest == (head,)
-
-    for path, start, end, key, raw in rows if forward else ():
+    for path, start, end, key, raw in rows:
         identity = (path, start, end, key)
         if identity not in recorded:
             continue
@@ -159,9 +161,9 @@ def apply(db, plan):
     added = set()
     for path, start, end, key, raw in new:
         inserted = db.execute("""INSERT OR IGNORE INTO findings
-            (project, number, head, path, start, "end", digest, cited, status, thread)
-            VALUES (?,?,?,?,?,?,?,?,'open',?)""",
-            (project, number, head, path, start, end, key, raw, thread_id(head, path, start, end, key)))
+            (project, number, head, path, start, "end", digest, cited, status, thread, seen)
+            VALUES (?,?,?,?,?,?,?,?,'open',?,?)""",
+            (project, number, head, path, start, end, key, raw, thread_id(head, path, start, end, key), seen))
         if inserted.rowcount:
             added.add((path, start, end, key))
 
@@ -178,22 +180,28 @@ def apply(db, plan):
             rechecked[identity] = stored[0]
     added.update(rechecked)
     # Recompute from the ledger on a queued retry. The stored plan contains the original sightings.
-    links = matches(earlier, new + [(*identity, raw) for identity, raw in rechecked.items()]) if forward else []
+    links = matches(earlier, new + [(*identity, raw) for identity, raw in rechecked.items()])
 
+    def order(row_head, identity):
+        return db.execute("""SELECT COALESCE(seen, 0), rowid, thread FROM findings WHERE project=? AND number=?
+            AND head=? AND path=? AND start=? AND "end"=? AND digest=? AND status='open'""",
+            (project, number, row_head, *identity)).fetchone()
+
+    where = 'WHERE project=? AND number=? AND head=? AND path=? AND start=? AND "end"=? AND digest=?'
     for previous, target in links:
-        if target not in added:
+        other, mine = order(previous[0], previous[1:]), order(head, target)
+        if target not in added or other is None or mine is None:
             continue
-        prior_key = (project, number, *previous)
-        predecessor = db.execute("""SELECT thread FROM findings
-            WHERE project=? AND number=? AND head=? AND path=? AND start=? AND "end"=? AND digest=? AND status='open'""",
-            prior_key).fetchone()
-        if predecessor is not None:
-            db.execute("""UPDATE findings SET status='repeated'
-                WHERE project=? AND number=? AND head=? AND path=? AND start=? AND "end"=? AND digest=?""", prior_key)
-            db.execute("""UPDATE findings SET thread=?
-                WHERE project=? AND number=? AND head=? AND path=? AND start=? AND "end"=? AND digest=?""",
-                (predecessor[0], project, number, head, *target))
-            added.remove(target)
+        if other[:2] < mine[:2]:
+            # The sighting captured first is the one repeated; the later one continues its thread.
+            db.execute(f"UPDATE findings SET status='repeated' {where}", (project, number, *previous))
+            db.execute(f"UPDATE findings SET thread=? {where}", (other[2], project, number, head, *target))
+        else:
+            # This sighting was captured before the open one it matches, as when an earlier
+            # review commits late or a rerun makes an older citation unique. It joins that thread.
+            db.execute(f"UPDATE findings SET status='repeated', thread=? {where}",
+                       (other[2], project, number, head, *target))
+        added.discard(target)
 
     counts = {"open": 0, "repeated": 0}
     counts.update(db.execute("SELECT status, COUNT(*) FROM findings WHERE project=? AND number=? GROUP BY status",
