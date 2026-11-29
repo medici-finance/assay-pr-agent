@@ -381,6 +381,14 @@ def finding_line(issue, *, compact=False, shorten_path=False, clip=None, withhel
             + (" (shortened)" if clip else ""))
 
 
+def verification_line(issue, position):
+    summary = issue.get("verification_summary")
+    if summary and not any(scanners.withheld(summary[key]) for key in ("trigger", "consequence")):
+        return (f"- Verification details for finding {position} (head line {summary['line']}). "
+                f"Trigger {fence(summary['trigger'])}. Consequence {fence(summary['consequence'])}.")
+    return f"- Verification details unavailable for finding {position}."
+
+
 def size_of(text):
     return len(text.encode("utf-8"))
 
@@ -626,6 +634,8 @@ def publish(address, head, report, *, project=None, state=None):
     if severity_summary := severity.summary(report, withheld=withheld):
         header.append(severity_summary)
     findings = [finding_line(issue, withheld=withheld) for issue in report["findings"]]
+    verification = [verification_line(issue, position) for position, issue in enumerate(report["findings"], 1)
+                    if "verification_summary" in issue]
     # Keep the counts even when the comment needs to shorten its evidence.
     dropped_counts = Counter(item["reason"] for item in report.get("dropped", []))
     for reason, count in sorted(dropped_counts.items()):
@@ -700,6 +710,12 @@ def publish(address, head, report, *, project=None, state=None):
         if size_of(text) > FORGE_COMMENT_BYTES:
             text = fit_tier_comment(intro + header, report["findings"], coverage, extra_coverage, outside, body, footer,
                                     coverage_label=coverage_label, withheld=withheld)
+        # Verification details use spare bytes after the original comment has been fitted.
+        spare = FORGE_COMMENT_BYTES - size_of(text)
+        label = "verification rows"
+        if verification and spare >= size_of(omission_notice(len(verification), label)):
+            ending = comment_text(footer)
+            text = text.removesuffix(ending) + fit_comment_rows(verification, spare, label) + ending
         return text
 
     text, options = render_publication(format_comment, report, FORGE_COMMENT_BYTES)
@@ -1138,7 +1154,8 @@ def execute_review(args, verification_resources):
         completed.append((row["name"], blocks))
         for path, lines in locations.items():
             if lines:
-                coverage.setdefault(path, set()).update(lines)
+                # Every pass uses the same whole-file anchors, including Git's no-newline markers.
+                coverage[path] = lines
         if depth == "max":
             deep_findings = answer["findings"]
         findings = merge_findings(findings, answer["findings"])
@@ -1158,7 +1175,7 @@ def execute_review(args, verification_resources):
         left = budget - report["estimated_input_tokens"]
         report["verification"] = {"state": "unavailable", "before": before}
         comparison = context.verification_comparison(root, checkout, patch_base, change.head)
-        check, size = fit_verification(findings, files, left, comparison, model=args.model)
+        check, size, summarized = fit_verification(findings, files, left, comparison, model=args.model)
         if check is not None:
             row = {"name": "verification", "estimated_input_tokens": size, "state": "planned"}
             passes.append(row)
@@ -1167,6 +1184,14 @@ def execute_review(args, verification_resources):
                                   cap=before, timeout=120, originals=findings)
             if verdict is not None:
                 findings = verdict["findings"]
+                if not summarized:
+                    # The status-only prompt asked for no rationale, so an unsolicited one is discarded.
+                    findings = [{key: value for key, value in finding.items() if key != "verification_summary"}
+                                for finding in findings]
+                # Older prepared publications lack this field and keep their original rendered key.
+                for finding in findings:
+                    if finding.get("verification_status") == "confirmed":
+                        finding.setdefault("verification_summary", None)
                 report["verification"] = {"state": "filtered", "before": before, "after": len(findings)}
         if report["verification"]["state"] == "unavailable":
             findings = [dict(finding, verification_status="unverified") for finding in findings]
