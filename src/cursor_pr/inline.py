@@ -154,12 +154,13 @@ def post(address, value, project, state, rows, progress):
             # send, and names it. That finding is left out, so it costs only itself, and the rest
             # are sent again. The summary may have carried less of its text than the comment does.
             refused = REFUSED.match(str(answer.get("error") or "")) if isinstance(answer, dict) else None
-            if not (refused and answer.get("outcomes") == [] and len(rows) > 1 and 1 <= int(refused[1]) <= len(rows)):
+            if not (refused and answer.get("outcomes") == [] and 1 <= int(refused[1]) <= len(rows)):
                 break
-            # The library's reason can name what it found in the text, so it is not logged.
-            log.warning("Inline comment %s for %s was refused by the publication checks and left out", refused[1], address)
+            log.warning("Inline comment %s for %s was refused by the library's checks and left out", refused[1], address)
             rows = rows[:int(refused[1]) - 1] + rows[int(refused[1]):]
             progress.refused += 1
+            if not rows:
+                break
         outcomes = settled(answer, rows)
         landed = {o["key"] for o in outcomes if o["result"] in ("posted", "already-present")}
         if landed - held:

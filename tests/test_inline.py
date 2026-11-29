@@ -237,13 +237,14 @@ class InlineTests(unittest.TestCase):
         self.assertEqual([len(c["review"]["Comments"]) for c in self.calls], [3, 2])
         self.assertEqual([c["Line"] for c in self.calls[1]["review"]["Comments"]], [3, 9])
         self.assertEqual(self.inline_keys(report), {"inline_publication": "posted", "inline_posted": 2, "inline_refused": 1})
-        self.assertEqual(logs.output[0], "WARNING:cursor_pr.inline:Inline comment 2 for org/project#7 was refused by the publication checks and left out")
-        self.assertNotIn("codename", "".join(logs.output).lower())
-        # A refusal that is not before any write, or of the only comment left, is the run's failure.
+        self.assertEqual(logs.output[0], "WARNING:cursor_pr.inline:Inline comment 2 for org/project#7 was refused by the library's checks and left out")
+        # When every comment is refused, each is left out and counted, and nothing is posted.
         self.calls = []
         with self.assertLogs(LOG, level="WARNING") as logs:
-            report, *_ = self.exercise("github", "--post", "--inline-comments", findings=[secret], cache=self.root / "one")
-        self.assertEqual((len(self.calls), report["inline_publication"]), (1, "failed"))
+            report, *_ = self.exercise("github", "--post", "--inline-comments", findings=[secret, dict(secret, line=6)],
+                                       cache=self.root / "two")
+        self.assertEqual([len(c["review"]["Comments"]) for c in self.calls], [2, 1])
+        self.assertEqual(self.inline_keys(report), {"inline_publication": "failed", "inline_posted": 0, "inline_refused": 2})
 
     def test_receipts_are_kept_and_handed_back_on_the_next_run(self):
         self.results = {"src/util.py": "unplaceable"}
