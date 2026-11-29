@@ -103,12 +103,15 @@ def disposition(prior, anchors, start):
     matches = list(occurrences(shown, quoted, anchors))
     if span := citation_span(prior, shown, anchors):
         low, high, side = span
+        relocated = False
         for index in matches:
-            if low <= index and index + len(quoted) <= high and (
-                    side == "both" or not prior["duplicates"] or index == low and side == "before"
-                    or index + len(quoted) == high and side == "after"):
-                return "unaddressed"
-        if prior.get("exact") and (side == "both" or high - low >= len(quoted)):
+            end = index + len(quoted)
+            if low <= index and end <= high:
+                if side == "both" or (side == "before" and index == low) or (side == "after" and end == high):
+                    return "unaddressed"
+                relocated = True
+        # With only one anchor, relocated identical code leaves the original location ambiguous.
+        if prior.get("exact") and not relocated and (side == "both" or high - low >= len(quoted)):
             return "fixed"
     elif not any(recorded_context(prior)) and not prior["duplicates"] and len(matches) == 1:
         if shown[matches[0]][0] == start:
@@ -131,8 +134,9 @@ def repeated_at(path, start, old, prior, evidence):
             neighbors = [line.lstrip() for line in neighbors]
         old_context = recorded_context(prior)
         anchored = same_context(old_context, neighbors)
+        bracketed = all(old and old == new for old, new in zip(old_context, neighbors, strict=True))
         same_line = not any(old_context) and not prior["duplicates"] and not current["duplicates"] and finding["line"] == start
-        if anchored or (prior["lines"] == lines and same_line):
+        if bracketed or (prior["lines"] == lines and (anchored or same_line)):
             return index
     return None
 
@@ -165,22 +169,25 @@ def prepare(state, address, head, findings, anchors, changed_paths=None, complet
         evidence = [(f, digest(f), cited(f, anchors)) for f in findings]
         unmatched = evidence.copy()
         earlier = db.execute("""SELECT head, path, start, digest, cited, status, later_head FROM findings
-                             WHERE project=? AND number=? AND head<>? AND status IN (?,?) ORDER BY rowid DESC""",
-                             (project, number, head, *OPEN)).fetchall()
+                             WHERE project=? AND number=? AND head<>?
+                             AND (status IN (?,?) OR (status='fixed' AND later_head=?)) ORDER BY rowid DESC""",
+                             (project, number, head, *OPEN, head)).fetchall()
         updates = []
         for previous, path, start, old, raw, status_before, later_before in earlier:
             reverted = changed_paths is not None and path not in changed_paths
             # A present but unshown file might have been deselected or skipped for the budget.
-            if not reverted and (not anchors.get(path) or complete_paths is not None and path not in complete_paths):
+            if not reverted and not anchors.get(path):
                 continue
             prior = json.loads(raw)
             cited_lines = prior if isinstance(prior, list) else prior["lines"]
             repeated = repeated_at(path, start, old, prior, unmatched) if cited_lines else None
-            if reverted or not cited_lines:
-                status = "gone"
-            elif repeated is not None:
+            if repeated is not None and not reverted:
                 unmatched.pop(repeated)
                 status = "repeated"
+            elif status_before == "fixed" or (not reverted and complete_paths is not None and path not in complete_paths):
+                continue
+            elif reverted or not cited_lines:
+                status = "gone"
             else:
                 status = disposition(prior, anchors[path], start)
             updates.append((status, previous, path, start, old, status_before, later_before))
