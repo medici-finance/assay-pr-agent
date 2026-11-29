@@ -305,7 +305,10 @@ def run_review(project, number, state, tier="regular", comment=None):
         # Answered from the command table: no history, scanner, budget, cap or model is its concern.
         argv.append("--help-comment")
     else:
-        argv.extend(review_options(project, state, tier))
+        # A dropped-finding diagnostic is a fresh review at its tier, with the rejections explained.
+        argv.extend(review_options(project, state, tier.removeprefix("dropped-")))
+        if tier.startswith("dropped-"):
+            argv.append("--explain-dropped")
     if comment is not None:
         # The child keeps the request's row itself: the head it resolves, which a repeat of the
         # request is held to, and how it ended, for a poller that stops before it can read the report.
@@ -503,7 +506,7 @@ def container_main():
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Poll GitHub and GitLab for /review, /visual-review and /help comments")
+    parser = argparse.ArgumentParser(description="Poll GitHub and GitLab for /review, /review-dropped, /visual-review and /help comments")
     parser.add_argument("--state-dir", type=Path, default=setup.state_dir())
     parser.add_argument("--interval", type=int,
                         help="seconds to wait after each cycle (default 120)")
