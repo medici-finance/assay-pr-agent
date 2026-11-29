@@ -18,7 +18,7 @@ import httpx
 from unidiff.errors import UnidiffParseError
 import yaml
 
-from . import context, drift, engine, history, outcomes, providers, receipt, sarif, scanners
+from . import context, drift, engine, history, monthly_budget, outcomes, providers, receipt, sarif, scanners
 from .scanners import fence
 from .login import auth_mode, login_directory
 from .setup import (locked, apply_saved_setup, load_provider_key, max_findings, max_input_tokens, state_dir,
@@ -29,7 +29,7 @@ from .credentials import forge_credentials
 from .artifacts import forge_go_report
 from .checks import blob, go_report, scan_files
 from .sync import scan_checkout
-from . import forge_status
+from . import forge_status, inline
 from .discovery import COMMANDS, DROPPED_COMMANDS, context_comments, help_text
 from .engine import (MAX_FINDINGS, ModelFailure, fit_verification, merge_findings, pack, prompt_advisories, rank,
                      render_sections, review, token_counts, tokens, visible_advisories)
@@ -266,9 +266,16 @@ def run_pass(row, prompt, anchors, args, source, *, cap, timeout, originals=None
     before = engine.started
     if args.explain_dropped and originals is None:
         options["explain_dropped"] = True
+    project = getattr(args, "forge_project", None)
+    if project is not None and (project.monthly_input_tokens is not None or monthly_budget.ENV in os.environ):
+        state = getattr(args, "forge_state", None) or state_dir().resolve()
+        options["reserve_input"] = lambda: monthly_budget.reserve_project(state, project, row["estimated_input_tokens"])
     try:
         answer, cached = review(prompt, args.model, anchors, args.cache_dir, source,
                                 limit=cap, timeout=timeout, originals=originals, **options)
+    except monthly_budget.Denied as err:
+        row.update(state="monthly-budget-skipped", model_invocations=0, budget_reason=str(err))
+        return None, str(err)
     except ModelFailure as err:
         row.update(state="failed", model_invocations=engine.started - before)
         if row["model_invocations"] and err.usage is not None:
@@ -541,6 +548,8 @@ def publish(address, head, report, *, project=None, state=None):
     intro, body = body, []
     tier = report.get("tier", "regular")
     explain_dropped = report.get("explain_dropped")
+    if any(row["state"] == "monthly-budget-skipped" for row in report.get("passes", ())):
+        body.append("Monthly input-token allowance skipped one or more provider calls.")
     if explain_dropped:
         request = report.get("diagnostic_request")
         intro.append(f"Rejection details for request {request}." if request is not None else "Rejection details.")
@@ -753,6 +762,7 @@ def parser():
     mode.add_argument("--change", help="Configured GitHub PR or GitLab MR, e.g. 'org/repo#42'")
     mode.add_argument("--base", help="Local base revision to compare against")
     mode.add_argument("--ci", action="store_true", help="Use provider CI event SHAs in the checkout")
+    p.add_argument("--expected-head", help="Require this exact forge change head before running checks or inference")
     p.add_argument("--expected-change-url", help="Require this exact open forge change before reviewing")
     p.add_argument("--queue", type=Path, help="The poller's request queue, with --request")
     p.add_argument("--request", nargs=3, metavar=("PROJECT", "NUMBER", "COMMENT"),
@@ -787,6 +797,8 @@ def parser():
     p.add_argument("--sarif", type=Path, help="Also write the findings as a SARIF 2.1.0 log at this path")
     p.add_argument("--forge-status", action="store_true",
                    help="Report the review on the reviewed head as a GitHub check run or GitLab commit status")
+    p.add_argument("--inline-comments", action="store_true",
+                   help="With --post, also comment on the reviewed head's lines for each model finding")
     return p
 
 
@@ -809,7 +821,8 @@ def help_answer(args):
     no file, scanner, history, budget or provider takes part, and nothing of the change is reported."""
     if (not args.change or not args.post or args.visual or args.explain_dropped or args.tier != "regular" or args.max_findings is not None
             or args.sarif or args.estimate or args.path or args.head or args.go_report or args.go_analysis_producer
-            or args.qualgen_store or args.max_input_tokens is not None or getattr(args, "forge_status", False)):
+            or args.qualgen_store or args.max_input_tokens is not None or getattr(args, "forge_status", False)
+            or getattr(args, "expected_head", None) is not None):
         raise ReviewError("--help-comment answers a forge change with fixed text: it takes --change with --post "
                           "and no review option")
     if bool(args.queue) != bool(args.request):
@@ -836,6 +849,9 @@ def execute_review(args, verification_resources):
     if args.visual and args.sarif:
         raise ReviewError("--visual reports no findings, so there is nothing to write with --sarif")
     root = args.repo.resolve()
+    expected_head = getattr(args, "expected_head", None)
+    if expected_head is not None and (not args.change or not valid_sha(expected_head)):
+        raise ReviewError("--expected-head requires --change and a full commit SHA")
     if args.expected_change_url and not args.change:
         raise ReviewError("--expected-change-url requires --change")
     if args.go_analysis_producer and not args.expected_change_url:
@@ -843,6 +859,8 @@ def execute_review(args, verification_resources):
     if args.change:
         change = forge_change(args.change, args.expected_change_url, project=getattr(args, "forge_project", None),
                               with_description=True)
+        if expected_head is not None and change.head != expected_head:
+            raise ReviewError("Forge change moved from the requested head")
     else:
         base, head = ci_refs() if args.ci else (args.base, args.head or "HEAD")
         change = local_change(root, base, head)
@@ -1117,7 +1135,7 @@ def execute_review(args, verification_resources):
         return dict(report, state="findings-dropped"), 2
     unverified = tier != "regular" and any(f.get("verification_status") == "unverified" for f in findings)
     lowered = ((has_text and report["delivered"] != tier) or report["verification"]["state"] == "unavailable" or unverified
-               or any(row["state"] == "failed" for row in passes))
+               or any(row["state"] in ("failed", "monthly-budget-skipped") for row in passes))
     incomplete = bool(omitted or any(c["state"] != "complete" for c in [*checks, *static.values()]))
     if degraded or lowered:
         report["state"] = "degraded"
@@ -1169,6 +1187,8 @@ def visual_review(args, change, files, all_files, checks, static, qualgen, drift
         answer, error = run_pass(row, prompt, anchors, args, change.identity, cap=MAX_FINDINGS, timeout=TIMEOUTS["regular"],
                                  parse=visual.parse_answer, version=visual.VERSION)
         report.update(model_invocations=row["model_invocations"], model_usage=row.get("model_usage"))
+        if row["state"] == "monthly-budget-skipped":
+            report["monthly_budget"] = row["budget_reason"]
         if answer is None:
             # The map and the deterministic evidence are kept even if the model failed.
             counts["failed"] = len(shown)
@@ -1238,6 +1258,7 @@ def finish_request(args, report, code):
     # same name it would replace that review's findings, or pass for one that never ran.
     # The answer to /help is no review at all.
     report["forge_status"] = "skipped" if "map" in report or "help" in report else forge_status.outcome(args, report)
+    report.update(inline.outcome(args, report))
     return report, code
 
 

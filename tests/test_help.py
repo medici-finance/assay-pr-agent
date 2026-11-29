@@ -158,6 +158,7 @@ class HelpRequestTests(unittest.TestCase):
         cases = ([*posted, "--visual"], [*posted, "--explain-dropped"], [*posted, "--tier", "mid"], [*posted, "--max-findings", "3"],
                  [*posted, "--sarif", "out.sarif"], [*posted, "--path", "app.py"], [*posted, "--max-input-tokens", "100"],
                  [*posted, "--qualgen-store", "store"], [*posted, "--go-analysis-producer", "lint.yml"], [*posted, "--forge-status"],
+                 [*posted, "--expected-head", "a" * 40],
                  ["--change", "acme/app#3"], ["--change", "acme/app#3", "--estimate"], ["--base", "HEAD", "--post"], ["--ci", "--post"])
         for options in cases:
             with self.subTest(options=options), patch.object(source, "run_forge") as forge:

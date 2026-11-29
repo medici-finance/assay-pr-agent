@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import yaml
 
-from cursor_pr import cli, context, discovery, engine
+from cursor_pr import cli, context, discovery, engine, source
 from cursor_pr.config import project_from
 from cursor_pr.poll import Jobs, cycle, run_review
 
@@ -101,6 +101,50 @@ class TierTests(unittest.TestCase):
         with patch("sys.argv", argv), contextlib.redirect_stdout(out):
             code = cli.main()
         return code, json.loads(out.getvalue())
+
+    def test_monthly_allowance_skips_fresh_inference_but_allows_a_cached_pass(self):
+        project = project_from(dict(provider="github", url="https://github.com/acme/app", checkout=str(self.root), requester_ids=[7]))
+        state = self.root.parent / "state"
+        state.mkdir()
+        local = source.local_change(self.root, "main", "HEAD")
+        self.answers(review=answer())
+
+        def check(*options):
+            args = cli.parser().parse_args(["--repo", str(self.root), "--change", "acme/app#3",
+                                            "--cache-dir", str(self.root.parent / "cache"),
+                                            "--max-input-tokens", "6000", *options])
+            args.forge_project = project
+            args.expected_change_url = project.change_url(3)
+            args.forge_state = state
+            return cli.execute(args)
+
+        with patch.object(cli, "forge_change", return_value=local) as get_change, \
+             patch.object(cli.monthly_budget, "datetime") as clock:
+            clock.now.return_value = datetime(2026, 11, 1, tzinfo=timezone.utc)
+            with patch.dict(os.environ, {"REVIEW_MONTHLY_INPUT_TOKENS": "1"}):
+                estimate, code = check("--estimate")
+                self.assertEqual(code, 0)
+                self.assertFalse((state / "monthly-review-budget.sqlite3").exists())
+                refused, code = check()
+                self.assertEqual((code, refused["passes"][0]["state"]), (2, "monthly-budget-skipped"))
+                self.assertEqual(refused["model_invocations"], 0)
+            with patch.dict(os.environ, {"REVIEW_MONTHLY_INPUT_TOKENS": str(estimate["estimated_input_tokens"])}):
+                allowed, code = check()
+                self.assertEqual((code, allowed["model_invocations"]), (0, 1))
+                cached, code = check()
+                self.assertEqual((code, cached["cache_hit"], cached["model_invocations"]), (0, True, 0))
+                with patch.dict(os.environ, {"REVIEW_MONTHLY_INPUT_TOKENS": ""}):
+                    cached, code = check()
+                    self.assertEqual((code, cached["cache_hit"], cached["model_invocations"]), (0, True, 0))
+                self.write("src/app.py", "def compute(value):\n    return value + 1\n")
+                self.commit("Moved")
+                get_change.return_value = source.local_change(self.root, "main", "HEAD")
+                refused, code = check()
+                self.assertEqual((code, refused["passes"][0]["state"]), (2, "monthly-budget-skipped"))
+            with patch.dict(os.environ, {"REVIEW_MONTHLY_INPUT_TOKENS": ""}):
+                refused, code = check()
+                self.assertEqual((code, refused["passes"][0]["budget_reason"]),
+                                 (2, "Monthly review allowance configuration is invalid"))
 
     def test_budget_is_a_multiple_of_the_configured_limit(self):
         for limit in (6000, 9000):

@@ -502,6 +502,8 @@ def comment(report, evidence=(), *, receipt_lines=()):
     elif report["state"] == "over-budget":
         body += ["", f"Skipped {label}. Estimated prompt {report['estimated_input_tokens']} tokens "
                      f"exceeds the limit of {report['max_input_tokens']}."]
+    elif report.get("monthly_budget"):
+        body.append("Monthly input-token allowance skipped the provider call.")
     elif report["state"] == "model-unavailable":
         body += ["", f"{label} could not complete the review."]
     else:

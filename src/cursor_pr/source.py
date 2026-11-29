@@ -89,7 +89,7 @@ def reviewer_token(provider, slug, checkout):
     return validate_token(reviewer_token_file(provider, slug, checkout).read_text().strip())
 
 
-def run_forge(verb, project, *, numbers=(), publication=None, timeout=45):
+def run_forge(verb, project, *, numbers=(), publication=None, review=None, receipts=None, audit_file=None, timeout=45):
     if project is None:
         raise ReviewError("Use a --change address from the configured review projects")
     if project.provider == "gitlab":
@@ -104,6 +104,8 @@ def run_forge(verb, project, *, numbers=(), publication=None, timeout=45):
         request["GitLabLoopback"] = env["REVIEW_GITLAB_LOCAL_ORIGIN"]
     if publication is not None:
         request["Publication"] = publication
+    if review is not None:
+        request["Review"], request["Receipts"], request["AuditFile"] = review, list(receipts or ()), str(audit_file)
     return json.loads(run(["pr-agent-forge", verb], data=json.dumps(request).encode(), env=env, timeout=timeout))
 
 
@@ -409,13 +411,14 @@ def local_change(root, base, head):
                   patch_base=base)
 
 
-def command_prefix(args, limit, *, timeout=45):
+def command_prefix(args, limit, *, timeout=45, env=None):
     """Read a bounded prefix, requiring success if the command emits fewer bytes."""
     output = bytearray()
     deadline = time.monotonic() + timeout
     try:
         with selectors.DefaultSelector() as ready, \
-             subprocess.Popen(args, env=child_env(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+             subprocess.Popen(args, env=child_env() if env is None else env, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL) as process:
             try:
                 ready.register(process.stdout, selectors.EVENT_READ)
                 while len(output) < limit:
