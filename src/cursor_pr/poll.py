@@ -31,6 +31,10 @@ log = logging.getLogger(__name__)
 GIVEN_UP = "marked failed, a new /review retries it"
 UNRECORDED = "marked failed, the head it started at was not recorded, a new /review retries it"
 
+RECOVER_PUBLISHED = """UPDATE requests SET status=fallback_status, head=fallback_head,
+    prepared=NULL, fallback_head=NULL, fallback_status=NULL
+    WHERE status='started' AND fallback_status IS NOT NULL"""
+
 # The longest a review may run. Its waits on the forge, the model and the scanners have timeouts of
 # their own. This is for one that hangs anyway.
 REVIEW_SECONDS = 1800
@@ -68,7 +72,7 @@ class Jobs:
             db.execute("""CREATE TABLE IF NOT EXISTS requests (
                 project TEXT NOT NULL, number INTEGER NOT NULL, comment INTEGER NOT NULL,
                 status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, head TEXT NOT NULL DEFAULT '',
-                prepared TEXT,
+                prepared TEXT, fallback_head TEXT, fallback_status TEXT,
                 PRIMARY KEY(project, number, comment))""")
             columns = {row[1] for row in db.execute("PRAGMA table_info(requests)")}
             if "attempts" not in columns:
@@ -80,8 +84,9 @@ class Jobs:
                 settled += [(row, "failed", UNRECORDED) for row in db.execute(
                     "SELECT project, number, comment FROM requests WHERE status='started'").fetchall()]
                 db.execute("UPDATE requests SET status='failed' WHERE status='started'")
-            if "prepared" not in columns:
-                db.execute("ALTER TABLE requests ADD COLUMN prepared TEXT")
+            for column in ("prepared", "fallback_head", "fallback_status"):
+                if column not in columns:
+                    db.execute(f"ALTER TABLE requests ADD COLUMN {column} TEXT")
             db.execute("""CREATE TABLE IF NOT EXISTS activations (
                 project TEXT PRIMARY KEY, since TEXT NOT NULL)""")
             db.execute("""CREATE TABLE IF NOT EXISTS schedule (
@@ -104,6 +109,8 @@ class Jobs:
                 # marked and, when one fails, reported like any other.
                 db.execute("""INSERT INTO acknowledgements (project, number, comment)
                     SELECT project, number, comment FROM requests WHERE status IN ('queued','started')""")
+            for *job, status, head in db.execute(RECOVER_PUBLISHED + " RETURNING project, number, comment, status, head"):
+                settled.append((job, status, f"kept its published summary at {head}"))
             # Only the process holding the instance lock opens the queue, and a review child holds
             # that lock until it exits and settles its own row before it does. So a row still started
             # belongs to a review that was cut off. It runs once more, held to the head in its row if
@@ -249,13 +256,20 @@ class Jobs:
 
     def finish(self, job, status):
         """Settle a review the child did not settle itself, and return how the request ended."""
+        recovered = None
         with closing(sqlite3.connect(self.path)) as db, db:
             # The review child settles its own row. This is for a review that did not get that far.
-            db.execute("""UPDATE requests SET status=?, prepared=NULL WHERE project=? AND number=? AND comment=?
-                AND status='started'""", (status, *job))
+            if status == "failed":
+                recovered = db.execute(RECOVER_PUBLISHED + " AND project=? AND number=? AND comment=? RETURNING status, head",
+                                       job).fetchone()
+            db.execute("""UPDATE requests SET status=?, prepared=NULL, fallback_head=NULL, fallback_status=NULL
+                WHERE project=? AND number=? AND comment=? AND status='started'""", (status, *job))
             row = db.execute("SELECT status, attempts FROM requests WHERE project=? AND number=? AND comment=?",
                              job).fetchone()
-        if row and row[0] == "failed" and row[1] > 1:
+        if recovered:
+            log.warning("Review of %s #%d comment %d was interrupted during replacement; kept its published summary at %s",
+                        *job, recovered[1])
+        elif row and row[0] == "failed" and row[1] > 1:
             # The head may have moved on since the first start, or the retry failed like the first did.
             log.warning("Review of %s #%d comment %d was not completed by its retry; a new /review retries it", *job)
         return row[0] if row else status

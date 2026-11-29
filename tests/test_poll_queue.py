@@ -217,7 +217,7 @@ class QueueRestartTests(unittest.TestCase):
         jobs, logged = self.restart()
         self.assertEqual(logged, [f"Review of {self.gl.key} #4 comment 82 was interrupted by a restart; {self.UNRECORDED}"])
         self.assertEqual([row[1] for row in self.sql("PRAGMA table_info(requests)")],
-                         ["project", "number", "comment", "status", "attempts", "head", "prepared"])
+                         ["project", "number", "comment", "status", "attempts", "head", "prepared", "fallback_head", "fallback_status"])
         self.assertEqual(self.sql("SELECT number, status, attempts, head FROM requests"),
                          [(3, "queued", 0, ""), (4, "failed", 0, "")])
         jobs.enqueue(self.gh.key, 5, 83)
@@ -383,6 +383,27 @@ class QueueRestartTests(unittest.TestCase):
                 run.return_value = json.dumps(report).encode()
                 self.assertEqual(run_review(self.gh, 3, self.state), cli.review_outcome(report))
 
+
+    def test_interrupted_replacement_keeps_the_original_publication(self):
+        original, replacement = "a" * 40, "b" * 40
+        jobs = Jobs(self.state)
+        for comment, restart in ((81, True), (82, False)):
+            with self.subTest(restart=restart):
+                job = (self.gh.key, 3, comment)
+                jobs.enqueue(*job)
+                self.assertEqual(jobs.next(), job)
+                args = child_of(self.state, job)
+                cli.claim_head(args, original)
+                self.assertTrue(cli.retarget_request(args, original, replacement, published_state="reviewed"))
+                with self.assertLogs("cursor_pr.poll", level="WARNING") as logged:
+                    if restart:
+                        jobs = Jobs(self.state)
+                    else:
+                        self.assertEqual(jobs.finish(job, "failed"), "reviewed")
+                self.assertIn("kept its published summary", logged.output[0])
+                self.assertEqual(self.sql("""SELECT status, attempts, head, prepared, fallback_head, fallback_status
+                    FROM requests WHERE comment=?""", comment), [("reviewed", 2, original, None, None, None)])
+                self.assertIsNone(jobs.next())
 
     def test_replacement_failure_is_logged_without_losing_the_published_outcome(self):
         original, replacement = "a" * 40, "b" * 40

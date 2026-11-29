@@ -782,13 +782,15 @@ def claim_head(args, head):
         raise ReviewError(f"Review queue: {err}") from err
 
 
-def retarget_request(args, previous, head):
+def retarget_request(args, previous, head, *, published_state=None):
     """Use the request's remaining attempt to replace its head and discard its prepared report."""
     try:
         with open_queue(args) as db, db:
-            updated = db.execute("""UPDATE requests SET head=?, prepared=NULL, attempts=attempts+1
+            updated = db.execute("""UPDATE requests SET head=?, prepared=NULL, attempts=attempts+1,
+                fallback_head=?, fallback_status=?
                 WHERE project=? AND number=? AND comment=? AND status='started' AND head=? AND attempts=1""",
-                                 (head, *request_row(args), previous))
+                                 (head, previous if published_state is not None else None, published_state,
+                                  *request_row(args), previous))
             return updated.rowcount == 1
     except sqlite3.Error as err:
         raise ReviewError(f"Review queue: {err}") from err
@@ -813,7 +815,8 @@ def settle(args, status, *, head=None):
         return  # Not shown to be this review's row. The failure being reported is what stands.
     try:
         with open_queue(args) as db, db:
-            db.execute("""UPDATE requests SET status=?, head=COALESCE(?, head), prepared=NULL
+            db.execute("""UPDATE requests SET status=?, head=COALESCE(?, head), prepared=NULL,
+                fallback_head=NULL, fallback_status=NULL
                 WHERE project=? AND number=? AND comment=? AND status='started'""",
                        (status, head, *request_row(args)))
     except (sqlite3.Error, ValueError, OSError) as err:
@@ -1322,7 +1325,8 @@ def run_request(args):
     original_published = report.get("publication") == "posted-or-already-present"
     original_checkout = getattr(args, "sarif_checkout", args.repo)
     try:
-        if args.request and not retarget_request(args, previous, head):
+        published_state = report["state"] if original_published else None
+        if args.request and not retarget_request(args, previous, head, published_state=published_state):
             return report, code
         args.expected_head = head
         fresh, fresh_code = review_and_publish(args)
@@ -1459,7 +1463,7 @@ def main():
             report, status = run_request(args)
             if args.request:
                 # At once, before the cleanup or the report can fail.
-                settle(args, review_outcome(report), head=report["head"])
+                settle(args, review_outcome(report), head=report.get("head"))
             if args.sarif:
                 # Print the report first, then export while the reviewed checkout is still available.
                 print(json.dumps(report, ensure_ascii=True, indent=2), flush=True)
