@@ -163,18 +163,48 @@ class ReviewUsageTests(unittest.TestCase):
             report, _ = cli.run_request(args)
         self.assertEqual(report["model_invocations"], 1)
 
-    def test_a_refused_queue_write_saves_neither_the_publication_nor_its_usage(self):
+    def test_a_refused_publication_write_saves_neither_the_publication_nor_its_usage(self):
         args = self.started()
         cli.claim_head(args, "a" * 40, provider="codex")
+        with closing(sqlite3.connect(self.queue)) as db, db:
+            db.execute("""CREATE TRIGGER refuse BEFORE UPDATE OF prepared ON requests
+                WHEN NEW.prepared IS NOT NULL BEGIN SELECT RAISE(ABORT, 'refused'); END""")
         with patch.object(cli, "execute", return_value=(raw(1, {"input_tokens": 81}), 0)), \
-             patch.object(usage, "record", side_effect=sqlite3.OperationalError("database is locked")), \
              patch.object(cli, "publish") as publish:
-            with self.assertRaisesRegex(cli.ReviewError, "locked"):
+            with self.assertRaisesRegex(cli.ReviewError, "refused"):
                 cli.run_request(args)
         publish.assert_not_called()
         self.assertIsNone(self.prepared())
         scope = usage.report(self.state, date(2000, 1, 1), date(2100, 1, 1))["repositories"][0]["providers"][0]
         self.assertEqual(scope["incomplete_attempts"], 1)
+
+    def test_a_usage_table_rejecting_admission_does_not_block_the_claim(self):
+        # Invariant: usage bookkeeping never blocks a claim, a run, a publication or a replay.
+        args = self.started()
+        with closing(sqlite3.connect(self.queue)) as db, db:
+            usage.create(db)
+            db.execute("""CREATE TRIGGER refuse BEFORE INSERT ON review_attempts
+                BEGIN SELECT RAISE(ABORT, 'refused'); END""")
+        self.assertIsNone(cli.claim_head(args, "a" * 40, provider="codex"))
+        self.assertFalse(hasattr(args, "usage_attempt"))
+        with closing(sqlite3.connect(self.queue)) as db:
+            self.assertEqual(db.execute("SELECT head FROM requests").fetchone()[0], "a" * 40)
+        with patch.object(cli, "execute", return_value=(raw(1, {"input_tokens": 81}), 0)), \
+             patch.object(cli, "publish") as publish, patch.object(cli.forge_status, "outcome"):
+            cli.run_request(args)
+        publish.assert_called_once()
+        self.assertIsNotNone(self.prepared())
+
+    def test_a_usage_table_lost_mid_run_does_not_block_the_publication(self):
+        args = self.started()
+        cli.claim_head(args, "a" * 40, provider="codex")
+        with closing(sqlite3.connect(self.queue)) as db, db:
+            db.execute("DROP TABLE review_attempts")
+        with patch.object(cli, "execute", return_value=(raw(1, {"input_tokens": 81}), 0)), \
+             patch.object(cli, "publish") as publish, patch.object(cli.forge_status, "outcome"):
+            cli.run_request(args)
+        publish.assert_called_once()
+        self.assertIsNotNone(self.prepared())
 
     def test_help_answer_is_not_an_execution(self):
         args = self.started()

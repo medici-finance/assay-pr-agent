@@ -785,7 +785,8 @@ def claim_head(args, head, provider=None):
                        (head, *request_row(args)))
             if provider is not None and row[1] is None:
                 # A fresh execution is admitted with the head it claims. A prepared replay keeps its own.
-                args.usage_attempt = usage.start(db, request_row(args), provider)
+                if (attempt := usage.start(db, request_row(args), provider)) is not None:
+                    args.usage_attempt = attempt
             return row[1]
     except sqlite3.Error as err:
         raise ReviewError(f"Review queue: {err}") from err

@@ -38,12 +38,40 @@ def well_formed(value):
             and type(value["cache_hit"]) is bool and type(value["missing_usage"]) is bool)
 
 
+def isolated(db, statements, failure):
+    """Run usage statements in a savepoint of the caller's transaction.
+
+    Usage bookkeeping never blocks a claim, a run, a publication or a replay: on an SQLite error
+    only the savepoint is undone and the caller's own statements commit unchanged. When the
+    statements succeed they commit atomically with the caller's transaction."""
+    db.execute("SAVEPOINT usage")
+    try:
+        statements()
+    except sqlite3.Error:
+        try:
+            db.execute("ROLLBACK TO usage")
+            db.execute("RELEASE usage")
+        except sqlite3.Error:
+            raise  # SQLite has already ended the whole transaction: the caller's error handling applies.
+        log.warning(failure)
+        return False
+    db.execute("RELEASE usage")
+    return True
+
+
 def start(db, request, provider):
-    """Give every execution its own identity and start date, inside the caller's queue transaction."""
+    """Give every execution its own identity and start date, inside the caller's queue transaction.
+
+    Returns None when the attempt could not be recorded; the review goes on without usage."""
     attempt = uuid.uuid4().hex
     now = datetime.now(timezone.utc).date().isoformat()
-    create(db)
-    db.execute("INSERT INTO review_attempts VALUES (?,?,?,?,?,?,NULL)", (attempt, *request, provider, now))
+
+    def admit():
+        create(db)
+        db.execute("INSERT INTO review_attempts VALUES (?,?,?,?,?,?,NULL)", (attempt, *request, provider, now))
+
+    if not isolated(db, admit, "Review usage admission could not be recorded"):
+        return None
     return {"id": attempt, "admitted": now}
 
 
@@ -55,9 +83,9 @@ def record(db, request, attempt, report):
         # An unexpected report shape stays an incomplete attempt rather than blocking publication.
         log.warning("Review usage result could not be summarized")
         return
-    db.execute("""UPDATE review_attempts SET result=?
+    isolated(db, lambda: db.execute("""UPDATE review_attempts SET result=?
         WHERE attempt=? AND project=? AND number=? AND request=? AND result IS NULL""",
-               (result, attempt["id"], *request))
+               (result, attempt["id"], *request)), "Review usage result could not be recorded")
 
 
 def provider_attempts(report, billed):
