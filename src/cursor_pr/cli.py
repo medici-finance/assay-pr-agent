@@ -1454,6 +1454,7 @@ def run_request(args):
         if args.request and not retarget_request(args, previous, head):
             return report, code
         args.expected_head = head
+        args.usage_attempt = None  # The replacement has its own usage record, if admission succeeds.
         fresh, fresh_code = review_and_publish(args, replacement=True)
     except REQUEST_ERRORS as err:
         if not original_published or stopping:
@@ -1476,7 +1477,7 @@ def run_request(args):
 
 
 def review_and_publish(args, *, replacement=False):
-    args.outcome_evidence = args.outcome_seen = args.usage_attempt = None
+    args.outcome_evidence = args.outcome_seen = None
     report, code = execute(args)
     # Counts come only from this run's ledger commit after the post.
     report.pop("outcomes", None)

@@ -185,8 +185,9 @@ class ReviewUsageTests(unittest.TestCase):
                 WHEN NEW.prepared IS NOT NULL BEGIN SELECT RAISE(ABORT, 'refused'); END""")
         with patch.object(cli, "execute", return_value=(raw(1, {"input_tokens": 81}), 0)), \
              patch.object(cli, "publish") as publish:
-            with self.assertRaisesRegex(cli.ReviewError, "refused"):
-                cli.run_request(args)
+            report, code = cli.run_request(args)
+        self.assertEqual((report["publication"], code, report["model_invocations"]), ("failed", 2, 1))
+        self.assertIn("refused", report["publication_error"])
         publish.assert_not_called()
         self.assertIsNone(self.prepared())
         scope = usage.report(self.state, date(2000, 1, 1), date(2100, 1, 1))["repositories"][0]["providers"][0]
