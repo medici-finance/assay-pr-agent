@@ -214,7 +214,7 @@ The image includes all three provider CLIs, git-sync, Qualgen, the Go forge help
 docker build --platform linux/amd64 -t assay-pr-agent .
 ```
 
-Add `--build-arg REVIEW_BUILD_SHA=$(git rev-parse HEAD)` to include the agent commit in the startup banner. The Dockerfile pins the Assay source revision used to compile the helper. To build the helper against a local Assay checkout, run `./forge-helper/build.sh /path/to/assay /absolute/path/on/PATH/pr-agent-forge`.
+Add `--build-arg REVIEW_BUILD_SHA=$(git rev-parse HEAD)` to include the agent commit in the startup banner. The Dockerfile pins the Assay source revision used to compile the helper. To build the helper against a local Assay checkout, run `./forge-helper/build.sh /path/to/assay /absolute/path/on/PATH/pr-agent-forge`. Run `./forge-helper/build.sh /path/to/assay --test` to test the helper with the same Assay source overlay used by the image.
 
 ### Interactive setup
 
@@ -547,7 +547,7 @@ GitHub identifies the check by commit SHA. Pull requests that share a head can s
 
 ### Post inline comments
 
-Add `--inline-comments`, or set `REVIEW_INLINE_COMMENTS=1`, to add model findings to the diff after the summary posts on a `--change` review. The feature is off by default and never runs for `--estimate`. A new comment shows the model's severity when available, followed by the finding's title and message quoted as code spans. The rating does not change the comment's receipt or marker, so an earlier comment for the same finding on the same head is reused.
+Add `--inline-comments`, or set `REVIEW_INLINE_COMMENTS=1`, to add model findings to the diff after the summary posts on a `--change` review. The feature is off by default and never runs for `--estimate`. A new comment shows the model's severity when available, followed by the finding's title and message quoted as code spans. The rating does not change the comment's receipt or marker, so an earlier comment for the same finding on the same head is reused. Published comments and checks omit severity text that conflicts with the configured withheld identifiers. The report and SARIF keep the ratings.
 
 The comments are written by the forge helper's `review-comments` operation, which calls Assay's `forgechange.PublishReviewComments` (Assay v1.0.96). The library checks the change is open at the reviewed head before each write, applies the summary's visibility and outbound-text checks to every comment before the first write, and skips a comment this identity already posted at this head. GitHub gets one comment review, and if GitHub refuses it with HTTP 422, one review per finding. GitLab gets one discussion per finding, positioned from the merge request's diff references, with the old path of a renamed file. The library refuses a whole call for one comment its checks turn away and names it; that finding is left out and counted, and the rest are sent again. The refused call leaves a `refused` audit record for each comment it carried; the records of the call sent again supersede them. On GitHub the reviewer passes the App's account ID, which it reads from the App's own summary on the change; on GitLab the library reads the account from the credential. Runs using the same state volume serialize the receipts and writes for a change and head.
 

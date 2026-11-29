@@ -34,7 +34,7 @@ from .discovery import COMMANDS, DROPPED_COMMANDS, context_comments, help_text
 from .engine import (MAX_FINDINGS, CursorFailure, fit_verification, merge_findings, pack, prompt_advisories, rank,
                      render_sections, review, token_counts, tokens, visible_advisories)
 from .source import (ReviewError, ci_refs, classify_absent, forge_change, local_change, open_change, post_comment,
-                     valid_sha)
+                     valid_sha, withheld_identifiers)
 from . import visual
 
 
@@ -315,7 +315,7 @@ def total_usage(passes):
     return totals or None
 
 
-def finding_line(issue, *, compact=False, shorten_path=False, clip=None):
+def finding_line(issue, *, compact=False, shorten_path=False, clip=None, withheld=()):
     # Fence displayed text after clipping so the shortened value stays literal.
     path = issue["path"]
     if shorten_path and len(path) > 80:
@@ -326,7 +326,7 @@ def finding_line(issue, *, compact=False, shorten_path=False, clip=None):
     title_text = prefix + issue["title"]
     title = fence(title_text, 60 if compact else None)
     message = fence(issue["message"], COMPACT_FINDING_MESSAGE if compact else clip)
-    return (f"- {fence(path)}:{issue['line']} — {severity.label(issue)}{title}. {message}"
+    return (f"- {fence(path)}:{issue['line']} — {severity.label(issue, withheld=withheld)}{title}. {message}"
             + (" (shortened)" if clip else ""))
 
 
@@ -334,12 +334,12 @@ def size_of(text):
     return len(text.encode("utf-8"))
 
 
-def shortened_finding(issue, allowance):
+def shortened_finding(issue, allowance, withheld):
     """The finding row with the longest message that fits, keeping at least the compact 140 characters."""
     low, high, best = COMPACT_FINDING_MESSAGE, len(issue["message"]), None
     while low <= high:
         middle = (low + high) // 2
-        row = comment_text([finding_line(issue, clip=middle)])
+        row = comment_text([finding_line(issue, clip=middle, withheld=withheld)])
         if size_of(row) <= allowance:
             best, low = row, middle + 1
         else:
@@ -347,13 +347,13 @@ def shortened_finding(issue, allowance):
     return best
 
 
-def bounded_findings(issues, space):
+def bounded_findings(issues, space, withheld):
     """Reserve the minimum for each row before sharing space for additional detail."""
-    full = [comment_text([finding_line(issue)]) for issue in issues]
+    full = [comment_text([finding_line(issue, withheld=withheld)]) for issue in issues]
     rows = full.copy()
     for index, issue in enumerate(issues):
         if len(issue["message"]) > COMPACT_FINDING_MESSAGE:
-            shortened = comment_text([finding_line(issue, clip=COMPACT_FINDING_MESSAGE)])
+            shortened = comment_text([finding_line(issue, clip=COMPACT_FINDING_MESSAGE, withheld=withheld)])
             rows[index] = min((full[index], shortened), key=size_of)
     minimum_sizes = [size_of(row) for row in rows]
     remaining = space - sum(minimum_sizes)
@@ -366,7 +366,7 @@ def bounded_findings(issues, space):
         if size_of(full[index]) <= allowance:
             rows[index] = full[index]
         else:
-            rows[index] = shortened_finding(issues[index], allowance) or rows[index]
+            rows[index] = shortened_finding(issues[index], allowance, withheld) or rows[index]
         remaining -= size_of(rows[index]) - minimum_sizes[index]
     return rows
 
@@ -398,14 +398,15 @@ def fit_comment_rows(rows, allowance, label, *, already_omitted=0):
     return "".join(included) + omission_notice(omitted, label)
 
 
-def fit_tier_comment(header, findings, coverage, extra_coverage, outside, details, footer, *, coverage_label):
+def fit_tier_comment(header, findings, coverage, extra_coverage, outside, details, footer, *, coverage_label, withheld):
     """Keep finding summaries and coverage before spending space on optional evidence."""
     body = comment_text(header + ["Some review details were shortened to fit the forge comment."])
     end = comment_text(footer)
     space = FORGE_COMMENT_BYTES - len((body + end).encode("utf-8"))
 
-    exact = [comment_text([finding_line(issue, compact=True)]) for issue in findings]
-    abbreviated = [comment_text([finding_line(issue, compact=True, shorten_path=True)]) for issue in findings]
+    exact = [comment_text([finding_line(issue, compact=True, withheld=withheld)]) for issue in findings]
+    abbreviated = [comment_text([finding_line(issue, compact=True, shorten_path=True, withheld=withheld)])
+                   for issue in findings]
     model = [min((full, short), key=lambda row: len(row.encode("utf-8")))
              for full, short in zip(exact, abbreviated, strict=True)]
     space -= sum(len(row.encode("utf-8")) for row in model)
@@ -568,9 +569,10 @@ def publish(address, head, report, *, project=None, state=None):
     # Paths come from the PR and titles/messages from the model: quote them as code
     # so the reviewer identity never posts a Markdown link or @mention for an attacker.
     header, body = body, []
-    if severity_summary := severity.summary(report):
+    withheld = withheld_identifiers(project.visibility) if project else ()
+    if severity_summary := severity.summary(report, withheld=withheld):
         header.append(severity_summary)
-    findings = [finding_line(issue) for issue in report["findings"]]
+    findings = [finding_line(issue, withheld=withheld) for issue in report["findings"]]
     # Keep the counts even when the comment needs to shorten its evidence.
     dropped_counts = Counter(item["reason"] for item in report.get("dropped", []))
     for reason, count in sorted(dropped_counts.items()):
@@ -632,12 +634,12 @@ def publish(address, head, report, *, project=None, state=None):
         if tier == "regular" and findings and size_of(text) > FORGE_COMMENT_BYTES:
             before = comment_text(intro + coverage + extra + header + ["Some findings were shortened to fit the forge comment."])
             after = comment_text(body + outside + footer)
-            rows = bounded_findings(report["findings"], FORGE_COMMENT_BYTES - size_of(before + after))
+            rows = bounded_findings(report["findings"], FORGE_COMMENT_BYTES - size_of(before + after), withheld)
             if rows is not None:
                 text = before + "".join(rows) + after
         if size_of(text) > FORGE_COMMENT_BYTES:
             text = fit_tier_comment(intro + header, report["findings"], coverage, extra_coverage, outside, body, footer,
-                                    coverage_label=coverage_label)
+                                    coverage_label=coverage_label, withheld=withheld)
         return text
 
     text, options = render_publication(format_comment, report, FORGE_COMMENT_BYTES)

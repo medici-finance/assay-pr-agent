@@ -135,20 +135,22 @@ class InlineTests(unittest.TestCase):
         last = {"Link": f'<{SUMMARIES.replace("?page=1", f"?page={max(pages)}")}>; rel="last"'}
         return httpx.Response(200, json=pages.get(page, []), headers=last)
 
-    def exercise(self, provider, *options, findings=FINDINGS, model=None, desk_error=None, cache=None):
+    def exercise(self, provider, *options, findings=FINDINGS, model=None, desk_error=None, cache=None,
+                 visibility="private"):
         files = [source.File("demo.py", "@@ -0,0 +1 @@\n+x = 1\n", "added")]
         change = source.Change(HEAD, files, SITES[provider])
         args = cli.parser().parse_args(["--change", ADDRESS, "--repo", str(self.root), *options,
                                          "--cache-dir", str(cache or self.root / "cache"), "--max-input-tokens", "6000"])
         site = SITES[provider].removesuffix("/pull/7" if provider == "github" else "/-/merge_requests/7")
         self.project = project_from(dict(provider=provider, url=site, checkout=str(self.root), requester_ids=[7],
-                                         visibility="private"))
+                                         visibility=visibility))
         args.forge_project = self.project
         with patch.object(cli, "forge_change", return_value=change), \
              patch.object(cli, "post_comment", side_effect=desk_error or (lambda *call, **kw: self.events.append("summary"))) as desk, \
              patch.object(engine, "invoke", return_value={"findings": findings, "cursor_usage": None}), \
              (patch.object(cli, "review", side_effect=model) if model else contextlib.nullcontext()):
             report, code = cli.run_request(args)
+        self.summary_body = desk.call_args.args[3] if desk.called else ""
         return report, code, desk.call_count
 
     def inline_keys(self, report):
@@ -322,6 +324,22 @@ class InlineTests(unittest.TestCase):
                                            cache=self.root / "rated")
                 self.assertEqual(self.calls[-1]["review"]["Comments"][0], dict(legacy, DisplayPrefix="[High] "))
                 self.assertEqual(report["inline_publication"], "already-present")
+
+    def test_public_summary_and_inline_keep_findings_when_a_severity_is_withheld(self):
+        rated = [dict(FINDINGS[0], severity="high"), dict(FINDINGS[1], severity="low")]
+        with patch.dict(os.environ, {"REVIEW_WITHHELD_IDENTIFIERS": " HIGH "}):
+            report, code, _ = self.exercise("github", "--post", "--inline-comments", findings=rated, visibility="public")
+        self.assertEqual((code, report["inline_publication"]), (0, "posted"))
+        self.assertEqual(report["severity_counts"]["high"], 1)
+        with self.subTest(surface="summary"):
+            self.assertNotIn("high", self.summary_body.lower())
+            self.assertIn("Unchecked input", self.summary_body)
+            self.assertIn("[Low]", self.summary_body)
+        with self.subTest(surface="inline"):
+            first, second = self.calls[0]["review"]["Comments"]
+            self.assertNotIn("DisplayPrefix", first)
+            self.assertIn("Unchecked input", first["Body"])
+            self.assertEqual(second["DisplayPrefix"], "[Low] ")
 
     def test_a_comment_the_library_refuses_is_left_out_and_the_rest_sent(self):
         secret = dict(FINDINGS[0], line=5, message="Long text. " * 30 + "Ask Codename.")

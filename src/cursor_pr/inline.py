@@ -22,7 +22,7 @@ from . import forge_status, providers, severity
 from .credentials import private_file
 from .scanners import fence, safe_path
 from .setup import state_dir
-from .source import ReviewError, publication, reviewer_token, run_forge
+from .source import ReviewError, publication, reviewer_token, run_forge, withheld_identifiers
 
 log = logging.getLogger(__name__)
 # Caps for the two code spans; the summary comment carries each finding in full.
@@ -47,7 +47,7 @@ class Progress:
     refused: int = 0
 
 
-def comments(value):
+def comments(value, *, withheld=()):
     """(path, line, body, display prefix) per placeable model finding, plus the refusal count."""
     rows, seen, left = [], set(), 0
     for f in sorted(value["findings"], key=severity.rank):
@@ -64,7 +64,7 @@ def comments(value):
             left += 1
             continue
         seen.add(identity)
-        rows.append((*identity, severity.label(f)))
+        rows.append((*identity, severity.label(f, withheld=withheld)))
     return rows, left
 
 
@@ -251,12 +251,13 @@ def outcome(args, value):
         return {"inline_publication": "skipped"}
     progress = Progress()
     try:
-        rows, progress.refused = comments(value)
+        project = getattr(args, "forge_project", None)
+        rows, progress.refused = comments(value, withheld=withheld_identifiers(project.visibility) if project else ())
         # Findings none of which could be placed are not a run that was off.
         result = "failed" if progress.refused else "skipped"
         if rows:
             state = getattr(args, "forge_state", None) or state_dir()
-            result = post(args.change, value, getattr(args, "forge_project", None), state, rows, progress)
+            result = post(args.change, value, project, state, rows, progress)
     except Stale as error:
         log.warning("Inline comments for %s were not posted (%s)", args.change, error)
         result = "stale"

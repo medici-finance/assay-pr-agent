@@ -273,6 +273,24 @@ class ForgeStatusRequestTests(unittest.TestCase):
         self.lookup.assert_not_called()
         self.assertIn("src/app.py", self.policy.call_args.args[3])
 
+    def test_public_checks_omit_withheld_severity_text_before_publication(self):
+        value = review(findings=[finding(severity="high")])
+        value["severity_counts"] = dict(critical=0, high=1, medium=0, low=0, unknown=0)
+        with patch.dict(os.environ, {"REVIEW_WITHHELD_IDENTIFIERS": "high"}):
+            for provider, url in SITES.items():
+                with self.subTest(provider=provider):
+                    maximum = url.removesuffix("/pull/7" if provider == "github" else "/-/merge_requests/7")
+                    project = project_from(dict(provider=provider, url=maximum, checkout=str(self.root),
+                                                requester_ids=[7], visibility="public"))
+                    forge_status.post(SLUG + "#7", dict(value, source=url), project)
+                    body = self.policy.call_args.args[3]
+                    self.assertNotIn("high", body.lower())
+                    self.assertIn("1 model finding", body)
+                    if provider == "github":
+                        annotations = json.loads(self.requests[-1].content)["output"]["annotations"]
+                        self.assertEqual(annotations[0]["annotation_level"], "failure")
+                        self.assertIn("Unchecked input", annotations[0]["message"])
+
     def test_gitlab_check_uses_the_configured_installation_prefix(self):
         with patch.dict(os.environ, {"GITLAB_API_BASE": "https://git.example:8443/gitlab/api/v4"}):
             url = "https://git.example:8443/gitlab/org/project/-/merge_requests/7"

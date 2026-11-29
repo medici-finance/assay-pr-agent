@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 assay=$(cd "${1:?path to the Assay source checkout}" && pwd)
-output=${2:?absolute path to output binary}
+output=${2:?absolute path to output binary, or --test}
 cd "$(dirname "$0")"
 workspace=$(mktemp -d)
 trap 'rm -rf "$workspace"' EXIT
@@ -30,8 +30,16 @@ func main() {
     }
 }
 GO
+host_os=$(go env GOHOSTOS)
+host_arch=$(go env GOHOSTARCH)
 ASSAY_INLINE_ORIGINAL="$assay/$inline_source" ASSAY_INLINE_REPLACEMENT="$workspace/$inline_source" \
-    GOWORK=off go run "$workspace/write-overlay.go" > "$workspace/overlay.json"
+    GOOS="$host_os" GOARCH="$host_arch" CGO_ENABLED=0 GOWORK=off \
+    go run "$workspace/write-overlay.go" > "$workspace/overlay.json"
 export GOWORK="$workspace/go.work"
 go work init . "$assay/tools/desk"
-CGO_ENABLED=0 go build -overlay "$workspace/overlay.json" -trimpath -o "$output" .
+if [ "$output" = --test ]; then
+    GOOS="$host_os" GOARCH="$host_arch" CGO_ENABLED=0 go test -tags assay_inline_prefix \
+        -overlay "$workspace/overlay.json" . github.com/medici-finance/assay/tools/desk/forgechange
+else
+    CGO_ENABLED=0 go build -overlay "$workspace/overlay.json" -trimpath -o "$output" .
+fi
