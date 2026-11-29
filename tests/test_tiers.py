@@ -219,6 +219,20 @@ class TierTests(unittest.TestCase):
         comment = post.call_args.args[3]
         self.assertIn("Verification details unavailable for finding 1.", comment)
         self.assertNotIn("Call compute", comment)
+        # The rationale filter covers every identifier the visibility-specific comment filter withholds.
+        for visibility in ("public", "internal", "private"):
+            project = project_from(dict(provider="github", url="https://github.com/acme/app", requester_ids=[7],
+                                        checkout=str(self.root), visibility=visibility))
+            with self.subTest(visibility=visibility), \
+                 patch.dict(os.environ, {"REVIEW_WITHHELD_IDENTIFIERS": "Compute"}), \
+                 patch.object(cli, "post_comment") as post:
+                self.assertEqual(cli.withheld_identifiers(project.visibility),
+                                 [] if visibility == "private" else ["compute"])
+                cli.publish("org/repo#1", self.head, report, project=project)
+                comment = post.call_args.args[3]
+                self.assertIn("Verification details unavailable for finding 1.", comment)
+                self.assertNotIn("Call compute", comment)
+                self.assertNotIn("It returns 2", comment)
         self.assertIn("Confirmed Real", cli.finding_line(report["findings"][0]))
         self.assertIn("Unverified Real", cli.finding_line(dict(report["findings"][0], verification_status="unverified")))
         self.assertEqual(report["verification"], {"state": "filtered", "before": 2, "after": 1})
