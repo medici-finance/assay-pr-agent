@@ -264,6 +264,33 @@ class OutcomeTests(unittest.TestCase):
         summary = self.record("b" * 40, [finding("a.py", 3)], shown)
         self.assertEqual((summary["unaddressed"], summary["repeated"], summary["open"]), (0, 1, 1))
 
+    def test_repeat_can_cite_an_unchanged_line_in_an_edited_region(self):
+        first = anchors({"a.py": ["before()", "send(topic_a,", "    secret)", "after()"]})
+        edited = anchors({"a.py": ["before()", "send(topic_b,", "    secret)", "after()"]})
+        self.record("a" * 40, [finding("a.py", 2, end=3)], first)
+        summary = self.record("b" * 40, [finding("a.py", 3)], edited)
+        self.assertEqual((summary["fixed"], summary["repeated"], summary["open"]), (0, 1, 1))
+
+    def test_repeat_can_cite_an_edited_line_when_the_rest_pins_its_location(self):
+        first = anchors({"a.py": ["before()", "socket = connect()", "send(secret_a)", "after()"]})
+        edited = anchors({"a.py": ["before()", "socket = connect()", "send(secret_b)", "after()"]})
+        self.record("a" * 40, [finding("a.py", 2, end=3)], first)
+        summary = self.record("b" * 40, [finding("a.py", 3)], edited)
+        self.assertEqual((summary["fixed"], summary["repeated"], summary["open"]), (0, 1, 1))
+
+    def test_a_narrow_citation_needs_evidence_that_a_replaced_region_is_the_same_location(self):
+        first = anchors({"a.py": ["before()", "connect(a)", "send(secret_a)", "after()"]})
+        edited = anchors({"a.py": ["before()", "disconnect(a)", "send(secret_b)", "after()"]})
+        self.record("a" * 40, [finding("a.py", 2, end=3)], first)
+        summary = self.record("b" * 40, [finding("a.py", 3)], edited)
+        self.assertEqual((summary["fixed"], summary["repeated"], summary["open"]), (1, 0, 1))
+
+    def test_wider_repeat_can_cover_the_whole_original_region_and_both_neighbors(self):
+        shown = anchors({"a.py": ["begin()", "before()", "send(secret)", "after()", "end()"]})
+        self.record("a" * 40, [finding("a.py", 3)], shown)
+        summary = self.record("b" * 40, [finding("a.py", 1, end=5)], shown)
+        self.assertEqual((summary["unaddressed"], summary["repeated"], summary["open"]), (0, 1, 1))
+
     def test_same_head_repeat_supersedes_a_gone_classification(self):
         issue = finding("a.py", 2)
         first = anchors({"a.py": ["before()", "suspect()", "after()"]})

@@ -7,6 +7,7 @@ base) is `gone`, and does not count as fixed.
 """
 import hashlib
 import json
+from collections import Counter
 from contextlib import closing, contextmanager
 import fcntl
 import os
@@ -127,28 +128,37 @@ def disposition(prior, anchors, start):
     return "gone"
 
 
-def covers_bracketed_location(finding, prior, anchors):
-    """Allow the new citation to include an old neighbor if it still cites the original location."""
+def matches_bracketed_location(finding, prior, anchors):
+    """Use the source between both old neighbors to compare different citation ranges."""
     shown = shown_lines(anchors, exact=prior.get("exact", False))
     span = citation_span(prior, shown, anchors)
     if not span or span[2] != "both":
         return False
     low, high, _ = span
+    if low == high:
+        return False
     first, last = finding["line"], finding["end_line"]
-    if low == high or not (shown[low - 1][0] <= first <= shown[high - 1][0]
-                           and shown[low][0] <= last <= shown[high][0]):
+    inside_first, inside_last = shown[low][0], shown[high - 1][0]
+    if last < inside_first or first > inside_last:
         return False
     quoted = prior["lines"]
     matches = [index for index in occurrences(shown, quoted, anchors, prior.get("source"))
                if low <= index and index + len(quoted) <= high]
     # A nearby new warning must not take over an unchanged original occurrence.
-    if not matches:
-        return first <= shown[low][0] and shown[high - 1][0] <= last
-    if len(matches) != 1:
+    if matches:
+        if len(matches) != 1:
+            return False
+        index = matches[0]
+        old_first, old_last = shown[index][0], shown[index + len(quoted) - 1][0]
+        return (first <= old_first <= old_last <= last) or (old_first <= first <= last <= old_last)
+    if first <= inside_first <= inside_last <= last:
+        return True
+    if not (inside_first <= first <= last <= inside_last and high - low == len(quoted)):
         return False
-    index = matches[0]
-    old_first, old_last = shown[index][0], shown[index + len(quoted) - 1][0]
-    return (first <= old_first <= old_last <= last) or (old_first <= first <= last <= old_last)
+    # A surviving line at the same position supports an in-place edit of the bracketed region.
+    replacement = [line for _, line in shown[low:high]]
+    before, after = Counter(quoted), Counter(replacement)
+    return any(old == new and before[old] == after[new] == 1 for old, new in zip(quoted, replacement, strict=True))
 
 
 def repeated_at(path, start, old, prior, evidence, anchors):
@@ -170,7 +180,7 @@ def repeated_at(path, start, old, prior, evidence, anchors):
         same_line = not any(old_context) and not prior["duplicates"] and not current["duplicates"] and finding["line"] == start
         if bracketed or (prior["lines"] == lines and not current["duplicates"] and (anchored or same_line)):
             return index
-        if lines and covers_bracketed_location(finding, prior, anchors):
+        if lines and matches_bracketed_location(finding, prior, anchors):
             return index
     return None
 
