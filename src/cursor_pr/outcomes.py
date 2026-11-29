@@ -76,7 +76,7 @@ def matches(earlier, sightings):
 @contextmanager
 def ledger(state, *, persist):
     database = state / NAME
-    if database.is_symlink():
+    if database.is_symlink() or (database.exists() and not database.is_file()):
         raise OSError("The finding ledger must be a regular database file, not a symlink")
     if persist:
         fd = os.open(database, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
