@@ -47,6 +47,221 @@ class ParseAnswerTests(unittest.TestCase):
         for dropped in engine.parse_answer(envelope(["junk", issue("a.py", 50)]), ANCHORS)["dropped"]:
             self.assertEqual(set(dropped), {"path", "line", "reason"})
 
+    def test_rejection_details_identify_copied_diff_markers_without_including_the_quote(self):
+        anchors = {"a.py": {2: "    start()", 3: "    build()", 4: "    finish()"}}
+        quoted = dict(issue(end=4, body="@team this alleged problem is untrusted"),
+                      relevant_code="     start()\n+    build()\n+    finish()")
+        wrong = dict(quoted, relevant_code="    start()\nnever_shown_to_the_model")
+        raw = envelope([quoted, wrong, issue(path="untrusted filename", start=92, end=94)])
+        ordinary = engine.parse_answer(raw, anchors)
+        diagnosed = engine.parse_answer(raw, anchors, explain_dropped=True)
+        self.assertEqual(diagnosed["findings"], ordinary["findings"])
+        self.assertEqual([d["reason"] for d in diagnosed["dropped"]], [d["reason"] for d in ordinary["dropped"]])
+        first, second, unknown = diagnosed["dropped"]
+        self.assertEqual((first["line"], first["end_line"], first["unmatched_quote_row"], first["diff_markers"]),
+                         (2, 4, 2, True))
+        self.assertEqual((second["unmatched_quote_row"], second["diff_markers"]), (2, False))
+        self.assertEqual((unknown["path"], unknown["line"], unknown["end_line"]), ("", 92, 94))
+        for rejected_text in ("@team", "start()", "never_shown_to_the_model", "untrusted filename"):
+            self.assertNotIn(rejected_text, json.dumps(diagnosed["dropped"]))
+
+    def test_diagnostic_uses_snippet_line_numbers_and_requires_a_full_match_for_marker_hints(self):
+        anchors = {"a.py": {2: "first()", 3: "middle()", 4: "last()"}}
+        with_elision = dict(issue(end=4), relevant_code="first()\n...\nmissing()")
+        incomplete = dict(issue(end=4), relevant_code="+first()\n+last()")
+        diagnosed = engine.parse_answer(envelope([with_elision, incomplete]), anchors, explain_dropped=True)
+        first, second = diagnosed["dropped"]
+        self.assertEqual(first["unmatched_quote_row"], 3)
+        self.assertFalse(second["diff_markers"])
+
+    def test_diff_marker_hint_keeps_literal_plus_on_context_rows(self):
+        anchors = {"a.py": {2: "+value", 3: "next()"}}
+        for separator in ("\n", "\r\n", "\r"):
+            raw = envelope([dict(issue(end=3), relevant_code=separator.join((" +value", "+next()")))])
+            with self.subTest(separator=separator):
+                parsed = engine.parse_answer(raw, anchors, explain_dropped=True)
+                self.assertEqual(parsed["findings"], [])
+                self.assertTrue(parsed["dropped"][0]["diff_markers"])
+
+    def test_diff_marker_hint_detects_source_rows_mixed_with_diff_rows(self):
+        anchors = {"a.py": {2: "+value", 3: "next()"}}
+        raw = envelope([dict(issue(end=3), relevant_code="+value\n+next()")])
+        parsed = engine.parse_answer(raw, anchors, explain_dropped=True)
+        self.assertEqual(parsed["findings"], [])
+        self.assertTrue(parsed["dropped"][0]["diff_markers"])
+
+    def test_diff_marker_hint_compares_rows_in_place_when_a_literal_plus_repeats(self):
+        # The source's own '+value' is kept on its row; the copied marker on the next two rows is not.
+        anchors = {"a.py": {2: "+value", 3: "value", 4: "next()"}}
+        copied = envelope([dict(issue(end=4), relevant_code="+value\n+value\n+next()")])
+        wrong = envelope([dict(issue(end=4), relevant_code="+value\n+value\n+other()")])
+        self.assertTrue(engine.parse_answer(copied, anchors, explain_dropped=True)["dropped"][0]["diff_markers"])
+        self.assertFalse(engine.parse_answer(wrong, anchors, explain_dropped=True)["dropped"][0]["diff_markers"])
+
+    def test_diff_marker_hint_ignores_the_line_break_after_the_last_row_and_a_fence(self):
+        anchors = {"a.py": {2: "+value", 3: "value", 4: "next()"}}
+        for quote in ("+value\n+value\n+next()\n", "```python\n+value\n+value\n+next()\n```"):
+            with self.subTest(quote=quote):
+                raw = envelope([dict(issue(end=4), relevant_code=quote)])
+                self.assertTrue(engine.parse_answer(raw, anchors, explain_dropped=True)["dropped"][0]["diff_markers"])
+
+    def test_diff_marker_hint_drops_only_the_copied_markers_around_an_elision(self):
+        anchors = {"a.py": {2: "+value", 3: "value", 4: "skip1()", 5: "skip2()", 6: "next()"}}
+        for quote, hint in (("+value\n+value\n...\n+next()", True), ("+value\n+other\n...\n+next()", False),
+                            ("2 ++value\n+value\n...\n+next()", True)):
+            with self.subTest(quote=quote):
+                raw = envelope([dict(issue(end=6), relevant_code=quote)])
+                dropped = engine.parse_answer(raw, anchors, explain_dropped=True)["dropped"][0]
+                self.assertEqual((dropped["unmatched_quote_row"], dropped["diff_markers"]), (2, hint))
+
+    def test_a_copied_row_that_reads_as_an_elision_without_its_marker_does_not_fail_the_pass(self):
+        anchors = {"a.py": {2: "class P(Protocol):", 3: "    def f(self):", 4: "        ...", 5: "x = 1"}}
+        for quote, end in (("+class P(Protocol):\n+    def f(self):\n+        ...", 4),
+                           ("+class P(Protocol):\n+    # ...\n+x = 1", 5)):
+            with self.subTest(quote=quote):
+                raw = envelope([dict(issue(end=end), relevant_code=quote), issue()])
+                parsed = engine.parse_answer(raw, anchors, explain_dropped=True)
+                self.assertEqual(len(parsed["findings"]), 1)
+                self.assertEqual(parsed["dropped"][0]["unmatched_quote_row"], 1)
+
+    def test_diff_marker_hint_ignores_a_trailing_whitespace_row(self):
+        anchors = {"a.py": {2: "+v", 3: "v", 4: "n()"}}
+        raw = envelope([dict(issue(end=4), relevant_code="+v\n+v\n+n()\n  ")])
+        self.assertTrue(engine.parse_answer(raw, anchors, explain_dropped=True)["dropped"][0]["diff_markers"])
+
+    def test_diff_marker_hint_ends_the_quote_on_the_last_cited_line_after_an_elision(self):
+        # The last row matches the bare `total` first, so only aligning from the end keeps its literal plus.
+        anchors = {"a.py": {2: "+value", 3: "value", 4: "skip()", 5: "total", 6: "+total"}}
+        raw = envelope([dict(issue(end=6), relevant_code="+value\n+value\n...\n+total")])
+        dropped = engine.parse_answer(raw, anchors, explain_dropped=True)["dropped"][0]
+        self.assertEqual((dropped["unmatched_quote_row"], dropped["diff_markers"]), (2, True))
+
+    def test_a_finding_repeated_as_separate_entries_is_explained_once(self):
+        # Six copies of one rejection, not aliases: each is decoded on its own. They share one explanation
+        # and leave the detail budget for the different rejection after them.
+        anchors = {"a.py": {2: "first()", 3: "second()", 4: "third()"}}
+        copy = dict(issue(end=4), relevant_code="first()\nwrong()\nthird()")
+        other = dict(issue(start=3, end=4), relevant_code="second()\nother()")
+        dropped = engine.parse_answer(envelope([copy] * 6 + [other]), anchors, explain_dropped=True)["dropped"]
+        self.assertEqual(len(dropped), 7)
+        self.assertTrue(all(record == dropped[0] and record["unmatched_quote_row"] == 2 for record in dropped[:6]))
+        self.assertEqual((dropped[6]["line"], dropped[6]["unmatched_quote_row"]), (3, 2))
+        rows = cli.rejection_rows(dropped)
+        self.assertEqual(len(rows), 2)
+        self.assertNotIn("additional rejections omitted", "\n".join(rows))
+
+    def test_copies_that_differ_only_in_prose_share_one_explanation(self):
+        anchors = {"a.py": {2: "first()", 3: "second()", 4: "third()"}}
+        copies = [dict(issue(end=4, header=f"Title {n}", body=f"Body {n}"), relevant_code="first()\nwrong()\nthird()")
+                  for n in range(5)]
+        other = dict(issue(start=3, end=4), relevant_code="second()\nother()")
+        dropped = engine.parse_answer(envelope([*copies, other]), anchors, explain_dropped=True)["dropped"]
+        self.assertTrue(all(record["unmatched_quote_row"] == 2 for record in dropped[:5]))
+        self.assertEqual((dropped[5]["line"], dropped[5]["unmatched_quote_row"]), (3, 2))
+
+    def test_rejections_with_the_same_detail_spend_one_slot(self):
+        # Five quotes wrong in different text on the same row give one shown detail; the sixth
+        # rejection elsewhere still gets its own.
+        anchors = {"a.py": {2: "first()", 3: "second()", 4: "third()"}}
+        variants = [dict(issue(end=4), relevant_code=f"first()\nwrong{n}()\nthird()") for n in range(5)]
+        other = dict(issue(start=3, end=4), relevant_code="second()\nother()")
+        dropped = engine.parse_answer(envelope([*variants, other]), anchors, explain_dropped=True)["dropped"]
+        self.assertEqual((dropped[5]["line"], dropped[5]["unmatched_quote_row"]), (3, 2))
+        self.assertEqual(len(cli.rejection_rows(dropped)), 2)
+
+    def test_marker_hints_on_different_rows_are_one_shown_detail(self):
+        # Each quote has a copied marker on a different row, so each has its own unmatched row; the
+        # hint replaces that number in the comment, so they are one detail and spend one slot.
+        lines = ["one()", "two()", "three()", "four()", "five()"]
+        anchors = {"a.py": dict(enumerate(lines, 2)), "b.py": {7: "alpha()", 8: "beta()"}}
+        variants = [dict(issue(end=6), relevant_code="\n".join(("+" + line) if row == n else line
+                                                               for row, line in enumerate(lines)))
+                    for n in range(5)]
+        other = dict(issue(path="b.py", start=7, end=8), relevant_code="alpha()\ngamma()")
+        dropped = engine.parse_answer(envelope([*variants, other]), anchors, explain_dropped=True)["dropped"]
+        self.assertTrue(all(record["diff_markers"] for record in dropped[:5]))
+        self.assertEqual(len({record["unmatched_quote_row"] for record in dropped[:5]}), 5)
+        self.assertEqual((dropped[5]["path"], dropped[5]["unmatched_quote_row"]), ("b.py", 2))
+        rows = cli.rejection_rows(dropped)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(sum("Removing copied diff markers" in row for row in rows), 1)
+
+    def test_a_later_rejection_with_a_shown_detail_is_not_counted_as_omitted(self):
+        # Five distinct details fill the comment; a sixth that fails on the same row at the same
+        # citation as the first, with other wrong text, shows nothing new and is not "omitted".
+        anchors = {"a.py": {line: f"line{line}()" for line in range(2, 20)}}
+        firsts = [dict(issue(start=start, end=start + 1), relevant_code=f"line{start}()\nwrong()")
+                  for start in range(2, 12, 2)]
+        again = dict(issue(start=2, end=3), relevant_code="line2()\nother()")
+        dropped = engine.parse_answer(envelope([*firsts, again]), anchors, explain_dropped=True)["dropped"]
+        self.assertEqual(engine.detail_key(dropped[5]), engine.detail_key(dropped[0]))
+        rows = cli.rejection_rows(dropped)
+        self.assertEqual(len(rows), 5)
+        self.assertNotIn("additional rejections omitted", "\n".join(rows))
+
+    def test_explaining_rejections_has_a_bound_of_its_own(self):
+        anchors = {"a.py": {2: "first()", 3: "second()", 4: "third()"}}
+        variants = [dict(issue(end=4), relevant_code=f"first()\nwrong{n}()\nthird()") for n in range(80)]
+        with patch.object(engine, "explain_rejection", wraps=engine.explain_rejection) as explain:
+            engine.parse_answer(envelope(variants), anchors, explain_dropped=True)
+        self.assertEqual(explain.call_count, engine.EXPLAIN_ATTEMPTS)
+
+    def test_the_repeat_key_holds_only_what_the_explanation_reads(self):
+        big = "x" * 9_000
+        located = {"path": "", "line": 2, "reason": "cited line outside the reviewed patch"}
+        quoted = {"path": "a.py", "line": 2, "reason": "quoted code does not match the cited lines"}
+        finding = dict(issue(end=4, header="any", body="any prose"), relevant_code=big)
+        # A location rejection never reads the quote, and an oversized quote is never read either.
+        self.assertEqual(engine.rejection_key(finding, located), ("", 2, located["reason"], 4, None))
+        self.assertEqual(engine.rejection_key(finding, quoted), ("a.py", 2, quoted["reason"], 4, None))
+        small = dict(finding, relevant_code="first()")
+        self.assertEqual(engine.rejection_key(small, quoted)[-1], "first()")
+        self.assertEqual(engine.rejection_key(None, located), ("", 2, located["reason"], None, None))
+
+    def test_a_fenced_quote_counts_its_rows_from_the_opening_fence(self):
+        anchors = {"a.py": {2: "first()", 3: "second()", 4: "third()"}}
+        raw = envelope([dict(issue(end=4), relevant_code="```python\nfirst()\nwrong()\nthird()\n```")])
+        self.assertEqual(engine.parse_answer(raw, anchors, explain_dropped=True)["dropped"][0]["unmatched_quote_row"], 3)
+
+    def test_a_fenced_quote_whose_code_repeats_its_language_tag_counts_from_the_fence(self):
+        anchors = {"a.py": {2: "first()"}}
+        for quote, row in (("```python\npython\n```", 2), ("\n```python\npython\n```", 3), ("~~~ py\npy\n~~~", 2),
+                           ("\r\n```python\r\npython\r\n```", 3)):
+            with self.subTest(quote=quote):
+                raw = envelope([dict(issue(), relevant_code=quote)])
+                self.assertEqual(engine.parse_answer(raw, anchors, explain_dropped=True)["dropped"][0]["unmatched_quote_row"], row)
+
+    def test_a_blank_row_inside_the_quote_is_reported_as_the_unmatched_row(self):
+        anchors = {"a.py": {2: "a()", 3: "b()"}}
+        for quote, row in (("a()\n\nb()", 2), ("\na()\n \nb()\n\n", 3), ("a()\n\t\n...\nb()", 2)):
+            with self.subTest(quote=quote):
+                raw = envelope([dict(issue(end=3), relevant_code=quote)])
+                dropped = engine.parse_answer(raw, anchors, explain_dropped=True)["dropped"][0]
+                self.assertEqual((dropped["reason"], dropped.get("unmatched_quote_row")),
+                                 ("quoted code does not match the cited lines", row))
+
+    def test_a_hunk_marker_in_the_quote_does_not_count_as_the_unmatched_row(self):
+        anchors = {"a.py": {2: "first()", 3: "second()", 4: "third()"}}
+        raw = envelope([dict(issue(end=4), relevant_code="__new hunk__\nfirst()\nsecond()\nwrong()")])
+        self.assertEqual(engine.parse_answer(raw, anchors, explain_dropped=True)["dropped"][0]["unmatched_quote_row"], 4)
+
+    def test_engine_keeps_diagnostics_distinct_when_a_caller_uses_the_same_cache(self):
+        raw = envelope([issue(), issue(start=81, end=82)])
+
+        def invoke(prompt, model, anchors, **kwargs):
+            return engine.parse_answer(raw, anchors, **kwargs)
+
+        with tempfile.TemporaryDirectory() as cache, patch.object(engine, "invoke", side_effect=invoke) as call:
+            args = ("same prompt", None, ANCHORS, Path(cache), "org/repo#1")
+            ordinary, ordinary_cached = engine.review(*args)
+            debug, debug_cached = engine.review(*args, explain_dropped=True)
+            self.assertEqual(engine.review(*args, explain_dropped=True), (debug, True))
+        self.assertFalse(ordinary_cached)
+        self.assertFalse(debug_cached)
+        self.assertEqual(call.call_count, 2)
+        self.assertNotIn("end_line", ordinary["dropped"][0])
+        self.assertEqual(debug["dropped"][0]["end_line"], 82)
+
     def test_dropped_line_number_cannot_break_result_serialization(self):
         raw = json.loads(envelope([issue(), issue(start=123456)]))
         raw["result"] = raw["result"].replace("123456", "9" * 4500)
@@ -196,14 +411,20 @@ class DroppedSummaryTests(unittest.TestCase):
                    {"path": "b.py", "line": 3, "reason": "cited line outside the reviewed patch"},
                    {"path": "c.py", "line": None, "reason": "malformed finding"}]
         with patch.object(cli, "post_comment", side_effect=lambda *args: posts.append(args[3])):
-            cli.publish("org/repo#1", "a" * 40, self.report(state="findings-dropped", dropped=dropped))
+            cli.publish("org/repo#1", "a" * 40, self.report(state="findings-dropped", dropped=dropped,
+                                                            comment_request=True))
             cli.publish("org/repo#1", "a" * 40, self.report())
+            # Posted by a pipeline or by hand, no poller reads comments: the command is not offered.
+            cli.publish("org/repo#1", "a" * 40, self.report(state="findings-dropped", dropped=dropped))
         self.assertIn("Dropped 2 model findings: cited line outside the reviewed patch.", posts[0])
         self.assertIn("Dropped 1 model finding: malformed finding.", posts[0])
         self.assertIn("No model finding passed the checks.", posts[0])
+        self.assertIn("Post `/review-dropped`", posts[0])
         self.assertNotIn("No model findings in the reviewed scope.", posts[0])
         self.assertNotIn("@all", posts[0])
         self.assertNotIn("Dropped", posts[1])
+        self.assertIn("No model finding passed the checks.", posts[2])
+        self.assertNotIn("review-dropped", posts[2])
         self.assertIn("No model findings in the reviewed scope.", posts[1])
 
     def test_a_review_whose_findings_were_all_dropped_is_not_reported_as_clean(self):
@@ -223,6 +444,91 @@ class DroppedSummaryTests(unittest.TestCase):
         self.assertIn("Dropped 1 model finding: cited line outside the reviewed patch.", posts[0])
         self.assertNotIn("No model findings in the reviewed scope.", posts[0])
         self.assertIn("findings-dropped", posts[0])
+
+    def test_findings_dropped_advertises_the_matching_deeper_command(self):
+        for tier in ("mid", "max"):
+            report = self.report(state="findings-dropped", tier=tier, delivered=None, comment_request=True,
+                                 base_input_tokens=6000, max_input_tokens=6000 * cli.TIERS[tier])
+            with self.subTest(tier=tier), patch.object(cli, "post_comment") as posted:
+                cli.publish("org/repo#1", "a" * 40, report)
+                self.assertIn(f"Post `/review-dropped {tier}`", posted.call_args.args[3])
+
+    def test_diagnostic_comment_distinguishes_rejections_from_later_verification(self):
+        report = self.report(explain_dropped=True, tier="mid", delivered="mid", context=[],
+                             base_input_tokens=6000, max_input_tokens=12000, estimated_input_tokens=1000,
+                             passes=[{"state": "called"}], verification={"state": "filtered", "before": 1, "after": 0})
+        with patch.object(cli, "post_comment") as post:
+            cli.publish("org/repo#1", "a" * 40, report)
+        body = post.call_args.args[3]
+        self.assertIn("No findings failed the citation or quote checks", body)
+        self.assertIn("No model findings remained after verification", body)
+
+    def test_diagnostic_details_skip_findings_that_only_exceeded_the_limit(self):
+        anchors = {"a.py": set(range(1, 20))}
+        over = [issue(start=n, end=n) for n in range(1, 13)]
+        for issues, shown in ((over + [issue(start=50, end=50)], True), (over, False)):
+            parsed = engine.parse_answer(envelope(issues), anchors, 6, explain_dropped=True)
+            report = self.report(explain_dropped=True, findings=parsed["findings"], dropped=parsed["dropped"],
+                                 passes=[{"state": "called"}])
+            with self.subTest(rejection=shown), patch.object(cli, "post_comment") as post:
+                cli.publish("org/repo#1", "a" * 40, report)
+            body = post.call_args.args[3]
+            # The six over-limit findings fill the details if they are not set aside.
+            self.assertIn("Dropped 6 model findings: over the finding limit.", body)
+            self.assertNotIn("at line 7", body)
+            self.assertNotIn("additional rejections omitted", body)
+            self.assertEqual("at line 50 — cited line outside the reviewed patch." in body, shown)
+            self.assertEqual("No findings failed the citation or quote checks" in body, not shown)
+
+    def test_diagnostic_details_show_a_repeated_rejection_once(self):
+        repeated = {"path": "a.py", "line": 9, "reason": "cited line outside the reviewed patch"}
+        other = {"path": "b.py", "line": 4, "reason": "malformed finding"}
+        report = self.report(explain_dropped=True, state="findings-dropped", dropped=[repeated] * 5 + [other])
+        with patch.object(cli, "post_comment") as post:
+            cli.publish("org/repo#1", "a" * 40, report)
+        body = post.call_args.args[3]
+        self.assertIn("Dropped 5 model findings: cited line outside the reviewed patch.", body)
+        self.assertEqual(body.count("at line 9 —"), 1)
+        self.assertIn("` b.py ` at line 4 — malformed finding.", body)
+        self.assertNotIn("additional rejections omitted", body)
+
+    def test_diagnostic_rerun_ignores_a_shared_cache_and_reports_the_fresh_result(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        argv = ["--repo", tmp.name, "--cache-dir", str(Path(tmp.name) / "cache"),
+                "--change", "org/repo#1", "--post", "--max-input-tokens", "6000"]
+        file = source.File("a.py", "@@ -0,0 +1,3 @@\n+x = 1\n+y = 2\n+z = 3\n", "added")
+        change = source.Change("a" * 40, [file], "org/repo#1")
+        clean = envelope([dict(issue(start=1, end=3), relevant_code="x = 1\ny = 2\nz = 3")])
+        # A quote that keeps the diff markers is accepted only when it copies every cited row. This
+        # one elides a row, so it is rejected, and without its markers it would have verified.
+        mismatched = envelope([dict(issue(start=1, end=3, body="@team x"), relevant_code="+x = 1\n...\n+z = 3")])
+
+        def invoke(prompt, model, anchors, limit=engine.MAX_FINDINGS, **kwargs):
+            explain = kwargs.get("explain_dropped", False)
+            raw = (mismatched if calls.call_count == 2 else clean) if explain else clean
+            return engine.parse_answer(raw, anchors, limit, explain_dropped=explain)
+
+        with patch.object(cli, "forge_change", return_value=change), patch.object(cli, "scan_files", return_value=[]), \
+             patch.object(engine, "invoke", side_effect=invoke) as calls, patch.object(cli, "post_comment") as post:
+            regular = cli.parser().parse_args(argv)
+            diagnostic = cli.parser().parse_args(argv + ["--explain-dropped"])
+            first, _ = cli.run_request(regular)
+            rejected, _ = cli.run_request(diagnostic)
+            next_diagnostic, _ = cli.run_request(diagnostic)
+            cached, _ = cli.run_request(regular)
+        self.assertEqual(calls.call_count, 3)
+        self.assertTrue(cached["cache_hit"])
+        self.assertEqual(cached["findings"], first["findings"])
+        self.assertEqual(rejected["state"], "findings-dropped")
+        self.assertEqual(rejected["findings"], [])
+        self.assertEqual(next_diagnostic["dropped"], [])
+        _, rejection_post, no_drops_post, _ = [call.args[3] for call in post.call_args_list]
+        self.assertIn("at line 1 through 3", rejection_post)
+        self.assertIn("Removing copied diff markers (such as a leading `+` or space)", rejection_post)
+        self.assertNotIn("@team", rejection_post)
+        self.assertNotIn("+x = 1", rejection_post)
+        self.assertIn("No findings failed the citation or quote checks in this rerun.", no_drops_post)
 
     def run_with(self, parsed, files=None, scan=()):
         tmp = tempfile.TemporaryDirectory()
