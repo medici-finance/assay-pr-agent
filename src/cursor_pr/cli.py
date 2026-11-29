@@ -3,6 +3,7 @@ from collections import Counter, defaultdict, deque
 import fcntl
 import hashlib
 from contextlib import ExitStack, closing
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -858,6 +859,11 @@ def confirm_automatic_snapshot(args, snapshot):
         raise ReviewError("Automatic review eligibility changed")
 
 
+def confirm_automatic_publication(args, snapshot):
+    confirm_automatic_snapshot(args, snapshot)
+    check_automatic_commands(args)
+
+
 def execute_review(args, verification_resources):
     if args.help_comment:
         return help_answer(args)
@@ -1239,6 +1245,7 @@ def run_request(args):
         # Only a review asked for by comment can point at another comment command: a poller reads it.
         report["comment_request"] = True
     automatic = getattr(args, "automatic_review_snapshot", None)
+    before_post = partial(confirm_automatic_publication, args, automatic) if automatic is not None else None
     if args.request and args.post and automatic is None:
         prepare_publication(args, report, code)
     backend = report["provider"]
@@ -1253,9 +1260,8 @@ def run_request(args):
         report["receipt"] = receipt.build(report)
     if args.post:
         try:
-            if automatic is not None:
-                confirm_automatic_snapshot(args, automatic)
-                check_automatic_commands(args)
+            if before_post is not None:
+                before_post()
             publish(args.change, report["head"], report, project=getattr(args, "forge_project", None),
                     state=getattr(args, "forge_state", None))
         except (ReviewError, OSError, ValueError, subprocess.TimeoutExpired) as err:
@@ -1264,8 +1270,9 @@ def run_request(args):
     # The check says how a review for defects ended, and a visual review is none: posted under the
     # same name it would replace that review's findings, or pass for one that never ran.
     # The answer to /help is no review at all.
-    report["forge_status"] = "skipped" if "map" in report or "help" in report else forge_status.outcome(args, report)
-    report.update(inline.outcome(args, report))
+    report["forge_status"] = ("skipped" if "map" in report or "help" in report
+                              else forge_status.outcome(args, report, before_post=before_post))
+    report.update(inline.outcome(args, report, before_post=before_post))
     return report, code
 
 

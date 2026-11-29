@@ -85,7 +85,12 @@ class InlineTests(unittest.TestCase):
         if verb == "change":
             self.assertEqual(list(numbers), [7])
             return {"url": SITES["github"], "state": "open", "headSha": self.head}
-        self.assertEqual((verb, list(numbers), timeout), ("review-comments", [], inline.TIMEOUT))
+        self.assertEqual((verb, list(numbers)), ("review-comments", []))
+        if self.automatic:
+            self.assertGreater(timeout, 0)
+            self.assertLessEqual(timeout, inline.TIMEOUT)
+        else:
+            self.assertEqual(timeout, inline.TIMEOUT)
         self.calls.append(dict(review=review, receipts=receipts))
         # The caller holds its lock for this change and head while the library writes.
         lock = hashlib.sha256(json.dumps([project.key, 7, HEAD]).encode()).hexdigest()
@@ -135,7 +140,7 @@ class InlineTests(unittest.TestCase):
         last = {"Link": f'<{SUMMARIES.replace("?page=1", f"?page={max(pages)}")}>; rel="last"'}
         return httpx.Response(200, json=pages.get(page, []), headers=last)
 
-    def exercise(self, provider, *options, findings=FINDINGS, model=None, desk_error=None, cache=None):
+    def exercise(self, provider, *options, findings=FINDINGS, model=None, desk_error=None, cache=None, automatic=False):
         files = [source.File("demo.py", "@@ -0,0 +1 @@\n+x = 1\n", "added")]
         change = source.Change(HEAD, files, SITES[provider])
         args = cli.parser().parse_args(["--change", ADDRESS, "--repo", str(self.root), *options,
@@ -144,12 +149,26 @@ class InlineTests(unittest.TestCase):
         self.project = project_from(dict(provider=provider, url=site, checkout=str(self.root), requester_ids=[7],
                                          visibility="private"))
         args.forge_project = self.project
+        self.automatic = automatic
+        if automatic:
+            args.automatic_review_snapshot = object()
         with patch.object(cli, "forge_change", return_value=change), \
              patch.object(cli, "post_comment", side_effect=desk_error or (lambda *call, **kw: self.events.append("summary"))) as desk, \
              patch.object(engine, "invoke", return_value={"findings": findings, "cursor_usage": None}), \
              (patch.object(cli, "review", side_effect=model) if model else contextlib.nullcontext()):
             report, code = cli.run_request(args)
         return report, code, desk.call_count
+
+    def test_automatic_gate_runs_for_each_inline_write_and_keeps_the_posted_summary(self):
+        verdicts = [None, None, source.ReviewError("Automatic review eligibility changed")]
+        with patch.object(cli, "confirm_automatic_snapshot", side_effect=verdicts) as guard, \
+             self.assertLogs(LOG, level="WARNING"):
+            report, code, _ = self.exercise("github", "--post", "--inline-comments", automatic=True)
+        self.assertEqual(guard.call_count, 3)  # Summary, first inline comment, refused second inline comment.
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(len(self.calls[0]["review"]["Comments"]), 1)
+        self.assertEqual((code, report["publication"], self.inline_keys(report)), (
+            0, "posted-or-already-present", {"inline_publication": "stale", "inline_posted": 1, "inline_refused": 0}))
 
     def inline_keys(self, report):
         return {k: v for k, v in report.items() if k.startswith("inline")}

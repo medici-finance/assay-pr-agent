@@ -5,13 +5,14 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 
 from .manager import ConfigurationWatch
 from .gitlab_tls import local_url
 from .config import load_config
 from .credentials import forge_credentials
 from .setup import apply_saved_setup, state_dir
-from .source import git, reviewer_token_file, ReviewError
+from .source import complete_history, git, reviewer_token_file, ReviewError
 
 log = logging.getLogger(__name__)
 # History fetched with a change head, so its merge base with the synced branch can be found.
@@ -47,12 +48,13 @@ def scan_checkout(root, project, number, head, *, full_history=False):
         yield root
         return
     try:
-        git(root, "cat-file", "-e", head + "^{commit}")
-    except ReviewError:
+        git(root, "--no-replace-objects", "cat-file", "-e", head + "^{commit}")
+    except (OSError, ReviewError, subprocess.SubprocessError):
         pass
     else:
-        yield root
-        return
+        if not full_history or complete_history(root, time.monotonic() + 5):
+            yield root
+            return
     namespace = "pull" if project.provider == "github" else "merge-requests"
     with tempfile.TemporaryDirectory(prefix="review-change-") as tmp:
         directory = Path(tmp)
@@ -61,7 +63,8 @@ def scan_checkout(root, project, number, head, *, full_history=False):
             password = reviewer_token_file(project.provider, project.slug, root)
             sync_ref(project.provider, project.url, directory, f"refs/{namespace}/{number}/head",
                      0 if full_history else CHANGE_DEPTH, password, root)
-            if git(candidate, "rev-parse", "HEAD").decode().strip() == head:
+            if (git(candidate, "--no-replace-objects", "rev-parse", "HEAD^{commit}").decode().strip() == head
+                    and (not full_history or complete_history(candidate, time.monotonic() + 5))):
                 root = candidate
         except (OSError, subprocess.SubprocessError, ReviewError):
             log.warning("Change checkout unavailable for %s #%s", project.key, number)
@@ -72,16 +75,18 @@ def scan_checkout(root, project, number, head, *, full_history=False):
 def target_checkout(root, checkout, project, target_ref, target_sha):
     """Use local target history or fetch the authorized ref without writing the shared checkout."""
     for repo in dict.fromkeys((checkout, root)):
+        if not complete_history(repo, time.monotonic() + 5):
+            continue
         try:
             resolved = git(repo, "--no-replace-objects", "rev-parse", "--verify", "--end-of-options",
                            target_sha + "^{commit}").decode().strip()
-        except ReviewError:
+        except (OSError, ReviewError, subprocess.SubprocessError):
             continue
         if resolved == target_sha:
             yield repo
             return
     if not project.managed:
-        raise ReviewError("Automatic review target commit is missing from the local checkout")
+        raise ReviewError("Automatic review target commit or full history is missing from the local checkout")
     ref = "refs/heads/" + target_ref
     git(root, "check-ref-format", ref)
     with tempfile.TemporaryDirectory(prefix="review-target-") as tmp:
@@ -95,6 +100,8 @@ def target_checkout(root, checkout, project, target_ref, target_sha):
             raise ReviewError("Automatic review target could not be fetched") from err
         if checked != target_sha:
             raise ReviewError("Automatic review target moved during fetch")
+        if not complete_history(candidate, time.monotonic() + 5):
+            raise ReviewError("Automatic review fetched target has incomplete history")
         yield candidate
 
 

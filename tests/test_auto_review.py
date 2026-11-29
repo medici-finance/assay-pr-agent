@@ -10,12 +10,12 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from cursor_pr import cli
+from cursor_pr import cli, source
 from cursor_pr.config import AutoReview, load_config, project_from
 from cursor_pr.discovery import automatic_head, discover_automatic, poll_project
 from cursor_pr.poll import Jobs, cycle, run_review
 from cursor_pr.source import ReviewError, automatic_git_change, automatic_snapshot
-from cursor_pr.sync import target_checkout
+from cursor_pr.sync import scan_checkout, target_checkout
 
 
 HEAD = "a" * 40
@@ -209,6 +209,64 @@ class AutomaticReviewTests(unittest.TestCase):
         self.assertEqual([file.path for file in result.files], ["change.py"])
         self.assertIn("+source = 1", result.files[0].patch)
 
+    def test_file_directory_transition_keeps_descendant_hunks_on_their_own_path(self):
+        self.history()
+        path = self.state / "config[old]"
+        path.write_text("before = 1\n")
+        self.git("add", "--", path.name)
+        self.git("commit", "-qm", "file")
+        base = self.git("rev-parse", "HEAD")
+        path.unlink()
+        path.mkdir()
+        child = path / "option.py"
+        child.write_text("after = 1\n")
+        self.git("add", "-A", "--", path.name)
+        self.git("commit", "-qm", "directory")
+        context = self.detail(headSha=self.git("rev-parse", "HEAD"))
+        change = automatic_git_change(self.state, self.state, context, base)
+        self.assertEqual([(file.path, file.status) for file in change.files],
+                         [(path.name, "D"), (f"{path.name}/{child.name}", "A")])
+        before, after = change.files
+        self.assertIn("-before = 1", before.patch)
+        self.assertNotIn("after = 1", before.patch)
+        self.assertIn("+after = 1", after.patch)
+
+    def test_gigantic_source_blobs_are_rejected_before_diffing_them(self):
+        base, _, _ = self.history()
+        (self.state / "oversize.py").write_text("a" * 1024)
+        self.git("add", "oversize.py")
+        self.git("commit", "-qm", "large file")
+        context = self.detail(headSha=self.git("rev-parse", "HEAD"))
+        with patch.object(source, "AUTOMATIC_GIT_READ_BYTES", 512), \
+             patch.object(source, "command_prefix", wraps=source.command_prefix) as read:
+            with self.assertRaisesRegex(ReviewError, "blob exceeded its byte limit"):
+                automatic_git_change(self.state, self.state, context, base)
+            self.assertFalse(any("--unified=3" in args[0] for args, _ in read.call_args_list))
+
+    def test_patch_reads_are_capped_individually_and_in_total(self):
+        self.history()
+        paths = [self.state / f"file-{i}.txt" for i in range(4)]
+        for path in paths:
+            path.write_text("old" * 70 + "\n")
+        self.git("add", *(path.name for path in paths))
+        self.git("commit", "-qm", "before")
+        base = self.git("rev-parse", "HEAD")
+        for path in paths:
+            path.write_text("new" * 70 + "\n")
+        self.git("add", *(path.name for path in paths))
+        self.git("commit", "-qm", "after")
+        context = self.detail(headSha=self.git("rev-parse", "HEAD"))
+        for per_read, total in [(384, 4096), (1024, 1000)]:
+            with self.subTest(per_read=per_read, total=total), \
+                 patch.object(source, "AUTOMATIC_GIT_READ_BYTES", per_read), \
+                 patch.object(source, "AUTOMATIC_GIT_TOTAL_BYTES", total), \
+                 patch.object(source, "command_prefix", wraps=source.command_prefix) as read:
+                with self.assertRaisesRegex(ReviewError, "patch read exceeded its byte limit"):
+                    automatic_git_change(self.state, self.state, context, base)
+                self.assertLessEqual(max(args[1] for args, _ in read.call_args_list), per_read + 1)
+                if total < per_read:
+                    self.assertTrue(any(args[1] < per_read for args, _ in read.call_args_list))
+
     def test_gitlab_resolves_the_allowed_target_by_exact_branch_api(self):
         row = self.row | dict(provider="gitlab", url="https://gitlab.com/acme/api")
         row["auto_review"] = row["auto_review"] | {"target_branches": ["release/stable"]}
@@ -306,6 +364,35 @@ class AutomaticReviewTests(unittest.TestCase):
                 with target_checkout(self.state, self.state, project, "release/stable", NEXT):
                     self.fail("accepted a moved branch")
             self.assertEqual(fetch.call_count, 2)
+
+    def test_managed_source_and_target_shallow_tips_fall_back_to_verified_full_history(self):
+        base, _, head = self.history()
+        topic = self.git("branch", "--show-current")
+        self.git("checkout", "-q", "-b", "release/stable", base)
+        self.git("commit", "--allow-empty", "-qm", "target advanced")
+        target = self.git("rev-parse", "HEAD")
+        target_clone, source_clone = self.state / "target", self.state / "source"
+        for branch, destination in [("release/stable", target_clone), (topic, source_clone)]:
+            subprocess.run(["git", "clone", "-q", "--depth", "1", "--branch", branch, self.state.as_uri(),
+                            str(destination)], check=True)
+        project = replace(self.project, managed=True)
+        refs = {"refs/pull/3/head": topic, "refs/heads/release/stable": "release/stable"}
+
+        def sync(provider, url, directory, ref, depth, password, cwd):
+            self.assertEqual(depth, 0)
+            subprocess.run(["git", "clone", "-q", "--no-local", "--single-branch", "--branch", refs[ref],
+                            str(self.state), str(directory / "current")], check=True)
+
+        with patch("cursor_pr.sync.reviewer_token_file", return_value="fixture-file"), \
+             patch("cursor_pr.sync.sync_ref", side_effect=sync) as fetch:
+            with scan_checkout(source_clone, project, "3", head, full_history=True) as complete_source:
+                self.assertNotEqual(complete_source, source_clone)
+                with target_checkout(target_clone, complete_source, project, "release/stable", target) as complete_target:
+                    self.assertNotEqual(complete_target, target_clone)
+                    change = automatic_git_change(
+                        complete_target, complete_source, self.detail(headSha=head, baseRef="release/stable"), target)
+                    self.assertEqual((change.head, change.base, change.patch_base), (head, target, base))
+            self.assertEqual([call.args[3] for call in fetch.call_args_list], list(refs))
 
     def test_same_head_retarget_before_publish_suppresses_all_forge_writes_and_keeps_attempt(self):
         base, _, last = self.history()
