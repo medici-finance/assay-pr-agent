@@ -837,11 +837,11 @@ class RequesterAccessTests(unittest.TestCase):
              patch.object(discovery, "verified_gitlab_note", side_effect=note_read), \
              patch.object(requester_access, "allowed", return_value=True), \
              self.assertLogs("cursor_pr.discovery", level="ERROR"):
-            # The failing notes fill each turn's note reads; the later one must still come once they rotate.
-            with patch.object(discovery, "REQUESTS_PER_CYCLE", discovery.ROLE_REQUESTS + (cap - 2) * discovery.NOTE_REQUESTS):
-                while not jobs.recorded(project.key, 3, 999) and polls < 10:
-                    discovery.poll_project(project, jobs, since)
-                    polls += 1
+            # The failing notes fill each turn's NOTES_PER_TURN reads; the later one must still come once
+            # they rotate. (The request cap binding first is covered by the bounded-note-reads test.)
+            while not jobs.recorded(project.key, 3, 999) and polls < 10:
+                discovery.poll_project(project, jobs, since)
+                polls += 1
         self.assertTrue(jobs.recorded(project.key, 3, 999))
         self.assertLessEqual(polls, -(-cap // discovery.NOTES_PER_TURN))  # cap notes, a few per turn.
 
