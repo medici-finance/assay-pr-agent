@@ -181,9 +181,11 @@ does not start workloads until it has seen the policies take effect:
 
 1. It creates each new Deployment (or other workload with a replica count)
    with `replicas: 0`. It does not touch workloads that already exist.
-2. It starts a one-shot pod, `pr-agent-isolation-probe`, in the same
-   namespace. The pod has the reviewer's labels, ServiceAccount, image and
-   security settings, so the same policies select it. It has no Secrets,
+2. It starts a one-shot pod, `pr-agent-isolation-probe-<random>`, in the
+   same namespace. The pod has the reviewer's labels, ServiceAccount, image,
+   node placement and security settings, so the same policies select it. The
+   reviewer's pod anti-affinity is left out, so the probe can share a node
+   with a running reviewer. It has no Secrets,
    volumes or Kubernetes API token. The pod checks that it can resolve
    `kubernetes.default.svc` through the cluster DNS, which the policy allows.
    It then checks that a TCP connection to the API server address in
@@ -191,15 +193,21 @@ does not start workloads until it has seen the policies take effect:
    must pass in the same round. If the API server is still reachable, the
    pod retries until its deadline.
 3. Only after the pod succeeds does the helper apply the workload batch at
-   the configured replica counts. It deletes the probe pod whether the probe
-   passed or not.
+   the configured replica counts, together with any KEDA `ScaledObject` or
+   `ScaledJob`, which could otherwise scale a workload up from zero by itself.
+   It deletes the probe pod whether the probe passed or not.
 
 If the probe fails, or it gives no result within `--probe-timeout` seconds
 (300 by default, including the image pull), the helper exits non-zero.
 New workloads stay at zero replicas and existing workloads keep their
-current spec. A reachable API server usually means the CNI does not enforce
-NetworkPolicy, or that the cluster's Service range is missing from the
-egress `except` list (see [Site egress rules](#site-egress-rules)). A failed
+current spec. The message quotes the probe's last check. A reachable API server usually means the CNI does not enforce
+NetworkPolicy, or that the cluster's Service range or the API server's
+endpoint address is missing from the egress `except` list (see [Site egress rules](#site-egress-rules)).
+On a CNI that applies policy after Service translation, the destination it
+checks is the API server's endpoint. A managed cluster with a public
+control-plane endpoint on port 443 then needs that address in the `except`
+list. Read it from the `kubernetes` EndpointSlice, as shown under Site
+egress rules. A failed
 DNS lookup usually means the DNS rule does not match your resolver. Correct
 the cause and run the helper again. It runs the probe on every reconciliation,
 on one node, so it shows that policies are enforced for that pod; it cannot

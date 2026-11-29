@@ -43,14 +43,16 @@ class ManualInstallTests(TestCase):
             if verb == "get" and args[2] == "-f":
                 return CompletedProcess(args, 0, stdout="x/y" if key(doc) in objects else "")
             if verb == "get":
-                self.assertEqual(args[2:4], ["pod", installer.PROBE])
+                self.assertEqual((args[2], args[3]), ("pod", cluster["probe"]["metadata"]["name"]))
                 phase = cluster["phases"].pop(0) if len(cluster["phases"]) > 1 else cluster["phases"][0]
                 return CompletedProcess(args, 0, stdout=json.dumps({"status": {"phase": phase}}))
             if verb == "logs":
-                return CompletedProcess(args, 0, stdout="isolation probe: blocked destination is reachable")
+                self.assertEqual(args[2], cluster["probe"]["metadata"]["name"])
+                return CompletedProcess(args, 0, stdout="isolation probe: starting\n"
+                                        "isolation probe: blocked destination 10.96.0.1:443 is reachable\n")
             if verb == "delete":
-                self.assertEqual(args[2:4], ["pod", installer.PROBE])
-                if objects.pop(("Pod", installer.PROBE), None):
+                self.assertEqual((args[2], args[3]), ("pod", cluster["probe"]["metadata"]["name"]))
+                if objects.pop(("Pod", args[3]), None):
                     events.append("probe-deleted")
                 return CompletedProcess(args, 0)
             if verb == "create":
@@ -121,8 +123,8 @@ class ManualInstallTests(TestCase):
 
     def test_failed_or_silent_probe_leaves_workloads_at_zero(self):
         for phases, timeout, message in (
-                (("Pending", "Running", "Failed"), 60, "blocked destination is reachable"),
-                (("Pending",), 5, "no result after 5s")):
+                (("Pending", "Running", "Failed"), 60, "blocked destination 10.96.0.1:443 is reachable"),
+                (("Pending",), 5, r"no result after 5s \(isolation probe: blocked destination")):
             with self.subTest(phases=phases):
                 cluster = self.cluster(phases)
                 clock = iter(range(0, 1000, 2))
@@ -134,7 +136,7 @@ class ManualInstallTests(TestCase):
                 self.assertFalse([e for e in events if e[0] == "workloads"])
                 self.assertEqual({doc["spec"]["replicas"] for (kind, _), doc in cluster["objects"].items()
                                   if kind == "Deployment"}, {0})
-                self.assertNotIn(("Pod", installer.PROBE), cluster["objects"])
+                self.assertFalse([key for key in cluster["objects"] if key[0] == "Pod"])
 
     def test_probe_create_failure_still_removes_the_probe(self):
         cluster = self.cluster()
@@ -190,6 +192,33 @@ class ManualInstallTests(TestCase):
         self.assertNotIn("envFrom", container)
         self.assertNotIn("volumeMounts", container)
         self.assertEqual(container["command"][:2], ["/opt/reviewer/.venv/bin/python", "-c"])
+
+    def test_probe_ignores_reviewer_anti_affinity_and_has_a_name_per_run(self):
+        objects = self.rendered_objects()
+        anti = {"requiredDuringSchedulingIgnoredDuringExecution": [{
+            "labelSelector": {"matchLabels": {"app.kubernetes.io/name": "pr-agent-reviewer"}},
+            "topologyKey": "kubernetes.io/hostname"}]}
+        nodes = {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [
+            {"matchExpressions": [{"key": "pool", "operator": "In", "values": ["review"]}]}]}}
+        for doc in objects:
+            if (doc["kind"], doc["metadata"]["name"]) == ("Deployment", "pr-agent-reviewer"):
+                doc["spec"]["template"]["spec"]["affinity"] = {"podAntiAffinity": anti, "nodeAffinity": nodes}
+                reviewer = doc
+        first, second = installer.probe_pod(reviewer), installer.probe_pod(reviewer)
+        self.assertEqual(first["spec"]["affinity"], {"nodeAffinity": nodes})
+        self.assertIn("podAntiAffinity", reviewer["spec"]["template"]["spec"]["affinity"])
+        self.assertNotEqual(first["metadata"]["name"], second["metadata"]["name"])
+        self.assertTrue(first["metadata"]["name"].startswith(installer.PROBE + "-"))
+
+    def test_scale_from_zero_autoscalers_wait_for_the_probe(self):
+        scaler = {"apiVersion": "keda.sh/v1alpha1", "kind": "ScaledObject",
+                  "metadata": {"name": "reviewer", "namespace": "pr-agent-isolated"}}
+        with patch.object(installer, "ensure_seed"), patch.object(installer, "create_absent"), \
+                patch.object(installer, "probe", side_effect=RuntimeError("not enforced")), \
+                patch.object(installer, "apply") as apply, self.assertRaises(RuntimeError):
+            installer.reconcile(yaml.safe_dump_all(self.rendered_objects() + [scaler]))
+        submitted = [item["kind"] for call in apply.call_args_list for item in call.args[0].get("items", [])]
+        self.assertNotIn("ScaledObject", submitted)
 
     def test_probe_requires_one_reviewer_workload_before_writing(self):
         objects = [doc for doc in self.rendered_objects() if doc["metadata"]["name"] != "pr-agent-reviewer"]

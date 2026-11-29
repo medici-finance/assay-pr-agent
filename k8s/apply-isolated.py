@@ -10,6 +10,7 @@ import argparse
 import copy
 import json
 import math
+import secrets
 import subprocess
 import sys
 import time
@@ -28,7 +29,9 @@ WORKLOADS = {"Pod", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Rep
 # certificates) stay with the prerequisites, where a failed apply stops the installation.
 WORKLOAD_RESOURCES = {("argoproj.io", "Rollout"), ("serving.knative.dev", "Service"),
                       ("apps.kruise.io", "CloneSet"), ("apps.kruise.io", "StatefulSet"),
-                      ("apps.kruise.io", "DaemonSet")}
+                      ("apps.kruise.io", "DaemonSet"),
+                      # KEDA scales a target up from zero by itself, so it waits for the probe too.
+                      ("keda.sh", "ScaledObject"), ("keda.sh", "ScaledJob")}
 # Workloads with a replica count are created at zero before the probe. The others are
 # submitted only after it.
 SCALABLE = {("apps", "Deployment"), ("apps", "StatefulSet"), ("apps", "ReplicaSet"),
@@ -38,7 +41,8 @@ SCALABLE = {("apps", "Deployment"), ("apps", "StatefulSet"), ("apps", "ReplicaSe
 # Runs in the probe pod. DNS to the cluster resolver is allowed for the reviewer, so a
 # resolved name shows the pod's network works; the API server is not, so a refused or
 # timed-out connection in the same round shows the policy is enforced. A reachable API
-# server is retried until the probe's own deadline, then reported as a failure.
+# server is retried until the probe's own deadline, then reported as a failure. Each failed
+# round is printed so that the installer can report the latest one if it gives up first.
 PROBE_SCRIPT = r"""
 import os, socket, sys, time
 name = os.environ.get("PROBE_DNS_NAME", "kubernetes.default.svc")
@@ -57,8 +61,8 @@ while True:
             print("isolation probe: %s:%d blocked, DNS allowed" % (host, port))
             sys.exit(0)
         last = "blocked destination %s:%d is reachable" % (host, port)
+    print("isolation probe: " + last, flush=True)
     if time.monotonic() >= deadline:
-        print("isolation probe: " + last)
         sys.exit(1)
     time.sleep(2)
 """
@@ -118,6 +122,9 @@ def probe_pod(reviewer, timeout=PROBE_TIMEOUT):
     pod_spec = {key: copy.deepcopy(spec[key]) for key in (
         "serviceAccountName", "securityContext", "imagePullSecrets", "nodeSelector", "tolerations",
         "affinity", "priorityClassName") if key in spec}
+    # The probe carries the reviewer's labels, so a one-per-node anti-affinity rule would keep it
+    # off the running reviewer's node, and possibly off every node.
+    pod_spec.get("affinity", {}).pop("podAntiAffinity", None)
     probe = {"name": "probe", "image": container["image"],
              "command": ["/opt/reviewer/.venv/bin/python", "-c", PROBE_SCRIPT],
              "env": [{"name": "PYTHONDONTWRITEBYTECODE", "value": "1"},
@@ -130,51 +137,53 @@ def probe_pod(reviewer, timeout=PROBE_TIMEOUT):
                      "restartPolicy": "Never", "activeDeadlineSeconds": math.ceil(timeout) + 30,
                      "terminationGracePeriodSeconds": 0, "containers": [probe]})
     return {"apiVersion": "v1", "kind": "Pod",
-            "metadata": {"name": PROBE, "namespace": reviewer["metadata"]["namespace"],
+            "metadata": {"name": f"{PROBE}-{secrets.token_hex(4)}", "namespace": reviewer["metadata"]["namespace"],
                          "labels": copy.deepcopy(template.get("metadata", {}).get("labels", {}))},
             "spec": pod_spec}
 
 
-def delete_probe(namespace, wait):
-    kubectl("delete", "pod", PROBE, "-n", namespace, "--ignore-not-found", f"--wait={str(wait).lower()}",
-            check=True, stdout=subprocess.DEVNULL)
+def last_line(name, namespace):
+    logs = kubectl("logs", name, "-n", namespace, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    lines = logs.stdout.strip().splitlines() if logs.returncode == 0 else []
+    return lines[-1] if lines else ""
 
 
 def probe(reviewer, timeout=PROBE_TIMEOUT):
     """Fail closed unless the probe pod proves the reviewer's egress is policed within timeout."""
     pod = probe_pod(reviewer, timeout)
-    namespace = pod["metadata"]["namespace"]
-    delete_probe(namespace, wait=True)
+    name, namespace = pod["metadata"]["name"], pod["metadata"]["namespace"]
+    # Each run has its own pod name, so concurrent installers never read or delete each other's.
     try:
         kubectl("create", "-f", "-", document=pod, check=True, stdout=subprocess.DEVNULL)
         deadline = time.monotonic() + timeout
         state = "not yet scheduled"
         while time.monotonic() < deadline:
-            status = json.loads(kubectl("get", "pod", PROBE, "-n", namespace, "-o", "json",
+            status = json.loads(kubectl("get", "pod", name, "-n", namespace, "-o", "json",
                                         stdout=subprocess.PIPE, check=True).stdout).get("status", {})
             phase = status.get("phase", "Pending")
             if phase == "Succeeded":
                 return
             if phase == "Failed":
-                logs = kubectl("logs", PROBE, "-n", namespace, stdout=subprocess.PIPE,
-                               stderr=subprocess.STDOUT).stdout.strip()
-                state = logs or status.get("reason") or "failed"
+                state = last_line(name, namespace) or status.get("reason") or "failed"
                 break
             waiting = [c.get("state", {}).get("waiting", {}).get("reason")
                        for c in status.get("containerStatuses", [])]
             state = ", ".join(filter(None, waiting)) or phase
             time.sleep(2)
         else:
-            state = f"no result after {timeout:g}s ({state})"
+            state = f"no result after {timeout:g}s ({last_line(name, namespace) or state})"
         raise RuntimeError(
             "Isolation probe could not prove that NetworkPolicy is enforced: " + state
             + ". New workloads remain at zero replicas and existing workloads were not updated."
-            " Check the CNI, the site egress rules and the probe pod's image, then run the installer again.")
+            " Check that the CNI enforces NetworkPolicy, that the runtime egress except lists cover the"
+            " cluster's Service range and the API server's endpoint addresses, and that the probe pod's"
+            " image can run, then run the installer again.")
     finally:
         try:
-            delete_probe(namespace, wait=False)
+            kubectl("delete", "pod", name, "-n", namespace, "--ignore-not-found", "--wait=false",
+                    check=True, stdout=subprocess.DEVNULL)
         except subprocess.CalledProcessError as err:
-            print(f"warning: could not delete pod {PROBE} in {namespace}: {err}", file=sys.stderr)
+            print(f"warning: could not delete pod {name} in {namespace}: {err}", file=sys.stderr)
 
 
 def reconcile(stream, timeout=PROBE_TIMEOUT):
