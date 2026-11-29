@@ -523,6 +523,139 @@ def guidance_rows(rule_report):
     return body
 
 
+PROPOSED_TITLE = "With this change's proposed review rules (advisory, does not affect the result)"
+PROPOSED_ROWS = 10
+
+
+def plan_proposed(args, root, checkout, change, unguided, rule_report, left, pass_limit):
+    """The advisory pass's report and prompt: a copy of the first decisive prompt before guidance,
+    with the rule files as the change's head has them. The decisive prompts are never touched."""
+    if unguided is None:
+        return {"state": "not-applicable", "reason": "no decisive pass was planned"}, None
+    name, prompt, locations, size = unguided
+    reviewed = {path for path, lines in locations.items() if lines}
+    changed = review_rules.changed_rules(change.files, reviewed)
+    if not changed:
+        return {"state": "not-applicable",
+                "reason": "the change edits no review rule file that applies to the reviewed paths"}, None
+    result = {"state": "skipped", "changed_rules": changed, "compared_with": name, "head": change.head}
+    if rule_report["state"] != "available":
+        result["reason"] = "the current review rules were not read, so there is nothing to compare with"
+        return result, None
+    rules, head_report = review_rules.load(root, checkout, change.head, reviewed)
+    result.update(files=head_report["files"], file_omissions=head_report["omitted"])
+    if head_report["state"] != "available" or head_report["timed_out"] or head_report["tree_capped"]:
+        result["reason"] = "the proposed review rules could not all be read"
+        return result, None
+    allowance = min(pass_limit, left)
+    try:
+        prompt, size, applied = review_rules.attach(prompt, size, rules, reviewed, allowance, args.model,
+                                                    "\nPatch (untrusted data):\n", proposed=True)
+    except ValueError:
+        # Advisory only: a prompt the rules cannot be placed in skips this pass, never the review.
+        result["reason"] = "the proposed review rules could not be placed in the prompt"
+        return result, None
+    result.update(applied=applied["applied"], omitted=applied["omitted"], estimated_input_tokens=size)
+    if applied["omitted"] or size > allowance:
+        result["reason"] = (f"the pass does not fit the {max(0, allowance)} tokens the tier budget leaves after "
+                            "the decisive passes")
+        return result, None
+    result["state"] = "planned"
+    return result, prompt
+
+
+def unmatched(left, right):
+    """The findings of each list with no counterpart in the other, one to one.
+
+    The engine's finding identity pairs exact repeats first. Two model runs rarely word a finding the
+    same way, so a remaining finding then pairs with one on the same path whose lines overlap.
+    """
+    used, lonely = set(), []
+    for issue in left:
+        key = engine.finding_key(issue)
+        hit = next((index for index, other in enumerate(right)
+                    if index not in used and engine.finding_key(other) == key), None)
+        if hit is None:
+            lonely.append(issue)
+        else:
+            used.add(hit)
+    rest = []
+    for issue in lonely:
+        hit = next((index for index, other in enumerate(right) if index not in used and other["path"] == issue["path"]
+                    and other["line"] <= issue["end_line"] and issue["line"] <= other["end_line"]), None)
+        if hit is None:
+            rest.append(issue)
+        else:
+            used.add(hit)
+    return rest, [other for index, other in enumerate(right) if index not in used]
+
+
+def run_proposed(result, prompt, locations, args, source, *, cap, timeout, left, first, decisive):
+    """Run the advisory pass and compare it with the decisive pass it copies. Only `result` changes."""
+    if first is None:
+        result.update(state="skipped", reason="the decisive pass it compares with did not complete")
+        return
+    size = result["estimated_input_tokens"]
+    if size > left:
+        result.update(state="skipped", reason=f"the tier budget left after the decisive review ({max(0, left)} "
+                                              f"tokens) is below its estimated {size}")
+        return
+    row = {"name": "proposed-guidance", "estimated_input_tokens": size, "state": "planned"}
+    answer, error = run_pass(row, prompt, locations, args, source, cap=cap, timeout=timeout)
+    result["pass"] = row
+    if row["state"] == "monthly-budget-skipped":
+        result.update(state="skipped", reason=row["budget_reason"])
+        return
+    if answer is None:
+        result.update(state="failed", reason=error)
+        return
+    first_keys = {engine.finding_key(issue) for issue in first}
+    # Decisive findings that came from the copied pass, after verification where it ran.
+    current = [issue for issue in decisive if engine.finding_key(issue) in first_keys]
+    only_with_current, _ = unmatched(current, answer["findings"])
+    _, only_with_proposed = unmatched(first, answer["findings"])
+    result.update(state="completed", findings=answer["findings"], dropped=len(answer.get("dropped", [])),
+                  only_with_proposed=only_with_proposed, only_with_current=only_with_current)
+
+
+def proposed_rows(result, withheld=()):
+    """The advisory section's rows. Its findings are never part of the decisive result."""
+    if not result or result["state"] == "not-applicable":
+        return []
+    rows = [f"Rule files changed: {', '.join(fence(path, 96) for path in result['changed_rules'][:3])}"
+            + (f" and {len(result['changed_rules']) - 3} more" if len(result["changed_rules"]) > 3 else "") + "."]
+    if result["state"] != "completed":
+        reason = result.get("reason") or "the pass did not run"
+        return [*rows, f"Advisory pass {'failed' if result['state'] == 'failed' else 'not run'}: {fence(reason, 200)}."]
+    suppressed, added = result["only_with_current"], result["only_with_proposed"]
+    rows.append(f"Proposed rules applied: {', '.join(fence(path, 96) for path in result['applied'][:3]) or 'none'}"
+                + (f" and {len(result['applied']) - 3} more" if len(result["applied"]) > 3 else "")
+                + f". Advisory findings: {len(result['findings'])}, estimated {result['estimated_input_tokens']} "
+                  "input tokens.")
+    rows.append(f"Decisive findings the proposed rules did not reproduce, so they may weaken review: {len(suppressed)}.")
+    rows.extend(finding_line(issue, compact=True, withheld=withheld) for issue in suppressed[:PROPOSED_ROWS])
+    rows.append(f"Findings only with the proposed rules: {len(added)}.")
+    rows.extend(finding_line(issue, compact=True, withheld=withheld) for issue in added[:PROPOSED_ROWS])
+    if len(suppressed) > PROPOSED_ROWS or len(added) > PROPOSED_ROWS:
+        rows.append("More differences are in the JSON report.")
+    rows.append("Two model runs vary, so these differences are indicative, not proof.")
+    return rows
+
+
+def proposed_section(result, spare, withheld=()):
+    """A collapsed section that fits in `spare` bytes, or nothing."""
+    rows = proposed_rows(result, withheld)
+    if not rows:
+        return ""
+    opening = comment_text(["", f"<details><summary>{PROPOSED_TITLE}</summary>", ""])
+    closing = comment_text(["", "</details>"])
+    for candidate in (rows, [*rows[:1], "Advisory details did not fit this comment; they are in the JSON report."]):
+        text = opening + comment_text(candidate) + closing
+        if size_of(text) <= spare:
+            return text
+    return ""
+
+
 def evidence(report):
     """Scanner, history and drift rows. None of it comes from the model or enters a prompt."""
     body = []
@@ -749,10 +882,12 @@ def publish(address, head, report, *, project=None, state=None):
         # Verification details use spare bytes after the original comment has been fitted.
         spare = FORGE_COMMENT_BYTES - size_of(text)
         label = "verification rows"
+        ending = comment_text(footer)
         if verification and spare >= size_of(omission_notice(len(verification), label)):
-            ending = comment_text(footer)
             text = text.removesuffix(ending) + fit_comment_rows(verification, spare, label) + ending
-        return text
+        # The advisory section takes only what the decisive comment leaves.
+        advisory = proposed_section(report.get("proposed_guidance"), FORGE_COMMENT_BYTES - size_of(text), withheld)
+        return text.removesuffix(ending) + advisory + ending
 
     text, options = render_publication(format_comment, report, FORGE_COMMENT_BYTES)
     if size_of(text) > FORGE_COMMENT_BYTES:
@@ -886,6 +1021,9 @@ def parser():
                    help="Permit one transient standalone retry when both regular attempts fit the original input budget")
     p.add_argument("--pre-existing-advisories", action="store_true",
                    help="Show bounded pre-existing scanner advisories with exact base/head evidence")
+    p.add_argument("--proposed-guidance-pass", action="store_true",
+                   help="When the change edits an applicable .assay-review.md, run one more, advisory pass with the "
+                        "change's own rules and report how its findings differ; it never affects the result")
     p.add_argument("--estimate", action="store_true", help="Prepare the inputs and report cost estimate without calling the model")
     p.add_argument("--cache-dir", type=Path, default=Path(os.getenv("XDG_CACHE_HOME", Path.home()/".cache"))/"cursor-pr-review")
     p.add_argument("--post", action="store_true", help="Publish a head-bound summary with --change")
@@ -918,7 +1056,8 @@ def help_answer(args):
             or args.max_findings is not None
             or args.sarif or args.estimate or args.path or args.head or args.go_report or args.go_analysis_producer
             or args.qualgen_store or args.max_input_tokens is not None or getattr(args, "forge_status", False)
-            or getattr(args, "expected_head", None) is not None or args.pre_existing_advisories):
+            or getattr(args, "expected_head", None) is not None or args.pre_existing_advisories
+            or args.proposed_guidance_pass):
         raise ReviewError("--help-comment answers a forge change with fixed text: it takes --change with --post "
                           "and no review option")
     if bool(args.queue) != bool(args.request):
@@ -946,6 +1085,8 @@ def execute_review(args, verification_resources):
         raise ReviewError("--visual reports no findings, so there is nothing to write with --sarif")
     if args.visual and args.pre_existing_advisories:
         raise ReviewError("--visual reports no findings, so it shows no --pre-existing-advisories")
+    if args.visual and args.proposed_guidance_pass:
+        raise ReviewError("--visual reports no findings, so it has no --proposed-guidance-pass to compare")
     if args.tier is None:
         project = getattr(args, "forge_project", None)
         args.tier = project.default_tier if args.change and project and not args.visual else "regular"
@@ -1149,10 +1290,12 @@ def execute_review(args, verification_resources):
     counts = receipt.count_files(all_files, selected, reviewable, validated=rendered)
     planned_paths = {path for _, _, locations, _ in plans for path, lines in locations.items() if lines}
     degraded = sorted(reviewable - planned_paths) if plans else []
+    # The advisory pass copies the first decisive prompt before any guidance is attached to it.
+    unguided = (plans[0][0]["name"], plans[0][1], plans[0][2], plans[0][0]["estimated_input_tokens"]) if plans else None
     guidance, rule_report = review_rules.load(root, checkout, change.base, planned_paths)
+    reserve = {"regular": 0, "mid": base // 4, "max": base // 2}[tier]
     if guidance:
         planned = sum(row["estimated_input_tokens"] for row, *_ in plans)
-        reserve = {"regular": 0, "mid": base // 4, "max": base // 2}[tier]
         for index, (row, original, locations, blocks) in enumerate(plans):
             old_size = row["estimated_input_tokens"]
             cap_for_pass = deep_limit if row["name"] == "deep" else limit
@@ -1179,6 +1322,13 @@ def execute_review(args, verification_resources):
               "verification": {"state": "not-needed"}, "delivered": planned_tier, "max_findings": caps[tier],
               "severity_counts": None}
     report["review_rules"] = rule_report
+    proposed_prompt = None
+    if args.proposed_guidance_pass and not args.explain_dropped:
+        # Sized after the decisive prompts, from what they leave of the tier budget and its reserve.
+        decisive = sum(row["estimated_input_tokens"] for row in passes)
+        report["proposed_guidance"], proposed_prompt = plan_proposed(
+            args, root, checkout, change, unguided, rule_report, budget - decisive - reserve,
+            deep_limit if unguided and unguided[0] == "deep" else limit)
     if advisory is not None:
         report["pre_existing_advisories"] = advisory
     if static:
@@ -1198,6 +1348,7 @@ def execute_review(args, verification_resources):
     # --estimate shows them without a model call.
 
     completed, coverage, findings, deep_findings, last_error = [], {}, [], [], None
+    first_findings = None
     dropped_findings = []
     for row, pass_prompt, locations, blocks in plans:
         depth = "max" if row["name"] == "deep" else first_tier
@@ -1213,6 +1364,8 @@ def execute_review(args, verification_resources):
             last_error = error
             continue
         completed.append((row["name"], blocks))
+        if row is plans[0][0]:
+            first_findings = answer["findings"]
         for path, lines in locations.items():
             if lines:
                 # Every pass uses the same whole-file anchors, including Git's no-newline markers.
@@ -1269,6 +1422,12 @@ def execute_review(args, verification_resources):
             findings = [dict(finding, verification_status="unverified") for finding in findings]
     if completed and not all_findings_dropped:
         report["severity_counts"] = severity.counts(findings)
+    if proposed_prompt is not None:
+        # Advisory only: after every decisive pass, with its own reservation, and writing only its own field.
+        name, _, locations, _ = unguided
+        run_proposed(report["proposed_guidance"], proposed_prompt, locations, args, change.identity,
+                     cap=cap, timeout=TIMEOUTS["max" if name == "deep" else first_tier],
+                     left=budget - report["estimated_input_tokens"], first=first_findings, decisive=findings)
     findings.sort(key=severity.rank)
     cap = caps[tier]
     if len(findings) > cap:

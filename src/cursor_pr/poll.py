@@ -302,6 +302,8 @@ def review_options(project, state, tier, private_budget=None):
         argv.extend(["--model", os.environ["REVIEW_MODEL"]])
     if not visual and os.getenv("REVIEW_PRE_EXISTING_ADVISORIES") == "1":
         argv.append("--pre-existing-advisories")
+    if not visual and os.getenv("REVIEW_PROPOSED_GUIDANCE_PASS") == "1":
+        argv.append("--proposed-guidance-pass")
     if visual:
         argv.append("--visual")
     else:
