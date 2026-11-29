@@ -85,13 +85,23 @@ def withheld(args, change, root):
         target, default = change.base_ref, forge_default_branch(getattr(args, "forge_project", None))
     elif getattr(args, "ci", False):
         target, default = ci_branches()
+        tip = ci_target_tip()
+        if target and default and target == default and change.base != tip:
+            # GitLab compares against the merge base, which a merge's second parent can supply: it
+            # must be on the target tip's first-parent history like a local base.
+            if not tip:
+                return UNKNOWN
+            listed = on_history(root, change.base, tip)
+            if listed is not True:
+                return UNKNOWN if listed is None else NOT_DEFAULT
     else:
         # Locally the rules come from the base commit itself, so it must be on the first-parent history
         # origin/HEAD names: that commit or one before it, as after a fetch that moved origin ahead.
         default = local_default_commit(root)
         if not default or not change.base:
             return UNKNOWN
-        return None if on_history(root, change.base, default) else NOT_DEFAULT
+        listed = on_history(root, change.base, default)
+        return None if listed else UNKNOWN if listed is None else NOT_DEFAULT
     if not default or not target:
         return UNKNOWN
     return None if target == default else NOT_DEFAULT
@@ -101,15 +111,31 @@ FIRST_PARENT_LIMIT = 20_000
 
 
 def on_history(root, commit, tip):
-    """Whether commit is tip or on its first-parent history, within FIRST_PARENT_LIMIT commits.
+    """Whether commit is tip or on its first-parent history; None when that cannot be told.
 
     A commit reached only through a merge's second parent was on another branch, not the default
-    branch, even when the merge brought it in. Any failure answers no.
+    branch, even when the merge brought it in. A failed listing, or a commit older than the
+    FIRST_PARENT_LIMIT commits listed, is unknown.
     """
     try:
         listed = subprocess.run(["git", "--no-replace-objects", "-C", str(root), "rev-list", "--first-parent",
-                                 f"--max-count={FIRST_PARENT_LIMIT}", tip], env=child_env(),
+                                 f"--max-count={FIRST_PARENT_LIMIT + 1}", tip], env=child_env(),
                                 stdin=subprocess.DEVNULL, capture_output=True, timeout=READ_SECONDS)
     except (OSError, subprocess.SubprocessError):
-        return False
-    return listed.returncode == 0 and commit in listed.stdout.decode("ascii", "replace").split()
+        return None
+    if listed.returncode != 0:
+        return None
+    commits = listed.stdout.decode("ascii", "replace").split()
+    if commit in commits[:FIRST_PARENT_LIMIT]:
+        return True
+    return None if len(commits) > FIRST_PARENT_LIMIT else False
+
+
+def ci_target_tip():
+    """The target branch's tip commit the CI system reports, or None."""
+    if os.getenv("GITHUB_ACTIONS") == "true" and os.getenv("GITHUB_EVENT_NAME") == "pull_request":
+        try:
+            return json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["pull_request"]["base"]["sha"]
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+    return os.getenv("CI_MERGE_REQUEST_TARGET_BRANCH_SHA") or None
