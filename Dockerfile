@@ -1,15 +1,42 @@
 ARG GIT_VERSION=2.56.1
 FROM golang:1.27.4-bookworm AS forge
-ARG ASSAY_FORGE_COMMIT=273d62d941b34d8249a1e1889d838a3fc8e5010f
+ENV GOTOOLCHAIN=local
+ARG ASSAY_FORGE_COMMIT=3d25f1e0856cbfa4a294235d5488fb1fbfb938cf
 RUN git init -q /assay \
     && git -C /assay fetch --depth=1 https://github.com/medici-finance/assay.git "$ASSAY_FORGE_COMMIT" \
     && test "$(git -C /assay rev-parse FETCH_HEAD)" = "$ASSAY_FORGE_COMMIT" \
     && git -C /assay checkout --quiet --detach FETCH_HEAD
 COPY forge-helper /src/forge-helper
-RUN /src/forge-helper/build.sh /assay /out/pr-agent-forge
+RUN GOWORK=off go -C /assay/tools/desk get golang.org/x/crypto@v0.59.0 golang.org/x/net@v0.62.0 \
+    && /src/forge-helper/build.sh /assay /out/pr-agent-forge
+# Rebuild qualgen v1.0.96 with patched Go dependencies and its versioned JSON interface.
+RUN qualgen_commit=3d25f1e0856cbfa4a294235d5488fb1fbfb938cf \
+    && git -C /assay fetch --depth=1 https://github.com/medici-finance/assay.git "$qualgen_commit" \
+    && test "$(git -C /assay rev-parse FETCH_HEAD)" = "$qualgen_commit" \
+    && git -C /assay worktree add --detach /assay-qualgen "$qualgen_commit" \
+    && GOWORK=off go -C /assay-qualgen/qualgen get golang.org/x/crypto@v0.59.0 golang.org/x/net@v0.62.0 \
+    && GOWORK=off CGO_ENABLED=0 go -C /assay-qualgen/qualgen build -trimpath \
+       -ldflags="-X main.qualgenVersion=v1.0.96" -o /out/qualgen .
+
+# The published binaries still embed affected Go versions or modules.
+FROM golang:1.27.4-bookworm AS scanners
+ENV GOTOOLCHAIN=local CGO_ENABLED=0
+WORKDIR /src/scanners
+RUN go mod init assay-pr-agent/scanners \
+    && go get github.com/google/osv-scanner/v2/cmd/osv-scanner@v2.7.1 \
+              golang.org/x/crypto@v0.59.0 go.opentelemetry.io/otel/trace@v1.47.0 \
+    && go build -trimpath -o /out/osv-scanner github.com/google/osv-scanner/v2/cmd/osv-scanner
+# Keep actionlint's YAML API version independent of the OSV scanner's module graph.
+ARG ACTIONLINT_COMMIT=914e7df21a07ef503a81201c76d2b11c789d3fca
+RUN git init -q /actionlint \
+    && git -C /actionlint fetch --depth=1 https://github.com/rhysd/actionlint.git "$ACTIONLINT_COMMIT" \
+    && test "$(git -C /actionlint rev-parse FETCH_HEAD)" = "$ACTIONLINT_COMMIT" \
+    && git -C /actionlint checkout --quiet --detach FETCH_HEAD \
+    && go -C /actionlint get golang.org/x/crypto@v0.59.0 golang.org/x/net@v0.62.0 \
+    && go -C /actionlint build -trimpath -o /out/actionlint ./cmd/actionlint
+
 FROM ghcr.io/astral-sh/uv:0.9.26 AS uv
-FROM rhysd/actionlint:1.7.7 AS actionlint
-FROM registry.k8s.io/git-sync/git-sync:v4.8.0 AS sync
+FROM registry.k8s.io/git-sync/git-sync:v4.8.1@sha256:6eabb33faf08810811756f364a8e2ec9a3a2622363352e469f7bef78cc2294f5 AS sync
 FROM node:22-bookworm-slim AS models
 RUN npm install --prefix /opt/model-clis @openai/codex@0.171.0 @anthropic-ai/claude-code@2.1.331
 # Build the pinned upstream release with Debian Git's GnuTLS-backed HTTP transport.
@@ -42,25 +69,26 @@ RUN test "$TARGETARCH" = amd64 || (echo 'Assay release requires --platform linux
 # hadolint ignore=DL3008
 RUN apt-get update && apt-get install -y --no-install-recommends \
       bash ca-certificates curl gettext-base gzip haproxy libcurl3t64-gnutls libexpat1 libpcre2-8-0 \
-      libssl3t64 openssl perl shellcheck tar zlib1g \
+      libssl3t64 libzstd1 login.defs openssl passwd perl shellcheck tar zlib1g \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=git-build /git-root/usr/local/ /usr/local/
 RUN test "$(git --version)" = "git version ${GIT_VERSION}"
-RUN curl --fail --silent --show-error --location --retry 3 \
-      https://github.com/medici-finance/assay/releases/download/v1.0.94/qualgen-linux-amd64 -o /usr/local/bin/qualgen \
-    && echo 'cc3cf51fb2ee2f03e9e704385b59ae4ea57757e6bd9b66e613fec2abd62ce01e  /usr/local/bin/qualgen' | sha256sum -c - \
-    && chmod 0755 /usr/local/bin/qualgen && qualgen --version
 RUN curl -fsSL --retry 3 https://github.com/hadolint/hadolint/releases/download/v2.15.1/hadolint-linux-x86_64 -o /usr/local/bin/hadolint \
     && echo 'c7187db94eeeeca956519a6af171adc31453941a1e777961f6e680f697c8c507  /usr/local/bin/hadolint' | sha256sum -c - \
     && curl -fsSL --retry 3 https://github.com/zizmorcore/zizmor/releases/download/v1.33.1/zizmor-x86_64-unknown-linux-gnu.tar.gz -o /tmp/zizmor.tgz \
     && echo '3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43  /tmp/zizmor.tgz' | sha256sum -c - \
     && tar -xOzf /tmp/zizmor.tgz zizmor > /usr/local/bin/zizmor && rm /tmp/zizmor.tgz \
-    && curl -fsSL --retry 3 https://github.com/google/osv-scanner/releases/download/v2.7.1/osv-scanner_linux_amd64 -o /usr/local/bin/osv-scanner \
-    && echo 'fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8  /usr/local/bin/osv-scanner' | sha256sum -c - \
-    && chmod 0755 /usr/local/bin/hadolint /usr/local/bin/zizmor /usr/local/bin/osv-scanner \
-    && hadolint --version && zizmor --version && osv-scanner --version
+    && chmod 0755 /usr/local/bin/hadolint /usr/local/bin/zizmor \
+    && hadolint --version && zizmor --version
 COPY --from=forge /out/pr-agent-forge /usr/local/bin/pr-agent-forge
-COPY --from=actionlint /usr/local/bin/actionlint /usr/local/bin/actionlint
+COPY --from=forge /out/qualgen /usr/local/bin/qualgen
+COPY --from=scanners /out/actionlint /out/osv-scanner /usr/local/bin/
+RUN actionlint --version && osv-scanner --version \
+    && test "$(qualgen --version)" = "v1.0.96" \
+    && qualgen check --help > /tmp/qualgen-check-help \
+    && grep -q -- '--json' /tmp/qualgen-check-help \
+    && grep -q -- '--literal-paths' /tmp/qualgen-check-help \
+    && rm /tmp/qualgen-check-help
 COPY --from=sync /git-sync /usr/local/bin/git-sync
 COPY --from=models /usr/local/bin/node /usr/local/bin/node
 COPY --from=models /opt/model-clis /opt/model-clis
@@ -68,7 +96,11 @@ COPY --from=uv /uv /usr/local/bin/uv
 WORKDIR /opt/reviewer
 COPY pyproject.toml uv.lock LICENSE ./
 COPY src ./src
-RUN uv sync --frozen --no-dev --no-editable && useradd --create-home --uid 10001 reviewer && install -d -m 700 -o reviewer -g reviewer /state /repos /model-auth
+# The runner uses uv to install its locked dependencies and has no need for the base image's pip.
+RUN python -m pip uninstall --yes pip \
+    && uv sync --frozen --no-dev --no-editable \
+    && useradd --create-home --uid 10001 reviewer \
+    && install -d -m 700 -o reviewer -g reviewer /state /repos /model-auth /var/lib/assay-ledger /var/lib/assay-journal
 # The root filesystem is read-only at runtime, so XDG caches default to the
 # /tmp mount rather than $HOME/.cache. The poller passes --cache-dir /state/cache
 # for its own reviews; this covers a hand-run `cursor-review` in the container.
