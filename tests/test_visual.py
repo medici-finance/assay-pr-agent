@@ -408,7 +408,7 @@ class VisualTests(unittest.TestCase):
                                    "title": "Integer division", "why": "Rounding moved."}]}
             return json.dumps({"visual": dict(value, **changes)})
         clean = visual.parse_answer(envelope(answer()), anchors)
-        self.assertEqual(clean, {"cursor_usage": None, "visual": {
+        self.assertEqual(clean, {"model_usage": None, "visual": {
             "summary": "Gives the fee a floor.", "changes": [{"title": "Floor the fee", "paths": ["app.py"]}],
             "hotspots": [{"path": "app.py", "line": 2, "end_line": 3, "severity": "careful",
                           "title": "Integer division", "why": "Rounding moved."}]}})
@@ -428,7 +428,7 @@ class VisualTests(unittest.TestCase):
         usage = {"inputTokens": 4}
         wrapped = json.dumps(dict(type="result", subtype="success", is_error=False, usage=usage,
                                   result="> Auto routed to Example Model\n\n```json\n" + answer() + "\n```"))
-        self.assertEqual(visual.parse_answer(wrapped, anchors), dict(clean, cursor_usage=usage))
+        self.assertEqual(visual.parse_answer(wrapped, anchors), dict(clean, model_usage=usage))
         look = dict(file="app.py", line=2, end_line=3, severity="look", title="Title", why="Why.")
         for name, changes in (
                 ("unknown file in a change", {"changes": [{"title": "Floor", "files": ["elsewhere.py"]}]}),

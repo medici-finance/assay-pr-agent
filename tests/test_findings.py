@@ -26,7 +26,7 @@ class ParseAnswerTests(unittest.TestCase):
         parsed = engine.parse_answer(envelope([issue(), issue("a.py", 9)]), ANCHORS)
         self.assertEqual([f["path"] for f in parsed["findings"]], ["a.py"])
         self.assertEqual(parsed["dropped"], [{"path": "a.py", "line": 9, "reason": "cited line outside the reviewed patch"}])
-        self.assertIsNone(parsed["cursor_usage"])
+        self.assertIsNone(parsed["model_usage"])
 
     def test_every_reason_and_the_finding_limit(self):
         issues = [issue(), "text", {"relevant_file": "a.py", "start_line": True, "end_line": 2}, issue("a.py", 4, 2),
@@ -436,7 +436,7 @@ class DroppedSummaryTests(unittest.TestCase):
 
     def test_a_review_whose_findings_were_all_dropped_is_not_reported_as_clean(self):
         parsed = {"findings": [], "dropped": [{"path": "a.py", "line": 9, "reason": "cited line outside the reviewed patch"}],
-                  "cursor_usage": None}
+                  "model_usage": None}
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         posts = []
@@ -999,8 +999,8 @@ class QuotedEvidenceTests(unittest.TestCase):
 
     def test_the_prompt_asks_for_the_quote_and_the_summary_counts_the_unchecked(self):
         prompt = engine.pack([source.File("a.py", "@@ -0,0 +1 @@\n+x = 1\n", "added")], [])[0]
-        self.assertIn("Give every finding a `relevant_code` field with the cited head lines as plain source. "
-                      "Omit line numbers and diff markers.", prompt)
+        self.assertIn("Give each finding a `relevant_code` field with the cited head lines as displayed, "
+                      "unless the quote is too large to include. Omit line numbers and diff markers.", prompt)
         posts = []
         report = {"provider": "cursor", "state": "reviewed", "checks": [], "omitted": [], "findings": [
             {"path": "a.py", "line": 1, "title": "t", "message": "m", "evidence": "unverified"},

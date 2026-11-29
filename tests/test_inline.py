@@ -147,7 +147,7 @@ class InlineTests(unittest.TestCase):
         args.forge_project = self.project
         with patch.object(cli, "forge_change", return_value=change), \
              patch.object(cli, "post_comment", side_effect=desk_error or (lambda *call, **kw: self.events.append("summary"))) as desk, \
-             patch.object(engine, "invoke", return_value={"findings": findings, "cursor_usage": None}), \
+             patch.object(engine, "invoke", return_value={"findings": findings, "model_usage": None}), \
              (patch.object(cli, "review", side_effect=model) if model else contextlib.nullcontext()):
             report, code = cli.run_request(args)
         self.summary_body = desk.call_args.args[3] if desk.called else ""
@@ -487,7 +487,7 @@ class InlineTests(unittest.TestCase):
         self.error = None
         for options in (("--post",), ("--post", "--inline-comments")):
             with self.assertNoLogs(LOG, level="WARNING"):
-                report, code, posts = self.exercise("github", *options, model=engine.CursorFailure("Cursor CLI is not installed", 0))
+                report, code, posts = self.exercise("github", *options, model=engine.ModelFailure("Cursor CLI is not installed", 0))
             self.assertEqual((code, report["inline_publication"], report["publication"], posts),
                              (2, "skipped", "posted-or-already-present", 1))
 
