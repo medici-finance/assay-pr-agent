@@ -844,7 +844,10 @@ class VisualRequestTests(unittest.TestCase):
             for comment in (81, 82, 83):
                 ack.finished(self.gh, 3, comment, "failed")
         self.assertEqual([re.findall(r"`(/[\w-]+)`", text) for text in posted],
-                         [["/review"] * 2, ["/visual-review"] * 2, ["/review-max"] * 2])
+                         [["/review-regular"], ["/visual-review"], ["/review-max"]])
+        # A plain /review is frozen at the project's depth: the retry names that depth, and the request
+        # itself is linked rather than called by a command its requester never posted.
+        self.assertTrue(all(text.startswith("The request ") for text in posted), posted)
 
     def test_a_visual_report_is_not_posted_as_the_review_check(self):
         report = {"provider": "cursor", "state": "reviewed", "head": "a" * 40, "omitted": [], "checks": [], "findings": [],

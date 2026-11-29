@@ -179,7 +179,9 @@ class HelpRequestTests(unittest.TestCase):
                 patch.object(acknowledge, "remove"), \
                 patch.object(acknowledge, "post_comment", side_effect=lambda *args: posted.append(args[3])):
             ack.finished(self.gh, 3, 82, "failed")
-        self.assertEqual([re.findall(r"`(/[\w-]+)`", text) for text in posted], [["/help"] * 2])
+        # The request is linked, not renamed; only the retry instruction names a command.
+        self.assertEqual([re.findall(r"`(/[\w-]+)`", text) for text in posted], [["/help"]])
+        self.assertTrue(posted[0].startswith("The request " + self.gh.change_url(3) + "#issuecomment-82 "), posted[0])
 
     def test_a_later_max_review_does_not_read_the_command_or_the_help_comment_as_conversation(self):
         lines = discovery.help_text().splitlines()
