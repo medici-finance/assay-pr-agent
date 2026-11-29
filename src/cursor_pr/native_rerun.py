@@ -39,7 +39,11 @@ def request(payload, projects, app, installation):
         raise ValueError("GitHub check rerun does not match this installation")
     try:
         repository = payload["repository"]["full_name"]
-        project = projects["github/github.com/" + repository]
+        matches = [project for project in projects.values()
+                   if project.provider == "github" and project.url.casefold() == "https://github.com/" + repository.casefold()]
+        if len(matches) != 1:
+            raise ValueError("GitHub check rerun does not identify a configured repository")
+        project = matches[0]
         run = payload["check_run"]
         sender = payload["sender"]
         actor, login = sender["id"], sender.get("login")
@@ -49,7 +53,7 @@ def request(payload, projects, app, installation):
         configured_app, configured_installation = run["app"]["id"], payload["installation"]["id"]
     except (KeyError, TypeError):
         raise ValueError("GitHub check rerun does not identify a configured review") from None
-    if (project.provider != "github" or project.slug != repository
+    if (project.provider != "github" or project.slug.casefold() != repository.casefold()
             or not positive(configured_app) or configured_app != app
             or not positive(configured_installation) or configured_installation != installation
             or run.get("name") != CHECK_NAME or not positive(check) or not valid_sha(head)
@@ -57,7 +61,7 @@ def request(payload, projects, app, installation):
             or sender.get("type") != "User" or not isinstance(login, str) or login.casefold() in ("", "ghost")):
         raise ValueError("GitHub check rerun is outside the configured requester or check scope")
     prefix = project.url + "/pull/"
-    number = details.removeprefix(prefix) if isinstance(details, str) and details.startswith(prefix) else ""
+    number = details[len(prefix):] if isinstance(details, str) and details.casefold().startswith(prefix.casefold()) else ""
     if not re.fullmatch(r"[1-9][0-9]{0,18}", number) or not positive(int(number)):
         raise ValueError("GitHub check rerun lacks an exact configured pull request address")
     return project.key, int(number), check, actor, head, app, installation
@@ -87,8 +91,14 @@ def still_authorized(database, project, job):
     with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         row = db.execute("SELECT actor,app,installation FROM native_reruns WHERE project=? AND number=? AND comment=?",
                          job).fetchone()
-    return (row is not None and row[0] in project.requesters and str(row[1]) == os.getenv(APP_ID)
-            and str(row[2]) == os.getenv(INSTALL_ID))
+    try:
+        return row is not None and row[0] in project.requesters and row[1:] == configured_scope()
+    except (KeyError, ValueError):
+        return False
+
+
+def configured_scope():
+    return int(os.environ[APP_ID]), int(os.environ[INSTALL_ID])
 
 
 def main(argv=None):
@@ -106,7 +116,7 @@ def main(argv=None):
         payload = authenticate(sys.stdin.buffer.read(MAX_DELIVERY_BYTES + 1), args.signature, secret)
         apply_saved_setup(args.state_dir, sync_only=True)
         projects = load_config(args.state_dir)
-        item = request(payload, projects, int(os.environ[APP_ID]), int(os.environ[INSTALL_ID]))
+        item = request(payload, projects, *configured_scope())
         print("queued" if enqueue(args.state_dir, item) else "already queued")
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, sqlite3.Error):
         parser.exit(2, "GitHub rerun could not be authenticated, associated with a review, or queued.\n")

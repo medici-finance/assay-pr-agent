@@ -66,9 +66,10 @@ class NativeRerunTests(unittest.TestCase):
         project = replace(self.project, requesters=frozenset({27}))
         runner, ack = Mock(), Mock()
         since = {project.key: datetime(2026, 1, 1, tzinfo=timezone.utc)}
-        with patch("cursor_pr.poll.poll_project"):
+        with patch("cursor_pr.poll.poll_project"), patch("cursor_pr.poll.run_review") as review:
             cycle({project.key: project}, self.state, self.jobs, since, runner, ack)
         runner.assert_not_called()
+        review.assert_not_called()
         ack.starting.assert_not_called()
         ack.finished.assert_not_called()
 
@@ -79,13 +80,21 @@ class NativeRerunTests(unittest.TestCase):
         since = {self.project.key: datetime(2026, 1, 1, tzinfo=timezone.utc)}
         outcome = json.dumps(dict(state="reviewed", publication="posted-or-already-present")).encode()
 
-        with patch.dict(os.environ, {native_rerun.APP_ID: "16", native_rerun.INSTALL_ID: "17"}), \
+        runner = Mock()
+        with patch.dict(os.environ, {native_rerun.APP_ID: "016", native_rerun.INSTALL_ID: " 17 "}), \
              patch("cursor_pr.poll.poll_project"), patch("cursor_pr.poll.supervised", return_value=outcome) as child:
             self.assertTrue(native_rerun.still_authorized(self.jobs.path, self.project, self.job))
-            cycle(self.projects, self.state, self.jobs, since, ack=ack)
+            cycle(self.projects, self.state, self.jobs, since, runner=runner, ack=ack)
+        runner.assert_not_called()
         child.assert_called_once()
         argv = child.call_args.args[0]
         self.assertIn("--forge-status", argv)
         self.assertIn("-82", argv)
         ack.starting.assert_not_called()
         ack.finished.assert_not_called()
+
+    def test_repo_identity_and_configured_check_url_allow_forge_equivalent_case(self):
+        payload = self.payload()
+        payload["repository"]["full_name"] = "Acme/Repo"
+        payload["check_run"]["details_url"] = "https://github.com/Acme/Repo/pull/3"
+        self.assertEqual(self.request(payload)[:2], (self.project.key, 3))

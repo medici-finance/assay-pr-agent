@@ -586,7 +586,7 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
                 if comment > 0 or native_rerun.still_authorized(jobs.path, project, job):
                     tier = jobs.tier(job)
                     extra = () if tier == "regular" else (tier,)
-                    status = (runner(project, number, state, *extra) if runner
+                    status = (runner(project, number, state, *extra) if runner is not None and comment > 0
                               else run_review(project, number, state, tier, comment))
             except Exception:
                 log.exception("Review failed for %s #%d request %d", key, number, comment)
