@@ -15,6 +15,7 @@ from .providers import ATTRIBUTION
 from .source import ReviewError, reviewer_token, run_forge
 
 log = logging.getLogger(__name__)
+ROLE_LOOKUPS_PER_PROJECT = 16
 # A request is a comment holding exactly one of these commands. The value is the review tier, or
 # "visual" for the comment that explains the change instead of looking for defects in it.
 # "help" is the comment that lists these commands, which no model takes part in.
@@ -264,6 +265,7 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
             handoff_failed = True
     due = [number for number in numbers if number not in waiting]
     read = 0
+    role_checks = {}
     for numbers in batched(due, 16):
         try:
             threads, complete = comment_threads(project, numbers)
@@ -305,7 +307,13 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
                         continue
                 author = note["authorId"] if project.requester_policy == requester_access.FORGE_WRITE else None
                 if author is not None:
-                    allowed = requester_access.allowed(project, number, author)
+                    identity = number, author
+                    if identity not in role_checks:
+                        if len(role_checks) >= ROLE_LOOKUPS_PER_PROJECT:
+                            active.add(number)
+                            continue
+                        role_checks[identity] = requester_access.allowed(project, number, author)
+                    allowed = role_checks[identity]
                     if allowed is None:
                         active.add(number)  # Recheck a transient lookup without treating it as consent.
                         continue

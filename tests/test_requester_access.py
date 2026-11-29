@@ -129,3 +129,23 @@ class RequesterAccessTests(unittest.TestCase):
             with self.assertRaisesRegex(cli.ReviewError, "before inference"):
                 cli.confirm_queued_writer(args)
         check.assert_called_once_with(project, 3, 42)
+
+    def test_poll_bounds_role_lookups_and_leaves_other_comments_for_later(self):
+        project = self.github
+        since = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        notes = [dict(authorId=author, databaseId=comment, authorType="User", body="/review",
+                      createdAt="2026-07-01T00:00:00+00:00", updatedAt="2026-07-01T00:00:00+00:00",
+                      url=project.change_url(3) + f"#issuecomment-{comment}")
+                 for author, comment in [(41, 80), (41, 81), (42, 82)]]
+        jobs = Jobs(self.state)
+        with patch.object(discovery, "open_changes", return_value=([3], True)), \
+             patch.object(discovery, "comment_threads", return_value=({3: notes}, True)), \
+             patch.object(discovery, "ROLE_LOOKUPS_PER_PROJECT", 1), \
+             patch.object(requester_access, "allowed", return_value=False) as access:
+            discovery.poll_project(project, jobs, since)
+            self.assertEqual(access.call_count, 1)
+            self.assertTrue(jobs.recorded(project.key, 3, 80))
+            self.assertTrue(jobs.recorded(project.key, 3, 81))
+            self.assertFalse(jobs.recorded(project.key, 3, 82))
+            discovery.poll_project(project, jobs, since)
+        self.assertTrue(jobs.recorded(project.key, 3, 82))
