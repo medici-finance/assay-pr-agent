@@ -204,6 +204,16 @@ class ManualInstallTests(TestCase):
         self.fail_install(cluster, self.rendered_objects(), "could not read the kubernetes Service.*forbidden")
         self.assertEqual(cluster["checks"], [])
 
+    def test_a_zero_replica_shepherd_rollout_is_probed(self):
+        objects = [doc for doc in self.rendered_objects()
+                   if (doc["kind"], doc["metadata"]["name"]) != ("Deployment", "pr-agent-shepherd")]
+        shepherd = next(doc for doc in self.rendered_objects()
+                        if (doc["kind"], doc["metadata"]["name"]) == ("Deployment", "pr-agent-shepherd"))
+        shepherd.update(apiVersion="argoproj.io/v1alpha1", kind="Rollout")
+        shepherd["spec"]["strategy"] = {"blueGreen": {"previewReplicaCount": 1}}
+        cluster = self.cluster(reach={"pr-agent-shepherd": True})
+        self.fail_install(cluster, objects + [shepherd], "pr-agent-shepherd: .*reachable")
+
     def test_a_new_rollout_is_not_created_before_the_probe(self):
         rollout = {"apiVersion": "argoproj.io/v1alpha1", "kind": "Rollout",
                    "metadata": {"name": "canary", "namespace": "pr-agent-isolated"},

@@ -447,7 +447,9 @@ def reconcile(stream, timeout=PROBE_TIMEOUT):
     # that Deployment counts as scaled: it is probed and never applied before the probe.
     scaled |= {(doc.get("spec") or {}).get("workloadRef", {}).get("name") for doc in workloads
                if (group(doc), doc["kind"]) == ("argoproj.io", "Rollout")}
-    enabled = shepherd and (shepherd["spec"].get("replicas", 1) != 0 or SHEPHERD in scaled)
+    # A Rollout can start preview or canary pods at replicas 0, so it always counts as enabled.
+    enabled = shepherd and (shepherd["spec"].get("replicas", 1) != 0 or SHEPHERD in scaled
+                            or shepherd["kind"] == "Rollout")
     runtimes = [reviewer] + ([shepherd] if enabled else [])
     for namespace in namespaces:
         apply(namespace)
