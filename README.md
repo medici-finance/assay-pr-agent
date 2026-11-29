@@ -158,6 +158,32 @@ Post `/shepherd` to adopt an existing open change, or `/shepherd stop` to cancel
 
 The worker can request one independent regular review per adoption and commit. The poller binds the review to the requested SHA before inference and returns its result privately. Each review reserves the full effective regular review input-token budget before it starts, including cached and interrupted attempts. Repair prompts and reviews share one cumulative `SHEPHERD_MAX_INPUT_TOKENS` allowance per adoption (default five times the effective regular review budget). Set the same allowance on both services. Polling and waiting use zero model tokens. Partial coverage, interrupted reviews and exhausted budgets remain explicit in the receipt. The queue holds pointers, counters and review evidence and contains no forge credentials.
 
+### Run the shepherd worker
+
+Run one instance per project using the same image as the reviewer. Give the two processes a dedicated private volume at `SHEPHERD_STATE_DIR`. The worker needs its own project configuration, model credential or login volume, and a short-lived worker token with read access to the change, discussions and CI, plus permission to post PR/MR notes and fast-forward the permitted source branches. Keep the reviewer’s configuration and credentials on the reviewer. Restrict the worker identity to the intended repository without branch-protection bypass. Rotate its token by restarting the worker with a fresh secret.
+
+For example, run the following **inside the worker container** after mounting its secret files and the shared handoff directory. The project key is the forge name followed by the project URL without `https://`. Use matching requester IDs, visibility, input-token limit and cumulative limit in both services.
+
+```sh
+export SHEPHERD_PROJECT=github/github.com/example/service
+export SHEPHERD_BRANCH_PREFIX=work/
+export SHEPHERD_TOKEN_FILE=/run/secrets/shepherd-token
+export SHEPHERD_STATE_DIR=/shepherd
+export SHEPHERD_REQUIRED_CHECKS='["15368/unit-tests"]'
+export REVIEW_PROJECTS='[{"provider":"github","url":"https://github.com/example/service","requester_ids":[12345],"managed":true,"visibility":"private"}]'
+export REVIEW_MAX_INPUT_TOKENS=6000
+export SHEPHERD_MAX_INPUT_TOKENS=30000
+export SHEPHERD_MAX_ATTEMPTS=2
+export SHEPHERD_REPAIR_PATHS='["src/service.py"]'
+python -m cursor_pr.shepherd_worker
+```
+
+List the exact ordinary source files a worker may edit in `SHEPHERD_REPAIR_PATHS`. An empty list disables model-generated edits. Supply the actual GitHub App ID and check name for each required check run. The worker also inspects the combined status and unresolved review threads. On GitLab it reads the MR head pipeline and its unresolved discussions. Configure a custom CA or CRL by mounting the same trust files used by the reviewer (`gitlab-ca.pem` and/or `gitlab-crl.pem`) in `SHEPHERD_TLS_DIR`. For both forges, configure `REVIEW_PROVIDER`, its existing login or API key, and optionally `REVIEW_MODEL` in the worker environment. The default image entrypoint starts the reviewer; set the worker container entrypoint to `/opt/reviewer/.venv/bin/python` and its arguments to `-m cursor_pr.shepherd_worker`. Add `--once` for a single poll.
+
+The worker adopts same-repository source branches under the configured prefix. It waits for configured CI evidence, requests an independent regular review from the poller, merges a clean base update at most once, and proposes one bounded source edit per attempt. Each successful push starts another independent review. A human push, ambiguous conflict, persistent finding, unresolved human decision, incomplete review or exhausted budget ends the run with a handoff. The worker reports its own commits and the corresponding revert commands. The forge continues to own approvals and merges. Protect the worker's temporary filesystem with a size limit as in the reviewer deployment; Git fetches up to 256 commits of history for each branch.
+
+Progress and terminal reasons survive in JSON files beside the private queue. A forge notice contains the reviewed SHA or repair commit and reserved input-token count. When the forge is unreachable, inspect the journal for the local receipt. A stop takes effect once the poller records it; a push already accepted by the forge remains in branch history. To disable the feature, stop the worker first, then remove the poller's handoff-directory setting and rotate or revoke the worker credential. Preserve the private volume to retain accounting history.
+
 ### Diagnose dropped findings
 
 When a review reports `findings-dropped`, post a comment containing just `/review-dropped` to run a fresh review of the current head. The summary of a review requested by comment names this command. One posted from a pipeline or the command line does not, because no poller may be reading that change's comments. Use `/review-dropped mid` or `/review-dropped max` to rerun the corresponding tier with its usual token budget. The reviewer skips the shared cache, applies the same validation, and adds details for up to five distinct rejections, counting the rest. Rejections that would show the same detail are shown once. It explains at most 50 rejections; past that, a repeat can be counted as one more omitted detail. Findings dropped only because the reply exceeded the finding limit passed the checks, so they appear in the counts but get no detail row. A diagnostic lists the recorded file and cited lines where available, plus the first unmatched row in a quoted snippet or a hint when removing copied diff markers makes the rows match. Rejected replies from earlier runs are discarded. The comment describes the new reply and can therefore report different findings or none at all.
