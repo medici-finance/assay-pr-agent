@@ -93,6 +93,8 @@ def tree_entries(repo, revision, paths, deadline, env):
                 return None
             path = raw.decode("utf-8", "replace")
             if path in wanted:
+                if path in entries:
+                    return None
                 entries[path] = tuple(fields)
     return entries
 

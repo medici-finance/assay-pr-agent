@@ -152,6 +152,15 @@ class RepairTest(unittest.TestCase):
         self.assertEqual(list(sources), ["other.py"])
         self.assertEqual(list(patches), ["other.py"])
 
+    def test_a_tree_with_duplicate_entries_fails_closed(self):
+        first = bytes.fromhex(self.git("hash-object", "-w", "--stdin", data=b"A = 1\n").decode().strip())
+        second = bytes.fromhex(self.git("hash-object", "-w", "--stdin", data=b"A = 2\n").decode().strip())
+        raw = b"100644 value.py\0" + first + b"100644 value.py\0" + second
+        tree = self.git("hash-object", "-t", "tree", "-w", "--literally", "--stdin", data=raw).decode().strip()
+        head = self.git("commit-tree", tree, "-p", self.head, "-m", "duplicate").decode().strip()
+        self.git("update-ref", "HEAD", head)
+        self.assertIsNone(repair.capture(self.repo, self.base, head, ["value.py", "other.py"]))
+
     def test_environment_pathspec_settings_do_not_change_the_capture(self):
         # The other settings already make ls-tree refuse its pathspec, which fails closed.
         for name in ("GIT_LITERAL_PATHSPECS", "GIT_NOGLOB_PATHSPECS"):
