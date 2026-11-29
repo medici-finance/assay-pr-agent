@@ -67,6 +67,39 @@ class PythonSyntaxEvidenceTests(unittest.TestCase):
                 self.assertEqual(finding["provenance"]["source"], "scanner")
                 self.assertFalse(corroborated(finding, broken, valid))
 
+    def test_nested_pin_governs_each_file(self):
+        nested = self.root / "service"
+        nested.mkdir()
+        self.source = nested / "service.py"
+        nested_pin = nested / ".python-version"
+        nested_pin.write_text("2.7\n")
+        valid = self.commit("value = True\n")
+        broken = self.commit("print 'valid in Python 2'\n")
+        finding = self.finding(valid, broken)
+        self.assertEqual(finding["path"], "service/service.py")
+        self.assertFalse(corroborated(finding, broken, valid))
+
+        nested_pin.write_text(PYTHON_GRAMMAR + ".1\n")
+        valid = self.commit("value = True\n", "2.7\n")
+        broken = self.commit("if value\n    pass\n", "2.7\n")
+        self.assertTrue(corroborated(self.finding(valid, broken), broken, valid))
+
+    def test_new_or_invalid_nested_pin_leaves_advice(self):
+        nested = self.root / "service"
+        nested.mkdir()
+        self.source = nested / "service.py"
+        valid = self.commit("value = True\n")
+        nested_pin = nested / ".python-version"
+        nested_pin.write_text(PYTHON_GRAMMAR + ".1\n")
+        broken = self.commit("if value\n    pass\n")
+        self.assertFalse(corroborated(self.finding(valid, broken), broken, valid))
+
+        nested_pin.unlink()
+        nested_pin.symlink_to("../.python-version")
+        valid = self.commit("value = True\n")
+        broken = self.commit("if value\n    pass\n")
+        self.assertFalse(corroborated(self.finding(valid, broken), broken, valid))
+
     def test_script_shebang_overrides_repository_pin_for_repair_admission(self):
         plain = "valid = True\n"
         python2 = "#!/usr/bin/env python2\n"

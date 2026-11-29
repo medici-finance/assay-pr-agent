@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 
 import httpx
 
+from cursor_pr.checks import PYTHON_GRAMMAR
 from cursor_pr.shepherd_client import RemoteQueue, Unavailable
 from cursor_pr.shepherd_handoff import Rejected, Service, authenticate
 from cursor_pr.shepherd_forge import Handoff, Snapshot
@@ -29,7 +30,7 @@ class HandoffTests(unittest.TestCase):
         self.project = "github/github.com/org/demo"
         self.other = "gitlab/gitlab.com/org/demo"
         self.job = self.project, 73, 11
-        self.head, self.next = "a" * 40, "b" * 40
+        self.head, self.next, self.base = "a" * 40, "b" * 40, "e" * 40
         self.projects = {p: Mock(requesters={17}) for p in (self.project, self.other)}
         self.settings = parse({"schema": 1, "revision": 1, "enabled": True, "max_total_tokens": 12})
         self.service = Service(self.queue, self.projects, 10, 100, 2, lambda: self.settings)
@@ -73,6 +74,12 @@ class HandoffTests(unittest.TestCase):
         self.assertTrue(self.queue.start_review(self.job, self.head, 5, 12))
         self.queue.reviewed(self.job, self.head, {"state": "reviewed", "head": self.head, "findings": list(findings)})
 
+    def repair_verdict(self):
+        self.verdict([dict(path="app.py", line=1, end_line=1, title="python-syntax", message="expected ':'",
+                           provenance=dict(head=self.head, source="local-deterministic", preimage=self.base,
+                                           tool="python-syntax", state="complete", scanner_source="local",
+                                           grammar=PYTHON_GRAMMAR))])
+
     def reserve(self, head=None, tokens=2):
         return self.worker.reserve(self.job, tokens, head=head or self.head, token_limit=99999, attempt_limit=99999)
 
@@ -110,7 +117,7 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(self.client(self.worker.holder).requester(self.job), 17)
 
     def test_concurrent_and_replayed_reservations_charge_and_authorize_only_once(self):
-        self.verdict(["diagnostic"])
+        self.repair_verdict()
         with ThreadPoolExecutor(max_workers=4) as threads:
             answers = list(threads.map(lambda _: self.reserve(), range(8)))
         self.assertEqual(answers.count(True), 1)
@@ -122,6 +129,16 @@ class HandoffTests(unittest.TestCase):
         self.assertFalse(self.reserve(self.next))  # No independent review of the candidate.
         self.assertFalse(self.worker.finish(self.job, "ready", reason="ready", head=self.head))
 
+    def test_advisory_result_never_funds_or_admits_remote_repair(self):
+        self.verdict([dict(path="app.py", line=1, end_line=1, title="python-syntax", message="expected ':'")])
+        self.assertFalse(self.reserve())
+        self.assertEqual(self.queue.usage(self.job), (0, 5))
+        self.assertFalse(self.worker.finish(self.job, "ready", reason="ready", head=self.head))
+        # A reservation made by an older sidecar cannot authorize a new push.
+        with self.queue.transaction() as ledger:
+            self.assertTrue(ledger.reserve_head(self.job, self.head, 2, token_limit=12, attempt_limit=2))
+        self.assertFalse(self.worker.admit_push(self.job, self.head, self.next, kind="repair"))
+
     def test_ready_requires_exact_clean_independent_verdict(self):
         self.assertFalse(self.worker.finish(self.job, "ready", reason="ready", head=self.head))
         self.verdict()
@@ -131,7 +148,7 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(self.queue.active(), [(self.other, 73, 11)])
 
     def test_server_ceiling_controls_final_admission_even_if_worker_has_more(self):
-        self.verdict(["fix"])
+        self.repair_verdict()
         self.assertFalse(self.reserve(tokens=8))  # Prior reviewer debit of five persists.
         self.assertFalse(self.worker.admit_push(self.job, self.head, self.next, kind="repair"))
         self.assertTrue(self.reserve(tokens=7))
@@ -158,7 +175,7 @@ class HandoffTests(unittest.TestCase):
         self.assertIsNone(self.queue.requester(job))
 
     def test_expired_and_legacy_adoptions_preserve_spend_and_require_a_new_command(self):
-        self.verdict(["fix"])
+        self.repair_verdict()
         self.assertTrue(self.reserve())
         with sqlite3.connect(self.queue.path) as db:
             db.execute("UPDATE handoff_runs SET deadline=0 WHERE project=?", (self.project,))
@@ -214,7 +231,7 @@ class HandoffTests(unittest.TestCase):
         self.worker.bind_settings(None)
         self.forge, self.repo = Mock(), Mock()
         self.forge.project.key, self.forge.project.requesters = self.project, {17}
-        self.snap = Snapshot(self.head, "e"*40, "work/demo", "main", False, (), False)
+        self.snap = Snapshot(self.head, self.base, "work/demo", "main", False, (), False)
         self.forge.snapshot.return_value = self.snap
         self.repo.fetch.return_value = self.snap.base
         self.repo.repair_commit.return_value = self.next
@@ -222,7 +239,7 @@ class HandoffTests(unittest.TestCase):
 
     def test_lost_reservation_and_admission_responses_charge_invoke_and_push_once(self):
         runtime = self.runtime()
-        self.verdict(["fix"])
+        self.repair_verdict()
         self.dropped.update(reserve=1, admit=1)
         provider = Mock()
         def repair(*args, reserve, **kwargs):
@@ -248,7 +265,7 @@ class HandoffTests(unittest.TestCase):
 
     def test_unacknowledged_reservation_hands_off_on_restart_without_inference(self):
         runtime = self.runtime()
-        self.verdict(["fix"])
+        self.repair_verdict()
         self.dropped["reserve"] = 2
         def repair(*args, reserve, **kwargs):
             reserve(2)
@@ -310,7 +327,7 @@ class HandoffTests(unittest.TestCase):
 
     def test_first_reservation_revision_rejection_clears_only_the_uncharged_marker(self):
         runtime = self.runtime()
-        self.verdict(["fix"])
+        self.repair_verdict()
         original = self.worker.reserve
         def change_revision(*args, **kwargs):
             self.settings = parse({"schema": 1, "revision": 2, "enabled": True})
@@ -328,7 +345,7 @@ class HandoffTests(unittest.TestCase):
 
     def test_busy_ledger_before_reservation_clears_the_marker_and_retries(self):
         runtime = self.runtime()
-        self.verdict(["fix"])
+        self.repair_verdict()
         def repair(*args, reserve, **kwargs):
             self.assertTrue(reserve(2))
             return Mock(status="proposed", patch=b"diff")
@@ -361,7 +378,7 @@ class HandoffTests(unittest.TestCase):
 
     def test_reservation_response_lost_before_policy_rejection_retains_uncertainty(self):
         runtime = self.runtime()
-        self.verdict(["fix"])
+        self.repair_verdict()
         self.dropped["reserve"] = 1
         def change(_):
             self.settings = parse({"schema": 1, "revision": 2, "enabled": False})
@@ -443,7 +460,7 @@ class HandoffTests(unittest.TestCase):
 
     def test_paid_patch_survives_definitive_policy_change_and_never_runs_provider_twice(self):
         runtime = self.runtime()
-        self.verdict(["fix"])
+        self.repair_verdict()
         patch_bytes = b"--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-x\n+y\n"
         original = self.worker.admit_push
         def decline(*args, **kwargs):
@@ -494,7 +511,7 @@ class HandoffTests(unittest.TestCase):
 
     def test_first_credential_failure_or_auth_rejection_does_not_consume_repair(self):
         runtime = self.runtime()
-        self.verdict(["fix"])
+        self.repair_verdict()
         original = self.worker.reserve
         def repair(*args, reserve, **kwargs):
             reserve(2)
@@ -519,7 +536,7 @@ class HandoffTests(unittest.TestCase):
 
     def test_token_disappearing_after_committed_debit_preserves_uncertainty(self):
         runtime = self.runtime()
-        self.verdict(["fix"])
+        self.repair_verdict()
         self.dropped["reserve"] = 1
         self.after_drop = lambda _: self.token_file.unlink()
         def repair(*args, reserve, **kwargs):
@@ -533,7 +550,7 @@ class HandoffTests(unittest.TestCase):
     def test_retry_classifies_all_connection_failures_and_keeps_any_dispatched_attempt_uncertain(self):
         from cursor_pr.shepherd_client import NotGranted
         runtime = self.runtime()
-        self.verdict(["fix"])
+        self.repair_verdict()
         original = self.worker.reserve
         def repair(*args, reserve, **kwargs):
             reserve(2)

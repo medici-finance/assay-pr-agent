@@ -44,10 +44,12 @@ class Worker:
         self.paths = paths
         self.settings = None
 
-    def authorized(self, job):
+    def authorized_actor(self, job):
         actor = self.queue.requester(job)
         ensure_current(self.settings)
-        return actor in self.forge.project.requesters and (self.settings is None or self.settings.permits(actor))
+        if actor in self.forge.project.requesters and (self.settings is None or self.settings.permits(actor)):
+            return actor
+        return None
 
     def save(self, job, record):
         durable_private_file(self.path(job), json.dumps(record))
@@ -59,7 +61,7 @@ class Worker:
         return self.directory / journal_name(job)
 
     def check(self, job, snapshot):
-        if not self.authorized(job):
+        if self.authorized_actor(job) is None:
             raise Handoff("Adoption has stopped or the requester lost access.")
         live = self.forge.snapshot(job[1])
         if live != snapshot:
@@ -77,7 +79,8 @@ class Worker:
             record = {"started": time.time(), "commits": []}
         snap = None
         try:
-            if not self.authorized(job):
+            actor = self.authorized_actor(job)
+            if actor is None:
                 raise Handoff("Adoption has stopped or the requester lost access.")
             if record.get("proposal") and not record.get("candidate"):
                 proposal = record["proposal"]
@@ -86,7 +89,8 @@ class Worker:
                               f"`{self.path(job).name}` under `proposal`. Check the current policy and head before using it.")
             snap = self.forge.snapshot(job[1])
             if "branch" not in record:
-                record.update(branch=snap.branch, target=snap.target, expected=snap.head)
+                record.update(branch=snap.branch, target=snap.target, expected=snap.head,
+                              adoption={"source": "authorized-human", "actor": actor, "comment": job[2]})
                 self.save(job, record)
             if (snap.branch, snap.target) != (record["branch"], record["target"]):
                 raise Handoff("The change was retargeted.")
@@ -165,7 +169,9 @@ class Worker:
                         self.check(job, snap)
                         self.finish(job, record, "ready", "Ready for maintainer review.", snap)
                         return
-                    if not any(item["path"] in self.paths and eligible(item["path"]) for item in evidence):
+                    trigger_paths = {item["path"] for item in evidence if item["path"] in self.paths
+                                     and eligible(item["path"])}
+                    if not trigger_paths:
                         raise Handoff("Corroborated findings are outside the permitted repair paths.")
                     blob = json.dumps(evidence, ensure_ascii=True)
                     # Provenance is tied to each head. Keep it out of the repeat identity so the
@@ -178,7 +184,7 @@ class Worker:
                     def reserve(tokens):
                         if isinstance(self.queue, RemoteQueue):
                             # The handoff server checks the revision inside its own admission lock.
-                            if not self.authorized(job):
+                            if self.authorized_actor(job) is None:
                                 return False
                             record["inference_head"] = snap.head
                             self.save(job, record)
@@ -203,7 +209,7 @@ class Worker:
                     self.check(job, snap)
                     result = propose(Path(directory), base=common, head=snap.head, evidence=blob,
                                      model=os.getenv("REVIEW_MODEL"), max_input_tokens=budget, allowed_paths=self.paths,
-                                     reserve=reserve)
+                                     reserve=reserve, trigger_paths=trigger_paths)
                     if result.status != "proposed":
                         reason = {"over-budget": "The attempt or token budget is exhausted.",
                                   "needs-human": "The findings require a maintainer's edit.",

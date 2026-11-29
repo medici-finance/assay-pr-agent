@@ -60,6 +60,7 @@ class WorkerTests(unittest.TestCase):
         self.reviewed(self.snap.head)
         self.worker.process(self.job)
         self.assertEqual(self.record()["state"], "ready")
+        self.assertEqual(self.record()["adoption"], {"source": "authorized-human", "actor": 27, "comment": 32})
         self.repo.push.assert_not_called()
 
     def test_partial_review_and_outstanding_human_do_not_establish_readiness(self):
@@ -81,6 +82,7 @@ class WorkerTests(unittest.TestCase):
         companion = b"--- a/src/other.py\n+++ b/src/other.py\n@@ -1 +1 @@\n-old()\n+new()\n"
         def repair(*args, reserve, **kwargs):
             self.assertEqual(kwargs["allowed_paths"], {"src/service.py", "src/other.py"})
+            self.assertEqual(kwargs["trigger_paths"], {"src/service.py"})
             self.assertTrue(reserve(340))
             return Mock(status="proposed", patch=companion)
         propose.side_effect = repair

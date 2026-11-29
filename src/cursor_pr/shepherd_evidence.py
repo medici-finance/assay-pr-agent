@@ -41,7 +41,9 @@ def diagnostic_finding(check, row, head):
                 title=row["rule"], message=row.get("message", ""), provenance=provenance)
 
 
-def corroborated(item, head, base):
+def corroborated(item, head, base=None):
+    # The ledger authenticates the source and head. The worker also supplies the
+    # merge-base it independently checked out, for base-relative diagnostics.
     if not isinstance(item, dict) or not isinstance(proof := item.get("provenance"), dict):
         return False
     if (proof.get("head") != head or not isinstance(item.get("path"), str)
@@ -52,13 +54,20 @@ def corroborated(item, head, base):
     if proof.get("source") == "model":
         return (proof.get("quote_match") == "verified"
                 and proof.get("verification") == "independently-confirmed")
+    preimage = proof.get("preimage")
     return (proof.get("source") == "local-deterministic" and proof.get("tool") == PYTHON_SYNTAX
             and proof.get("state") == "complete" and proof.get("scanner_source") == "local"
             and proof.get("grammar") == PYTHON_GRAMMAR
-            and valid_sha(base) and proof.get("preimage") == base and base != head
+            and valid_sha(preimage) and preimage != head and (base is None or preimage == base)
             and item["title"] == PYTHON_SYNTAX and item["path"].endswith(".py"))
 
 
 def complete_review(review, head):
-    return (review.get("head") == head and review.get("state") in ("reviewed", "empty")
-            and not review.get("omitted_findings"))
+    return (isinstance(review, dict) and review.get("head") == head
+            and review.get("state") in ("reviewed", "empty")
+            and isinstance(review.get("findings"), list) and not review.get("omitted_findings"))
+
+
+def corroborated_review(review, head):
+    return (complete_review(review, head) and bool(review["findings"])
+            and all(corroborated(item, head) for item in review["findings"]))

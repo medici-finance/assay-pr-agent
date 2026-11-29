@@ -167,12 +167,12 @@ and does not start an additional verification pass.
 
 For an automatic edit, the worker requires separate verification with a matching quote, or a
 local parser showing that a modified regular Python source file has a syntax error its immutable
-preimage did not have. The parser reads bytes from Git and executes no source code. An unchanged
-regular `.python-version` must match the reviewer's Python major and minor version. A missing,
-changed or mismatched pin leaves the syntax finding advisory. A shebang in either revision also
-leaves it advisory because the script can choose its own interpreter. At least one corroborated
-finding must name an approved repair path. A proposal edits one file, which can
-be another eligible file on the operator's allowlist when the change requires a companion edit.
+preimage did not have. The parser reads bytes from Git and executes no source code. The nearest
+`.python-version` in the source file's parent directories must be an unchanged regular Git blob
+that pins the reviewer's Python major and minor version. A missing, changed or mismatched pin,
+or a shebang in either revision, leaves the syntax finding advisory. At least one corroborated
+finding must name a file in the actual bounded repair capture after path, mode and content checks.
+The proposal can edit another captured allowlisted file when the change requires a companion edit.
 
 A configured Go analysis producer and a matching head and repository establish which CI report
 was read. They do not prove the pull request was isolated from its producer or artifacts, so
@@ -181,7 +181,11 @@ local report files and older records without provenance also remain advisory. Un
 goes to a maintainer before the worker spends a repair attempt or marks the change ready.
 The current model finding format carries no machine-check identifier. A finding with similar text
 or a nearby location cannot dismiss an advisory as a duplicate of a parser diagnostic.
-A maintainer can act on the existing feedback directly. There is no separate confirmation command.
+An allowlisted human's verified `/shepherd` command starts the adoption and is recorded separately
+in its ledger and the private worker journal. It grants permission to process the change within
+the adoption limits. The independent review still supplies corroboration for the defect that
+triggers an edit. The handoff service also checks the independent review before charging a repair
+attempt or admitting its push. Other suggestions go to the maintainer for a decision.
 
 See the [handoff deployment and migration guide](k8s/shepherd/README.md) for the Kubernetes overlay, optional Compose services and offline cutover.
 

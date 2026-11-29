@@ -3,7 +3,7 @@ import ast
 from codecs import BOM_UTF8
 from collections import Counter
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import subprocess
@@ -13,7 +13,7 @@ import time
 
 from unidiff.errors import UnidiffParseError
 
-from .source import ReviewError, base_line, blob_entry, blob_prefix, hunks, child_env, git, valid_sha
+from .source import ReviewError, base_line, blob_entry, blob_prefix, coverage_git, hunks, child_env, git, valid_sha
 
 BASE_SCAN_SECONDS = 30
 RELATED_LOCATION = re.compile(r"(at line:)([0-9]+)(?=,col:[0-9]+)")
@@ -217,16 +217,37 @@ def python_source(root, revision, path, deadline, limit=SYNTAX_BLOB_LIMIT):
     return content if content is not None and len(content) <= limit else None
 
 
-def python_grammar_pinned(root, head, base_root, base, deadline):
-    path = ".python-version"
-    pin = blob_entry(base_root, base, path, deadline)
-    if not pin and root != base_root:
-        pin = blob_entry(root, base, path, deadline)
-    # Compare exact Git entries, including mode and blob ID. The change cannot replace its pin.
-    if not pin or pin != blob_entry(root, head, path, deadline):
+def governing_python_pin(root, revision, source_path, deadline):
+    # Resolve nearest first. A symlink or invalid higher-priority entry is still an
+    # override, so return the exact tree row instead of falling through to an outer pin.
+    for directory in PurePosixPath(source_path).parents:
+        pin = str(directory / ".python-version")
+        row = coverage_git(root, "ls-tree", "-z", "--full-tree", revision, "--", pin, deadline=deadline)
+        if row:
+            return row
+    return b""
+
+
+def python_grammar_pinned(root, head, base_root, base, path, deadline):
+    try:
+        try:
+            before = governing_python_pin(base_root, base, path, deadline)
+        except (ReviewError, OSError, subprocess.SubprocessError):
+            if root == base_root:
+                return False
+            before = governing_python_pin(root, base, path, deadline)
+        pin = governing_python_pin(root, head, path, deadline)
+        # Comparing the path, mode and blob ID also detects newly introduced and
+        # removed nested overrides even when their text equals the outer pin.
+        if not pin or pin != before:
+            return False
+        entry = pin.partition(b"\t")[0].split()
+        if len(entry) != 3 or entry[:2] != [b"100644", b"blob"]:
+            return False
+        content = blob_prefix(root, entry[2].decode("ascii"), 65, deadline)
+        return content is not None and len(content) <= 64 and PYTHON_PIN.fullmatch(content) is not None
+    except (ReviewError, ValueError, OSError, subprocess.SubprocessError):
         return False
-    content = python_source(root, head, path, deadline, limit=64)
-    return content is not None and PYTHON_PIN.fullmatch(content) is not None
 
 
 def has_shebang(content):
@@ -238,7 +259,6 @@ def python_syntax_checks(root, head, files, *, base_root, base):
     if not valid_sha(base):
         return []
     results = []
-    grammar_pinned = None
     deadline = time.monotonic() + 10
     for file in files:
         if time.monotonic() >= deadline:
@@ -262,11 +282,9 @@ def python_syntax_checks(root, head, files, *, base_root, base):
                 ast.parse(old)
                 grammar = None
                 # A script can select its own interpreter independently of the repository pin.
-                if not has_shebang(content) and not has_shebang(old):
-                    if grammar_pinned is None:
-                        grammar_pinned = python_grammar_pinned(root, head, base_root, base, deadline)
-                    if grammar_pinned:
-                        grammar = PYTHON_GRAMMAR
+                if (not has_shebang(content) and not has_shebang(old)
+                        and python_grammar_pinned(root, head, base_root, base, file.path, deadline)):
+                    grammar = PYTHON_GRAMMAR
                 finding = dict(path=file.path, line=error.lineno, rule=PYTHON_SYNTAX, message=error.msg)
                 results.append(dict(tool=PYTHON_SYNTAX, state="complete", source="local", preimage=base,
                                     grammar=grammar, findings=[finding]))
