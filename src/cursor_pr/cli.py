@@ -1127,7 +1127,8 @@ def execute_review(args, verification_resources):
         # Only successfully completed passes provide evidence about what was shown.
         shown = {path: {line: rendered[path][1][line] for line in lines} for path, lines in coverage.items()}
         complete = {path for path, lines in coverage.items() if lines == rendered[path][1].keys() and path not in unavailable}
-        args.outcome_evidence = change.identity, change.head, findings, shown, paths, complete
+        present = {f.path for f in change.files if f.status not in ("removed", "deleted", "D")}
+        args.outcome_evidence = change.identity, change.head, findings, shown, present, complete
     return report, 2 if incomplete or degraded or lowered else 0
 
 
