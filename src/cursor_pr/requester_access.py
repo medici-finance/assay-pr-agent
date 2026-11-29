@@ -155,8 +155,10 @@ async def permission(base, headers, options, deadline, check, project, *args):
 
 
 async def gitlab_note(url, token, deadline):
-    async with asyncio.timeout(deadline - time.monotonic()):
-        async with httpx.AsyncClient(headers={"PRIVATE-TOKEN": token}, timeout=REQUEST_SECONDS,
+    # The note's own time limit applies to each of its HTTP reads too, as on the allowlist path.
+    seconds = deadline - time.monotonic()
+    async with asyncio.timeout(seconds):
+        async with httpx.AsyncClient(headers={"PRIVATE-TOKEN": token}, timeout=max(seconds, 0),
                                      follow_redirects=False, **client_options()) as client:
             note = await get(client, url, limit=MAX_GITLAB_MR_BYTES, missing_ok=True)
     if time.monotonic() >= deadline:
