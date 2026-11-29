@@ -266,6 +266,8 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
     due = [number for number in numbers if number not in waiting]
     read = 0
     role_checks = {}
+    role_offset = jobs.role_offset.get(project.key, 0)
+    role_end = role_offset + ROLE_LOOKUPS_PER_PROJECT
     for numbers in batched(due, 16):
         try:
             threads, complete = comment_threads(project, numbers)
@@ -295,6 +297,20 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
                 comment = note["databaseId"]
                 if jobs.recorded(project.key, number, comment):
                     continue
+                author = note["authorId"] if project.requester_policy == requester_access.FORGE_WRITE else None
+                if author is not None:
+                    identity = number, author
+                    if identity not in role_checks:
+                        position = len(role_checks)
+                        role_checks[identity] = (requester_access.allowed(project, number, author)
+                                                 if role_offset <= position < role_end else None)
+                    allowed = role_checks[identity]
+                    if allowed is None:
+                        active.add(number)  # Recheck a transient lookup without treating it as consent.
+                        continue
+                    if not allowed:
+                        jobs.enqueue(project.key, number, comment, "ignored")
+                        continue
                 if project.provider == "gitlab":
                     try:
                         public = public_gitlab_request(project, number, note)
@@ -303,21 +319,6 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
                         active.add(number)  # Look again next cycle, as before there was a schedule.
                         continue
                     if not public:
-                        jobs.enqueue(project.key, number, comment, "ignored")
-                        continue
-                author = note["authorId"] if project.requester_policy == requester_access.FORGE_WRITE else None
-                if author is not None:
-                    identity = number, author
-                    if identity not in role_checks:
-                        if len(role_checks) >= ROLE_LOOKUPS_PER_PROJECT:
-                            active.add(number)
-                            continue
-                        role_checks[identity] = requester_access.allowed(project, number, author)
-                    allowed = role_checks[identity]
-                    if allowed is None:
-                        active.add(number)  # Recheck a transient lookup without treating it as consent.
-                        continue
-                    if not allowed:
                         jobs.enqueue(project.key, number, comment, "ignored")
                         continue
                 tier = COMMANDS[note["body"].strip()]
@@ -333,6 +334,10 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
             jobs.observed(project.key, [(number, *signature(notes), number in active)
                                         for number, notes in threads.items() if complete or number in active],
                           time.time(), *idle)
+    # Denied and accepted identities normally leave the next poll once their notes are recorded.
+    # Advance past the unresolved prefix so repeated transient failures cannot block later authors.
+    jobs.role_offset[project.key] = (sum(decision is None for decision in list(role_checks.values())[:role_end])
+                                     if len(role_checks) > role_end else 0)
     if handoff_failed:
         # Public requests from this read have been recorded. A discovered stop may still
         # be uncommitted, so the caller must defer this project's private inference until the next read.

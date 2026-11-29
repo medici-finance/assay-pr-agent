@@ -50,6 +50,8 @@ class RequesterAccessTests(unittest.TestCase):
             "/repos/acme/app/collaborators/writer/permission": (200, {"permission": "write", "user": user}),
         }
         self.assertTrue(self.allowed(self.github, paths))
+        for result in ((404, {}), (200, {})):
+            self.assertIsNone(self.allowed(self.github, {**paths, "/repos/acme/app/collaborators/writer/permission": result}))
         for result in ((200, {"permission": "read", "user": user}),
                        (200, {"permission": "write", "user": dict(user, id=16)}),
                        (200, {"permission": "write", "user": dict(user, type="Bot")}),
@@ -146,6 +148,24 @@ class RequesterAccessTests(unittest.TestCase):
             self.assertEqual(access.call_count, 1)
             self.assertTrue(jobs.recorded(project.key, 3, 80))
             self.assertTrue(jobs.recorded(project.key, 3, 81))
+            self.assertFalse(jobs.recorded(project.key, 3, 82))
+            discovery.poll_project(project, jobs, since)
+        self.assertTrue(jobs.recorded(project.key, 3, 82))
+
+    def test_unresolved_permission_reads_do_not_starve_other_authors(self):
+        project = self.github
+        since = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        notes = [dict(authorId=author, databaseId=comment, authorType="User", body="/review",
+                      createdAt="2026-07-01T00:00:00+00:00", updatedAt="2026-07-01T00:00:00+00:00",
+                      url=project.change_url(3) + f"#issuecomment-{comment}")
+                 for author, comment in [(41, 81), (42, 82)]]
+        jobs = Jobs(self.state)
+        with patch.object(discovery, "open_changes", return_value=([3], True)), \
+             patch.object(discovery, "comment_threads", return_value=({3: notes}, True)), \
+             patch.object(discovery, "ROLE_LOOKUPS_PER_PROJECT", 1), \
+             patch.object(requester_access, "allowed", side_effect=[None, True]):
+            discovery.poll_project(project, jobs, since)
+            self.assertFalse(jobs.recorded(project.key, 3, 81))
             self.assertFalse(jobs.recorded(project.key, 3, 82))
             discovery.poll_project(project, jobs, since)
         self.assertTrue(jobs.recorded(project.key, 3, 82))

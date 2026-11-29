@@ -53,8 +53,15 @@ def github_writer(client, project, number, author):
             or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}", name)):
         return False
     role = get(client, f"{repo}/collaborators/{quote(name, safe='')}/permission")
+    permission = role.get("permission")
+    if permission not in ("none", "read", "write", "admin"):
+        return None
+    if permission in ("none", "read"):
+        return False
     member = role.get("user")
-    return object_id(member) == author and member.get("type") == "User" and role.get("permission") in ("write", "admin")
+    if object_id(member) is None or not isinstance(member.get("type"), str):
+        return None
+    return object_id(member) == author and member["type"] == "User"
 
 
 def gitlab_writer(client, project, number, author):
@@ -103,7 +110,5 @@ def allowed(project, number, author):
             options, check = client_options(), gitlab_writer
         with httpx.Client(base_url=base, headers=headers, timeout=5, follow_redirects=False, **options) as client:
             return check(client, project, number, author)
-    except httpx.HTTPStatusError as err:
-        return False if err.response.status_code == 404 else None
     except (httpx.HTTPError, ReviewError, OSError, ValueError, AttributeError, TypeError, KeyError, RecursionError):
         return None
