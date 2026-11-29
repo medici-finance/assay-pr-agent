@@ -766,11 +766,12 @@ def compare_passes(first, deep, advisory, decisive):
     taken first. The rest is one overlap assignment over both passes: the most pairs, then the most for the
     copied pass, which the advisory pass is a copy of, then the closest.
     """
-    # A pass that repeats a finding reports it once, so one advisory counterpart reproduces it.
+    # A pass that repeats a finding reports it once, the advisory pass too, so one counterpart reproduces it.
     first = list({engine.finding_key(issue): issue for issue in first}.values())
     first_keys = {engine.finding_key(issue) for issue in first}
     pool = [*first, *{engine.finding_key(issue): issue for issue in deep
                       if engine.finding_key(issue) not in first_keys}.values()]
+    advisory = list({engine.finding_key(issue): issue for issue in advisory}.values())
     lonely, rest = exact_unmatched(pool, advisory)
     preferred = {index for index, issue in enumerate(lonely) if engine.finding_key(issue) in first_keys}
     pairs = overlap_matching(lonely, rest, preferred)

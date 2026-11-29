@@ -541,6 +541,9 @@ class ProposedGuidanceTests(unittest.TestCase):
             return {"path": "src/app.py", "line": line, "end_line": line, "title": title, "message": title}
         repeated = item(42, "Real")
         self.assertEqual(cli.compare_passes([repeated, dict(repeated)], [], [item(42, "Real")], [repeated]), ([], []))
+        # The advisory pass repeating a finding is one finding too: no copy is new, none takes another's place.
+        self.assertEqual(cli.compare_passes([repeated, item(44, "Other")], [], [item(42, "Real"), item(42, "Real")],
+                                            [repeated, item(44, "Other")]), ([], [item(44, "Other")]))
 
     def test_the_comment_has_a_separate_collapsed_advisory_section(self):
         self.propose()
