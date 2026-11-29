@@ -295,7 +295,8 @@ class TierTests(unittest.TestCase):
         for limit in range(first // 2 + 1, first // 2 + 900, 60):
             with self.subTest(limit=limit):
                 with patch.object(cli.review_rules, "load", return_value=([], {"passes": {}, "state": "available",
-                                  "files": [], "omitted": [], "unread_matching_rules": 0, "tree_capped": False})):
+                                  "files": [], "omitted": [], "unread_matching_rules": 0, "tree_capped": False,
+                                  "timed_out": False})):
                     _, plain = self.check("--tier", "mid", "--max-input-tokens", str(limit),
                                           "--cache-dir", str(self.root.parent / f"plain-{limit}"))
                 _, guided = self.check("--tier", "mid", "--max-input-tokens", str(limit),
