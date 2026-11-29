@@ -17,7 +17,11 @@ log = logging.getLogger(__name__)
 # A request is a comment holding exactly one of these commands. The value is the review tier, or
 # "visual" for the comment that explains the change instead of looking for defects in it.
 # "help" is the comment that lists these commands, which no model takes part in.
+# "dropped-<tier>" reruns a review at that tier and explains why its findings failed validation.
+# The queue stores the requested mode alongside the tier.
+DROPPED_COMMANDS = {"regular": "/review-dropped", "mid": "/review-dropped mid", "max": "/review-dropped max"}
 COMMANDS = {"/review": "regular", "/review-mid": "mid", "/review-max": "max", "/visual-review": "visual",
+            **{command: "dropped-" + tier for tier, command in DROPPED_COMMANDS.items()},
             "/help": "help"}
 # What the /help comment says of each kind. The facts are the README's: keep the two in step.
 HELP = {
@@ -29,6 +33,10 @@ HELP = {
            "changed files, existing tests and earlier comments, then verifies the findings. The most expensive of the three.",
     "visual": "Explains the change instead of looking for defects: where the diff is, what changed and what to check. "
               "At most one model call, with a token limit of its own.",
+    "dropped-regular": "After a review ends as findings-dropped, reruns the regular review on the current head and "
+                       "says why each rejected finding failed the checks. It costs what /review costs.",
+    "dropped-mid": "The same diagnostic rerun at the mid tier, at the cost of /review-mid.",
+    "dropped-max": "The same diagnostic rerun at the max tier, at the cost of /review-max.",
     "help": "Posts this list. It calls no model.",
 }
 HELP_HEADING = "Assay PR Agent commands"
