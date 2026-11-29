@@ -91,9 +91,7 @@ def source_tree(repo, oid, filename, deadline):
             if (os_attribute(node, "getenv") or os_attribute(node, "environ")
                     or (node.attr in ("get", "setdefault") and os_attribute(node.value, "environ"))):
                 return None, "the environment lookup API is reassigned or deleted", ""
-    if not direct_imports:
-        return (), "", text
-
+    # Check every binding first: a module may bind `os` by assignment without importing it.
     pending = [symbols]
     while pending:
         block = pending.pop()
@@ -103,6 +101,8 @@ def source_tree(repo, oid, filename, deadline):
                     or (block is not symbols and symbol.is_imported())):
                 return None, "os binding could not be established", ""
         pending.extend(block.get_children())
+    if not direct_imports:
+        return (), "", text
     return tree.body, "", text
 
 
@@ -227,7 +227,9 @@ def scan(root, head, files, *, base_root, base):
         else:
             unknown += 1
         if not file.patch or file.absent:
-            discovery["unavailable_patches"] = discovery.get("unavailable_patches", 0) + 1
+            # A verified text-free change (such as an unchanged rename) has nothing to pair.
+            if not (file.absent and file.known_no_text):
+                discovery["unavailable_patches"] = discovery.get("unavailable_patches", 0) + 1
             continue
         patch_room = min(remaining_patch, MAX_PATCH_BYTES)
         if (len(file.patch) > patch_room

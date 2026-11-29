@@ -200,6 +200,23 @@ class SettingReferenceTests(unittest.TestCase):
             with self.subTest(limit=limit), patch.object(setting_references, limit, 0):
                 self.assertIsNone(self.scan(head))
 
+    def test_assigned_os_without_an_import_is_skipped(self):
+        self.write("assigned.py", 'os = __import__("os")\nos.environ.setdefault("OLD_SETTING", "worker")\n')
+        report = self.scan(self.commit("bind os by assignment"))
+        self.assertEqual(["assigned.py"], [row["path"] for row in report["skipped_paths"]])
+        self.assertEqual([], setting_references.continuity(report))
+
+    def test_verified_text_free_change_is_not_an_unavailable_patch(self):
+        change = local_change(self.root, self.base, self.head)
+        moved = File("moved.py", "", "renamed", True, previous="adapter.py", known_no_text=True)
+        missing = File("lost.py", "", "modified", True)
+        report = setting_references.scan(self.root, self.head, [*change.files, moved],
+                                         base_root=self.root, base=self.base)
+        self.assertNotIn("unavailable_patches", report)
+        report = setting_references.scan(self.root, self.head, [*change.files, missing],
+                                         base_root=self.root, base=self.base)
+        self.assertEqual(1, report["unavailable_patches"])
+
     def test_dotted_os_import_binds_os_for_the_search(self):
         self.write("dotted.py", 'import os.path\nvalue = os.getenv("OLD_SETTING")\n')
         self.write("both.py", 'import os, os.path\nvalue = os.environ["OLD_SETTING"]\n')
