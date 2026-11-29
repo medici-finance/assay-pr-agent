@@ -1198,7 +1198,7 @@ def substantive(content):
 
 
 def failure_usage(output):
-    if not output or len(output) > 262_144:
+    if not output:
         return None
     try:
         usage = json.loads(output).get("usage")
@@ -1298,8 +1298,9 @@ def invoke(prompt, model, anchors, limit=MAX_FINDINGS, timeout=120, *, verificat
                 break
         # An explicit transport errno in the CLI diagnostic can represent an interrupted session.
         # Authentication, capability, quota, process termination and malformed answers stay terminal.
+        terminal = response.stderr.rstrip().rsplit(b"\n", 1)[-1]
         interrupted = response.returncode > 0 and reason.endswith("could not reach its service") and bool(
-            re.search(rb"\b(?:ECONNRESET|ETIMEDOUT|EAI_AGAIN)\b", response.stderr))
+            re.search(rb"\b(?:ECONNRESET|ETIMEDOUT|EAI_AGAIN)\b", terminal))
         raise CursorFailure(f"{label} exited {response.returncode}: {reason}.",
                             failure_usage(response.stdout) if interrupted else None, interrupted=interrupted)
     try:

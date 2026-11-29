@@ -157,6 +157,27 @@ class TierTests(unittest.TestCase):
                 self.assertEqual(len(calls), 1)
                 self.assertEqual(report["passes"][0].get("retry", {}).get("state"), want)
 
+    def test_retry_ignores_an_old_errno_and_still_reports_large_malformed_usage(self):
+        invoke = subprocess.run
+        calls = []
+        usage = {"input_tokens": 400, "output_tokens": 9}
+        large = json.dumps(dict(type="result", subtype="success", is_error=False,
+                                result="invalid " * 40000, usage=usage)).encode()
+        for code, stdout, stderr, want in (
+                (1, b"", b"network ECONNRESET\nnetwork connection failure ENOTFOUND\n", None),
+                (0, large, b"", usage)):
+            def provider(argv, **options):
+                if argv[0] != str(self.bin / "cursor-agent"):
+                    return invoke(argv, **options)
+                calls.append(argv)
+                return subprocess.CompletedProcess(argv, code, stdout, stderr)
+
+            with self.subTest(code=code), patch.object(engine.subprocess, "run", side_effect=provider):
+                status, report = self.check("--retry-interrupted", "--max-input-tokens", "6000")
+                self.assertEqual((status, report["model_usage"]), (2, want))
+                self.assertNotIn("retry", report["passes"][0])
+        self.assertEqual(len(calls), 2)
+
     def test_moved_forge_head_prevents_second_inference(self):
         invoke = subprocess.run
         calls = []
