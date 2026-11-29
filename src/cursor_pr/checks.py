@@ -148,9 +148,11 @@ def baseline_matches(file, rows, head, base, tool, args, deadline, *, locations=
             if time.monotonic() >= deadline:
                 return expired()
             previous[diagnostic(row, row["line"])] += 1
-    except (ReviewError, UnidiffParseError, ValueError, TypeError, KeyError, OSError, subprocess.TimeoutExpired):
-        if time.monotonic() >= deadline:
-            return expired()
+    except subprocess.TimeoutExpired:
+        if omissions is not None:
+            omissions["baseline scanner timeout"] += 1
+        return set()
+    except (ReviewError, UnidiffParseError, ValueError, TypeError, KeyError, OSError):
         if omissions is not None:
             omissions["baseline comparison unavailable"] += 1
         return set()
@@ -211,6 +213,8 @@ def scan_files(root, head, files, *, base_root=None, base="", advisories=None):
         checks.append(result)
         if not shutil.which(tool):
             result["reason"] = "tool unavailable"
+            if advisories is not None and file.status in ("modified", "M"):
+                advisories["omitted"]["unavailable head comparison"] += 1
             continue
         try:
             content = blob(root, head, path)
@@ -251,4 +255,6 @@ def scan_files(root, head, files, *, base_root=None, base="", advisories=None):
             result.update(state="complete", findings=findings)
         except (ReviewError, ValueError, TypeError, KeyError, OSError, subprocess.TimeoutExpired):
             result["reason"] = "immutable source unavailable or scanner failed"
+            if advisories is not None and file.status in ("modified", "M"):
+                advisories["omitted"]["unavailable head comparison"] += 1
     return checks

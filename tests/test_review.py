@@ -182,7 +182,14 @@ class ReviewTest(unittest.TestCase):
              patch.object(checks, "blob", side_effect=[head, baseline]), \
              patch.object(checks, "scan_blob", side_effect=scan):
             checks.scan_files(self.root, "head", [file], base="base", advisories=result)
-        self.assertEqual(result["omitted"], {"baseline scan time limit": 1})
+        self.assertEqual(result["omitted"], {"baseline scanner timeout": 1})
+
+    def test_unavailable_head_comparison_is_disclosed(self):
+        file = source.File("script.sh", "@@ -1 +1 @@\n-true\n+false\n", "modified")
+        result = {"items": [], "cap": 3, "omitted": cli.Counter()}
+        with patch.object(checks.shutil, "which", return_value="/scanner"), patch.object(checks, "blob", return_value=None):
+            checks.scan_files(self.root, "head", [file], base="base", advisories=result)
+        self.assertEqual(result["omitted"], {"unavailable head comparison": 1})
 
     def test_omitted_patch_is_reported_even_if_head_scanner_can_run(self):
         selected = [source.File("script.sh", "", "modified", absent=absent) for absent in (True, False)]
