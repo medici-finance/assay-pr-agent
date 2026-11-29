@@ -131,11 +131,13 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
 
   ```sh
   cd k8s/laya
+  # Set newTag in kustomization.yaml (kustomize edit needs the standalone
+  # kustomize binary; editing the line by hand works too) and the same tag in
+  # deployment.yaml, so a plain kubectl apply -f deployment.yaml stays in step:
   kustomize edit set image ghcr.io/medici-finance/assay-pr-agent-laya:sha-<commit>
+  sed -i.bak 's|assay-pr-agent-laya:sha-[0-9a-f]*|assay-pr-agent-laya:sha-<commit>|' deployment.yaml && rm deployment.yaml.bak
   kubectl apply -k .
   ```
-
-  Keep the tag in `deployment.yaml` the same, for a plain `kubectl apply -f`.
 - No authentication. The `laya` NetworkPolicy admits only pods of the
   `pr-agent` namespace, on port 8080, and denies all egress, DNS included.
   NetworkPolicy does not filter the kubelet's probes from the node.
@@ -146,18 +148,23 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
   that applies it before DNAT sees the Service's ClusterIP instead. For that
   case enable the optional component `k8s/laya/components/pre-dnat-egress`. It
   adds `pr-agent-to-laya-clusterip`, which admits that one address as a `/32`
-  on 8080. Set the address and the rule together:
+  on 8080. The cluster assigns the address when the Service is created, so a
+  first install takes two passes:
 
   ```sh
+  kubectl apply -k k8s/laya        # base only: creates the Service
   kubectl -n pr-agent get svc laya -o jsonpath='{.spec.clusterIP}'
   # put it in k8s/laya/components/pre-dnat-egress/network.yaml (cidr: <ip>/32),
   # uncomment the components entry in k8s/laya/kustomization.yaml, then:
   kubectl apply -k k8s/laya
   ```
 
-  The Service's address is left to the cluster, so the base applies on any
-  Service range and over an existing install. Recheck the address if the
-  Service is ever recreated.
+  Until the second pass the reviewer cannot reach laya on such a CNI. The
+  shipped placeholder (`SET-LAYA-CLUSTERIP/32`) is not an address, so
+  enabling the component without filling it in fails at apply time. The base
+  pins no address, so it applies on any Service range and over an existing
+  install. If the Service is ever deleted and recreated, its ClusterIP
+  changes: repeat the lookup and update the file.
   A client in another namespace (for example
   `pr-agent-isolated`) needs a `namespaceSelector` entry in the `laya` ingress
   rule and an egress rule of its own.

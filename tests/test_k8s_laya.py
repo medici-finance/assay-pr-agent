@@ -76,8 +76,13 @@ class LayaManifestTests(unittest.TestCase):
         self.assertEqual(rule["ports"], [{"protocol": "TCP", "port": 8080}])
         [to] = rule["to"]
         self.assertEqual(list(to), ["ipBlock"])
-        self.assertEqual(ipaddress.ip_network(to["ipBlock"]["cidr"]).prefixlen, 32)
         self.assertNotIn("except", to["ipBlock"])
+        # The shipped value is a placeholder that is not an address, so enabling the component
+        # without filling it in fails at apply time instead of admitting nothing in silence.
+        address, _, prefix = to["ipBlock"]["cidr"].partition("/")
+        self.assertEqual(prefix, "32")
+        with self.assertRaises(ValueError):
+            ipaddress.ip_address(address)
 
     @unittest.skipUnless(shutil.which("kubectl"), "kubectl renders the component")
     def test_enabling_the_component_as_documented_renders_both_rules(self):
