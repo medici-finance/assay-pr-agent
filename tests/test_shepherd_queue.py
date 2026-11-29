@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
-from datetime import timedelta
+from contextlib import ExitStack
+from datetime import datetime, timedelta, timezone
 import json
 import os
 import sqlite3
@@ -71,11 +72,11 @@ class ShepherdIntakeTests(unittest.TestCase):
                                          requester_ids=[42], checkout=str(self.path)))
         self.jobs.shepherd = self.queue
         self.queue.activated(self.project.key)
-        with patch("cursor_pr.discovery.public_gitlab_request", side_effect=[False, True, OSError()]):
+        with patch("cursor_pr.discovery.exact_gitlab_time", side_effect=[None, self.now.timestamp(), OSError()]):
             with self.assertLogs("cursor_pr.discovery", level="ERROR"):
                 self.poll([self.note(90, "/shepherd"), self.note(91, "/shepherd"), self.note(92, "/shepherd stop")])
         self.assertEqual(self.queue.active(), [])
-        with patch("cursor_pr.discovery.public_gitlab_request", return_value=True):
+        with patch("cursor_pr.discovery.exact_gitlab_time", return_value=self.now.timestamp()):
             self.poll([self.note(91, "/shepherd")])
         self.assertEqual(self.queue.active(), [(self.project.key, 7, 91)])
 
@@ -428,6 +429,14 @@ class ShepherdIntakeTests(unittest.TestCase):
         listed = "2026-11-28T12:00:00+00:00"  # The conversation list gives whole seconds.
         exact = {90: "2026-11-28T12:00:00.100Z", 91: "2026-11-28T12:00:00.700Z"}
 
+        with self.gitlab_lookup(exact):
+            self.poll([self.note(90, "/shepherd", createdAt=listed, updatedAt=listed),
+                       self.note(91, "/shepherd", createdAt=listed, updatedAt=listed)])
+        self.assertEqual(self.queue.active(), [(self.project.key, 7, 91)])
+
+    @staticmethod
+    def gitlab_lookup(exact):
+        """Answer GitLab single-note lookups with a public /shepherd note at the given exact times."""
         class Response:
             status_code = 200
 
@@ -442,8 +451,31 @@ class ShepherdIntakeTests(unittest.TestCase):
                             noteable_type="MergeRequest", noteable_iid=7,
                             created_at=exact[self.comment], updated_at=exact[self.comment])
 
-        with patch("cursor_pr.discovery.gitlab_notes", return_value=("https://gitlab.com/api/v4/notes", "token")), \
-             patch("cursor_pr.discovery.httpx.get", side_effect=lambda url, **_: Response(int(url.rsplit("/", 1)[1]))):
-            self.poll([self.note(90, "/shepherd", createdAt=listed, updatedAt=listed),
-                       self.note(91, "/shepherd", createdAt=listed, updatedAt=listed)])
-        self.assertEqual(self.queue.active(), [(self.project.key, 7, 91)])
+        lookups = ExitStack()
+        lookups.enter_context(patch("cursor_pr.discovery.gitlab_notes",
+                                    return_value=("https://gitlab.com/api/v4/notes", "token")))
+        lookups.enter_context(patch("cursor_pr.discovery.httpx.get",
+                                    side_effect=lambda url, **_: Response(int(url.rsplit("/", 1)[1]))))
+        return lookups
+
+    def test_gitlab_restart_in_the_finish_second_uses_the_exact_note_time(self):
+        self.project = project_from(dict(provider="gitlab", url="https://gitlab.com/acme/demo",
+                                         requester_ids=[42], checkout=str(self.path)))
+        with sqlite3.connect(self.queue.path) as db:
+            db.execute("INSERT INTO activations VALUES (?,?)", (self.project.key, "2026-11-28T11:00:00+00:00"))
+        self.jobs.shepherd = self.queue
+        job = (self.project.key, 7, 91)
+        early = "2026-11-28T11:30:00+00:00"
+        with self.gitlab_lookup({91: "2026-11-28T11:30:00.000Z"}):
+            self.poll([self.note(91, "/shepherd", createdAt=early, updatedAt=early)])
+        self.assertEqual(self.queue.active(), [job])
+        finish = datetime(2026, 11, 28, 12, 0, 0, 300000, tzinfo=timezone.utc).timestamp()
+        with patch("cursor_pr.shepherd_queue.time.time", return_value=finish):
+            self.assertTrue(self.queue.finish(job, "ready"))
+        # Both are listed in the finish's second: 92 was posted during the run, 93 after it ended.
+        listed = "2026-11-28T12:00:00+00:00"
+        with self.gitlab_lookup({92: "2026-11-28T12:00:00.100Z", 93: "2026-11-28T12:00:00.700Z"}):
+            self.poll([self.note(92, "/shepherd", createdAt=listed, updatedAt=listed),
+                       self.note(93, "/shepherd", createdAt=listed, updatedAt=listed)])
+        self.assertEqual(self.queue.active(), [(self.project.key, 7, 93)])
+        self.assertEqual(self.queue.usage((self.project.key, 7, 93)), (0, 0))

@@ -142,29 +142,39 @@ def context_comments(project, number):
             and author["id"] in project.requesters and not author.get("bot")]
 
 
-def public_gitlab_request(project, number, note, since=None):
+def verified_gitlab_note(project, number, note):
+    """GitLab's own copy of a listed command note, or None unless it is a public, unedited note by the same human."""
     # The list adapter omits note visibility and rounds GitLab timestamps to
     # seconds. Check both on this single candidate before a public response.
-    # With since, the note's own API timestamp must also be at or after it.
     notes_url, token = gitlab_notes(project, number)
     url = f"{notes_url}/{note['databaseId']}"
     response = httpx.get(url, headers={"PRIVATE-TOKEN": token}, follow_redirects=False, timeout=15, **client_options())
     if response.status_code == 404:
-        return False
+        return None
     response.raise_for_status()
     latest = response.json()
-    if not (visible_gitlab_note(latest, number) and latest.get("id") == note["databaseId"]
+    if (visible_gitlab_note(latest, number) and latest.get("id") == note["databaseId"]
             and latest.get("author", {}).get("id") == note["authorId"]
             and not latest["author"].get("bot") and latest.get("body", "").strip() == note["body"].strip()
             and bool(latest.get("created_at")) and latest["created_at"] == latest.get("updated_at")):
-        return False
-    if since is None:
-        return True
+        return latest
+    return None
+
+
+def public_gitlab_request(project, number, note):
+    return verified_gitlab_note(project, number, note) is not None
+
+
+def exact_gitlab_time(project, number, note, since):
+    """The verified note's full-precision creation time, or None if it is not public or predates since."""
+    latest = verified_gitlab_note(project, number, note)
+    if latest is None:
+        return None
     try:
         created = datetime.fromisoformat(latest["created_at"])
     except (TypeError, ValueError):
-        return False
-    return created.tzinfo is not None and created >= since
+        return None
+    return created.timestamp() if created.tzinfo is not None and created >= since else None
 
 
 SHEPHERD_COMMANDS = {"/shepherd", "/shepherd stop"}
@@ -174,6 +184,7 @@ def shepherd_commands(queue, project, number, notes, since, complete):
     # GitLab's conversation list gives whole seconds, while activation is stored to the microsecond.
     # Screen the list at its own precision, so a command in the activation's second is not lost,
     # then hold the single-note lookup, which has GitLab's full timestamp, to the exact activation.
+    # That full timestamp is also what the restart cutoff compares, against the exact end of a run.
     listed = since.replace(microsecond=0) if project.provider == "gitlab" else since
     candidates = [note for note in notes if is_request(project, number, note, listed, SHEPHERD_COMMANDS)]
     if not candidates:
@@ -184,16 +195,18 @@ def shepherd_commands(queue, project, number, notes, since, complete):
     for note in candidates:
         if note["databaseId"] <= last:
             continue
+        posted = datetime.fromisoformat(note["createdAt"]).timestamp()
         if project.provider == "gitlab":
             try:
-                if not public_gitlab_request(project, number, note, since):
-                    continue
+                posted = exact_gitlab_time(project, number, note, since)
             except (OSError, ValueError, ReviewError, httpx.HTTPError):
                 log.exception("Could not verify GitLab shepherd command %s!%d/%d", project.slug, number, note["databaseId"])
                 complete = False
                 continue
+            if posted is None:
+                continue
         verified.append((note["databaseId"], note["authorId"], note["body"].strip()))
-        created[note["databaseId"]] = datetime.fromisoformat(note["createdAt"]).timestamp()
+        created[note["databaseId"]] = posted
     if not complete:
         # An unread command could be a stop. Apply known stops, defer starts until a complete read.
         verified = [row for row in verified if row[2] == "/shepherd stop"]
