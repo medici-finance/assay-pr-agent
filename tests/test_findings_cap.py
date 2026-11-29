@@ -165,7 +165,7 @@ class UpperBoundCommentTests(unittest.TestCase):
         cap = cli.MAX_FINDINGS_LIMIT
         self.assertEqual(cap, 12)
         findings = [dict(path=wide * 300 + f"/{n}.py", line=99999, end_line=99999, title=wide * 2000,
-                         message=wide * 2000) for n in range(cap)]
+                         message=wide * 2000, severity="critical") for n in range(cap)]
         for tier in cli.TIERS:
             with self.subTest(tier=tier):
                 report = {"provider": "cursor", "state": "degraded", "tier": tier, "findings": findings,
@@ -178,12 +178,15 @@ class UpperBoundCommentTests(unittest.TestCase):
                                        "whole changed files", "call sites in context", "existing tests",
                                        "earlier comments")],
                           "passes": [{"name": "review", "state": "failed"}, {"name": "deep", "state": "failed"}],
-                          "verification": {"state": "filtered", "before": 24, "after": cap}, "omitted_findings": 12}
+                          "verification": {"state": "filtered", "before": 24, "after": cap}, "omitted_findings": 12,
+                          "severity_counts": dict(critical=cap, high=0, medium=0, low=0, unknown=0)}
                 with patch.object(cli, "post_comment") as post:
                     cli.publish("org/repo#1", "a" * 40, report)
                 comment = post.call_args.args[3]
                 self.assertLessEqual(len(comment.encode("utf-8")), cli.FORGE_COMMENT_BYTES)
                 self.assertEqual(comment.count(" — "), cap)
+                self.assertEqual(comment.count("[Critical] "), cap)
+                self.assertIn("Model severity counts: 12 critical", comment)
                 report.update(explain_dropped=True, dropped=[dict(path=wide * 300, line=99999, end_line=100000,
                     reason="quoted code does not match the cited lines", diff_markers=True)] * 5)
                 with patch.object(cli, "post_comment") as post:
