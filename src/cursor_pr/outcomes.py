@@ -142,26 +142,32 @@ def matches_bracketed_location(finding, prior, anchors):
     if last < inside_first or first > inside_last:
         return False
     quoted = prior["lines"]
-    matches = [index for index in occurrences(shown, quoted, anchors, prior.get("source"))
-               if low <= index and index + len(quoted) <= high]
+    region = shown[low:high]
+    matches = list(occurrences(region, quoted, anchors, prior.get("source")))
     # A nearby new warning must not take over an unchanged original occurrence.
     if matches:
         if len(matches) != 1:
             return False
         index = matches[0]
-        old_first, old_last = shown[index][0], shown[index + len(quoted) - 1][0]
+        old_first, old_last = region[index][0], region[index + len(quoted) - 1][0]
         return (first <= old_first <= old_last <= last) or (old_first <= first <= last <= old_last)
-    if first <= inside_first <= inside_last <= last:
+    if shown[low - 1][0] <= first <= inside_first <= inside_last <= last <= shown[high][0]:
         return True
-    if not (inside_first <= first <= last <= inside_last and high - low == len(quoted)):
+    if not inside_first <= first <= last <= inside_last:
         return False
-    # A surviving line at the same position supports an in-place edit of the bracketed region.
-    replacement = [line for _, line in shown[low:high]]
-    before, after = Counter(quoted), Counter(replacement)
-    return any(old == new and before[old] == after[new] == 1 for old, new in zip(quoted, replacement, strict=True))
+    # A narrower citation must itself match part of the old quote, even if other lines shifted.
+    # A unique line in both ranges lets us locate that part without guessing among identical lines.
+    narrowed = [line for number, line in region if first <= number <= last]
+    before, after = Counter(quoted), Counter(line for _, line in region)
+    for offset, line in enumerate(narrowed):
+        if before[line] == after[line] == 1:
+            start = quoted.index(line) - offset
+            return start >= 0 and quoted[start:start + len(narrowed)] == narrowed
+    return False
 
 
 def repeated_at(path, start, old, prior, evidence, anchors):
+    range_match = None
     for index, (finding, key, current) in enumerate(evidence):
         if finding["path"] != path or key != old:
             continue
@@ -180,9 +186,9 @@ def repeated_at(path, start, old, prior, evidence, anchors):
         same_line = not any(old_context) and not prior["duplicates"] and not current["duplicates"] and finding["line"] == start
         if bracketed or (prior["lines"] == lines and not current["duplicates"] and (anchored or same_line)):
             return index
-        if lines and matches_bracketed_location(finding, prior, anchors):
-            return index
-    return None
+        if range_match is None and lines and matches_bracketed_location(finding, prior, anchors):
+            range_match = index
+    return range_match
 
 
 @contextmanager

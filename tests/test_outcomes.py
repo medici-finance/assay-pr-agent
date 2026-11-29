@@ -271,12 +271,19 @@ class OutcomeTests(unittest.TestCase):
         summary = self.record("b" * 40, [finding("a.py", 3)], edited)
         self.assertEqual((summary["fixed"], summary["repeated"], summary["open"]), (0, 1, 1))
 
-    def test_repeat_can_cite_an_edited_line_when_the_rest_pins_its_location(self):
-        first = anchors({"a.py": ["before()", "socket = connect()", "send(secret_a)", "after()"]})
-        edited = anchors({"a.py": ["before()", "socket = connect()", "send(secret_b)", "after()"]})
+    def test_repeat_can_cite_an_unchanged_line_after_an_insertion_in_the_region(self):
+        first = anchors({"a.py": ["before()", "send(topic_a,", "    secret)", "after()"]})
+        edited = anchors({"a.py": ["before()", "send(topic_b,", "    timeout=5,", "    secret)", "after()"]})
         self.record("a" * 40, [finding("a.py", 2, end=3)], first)
-        summary = self.record("b" * 40, [finding("a.py", 3)], edited)
+        summary = self.record("b" * 40, [finding("a.py", 4)], edited)
         self.assertEqual((summary["fixed"], summary["repeated"], summary["open"]), (0, 1, 1))
+
+    def test_new_warning_inside_old_range_needs_shared_cited_source_to_be_a_repeat(self):
+        first = anchors({"a.py": ["before()", "log(secret_a)", "cleanup()", "finish()", "after()"]})
+        edited = anchors({"a.py": ["before()", "log(secret_a)", "log(secret_b)", "finish()", "after()"]})
+        self.record("a" * 40, [finding("a.py", 2, end=4)], first)
+        summary = self.record("b" * 40, [finding("a.py", 3)], edited)
+        self.assertEqual((summary["repeated"], summary["open"]), (0, 1))
 
     def test_a_narrow_citation_needs_evidence_that_a_replaced_region_is_the_same_location(self):
         first = anchors({"a.py": ["before()", "connect(a)", "send(secret_a)", "after()"]})
@@ -290,6 +297,13 @@ class OutcomeTests(unittest.TestCase):
         self.record("a" * 40, [finding("a.py", 3)], shown)
         summary = self.record("b" * 40, [finding("a.py", 1, end=5)], shown)
         self.assertEqual((summary["unaddressed"], summary["repeated"], summary["open"]), (0, 1, 1))
+
+    def test_a_precise_repeat_is_matched_before_a_range_covering_both_findings(self):
+        shown = anchors({"a.py": ["one()", "send(secret_a)", "two()", "separator()",
+                                   "three()", "send(secret_b)", "four()"]})
+        self.record("a" * 40, [finding("a.py", 2), finding("a.py", 6)], shown)
+        summary = self.record("b" * 40, [finding("a.py", 1, end=7), finding("a.py", 6)], shown)
+        self.assertEqual((summary["unaddressed"], summary["repeated"], summary["open"]), (0, 2, 2))
 
     def test_same_head_repeat_supersedes_a_gone_classification(self):
         issue = finding("a.py", 2)
