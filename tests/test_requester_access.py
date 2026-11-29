@@ -355,7 +355,7 @@ class RequesterAccessTests(unittest.TestCase):
         jobs = Jobs(self.state)
         with patch.object(discovery, "open_changes", return_value=([3], True)), \
              patch.object(discovery, "comment_threads", return_value=({3: notes}, True)), \
-             patch.object(discovery, "READS_PER_CYCLE", 1), \
+             patch.object(discovery, "REQUESTS_PER_CYCLE", discovery.ROLE_REQUESTS), \
              patch.object(requester_access, "allowed", return_value=False) as access:
             discovery.poll_project(project, jobs, since)
             self.assertEqual(access.call_count, 1)
@@ -404,7 +404,7 @@ class RequesterAccessTests(unittest.TestCase):
         with patch.object(discovery, "open_changes", return_value=([3], True)), \
              patch.object(discovery, "comment_threads", side_effect=[({3: notes[:2]}, True),
                                                                     ({3: [notes[2], *notes[:2]]}, True)]), \
-             patch.object(discovery, "READS_PER_CYCLE", 1), \
+             patch.object(discovery, "REQUESTS_PER_CYCLE", discovery.ROLE_REQUESTS), \
              patch.object(requester_access, "allowed", side_effect=[None, True]) as lookup:
             discovery.poll_project(project, jobs, since)
             discovery.poll_project(project, jobs, since)
@@ -471,7 +471,7 @@ class RequesterAccessTests(unittest.TestCase):
             cycle(projects, self.state, jobs, since, run)
         # One cap of forge reads per cycle; the backlog rotates in the order it was last attempted.
         verified = [("verify", number) for number in range(3, 31)]
-        cap = discovery.READS_PER_CYCLE
+        cap = discovery.REQUESTS_PER_CYCLE // discovery.ROLE_REQUESTS  # Role checks per cycle.
         self.assertEqual(events, [("run", 31), ("run", 32), *verified[:cap], *verified[cap:], *verified[:2 * cap - 28]])
         with sqlite3.connect(jobs.path) as db:
             rows = db.execute("""SELECT number, status, attempts, head, prepared FROM requests
@@ -526,7 +526,7 @@ class RequesterAccessTests(unittest.TestCase):
         project = self.github
         since = datetime(2026, 1, 1, tzinfo=timezone.utc)
         jobs = Jobs(self.state)
-        cap = discovery.READS_PER_CYCLE
+        cap = discovery.REQUESTS_PER_CYCLE // discovery.ROLE_REQUESTS  # Role checks per cycle.
         notes = [self.review_note(project, 3, author, 100 + author) for author in range(1, cap + 2)]
         target = cap  # Its first check was unavailable; it is placed where the old order starved it.
         tries = {}
@@ -546,7 +546,7 @@ class RequesterAccessTests(unittest.TestCase):
         project = self.github
         since = datetime(2026, 1, 1, tzinfo=timezone.utc)
         jobs = Jobs(self.state)
-        cap = discovery.READS_PER_CYCLE
+        cap = discovery.REQUESTS_PER_CYCLE // discovery.ROLE_REQUESTS  # Role checks per cycle.
         stuck = [self.review_note(project, 3, author, 100 + author) for author in range(1, 2 * cap + 5)]
         new = self.review_note(project, 4, 99, 999)
         threads = [({3: stuck}, True)] * 3 + [({3: stuck, 4: [new]}, True)] * 3
@@ -573,7 +573,7 @@ class RequesterAccessTests(unittest.TestCase):
 
         with patch.object(discovery, "open_changes", return_value=([3], True)), \
              patch.object(discovery, "comment_threads", return_value=({3: notes}, True)), \
-             patch.object(discovery, "READS_PER_CYCLE", 3), \
+             patch.object(discovery, "REQUESTS_PER_CYCLE", discovery.ROLE_REQUESTS + 2 * discovery.NOTE_REQUESTS), \
              patch.object(discovery, "verified_gitlab_note", side_effect=note_read), \
              patch.object(requester_access, "allowed", return_value=True) as lookup:
             discovery.poll_project(project, jobs, since)
@@ -593,7 +593,7 @@ class RequesterAccessTests(unittest.TestCase):
         with patch.object(discovery, "open_changes", return_value=([3], True)), \
              patch.object(discovery, "comment_threads", side_effect=[({3: first}, True), ({3: later}, True),
                                                                     ({3: later}, True)]), \
-             patch.object(discovery, "READS_PER_CYCLE", 1), \
+             patch.object(discovery, "REQUESTS_PER_CYCLE", discovery.ROLE_REQUESTS), \
              patch.object(requester_access, "allowed",
                           side_effect=lambda project, number, author: None if author == 41 else True) as lookup:
             discovery.poll_project(project, jobs, since)
@@ -767,7 +767,7 @@ class RequesterAccessTests(unittest.TestCase):
         project = self.github
         since = datetime(2026, 1, 1, tzinfo=timezone.utc)
         jobs = Jobs(self.state)
-        cap = discovery.READS_PER_CYCLE
+        cap = discovery.REQUESTS_PER_CYCLE // discovery.ROLE_REQUESTS  # Role checks per cycle.
         target = self.review_note(project, 3, 41, 81)
         polls = 6
         # Each poll, cap new change-and-author pairs arrive whose checks also stay unavailable.
@@ -800,7 +800,7 @@ class RequesterAccessTests(unittest.TestCase):
         jobs = Jobs(self.state)
         for number in range(1, 101):
             jobs.enqueue(self.github.key, number, 1000 + number, author=42)
-        cap = discovery.READS_PER_CYCLE
+        cap = discovery.REQUESTS_PER_CYCLE // discovery.ROLE_REQUESTS  # Role checks per cycle.
         current = 100.0
         checked = []
 
@@ -822,7 +822,7 @@ class RequesterAccessTests(unittest.TestCase):
         project = self.gitlab
         since = datetime(2026, 1, 1, tzinfo=timezone.utc)
         jobs = Jobs(self.state)
-        cap = discovery.READS_PER_CYCLE
+        cap = discovery.REQUESTS_PER_CYCLE // discovery.ROLE_REQUESTS
         failing = [self.review_note(project, 3, 42, 100 + index) for index in range(cap - 1)]
         valid = self.review_note(project, 3, 42, 999)
 
@@ -837,8 +837,8 @@ class RequesterAccessTests(unittest.TestCase):
              patch.object(discovery, "verified_gitlab_note", side_effect=note_read), \
              patch.object(requester_access, "allowed", return_value=True), \
              self.assertLogs("cursor_pr.discovery", level="ERROR"):
-            # The first cap - 1 notes fill each poll's reads after the role read; the later one must still come.
-            with patch.object(discovery, "READS_PER_CYCLE", cap - 1):
+            # cap - 2 failing notes fill each poll's requests after the role read; the later one must still come.
+            with patch.object(discovery, "REQUESTS_PER_CYCLE", discovery.ROLE_REQUESTS + (cap - 2) * discovery.NOTE_REQUESTS):
                 while not jobs.recorded(project.key, 3, 999) and polls < 3:
                     discovery.poll_project(project, jobs, since)
                     polls += 1
@@ -849,7 +849,7 @@ class RequesterAccessTests(unittest.TestCase):
         project = self.gitlab
         since = datetime(2026, 1, 1, tzinfo=timezone.utc)
         jobs = Jobs(self.state)
-        cap = discovery.READS_PER_CYCLE
+        cap = discovery.REQUESTS_PER_CYCLE // discovery.ROLE_REQUESTS  # Role checks per cycle.
         # cap - 1 groups whose role reads stay unknown are always served first; the writer comes last.
         notes = [self.review_note(project, 3, author, 100 + author) for author in range(1, cap)]
         notes.append(self.review_note(project, 3, 99, 999))
@@ -861,6 +861,86 @@ class RequesterAccessTests(unittest.TestCase):
             for _ in range(2):
                 discovery.poll_project(project, jobs, since)
         self.assertTrue(jobs.recorded(project.key, 3, 999))
+
+    def test_a_gitlab_note_read_has_the_note_time_limit_for_each_http_read(self):
+        seen = {}
+
+        class Stop(Exception):
+            pass
+
+        def client(**kwargs):
+            seen.update(kwargs)
+            raise Stop
+
+        with patch.object(requester_access.httpx, "AsyncClient", side_effect=client), \
+             patch.object(requester_access.time, "monotonic", return_value=100.0), \
+             self.assertRaises(Stop):
+            asyncio.run(requester_access.gitlab_note("https://gitlab.example/api/v4/x", "token",
+                                                     100.0 + discovery.NOTE_SECONDS))
+        self.assertEqual(seen["timeout"], discovery.NOTE_SECONDS)
+
+    def test_the_cycle_cap_counts_forge_api_requests(self):
+        project = self.github
+        since = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        jobs = Jobs(self.state)
+        notes = [self.review_note(project, 3, author, 100 + author) for author in range(1, 6)]
+        repo = {"id": 17, "full_name": "acme/app"}
+        pr = {"state": "open", "html_url": project.change_url(3), "base": {"repo": repo}, "head": {"repo": repo}}
+        responses = {"/repos/acme/app/pulls/3": (200, pr)}
+        for author in range(1, 6):
+            user = {"id": author, "type": "User", "login": f"user{author}"}
+            responses[f"/user/{author}"] = (200, user)
+            responses[f"/repos/acme/app/collaborators/user{author}/permission"] = (200, {"permission": "read",
+                                                                                         "user": user})
+        sent = []
+        original = httpx.AsyncClient
+
+        def client(**kwargs):
+            def response(request):
+                sent.append(request.url.raw_path.decode())
+                return httpx.Response(responses[sent[-1]][0], json=responses[sent[-1]][1])
+            return original(transport=httpx.MockTransport(response), **kwargs)
+
+        with patch.object(discovery, "open_changes", return_value=([3], True)), \
+             patch.object(discovery, "comment_threads", return_value=({3: notes}, True)), \
+             patch.object(discovery, "REQUESTS_PER_CYCLE", 2 * discovery.ROLE_REQUESTS + 1), \
+             patch.object(requester_access.httpx, "AsyncClient", side_effect=client), \
+             patch.object(requester_access, "reviewer_token", return_value="test-token"):
+            discovery.poll_project(project, jobs, since)
+        self.assertLessEqual(len(sent), 2 * discovery.ROLE_REQUESTS + 1)
+        self.assertEqual(len(sent), 2 * discovery.ROLE_REQUESTS)  # Two role checks of three requests each.
+
+    def test_each_further_queued_request_of_an_author_gets_its_own_read(self):
+        since = {self.github.key: datetime(2026, 1, 1, tzinfo=timezone.utc)}
+        jobs = Jobs(self.state)
+        jobs.enqueue(self.github.key, 3, 81, author=42)
+        jobs.enqueue(self.github.key, 3, 82, author=42)
+        runner = Mock(return_value="reviewed")
+        # Write access is revoked while the first review runs.
+        with patch.object(discovery, "open_changes", return_value=([], True)), \
+             patch.object(requester_access, "allowed", side_effect=[True, False]) as access, \
+             self.assertLogs("cursor_pr.poll", level="WARNING"):
+            cycle({self.github.key: self.github}, self.state, jobs, since, runner)
+        self.assertEqual(access.call_count, 2)
+        runner.assert_called_once()
+        with sqlite3.connect(jobs.path) as db:
+            states = dict(db.execute("SELECT comment, status FROM requests").fetchall())
+        self.assertEqual(states, {81: "reviewed", 82: "failed"})
+
+    def test_a_further_queued_request_waits_when_its_read_is_unavailable(self):
+        since = {self.github.key: datetime(2026, 1, 1, tzinfo=timezone.utc)}
+        jobs = Jobs(self.state)
+        jobs.enqueue(self.github.key, 3, 81, author=42)
+        jobs.enqueue(self.github.key, 3, 82, author=42)
+        runner = Mock(return_value="reviewed")
+        with patch.object(discovery, "open_changes", return_value=([], True)), \
+             patch.object(requester_access, "allowed", side_effect=[True, None]):
+            cycle({self.github.key: self.github}, self.state, jobs, since, runner)
+        runner.assert_called_once()
+        with sqlite3.connect(jobs.path) as db:
+            states = dict(db.execute("SELECT comment, status FROM requests").fetchall())
+        self.assertEqual(states, {81: "reviewed", 82: "queued"})
+        self.assertIn((self.github.key, 3, 42), jobs.read_order)
 
     def test_a_closed_change_leaves_the_intake_order(self):
         project = self.github
@@ -965,7 +1045,7 @@ class RequesterAccessTests(unittest.TestCase):
 
         with patch.object(discovery, "open_changes", return_value=([3], True)), \
              patch.object(discovery, "comment_threads", return_value=({3: notes}, True)), \
-             patch.object(discovery, "READS_PER_CYCLE", 2), \
+             patch.object(discovery, "REQUESTS_PER_CYCLE", discovery.ROLE_REQUESTS + discovery.NOTE_REQUESTS), \
              patch.object(discovery, "verified_gitlab_note", side_effect=note_read), \
              patch.object(requester_access, "allowed", return_value=True) as lookup, \
              self.assertLogs("cursor_pr.discovery", level="ERROR"):
@@ -988,7 +1068,7 @@ class RequesterAccessTests(unittest.TestCase):
         jobs = Jobs(self.state)
         with patch.object(discovery, "open_changes", return_value=([3], True)), \
              patch.object(discovery, "comment_threads", return_value=({3: notes}, True)), \
-             patch.object(discovery, "READS_PER_CYCLE", 1), \
+             patch.object(discovery, "REQUESTS_PER_CYCLE", discovery.ROLE_REQUESTS), \
              patch.object(requester_access, "allowed", side_effect=[None, True]):
             discovery.poll_project(project, jobs, since)
             self.assertFalse(jobs.recorded(project.key, 3, 81))

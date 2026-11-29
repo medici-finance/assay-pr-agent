@@ -19,7 +19,10 @@ from .source import ReviewError, reviewer_token, run_forge
 
 log = logging.getLogger(__name__)
 # Forge reads for writer requests per cycle, for intake and queued requests together.
-READS_PER_CYCLE = 16
+REQUESTS_PER_CYCLE = 48
+# The most forge API requests each kind of check can send. A role check reads the change, the account
+# and the role; a missing change also reads its project. Author recovery reads the change and the comment.
+ROLE_REQUESTS, NOTE_REQUESTS, AUTHOR_REQUESTS = 3, 1, 2
 # Each forge call has its own time limit, so no lookup can use up the time of the next one.
 NOTE_SECONDS = 15
 # A request is a comment holding exactly one of these commands. The value is the review tier, or
@@ -294,7 +297,8 @@ def writer_reads(jobs, intake, acknowledge, queued=(), dispatch=None):
     (project, job, author) for rows already queued. Work is grouped by (project, change, author), the
     identity a permission read decides. Items are served by when each was last attempted, a new item
     counting from when it was first seen, and every item that gets a read moves to the back. At most
-    READS_PER_CYCLE forge reads run: role checks, author recoveries and GitLab note reads. The rest wait
+    REQUESTS_PER_CYCLE forge API requests run, each check charged the most requests it can send: role checks,
+    author recoveries and GitLab note reads. The rest wait
     for the next cycle. dispatch(project, job, allowed) settles or starts a queued request."""
     order = jobs.read_order
     present, notes = {}, {}  # Dicts, so arrival turns follow the listing order.
@@ -319,16 +323,18 @@ def writer_reads(jobs, intake, acknowledge, queued=(), dispatch=None):
         order.setdefault(key, jobs.next_read_turn())
     reads = 0
     for key in sorted(present, key=order.__getitem__):
-        if reads >= READS_PER_CYCLE:
-            break
         project, comments = present[key]
         _, number, author = key
-        if project.provider == "gitlab" and comments and reads + 2 > READS_PER_CYCLE:
-            # A role read without room for one of its notes would be spent for nothing. The group keeps
-            # its place, so it comes first next cycle; work needing one read may still use the last one.
+        if type(author) is not int:
+            cost = AUTHOR_REQUESTS
+        else:
+            # A role read without room for one of its notes would be spent for nothing.
+            cost = ROLE_REQUESTS + (NOTE_REQUESTS if project.provider == "gitlab" and comments else 0)
+        if reads + cost > REQUESTS_PER_CYCLE:
+            # The item keeps its place, so it comes first next cycle; cheaper work may use what is left.
             continue
         order[key] = jobs.next_read_turn()
-        reads += 1
+        reads += AUTHOR_REQUESTS if type(author) is not int else ROLE_REQUESTS
         try:
             if type(author) is not int:
                 job = project.key, number, author[1]
@@ -352,18 +358,31 @@ def writer_reads(jobs, intake, acknowledge, queued=(), dispatch=None):
                     order.pop(note_key, None)
                 elif decision is True:
                     if gitlab:
-                        if reads >= READS_PER_CYCLE:
+                        if reads + NOTE_REQUESTS > REQUESTS_PER_CYCLE:
                             settled = False
                             continue
-                        reads += 1
+                        reads += NOTE_REQUESTS
                         order[note_key] = jobs.next_read_turn()
                     if record_review(project, jobs, number, comments[comment], acknowledge, bounded=True) is None:
                         settled = False
                     else:
                         order.pop(note_key, None)
             if decision is not None and dispatch is not None:
+                passed = False
                 for job in jobs.queued_for(project.key, number, author):
+                    if passed:
+                        # A review dispatched on a passed read can run for minutes, so each further one
+                        # gets its own read, or waits for the next cycle.
+                        if reads + ROLE_REQUESTS > REQUESTS_PER_CYCLE:
+                            settled = False
+                            break
+                        reads += ROLE_REQUESTS
+                        decision = requester_access.allowed(project, number, author)
+                        if decision is None:
+                            settled = False
+                            break
                     dispatch(project, job, decision)
+                    passed = decision is True
             if settled:
                 del order[key]
         except Exception:
