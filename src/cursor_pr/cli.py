@@ -32,7 +32,7 @@ from .checks import blob, go_report, scan_files
 from .sync import scan_checkout
 from . import forge_status, inline
 from .discovery import COMMANDS, DROPPED_COMMANDS, context_comments, help_text
-from .engine import (MAX_FINDINGS, CursorFailure, fit_verification, merge_findings, pack, prompt_advisories, rank,
+from .engine import (MAX_FINDINGS, ModelFailure, fit_verification, merge_findings, pack, prompt_advisories, rank,
                      render_sections, review, token_counts, tokens, visible_advisories)
 from .source import (ReviewError, ci_refs, classify_absent, commit, forge_change, local_change, open_change, post_comment,
                      receipt_state, replacement_receipt, valid_sha, withheld_identifiers)
@@ -280,7 +280,7 @@ def run_attempt(row, prompt, anchors, args, source, *, cap, timeout, originals=N
     except monthly_budget.Denied as err:
         row.update(state="monthly-budget-skipped", model_invocations=0, budget_reason=str(err))
         return None, str(err), False
-    except CursorFailure as err:
+    except ModelFailure as err:
         row.update(state="failed", model_invocations=engine.started - before)
         if row["model_invocations"] and err.usage is not None:
             row["model_usage"] = err.usage
@@ -290,8 +290,9 @@ def run_attempt(row, prompt, anchors, args, source, *, cap, timeout, originals=N
         row.update(state="failed", model_invocations=engine.started - before)
         return None, str(err) if isinstance(err, ReviewError) else type(err).__name__, False
     row.update(state="cached" if cached else "called", model_invocations=engine.started - before)
-    if not cached and answer.get("cursor_usage") is not None:
-        row["model_usage"] = answer["cursor_usage"]
+    usage = answer.get("model_usage", answer.get("cursor_usage"))
+    if not cached and usage is not None:
+        row["model_usage"] = usage
     return answer, None, False
 
 
@@ -786,28 +787,37 @@ def claim_head(args, head, provider=None):
     # request finds the head of its interrupted start there and is refused at another. Read and
     # written in one transaction on the row the poller reads, so the two cannot disagree.
     try:
-        with open_queue(args) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            row = db.execute("""SELECT head, prepared FROM requests WHERE project=? AND number=? AND comment=?
-                AND status='started'""", request_row(args)).fetchone()
-            if row is None:
-                raise ReviewError("The queue has no running request for this review")
-            if row[0] and row[0] != head:
-                raise ReviewError(f"Change is at {head}, not at {row[0]}, the head of its interrupted start")
-            db.execute("UPDATE requests SET head=? WHERE project=? AND number=? AND comment=?",
-                       (head, *request_row(args)))
-            if provider is not None and row[1] is None:
-                # A fresh execution is admitted with the head it claims. A prepared replay keeps its own
-                # and never consults the provider setting.
-                try:
-                    name = provider()
-                except ValueError:
-                    name = None  # The review reports the setting itself; the claim stands without usage.
-                if name is not None and (attempt := usage.start(db, request_row(args), name)) is not None:
-                    args.usage_attempt = attempt
-            return row[1]
+        try:
+            return claim_row(args, head, provider)
+        except usage.TransactionEnded as err:
+            # The usage write ended the transaction. The claim does not depend on it: claim again without it.
+            print(f"cursor-review: review usage was not recorded: {err}", file=sys.stderr)
+            return claim_row(args, head, None)
     except sqlite3.Error as err:
         raise ReviewError(f"Review queue: {err}") from err
+
+
+def claim_row(args, head, provider):
+    with open_queue(args) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("""SELECT head, prepared FROM requests WHERE project=? AND number=? AND comment=?
+            AND status='started'""", request_row(args)).fetchone()
+        if row is None:
+            raise ReviewError("The queue has no running request for this review")
+        if row[0] and row[0] != head:
+            raise ReviewError(f"Change is at {head}, not at {row[0]}, the head of its interrupted start")
+        db.execute("UPDATE requests SET head=? WHERE project=? AND number=? AND comment=?",
+                   (head, *request_row(args)))
+        if provider is not None and row[1] is None:
+            # A fresh execution is admitted with the head it claims. A prepared replay keeps its own
+            # and never consults the provider setting.
+            try:
+                name = provider()
+            except ValueError:
+                name = None  # The review reports the setting itself; the claim stands without usage.
+            if name is not None and (attempt := usage.start(db, request_row(args), name)) is not None:
+                args.usage_attempt = attempt
+        return row[1]
 
 
 def remember_published_summary(args, head, state, *, attempt=1):
@@ -866,16 +876,26 @@ def prepare_publication(args, report, code, *, publication=True):
     # A restart can retry the same publication without repeating a model call or changing its text.
     # The execution's usage settles in the same transaction, so a saved publication is never unaccounted.
     try:
-        with open_queue(args) as db, db:
+        try:
+            save_prepared(args, report, code, publication, getattr(args, "usage_attempt", None))
+        except usage.TransactionEnded as err:
+            # The usage write ended the transaction. The publication does not depend on it: save it without usage.
+            print(f"cursor-review: review usage was not recorded: {err}", file=sys.stderr)
             if publication:
-                db.execute("""UPDATE requests SET prepared=? WHERE project=? AND number=? AND comment=?
-                    AND status='started' AND head=? AND prepared IS NULL""",
-                           (json.dumps([report, code]), *request_row(args), report["head"]))
-            # Only a fresh execution carries an attempt. A replay's usage was settled with its publication.
-            if attempt := getattr(args, "usage_attempt", None):
-                usage.record(db, request_row(args), attempt, report)
+                save_prepared(args, report, code, publication, None)
     except sqlite3.Error as err:
         raise ReviewError(f"Review queue: {err}") from err
+
+
+def save_prepared(args, report, code, publication, attempt):
+    with open_queue(args) as db, db:
+        if publication:
+            db.execute("""UPDATE requests SET prepared=? WHERE project=? AND number=? AND comment=?
+                AND status='started' AND head=? AND prepared IS NULL""",
+                       (json.dumps([report, code]), *request_row(args), report["head"]))
+        # Only a fresh execution carries an attempt. A replay's usage was settled with its publication.
+        if attempt:
+            usage.record(db, request_row(args), attempt, report)
 
 
 def settle(args, status, *, head=None):
@@ -985,7 +1005,7 @@ def help_answer(args):
         # A prepared report is not looked for: the answer is the same text every time.
         claim_head(args, change["headSha"])
     return {"provider": providers.provider(), "source": change["url"], "head": change["headSha"], "state": "reviewed",
-            "help": sorted(COMMANDS), "findings": [], "cursor_invocations": 0, "cursor_usage": None}, 0
+            "help": sorted(COMMANDS), "findings": [], "model_invocations": 0, "model_usage": None}, 0
 
 
 def execute_review(args, verification_resources):
@@ -1216,9 +1236,9 @@ def execute_review(args, verification_resources):
               "estimated_input_tokens": sum(row["estimated_input_tokens"] for row in passes),
               "max_input_tokens": budget, "base_input_tokens": base, "prompt_limit": limit,
               "first_prompt_limit": limit, "tier": tier,
-              "cursor_invocations": 0, "cache_hit": False, "omitted": omitted,
+              "model_invocations": 0, "cache_hit": False, "omitted": omitted,
               "not_reviewable": not_reviewable, "checks": checks, "coverage": counts,
-              "findings": [], "cursor_usage": None, "full_input_tokens": full, "degraded": degraded,
+              "findings": [], "model_usage": None, "full_input_tokens": full, "degraded": degraded,
               "drift": drifted, "passes": passes, "context": list(context_fates.values()),
               "verification": {"state": "not-needed"}, "delivered": planned_tier, "max_findings": caps[tier],
               "severity_counts": None}
@@ -1316,9 +1336,9 @@ def execute_review(args, verification_resources):
                                                      deep_order.get(engine.finding_key(issue), len(deep_order))))
         selected_keys = {engine.finding_key(issue) for issue in ranked[:cap]}
         findings = [issue for issue in findings if engine.finding_key(issue) in selected_keys]
-    report.update(findings=findings, dropped=dropped_findings, cursor_usage=total_usage(passes),
+    report.update(findings=findings, dropped=dropped_findings, model_usage=total_usage(passes),
                   cache_hit=bool(passes) and all(row["state"] == "cached" for row in passes),
-                  cursor_invocations=sum(row["model_invocations"] for row in passes))
+                  model_invocations=sum(row["model_invocations"] for row in passes))
     counts["reviewed"] = len(coverage)
     degraded = sorted(reviewable - coverage.keys())
     failed_coverage = sorted(planned_paths - coverage.keys())
@@ -1364,8 +1384,8 @@ def visual_review(args, change, files, all_files, checks, static, qualgen, drift
     limit = args.max_input_tokens
     report = {"provider": backend, "source": change.identity, "head": change.head, "model": args.model or f"{backend}-default",
               "estimated_input_tokens": estimated, "max_input_tokens": limit, "prompt_limit": limit,
-              "cursor_invocations": 0, "cache_hit": False, "omitted": omitted, "checks": checks,
-              "findings": [], "cursor_usage": None, "drift": drifted, "coverage": counts,
+              "model_invocations": 0, "cache_hit": False, "omitted": omitted, "checks": checks,
+              "findings": [], "model_usage": None, "drift": drifted, "coverage": counts,
               # The map costs no tokens and stays in the report when the model is skipped or fails.
               "map": dict(visual.survey(files), shown=sorted(shown))}
     if static:
@@ -1384,7 +1404,7 @@ def visual_review(args, change, files, all_files, checks, static, qualgen, drift
         # The visual prompt has its own parser and cache namespace.
         answer, error = run_pass(row, prompt, anchors, args, change.identity, cap=MAX_FINDINGS, timeout=TIMEOUTS["regular"],
                                  parse=visual.parse_answer, version=visual.VERSION)
-        report.update(cursor_invocations=row["model_invocations"], cursor_usage=row.get("model_usage"))
+        report.update(model_invocations=row["model_invocations"], model_usage=row.get("model_usage"))
         if row["state"] == "monthly-budget-skipped":
             report["monthly_budget"] = row["budget_reason"]
         if answer is None:
@@ -1392,7 +1412,7 @@ def visual_review(args, change, files, all_files, checks, static, qualgen, drift
             counts["failed"] = len(shown)
             return dict(report, state="model-unavailable", error=error), 2
         counts["reviewed"] = len(shown)
-        report.update({name: value for name, value in answer.items() if name != "cursor_usage"}, cache_hit=row["state"] == "cached")
+        report.update({name: value for name, value in answer.items() if name not in ("model_usage", "cursor_usage")}, cache_hit=row["state"] == "cached")
     incomplete = bool(omitted or any(c["state"] != "complete" for c in [*checks, *static.values()]))
     report["state"] = "partial" if incomplete else ("reviewed" if has_text else "empty")
     return report, 2 if incomplete else 0
@@ -1479,26 +1499,28 @@ def finish_request(args, report, code, *, replacement=False):
     if args.request:
         # Only a review asked for by comment can point at another comment command: a poller reads it.
         report["comment_request"] = True
+    # Older workers recorded authoritative metrics under the Cursor names. A cached visual
+    # answer from a new worker can also have leaked its model_usage into that older report.
+    if "model_invocations" not in report:
+        report.update(model_invocations=report.get("cursor_invocations"), model_usage=report.get("cursor_usage"))
     preparation_error = None
     if args.request and args.post:
+        # Older workers read raw provider metrics from these names when resuming a queued post.
         try:
-            prepare_publication(args, report, code)
+            prepare_publication(args, dict(report, cursor_invocations=report["model_invocations"],
+                                           cursor_usage=report["model_usage"]), code)
         except ReviewError as err:
             preparation_error = err
     elif args.request and getattr(args, "usage_attempt", None):
         # Nothing is published, so the usage record is advisory and a queue error must not cost the result.
         try:
             prepare_publication(args, report, code, publication=False)
-        except ReviewError as err:
+        except (ReviewError, OSError, RuntimeError) as err:  # RuntimeError: a symlink loop before Python 3.13.
             print(f"cursor-review: could not record review usage: {err}", file=sys.stderr)
     outcome_plan = report.pop("_outcome_plan", None)
-    backend = report["provider"]
-    if backend != "cursor":
-        report["model_invocations"] = report["cursor_invocations"]
-        report["model_usage"] = report["cursor_usage"]
-        report.update(cursor_invocations=0, cursor_usage=None)
-    else:
-        report.update(model_invocations=report["cursor_invocations"], model_usage=report["cursor_usage"])
+    cursor = report["provider"] == "cursor"
+    report["cursor_invocations"] = report["model_invocations"] if cursor else 0
+    report["cursor_usage"] = report["model_usage"] if cursor else None
     if "help" not in report:
         # The answer to /help reviews nothing, so it has no cost or coverage to account for.
         report["receipt"] = receipt.build(report)
@@ -1604,10 +1626,6 @@ def main():
                 args.forge_project = project
                 args.forge_state = state
                 args.managed_project = project if project.managed else None
-            clean = stack.enter_context(tempfile.TemporaryDirectory(prefix="pr-agent-settings-"))
-            os.chdir(clean)
-            from pr_agent.algo.git_patch_processing import to_hunk_only_patch  # noqa: F401
-            from pr_agent.algo.token_handler import TokenEncoder  # noqa: F401
             os.chdir(args.repo)
             if args.sarif:
                 args.sarif_resources = stack
