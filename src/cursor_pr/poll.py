@@ -20,7 +20,7 @@ from .config import FINDINGS_SETTINGS, load_config
 from .shepherd_queue import ShepherdQueue
 from .shepherd_settings import SettingsUnavailable, locked_settings
 from .credentials import SETUP_INPUTS, forge_credentials
-from .discovery import poll_project, refresh_shepherd_commands
+from .discovery import admit_writer_reviews, poll_project, refresh_shepherd_commands
 from .manager import ConfigurationWatch
 from .login import auth_mode, ensure_session, login_directory
 from . import acknowledge, buildinfo, history, setup, providers, requester_access
@@ -60,7 +60,8 @@ class Jobs:
         # When this process last read each change, by the steady clock. Not kept across a restart,
         # after which the saved wall-clock times are all there is.
         self.read = {}
-        self.role_offset = {}
+        self.role_pending = {}
+        self.role_projects = ()
         settled = []
         with closing(sqlite3.connect(self.path)) as db, db:
             # One transaction for the schema and the recovery: sqlite3 opens none for DDL by itself,
@@ -563,11 +564,12 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
         queue = None
     polled = [0, 0]
     seen = set()
+    writer_candidates = {}
     for project in projects.values():
         try:
             numbers = {row[1] for row in pending if row[0] == project.key}
             counts = poll_project(project, jobs, since[project.key], ack, idle, shepherd=queue,
-                                  review_numbers=numbers, seen=seen)
+                                  review_numbers=numbers, seen=seen, writer_candidates=writer_candidates)
             if idle is not None:
                 polled = [total + count for total, count in zip(polled, counts)]
         except Exception:
@@ -579,6 +581,8 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
     pending = [row for row in pending if (row[0], row[1]) in seen]
     if idle is not None:
         log.info("Read the comments of %d open changes; %d quiet ones are due in a later cycle", *polled)
+    if writer_candidates:
+        admit_writer_reviews(projects, jobs, writer_candidates, ack is not None)
     if ack is not None:
         ack.mark(projects)
     while job := jobs.next():
@@ -590,7 +594,7 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
             try:
                 project, author = projects[key], jobs.requester(job)
                 legacy_allowlist = author is None and project.requester_policy == requester_access.ALLOWLIST
-                if legacy_allowlist or requester_access.allowed(project, number, author):
+                if legacy_allowlist or requester_access.allowed(project, number, author) is True:
                     tier = jobs.tier(job)
                     extra = () if tier == "regular" else (tier,)
                     status = (runner(project, number, state, *extra) if runner

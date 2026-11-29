@@ -1,4 +1,5 @@
 """Discover review requests in the current open forge conversations."""
+import asyncio
 from datetime import datetime
 from itertools import batched
 import logging
@@ -17,6 +18,7 @@ from .source import ReviewError, reviewer_token, run_forge
 
 log = logging.getLogger(__name__)
 ROLE_LOOKUPS_PER_PROJECT = 16
+ROLE_SECONDS_PER_POLL = 5
 # A request is a comment holding exactly one of these commands. The value is the review tier, or
 # "visual" for the comment that explains the change instead of looking for defects in it.
 # "help" is the comment that lists these commands, which no model takes part in.
@@ -98,7 +100,7 @@ def is_request(project, number, note, since, commands=COMMANDS):
     author, comment = note.get("authorId"), note.get("databaseId")
     live_policy = commands is COMMANDS and project.requester_policy == requester_access.FORGE_WRITE
     if (type(author) is not int or not 0 < author < 2**63 or (not live_policy and author not in project.requesters)
-            or type(comment) is not int or comment < 1 or not isinstance(note.get("body"), str)
+            or type(comment) is not int or not 0 < comment < 2**63 or not isinstance(note.get("body"), str)
             or note["body"].strip() not in commands or not note.get("createdAt")
             or note["createdAt"] != note.get("updatedAt")):
         return False
@@ -153,20 +155,26 @@ def context_comments(project, number):
             and author["id"] in project.requesters and not author.get("bot")]
 
 
-def verified_gitlab_note(project, number, note):
+def verified_gitlab_note(project, number, note, *, deadline=None):
     """GitLab's own copy of a listed command note, or None unless it is a public, unedited note by the same human."""
     # The list adapter omits note visibility and rounds GitLab timestamps to
     # seconds. Check both on this single candidate before a public response.
     notes_url, token = gitlab_notes(project, number)
     url = f"{notes_url}/{note['databaseId']}"
-    response = httpx.get(url, headers={"PRIVATE-TOKEN": token}, follow_redirects=False, timeout=15, **client_options())
-    if response.status_code == 404:
+    if deadline is None:
+        response = httpx.get(url, headers={"PRIVATE-TOKEN": token}, follow_redirects=False, timeout=15, **client_options())
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        latest = response.json()
+    else:
+        latest = asyncio.run(requester_access.gitlab_note(url, token, deadline))
+    if not isinstance(latest, dict):
         return None
-    response.raise_for_status()
-    latest = response.json()
-    if (visible_gitlab_note(latest, number) and latest.get("id") == note["databaseId"]
-            and latest.get("author", {}).get("id") == note["authorId"]
-            and not latest["author"].get("bot") and latest.get("body", "").strip() == note["body"].strip()
+    author, body = latest.get("author"), latest.get("body")
+    if (visible_gitlab_note(latest, number) and type(latest.get("id")) is int and latest["id"] == note["databaseId"]
+            and isinstance(author, dict) and type(author.get("id")) is int and author["id"] == note["authorId"]
+            and not author.get("bot") and isinstance(body, str) and body.strip() == note["body"].strip()
             and bool(latest.get("created_at")) and latest["created_at"] == latest.get("updated_at")):
         return latest
     return None
@@ -245,7 +253,71 @@ def refresh_shepherd_commands(queue, project, number):
     return shepherd_commands(queue, project, number, notes, queue.activated(project.key), True)[1]
 
 
-def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, review_numbers=(), seen=None):
+def record_review(project, jobs, number, note, acknowledge, *, author=None, deadline=None):
+    """Queue a confirmed review, return None for a retry or False for a refused note."""
+    comment = note["databaseId"]
+    if project.provider == "gitlab":
+        try:
+            if deadline is None:
+                public = public_gitlab_request(project, number, note)
+            else:
+                public = verified_gitlab_note(project, number, note, deadline=deadline) is not None
+        except (OSError, ValueError, ReviewError, httpx.HTTPError, RecursionError):
+            log.exception("Could not verify GitLab note %s!%d/%d", project.slug, number, comment)
+            return None
+        if not public:
+            jobs.enqueue(project.key, number, comment, "ignored")
+            return False
+    tier = COMMANDS[note["body"].strip()]
+    if tier != "regular":
+        jobs.set_tier(project.key, number, comment, tier)
+    jobs.enqueue(project.key, number, comment, acknowledge=acknowledge, author=author)
+    return True
+
+
+def record_writer_reviews(project, jobs, candidates, acknowledge, deadline):
+    # Keep earlier untried notes at the front even when new changes are listed first.
+    # Retried notes go to the end, and only an identity checked in this window can advance.
+    pending = dict.fromkeys(key for key in jobs.role_pending.get(project.key, ()) if key in candidates)
+    pending.update(dict.fromkeys(candidates))
+    checked, retry = {}, []
+    for key in list(pending):
+        if time.monotonic() >= deadline:
+            break
+        number, author, comment = key
+        identity = number, author
+        if identity not in checked:
+            if len(checked) >= ROLE_LOOKUPS_PER_PROJECT:
+                continue
+            checked[identity] = requester_access.allowed(project, number, author, deadline=deadline)
+        pending.pop(key)
+        decision = checked[identity]
+        if decision is False:
+            jobs.enqueue(project.key, number, comment, "ignored")
+        elif decision is not True or time.monotonic() >= deadline or record_review(
+                project, jobs, number, candidates[key], acknowledge, author=author, deadline=deadline) is None:
+            retry.append(key)
+    pending.update(dict.fromkeys(retry))
+    jobs.role_pending[project.key] = tuple(pending)
+
+
+def admit_writer_reviews(projects, jobs, by_project, acknowledge):
+    deadline = time.monotonic() + ROLE_SECONDS_PER_POLL
+    candidates = {key: notes for key, notes in by_project.items() if notes}
+    pending = dict.fromkeys(key for key in jobs.role_projects if key in candidates)
+    pending.update(dict.fromkeys(candidates))
+    for key in list(pending):
+        if time.monotonic() >= deadline:
+            break
+        pending.pop(key)
+        record_writer_reviews(projects[key], jobs, candidates[key], acknowledge, deadline)
+        if jobs.role_pending[key]:
+            pending[key] = None
+    jobs.role_projects = tuple(pending)
+
+
+def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, review_numbers=(), seen=None,
+                 writer_candidates=None):
     """Read new requests; return how many open changes were read and how many were left for a later cycle.
 
     idle is (poll interval, cap). A change whose complete read found nothing new waits twice as long
@@ -275,9 +347,7 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
             handoff_failed = True
     due = [number for number in numbers if number not in waiting]
     read = 0
-    role_checks = {}
-    role_offset = jobs.role_offset.get(project.key, 0)
-    role_end = role_offset + ROLE_LOOKUPS_PER_PROJECT
+    candidates = {}
     for numbers in batched(due, 16):
         try:
             threads, complete = comment_threads(project, numbers)
@@ -307,36 +377,11 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
                 comment = note["databaseId"]
                 if jobs.recorded(project.key, number, comment):
                     continue
-                author = note["authorId"] if project.requester_policy == requester_access.FORGE_WRITE else None
-                if author is not None:
-                    identity = number, author
-                    if identity not in role_checks:
-                        position = len(role_checks)
-                        role_checks[identity] = (requester_access.allowed(project, number, author)
-                                                 if role_offset <= position < role_end else None)
-                    allowed = role_checks[identity]
-                    if allowed is None:
-                        active.add(number)  # Recheck a transient lookup without treating it as consent.
-                        continue
-                    if not allowed:
-                        jobs.enqueue(project.key, number, comment, "ignored")
-                        continue
-                if project.provider == "gitlab":
-                    try:
-                        public = public_gitlab_request(project, number, note)
-                    except (OSError, ValueError, ReviewError, httpx.HTTPError):
-                        log.exception("Could not verify GitLab note %s!%d/%d", project.slug, number, comment)
-                        active.add(number)  # Look again next cycle, as before there was a schedule.
-                        continue
-                    if not public:
-                        jobs.enqueue(project.key, number, comment, "ignored")
-                        continue
-                tier = COMMANDS[note["body"].strip()]
-                if tier != "regular":
-                    jobs.set_tier(project.key, number, comment, tier)
-                # Marked by the cycle once the reading is done, within a time budget: see Acknowledgement.mark.
-                jobs.enqueue(project.key, number, comment, acknowledge=ack is not None, author=author)
-                active.add(number)
+                if project.requester_policy == requester_access.FORGE_WRITE:
+                    candidates[number, note["authorId"], comment] = note
+                    active.add(number)  # Keep deferred writer checks on the next poll after this read.
+                elif record_review(project, jobs, number, note, ack is not None) is not False:
+                    active.add(number)
         # An incomplete read says nothing about the changes it asked for, so it never advances the schedule.
         # A request it did return is the exception: it is recorded now and will not count as new again,
         # so its change goes back to the poll interval here or never.
@@ -344,10 +389,11 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
             jobs.observed(project.key, [(number, *signature(notes), number in active)
                                         for number, notes in threads.items() if complete or number in active],
                           time.time(), *idle)
-    # Denied and accepted identities normally leave the next poll once their notes are recorded.
-    # Advance past the unresolved prefix so repeated transient failures cannot block later authors.
-    jobs.role_offset[project.key] = (sum(decision is None for decision in list(role_checks.values())[:role_end])
-                                     if len(role_checks) > role_end else 0)
+    if project.requester_policy == requester_access.FORGE_WRITE:
+        if writer_candidates is None:
+            admit_writer_reviews({project.key: project}, jobs, {project.key: candidates}, ack is not None)
+        else:
+            writer_candidates[project.key] = candidates
     if handoff_failed:
         # Public requests from this read have been recorded. A discovered stop may still
         # be uncommitted, so the caller must defer this project's private inference until the next read.

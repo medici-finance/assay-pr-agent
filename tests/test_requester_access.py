@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timezone
 import os
 from pathlib import Path
@@ -23,7 +24,7 @@ class RequesterAccessTests(unittest.TestCase):
                                         requester_ids=[], requester_policy="forge-write"))
 
     def allowed(self, project, responses):
-        original = httpx.Client
+        original = httpx.AsyncClient
 
         def response(request):
             key = request.url.raw_path.decode()
@@ -35,10 +36,18 @@ class RequesterAccessTests(unittest.TestCase):
             self.assertIs(kwargs["follow_redirects"], False)
             return original(transport=httpx.MockTransport(response), **kwargs)
 
-        with patch.object(requester_access.httpx, "Client", side_effect=client), \
+        with patch.object(requester_access.httpx, "AsyncClient", side_effect=client), \
              patch.object(requester_access, "reviewer_token", return_value="test-token"), \
              patch.dict(os.environ, {"GITLAB_API_BASE": "https://gitlab.example/api/v4"}):
             return requester_access.allowed(project, 3, 42)
+
+    def test_default_policy_uses_only_numeric_allowlist(self):
+        project = project_from(dict(provider="github", url=self.github.url, checkout=str(self.state),
+                                    requester_ids=[42]))
+        with patch.object(requester_access.httpx, "AsyncClient") as client:
+            self.assertIs(requester_access.allowed(project, 3, 42), True)
+            self.assertIs(requester_access.allowed(project, 3, 43), False)
+        client.assert_not_called()
 
     def test_github_uses_target_role_and_the_same_immutable_account(self):
         repo = {"id": 17, "full_name": "acme/app"}
@@ -70,6 +79,10 @@ class RequesterAccessTests(unittest.TestCase):
         paths = {f"{root}/merge_requests/3": (200, mr), "/api/v4/users/42": (200, user),
                  f"{root}/members/all/42": (200, member)}
         self.assertTrue(self.allowed(self.gitlab, paths))
+        large_mr = dict(mr, description="x" * 1_048_576)
+        self.assertTrue(self.allowed(self.gitlab, {**paths, f"{root}/merge_requests/3": (200, large_mr)}))
+        with patch.object(requester_access, "MAX_GITLAB_MR_BYTES", 256):
+            self.assertIsNone(self.allowed(self.gitlab, {**paths, f"{root}/merge_requests/3": (200, large_mr)}))
         cases = {
             f"{root}/merge_requests/3": dict(mr, source_project_id=18),
             "/api/v4/users/42": dict(user, bot=True),
@@ -151,6 +164,87 @@ class RequesterAccessTests(unittest.TestCase):
             self.assertFalse(jobs.recorded(project.key, 3, 82))
             discovery.poll_project(project, jobs, since)
         self.assertTrue(jobs.recorded(project.key, 3, 82))
+
+    def test_expired_permission_deadline_cancels_a_continuously_streaming_body(self):
+        events = []
+
+        class SlowBody(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b"{"
+                while True:
+                    await asyncio.sleep(0.001)
+                    events.append("chunk")
+                    yield b" "
+
+            async def aclose(self):
+                events.append("closed")
+
+        client = httpx.AsyncClient(base_url="https://api.github.com",
+                                   transport=httpx.MockTransport(lambda _: httpx.Response(200, stream=SlowBody())))
+        with patch.object(requester_access.httpx, "AsyncClient", return_value=client), \
+             patch.object(requester_access, "reviewer_token", return_value="test-token"), \
+             patch.object(requester_access, "REQUEST_SECONDS", 0.05):
+            self.assertIsNone(requester_access.allowed(self.github, 3, 42))
+        self.assertIn("chunk", events)
+        self.assertEqual(events[-1], "closed")
+
+    def test_duplicate_identity_evidence_is_indeterminate(self):
+        response = httpx.Response(200, content=b'{"state":"open","state":"closed"}')
+        client = httpx.AsyncClient(base_url="https://api.github.com",
+                                   transport=httpx.MockTransport(lambda _: response))
+        with patch.object(requester_access.httpx, "AsyncClient", return_value=client), \
+             patch.object(requester_access, "reviewer_token", return_value="test-token"):
+            self.assertIsNone(requester_access.allowed(self.github, 3, 42))
+
+    def test_new_conversations_cannot_displace_deferred_requests(self):
+        project = self.github
+        since = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        jobs = Jobs(self.state)
+        notes = [self.review_note(project, 3, author, comment) for author, comment in [(41, 81), (42, 82), (43, 83)]]
+        with patch.object(discovery, "open_changes", return_value=([3], True)), \
+             patch.object(discovery, "comment_threads", side_effect=[({3: notes[:2]}, True),
+                                                                    ({3: [notes[2], *notes[:2]]}, True)]), \
+             patch.object(discovery, "ROLE_LOOKUPS_PER_PROJECT", 1), \
+             patch.object(requester_access, "allowed", side_effect=[None, True]) as lookup:
+            discovery.poll_project(project, jobs, since)
+            discovery.poll_project(project, jobs, since)
+        self.assertEqual([call.args[2] for call in lookup.call_args_list], [41, 42])
+        self.assertTrue(jobs.recorded(project.key, 3, 82))
+        self.assertFalse(jobs.recorded(project.key, 3, 83))
+
+    def test_writer_intake_budget_is_shared_and_rotates_to_the_next_project(self):
+        second = project_from(dict(provider="github", url="https://github.com/acme/other", checkout=str(self.state),
+                                   requester_ids=[], requester_policy="forge-write"))
+        projects = {project.key: project for project in (self.github, second)}
+        since = {key: datetime(2026, 1, 1, tzinfo=timezone.utc) for key in projects}
+        jobs = Jobs(self.state)
+        current = 100
+
+        def lookup(project, number, author, *, deadline=None):
+            nonlocal current
+            self.assertEqual(deadline, current + discovery.ROLE_SECONDS_PER_POLL)
+            current = deadline
+            return None
+
+        def threads(project, numbers):
+            return {3: [self.review_note(project, 3, 42, 81)]}, True
+
+        with patch.object(discovery, "open_changes", return_value=([3], True)), \
+             patch.object(discovery, "comment_threads", side_effect=threads), \
+             patch.object(discovery.time, "monotonic", side_effect=lambda: current), \
+             patch.object(requester_access, "allowed", side_effect=lookup) as allowed:
+            cycle(projects, self.state, jobs, since)
+            self.assertEqual(allowed.call_count, 1)
+            cycle(projects, self.state, jobs, since)
+        self.assertEqual([call.args[0].key for call in allowed.call_args_list], list(projects))
+        for project in projects.values():
+            self.assertFalse(jobs.recorded(project.key, 3, 81))
+
+    @staticmethod
+    def review_note(project, number, author, comment):
+        return dict(authorId=author, databaseId=comment, authorType="User", body="/review",
+                    createdAt="2026-07-01T00:00:00+00:00", updatedAt="2026-07-01T00:00:00+00:00",
+                    url=project.change_url(number) + f"#issuecomment-{comment}")
 
     def test_unresolved_permission_reads_do_not_starve_other_authors(self):
         project = self.github

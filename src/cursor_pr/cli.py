@@ -708,7 +708,7 @@ def confirm_queued_writer(args):
     with open_queue(args) as db:
         row = db.execute("""SELECT requester FROM requests WHERE project=? AND number=? AND comment=?
             AND status='started'""", job).fetchone()
-    if not row or not requester_access.allowed(project, job[1], row[0]):
+    if not row or requester_access.allowed(project, job[1], row[0]) is not True:
         raise ReviewError("The requester could not be authorized before inference")
 
 
