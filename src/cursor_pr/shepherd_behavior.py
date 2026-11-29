@@ -6,6 +6,7 @@ from .scanners import fence
 
 CONFIG = "SHEPHERD_TARGETED_CHECKS"
 EXTERNAL_ID_PREFIX = "assay-regression/v1/"
+RESULT_PREFIX = "assay-regression-result/v1/"
 GITLAB_ARTIFACT = "assay-regression.json"
 
 
@@ -31,9 +32,16 @@ def github_checks(runs, head, base, selectors):
     for run in runs:
         producer = f'{run["app"]["id"]}/{run["name"]}'
         selector = selectors.get(producer)
-        conclusion = run.get("conclusion")
-        if (selector and run.get("head_sha") == head and run.get("status") == "completed"
-                and run.get("external_id") == EXTERNAL_ID_PREFIX + base + "/" + selector and conclusion in ("success", "failure")):
+        conclusion, run_id = run.get("conclusion"), run.get("id")
+        if (not selector or run.get("head_sha") != head or run.get("status") != "completed"
+                or run.get("external_id") != EXTERNAL_ID_PREFIX + base + "/" + selector
+                or conclusion not in ("success", "failure") or type(run_id) is not int or run_id <= 0):
+            continue
+        # The check can fail before the selected case starts. Require the app's
+        # explicit result for the case in this exact run as well as its conclusion.
+        result = f"{RESULT_PREFIX}{head}/{base}/{run_id}/{selector}/{conclusion}"
+        output = run.get("output")
+        if isinstance(output, dict) and output.get("text") == result:
             observed.append((producer, selector, conclusion))
     return tuple(sorted(observed))
 

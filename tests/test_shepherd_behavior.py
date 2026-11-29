@@ -16,13 +16,28 @@ class ShepherdBehaviorTests(unittest.TestCase):
         configured = {"42/targeted regression": selector}
         run = dict(app={"id": 42}, name="targeted regression", status="completed",
                    external_id=behavior.EXTERNAL_ID_PREFIX + self.base + "/" + selector)
-        before = behavior.github_checks([dict(run, head_sha=self.parent, conclusion="failure")], self.parent, self.base, configured)
+
+        def check(head, run_id, outcome):
+            marker = f"assay-regression-result/v1/{head}/{self.base}/{run_id}/{selector}/{outcome}"
+            return dict(run, id=run_id, head_sha=head, conclusion=outcome, output={"text": marker})
+
+        failed = check(self.parent, 81, "failure")
+        before = behavior.github_checks([failed], self.parent, self.base, configured)
         record = {"behavior_parent": dict(head=self.parent, base=self.base, candidate=self.candidate, checks=before)}
-        passed = dict(run, head_sha=self.candidate, conclusion="success")
+        passed = check(self.candidate, 82, "success")
         after = behavior.github_checks([passed], self.candidate, self.base, configured)
-        verified = behavior.evidence(record, replace(self.snap, behavior=after))
+        candidate = replace(self.snap, behavior=after)
+        verified = behavior.evidence(record, candidate)
         self.assertIn(f"failed on parent `{self.parent}` and passed on candidate `{self.candidate}`", verified)
+
+        setup_failure = dict(failed, output={"text": "Failed to provision runner."})
+        unexecuted = behavior.github_checks([setup_failure], self.parent, self.base, configured)
+        record["behavior_parent"]["checks"] = unexecuted
+        self.assertIn("unproven", behavior.evidence(record, candidate))
+        record["behavior_parent"]["checks"] = before
+
         for irrelevant in (dict(passed, external_id="unrelated"), dict(passed, conclusion="skipped"),
+                           dict(passed, output=failed["output"]), dict(passed, id=83),
                            dict(passed, head_sha=self.parent), dict(passed, app={"id": 44}),
                            dict(passed, external_id=behavior.EXTERNAL_ID_PREFIX + "e"*40 + "/" + selector)):
             with self.subTest(irrelevant=irrelevant):
