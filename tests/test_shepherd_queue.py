@@ -386,3 +386,64 @@ class ShepherdIntakeTests(unittest.TestCase):
             cycle({self.project.key: self.project}, self.path, self.jobs, {self.project.key: self.now})
         self.assertEqual(self.queue.active(), [])
         self.assertFalse(self.queue.reserve(self.job, 1, token_limit=10, attempt_limit=2))
+
+    def test_stop_posted_during_public_reviews_lands_before_private_review(self):
+        self.jobs.shepherd = self.queue
+        start = self.note(91, "/shepherd")
+        self.poll([start])
+        self.queue.request_review(self.job, self.head)
+        # The first read finds a public /review. While that review runs, the requester posts a stop.
+        reads = [({7: [start, self.note(90, "/review")]}, True), ({7: [start, self.note(92, "/shepherd stop")]}, True)]
+        with patch("cursor_pr.discovery.open_changes", return_value=([7], True)), \
+             patch("cursor_pr.discovery.comment_threads", side_effect=reads), \
+             patch("cursor_pr.poll.run_review", return_value="reviewed") as run:
+            cycle({self.project.key: self.project}, self.path, self.jobs, {self.project.key: self.now-timedelta(days=1)})
+        run.assert_called_once()
+        self.assertNotIn("private_head", run.call_args.kwargs)
+        self.assertEqual(self.queue.active(), [])
+        self.assertEqual(self.queue.review_result(self.job, self.head)["state"], "stopped")
+        self.assertEqual(self.queue.usage(self.job), (0, 0))
+
+    def test_failed_command_read_before_private_review_defers_it(self):
+        self.jobs.shepherd = self.queue
+        start = self.note(91, "/shepherd")
+        self.poll([start])
+        self.queue.request_review(self.job, self.head)
+        for second in (RuntimeError("forge down"), ({7: [start]}, False), ({}, True)):
+            with patch("cursor_pr.discovery.open_changes", return_value=([7], True)), \
+                 patch("cursor_pr.discovery.comment_threads", side_effect=[({7: [start]}, True), second]), \
+                 patch("cursor_pr.poll.run_review") as run:
+                cycle({self.project.key: self.project}, self.path, self.jobs,
+                      {self.project.key: self.now-timedelta(days=1)})
+            run.assert_not_called()
+            self.assertIsNone(self.queue.review_result(self.job, self.head))
+            self.assertEqual(self.queue.usage(self.job), (0, 0))
+
+    def test_gitlab_command_in_the_activation_second_is_adopted_and_an_earlier_one_is_not(self):
+        self.project = project_from(dict(provider="gitlab", url="https://gitlab.com/acme/demo",
+                                         requester_ids=[42], checkout=str(self.path)))
+        with sqlite3.connect(self.queue.path) as db:
+            db.execute("INSERT INTO activations VALUES (?,?)", (self.project.key, "2026-11-28T12:00:00.300000+00:00"))
+        self.jobs.shepherd = self.queue
+        listed = "2026-11-28T12:00:00+00:00"  # The conversation list gives whole seconds.
+        exact = {90: "2026-11-28T12:00:00.100Z", 91: "2026-11-28T12:00:00.700Z"}
+
+        class Response:
+            status_code = 200
+
+            def __init__(self, comment):
+                self.comment = comment
+
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return dict(id=self.comment, body="/shepherd", author=dict(id=42), internal=False, system=False,
+                            noteable_type="MergeRequest", noteable_iid=7,
+                            created_at=exact[self.comment], updated_at=exact[self.comment])
+
+        with patch("cursor_pr.discovery.gitlab_notes", return_value=("https://gitlab.com/api/v4/notes", "token")), \
+             patch("cursor_pr.discovery.httpx.get", side_effect=lambda url, **_: Response(int(url.rsplit("/", 1)[1]))):
+            self.poll([self.note(90, "/shepherd", createdAt=listed, updatedAt=listed),
+                       self.note(91, "/shepherd", createdAt=listed, updatedAt=listed)])
+        self.assertEqual(self.queue.active(), [(self.project.key, 7, 91)])

@@ -142,9 +142,10 @@ def context_comments(project, number):
             and author["id"] in project.requesters and not author.get("bot")]
 
 
-def public_gitlab_request(project, number, note):
+def public_gitlab_request(project, number, note, since=None):
     # The list adapter omits note visibility and rounds GitLab timestamps to
     # seconds. Check both on this single candidate before a public response.
+    # With since, the note's own API timestamp must also be at or after it.
     notes_url, token = gitlab_notes(project, number)
     url = f"{notes_url}/{note['databaseId']}"
     response = httpx.get(url, headers={"PRIVATE-TOKEN": token}, follow_redirects=False, timeout=15, **client_options())
@@ -152,17 +153,29 @@ def public_gitlab_request(project, number, note):
         return False
     response.raise_for_status()
     latest = response.json()
-    return (visible_gitlab_note(latest, number) and latest.get("id") == note["databaseId"]
+    if not (visible_gitlab_note(latest, number) and latest.get("id") == note["databaseId"]
             and latest.get("author", {}).get("id") == note["authorId"]
             and not latest["author"].get("bot") and latest.get("body", "").strip() == note["body"].strip()
-            and bool(latest.get("created_at")) and latest["created_at"] == latest.get("updated_at"))
+            and bool(latest.get("created_at")) and latest["created_at"] == latest.get("updated_at")):
+        return False
+    if since is None:
+        return True
+    try:
+        created = datetime.fromisoformat(latest["created_at"])
+    except (TypeError, ValueError):
+        return False
+    return created.tzinfo is not None and created >= since
 
 
 SHEPHERD_COMMANDS = {"/shepherd", "/shepherd stop"}
 
 
 def shepherd_commands(queue, project, number, notes, since, complete):
-    candidates = [note for note in notes if is_request(project, number, note, since, SHEPHERD_COMMANDS)]
+    # GitLab's conversation list gives whole seconds, while activation is stored to the microsecond.
+    # Screen the list at its own precision, so a command in the activation's second is not lost,
+    # then hold the single-note lookup, which has GitLab's full timestamp, to the exact activation.
+    listed = since.replace(microsecond=0) if project.provider == "gitlab" else since
+    candidates = [note for note in notes if is_request(project, number, note, listed, SHEPHERD_COMMANDS)]
     if not candidates:
         return False, complete
     last = queue.watermark(project.key, number)
@@ -173,7 +186,7 @@ def shepherd_commands(queue, project, number, notes, since, complete):
             continue
         if project.provider == "gitlab":
             try:
-                if not public_gitlab_request(project, number, note):
+                if not public_gitlab_request(project, number, note, since):
                     continue
             except (OSError, ValueError, ReviewError, httpx.HTTPError):
                 log.exception("Could not verify GitLab shepherd command %s!%d/%d", project.slug, number, note["databaseId"])
@@ -186,6 +199,16 @@ def shepherd_commands(queue, project, number, notes, since, complete):
         verified = [row for row in verified if row[2] == "/shepherd stop"]
     queue.commands(project.key, number, verified, created=created)
     return bool(verified) or not complete, complete
+
+
+def refresh_shepherd_commands(queue, project, number):
+    """Read one adopted change's commands again just before its private review is dispatched, so a
+    stop posted while the cycle's public reviews ran takes effect first. True only for a complete read."""
+    threads, complete = comment_threads(project, [number])
+    notes = threads.get(number)
+    if notes is None:
+        return False
+    return shepherd_commands(queue, project, number, notes, queue.activated(project.key), complete)[1]
 
 
 def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, review_numbers=(), seen=None):
