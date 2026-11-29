@@ -59,6 +59,14 @@ class OutcomeTests(unittest.TestCase):
         first = self.record("a" * 40, [finding("a.py", 2)], anchors({"a.py": ["x = 1", "y = 2"]}))
         self.assertEqual(first, {"fixed": 0, "unaddressed": 0, "gone": 0, "repeated": 0, "open": 1, "accept_rate": None})
 
+    def test_the_ledger_is_private_even_with_a_permissive_umask(self):
+        previous = os.umask(0o022)
+        try:
+            self.record("a" * 40, [finding("a.py", 1)], anchors({"a.py": ["suspect()"]}))
+        finally:
+            os.umask(previous)
+        self.assertEqual((self.tmp / outcomes.NAME).stat().st_mode & 0o777, 0o600)
+
     def test_a_later_review_resolves_each_earlier_finding(self):
         self.record("a" * 40, [finding("a.py", 3), finding("a.py", 1, "Other"), finding("b.py", 1, "Elsewhere"),
                                finding("c.py", 1, "Skipped")],
@@ -234,6 +242,15 @@ class OutcomeTests(unittest.TestCase):
         summary = self.record("b" * 40, [], edited)
         self.assertEqual((summary["fixed"], summary["gone"], summary["open"]), (1, 0, 0))
 
+    def test_same_head_reviews_keep_a_wider_citation(self):
+        source = anchors({"a.py": ["before()", "send(", "    secret)", "after()"]})
+        narrow, wide = finding("a.py", 2), finding("a.py", 2, end=3)
+        for issue in (narrow, wide, narrow):
+            self.assertEqual(self.record("a" * 40, [issue], source)["open"], 1)
+        edited = anchors({"a.py": ["before()", "send(", "    public)", "after()"]})
+        summary = self.record("b" * 40, [], edited)
+        self.assertEqual((summary["fixed"], summary["unaddressed"]), (1, 0))
+
     def test_repeat_can_expand_its_citation_to_include_a_neighbor(self):
         first = anchors({"a.py": ["before()", "suspect(a)", "after()"]})
         edited = anchors({"a.py": ["before()", "suspect(b)", "after()"]})
@@ -244,6 +261,14 @@ class OutcomeTests(unittest.TestCase):
     def test_warning_on_an_inserted_call_does_not_replace_the_original_warning(self):
         first = anchors({"a.py": ["before()", "log(secret_a)", "after()"]})
         edited = anchors({"a.py": ["before()", "log(secret_b)", "log(secret_a)", "after()"]})
+        issue = finding("a.py", 2)
+        self.record("a" * 40, [issue], first)
+        summary = self.record("b" * 40, [issue], edited)
+        self.assertEqual((summary["unaddressed"], summary["repeated"], summary["open"]), (1, 0, 1))
+
+    def test_a_single_neighbor_does_not_disambiguate_identical_calls(self):
+        first = anchors({"a.py": ["before()", "log(secret)", "after()"]})
+        edited = anchors({"a.py": ["before()", "log(secret)", "log(secret)", "after()"]})
         issue = finding("a.py", 2)
         self.record("a" * 40, [issue], first)
         summary = self.record("b" * 40, [issue], edited)

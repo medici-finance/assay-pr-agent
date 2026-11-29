@@ -9,6 +9,7 @@ import hashlib
 import json
 from contextlib import closing, contextmanager
 import fcntl
+import os
 import sqlite3
 
 NAME = "outcomes.sqlite3"
@@ -141,8 +142,12 @@ def covers_bracketed_location(finding, prior, anchors):
     matches = [index for index in occurrences(shown, quoted, anchors, prior.get("source"))
                if low <= index and index + len(quoted) <= high]
     # A nearby new warning must not take over an unchanged original occurrence.
-    return not matches or any(first <= shown[index][0] and shown[index + len(quoted) - 1][0] <= last
-                              for index in matches)
+    if not matches:
+        return first <= shown[low][0] and shown[high - 1][0] <= last
+    if len(matches) != 1:
+        return False
+    index = matches[0]
+    return first <= shown[index][0] and shown[index + len(quoted) - 1][0] <= last
 
 
 def repeated_at(path, start, old, prior, evidence, anchors):
@@ -162,7 +167,7 @@ def repeated_at(path, start, old, prior, evidence, anchors):
         anchored = same_context(old_context, neighbors)
         bracketed = all(old and old == new for old, new in zip(old_context, neighbors, strict=True))
         same_line = not any(old_context) and not prior["duplicates"] and not current["duplicates"] and finding["line"] == start
-        if bracketed or (prior["lines"] == lines and (anchored or same_line)):
+        if bracketed or (prior["lines"] == lines and not current["duplicates"] and (anchored or same_line)):
             return index
         if lines and covers_bracketed_location(finding, prior, anchors):
             return index
@@ -172,6 +177,12 @@ def repeated_at(path, start, old, prior, evidence, anchors):
 @contextmanager
 def ledger(state, *, persist):
     database = state / NAME
+    if persist:
+        fd = os.open(database, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
     # A preview for the first post does not create a database file.
     with closing(sqlite3.connect(database if persist or database.exists() else ":memory:")) as db:
         db.execute("BEGIN IMMEDIATE")
@@ -234,18 +245,19 @@ def enrich_citation(db, identity, end, raw):
     if not current["lines"]:
         return
     if isinstance(previous, dict) and previous["lines"]:
-        if previous_end != end or previous["lines"] != current["lines"]:
+        if previous_end > end or current["lines"][:len(previous["lines"])] != previous["lines"]:
             return
         neighbors = list(current["context"])
         unique = list(recorded_context(current))
-        for index, text in enumerate(previous["context"]):
+        # A wider citation keeps its own following neighbor and duplicate count.
+        for index, text in enumerate(previous["context"] if previous_end == end else previous["context"][:1]):
             if not neighbors[index]:
                 neighbors[index] = text
                 unique[index] = recorded_context(previous)[index]
             elif text == neighbors[index] and not recorded_context(previous)[index]:
                 unique[index] = ""
         current.update(context=neighbors, fix_context=unique,
-                       duplicates=previous["duplicates"] or current["duplicates"])
+                       duplicates=current["duplicates"] or (previous_end == end and previous["duplicates"]))
     db.execute('UPDATE findings SET "end"=?, cited=? WHERE project=? AND number=? AND head=? AND path=? AND start=? AND digest=?',
                (end, json.dumps(current), *identity))
 
