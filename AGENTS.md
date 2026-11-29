@@ -86,7 +86,11 @@ Step back again after every further five revisions. The runs of the procedure ab
 
 A pull request is ready when the procedure above found nothing new that is real and the deployed reviewer's latest review of its current head is back. The one exception is a push that only fixes low findings, as described below: the review of the head before that push still counts.
 
-Until a pull request has had three revisions, counted as in the section above, it is ready only when that review has no findings. Fix every finding, whatever its severity, and ask for a new review. Once it has had three revisions, it is ready when none of that review's findings blocks. A finding blocks when it is:
+A finding you verified and judged not real, with the reason written in the pull request description, counts as answered here, at every revision count. A finding the reviewer repeats after you answered it that way does not block on its own.
+
+A new review is requested by posting the review command on the pull request, which the Do not section below reserves to the owner or to whoever the owner asked. If you may not post it, say in the pull request that the head is ready for review and wait.
+
+Until a pull request has had three revisions, counted as in the section above, it is ready only when that review has no findings left unanswered. Fix every real finding, whatever its severity, and ask for a new review. Once it has had three revisions, it is ready when none of that review's findings blocks. A finding blocks when it is:
 
 - **critical or high**, or
 - **medium and weakens security**, such as a permission bypass, data published where it should not be, or a finding the reviewer can be made to suppress.
