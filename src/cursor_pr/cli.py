@@ -1712,7 +1712,7 @@ def execute_review(args, verification_resources):
             # Only the smallest prompt, status only and without optional context, may go over the limit.
             smallest = engine.verification(findings, files, 0, with_summary=False)
             smallest_size = tokens(smallest, args.model)
-            if smallest_size <= left + guidance_tokens:
+            if left < smallest_size <= left + guidance_tokens:
                 check, size, summarized = smallest, smallest_size, False
                 reclaimed = max(0, size - left)
         if check is not None:

@@ -240,12 +240,15 @@ class GuidanceTargetTests(unittest.TestCase):
             # A tip the remote reports but the clone lacks is fetched before the check.
             git(source, "commit", "-q", "--allow-empty", "-m", "after the clone")
             self.assertIsNone(guidance_target.withheld(ci, SimpleNamespace(base=on_main), clone))
-            # A remote that cannot be asked gives no tip, even though the tracking ref holds the base.
-            git(clone, "remote", "set-url", "origin", str(self.root / "gone"))
+            # A remote that cannot be asked gives no tip, even though the tracking ref holds the base. The
+            # origin still matches the CI project, so it is the failed ls-remote that decides.
+            gone = f"file://{self.root / 'gone'}"
+            git(clone, "remote", "set-url", "origin", gone)
             self.assertEqual(git(clone, "merge-base", "--is-ancestor", on_main, "refs/remotes/origin/main"), "")
-            self.assertIsNone(guidance_target.ci_target_tip(clone, "main"))
-            self.assertEqual(guidance_target.withheld(ci, SimpleNamespace(base=on_main), clone),
-                             guidance_target.UNKNOWN)
+            with patch.dict(os.environ, {"CI_PROJECT_URL": gone}):
+                self.assertIsNone(guidance_target.ci_target_tip(clone, "main"))
+                self.assertEqual(guidance_target.withheld(ci, SimpleNamespace(base=on_main), clone),
+                                 guidance_target.UNKNOWN)
             git(clone, "remote", "set-url", "origin", f"file://{source}")
             # Only the name check can refuse these: the clone has a working origin and a main branch.
             self.assertIsNotNone(guidance_target.ci_target_tip(clone, "main"))
