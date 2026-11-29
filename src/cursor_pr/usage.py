@@ -9,6 +9,7 @@ from pathlib import Path
 import sqlite3
 import uuid
 
+from . import outcomes
 from .receipt import USAGE_KEYS, usage_totals
 from .setup import state_dir
 
@@ -164,22 +165,22 @@ def rows(path, since, until):
 
 
 def outcome_counts(state, changes):
-    """Current exact-head confirmations for changes in the report, when the ledger supports them."""
-    database = state / "outcomes.sqlite3"
-    if not database.is_file() or database.is_symlink():
-        return None
-    counts = {"fixed": 0, "dismissed": 0}
+    """Open findings and repeat sightings for the report's changes, derived from the finding ledger.
+
+    The ledger stores only sightings; links are derived when read (`outcomes.derive`). None when
+    there is no ledger or it was written by another build."""
+    database = state / outcomes.NAME
+    if database.is_symlink() or not database.is_file():
+        return None  # The reviewer refuses a linked ledger too.
+    counts = {"open": 0, "repeated": 0}
     try:
         with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
-            present = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='finding_dispositions'")
-            if present.fetchone() is None:
+            if db.execute("PRAGMA user_version").fetchone()[0] != outcomes.VERSION:
                 return None
             for address, number in changes:
-                for disposition, count in db.execute("""SELECT d.disposition, COUNT(DISTINCT d.thread)
-                        FROM finding_dispositions d JOIN findings f USING (project,number,thread,head)
-                        WHERE f.project=? AND f.number=? AND f.status='open' GROUP BY d.disposition""", (address, number)):
-                    if disposition in counts:
-                        counts[disposition] += count
+                for status, _ in outcomes.derive(db, address, number).values():
+                    if status in counts:
+                        counts[status] += 1
     except (OSError, sqlite3.Error):
         return None
     return counts
@@ -223,7 +224,7 @@ def report(state, since, until):
             unique_changes, unique_reviews = len(row.pop("changes")), len(row.pop("request_ids"))
             providers.append(dict(row, provider=name, changes=unique_changes, reviews=unique_reviews))
         repositories.append(dict(project=project, changes=len(scoped), reviews=len(requests[project]),
-                                 providers=providers, confirmed_dispositions=outcome_counts(state, scoped)))
+                                 providers=providers, finding_outcomes=outcome_counts(state, scoped)))
     return dict(since=since.isoformat(), until=until.isoformat(), ledger_available=available,
                 repositories=repositories)
 

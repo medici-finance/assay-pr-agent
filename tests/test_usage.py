@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from cursor_pr import cli, poll, usage
+from cursor_pr import cli, outcomes, poll, usage
 
 
 def raw(calls, provider_usage=None, **fields):
@@ -68,7 +68,7 @@ class ReviewUsageTests(unittest.TestCase):
         self.observe(3, ("gitlab/gitlab.com/acme/other", 3, 81), "codex", cached)
         report = self.report()
         row, other = report["repositories"]
-        self.assertEqual((row["reviews"], row["changes"], row["confirmed_dispositions"]), (2, 1, None))
+        self.assertEqual((row["reviews"], row["changes"], row["finding_outcomes"]), (2, 1, None))
         self.assertEqual((other["reviews"], other["changes"]), (1, 1))
         codex, cursor = row["providers"]
         self.assertEqual((codex["model_calls"], codex["estimated_input_tokens"], codex["cache_hits"]), (1, 77, 1))
@@ -78,23 +78,26 @@ class ReviewUsageTests(unittest.TestCase):
         self.assertNotIn(b"private", self.queue.read_bytes())
         self.assertNotIn(b"secret", self.queue.read_bytes())
 
-    def test_current_dispositions_are_counted_once_and_stale_confirmations_are_excluded(self):
+    def test_finding_outcomes_are_derived_from_the_finding_ledger(self):
         self.observe(2, (self.project, 3, 81), "cursor")
         self.observe(3, (self.project, 3, 82), "codex")
-        address = "https://github.com/acme/app/pull"
-        with closing(sqlite3.connect(self.state / "outcomes.sqlite3")) as db, db:
-            db.execute("CREATE TABLE findings (project,number,thread,head,status)")
-            db.execute("CREATE TABLE finding_dispositions (project,number,thread,head,disposition)")
-            db.executemany("INSERT INTO findings VALUES (?,?,?,?,?)",
-                           [(address, 3, "first", "sha", "open"),
-                            (address, 3, "second", "new-sha", "open"),
-                            (address, 3, "third", "sha", "open")])
-            db.executemany("INSERT INTO finding_dispositions VALUES (?,?,?,?,?)",
-                           [(address, 3, "first", "sha", "fixed"),
-                            (address, 3, "second", "old-sha", "fixed"),
-                            (address, 3, "third", "sha", "dismissed"),
-                            (address, 3, "first", "sha", "fixed")])
-        self.assertEqual(self.report()["repositories"][0]["confirmed_dispositions"], {"fixed": 1, "dismissed": 1})
+        address = "https://github.com/acme/app/pull/3"
+        anchors = {"src/app.py": {1: "import os\n", 2: "value = compute()\n", 3: "print(value)\n"}}
+        finding = {"path": "src/app.py", "line": 2, "end_line": 2, "title": "Unchecked", "message": "It can fail."}
+        other = dict(finding, title="Other", message="Another defect.")
+        with patch.dict("os.environ", {"REVIEW_STATE_DIR": str(self.state)}):
+            outcomes.commit(self.state, outcomes.publication_plan(address, "a" * 40, [finding, other], anchors,
+                                                                  {"src/app.py"}, seen=1.0))
+            outcomes.commit(self.state, outcomes.publication_plan(address, "b" * 40, [finding], anchors,
+                                                                  {"src/app.py"}, seen=2.0))
+        # The first sighting is repeated at the second head; the other finding and the newest sighting are open.
+        self.assertEqual(self.report()["repositories"][0]["finding_outcomes"], {"open": 2, "repeated": 1})
+
+    def test_unsupported_finding_ledger_reports_no_outcomes(self):
+        self.observe(2, (self.project, 3, 81), "cursor")
+        with closing(sqlite3.connect(self.state / outcomes.NAME)) as db, db:
+            db.execute("CREATE TABLE findings (project)")
+        self.assertIsNone(self.report()["repositories"][0]["finding_outcomes"])
 
     def test_pre_install_publication_retry_is_not_backdated_to_the_replay_day(self):
         args = self.started(24, 81)
