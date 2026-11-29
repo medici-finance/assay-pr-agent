@@ -136,15 +136,9 @@ class GuidanceTargetTests(unittest.TestCase):
                                                        self.root))
         gitlab.pop("CI_MERGE_REQUEST_TARGET_BRANCH_SHA")
         with patch.dict(os.environ, gitlab, clear=True):
-            # Without a reported tip, the remote-tracking ref for the target answers, and still refuses.
-            self.assertEqual(guidance_target.withheld(ci, SimpleNamespace(base=side), self.root),
-                             guidance_target.NOT_DEFAULT)
-            git("symbolic-ref", "-d", "refs/remotes/origin/HEAD")
-            git("update-ref", "-d", "refs/remotes/origin/main")
+            # Without a reported tip and without an origin remote to ask, the target tip is unknown.
             self.assertEqual(guidance_target.withheld(ci, SimpleNamespace(base=side), self.root),
                              guidance_target.UNKNOWN)
-            git("update-ref", "refs/remotes/origin/main", main)
-            git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
         # A tip that is not a commit ID never reaches Git, where an option such as --all would widen the check.
         gitlab["CI_MERGE_REQUEST_TARGET_BRANCH_SHA"] = "--all"
         with patch.dict(os.environ, gitlab, clear=True):
@@ -237,24 +231,30 @@ class GuidanceTargetTests(unittest.TestCase):
         # A detached merge request pipeline: no target tip in the environment.
         gitlab = {"CI_PIPELINE_SOURCE": "merge_request_event", "CI_MERGE_REQUEST_TARGET_BRANCH_NAME": "main",
                   "CI_DEFAULT_BRANCH": "main", "CI_PROJECT_ID": "5", "CI_MERGE_REQUEST_PROJECT_ID": "5",
-                  "CI_MERGE_REQUEST_SOURCE_PROJECT_ID": "5"}
+                  "CI_MERGE_REQUEST_SOURCE_PROJECT_ID": "5", "PATH": os.environ["PATH"]}
         with patch.dict(os.environ, gitlab, clear=True):
             self.assertIsNone(guidance_target.withheld(ci, SimpleNamespace(base=on_main), clone))
             self.assertEqual(guidance_target.withheld(ci, SimpleNamespace(base=side), clone),
                              guidance_target.NOT_DEFAULT)
-            # Without the remote, the remote-tracking ref fetched from the same project answers.
+            # A tip the remote reports but the clone lacks is fetched before the check.
+            git(source, "commit", "-q", "--allow-empty", "-m", "after the clone")
+            self.assertIsNone(guidance_target.withheld(ci, SimpleNamespace(base=on_main), clone))
+            # Without the remote, the remote-tracking ref answers yes, but its no is only unknown.
             git(clone, "remote", "set-url", "origin", str(self.root / "gone"))
             self.assertIsNone(guidance_target.withheld(ci, SimpleNamespace(base=on_main), clone))
-            git(clone, "update-ref", "-d", "refs/remotes/origin/main")
-            self.assertEqual(guidance_target.withheld(ci, SimpleNamespace(base=on_main), clone),
+            self.assertEqual(guidance_target.withheld(ci, SimpleNamespace(base=side), clone),
                              guidance_target.UNKNOWN)
+            # A checkout without an origin remote never reads a path named origin from the head's tree.
+            git(clone, "remote", "remove", "origin")
+            self.assertEqual(guidance_target.ci_target_tip(clone, "main"), (None, False))
+
         detached = dict(gitlab, GITHUB_ACTIONS="", PATH=os.environ["PATH"])
         for name in ("--upload-pack=x", "@{-1}", "a..b"):
             with self.subTest(name=name), patch.dict(os.environ, detached, clear=True):
-                self.assertIsNone(guidance_target.ci_target_tip(clone, name))
+                self.assertEqual(guidance_target.ci_target_tip(clone, name), (None, False))
         # Only a GitLab merge request pipeline asks the remote.
         with patch.dict(os.environ, {"PATH": os.environ["PATH"]}, clear=True):
-            self.assertIsNone(guidance_target.ci_target_tip(clone, "main"))
+            self.assertEqual(guidance_target.ci_target_tip(clone, "main"), (None, False))
 
 if __name__ == "__main__":
     unittest.main()

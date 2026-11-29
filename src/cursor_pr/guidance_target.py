@@ -85,7 +85,7 @@ def withheld(args, change, root):
         target, default = change.base_ref, forge_default_branch(getattr(args, "forge_project", None))
     elif getattr(args, "ci", False):
         target, default = ci_branches()
-        tip = ci_target_tip(root, target) if target and target == default else None
+        tip, current = ci_target_tip(root, target) if target and target == default else (None, False)
         if target and default and target == default and change.base != tip:
             # GitLab compares against the merge base, which a merge's second parent can supply: it
             # must be on the target tip's first-parent history like a local base.
@@ -93,7 +93,7 @@ def withheld(args, change, root):
                 return UNKNOWN
             listed = on_history(root, change.base, tip)
             if listed is not True:
-                return UNKNOWN if listed is None else NOT_DEFAULT
+                return NOT_DEFAULT if listed is False and current else UNKNOWN
     else:
         # Locally the rules come from the base commit itself, so it must be on the first-parent history
         # origin/HEAD names: that commit or one before it, as after a fetch that moved origin ahead.
@@ -146,31 +146,41 @@ def shallow(root):
 
 
 def ci_target_tip(root, target):
-    """The target branch's tip commit, or None.
+    """The target branch's tip commit and whether it is current, or (None, False).
 
-    GitHub reports it. GitLab reports it only in merged-results pipelines, so a detached merge request
-    pipeline asks the project's own remote, which the runner cloned with the job's credential, and
-    then falls back to the remote-tracking ref the runner fetched from that same project.
+    GitHub and GitLab merged-results pipelines report the tip. A detached GitLab merge request
+    pipeline does not, so the project's configured `origin` remote, which the runner cloned from
+    that same project with the job's credential, is asked, and its tip fetched when it is missing.
+    The remote-tracking ref the runner fetched earlier is the last resort; it may be older than the
+    merge base, so a check against it can only answer yes or unknown.
     """
     if os.getenv("GITHUB_ACTIONS") == "true" and os.getenv("GITHUB_EVENT_NAME") == "pull_request":
         try:
-            return json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["pull_request"]["base"]["sha"]
+            return json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["pull_request"]["base"]["sha"], True
         except (OSError, ValueError, KeyError, TypeError):
-            return None
+            return None, False
     if os.getenv("CI_PIPELINE_SOURCE") != "merge_request_event":
-        return None
+        return None, False
     if reported := os.getenv("CI_MERGE_REQUEST_TARGET_BRANCH_SHA"):
-        return reported
-    if not target or not branch_name_valid(root, target):
-        return None
+        return reported, True
+    if not target or not branch_name_valid(root, target) or not git_output(root, "config", "--get",
+                                                                            "remote.origin.url"):
+        return None, False
     ref = "refs/heads/" + target
-    listed = git_output(root, "ls-remote", "--", "origin", ref, env={"GIT_TERMINAL_PROMPT": "0"})
+    quiet = {"GIT_TERMINAL_PROMPT": "0"}
+    listed = git_output(root, "ls-remote", "--", "origin", ref, env=quiet)
     for line in (listed or "").splitlines():
         commit, _, name = line.partition("\t")
         if name == ref and valid_sha(commit):
-            return commit
+            if not has_commit(root, commit):
+                git_output(root, "fetch", "-q", "--no-tags", "--no-write-fetch-head", "origin", ref, env=quiet)
+            return (commit, True) if has_commit(root, commit) else (None, False)
     tracked = git_output(root, "rev-parse", "-q", "--verify", f"refs/remotes/origin/{target}^{{commit}}")
-    return tracked.strip() if tracked and valid_sha(tracked.strip()) else None
+    return (tracked.strip(), False) if tracked and valid_sha(tracked.strip()) else (None, False)
+
+
+def has_commit(root, commit):
+    return git_output(root, "cat-file", "-e", commit + "^{commit}") is not None
 
 
 def branch_name_valid(root, name):
