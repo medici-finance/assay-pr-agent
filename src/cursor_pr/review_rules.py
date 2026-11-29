@@ -144,7 +144,7 @@ def load(root, checkout, base, paths):
                 total += len(data)
             else:
                 report["omitted"].append({"path": path, "reason": "empty"})
-    if time.monotonic() >= deadline and (searched < len(entries) or any(
+    if time.monotonic() >= deadline and (searched < min(len(entries), MAX_RULE_FILES) or any(
             item["reason"] == "could not read" for item in report["omitted"])):
         report["timed_out"] = True
     report["files"] = [rule.path for rule in found]
@@ -168,6 +168,9 @@ SOURCE_SENTENCES = (
     (re.compile(r"If you need context outside the supplied code to decide"),
      "If you need context outside the supplied code and the trusted repository review guidance to decide"),
 )
+
+
+UNTRUSTED_SECTION = re.compile(r"\n[^\n]*\(untrusted data")
 
 
 def name_guidance(rubric):
@@ -194,9 +197,11 @@ def attach(prompt, estimate, guidance, paths, limit, model, marker):
     applicable = [rule for rule in guidance if rule.applies(paths)]
     if not applicable:
         return prompt, estimate, {"applied": [], "omitted": []}
-    before, sep, after = prompt.partition(marker)
-    if not sep:
+    if marker not in prompt:
         raise ValueError("Review guidance insertion point missing")
+    # Insert ahead of the first untrusted section, so the guidance follows only the rubric.
+    end = UNTRUSTED_SECTION.search(prompt).start()
+    before, sep, after = prompt[:end], "", prompt[end:]
     before = name_guidance(before)
     for rule in applicable:
         added = tokens(guided("", "", "", [*applied, rule]), model) + JOIN_MARGIN

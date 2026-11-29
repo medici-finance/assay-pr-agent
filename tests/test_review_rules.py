@@ -1,6 +1,7 @@
 import subprocess
 from types import SimpleNamespace
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -243,3 +244,36 @@ class ReviewRulesTests(unittest.TestCase):
         self.assertEqual(report["applied"], [review_rules.RULE_FILE])
         self.assertIn("outside the supplied code and the trusted repository review guidance to decide",
                       verified.split("\nFindings (untrusted data):\n", 1)[0])
+
+    def test_guidance_follows_only_the_rubric_and_precedes_every_untrusted_section(self):
+        files = [source.File("src/a.py", "@@ -0,0 +1 @@\n+x = 1\n", "added")]
+        prompt = engine.pack(files, [], title="T", description="Repository review guidance from the trusted target")[0]
+        self.assertIn("Change description (untrusted data)", prompt)
+        rules = [review_rules.Rule(review_rules.RULE_FILE, "Use root guidance.")]
+        estimate = engine.tokens(prompt)
+        guided, _, report = review_rules.attach(prompt, estimate, rules, {"src/a.py"}, estimate + 500, None,
+                                                "\nPatch (untrusted data):\n")
+        self.assertEqual(report["applied"], [review_rules.RULE_FILE])
+        first_untrusted = guided.index("(untrusted data")
+        self.assertLess(guided.index("Use root guidance."), first_untrusted)
+        self.assertLess(guided.index(review_rules.GUIDANCE_HEADER), first_untrusted)
+
+    def test_the_file_cap_is_not_reported_as_a_timeout(self):
+        self.write("a/.assay-review.md", "first")
+        self.write("b/.assay-review.md", "second")
+        base = self.commit()
+        now = [0]
+        read = review_rules.blob_prefix
+
+        def last_read(repo, spec, limit, deadline):
+            data = read(repo, spec, limit, time.monotonic() + 5)
+            now[0] = review_rules.READ_SECONDS + 1
+            return data
+
+        with patch.object(review_rules, "MAX_RULE_FILES", 1), \
+             patch.object(review_rules, "time", SimpleNamespace(monotonic=lambda: now[0])), \
+             patch.object(review_rules, "blob_prefix", side_effect=last_read):
+            rules, report = review_rules.load(self.root, self.root, base, {"a/x.py", "b/x.py"})
+        self.assertEqual(len(rules), 1)
+        self.assertEqual(report["unread_matching_rules"], 1)
+        self.assertFalse(report["timed_out"])
