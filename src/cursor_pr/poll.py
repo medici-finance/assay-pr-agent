@@ -20,7 +20,7 @@ from .config import FINDINGS_SETTINGS, load_config
 from .shepherd_queue import ShepherdQueue
 from .shepherd_settings import SettingsUnavailable, locked_settings
 from .credentials import SETUP_INPUTS, forge_credentials
-from .discovery import admit_writer_reviews, poll_project, refresh_shepherd_commands
+from .discovery import ROLE_CACHE_SECONDS, poll_project, refresh_shepherd_commands
 from .manager import ConfigurationWatch
 from .login import auth_mode, ensure_session, login_directory
 from . import acknowledge, buildinfo, history, setup, providers, requester_access
@@ -36,7 +36,6 @@ UNRECORDED = "marked failed, the head it started at was not recorded, a new /rev
 REVIEW_SECONDS = 1800
 # How long the supervisor is given to end a review before the poller stops waiting for it.
 STOP_SECONDS = 30
-ROLE_DISPATCH_SECONDS = 5
 # How long what a review printed is still read for once its supervisor has ended.
 DRAIN_SECONDS = 2
 # How long a poller waits for the lock at its start. A poller that was just stopped leaves the lock
@@ -62,8 +61,8 @@ class Jobs:
         # after which the saved wall-clock times are all there is.
         self.read = {}
         self.role_pending = {}
-        self.role_projects = ()
-        self.writer_dispatch = ()
+        # Writer checks that passed at intake, by (project, change, author), until a steady-clock expiry.
+        self.role_passed = {}
         settled = []
         with closing(sqlite3.connect(self.path)) as db, db:
             # One transaction for the schema and the recovery: sqlite3 opens none for DDL by itself,
@@ -145,6 +144,23 @@ class Jobs:
             if acknowledge and inserted.rowcount:
                 db.execute("INSERT INTO acknowledgements (project, number, comment) VALUES (?,?,?)",
                            (project, number, comment))
+
+    def role_cached(self, project, number, author):
+        return self.role_passed.get((project, number, author), 0) > time.monotonic()
+
+    def cache_role(self, project, number, author, decision):
+        now = time.monotonic()
+        self.role_passed = {key: expiry for key, expiry in self.role_passed.items() if expiry > now}
+        if decision is True:
+            self.role_passed[project, number, author] = now + ROLE_CACHE_SECONDS
+        else:
+            self.role_passed.pop((project, number, author), None)
+
+    def set_requester(self, job, author):
+        """Record the author recovered for a queued row kept from before authors were stored."""
+        with closing(sqlite3.connect(self.path)) as db, db:
+            return db.execute("""UPDATE requests SET requester=? WHERE project=? AND number=? AND comment=?
+                AND status='queued' AND requester IS NULL""", (author, *job)).rowcount == 1
 
     def requester(self, job):
         with closing(sqlite3.connect(self.path)) as db:
@@ -580,33 +596,26 @@ def dispatch_review(project, state, jobs, job, runner, ack, *, allowed):
 
 
 def dispatch_writer_reviews(projects, state, jobs, waiting, runner, ack):
-    """Verify current permissions before claiming a request, with one deadline for all lookups."""
-    deadline = time.monotonic() + ROLE_DISPATCH_SECONDS
-    pending = dict.fromkeys(job for job in jobs.writer_dispatch if job in waiting)
-    pending.update(dict.fromkeys(waiting))
-    retry = []
-    for job in list(pending):
-        if time.monotonic() >= deadline:
-            break
+    """Verify each queued writer request's current permission before claiming it.
+
+    Every forge call has its own time limit, so a slow lookup or a long review cannot use up the
+    checks of the requests after it. A request whose check is unavailable stays queued."""
+    for job, author in waiting.items():
         project = projects[job[0]]
         try:
-            decision = requester_access.allowed(project, job[1], waiting[job], deadline=deadline)
+            if author is None:
+                # A row queued before authors were stored: read the author of its comment again.
+                author = requester_access.comment_author(project, job[1], job[2])
+                if type(author) is int and not jobs.set_requester(job, author):
+                    continue
+            decision = author if author is None or author is False else requester_access.allowed(project, job[1], author)
         except Exception:
             log.exception("Could not verify requester before dispatch of %s #%d comment %d", *job)
             decision = None
-        pending.pop(job)
         if decision is False:
             dispatch_review(project, state, jobs, job, runner, ack, allowed=False)
-        elif decision is True and time.monotonic() < deadline:
-            started = time.monotonic()
-            if dispatch_review(project, state, jobs, job, runner, ack, allowed=True) == "queued":
-                retry.append(job)
-            # The deadline bounds permission lookups, not the reviews they authorize.
-            deadline += time.monotonic() - started
-        else:
-            retry.append(job)
-    pending.update(dict.fromkeys(retry))
-    jobs.writer_dispatch = tuple(pending)
+        elif decision is True:
+            dispatch_review(project, state, jobs, job, runner, ack, allowed=True)
 
 
 def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
@@ -636,12 +645,11 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
         queue = None
     polled = [0, 0]
     seen = set()
-    writer_candidates = {}
     for project in projects.values():
         try:
             numbers = {row[1] for row in pending if row[0] == project.key}
             counts = poll_project(project, jobs, since[project.key], ack, idle, shepherd=queue,
-                                  review_numbers=numbers, seen=seen, writer_candidates=writer_candidates)
+                                  review_numbers=numbers, seen=seen)
             if idle is not None:
                 polled = [total + count for total, count in zip(polled, counts)]
         except Exception:
@@ -653,13 +661,6 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
     pending = [row for row in pending if (row[0], row[1]) in seen]
     if idle is not None:
         log.info("Read the comments of %d open changes; %d quiet ones are due in a later cycle", *polled)
-    if writer_candidates:
-        try:
-            admit_writer_reviews(projects, jobs, writer_candidates, ack is not None)
-        except Exception:
-            # As in a project's poll, an intake failure leaves its requests for the next cycle
-            # and must not stop acknowledgements or the reviews already queued.
-            log.exception("Writer request intake failed; will retry next cycle")
     if ack is not None:
         ack.mark(projects)
     writer_waiting = {}
@@ -682,8 +683,6 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
             log.exception("Shepherd review queue unavailable; will retry next cycle")
     if writer_waiting:
         dispatch_writer_reviews(projects, state, jobs, writer_waiting, runner, ack)
-    else:
-        jobs.writer_dispatch = ()
 
 
 @contextmanager

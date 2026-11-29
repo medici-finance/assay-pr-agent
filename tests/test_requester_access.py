@@ -14,7 +14,7 @@ import httpx
 
 from cursor_pr import cli, discovery, requester_access
 from cursor_pr.config import project_from
-from cursor_pr.poll import Jobs, ROLE_DISPATCH_SECONDS, cycle, run_review
+from cursor_pr.poll import Jobs, cycle, run_review
 
 
 class RequesterAccessTests(unittest.TestCase):
@@ -28,6 +28,12 @@ class RequesterAccessTests(unittest.TestCase):
                                         requester_ids=[], requester_policy="forge-write"))
 
     def allowed(self, project, responses):
+        return self.forge(project, responses, lambda: requester_access.allowed(project, 3, 42))
+
+    def author(self, project, responses):
+        return self.forge(project, responses, lambda: requester_access.comment_author(project, 3, 81))
+
+    def forge(self, project, responses, call):
         original = httpx.AsyncClient
 
         def response(request):
@@ -43,7 +49,7 @@ class RequesterAccessTests(unittest.TestCase):
         with patch.object(requester_access.httpx, "AsyncClient", side_effect=client), \
              patch.object(requester_access, "reviewer_token", return_value="test-token"), \
              patch.dict(os.environ, {"GITLAB_API_BASE": "https://gitlab.example/api/v4"}):
-            return requester_access.allowed(project, 3, 42)
+            return call()
 
     def test_default_policy_uses_only_numeric_allowlist(self):
         project = project_from(dict(provider="github", url=self.github.url, checkout=str(self.state),
@@ -153,7 +159,7 @@ class RequesterAccessTests(unittest.TestCase):
         threads = {3: [self.review_note(self.github, 3, 42, 81)]}
         with patch.object(discovery, "open_changes", return_value=([3], True)), \
              patch.object(discovery, "comment_threads", return_value=(threads, True)), \
-             patch("cursor_pr.poll.admit_writer_reviews", side_effect=sqlite3.OperationalError("locked")), \
+             patch.object(discovery, "record_writer_reviews", side_effect=sqlite3.OperationalError("locked")), \
              self.assertLogs("cursor_pr.poll", level="ERROR"):
             cycle(projects, self.state, jobs, since, runner)
         runner.assert_called_once()
@@ -392,7 +398,7 @@ class RequesterAccessTests(unittest.TestCase):
         self.assertTrue(jobs.recorded(project.key, 3, 82))
         self.assertFalse(jobs.recorded(project.key, 3, 83))
 
-    def test_writer_intake_budget_is_shared_and_rotates_to_the_next_project(self):
+    def test_each_writer_lookup_has_its_own_time_limit_across_projects(self):
         second = project_from(dict(provider="github", url="https://github.com/acme/other", checkout=str(self.state),
                                    requester_ids=[], requester_policy="forge-write"))
         projects = {project.key: project for project in (self.github, second)}
@@ -400,10 +406,9 @@ class RequesterAccessTests(unittest.TestCase):
         jobs = Jobs(self.state)
         current = 100
 
-        def lookup(project, number, author, *, deadline=None):
+        def lookup(project, number, author):
             nonlocal current
-            self.assertEqual(deadline, current + discovery.ROLE_SECONDS_PER_POLL)
-            current = deadline
+            current += 4  # Each lookup is slow but within its own limit.
             return None
 
         def threads(project, numbers):
@@ -414,13 +419,11 @@ class RequesterAccessTests(unittest.TestCase):
              patch.object(discovery.time, "monotonic", side_effect=lambda: current), \
              patch.object(requester_access, "allowed", side_effect=lookup) as allowed:
             cycle(projects, self.state, jobs, since)
-            self.assertEqual(allowed.call_count, 1)
-            cycle(projects, self.state, jobs, since)
         self.assertEqual([call.args[0].key for call in allowed.call_args_list], list(projects))
         for project in projects.values():
             self.assertFalse(jobs.recorded(project.key, 3, 81))
 
-    def test_queued_writer_checks_share_a_deadline_without_delaying_numeric_requests_or_counting_attempts(self):
+    def test_queued_writer_checks_do_not_delay_numeric_requests_or_count_attempts(self):
         numeric = project_from(dict(provider="github", url="https://github.com/acme/numeric",
                                     checkout=str(self.state), requester_ids=[7]))
         projects = {project.key: project for project in (self.github, numeric)}
@@ -436,15 +439,11 @@ class RequesterAccessTests(unittest.TestCase):
             jobs.enqueue(self.github.key, number, 80 + number, author=number + 38)
         jobs.enqueue(numeric.key, 31, 111)  # A legacy allowlist row has no stored author.
         jobs.enqueue(numeric.key, 32, 112, author=7)
-        current = 100
         events = []
 
-        def lookup(project, number, author, *, deadline):
-            nonlocal current
+        def lookup(project, number, author):
             self.assertEqual(project, self.github)
-            self.assertEqual(deadline, current + ROLE_DISPATCH_SECONDS)
             events.append(("verify", number))
-            current = deadline
             return None
 
         def run(project, number, state):
@@ -453,16 +452,136 @@ class RequesterAccessTests(unittest.TestCase):
             return "reviewed"
 
         with patch.object(discovery, "open_changes", return_value=([], True)), \
-             patch.object(discovery.time, "monotonic", side_effect=lambda: current), \
              patch.object(requester_access, "allowed", side_effect=lookup):
             cycle(projects, self.state, jobs, since, run)
             cycle(projects, self.state, jobs, since, run)
-        self.assertEqual(events, [("run", 31), ("run", 32), ("verify", 3), ("verify", 4)])
+        verified = [("verify", number) for number in range(3, 31)]
+        self.assertEqual(events, [("run", 31), ("run", 32), *verified, *verified])
         with sqlite3.connect(jobs.path) as db:
             rows = db.execute("""SELECT number, status, attempts, head, prepared FROM requests
                 WHERE project=? ORDER BY rowid""", (self.github.key,)).fetchall()
         self.assertEqual(rows, [(3, "queued", 1, "a" * 40, "prior report"),
                                 *((number, "queued", 0, "", None) for number in range(4, 31))])
+
+    def test_a_slow_role_lookup_leaves_gitlab_note_verification_its_own_time(self):
+        project = self.gitlab
+        since = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        jobs = Jobs(self.state)
+        current = 100
+
+        def lookup(project, number, author):
+            nonlocal current
+            current += 4
+            return True
+
+        def note_read(project, number, note, *, deadline):
+            nonlocal current
+            self.assertEqual(deadline, current + discovery.NOTE_SECONDS)
+            current += 4
+            return dict(id=note["databaseId"])
+
+        with patch.object(discovery, "open_changes", return_value=([3], True)), \
+             patch.object(discovery, "comment_threads", return_value=({3: [self.review_note(project, 3, 42, 81)]}, True)), \
+             patch.object(discovery.time, "monotonic", side_effect=lambda: current), \
+             patch.object(discovery, "verified_gitlab_note", side_effect=note_read), \
+             patch.object(requester_access, "allowed", side_effect=lookup):
+            discovery.poll_project(project, jobs, since)
+        self.assertTrue(jobs.recorded(project.key, 3, 81))
+        self.assertEqual(jobs.requester((project.key, 3, 81)), 42)
+
+    def test_a_passed_role_check_is_reused_briefly_when_only_the_note_read_failed(self):
+        project = self.gitlab
+        since = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        jobs = Jobs(self.state)
+        current = 100
+        reads = [httpx.ConnectError("note read failed"), dict(id=81), httpx.ConnectError("note read failed"),
+                 dict(id=82)]
+
+        def note_read(project, number, note, *, deadline):
+            result = reads.pop(0)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        notes = [self.review_note(project, 3, 42, 81)]
+        with patch.object(discovery, "open_changes", return_value=([3], True)), \
+             patch.object(discovery, "comment_threads", side_effect=lambda *_: ({3: notes}, True)), \
+             patch.object(discovery.time, "monotonic", side_effect=lambda: current), \
+             patch("cursor_pr.poll.time.monotonic", side_effect=lambda: current), \
+             patch.object(discovery, "verified_gitlab_note", side_effect=note_read), \
+             patch.object(requester_access, "allowed", return_value=True) as lookup, \
+             self.assertLogs("cursor_pr.discovery", level="ERROR"):
+            discovery.poll_project(project, jobs, since)
+            current += discovery.ROLE_CACHE_SECONDS - 1
+            discovery.poll_project(project, jobs, since)
+            self.assertTrue(jobs.recorded(project.key, 3, 81))
+            self.assertEqual(lookup.call_count, 1)
+            # After the cache expires, intake asks the forge again.
+            notes = [self.review_note(project, 3, 42, 82)]
+            current += 2
+            discovery.poll_project(project, jobs, since)
+            discovery.poll_project(project, jobs, since)
+        self.assertTrue(jobs.recorded(project.key, 3, 82))
+        self.assertEqual(lookup.call_count, 2)
+
+    def test_allowlist_intake_keeps_the_author_for_a_later_switch_to_forge_write(self):
+        allowlist = project_from(dict(provider="github", url=self.github.url, checkout=str(self.state),
+                                      requester_ids=[42]))
+        since = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        jobs = Jobs(self.state)
+        with patch.object(discovery, "open_changes", return_value=([3], True)), \
+             patch.object(discovery, "comment_threads", return_value=({3: [self.review_note(allowlist, 3, 42, 81)]}, True)):
+            discovery.poll_project(allowlist, jobs, since)
+        self.assertEqual(jobs.requester((allowlist.key, 3, 81)), 42)
+        runner = Mock(return_value="reviewed")
+        with patch.object(discovery, "open_changes", return_value=([], True)), \
+             patch.object(requester_access, "allowed", return_value=True) as access:
+            cycle({self.github.key: self.github}, self.state, jobs, {self.github.key: since}, runner)
+        access.assert_called_once_with(self.github, 3, 42)
+        runner.assert_called_once()
+
+    def test_a_queued_row_without_an_author_recovers_it_from_its_comment_or_fails_closed(self):
+        since = {self.github.key: datetime(2026, 1, 1, tzinfo=timezone.utc)}
+        jobs = Jobs(self.state)
+        for number in (3, 4, 5):
+            jobs.enqueue(self.github.key, number, 80 + number)  # Queued before authors were stored.
+        runner = Mock(return_value="reviewed")
+        ack = Mock()
+        authors = {83: 42, 84: False, 85: None}
+        with patch.object(discovery, "open_changes", return_value=([], True)), \
+             patch.object(requester_access, "comment_author",
+                          side_effect=lambda project, number, comment: authors[comment]) as recover, \
+             patch.object(requester_access, "allowed", return_value=True) as access, \
+             self.assertLogs("cursor_pr.poll", level="WARNING"):
+            cycle({self.github.key: self.github}, self.state, jobs, since, runner)
+        self.assertEqual(recover.call_count, 3)
+        access.assert_called_once_with(self.github, 3, 42)
+        self.assertEqual(jobs.requester((self.github.key, 3, 83)), 42)
+        runner.assert_called_once()
+        self.assertEqual(runner.call_args.args[1], 3)
+        with sqlite3.connect(jobs.path) as db:
+            states = dict(db.execute("SELECT number, status FROM requests").fetchall())
+        self.assertEqual(states[4], "failed")
+        self.assertEqual(states[5], "queued")
+        self.assertIsNone(jobs.requester((self.github.key, 5, 85)))
+
+    def test_comment_author_reads_the_request_comment_on_the_same_change(self):
+        comment = {"id": 81, "issue_url": "https://api.github.com/repos/acme/app/issues/3",
+                   "user": {"id": 42, "type": "User"}}
+        path = "/repos/acme/app/issues/comments/81"
+        self.assertEqual(self.author(self.github, {path: (200, comment)}), 42)
+        for result in ((404, {}), (200, dict(comment, issue_url="https://api.github.com/repos/acme/app/issues/4")),
+                       (200, dict(comment, user={"id": 42, "type": "Bot"}))):
+            with self.subTest(result=result):
+                self.assertIs(self.author(self.github, {path: result}), False)
+        self.assertIsNone(self.author(self.github, {path: (500, {})}))
+        note = {"id": 81, "noteable_iid": 3, "system": False, "author": {"id": 42, "bot": False}}
+        path = "/api/v4/projects/acme%2Fapp/merge_requests/3/notes/81"
+        self.assertEqual(self.author(self.gitlab, {path: (200, note)}), 42)
+        for result in ((404, {}), (200, dict(note, system=True)), (200, dict(note, author={"id": 42, "bot": True}))):
+            with self.subTest(result=result):
+                self.assertIs(self.author(self.gitlab, {path: result}), False)
+        self.assertIsNone(self.author(self.gitlab, {path: (503, {})}))
 
     @staticmethod
     def review_note(project, number, author, comment):

@@ -18,7 +18,11 @@ from .source import ReviewError, reviewer_token, run_forge
 
 log = logging.getLogger(__name__)
 ROLE_LOOKUPS_PER_PROJECT = 16
-ROLE_SECONDS_PER_POLL = 5
+# Each forge call has its own time limit, so no lookup can use up the time of the next one.
+NOTE_SECONDS = 15
+# A writer check that passed at intake is kept briefly, so retrying a note read does not repeat it.
+# Only intake uses it: dispatch and every model pass check the current role again.
+ROLE_CACHE_SECONDS = 60
 # A request is a comment holding exactly one of these commands. The value is the review tier, or
 # "visual" for the comment that explains the change instead of looking for defects in it.
 # "help" is the comment that lists these commands, which no model takes part in.
@@ -253,15 +257,16 @@ def refresh_shepherd_commands(queue, project, number):
     return shepherd_commands(queue, project, number, notes, queue.activated(project.key), True)[1]
 
 
-def record_review(project, jobs, number, note, acknowledge, *, author=None, deadline=None):
+def record_review(project, jobs, number, note, acknowledge, *, bounded=False):
     """Queue a confirmed review, return None for a retry or False for a refused note."""
     comment = note["databaseId"]
     if project.provider == "gitlab":
         try:
-            if deadline is None:
+            if not bounded:
                 public = public_gitlab_request(project, number, note)
             else:
-                public = verified_gitlab_note(project, number, note, deadline=deadline) is not None
+                public = verified_gitlab_note(project, number, note,
+                                              deadline=time.monotonic() + NOTE_SECONDS) is not None
         except (OSError, ValueError, ReviewError, httpx.HTTPError, RecursionError):
             log.exception("Could not verify GitLab note %s!%d/%d", project.slug, number, comment)
             return None
@@ -271,53 +276,41 @@ def record_review(project, jobs, number, note, acknowledge, *, author=None, dead
     tier = COMMANDS[note["body"].strip()]
     if tier != "regular":
         jobs.set_tier(project.key, number, comment, tier)
-    jobs.enqueue(project.key, number, comment, acknowledge=acknowledge, author=author)
+    # The author is kept under either policy, so a later switch to forge write access can check it.
+    jobs.enqueue(project.key, number, comment, acknowledge=acknowledge, author=note["authorId"])
     return True
 
 
-def record_writer_reviews(project, jobs, candidates, acknowledge, deadline):
+def record_writer_reviews(project, jobs, candidates, acknowledge):
     # Keep earlier untried notes at the front even when new changes are listed first.
-    # Retried notes go to the end, and only an identity checked in this window can advance.
+    # Retried notes go to the end, and at most ROLE_LOOKUPS_PER_PROJECT identities are looked up per poll.
     pending = dict.fromkeys(key for key in jobs.role_pending.get(project.key, ()) if key in candidates)
     pending.update(dict.fromkeys(candidates))
-    checked, retry = {}, []
+    checked, retry, lookups = {}, [], 0
     for key in list(pending):
-        if time.monotonic() >= deadline:
-            break
         number, author, comment = key
         identity = number, author
         if identity not in checked:
-            if len(checked) >= ROLE_LOOKUPS_PER_PROJECT:
+            if jobs.role_cached(project.key, number, author):
+                checked[identity] = True
+            elif lookups >= ROLE_LOOKUPS_PER_PROJECT:
                 continue
-            checked[identity] = requester_access.allowed(project, number, author, deadline=deadline)
+            else:
+                lookups += 1
+                checked[identity] = requester_access.allowed(project, number, author)
+                jobs.cache_role(project.key, number, author, checked[identity])
         pending.pop(key)
         decision = checked[identity]
         if decision is False:
             jobs.enqueue(project.key, number, comment, "ignored")
-        elif decision is not True or time.monotonic() >= deadline or record_review(
-                project, jobs, number, candidates[key], acknowledge, author=author, deadline=deadline) is None:
+        elif decision is not True or record_review(
+                project, jobs, number, candidates[key], acknowledge, bounded=True) is None:
             retry.append(key)
     pending.update(dict.fromkeys(retry))
     jobs.role_pending[project.key] = tuple(pending)
 
 
-def admit_writer_reviews(projects, jobs, by_project, acknowledge):
-    deadline = time.monotonic() + ROLE_SECONDS_PER_POLL
-    candidates = {key: notes for key, notes in by_project.items() if notes}
-    pending = dict.fromkeys(key for key in jobs.role_projects if key in candidates)
-    pending.update(dict.fromkeys(candidates))
-    for key in list(pending):
-        if time.monotonic() >= deadline:
-            break
-        pending.pop(key)
-        record_writer_reviews(projects[key], jobs, candidates[key], acknowledge, deadline)
-        if jobs.role_pending[key]:
-            pending[key] = None
-    jobs.role_projects = tuple(pending)
-
-
-def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, review_numbers=(), seen=None,
-                 writer_candidates=None):
+def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, review_numbers=(), seen=None):
     """Read new requests; return how many open changes were read and how many were left for a later cycle.
 
     idle is (poll interval, cap). A change whose complete read found nothing new waits twice as long
@@ -389,11 +382,8 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
             jobs.observed(project.key, [(number, *signature(notes), number in active)
                                         for number, notes in threads.items() if complete or number in active],
                           time.time(), *idle)
-    if project.requester_policy == requester_access.FORGE_WRITE:
-        if writer_candidates is None:
-            admit_writer_reviews({project.key: project}, jobs, {project.key: candidates}, ack is not None)
-        else:
-            writer_candidates[project.key] = candidates
+    if candidates:
+        record_writer_reviews(project, jobs, candidates, ack is not None)
     if handoff_failed:
         # Public requests from this read have been recorded. A discovered stop may still
         # be uncommitted, so the caller must defer this project's private inference until the next read.

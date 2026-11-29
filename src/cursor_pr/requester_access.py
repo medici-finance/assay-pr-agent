@@ -111,11 +111,11 @@ async def gitlab_writer(client, project, number, author):
             and type(member.get("access_level")) is int and member["access_level"] in (30, 40, 50))
 
 
-async def permission(base, headers, options, deadline, check, project, number, author):
+async def permission(base, headers, options, deadline, check, project, *args):
     async with asyncio.timeout(deadline - time.monotonic()):
         async with httpx.AsyncClient(base_url=base, headers=headers, timeout=REQUEST_SECONDS,
                                      follow_redirects=False, **options) as client:
-            return await check(client, project, number, author)
+            return await check(client, project, *args)
 
 
 async def gitlab_note(url, token, deadline):
@@ -128,23 +128,38 @@ async def gitlab_note(url, token, deadline):
     return note
 
 
-def allowed(project, number, author, *, deadline=None):
-    """True authorizes, False denies, and None withholds authorization pending a reliable read."""
-    if type(author) is not int or author < 1:
+async def github_comment_author(client, project, number, comment):
+    note = await get(client, f"/repos/{project.slug}/issues/comments/{comment}", missing_ok=True)
+    if note is None:
         return False
-    if project.requester_policy == ALLOWLIST:
-        return author in project.requesters
-    if project.requester_policy != FORGE_WRITE:
+    user = note.get("user")
+    if (object_id(note) != comment or note.get("issue_url") != f"https://api.github.com/repos/{project.slug}/issues/{number}"
+            or object_id(user) is None or user.get("type") != "User"):
         return False
-    now = time.monotonic()
-    deadline = min(deadline, now + REQUEST_SECONDS) if deadline is not None else now + REQUEST_SECONDS
+    return object_id(user)
+
+
+async def gitlab_comment_author(client, project, number, comment):
+    repo = f"/projects/{quote(project.slug, safe='')}"
+    note = await get(client, f"{repo}/merge_requests/{number}/notes/{comment}", limit=MAX_GITLAB_MR_BYTES,
+                     missing_ok=True)
+    if note is None:
+        return False
+    author = note.get("author")
+    if (object_id(note) != comment or note.get("noteable_iid") != number or note.get("system") is not False
+            or object_id(author) is None or author.get("bot")):
+        return False
+    return object_id(author)
+
+
+def forge_call(project, github, gitlab, *args):
+    """Run one bounded read on the target forge: its value, False when it cannot apply, None when unreliable."""
+    deadline = time.monotonic() + REQUEST_SECONDS
     try:
-        if deadline <= now:
-            return None
         if project.provider == "github":
             if project.url != "https://github.com/" + project.slug:
                 return False
-            base, check = "https://api.github.com", github_writer
+            base, check = "https://api.github.com", github
             headers = {"Authorization": "Bearer " + reviewer_token("github", project.slug, project.checkout,
                                                                    deadline=deadline),
                        "Accept": "application/vnd.github+json"}
@@ -154,9 +169,27 @@ def allowed(project, number, author, *, deadline=None):
             if base != os.getenv("GITLAB_API_BASE", "").rstrip("/"):
                 return False
             headers = {"PRIVATE-TOKEN": reviewer_token("gitlab", project.slug, project.checkout, deadline=deadline)}
-            options, check = client_options(), gitlab_writer
-        decision = asyncio.run(permission(base, headers, options, deadline, check, project, number, author))
-        return decision if time.monotonic() < deadline else None
+            options, check = client_options(), gitlab
+        result = asyncio.run(permission(base, headers, options, deadline, check, project, *args))
+        return result if time.monotonic() < deadline else None
     except (httpx.HTTPError, ReviewError, OSError, subprocess.SubprocessError, ValueError,
             AttributeError, TypeError, KeyError, RecursionError):
         return None
+
+
+def allowed(project, number, author):
+    """True authorizes, False denies, and None withholds authorization pending a reliable read."""
+    if type(author) is not int or author < 1:
+        return False
+    if project.requester_policy == ALLOWLIST:
+        return author in project.requesters
+    if project.requester_policy != FORGE_WRITE:
+        return False
+    return forge_call(project, github_writer, gitlab_writer, number, author)
+
+
+def comment_author(project, number, comment):
+    """The account id that wrote a request comment on this change, False if there is none, None when unknown."""
+    if type(comment) is not int or comment < 1:
+        return False
+    return forge_call(project, github_comment_author, gitlab_comment_author, number, comment)
