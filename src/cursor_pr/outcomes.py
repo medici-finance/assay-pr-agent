@@ -143,7 +143,8 @@ def apply(db, plan):
     earlier = db.execute("""SELECT head, path, start, "end", digest, cited FROM findings
                          WHERE project=? AND number=? AND head<>? AND status='open'""",
                          (project, number, head)).fetchall()
-    new = [row for row in rows if tuple(row[:4]) not in recorded]
+    # One identity is one sighting, even if the review repeated a finding.
+    new = list({tuple(row[:4]): row for row in rows if tuple(row[:4]) not in recorded}.values())
 
     for path, start, end, key, raw in rows:
         identity = (path, start, end, key)

@@ -353,6 +353,22 @@ class OutcomeTests(unittest.TestCase):
         self.assertEqual((posted["publication"], code), ("posted-or-already-present", 0))
         self.assertNotIn("outcomes", posted)
 
+    def test_stale_counts_without_a_plan_are_not_published(self):
+        head = "a" * 40
+        report = {"provider": "cursor", "source": CHANGE_URL, "state": "reviewed", "head": head,
+                  "cursor_invocations": 1, "cursor_usage": None, "outcomes": {"fixed": 1}}
+        args = cli.parser().parse_args(["--change", "org/repo#7", "--post"])
+        with patch.object(cli, "execute", return_value=(report, 0)), \
+             patch.object(cli.receipt, "build", return_value={}), patch.object(cli, "publish") as publish:
+            posted, code = cli.run_request(args)
+        self.assertNotIn("outcomes", publish.call_args.args[2])
+        self.assertEqual((posted["publication"], code), ("posted-or-already-present", 0))
+
+    def test_a_finding_repeated_within_one_review_is_still_one_repeat(self):
+        shown = anchors({"a.py": ["before()", "suspect()", "after()"]})
+        self.record("a", [finding("a.py", 2)], shown)
+        self.assertEqual(self.record("b", [finding("a.py", 2), finding("a.py", 2)], shown), {"open": 1, "repeated": 1})
+
     def test_outcome_counts_do_not_change_the_publication_identity(self):
         head = "b" * 40
         report = {"provider": "cursor", "state": "reviewed", "findings": [], "checks": [], "omitted": [],

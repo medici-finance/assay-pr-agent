@@ -1198,9 +1198,10 @@ def visual_review(args, change, files, all_files, checks, static, qualgen, drift
 def run_request(args):
     args.outcome_evidence = None
     report, code = execute(args)
+    # Counts are shown only when this run previews them from the ledger.
+    report.pop("outcomes", None)
     if not os.getenv("REVIEW_STATE_DIR"):
         report.pop("_outcome_plan", None)
-        report.pop("outcomes", None)
     with ExitStack() as resources:
         if args.post and (args.outcome_evidence or "_outcome_plan" in report):
             locked = False
