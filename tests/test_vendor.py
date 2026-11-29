@@ -50,7 +50,7 @@ AWKWARD = {
     "context-only hunk": "@@ -1 +1 @@\n-a\n+b\n@@ -5,1 +5,1 @@\n c\n",
     "long and non-ASCII lines": "@@ -1,2 +1,2 @@\n é\n-ü\n+日本語" + "x" * 5000 + "\n",
 }
-RUBRIC = "89e3d485512703208c21a8251a4ef43b9bf9a4f27ab6ed10e256b35ff32b02ae"
+RUBRIC = "97410f70e821998570c7851bd5c575a97b48ec53f36b9949d3026f7f4e0cebf4"
 
 
 def digest(text):
@@ -67,7 +67,7 @@ class VendoredTests(unittest.TestCase):
     def test_the_rubric_asks_for_what_parse_answer_reads(self):
         for field in ("class PRReview", "review: Review", "key_issues_to_review: List[KeyIssuesComponentLink]",
                       "relevant_file: str", "issue_header: str", "issue_content: str", "start_line: int",
-                      "end_line: int", "relevant_code: str", "(0-__MAX_FINDINGS__ issues)", "a JSON object"):
+                      "end_line: int", "severity: Literal", "relevant_code: str", "(0-__MAX_FINDINGS__ issues)", "a JSON object"):
             self.assertIn(field, engine.RUBRIC)
         # The answer is strict JSON with one list read back: nothing asks for YAML or fields that are discarded.
         for gone in ("YAML", "yaml", "relevant_tests", "security_concerns", "ticket", "```"):

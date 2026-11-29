@@ -1,306 +1,249 @@
-"""What becomes of posted findings: fixed, left unchanged, gone from the change, or raised again at a later review.
-
-`fixed` needs evidence that the cited code changed: the later diff shows the cited place, next to a
-neighboring line recorded when the finding was posted, holding other code. Code that left the diff
-without such evidence (the change to that file or hunk was reverted, or a rebase moved it into the
-base) is `gone`, and does not count as fixed.
-"""
+"""Record posted finding sightings. Link only unambiguous repeats."""
 import hashlib
 import json
+import math
+from collections import Counter, defaultdict
 from contextlib import closing, contextmanager
 import fcntl
 import os
 import sqlite3
+import stat
+import sys
+import time
 
 NAME = "outcomes.sqlite3"
-# A finding raised again is tracked by its newer row, so only open and unaddressed rows are resolved again.
-OPEN = ("open", "unaddressed")
+VERSION = 3
+# A stalled run must not hold up the commits of others.
+LOCK_WAIT_SECONDS = 10
+
+
+def scope(address):
+    project, _, number = address.rpartition("/")
+    return project, int(number)
 
 
 def digest(finding):
-    return hashlib.sha256((finding["title"] + "\n" + finding["message"]).encode()).hexdigest()[:16]
+    return hashlib.sha256(json.dumps([finding["title"], finding["message"]]).encode()).hexdigest()[:16]
 
 
-def normalize(line):
-    return line.rstrip("\r\n") if line.strip() else ""
+def thread_id(head, path, start, end, key):
+    return hashlib.sha256(json.dumps([head, path, start, end, key]).encode()).hexdigest()[:24]
 
 
-def shown_lines(anchors, *, exact=True):
-    return [(n, text if exact else text.lstrip())
-            for n, value in sorted(anchors.items()) if (text := normalize(value))]
+def citation(finding, anchors, complete):
+    start, end = finding["line"], finding["end_line"]
+    result = {"title": finding["title"], "source": [], "unique": False, "context": [], "anchored": False}
+    if end - start >= len(anchors) or any(n not in anchors for n in range(start, end + 1)):
+        return result
+    source = [anchors[n].removesuffix("\n") for n in range(start, end + 1)]
+    result["source"] = source
+    if not complete or not any(line.strip() for line in source):
+        return result
+
+    # A skipped part of the patch could contain another occurrence. Compare complete
+    # numbered runs, so a quote cannot be found across the gap between two hunks.
+    lines = {n: line.removesuffix("\n") for n, line in anchors.items()}
+    first = source[0]
+    occurrences = 0
+    for n, value in lines.items():
+        if value == first and all(line == lines.get(n + offset) for offset, line in enumerate(source)):
+            occurrences += 1
+            if occurrences > 1:
+                return result
+    result["unique"] = True
+    neighbors = [lines.get(n) for n in (start - 1, end + 1)]
+    result["context"] = neighbors
+    if all(line and line.strip() for line in neighbors):
+        counts = Counter(lines.values())
+        result["anchored"] = all(counts[line] == 1 for line in neighbors)
+    return result
 
 
-def source_lines(shown, anchors):
-    return [anchors[n].rstrip("\r\n") for n in range(shown[0][0], shown[-1][0] + 1)]
+def loaded(raw):
+    """A stored citation, or None for one that cannot be read."""
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        return None
 
 
-def occurrences(shown, quoted, anchors, source=None):
-    for start in range(len(shown) - len(quoted) + 1):
-        window = shown[start:start + len(quoted)]
-        if [text for _, text in window] == quoted and contiguous(anchors, window[0][0], window[-1][0]):
-            if source is None or source_lines(window, anchors) == source:
-                yield start
-
-
-def contiguous(numbers, low, high):
-    return high - low < len(numbers) and all(n in numbers for n in range(low, high + 1))
-
-
-def context(shown, start, end, anchors):
-    before = shown[start - 1][1] if start and contiguous(anchors, shown[start - 1][0], shown[start][0]) else ""
-    after = (shown[end][1] if end < len(shown) and contiguous(anchors, shown[end - 1][0], shown[end][0]) else "")
-    return before, after
-
-
-def cited(finding, anchors):
-    """Keep the cited code and the visible neighbors within the same hunk."""
-    numbers = anchors.get(finding["path"], {})
-    shown = shown_lines(numbers)
-    before = sum(n < finding["line"] for n, _ in shown)
-    through = sum(n <= finding["end_line"] for n, _ in shown)
-    if through == before or not contiguous(numbers, finding["line"], finding["end_line"]):
-        return {"lines": [], "context": ("", ""), "duplicates": False, "exact": True}
-    window = shown[before:through]
-    quoted = [text for _, text in window]
-    source = source_lines(window, numbers)
-    neighbors = context(shown, before, through, numbers)
-    texts = [text for _, text in shown]
-    return {"lines": quoted, "source": source, "context": neighbors,
-            "fix_context": [text if text and texts.count(text) == 1 else "" for text in neighbors],
-            "duplicates": sum(1 for _ in occurrences(shown, quoted, numbers, source)) > 1, "exact": True}
-
-
-def citation_span(prior, shown, anchors):
-    """Find the visible portion of the original location using its unique neighbors."""
-    texts = [text for _, text in shown]
-    neighbors = recorded_context(prior)
-    before, after = (texts.index(text) if text and texts.count(text) == 1 else None for text in neighbors)
-    if before is not None and after is not None:
-        if before < after and contiguous(anchors, shown[before][0], shown[after][0]):
-            return before + 1, after, "both"
-    elif before is not None:
-        end = before + 1
-        while end < len(shown) and contiguous(anchors, shown[end - 1][0], shown[end][0]):
-            end += 1
-        return before + 1, end, "before"
-    elif after is not None:
-        start = after
-        while start and contiguous(anchors, shown[start - 1][0], shown[start][0]):
-            start -= 1
-        return start, after, "after"
+def linkable(raw):
+    """The citation if it can identify a repeat; a stored row that cannot be read stays unlinked."""
+    cited = loaded(raw)
+    try:
+        if isinstance(cited, dict) and cited.get("unique"):
+            source = tuple(cited["source"])
+            hash(source)
+            return dict(cited, source=source, context=list(cited["context"]), anchored=bool(cited["anchored"]))
+    except (TypeError, ValueError, KeyError):
+        pass
     return None
 
 
-def same_context(old, current):
-    return any(before and before == after for before, after in zip(old, current, strict=True))
+def set_aside_unsupported(database):
+    """Move a ledger written by a pre-release build, or a file that is not a database, out of the way.
 
-
-def recorded_context(prior):
-    if prior.get("exact"):
-        return prior.get("fix_context", ("", ""))
-    return tuple(text if adjacent else "" for text, adjacent
-                 in zip(prior["context"], prior.get("adjacent", (False, False)), strict=True))
-
-
-def disposition(prior, anchors, start):
-    """Classify the visible source after checking it is at the recorded location."""
-    if isinstance(prior, list):
-        return "unaddressed" if len(prior) == 1 and " ".join(anchors.get(start, "").split()) == prior[0] else "gone"
-    shown = shown_lines(anchors, exact=prior.get("exact", False))
-    quoted = prior["lines"]
-    matches = list(occurrences(shown, quoted, anchors, prior.get("source")))
-    if span := citation_span(prior, shown, anchors):
-        low, high, side = span
-        relocated = False
-        for index in matches:
-            end = index + len(quoted)
-            if low <= index and end <= high:
-                if side == "both" or (side == "before" and index == low) or (side == "after" and end == high):
-                    return "unaddressed"
-                relocated = True
-        # With only one anchor, relocated identical code leaves the original location ambiguous.
-        if prior.get("exact") and not relocated and (side == "both" or high - low >= len(quoted)):
-            return "fixed"
-    elif not any(recorded_context(prior)) and not prior["duplicates"] and len(matches) == 1:
-        if shown[matches[0]][0] == start:
-            return "unaddressed"
-    return "gone"
-
-
-def covers_bracketed_location(finding, prior, anchors):
-    """Allow the new citation to include an old neighbor if it still cites the original location."""
-    shown = shown_lines(anchors, exact=prior.get("exact", False))
-    span = citation_span(prior, shown, anchors)
-    if not span or span[2] != "both":
-        return False
-    low, high, _ = span
-    first, last = finding["line"], finding["end_line"]
-    if low == high or not (shown[low - 1][0] <= first <= shown[high - 1][0]
-                           and shown[low][0] <= last <= shown[high][0]):
-        return False
-    quoted = prior["lines"]
-    matches = [index for index in occurrences(shown, quoted, anchors, prior.get("source"))
-               if low <= index and index + len(quoted) <= high]
-    # A nearby new warning must not take over an unchanged original occurrence.
-    if not matches:
-        return first <= shown[low][0] and shown[high - 1][0] <= last
-    if len(matches) != 1:
-        return False
-    index = matches[0]
-    old_first, old_last = shown[index][0], shown[index + len(quoted) - 1][0]
-    return (first <= old_first <= old_last <= last) or (old_first <= first <= last <= old_last)
-
-
-def repeated_at(path, start, old, prior, evidence, anchors):
-    for index, (finding, key, current) in enumerate(evidence):
-        if finding["path"] != path or key != old:
-            continue
-        if isinstance(prior, list):
-            if finding["line"] == start and prior == [" ".join(line.split()) for line in current["lines"]]:
-                return index
-            continue
-        exact = prior.get("exact", False)
-        lines = current["lines"] if exact else [line.lstrip() for line in current["lines"]]
-        neighbors = recorded_context(current)
-        if not exact:
-            neighbors = [line.lstrip() for line in neighbors]
-        old_context = recorded_context(prior)
-        anchored = same_context(old_context, neighbors)
-        bracketed = all(old and old == new for old, new in zip(old_context, neighbors, strict=True))
-        same_line = not any(old_context) and not prior["duplicates"] and not current["duplicates"] and finding["line"] == start
-        if bracketed or (prior["lines"] == lines and not current["duplicates"] and (anchored or same_line)):
-            return index
-        if lines and covers_bracketed_location(finding, prior, anchors):
-            return index
-    return None
+    Nothing is migrated. A ledger from a newer build is left alone and refused when it is opened.
+    Runs that set a ledger aside take turns, so none can move a ledger another has just started.
+    """
+    lock = os.open(database.with_name(f"{database.name}.lock"), os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(lock).st_mode):
+            raise OSError("The finding ledger lock must be a regular file")
+        deadline = time.monotonic() + LOCK_WAIT_SECONDS
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Another run is setting the finding ledger aside") from None
+                time.sleep(0.05)
+        if not database.exists():
+            return
+        with closing(sqlite3.connect(database)) as db:
+            try:
+                version = db.execute("PRAGMA user_version").fetchone()[0]
+                unsupported = version < VERSION and db.execute(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table'").fetchone()[0]
+            except sqlite3.DatabaseError as err:
+                if type(err) is not sqlite3.DatabaseError:  # A busy or locked ledger is not set aside.
+                    raise
+                unsupported = True
+        if not unsupported:
+            return
+        aside = database.with_name(f"{database.name}.unsupported-{time.time_ns()}")
+        os.rename(database, aside)
+    finally:
+        os.close(lock)
+    print(f"cursor-review: set aside an unsupported finding ledger as {aside.name}", file=sys.stderr)
 
 
 @contextmanager
 def ledger(state, *, persist):
+    """Open the ledger of facts: each posted sighting and when each head was first reviewed."""
     database = state / NAME
+    if database.is_symlink() or (database.exists() and not database.is_file()):
+        raise OSError("The finding ledger must be a regular database file, not a symlink")
     if persist:
-        fd = os.open(database, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        if database.exists():
+            set_aside_unsupported(database)
+        fd = os.open(database, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
         try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError("The finding ledger must be a regular database file")
             os.fchmod(fd, 0o600)
         finally:
             os.close(fd)
-    # A preview for the first post does not create a database file.
+    # A read without persist does not create a database file.
     with closing(sqlite3.connect(database if persist or database.exists() else ":memory:")) as db:
         db.execute("BEGIN IMMEDIATE")
-        db.execute("""CREATE TABLE IF NOT EXISTS findings (
-            project TEXT NOT NULL, number INTEGER NOT NULL, head TEXT NOT NULL, path TEXT NOT NULL,
-            start INTEGER NOT NULL, "end" INTEGER NOT NULL, digest TEXT NOT NULL, cited TEXT NOT NULL,
-            status TEXT NOT NULL, later_head TEXT, PRIMARY KEY(project, number, head, path, start, digest))""")
-        if db.execute("PRAGMA user_version").fetchone()[0] < 1:
-            # Rows resolved before version 1 were `fixed` as soon as the cited line left the diff.
-            # That is what `gone` means now: no evidence that the code changed.
-            db.execute("UPDATE findings SET status='gone' WHERE status='fixed'")
-            db.execute("PRAGMA user_version=1")
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version != VERSION:
+            if db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table'").fetchone()[0]:
+                raise OSError("The finding ledger was written by an unsupported build")
+            db.execute("""CREATE TABLE findings (
+                project TEXT NOT NULL, number INTEGER NOT NULL, head TEXT NOT NULL, path TEXT NOT NULL,
+                start INTEGER NOT NULL, "end" INTEGER NOT NULL, digest TEXT NOT NULL, cited TEXT NOT NULL,
+                PRIMARY KEY(project, number, head, path, start, "end", digest))""")
+            db.execute("""CREATE TABLE reviewed_heads (project TEXT NOT NULL, number INTEGER NOT NULL,
+                head TEXT NOT NULL, seen REAL NOT NULL, PRIMARY KEY(project, number, head))""")
+            db.execute(f"PRAGMA user_version={VERSION}")
         yield db
         if persist:
             db.commit()
 
 
-def prepare(state, address, head, findings, anchors, changed_paths=None, complete_paths=None):
-    """Preview the summary and prepare the affected rows for the post-publication write."""
-    project, _, number = address.rpartition("/")
-    number = int(number)
-    with ledger(state, persist=False) as db:
-        evidence = [(f, digest(f), cited(f, anchors)) for f in findings]
-        unmatched = evidence.copy()
-        earlier = db.execute("""SELECT head, path, start, digest, cited, status, later_head FROM findings
-                             WHERE project=? AND number=? AND head<>?
-                             AND (status IN (?,?) OR (status IN ('fixed', 'gone') AND later_head=?)) ORDER BY rowid DESC""",
-                             (project, number, head, *OPEN, head)).fetchall()
-        updates = []
-        for previous, path, start, old, raw, status_before, later_before in earlier:
-            reverted = changed_paths is not None and path not in changed_paths
-            # A present but unshown file might have been deselected or skipped for the budget.
-            if not reverted and not anchors.get(path):
-                continue
-            prior = json.loads(raw)
-            cited_lines = prior if isinstance(prior, list) else prior["lines"]
-            repeated = repeated_at(path, start, old, prior, unmatched, anchors.get(path, {})) if cited_lines else None
-            if repeated is not None and not reverted:
-                unmatched.pop(repeated)
-                status = "repeated"
-            elif status_before not in OPEN or (not reverted and complete_paths is not None and path not in complete_paths):
-                continue
-            elif reverted or not cited_lines:
-                status = "gone"
-            else:
-                status = disposition(prior, anchors[path], start)
-            updates.append((status, previous, path, start, old, status_before, later_before))
-        rows = [(f["path"], f["line"], f["end_line"], key, json.dumps(current)) for f, key, current in evidence]
-        plan = (project, number, head, updates, rows)
-        return apply(db, plan), plan
-
-
-def enrich_citation(db, identity, end, raw):
-    """Preserve a finding's state while adding context discovered on the same head."""
-    previous_end, previous_raw = db.execute(
-        'SELECT "end", cited FROM findings WHERE project=? AND number=? AND head=? AND path=? AND start=? AND digest=?',
-        identity,
-    ).fetchone()
-    previous, current = json.loads(previous_raw), json.loads(raw)
-    if not current["lines"]:
-        return
-    if isinstance(previous, dict) and previous["lines"]:
-        if previous_end > end or current["lines"][:len(previous["lines"])] != previous["lines"]:
-            return
-        neighbors = list(current["context"])
-        unique = list(recorded_context(current))
-        # A wider citation keeps its own following neighbor and duplicate count.
-        for index, text in enumerate(previous["context"] if previous_end == end else previous["context"][:1]):
-            if not neighbors[index]:
-                neighbors[index] = text
-                unique[index] = recorded_context(previous)[index]
-            elif text == neighbors[index] and not recorded_context(previous)[index]:
-                unique[index] = ""
-        current.update(context=neighbors, fix_context=unique,
-                       duplicates=current["duplicates"] or (previous_end == end and previous["duplicates"]))
-    db.execute('UPDATE findings SET "end"=?, cited=? WHERE project=? AND number=? AND head=? AND path=? AND start=? AND digest=?',
-               (end, json.dumps(current), *identity))
+def publication_plan(address, head, findings, anchors, complete_paths, *, seen=None):
+    """Capture the reviewed sightings without opening the ledger."""
+    project, number = scope(address)
+    rows = [(f["path"], f["line"], f["end_line"], digest(f),
+             json.dumps(citation(f, anchors.get(f["path"], {}), f["path"] in complete_paths))) for f in findings]
+    # When the review started, so reviews that finish or commit out of order keep their order.
+    return dict(project=project, number=number, head=head, rows=rows, seen=time.time() if seen is None else seen)
 
 
 def apply(db, plan):
-    project, number, head, updates, rows = plan
-    # A prepared retry cannot overwrite an outcome advanced by another published review.
-    for status, previous, path, start, old, status_before, later_before in updates:
-        db.execute("""UPDATE findings SET status=?, later_head=?
-                      WHERE project=? AND number=? AND head=? AND path=? AND start=? AND digest=?
-                      AND ((status=? AND later_head IS ?)
-                           OR (status IN ('unaddressed', 'fixed', 'gone') AND later_head=? AND ?='repeated'))""",
-                   (status, head, project, number, previous, path, start, old, status_before, later_before, head, status))
+    """Record the plan's facts. Nothing derived from other sightings is stored."""
+    project, number, head, rows = (plan[key] for key in ("project", "number", "head", "rows"))
+    seen = plan.get("seen")
+    if not isinstance(seen, float) or not math.isfinite(seen):
+        seen = time.time()
+
+    # The first review of a head places it in the change's history, even when it found nothing.
+    db.execute("""INSERT INTO reviewed_heads VALUES (?,?,?,?)
+        ON CONFLICT(project, number, head) DO UPDATE SET seen=MIN(seen, excluded.seen)""", (project, number, head, seen))
+    recorded = {tuple(row[:4]): row[4] for row in db.execute(
+        'SELECT path, start, "end", digest, cited FROM findings WHERE project=? AND number=? AND head=?',
+        (project, number, head))}
     for path, start, end, key, raw in rows:
-        inserted = db.execute("INSERT OR IGNORE INTO findings VALUES (?,?,?,?,?,?,?,?,?,?)",
-                              (project, number, head, path, start, end, key, raw, "open", None))
-        if not inserted.rowcount:
-            enrich_citation(db, (project, number, head, path, start, key), end, raw)
-    counts = dict.fromkeys(("fixed", "unaddressed", "gone", "repeated", "open"), 0)
-    for status, n in db.execute("SELECT status, COUNT(*) FROM findings WHERE project=? AND number=? GROUP BY status",
-                                (project, number)):
-        counts[status] = n
-    settled = counts["fixed"] + counts["unaddressed"]
-    return dict(counts, accept_rate=round(100 * counts["fixed"] / settled) if settled else None)
+        identity = (path, start, end, key)
+        if identity not in recorded:
+            db.execute("INSERT INTO findings VALUES (?,?,?,?,?,?,?,?)", (project, number, head, *identity, raw))
+            recorded[identity] = raw
+            continue
+        prior, current = loaded(recorded[identity]), loaded(raw)
+        if (isinstance(prior, dict) and isinstance(current, dict) and current.get("unique")
+                and not prior.get("unique")
+                and (not prior.get("source") or prior["source"] == current["source"])):
+            # A complete rerun of the same head keeps the stronger evidence for the same sighting.
+            db.execute("""UPDATE findings SET cited=?
+                WHERE project=? AND number=? AND head=? AND path=? AND start=? AND "end"=? AND digest=?""",
+                (raw, project, number, head, *identity))
+            recorded[identity] = raw
+    return project, number
 
 
-def preview(state, plan):
-    with ledger(state, persist=False) as db:
-        return apply(db, plan)
+def derive(db, project, number):
+    """Replay the change's sightings in the order their heads were first reviewed.
+
+    Returns {(head, path, start, end, digest): (status, thread)}. Only facts are stored, so the
+    links always follow the recorded order, whenever each fact arrived. The open sightings stay
+    indexed by path, wording and quote across the replay, so each sighting is read once.
+    """
+    heads = defaultdict(list)
+    for head, path, start, end, key, raw in db.execute("""
+            SELECT f.head, f.path, f.start, f."end", f.digest, f.cited FROM findings f
+            LEFT JOIN reviewed_heads h ON h.project=f.project AND h.number=f.number AND h.head=f.head
+            WHERE f.project=? AND f.number=? ORDER BY COALESCE(h.seen, 0), h.rowid, f.rowid""", (project, number)):
+        heads[head].append((path, start, end, key, raw))
+    states, open_by_quote, quote_of = {}, defaultdict(dict), {}
+    for head, rows in heads.items():
+        pairs, cited = [], []
+        for path, start, end, key, raw in rows:
+            identity = (head, path, start, end, key)
+            states[identity] = ["open", thread_id(*identity)]
+            current = linkable(raw)
+            if current:
+                quote = (path, key, current["source"])
+                cited.append((identity, quote, current))
+                # Link two sightings only when each is the other's only candidate.
+                for previous, prior in open_by_quote.get(quote, {}).items():
+                    if prior["context"] == current["context"] and (
+                            start == previous[2] or (prior["anchored"] and current["anchored"])):
+                        pairs.append((previous, identity))
+        earlier_counts = Counter(previous for previous, _ in pairs)
+        later_counts = Counter(target for _, target in pairs)
+        for previous, target in pairs:
+            if earlier_counts[previous] == later_counts[target] == 1:
+                states[previous][0] = "repeated"
+                states[target][1] = states[previous][1]
+                del open_by_quote[quote_of.pop(previous)][previous]
+        for identity, quote, current in cited:
+            open_by_quote[quote][identity] = current
+            quote_of[identity] = quote
+    return {identity: tuple(state) for identity, state in states.items()}
+
+
+def summary(db, project, number):
+    counts = Counter(status for status, _ in derive(db, project, number).values())
+    return {"open": counts["open"], "repeated": counts["repeated"]}
 
 
 def commit(state, plan):
+    """Record the plan's facts, then derive the counts. A derivation error never loses the facts."""
     with ledger(state, persist=True) as db:
-        return apply(db, plan)
-
-
-@contextmanager
-def publication_lock(state, address):
-    """Serialize outcome previews with publication for a single forge change."""
-    locks = state / "outcome-locks"
-    locks.mkdir(mode=0o700, exist_ok=True)
-    key = hashlib.sha256(address.encode()).hexdigest()
-    with (locks / key).open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
+        project, number = apply(db, plan)
+        db.commit()
+        # Read after the commit, in the same connection, without taking the write lock again.
+        return summary(db, project, number)

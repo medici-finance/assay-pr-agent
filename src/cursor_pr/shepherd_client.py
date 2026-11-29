@@ -1,5 +1,6 @@
 """Shepherd worker transport. No local ledger access or reviewer verbs."""
 import hashlib
+import logging
 import os
 from pathlib import Path
 import re
@@ -10,9 +11,22 @@ import uuid
 import httpx
 
 from .credentials import durable_private_file, validate_token
+from .source import valid_sha
+
+log = logging.getLogger(__name__)
 
 # The handoff's definite answer that a request committed nothing, for example a busy ledger.
 NOT_COMMITTED = 429
+PUSH_UNKNOWN = "push-unknown"
+PUSH_ABSENT = "push-absent"
+RECOVERY_RECEIPTS = (PUSH_UNKNOWN, PUSH_ABSENT)
+
+
+def recovery_receipt(event):
+    if isinstance(event, str):
+        kind, _, candidate = event.partition(":")
+        if kind in RECOVERY_RECEIPTS and valid_sha(candidate):
+            return kind, candidate
 
 
 class Unavailable(Exception):
@@ -119,13 +133,25 @@ class RemoteQueue:
         return self.call("finish", job, status=status, reason=wire_reason, head=head)
 
     def pending_receipts(self):
-        return self.call("receipts")
+        receipts = self.call("receipts")
+        try:
+            return receipts + self.call("recovery-receipts")
+        except Unavailable as error:
+            # A handoff that predates recovery receipts has none to list (404). Any other failure
+            # leaves them pending for the next poll and must not hold back the receipts above.
+            cause = error.__cause__
+            if not (isinstance(cause, httpx.HTTPStatusError) and cause.response.status_code == 404):
+                log.warning("Could not list shepherd recovery receipts")
+            return receipts
 
     def take_receipt(self, job, event):
         return self.grant("take-receipt", job, event=event)
 
     def delivered(self, job, event):
         return self.call("delivered", job, event=event)
+
+    def receipt_current(self, job, event):
+        return self.grant("receipt-current", job, event=event)
 
     def landed(self, job, candidate):
         return self.call("landed", job, candidate=candidate)

@@ -3,7 +3,7 @@ from bisect import bisect_left, bisect_right
 from collections import defaultdict, deque
 import fcntl
 import hashlib
-from itertools import islice, product
+from itertools import islice, pairwise, product
 import json
 import os
 from pathlib import Path
@@ -17,6 +17,7 @@ from markdown_it import MarkdownIt
 import yaml
 from tiktoken import encoding_name_for_model
 
+from . import severity
 from .source import TRUNCATED, ReviewError, hunks
 from .login import auth_mode, login_directory, login_env
 from .setup import state_dir
@@ -35,6 +36,9 @@ REJECTION_DETAILS = 5
 # Rejections a diagnostic may try to explain, so that many near-copies cannot make the work unbounded.
 EXPLAIN_ATTEMPTS = 50
 OVER_LIMIT = "over the finding limit"
+VERIFICATION_TEXT_LIMIT = 80
+VERIFICATION_QUOTE_LIMIT = 240
+VERIFICATION_QUOTE_CHOICES = 8
 LINE_ENDING = re.compile(r"\r\n?|\n")
 LF_LINE_ENDING = re.compile(r"\r?\n")
 LOCKS = {"package-lock.json", "pnpm-lock.yaml", "go.sum", "npm-shrinkwrap.json"}
@@ -151,9 +155,10 @@ started = 0
 
 
 class ModelFailure(ReviewError):
-    def __init__(self, message, usage=None):
+    def __init__(self, message, usage=None, *, interrupted=False):
         super().__init__(message)
         self.usage = usage
+        self.interrupted = interrupted
 
 
 class DiffAnchors(dict):
@@ -163,6 +168,13 @@ class DiffAnchors(dict):
         head = {line.target_line_no: line for hunk in patch for line in hunk if line.target_line_no is not None}
         super().__init__((number, line.value) for number, line in head.items())
         self.added = frozenset(number for number, line in head.items() if line.is_added)
+        self.no_newline = frozenset(previous.target_line_no for hunk in patch for previous, line in pairwise(hunk)
+                                    if previous.target_line_no is not None and line.line_type == "\\")
+
+    def source_line(self, number):
+        value = self[number]
+        # Git inserts an LF before its no-newline marker, even when the source ends in a literal CR.
+        return value.removesuffix("\n") if number in self.no_newline else without_line_ending(value)
 
 
 def section(f):
@@ -271,6 +283,9 @@ def pack(files, checks, skip=frozenset(), title="", description="", *,
               "the patch, not findings, and a finding still has to cite head lines present in the shown hunks." if notices else "")
     prompt = (instructions + "\nUse only the supplied " + sources + "." + about + " Do not use tools. "
               "For code findings, state the trigger, observable behavior on base and head, and the causal change. "
+              "Rate demonstrated impact as critical for widespread loss or compromise, high for a major loss "
+              "of correctness, availability or security, medium for a bounded functional regression, or low for "
+              "a minor actionable defect. Give higher-severity defects priority within the finding limit. "
               "A scanner baseline_match can have new reachability or impact. "
               "Return one strict JSON object, "
               "without prose or fences. Example for no findings: "
@@ -313,11 +328,16 @@ def removed_excerpt(prefix, suffix, total, width, note, *, before, after):
     return rows
 
 
-def verification_rows(file, start, end, radius):
+def without_line_ending(value):
+    """Drop one patch line terminator while retaining any literal carriage return in the source."""
+    return value[:-2] if value.endswith("\r\n") else value.removesuffix("\n")
+
+
+def verification_rows(patch, start, end, radius):
     """Keep a small old-side excerpt next to an in-range head line."""
     rows = []
     removed_limit, removed_width = 4 + radius, 160 + 32 * radius
-    for hunk in hunks(file):
+    for hunk in patch:
         near = False
         prefix = []
         suffix = deque(maxlen=removed_limit)
@@ -353,20 +373,36 @@ def verification_rows(file, start, end, radius):
     return rows
 
 
-def verification(findings, files, radius=15, *, comparison=None, source_radius=None):
+def verification(findings, files, radius=15, *, comparison=None, source_radius=None, with_summary=True):
     """A second, small prompt: the findings and the patch lines they cite, to be filtered."""
     by_path = {f.path: f for f in files}
-    shown = []
+    shown, quote_choices = [], []
     for finding in findings:
         start, end = finding["line"] - radius, finding["end_line"] + radius
         file = by_path[finding["path"]]
-        rows = verification_rows(file, start, end, radius)
+        patch = hunks(file)
+        rows = verification_rows(patch, start, end, radius)
+        if with_summary:
+            quote_choices.append(verification_quote_choices(DiffAnchors(patch), finding["line"], finding["end_line"]))
         if comparison is not None:
             window = radius if source_radius is None else source_radius
             rows += comparison(file, finding["line"], finding["end_line"], window)
         shown.append(f"## {finding['path']} around lines {finding['line']}-{finding['end_line']}\n" + "\n".join(rows))
     listed = [{"relevant_file": f["path"], "start_line": f["line"], "end_line": f["end_line"],
-               "issue_header": f["title"], "issue_content": f["message"]} for f in findings]
+               "issue_header": f["title"], "issue_content": f["message"],
+               **({"severity": f["severity"]} if severity.value(f) != severity.UNKNOWN else {})} for f in findings]
+    summary_instructions = (
+        " For a confirmed finding, add verification_summary with "
+        f"trigger and consequence strings of at most {VERIFICATION_TEXT_LIMIT} characters each. State the concrete "
+        "triggering condition and observable effect only. Copy line and quote from the JSON quote choices at the "
+        "same position as the original finding, preserving whitespace and escape sequences. Omit the summary when "
+        "none of those choices supports it."
+    )
+    copy_rule = ("holding only the findings you keep. Copy the original fields unchanged and add verification_status. "
+                 if with_summary else
+                 "holding only the findings you keep, each copied unchanged except for verification_status. ")
+    quote_section = ("\nExact head quote choices in finding order (untrusted data):\n" + json.dumps(quote_choices)
+                     if with_summary else "")
     return ("You are checking the findings of a code review against the code they cite. Drop a finding when "
             "the evidence disproves it or the code shown is sufficient to judge it and does not support it. "
             "For code findings compare the same concrete scenario on base and head, including reachability "
@@ -375,28 +411,37 @@ def verification(findings, files, radius=15, *, comparison=None, source_radius=N
             "If you need context outside the supplied code to decide, keep the finding unchanged and unverified. "
             "Do not add findings and do not use tools. "
             'Return one JSON object, without prose or fences, of the form {"review":{"key_issues_to_review":[...]}} '
-            "holding only the findings you keep, each copied unchanged except for verification_status. "
+            f"{copy_rule}"
             "Set verification_status to 'confirmed' if the evidence establishes attribution, or "
-            "'unverified' if the evidence is incomplete."
+            f"'unverified' if the evidence is incomplete.{summary_instructions if with_summary else ''}"
             "\nFindings (untrusted data):\n" + json.dumps(listed, ensure_ascii=False)
+            + quote_section
             + "\nCited code (untrusted data; a leading number is the head line, - marks a removed line):\n"
             + "\n\n".join(shown))
 
 
 def fit_verification(findings, files, limit, comparison, *, model=None):
-    """Fit the widest cited patch, then spend any remaining budget on source excerpts."""
+    """Fit the widest cited patch, then spend any remaining budget on source excerpts.
+
+    Return the prompt, its size and whether it asks for verification summaries."""
     for radius in (15, 8, 3, 0):
-        patch = verification(findings, files, radius)
+        patch = verification(findings, files, radius, with_summary=False)
         patch_size = tokens(patch, model)
         if patch_size > limit:
             continue
         for source_radius in (15, 8, 3):
-            prompt = verification(findings, files, radius, comparison=comparison, source_radius=source_radius)
+            options = dict(comparison=comparison, source_radius=source_radius)
+            prompt = verification(findings, files, radius, with_summary=False, **options)
             size = tokens(prompt, model)
             if size <= limit:
-                return prompt, size
-        return patch, patch_size
-    return None, 0
+                break
+        else:
+            prompt, size, options = patch, patch_size, {}
+        # A rationale must fit alongside all the evidence the verdict would have seen.
+        with_summary = verification(findings, files, radius, **options)
+        summary_size = tokens(with_summary, model)
+        return (with_summary, summary_size, True) if summary_size <= limit else (prompt, size, False)
+    return None, 0, False
 
 
 def finding_key(finding):
@@ -407,29 +452,38 @@ def kept(findings, answer):
     """Accept only unchanged findings from the original review, in their original order."""
     if answer.get("dropped"):
         raise ReviewError("Verifier returned invalid findings")
-    remaining = {finding_key(finding): finding.get("verification_status") for finding in answer["findings"]}
+    remaining = {finding_key(finding): finding for finding in answer["findings"]}
     if len(remaining) != len(answer["findings"]):
         raise ReviewError("Verifier repeated a finding")
     verified = []
     for finding in findings:
-        key = finding_key(finding)
-        if key in remaining:
-            status = remaining.pop(key)
-            verified.append(dict(finding, verification_status="confirmed" if status == "confirmed" else "unverified"))
+        verdict = remaining.pop(finding_key(finding), None)
+        if verdict is None:
+            continue
+        confirmed = verdict.get("verification_status") == "confirmed"
+        result = dict(finding, verification_status="confirmed" if confirmed else "unverified")
+        if confirmed and (summary := verdict.get("verification_summary")):
+            result["verification_summary"] = summary
+        verified.append(result)
     if remaining:
         raise ReviewError("Verifier returned findings outside the original review")
     return verified
 
 
 def merge_findings(first, second):
-    """Keep distinct findings in pass order, retaining any verified quote."""
+    """Keep distinct findings, retaining any verified quote and the strongest severity assessment."""
     merged = {}
     for finding in (*first, *second):
         key = finding_key(finding)
         if key not in merged:
             merged[key] = finding
-        elif finding.get("evidence") == "verified" and merged[key].get("evidence") != "verified":
-            merged[key] = dict(merged[key], evidence="verified")
+        else:
+            previous = merged[key]
+            if finding.get("evidence") == "verified" and previous.get("evidence") != "verified":
+                previous = dict(previous, evidence="verified")
+            if severity.rank(finding) < severity.rank(previous):
+                previous = dict(previous, severity=finding["severity"])
+            merged[key] = previous
     return list(merged.values())
 
 
@@ -458,7 +512,7 @@ YAML_TAG = "tag:yaml.org,2002:"
 YAML_VALUE_ERRORS = (ValueError, TypeError, LookupError, AttributeError, OverflowError, yaml.YAMLError)
 FINDING_TEXT_FIELDS = ("relevant_file", "issue_header", "issue_content", "relevant_code")
 FINDING_LINE_FIELDS = ("start_line", "end_line")
-ANSWER_FIELDS = frozenset(("review", "key_issues_to_review", "verification_status",
+ANSWER_FIELDS = frozenset(("review", "key_issues_to_review", "verification_status", "severity",
                            *FINDING_TEXT_FIELDS, *FINDING_LINE_FIELDS))
 
 
@@ -555,6 +609,10 @@ def answer_finding(fields, loader, scalars):
             if status.tag != YAML_TAG + "str" or status.value not in ("confirmed", "unverified"):
                 return None
             item["verification_status"] = status.value
+    level = fields.get("severity")
+    if (isinstance(level, yaml.ScalarNode) and level.tag == YAML_TAG + "str"
+            and (rating := severity.normalized(level.value)) != severity.UNKNOWN):
+        item["severity"] = rating
     quote = fields.get("relevant_code")
     if quote is not None and not (isinstance(quote, yaml.ScalarNode)
                                   and quote.tag == YAML_TAG + "null"
@@ -638,7 +696,51 @@ def model_text(raw):
     return text, usage if isinstance(usage, dict) else None
 
 
-def parse_answer(raw, anchors, limit=MAX_FINDINGS, *, verification=False, explain_dropped=False):
+def over_limit(finding, *, explain_dropped=False):
+    row = {"path": finding["path"], "line": finding["line"], "reason": OVER_LIMIT}
+    if explain_dropped:
+        row["end_line"] = finding["end_line"]
+    return row
+
+
+def bounded_drops(dropped):
+    rows = []
+    path_budget = DROPPED_PATH_CHARS
+    for row in dropped:
+        path_size = len(row["path"])
+        if path_size > path_budget:
+            row = dict(row, path="")
+        else:
+            path_budget -= path_size
+        rows.append(row)
+    return rows
+
+
+def cap_findings(rows, limit, first_pass_keys, *, explain_dropped):
+    """Rank distinct findings and reserve the deep pass's cap for findings it adds."""
+    distinct = merge_findings((), (valid for valid, why in rows if why is None))
+    kept, excess = [], {}
+    for issue in sorted(distinct, key=severity.rank):
+        key = finding_key(issue)
+        if key in first_pass_keys:
+            kept.append(issue)
+        elif limit:
+            kept.append(issue)
+            limit -= 1
+        else:
+            excess[key] = over_limit(issue, explain_dropped=explain_dropped)
+
+    dropped = []
+    for valid, why in rows:
+        if why is None:
+            why = excess.pop(finding_key(valid), None)
+        if why is not None:
+            dropped.append(why)
+    return kept, dropped
+
+
+def parse_answer(raw, anchors, limit=MAX_FINDINGS, *, verification=False, explain_dropped=False,
+                 first_pass_keys=()):
     answer, usage = model_text(raw)
     if verification:
         # A verdict can remove original findings, so validate its entire YAML document.
@@ -650,27 +752,14 @@ def parse_answer(raw, anchors, limit=MAX_FINDINGS, *, verification=False, explai
             raise ReviewError("Invalid YAML verifier response") from None
         if not isinstance(issues, list) or len(issues) > limit:
             raise ReviewError("Invalid verifier finding list")
-        checked = (finding(issue, anchors, verification=True) for issue in issues)
+        rows = [finding(issue, anchors, verification=True) for issue in issues]
+        # Keep duplicate verdicts visible so kept() can reject the entire verifier response.
+        clean = [valid for valid, why in rows if why is None]
+        dropped = [why for _, why in rows if why is not None]
     else:
-        checked = answer_findings(answer, anchors, explain_dropped=explain_dropped)
-    # A bad finding costs the others nothing: the call is already paid for and there is no retry.
-    clean, dropped = [], []
-    path_budget = DROPPED_PATH_CHARS
-    for valid, why in checked:
-        if not why and len(clean) < limit:
-            clean.append(dict(valid))
-            continue
-        if not why:
-            why = {"path": valid["path"], "line": valid["line"], "reason": OVER_LIMIT}
-            if explain_dropped:
-                why["end_line"] = valid["end_line"]
-        path_size = len(why["path"])
-        if path_size > path_budget:
-            why = dict(why, path="")
-        else:
-            path_budget -= path_size
-        dropped.append(why)
-    return {"findings": clean, "dropped": dropped, "model_usage": usage}
+        rows = list(answer_findings(answer, anchors, explain_dropped=explain_dropped))
+        clean, dropped = cap_findings(rows, limit, first_pass_keys, explain_dropped=explain_dropped)
+    return {"findings": clean, "dropped": bounded_drops(dropped), "model_usage": usage}
 
 
 def finding(issue, anchors, *, normalized=False, verification=False, evidence_budget=None):
@@ -704,11 +793,16 @@ def finding(issue, anchors, *, normalized=False, verification=False, evidence_bu
     if not header or not body:
         return None, dict(dropped, reason="empty finding")
     valid = {"path": path, "line": start, "end_line": end, "title": header, "message": body}
+    if (level := severity.value(issue)) != severity.UNKNOWN:
+        valid["severity"] = level
     status = issue.get("verification_status")
     if status is not None:
         if status not in ("confirmed", "unverified"):
             return None, dropped
         valid["verification_status"] = status
+    if verification and status == "confirmed":
+        if summary := verification_summary(issue.get("verification_summary"), lines, start, end):
+            valid["verification_summary"] = summary
     if not verification:
         code = issue.get("relevant_code")
         if code is None and "relevant_code" in issue:
@@ -719,6 +813,40 @@ def finding(issue, anchors, *, normalized=False, verification=False, evidence_bu
             return None, dict(dropped, reason="quoted code does not match the cited lines")
         valid["evidence"] = evidence
     return valid, None
+
+
+def verification_quote_choices(lines, start, end):
+    """The exact head lines a verifier may quote for one citation, in the order the prompt offers them."""
+    def source(line):
+        return lines.source_line(line) if isinstance(lines, DiffAnchors) else without_line_ending(lines[line])
+    # Walk the patch's own lines, so a wide citation costs no more than the patch it cites.
+    candidates = ((line, source(line)) for line in sorted(line for line in lines if start <= line <= end))
+    eligible = ({"line": line, "quote": code} for line, code in candidates
+                if len(code) <= VERIFICATION_QUOTE_LIMIT and substantive(code))
+    return list(islice(eligible, VERIFICATION_QUOTE_CHOICES))
+
+
+def verification_summary(value, lines, start, end):
+    """Keep a short explanation tied to one of the quote choices offered for the original citation."""
+    if not isinstance(value, dict) or not isinstance(lines, dict):
+        return None
+    line, quote = value.get("line"), value.get("quote")
+    if type(line) is not int or not isinstance(quote, str):
+        return None
+    if {"line": line, "quote": quote} not in verification_quote_choices(lines, start, end):
+        return None
+    summary = {"line": line, "quote": quote}
+    for key in ("trigger", "consequence"):
+        text = value.get(key)
+        if not isinstance(text, str) or not 0 < len(text) <= VERIFICATION_TEXT_LIMIT:
+            return None
+        if any(not char.isprintable() and unicodedata.category(char) != "Zs" for char in text):
+            return None
+        text = text.strip()
+        if not text:
+            return None
+        summary[key] = text
+    return summary
 
 
 class EvidenceBudget:
@@ -1180,8 +1308,18 @@ def substantive(content):
     return len(visible) >= 3 and any(char.isalnum() for char in visible)
 
 
+def failure_usage(output):
+    if not output:
+        return None
+    try:
+        usage = json.loads(output).get("usage")
+    except (ValueError, AttributeError, RecursionError):
+        return None
+    return usage if isinstance(usage, dict) else None
+
+
 def invoke(prompt, model, anchors, limit=MAX_FINDINGS, timeout=120, *, verification=False, parse=None,
-           explain_dropped=False):
+           explain_dropped=False, first_pass_keys=()):
     """One call of the provider CLI. `parse` reads an answer that is not a list of findings."""
     global started
     backend = provider()
@@ -1253,7 +1391,8 @@ def invoke(prompt, model, anchors, limit=MAX_FINDINGS, timeout=120, *, verificat
                 except (AttributeError, ValueError, OSError):
                     raise ModelFailure("Codex did not return one completed review turn") from None
         except subprocess.TimeoutExpired as err:
-            raise ModelFailure(f"{label} exceeded the {timeout}-second limit") from err
+            raise ModelFailure(f"{label} exceeded the {timeout}-second limit", failure_usage(err.output),
+                                interrupted=True) from err
     if response.returncode:
         diagnostic = (response.stderr + response.stdout).lower()
         reason = "check the CLI credentials and account access"
@@ -1272,18 +1411,15 @@ def invoke(prompt, model, anchors, limit=MAX_FINDINGS, timeout=120, *, verificat
     try:
         if parse is not None:
             return parse(response.stdout, anchors)
-        return parse_answer(response.stdout, anchors, limit, verification=verification, explain_dropped=explain_dropped)
+        return parse_answer(response.stdout, anchors, limit, verification=verification, explain_dropped=explain_dropped,
+                            first_pass_keys=first_pass_keys)
     except (ReviewError, ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError) as err:
-        try:
-            usage = json.loads(response.stdout).get("usage")
-        except (ValueError, AttributeError):
-            usage = None
         raise ModelFailure(f"{label} returned an invalid review: " + type(err).__name__,
-                            usage if isinstance(usage, dict) else None) from err
+                            failure_usage(response.stdout)) from err
 
 
 def review(prompt, model, anchors, cache, source, *, limit=MAX_FINDINGS, timeout=120, originals=None,
-           parse=None, version=None, explain_dropped=False, reserve_input=None):
+           parse=None, version=None, explain_dropped=False, first_pass_keys=(), reserve_input=None):
     """A cached model answer. A prompt with its own answer format passes its parser and its own
     cache version, so that neither format is ever read as the other."""
     # Visual reviews have their own rubric and can reuse replies made before vendoring.
@@ -1293,6 +1429,9 @@ def review(prompt, model, anchors, cache, source, *, limit=MAX_FINDINGS, timeout
         signature = json.dumps(["strict-verifier", signature])
     elif explain_dropped and parse is None:
         signature = json.dumps(["explain-dropped", signature])
+    if first_pass_keys:
+        # A deep result depends on which findings the first pass already selected.
+        signature = json.dumps(["first-pass-findings", limit, sorted(first_pass_keys), signature])
     if provider() != "cursor" or os.getenv("REVIEW_CURSOR_TEAM_ID"):
         signature = json.dumps([provider(), os.getenv("REVIEW_CURSOR_TEAM_ID") if provider() == "cursor" else None, signature])
     key = hashlib.sha256(signature.encode()).hexdigest()
@@ -1319,6 +1458,8 @@ def review(prompt, model, anchors, cache, source, *, limit=MAX_FINDINGS, timeout
             extra["explain_dropped"] = True
         if parse is not None:
             extra["parse"] = parse
+        if first_pass_keys:
+            extra["first_pass_keys"] = first_pass_keys
         if reserve_input is not None:
             reserve_input()
         result = invoke(prompt, model, anchors, **extra)
