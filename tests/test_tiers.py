@@ -8,7 +8,6 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
-import threading
 import unittest
 from unittest.mock import patch
 
@@ -131,42 +130,30 @@ class TierTests(unittest.TestCase):
                     self.assertGreater(report["estimated_input_tokens"], 0)
         self.assertEqual(self.prompts(), [])
 
-    def test_preflight_line_names_the_depth_the_planned_prompts_hold_when_it_is_less(self):
-        self.assertEqual(cli.preflight_line("acme/app#3", "max", "max", 1200, 60000),
-                         "cursor-review: acme/app#3 max review plans 1,200 estimated input tokens "
-                         "with a cumulative limit of 60,000\n")
-        self.assertIn(" max (context fits mid) review plans 1,200 ",
-                      cli.preflight_line("acme/app#3", "max", "mid", 1200, 60000))
-
-    def test_planned_estimate_diagnostic_skips_a_full_stderr_pipe_instead_of_blocking(self):
+    def test_forge_review_writes_nothing_to_stderr_before_inference(self):
+        # A reader that never drains standard error must not be able to hold the review back.
+        project = dict(provider="github", url="https://github.com/acme/app", checkout=str(self.root),
+                       requester_ids=[7], default_tier="mid")
+        self.answers(review=answer(), verification=json.dumps(dict(findings=[], dropped=[])))
+        local = source.local_change(self.root, "main", "HEAD")
+        argv = ["cursor-review", "--repo", str(self.root), "--change", "acme/app#3",
+                "--cache-dir", str(self.root.parent / "cache"), "--max-input-tokens", "6000"]
         read_end, write_end = os.pipe()
         self.addCleanup(os.close, read_end)
-        os.set_blocking(write_end, False)
-        try:
-            while True:
-                os.write(write_end, b"x" * 4096)
-        except BlockingIOError:
-            pass
-        os.set_blocking(write_end, True)
-        full = os.fdopen(write_end, "w")
-        self.addCleanup(full.close)
-        done = threading.Event()
-
-        def write():
-            cli.best_effort_diagnostic("cursor-review: acme/app#3 regular review plans 10 estimated input tokens\n")
-            done.set()
-
-        with patch("sys.stderr", full):
-            writer = threading.Thread(target=write, daemon=True)
-            writer.start()
-            finished = done.wait(5)
-            if not finished:  # Unblock the writer so the suite can go on.
-                os.set_blocking(read_end, False)
-                with contextlib.suppress(BlockingIOError):
-                    while os.read(read_end, 65536):
-                        pass
-                writer.join(5)
-        self.assertTrue(finished, "the diagnostic blocked on a full standard error pipe")
+        os.set_blocking(read_end, False)
+        pipe = os.fdopen(write_end, "w")
+        self.addCleanup(pipe.close)
+        out = io.StringIO()
+        with patch.dict(os.environ, {"REVIEW_PROJECTS": json.dumps([project])}), \
+             patch.object(cli, "forge_credentials", return_value=nullcontext()), \
+             patch.object(cli, "forge_change", return_value=local), \
+             patch("sys.argv", argv), patch("sys.stderr", pipe), contextlib.redirect_stdout(out):
+            cli.main()
+        report = json.loads(out.getvalue())
+        self.assertEqual((report["tier"], report["max_input_tokens"]), ("mid", 12000))
+        self.assertGreater(report["estimated_input_tokens"], 0)
+        with self.assertRaises(BlockingIOError):
+            os.read(read_end, 4096)
 
     def test_closed_stderr_keeps_forge_review_stdout_valid_json(self):
         project = dict(provider="github", url="https://github.com/acme/app", checkout=str(self.root),

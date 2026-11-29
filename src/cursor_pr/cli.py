@@ -2,12 +2,11 @@ import argparse
 from collections import Counter, defaultdict, deque
 import fcntl
 import hashlib
-from contextlib import ExitStack, closing, suppress
+from contextlib import ExitStack, closing
 import json
 import os
 from pathlib import Path
 import re
-import select
 import signal
 import sqlite3
 import subprocess
@@ -876,28 +875,6 @@ def execute(args):
             args.cache_dir = cache_dir
 
 
-def preflight_line(change, tier, planned, estimated, budget):
-    """The line logged before inference: the depth asked for and, when the prompts that fit hold less
-    context than that, the depth they do hold, with the planned estimate and the cumulative limit."""
-    depth = tier if planned in (None, tier) else f"{tier} (context fits {planned})"
-    return (f"cursor-review: {change} {depth} review plans {estimated:,} estimated input tokens "
-            f"with a cumulative limit of {budget:,}\n")
-
-
-def best_effort_diagnostic(text):
-    """Write one short line to standard error only when that cannot hold up the review.
-
-    Unbuffered, so a failed flush is not tried again at exit. Skipped, not waited for, when standard
-    error is absent or closed, or is a pipe too full to take the line: a reader that is not draining
-    it must not keep the review from its passes or its report. A line no longer than PIPE_BUF goes
-    into a pipe that has room for it whole, without blocking."""
-    data = text.encode()
-    with suppress(OSError, ValueError, AttributeError):
-        fd = sys.stderr.fileno()
-        if len(data) <= select.PIPE_BUF and select.select([], [fd], [], 0)[1]:
-            os.write(fd, data)
-
-
 def help_answer(args):
     """The report of a /help request. Only the head is read from the forge, to bind the comment to it:
     no file, scanner, history, budget or provider takes part, and nothing of the change is reported."""
@@ -1164,8 +1141,9 @@ def execute_review(args, verification_resources):
         incomplete_estimate = degraded or unavailable or (has_text and planned_tier != tier)
         return dict(report, state="estimate"), 2 if incomplete_estimate else 0
 
-    if args.change and plans:
-        best_effort_diagnostic(preflight_line(args.change, tier, planned_tier, report["estimated_input_tokens"], budget))
+    # Nothing is written to standard error here: a reader that does not drain it could hold the
+    # review back before inference. The planned depth and estimate are in the report, and
+    # --estimate shows them without a model call.
 
     completed, coverage, findings, deep_findings, last_error = [], {}, [], [], None
     dropped_findings = []

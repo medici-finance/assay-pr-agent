@@ -648,8 +648,10 @@ class NoticeTests(Offline):
             self.assertEqual(read.call_count, 1)
             self.assertLessEqual(read.call_args.kwargs.pop("timeout"), 45)
             read.assert_called_once_with("change", self.gh, numbers=[3])
-            post.assert_called_once_with(self.gh, 3, head, NOTICE.format(command="/review-regular", request=self.gh.change_url(3) + "#issuecomment-81"),
-                                         self.state)
+            request = self.gh.change_url(3) + "#issuecomment-81"
+            post.assert_called_once_with(self.gh, 3, head, NOTICE.format(command="/review-regular", request=request),
+                                         self.state, dedupe_body="failure notice " + request,
+                                         legacy_dedupe_body=acknowledge.LEGACY_NOTICE.format(command="/review", request=request))
             post.side_effect = ReviewError("pr-agent-forge comment exited 1: change is no longer open")
             with self.assertLogs("cursor_pr.acknowledge", level="WARNING") as logged:
                 ack.finished(self.gl, 3, 81, "failed")
@@ -678,7 +680,7 @@ class NoticeTests(Offline):
             clock[0] += 4
             return dict(headSha="a" * 40)
 
-        def post(*args):
+        def post(*args, **kwargs):
             order.append("comment")
             clock[0] += 30  # The helper is slow, and is not cut short.
 
@@ -710,6 +712,31 @@ class NoticeTests(Offline):
         self.assertEqual(jobs.owed((self.gh.key, 3, 82))["notice_sent"], 0)  # The notice is still owed.
         jobs.record_acknowledgement((self.gh.key, 3, 82), "notice_sent")
         self.assertIsNone(jobs.owed((self.gh.key, 3, 82)))
+
+    def test_failure_notice_is_recorded_by_its_request_so_a_changed_text_is_not_posted_again(self):
+        head, sent = "b" * 40, []
+
+        def helper(args, *, data=None, env=None, timeout=45, cwd=None):
+            sent.append((args, json.loads(data)))
+            return json.dumps(dict(headSha=head) if args[1] == "change" else None).encode()
+        request = self.gh.change_url(3) + "#issuecomment-81"
+        with patch.object(acknowledge, "run_forge", side_effect=source.run_forge), \
+                patch.object(acknowledge, "post_comment", side_effect=source.post_comment), \
+                patch.object(source, "reviewer_token", return_value="fixture"), \
+                patch.object(source, "run", side_effect=helper):
+            # The version before this one posted its own text and recorded it, then stopped before
+            # the queue recorded the notice as sent.
+            source.post_comment(self.gh, 3, head, acknowledge.LEGACY_NOTICE.format(command="/review", request=request),
+                                self.state)
+            acknowledge.notify(self.gh, 3, 81, self.state, None, "/review-regular", acknowledge.legacy_command("regular"))
+            # A later template for the same request at the same head.
+            with patch.object(acknowledge, "NOTICE", "Changed: {request} `{command}`\n"):
+                acknowledge.notify(self.gh, 3, 81, self.state, None, "/review-regular", acknowledge.legacy_command("regular"))
+            acknowledge.notify(self.gh, 3, 82, self.state, None, "/review-regular", acknowledge.legacy_command("regular"))
+            with patch.object(acknowledge, "NOTICE", "Changed: {request} `{command}`\n"):
+                acknowledge.notify(self.gh, 3, 82, self.state, None, "/review-regular", acknowledge.legacy_command("regular"))
+        posted = [request["Publication"]["AlreadyPosted"] for args, request in sent if args[1] == "comment"]
+        self.assertEqual(posted, [False, True, True, False, True])
 
     def test_failure_notice_goes_to_the_forge_helper_as_a_head_bound_comment(self):
         # The real path below the notice, with only the helper process and the credential replaced.

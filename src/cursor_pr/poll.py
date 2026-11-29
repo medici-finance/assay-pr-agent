@@ -137,8 +137,12 @@ class Jobs:
         with closing(sqlite3.connect(self.path)) as db, db:
             inserted = db.execute("INSERT OR IGNORE INTO requests (project, number, comment, status) VALUES (?,?,?,?)",
                                   (project, number, comment, status))
-            if inserted.rowcount and tier != "regular":
-                db.execute("INSERT OR IGNORE INTO tiers VALUES (?,?,?,?)", (project, number, comment, tier))
+            if inserted.rowcount:
+                # A tier row left without its request, by an earlier version that stopped between the two
+                # writes, is not this request's: the depth resolved now replaces it.
+                db.execute("DELETE FROM tiers WHERE project=? AND number=? AND comment=?", (project, number, comment))
+                if tier != "regular":
+                    db.execute("INSERT INTO tiers VALUES (?,?,?,?)", (project, number, comment, tier))
             if acknowledge and inserted.rowcount:
                 db.execute("INSERT INTO acknowledgements (project, number, comment) VALUES (?,?,?)",
                            (project, number, comment))

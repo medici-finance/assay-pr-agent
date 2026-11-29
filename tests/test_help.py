@@ -177,7 +177,7 @@ class HelpRequestTests(unittest.TestCase):
         ack = acknowledge.Acknowledgement(jobs, self.state)
         with patch.object(acknowledge, "run_forge", return_value=dict(headSha=HEAD)), \
                 patch.object(acknowledge, "remove"), \
-                patch.object(acknowledge, "post_comment", side_effect=lambda *args: posted.append(args[3])):
+                patch.object(acknowledge, "post_comment", side_effect=lambda *args, **kwargs: posted.append(args[3])):
             ack.finished(self.gh, 3, 82, "failed")
         # The request is linked, not renamed; only the retry instruction names a command.
         self.assertEqual([re.findall(r"`(/[\w-]+)`", text) for text in posted], [["/help"]])

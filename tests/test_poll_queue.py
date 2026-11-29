@@ -384,6 +384,21 @@ class QueueRestartTests(unittest.TestCase):
                 self.assertEqual(run_review(self.gh, 3, self.state), cli.review_outcome(report))
 
 
+class OrphanedTierTests(unittest.TestCase):
+    def test_a_new_request_replaces_a_tier_row_left_without_its_request(self):
+        # An earlier version saved the tier and the request in two writes and could stop between them.
+        with tempfile.TemporaryDirectory() as tmp:
+            jobs = Jobs(Path(tmp))
+            key = "github/github.com/acme/api"
+            with closing(sqlite3.connect(Path(tmp) / "requests.sqlite3")) as db, db:
+                db.executemany("INSERT INTO tiers VALUES (?,?,?,?)", [(key, 3, 81, "mid"), (key, 3, 82, "mid")])
+            jobs.enqueue(key, 3, 81, tier="regular")
+            jobs.enqueue(key, 3, 82, tier="max")
+            self.assertEqual([jobs.tier((key, 3, 81)), jobs.tier((key, 3, 82))], ["regular", "max"])
+            jobs.enqueue(key, 3, 82, tier="regular")  # A request already recorded keeps the depth it was given.
+            self.assertEqual(jobs.tier((key, 3, 82)), "max")
+
+
 class RequestRowTests(unittest.TestCase):
     """The review child's side of the request's row."""
     KEY = "github/github.com/acme/api"

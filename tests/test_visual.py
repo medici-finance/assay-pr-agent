@@ -840,7 +840,7 @@ class VisualRequestTests(unittest.TestCase):
         ack = acknowledge.Acknowledgement(jobs, self.state)
         with patch.object(acknowledge, "run_forge", return_value=dict(headSha="a" * 40)), \
                 patch.object(acknowledge, "remove"), \
-                patch.object(acknowledge, "post_comment", side_effect=lambda *args: posted.append(args[3])):
+                patch.object(acknowledge, "post_comment", side_effect=lambda *args, **kwargs: posted.append(args[3])):
             for comment in (81, 82, 83):
                 ack.finished(self.gh, 3, comment, "failed")
         self.assertEqual([re.findall(r"`(/[\w-]+)`", text) for text in posted],
