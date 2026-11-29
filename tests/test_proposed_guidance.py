@@ -239,9 +239,9 @@ class ProposedGuidanceTests(unittest.TestCase):
         self.assertEqual(report["model_usage"]["input_tokens"], plain["model_usage"]["input_tokens"] + 10)
         self.assertEqual(report["receipt"]["advisory"], {"calls": 1, "input_tokens": row["estimated_input_tokens"]})
         self.assertIsNone(plain["receipt"]["advisory"])
-        head = cli.receipt.render(report["receipt"])[0]
-        self.assertIn(f"Advisory: 1 call, {row['estimated_input_tokens']:,} estimated input tokens, included in the "
-                      "calls and CLI totals", head)
+        self.assertEqual(cli.receipt.advisory_line(report["receipt"]),
+                         f"Advisory receipt: 1 call, {row['estimated_input_tokens']:,} estimated input tokens, "
+                         "included in the model calls and CLI totals above.")
         self.assertEqual((report["state"], report["severity_counts"]), (plain["state"], plain["severity_counts"]))
 
     def test_no_trusted_guidance_on_the_target_skips_the_proposed_rules(self):
@@ -387,6 +387,43 @@ class ProposedGuidanceTests(unittest.TestCase):
         row = {"name": "proposed-guidance", "estimated_input_tokens": 900, "state": "monthly-budget-skipped",
                "model_invocations": 0}
         self.assertIsNone(cli.receipt.advisory({"proposed_guidance": {"pass": row}}))
+
+    def test_exact_repeats_of_either_decisive_pass_pair_before_overlaps(self):
+        self.propose()
+        wide = {**finding(42, "First wording"), "end_line": 44}
+        self.answers(review=answer(wide), deep=answer(finding(44, "Deep")),
+                     verification=verified(wide, finding(44, "Deep")), proposed=answer(finding(44, "Deep")))
+        _, report = self.check("--proposed-guidance-pass", "--tier", "max")
+        result = report["proposed_guidance"]
+        # The advisory pass repeated the deep finding exactly; the copied pass's own finding is not reproduced.
+        self.assertEqual([item["title"] for item in result["only_with_current"]], ["First wording"])
+        self.assertEqual(result["only_with_proposed"], [])
+
+    def test_a_deep_finding_the_cap_removed_is_not_new_with_the_proposed_rules(self):
+        self.propose()
+        self.answers(review=answer(finding(42, "Kept")), deep=answer(finding(44, "Deep, below the cap", severity="low")),
+                     verification=verified(finding(42, "Kept"), finding(44, "Deep, below the cap", severity="low")),
+                     proposed=answer(finding(42, "Kept"), finding(44, "Deep, below the cap", severity="low")))
+        _, report = self.check("--proposed-guidance-pass", "--tier", "max", "--max-findings", "1")
+        self.assertEqual([item["title"] for item in report["findings"]], ["Kept"])
+        result = report["proposed_guidance"]
+        self.assertEqual((result["only_with_proposed"], result["only_with_current"]), ([], []))
+
+    def test_the_advisory_receipt_line_is_only_in_the_spare_bytes(self):
+        self.propose()
+        _, report = self.check("--proposed-guidance-pass")
+        value = dict(report["receipt"])
+        self.assertIsNotNone(value["advisory"])
+        # The decisive receipt lines are the same with or without the advisory pass's own line.
+        self.assertEqual(cli.receipt.render(value), cli.receipt.render(dict(value, advisory=None)))
+        posts = []
+        with patch.object(cli, "post_comment", side_effect=lambda *args, **kwargs: posts.append(args[3])):
+            cli.publish("acme/app#3", report["head"], report)
+        section = posts[0].split(f"<summary>{cli.PROPOSED_TITLE}</summary>", 1)[1].split("</details>", 1)[0]
+        self.assertIn(cli.receipt.advisory_line(value), section)
+        self.assertEqual(posts[0].count("Advisory receipt: 1 call"), 1)
+        # Without room for the section, its receipt line is left out too and the decisive part is unchanged.
+        self.assertEqual(cli.proposed_section(report["proposed_guidance"], 10, receipt_line="x"), "")
 
     def test_the_comment_has_a_separate_collapsed_advisory_section(self):
         self.propose()

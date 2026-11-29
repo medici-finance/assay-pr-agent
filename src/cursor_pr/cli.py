@@ -696,7 +696,8 @@ def overlap_matching(left, right):
                   if match[j] - 1 < len(left) and j - 1 < len(right) and overlaps(left[match[j] - 1], right[j - 1]))
 
 
-def run_proposed(result, prompt, locations, args, source, *, cap, timeout, left, first, decisive, tier, budget):
+def run_proposed(result, prompt, locations, args, source, *, cap, timeout, left, first, deep, decisive, tier,
+                 budget):
     """Run the advisory pass and compare it with the decisive pass it copies. Only `result` changes."""
     if first is None:
         result.update(state="skipped", reason="the decisive pass it compares with did not complete")
@@ -709,7 +710,7 @@ def run_proposed(result, prompt, locations, args, source, *, cap, timeout, left,
     result["pass"] = row
     try:
         run_and_compare(result, row, prompt, locations, args, source, cap=cap, timeout=timeout, first=first,
-                decisive=decisive)
+                        deep=deep, decisive=decisive)
     except (ReviewError, OSError, ValueError, KeyError, TypeError, AttributeError,
             subprocess.TimeoutExpired) as err:
         # An advisory failure is reported in its own field and never ends the review.
@@ -719,7 +720,7 @@ def run_proposed(result, prompt, locations, args, source, *, cap, timeout, left,
         result.update(state="failed", reason=type(err).__name__)
 
 
-def run_and_compare(result, row, prompt, locations, args, source, *, cap, timeout, first, decisive):
+def run_and_compare(result, row, prompt, locations, args, source, *, cap, timeout, first, deep, decisive):
     answer, error = run_pass(row, prompt, locations, args, source, cap=cap, timeout=timeout)
     if row["state"] == "monthly-budget-skipped":
         result.update(state="skipped", reason=row["budget_reason"])
@@ -727,16 +728,16 @@ def run_and_compare(result, row, prompt, locations, args, source, *, cap, timeou
     if answer is None:
         result.update(state="failed", reason=error)
         return
-    # One pairing of the whole copied pass, so an advisory finding pairs with its own counterpart even
-    # when verification or the cap later removed that counterpart from the result.
-    lost, only_with_proposed = unmatched(first, answer["findings"])
-    lost_keys = {engine.finding_key(issue) for issue in lost}
+    # One pairing against the raw answers of both decisive passes, the copied one and a max review's deep
+    # one: exact repeats of either are taken first, and only the rest is paired by overlapping lines. Raw
+    # answers, so a finding verification or the cap removed still pairs with its advisory counterpart.
+    first_keys = {engine.finding_key(issue) for issue in first}
+    pool = [*first, *(issue for issue in deep if engine.finding_key(issue) not in first_keys)]
+    lost, only_with_proposed = unmatched(pool, answer["findings"])
+    # Only the copied pass's own findings can be suppressed by its rules: the deep pass has no advisory copy.
+    lost_keys = {engine.finding_key(issue) for issue in lost} & first_keys
     # Reported decisive findings, after verification and the cap, that the advisory pass did not reproduce.
     only_with_current = [issue for issue in decisive if engine.finding_key(issue) in lost_keys]
-    # A finding another decisive pass (deep) already reported is not new with the proposed rules.
-    first_keys = {engine.finding_key(issue) for issue in first}
-    _, only_with_proposed = unmatched([issue for issue in decisive if engine.finding_key(issue) not in first_keys],
-                                      only_with_proposed)
     result.update(state="completed", findings=answer["findings"], dropped=len(answer.get("dropped", [])),
                   only_with_proposed=only_with_proposed, only_with_current=only_with_current)
 
@@ -765,14 +766,20 @@ def proposed_rows(result, withheld=()):
     return rows
 
 
-def proposed_section(result, spare, withheld=()):
-    """A collapsed section that fits in `spare` bytes, or nothing."""
+def proposed_section(result, spare, withheld=(), receipt_line=None):
+    """A collapsed section, with the advisory pass's receipt line, that fits in `spare` bytes, or nothing.
+
+    The decisive comment and its receipt are fitted first, so neither ever gives way to this section.
+    """
     rows = proposed_rows(result, withheld)
     if not rows:
         return ""
+    if receipt_line:
+        rows = [receipt_line, *rows]
     opening = comment_text(["", f"<details><summary>{PROPOSED_TITLE}</summary>", ""])
     closing = comment_text(["", "</details>"])
-    for candidate in (rows, [*rows[:1], "Advisory details did not fit this comment; they are in the JSON report."]):
+    short = rows[:2] if receipt_line else rows[:1]
+    for candidate in (rows, [*short, "Advisory details did not fit this comment; they are in the JSON report."]):
         text = opening + comment_text(candidate) + closing
         if size_of(text) <= spare:
             return text
@@ -1011,7 +1018,8 @@ def publish(address, head, report, *, project=None, state=None):
         if verification and spare >= size_of(omission_notice(len(verification), label)):
             text = text.removesuffix(ending) + fit_comment_rows(verification, spare, label) + ending
         # The advisory section takes only what the decisive comment leaves.
-        advisory = proposed_section(report.get("proposed_guidance"), FORGE_COMMENT_BYTES - size_of(text), withheld)
+        advisory = proposed_section(report.get("proposed_guidance"), FORGE_COMMENT_BYTES - size_of(text), withheld,
+                                    receipt.advisory_line(report.get("receipt") or {}))
         return text.removesuffix(ending) + advisory + ending
 
     # Ledger counts stay out of the comment: the ledger records this review only after the post.
@@ -1601,7 +1609,8 @@ def execute_review(args, verification_resources):
         name, _, locations, _ = unguided
         run_proposed(report["proposed_guidance"], proposed_prompt, locations, args, change.identity,
                      cap=caps[first_tier], timeout=TIMEOUTS["max" if name == "deep" else first_tier],
-                     left=budget - report["estimated_input_tokens"], first=first_findings, decisive=findings,
+                     left=budget - report["estimated_input_tokens"], first=first_findings,
+                     deep=deep_findings if name != "deep" else [], decisive=findings,
                      tier=tier, budget=budget)
     # Totals are real spend, the advisory pass included; it is labelled apart in its field and the receipt.
     spent = [*passes, *([report["proposed_guidance"]["pass"]] if "pass" in report.get("proposed_guidance", {}) else [])]

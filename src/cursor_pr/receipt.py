@@ -108,6 +108,16 @@ def advisory(report):
     return {"calls": row["model_invocations"], "input_tokens": row["estimated_input_tokens"]}
 
 
+def advisory_line(receipt):
+    """The advisory pass's own receipt line. It is posted only in the advisory section, from the bytes the
+    decisive comment and its receipt leave, so it never shortens them."""
+    extra = receipt.get("advisory")
+    if not extra:
+        return None
+    return (f"Advisory receipt: {extra['calls']} call{'s' if extra['calls'] != 1 else ''}, "
+            f"{extra['input_tokens']:,} estimated input tokens, included in the model calls and CLI totals above.")
+
+
 def render(receipt):
     calls, usage = receipt["model_calls"], receipt["usage"]
     head = f"Receipt: {calls if calls is not None else 'an unknown number of'} model call{'s' if calls != 1 else ''}"
@@ -130,9 +140,6 @@ def render(receipt):
                     ("cache_write", "cache write"), ("output", "output"))
     if usage:
         head += "; the CLI reported " + " and ".join(f"{usage[key]:,} {label}" for key, label in usage_labels if key in usage) + " tokens"
-    if extra := receipt.get("advisory"):
-        head += (f". Advisory: {extra['calls']} call{'s' if extra['calls'] != 1 else ''}, "
-                 f"{extra['input_tokens']:,} estimated input tokens, included in the calls and CLI totals")
     coverage = receipt["coverage"]
     if coverage["reviewed"] is None:
         foot = "Coverage: counts unavailable for this saved review."
