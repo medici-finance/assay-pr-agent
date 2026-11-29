@@ -84,7 +84,7 @@ Step back again after every further five revisions. The runs of the procedure ab
 
 ## When a pull request is ready to merge
 
-A pull request is ready when the procedure above found nothing new that is real and the deployed reviewer's latest review of its current head is back. The one exception is a push that only fixes low findings, as described below: the review of the head before that push still counts.
+A pull request is ready when the procedure above found nothing new that is real and the deployed reviewer's latest review of its current head is back. The one exception applies only once a pull request has had three revisions: a push that then only fixes low findings, as described below, keeps the review of the head before it. Before three revisions every push needs its own review.
 
 A finding you verified and judged not real, with the reason written in the pull request description, counts as answered here, at every revision count. A finding the reviewer repeats after you answered it that way does not block on its own.
 
