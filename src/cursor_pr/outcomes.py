@@ -246,7 +246,7 @@ def commit(state, plan, *, accepted=None):
     """Record the plan's facts, then derive the counts. A derivation error never loses the facts.
 
     A dict passed as `accepted` receives the change's confirmed dispositions, read in the same
-    connection after the counts.
+    connection after the counts. It stays empty when they cannot be read.
     """
     with ledger(state, persist=True) as db:
         project, number = apply(db, plan)
@@ -254,7 +254,10 @@ def commit(state, plan, *, accepted=None):
         # Read after the commit, in the same connection, without taking the write lock again.
         counts = summary(db, project, number)
         if accepted is not None:
-            accepted.update(acceptance(db, project, number))
+            try:
+                accepted.update(acceptance(db, project, number))
+            except Exception as err:  # The counts are read; the dispositions are optional.
+                print(f"cursor-review: finding dispositions could not be read: {type(err).__name__}", file=sys.stderr)
         return counts
 
 

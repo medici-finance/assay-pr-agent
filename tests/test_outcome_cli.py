@@ -214,6 +214,22 @@ class DispositionTests(unittest.TestCase):
         self.assertIn("unsupported build", self.refused())
         self.assertEqual(self.tables(), {"findings"})
 
+    def test_a_confirmation_does_not_set_aside_an_unsupported_ledger(self):
+        with closing(sqlite3.connect(self.state / outcomes.NAME)) as db:
+            db.execute("CREATE TABLE findings (thread TEXT)")
+            db.execute("PRAGMA user_version=2")
+        self.assertIn("unsupported build", self.refused("--finding", "0" * 24, "--head", FIRST, "--disposition", "fixed"))
+        self.assertEqual(sorted(path.name for path in self.state.iterdir() if "unsupported" in path.name), [])
+        self.assertEqual(self.tables(), {"findings"})
+
+    def test_a_confirmation_whose_report_cannot_be_read_is_not_recorded(self):
+        self.post()
+        finding, = self.run_cli()["findings"]
+        with patch.object(outcomes, "acceptance", side_effect=sqlite3.OperationalError("broken")):
+            self.assertIn("broken", self.refused("--finding", finding["id"], "--head", finding["head"],
+                                                 "--disposition", "fixed"))
+        self.assertEqual(self.run_cli()["findings"][0]["disposition"], "pending")
+
 
 class ReviewReportTests(unittest.TestCase):
     def setUp(self):
@@ -251,6 +267,14 @@ class ReviewReportTests(unittest.TestCase):
         self.assertEqual(again["dispositions"]["accept_rate"], 100.0)
         # The comment is posted before the ledger is read, so it never carries the rate.
         self.assertNotIn("dispositions", posted)
+
+    def test_a_failed_disposition_read_keeps_the_counts(self):
+        with patch.object(outcomes, "acceptance", side_effect=sqlite3.OperationalError("broken")), \
+             redirect_stderr(io.StringIO()) as stderr:
+            report, _ = self.run_review(FIRST)
+        self.assertEqual(report["outcomes"], {"open": 1, "repeated": 0})
+        self.assertNotIn("dispositions", report)
+        self.assertIn("finding dispositions could not be read", stderr.getvalue())
 
 
 if __name__ == "__main__":

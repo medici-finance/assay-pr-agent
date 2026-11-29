@@ -60,11 +60,14 @@ def main(argv=None):
             # A confirmation never creates a ledger: there is nothing to confirm.
             raise ValueError("Unknown finding for this change")
         else:
+            # A writing open sets an unsupported ledger aside. Refuse it unchanged instead, as a listing does.
+            with outcomes.ledger(state, persist=False):
+                pass
             at = datetime.fromtimestamp(time.time(), timezone.utc).isoformat()
             with outcomes.ledger(state, persist=True) as db:
                 outcomes.record_disposition(db, project, number, args.finding, args.head, args.disposition,
                                             args.by if args.by is not None else operator(), at)
-                db.commit()
+                # Read before the ledger commits on leaving, so a failed read records nothing.
                 report = {"outcomes": outcomes.summary(db, project, number),
                           "dispositions": outcomes.acceptance(db, project, number)}
     except (OSError, ValueError, sqlite3.Error) as exc:
