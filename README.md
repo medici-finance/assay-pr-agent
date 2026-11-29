@@ -345,6 +345,12 @@ Pushes to `main` or any Git tag build the linux/amd64 image, run the test suite 
 
 Set the GitHub Actions repository variable `CONTAINER_RUNNER` to a Docker-capable Linux x64 runner label registered for this repository. The default is `ubuntu-latest`. GitLab uses its available untagged runners; the included Docker-in-Docker job requires a runner configured for privileged DinD with its TLS client certificate volume shared. Neither pipeline uses a Cursor API key.
 
+### Laya classification service (optional)
+
+[`laya-service/`](laya-service/README.md) is a separate image that serves the open-weight [Laya](https://github.com/NandhaKishorM/laya) decision model over HTTP: `POST /v1/classify` answers typed `choice`, `yesno` and `score` questions about a text with a probability per option, on CPU, inside the cluster. The weights are baked into the image at build time and the pod needs no egress; Laya's hosted API is not used. Nothing in the reviewer calls it yet. In the cluster other pods in the `pr-agent` namespace reach it at `http://laya.pr-agent.svc:8080/v1/classify`; see [`k8s/README.md`](k8s/README.md#laya-classification-service).
+
+GitHub publishes it, for linux/amd64 only (the `k8s/laya` Deployment selects amd64 nodes), to `ghcr.io/medici-finance/assay-pr-agent-laya` (`.github/workflows/laya-container.yml`, through `ci/publish-image.sh`) on pushes to `main` that change `laya-service/`, or on a manual run from `main` (the publishing job refuses any other ref), with the same `sha-<commit>`, `main` and `latest` tags. Before it pushes, `ci/smoke-laya.sh` starts the built image without a network, waits for `/readyz` and checks one classification. A pull request that changes those paths gets the same build and smoke test on a hosted runner, without a push. Git tags and the GitLab pipeline do not build it.
+
 ## Install
 
 Use Python 3.12 or later on macOS or Linux. Install `uv`, Git and Cursor Agent, then run these commands in this project. `cursor-agent status` should show the account you expect to be billed. A headless CI runner can use a scoped `CURSOR_API_KEY`.
