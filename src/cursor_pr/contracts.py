@@ -5,7 +5,7 @@ from itertools import islice
 import json
 import os
 import re
-from urllib.parse import quote, unquote, urljoin
+from urllib.parse import quote, unquote
 
 import httpx
 from jsonschema import Draft7Validator, Draft201909Validator, Draft202012Validator
@@ -24,7 +24,6 @@ DIALECTS = {
     "https://json-schema.org/draft/2019-09/schema": Draft201909Validator,
     "https://json-schema.org/draft/2020-12/schema": Draft202012Validator,
 }
-RESOURCE_ROOT = "https://schema.invalid/"
 URI_PATH = re.compile(r"(?:[A-Za-z0-9._!$&'()*+,;=:@~/-]|%[0-9a-fA-F]{2})+")
 URI_ESCAPE = re.compile(r"%[0-9a-fA-F]{2}")
 URI_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
@@ -110,9 +109,17 @@ def local_resource(path, location):
     if not URI_PATH.fullmatch(location) or location.startswith("/") or "//" in location:
         return None
     location = URI_ESCAPE.sub(unreserved, location)
-    if URI_SCHEME.match(location):
+    if URI_SCHEME.match(location) or location.endswith(("/", "/.", "/..")):
         return None
-    return urljoin(RESOURCE_ROOT + path, location).removeprefix(RESOURCE_ROOT)
+    parts = []
+    for part in location.split("/"):
+        if part == "..":
+            if not parts:
+                return None  # A path that walks above the repository cannot name its schema.
+            parts.pop()
+        elif part != ".":
+            parts.append(part)
+    return "/".join(parts) or None
 
 
 def refkey(path, ref, coverage):
@@ -146,17 +153,20 @@ def ignores_properties(document):
 def references(path, document, coverage):
     root_ref = document.get("$ref")
     sites = [(root_ref, "/$ref")]
+    uncomparable = set()
     if not ignores_properties(document):
         for name, node in properties(document).items():
             if isinstance(node, dict) and "$ref" in node:
-                if "$id" in node or "$schema" in node:
-                    # An unsupported reference scope may already resolve to this same key.
-                    coverage["unsupported_reference_scope"] = True
-                    return None
                 if not usable_name(name):
                     coverage["capped"] = True
                     continue
-                sites.append((node["$ref"], "/properties/" + segment(name) + "/$ref"))
+                pointer = "/properties/" + segment(name) + "/$ref"
+                if "$id" in node or "$schema" in node:
+                    # An unsupported reference scope may already resolve to this same key.
+                    coverage["unsupported_reference_scope"] = True
+                    uncomparable.add(pointer)
+                else:
+                    sites.append((node["$ref"], pointer))
     result = set()
     for ref, pointer in sites:
         if not isinstance(ref, str):
@@ -164,14 +174,13 @@ def references(path, document, coverage):
         if (key := refkey(path, ref, coverage)) is not None:
             result.add((key, pointer))
             continue
-        location, marker, fragment = ref.partition("#")
+        location = ref.partition("#")[0]
         resource = local_resource(path, location)
-        if marker and (resource == path or
-                       (resource == CONFIG and unquote(fragment).startswith(("/definitions/", "/$defs/")))):
-            # We cannot tell whether a local indirect reference already reaches the exact key.
+        if resource in (path, CONFIG):
+            # Locally scoped anchors, indirection and whole documents may already reach the key.
             coverage["indirection"] = True
-            return None
-    return result
+            uncomparable.add(pointer)
+    return result, uncomparable
 
 
 @dataclass(frozen=True)
@@ -365,12 +374,12 @@ async def contract(forge, snapshot, paths, baseline, original_keys, coverage, *,
             new = config if path == CONFIG else await forge.document(snapshot.head, path)
             if new is None:
                 raise Unavailable("consumer source missing")
-            before = references(path, old, coverage) if old is not None else set()
-            after = references(path, new, coverage)
-            if before is None or after is None:
+            before, uncomparable = references(path, old, coverage) if old is not None else (set(), set())
+            after, _ = references(path, new, coverage)
+            if old is not None and ignores_properties(old) and "/$ref" in uncomparable:
                 continue
             for key, pointer in sorted(after - before):
-                if key in names and key in original_keys:
+                if pointer not in uncomparable and key in names and key in original_keys:
                     uses.append((key, path, pointer))
         except Capped:
             coverage["capped"] = True

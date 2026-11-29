@@ -263,6 +263,23 @@ class TestSiblingContracts(unittest.TestCase):
         self.assertEqual(report["advisories"], [])
         self.assertTrue(report["unsupported_reference_scope"])
 
+    def test_anchor_preimage_does_not_hide_a_distinct_new_reference_site(self):
+        config = schema(properties={"region": {"$anchor": "region", "type": "string"}})
+        old = schema(properties={"existing": {"$ref": "config.schema.json#region"}})
+        exact = {"$ref": "config.schema.json#/properties/region"}
+        new = schema(properties={"existing": exact, "added": exact})
+        report, _ = self.compare(use=new, extra={(BASE, CONFIG): config, (CONSUMER, CONFIG): config, (BASE, USE): old},
+                                 statuses={2: "modified"})
+        self.assertTrue(report["indirection"])
+        row, = report["advisories"]
+        self.assertEqual(row["consumer_pointer"], "/properties/added/$ref")
+
+    def test_relative_reference_cannot_walk_above_the_repository(self):
+        for target in ("../config.schema.json", "./nested/../../config.schema.json", "%2e%2e/config.schema.json"):
+            with self.subTest(target=target):
+                report, _ = self.compare(use=schema(properties={"cfg": {"$ref": target + "#/properties/region"}}))
+                self.assertEqual([], report["advisories"])
+
     def test_control_character_in_a_direct_reference_site_discloses_coverage(self):
         target = {"$ref": "config.schema.json#/properties/region"}
         report, _ = self.compare(use=schema(properties={"not\nprintable": target, "plain": target}))
