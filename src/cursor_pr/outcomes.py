@@ -37,6 +37,8 @@ def citation(finding, anchors, complete):
         return result
     source = [anchors[n].removesuffix("\n") for n in range(start, end + 1)]
     result["source"] = source
+    # Whether the whole patch of the file was shown, so the quote's uniqueness was really checked.
+    result["complete"] = bool(complete)
     if not complete or not any(line.strip() for line in source):
         return result
 
@@ -135,23 +137,39 @@ def ledger(state, *, persist):
             os.fchmod(fd, 0o600)
         finally:
             os.close(fd)
-    # A read without persist does not create a database file.
-    with closing(sqlite3.connect(database if persist or database.exists() else ":memory:")) as db:
+    if not persist:
+        # A read takes no write lock, so it never holds up a commit, and it writes nothing.
+        if database.exists():
+            with closing(sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True)) as db:
+                version = db.execute("PRAGMA user_version").fetchone()[0]
+                if version == VERSION:
+                    yield db
+                    return
+                if db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table'").fetchone()[0]:
+                    raise OSError("The finding ledger was written by an unsupported build")
+        with closing(sqlite3.connect(":memory:")) as db:
+            create(db)
+            yield db
+        return
+    with closing(sqlite3.connect(database)) as db:
         db.execute("BEGIN IMMEDIATE")
         version = db.execute("PRAGMA user_version").fetchone()[0]
         if version != VERSION:
             if db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table'").fetchone()[0]:
                 raise OSError("The finding ledger was written by an unsupported build")
-            db.execute("""CREATE TABLE findings (
-                project TEXT NOT NULL, number INTEGER NOT NULL, head TEXT NOT NULL, path TEXT NOT NULL,
-                start INTEGER NOT NULL, "end" INTEGER NOT NULL, digest TEXT NOT NULL, cited TEXT NOT NULL,
-                PRIMARY KEY(project, number, head, path, start, "end", digest))""")
-            db.execute("""CREATE TABLE reviewed_heads (project TEXT NOT NULL, number INTEGER NOT NULL,
-                head TEXT NOT NULL, seen REAL NOT NULL, PRIMARY KEY(project, number, head))""")
-            db.execute(f"PRAGMA user_version={VERSION}")
+            create(db)
         yield db
-        if persist:
-            db.commit()
+        db.commit()
+
+
+def create(db):
+    db.execute("""CREATE TABLE findings (
+        project TEXT NOT NULL, number INTEGER NOT NULL, head TEXT NOT NULL, path TEXT NOT NULL,
+        start INTEGER NOT NULL, "end" INTEGER NOT NULL, digest TEXT NOT NULL, cited TEXT NOT NULL,
+        PRIMARY KEY(project, number, head, path, start, "end", digest))""")
+    db.execute("""CREATE TABLE reviewed_heads (project TEXT NOT NULL, number INTEGER NOT NULL,
+        head TEXT NOT NULL, seen REAL NOT NULL, PRIMARY KEY(project, number, head))""")
+    db.execute(f"PRAGMA user_version={VERSION}")
 
 
 def publication_plan(address, head, findings, anchors, complete_paths, *, seen=None):
@@ -182,16 +200,33 @@ def apply(db, plan):
             db.execute("INSERT INTO findings VALUES (?,?,?,?,?,?,?,?)", (project, number, head, *identity, raw))
             recorded[identity] = raw
             continue
-        prior, current = loaded(recorded[identity]), loaded(raw)
-        if (isinstance(prior, dict) and isinstance(current, dict) and current.get("unique")
-                and not prior.get("unique")
-                and (not prior.get("source") or prior["source"] == current["source"])):
-            # A complete rerun of the same head keeps the stronger evidence for the same sighting.
+        merged = merge(loaded(recorded[identity]), loaded(raw))
+        if merged is not None:
             db.execute("""UPDATE findings SET cited=?
                 WHERE project=? AND number=? AND head=? AND path=? AND start=? AND "end"=? AND digest=?""",
-                (raw, project, number, head, *identity))
-            recorded[identity] = raw
+                (merged, project, number, head, *identity))
+            recorded[identity] = merged
     return project, number
+
+
+def merge(prior, current):
+    """The stored citation for a same-head rerun, or None to keep it. The result is the same in any order.
+
+    Complete evidence replaces partial evidence. Two complete reviews that disagree, as when the
+    target branch moved and the patch changed, leave a citation that can no longer link.
+    """
+    if not (isinstance(prior, dict) and isinstance(current, dict)) or not complete(current) or prior.get("conflicted"):
+        return None
+    if not complete(prior):
+        return json.dumps(current) if not prior.get("source") or prior["source"] == current["source"] else None
+    if all(prior.get(key) == current.get(key) for key in ("source", "unique", "context", "anchored")):
+        return None
+    return json.dumps(dict(prior, unique=False, conflicted=True))
+
+
+def complete(cited):
+    # Citations stored before the flag existed were unique only when complete.
+    return cited.get("complete", bool(cited.get("unique")))
 
 
 def derive(db, project, number):
@@ -201,18 +236,20 @@ def derive(db, project, number):
     links always follow the recorded order, whenever each fact arrived. The open sightings stay
     indexed by path, wording and quote across the replay, so each sighting is read once.
     """
-    heads = defaultdict(list)
-    for head, path, start, end, key, raw in db.execute("""
-            SELECT f.head, f.path, f.start, f."end", f.digest, f.cited FROM findings f
+    heads, recorded = defaultdict(list), {}
+    for head, path, start, end, key, raw, order in db.execute("""
+            SELECT f.head, f.path, f.start, f."end", f.digest, f.cited, f.rowid FROM findings f
             LEFT JOIN reviewed_heads h ON h.project=f.project AND h.number=f.number AND h.head=f.head
             WHERE f.project=? AND f.number=? ORDER BY COALESCE(h.seen, 0), h.rowid, f.rowid""", (project, number)):
         heads[head].append((path, start, end, key, raw))
-    states, open_by_quote, quote_of = {}, defaultdict(dict), {}
+        recorded[head, path, start, end, key] = order
+    states, open_by_quote, quote_of, chain_of = {}, defaultdict(dict), {}, {}
     for head, rows in heads.items():
         pairs, cited = [], []
         for path, start, end, key, raw in rows:
             identity = (head, path, start, end, key)
-            states[identity] = ["open", thread_id(*identity)]
+            states[identity] = ["open", None]
+            chain_of[identity] = [identity]
             current = linkable(raw)
             if current:
                 quote = (path, key, current["source"])
@@ -227,11 +264,17 @@ def derive(db, project, number):
         for previous, target in pairs:
             if earlier_counts[previous] == later_counts[target] == 1:
                 states[previous][0] = "repeated"
-                states[target][1] = states[previous][1]
+                chain_of[previous].append(target)
+                chain_of[target] = chain_of[previous]
                 del open_by_quote[quote_of.pop(previous)][previous]
         for identity, quote, current in cited:
             open_by_quote[quote][identity] = current
             quote_of[identity] = quote
+    # A thread keeps the id of its first recorded sighting, even when an earlier review arrives later.
+    for chain in {id(chain): chain for chain in chain_of.values()}.values():
+        thread = thread_id(*min(chain, key=recorded.__getitem__))
+        for identity in chain:
+            states[identity][1] = thread
     return {identity: tuple(state) for identity, state in states.items()}
 
 

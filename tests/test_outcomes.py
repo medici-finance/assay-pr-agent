@@ -1,4 +1,5 @@
 import json
+from collections import defaultdict
 from contextlib import closing
 import os
 import sqlite3
@@ -336,6 +337,47 @@ class OutcomeTests(unittest.TestCase):
             self.assertEqual(outcomes.summary(db, "https://github.com/org/repo/pull", 7), {"open": 4000, "repeated": 0})
         self.assertLessEqual(len(reads), 2 * 4000)
 
+    def test_complete_reruns_that_disagree_leave_the_citation_unlinkable(self):
+        issue = finding("a.py", 1)
+        self.record("a", [issue], anchors({"a.py": ["suspect()", "other()"]}))
+        # The target branch moved: the same head's patch now shows a second occurrence.
+        self.record("a", [issue], anchors({"a.py": ["suspect()", "suspect()"]}))
+        self.assertEqual(self.record("b", [issue], anchors({"a.py": ["suspect()", "other()"]})), {"open": 2, "repeated": 0})
+
+    def test_a_partial_rerun_never_changes_complete_evidence(self):
+        issue = finding("a.py", 1)
+        shown = anchors({"a.py": ["suspect()", "other()"]})
+        self.record("a", [issue], shown)
+        self.record("a", [issue], anchors({"a.py": ["suspect()", "suspect()"]}), complete=set())
+        self.assertEqual(self.record("b", [issue], shown), {"open": 1, "repeated": 1})
+
+    def test_a_thread_keeps_the_id_it_was_first_given(self):
+        shown = anchors({"a.py": ["suspect()"]})
+        issue = finding("a.py", 1)
+        earlier = outcomes.publication_plan(CHANGE_URL, "b", [issue], shown, set(shown))
+        later = dict(outcomes.publication_plan(CHANGE_URL, "c", [issue], shown, set(shown)), seen=earlier["seen"] + 1)
+        outcomes.commit(self.tmp, later)
+        established = {thread for _, thread in self.derived().values()}
+        outcomes.commit(self.tmp, earlier)
+        self.assertEqual(self.statuses(), [("b", "repeated"), ("c", "open")])
+        self.assertEqual({thread for _, thread in self.derived().values()}, established)
+
+    def test_reading_the_ledger_does_not_hold_up_a_commit(self):
+        import threading
+        import time
+
+        shown = anchors({"a.py": ["suspect()"]})
+        self.record("a", [finding("a.py", 1)], shown)
+        done = []
+        with outcomes.ledger(self.tmp, persist=False) as db:
+            outcomes.derive(db, "https://github.com/org/repo/pull", 7)
+            started = time.monotonic()
+            writer = threading.Thread(target=lambda: done.append(self.record("b", [finding("a.py", 1)], shown)))
+            writer.start()
+            writer.join(10)
+            self.assertLess(time.monotonic() - started, 2)
+        self.assertEqual(done, [{"open": 1, "repeated": 1}])
+
     def test_any_arrival_order_of_the_same_facts_derives_the_same_links(self):
         import itertools
 
@@ -355,10 +397,16 @@ class OutcomeTests(unittest.TestCase):
             for plan in order:
                 outcomes.commit(state, plan)
             with outcomes.ledger(state, persist=False) as db:
-                results.add(tuple(sorted(outcomes.derive(db, "https://github.com/org/repo/pull", 7).items())))
+                links = outcomes.derive(db, "https://github.com/org/repo/pull", 7)
+                # Thread ids keep the first recorded id, so compare which sightings share a thread.
+                threads = defaultdict(set)
+                for identity, (_, thread) in links.items():
+                    threads[thread].add(identity)
+                results.add((tuple(sorted((identity, status) for identity, (status, _) in links.items())),
+                             frozenset(frozenset(members) for members in threads.values())))
         self.assertEqual(len(results), 1)
-        derived = dict(results.pop())
-        self.assertEqual(sorted(status for status, _ in derived.values()), ["open", "open", "repeated", "repeated"])
+        statuses, _ = results.pop()
+        self.assertEqual(sorted(status for _, status in statuses), ["open", "open", "repeated", "repeated"])
 
     def test_a_ledger_from_a_pre_release_build_is_set_aside_not_migrated(self):
         with sqlite3.connect(self.tmp / outcomes.NAME) as db:
