@@ -139,7 +139,11 @@ class TierTests(unittest.TestCase):
                 "--cache-dir", str(self.root.parent / "cache"), "--max-input-tokens", "6000"]
         closed = io.StringIO()
         closed.close()
-        for stderr in (None, closed):
+        read_end, write_end = os.pipe()
+        os.close(read_end)
+        broken = os.fdopen(write_end, "w")
+        self.addCleanup(broken.close)
+        for stderr in (None, closed, broken):
             out = io.StringIO()
             with self.subTest(stderr=stderr), patch.dict(os.environ, {"REVIEW_PROJECTS": json.dumps([project])}), \
                  patch.object(cli, "forge_credentials", return_value=nullcontext()), \

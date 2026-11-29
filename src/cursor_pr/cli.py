@@ -1043,9 +1043,11 @@ def execute_review(args, verification_resources):
         return dict(report, state="estimate"), 2 if incomplete_estimate else 0
 
     if args.change and plans and sys.stderr is not None:
+        diagnostic = (f"cursor-review: {args.change} {tier} review plans {report['estimated_input_tokens']:,} estimated "
+                      f"input tokens with a cumulative limit of {budget:,}\n")
+        # Avoid buffering: a failed flush could retry again at process exit.
         with suppress(OSError, ValueError):
-            print(f"cursor-review: {args.change} {tier} review plans {report['estimated_input_tokens']:,} estimated input "
-                  f"tokens with a cumulative limit of {budget:,}", file=sys.stderr, flush=True)
+            os.write(sys.stderr.fileno(), diagnostic.encode())
 
     completed, coverage, findings, deep_findings, last_error = [], {}, [], [], None
     dropped_findings = []
