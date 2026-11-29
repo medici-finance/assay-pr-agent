@@ -22,8 +22,8 @@ DEFAULTS = (
     "pytest.ini",
 )
 # Added text that loosens a check. Any removed line counts as weakening on its own.
-WEAKENING = re.compile(r"\b(ignore|skip|disable|allow|exclude)|continue-on-error|pull_request_target|write-all",
-                       re.IGNORECASE)
+WEAKENING = re.compile(r"\b(ignore|skip|disable|allow|exclude)|continue-on-error|pull_request_target|write-all"
+                       r"|\bif:\s*(\$\{\{\s*)?false\b|\|\|\s*true\b|--no-verify|secrets:\s*inherit", re.IGNORECASE)
 RUBRIC = ("Changes to files that control review, CI, ownership or scanner policy are in scope; "
           "flag any that weaken checks.")
 REMOVED = ("removed", "deleted", "D")
@@ -98,8 +98,10 @@ def finding(file, path, renamed_from=""):
             detail = "This change deletes it."
         elif renamed_from:
             detail = "It was renamed away from a policy path."
-        else:
+        elif file.patch_unavailable or file.patch:
             detail = "Its patch is not available, so it could not be checked for weakened lines."
+        else:
+            detail = "This change adds, moves or changes the mode of it without a text change."
     else:
         weakening, first_added, removed, beside = lines
         if removed is not None:

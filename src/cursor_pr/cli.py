@@ -1203,7 +1203,8 @@ def execute_review(args, verification_resources):
               "verification": {"state": "not-needed"}, "delivered": planned_tier, "max_findings": caps[tier],
               "severity_counts": None}
     # Made from the patch alone, ahead of any model call: no model, verifier, cap or guidance can drop them.
-    report["policy_findings"] = policy.findings(files)
+    # Every changed file is checked, including those outside --path: a narrower scope cannot hide one.
+    report["policy_findings"] = policy.findings(all_files)
     report["review_rules"] = rule_report
     if advisory is not None:
         report["pre_existing_advisories"] = advisory

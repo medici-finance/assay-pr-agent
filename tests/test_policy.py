@@ -82,7 +82,9 @@ class PolicyFindingTests(unittest.TestCase):
 
     def test_a_weakening_addition_is_high_and_cites_that_line(self):
         for line in ("    continue-on-error: true", "on: pull_request_target", "permissions: write-all",
-                     "ignore: [SC2086]", "skip-checks: true", "disable=all", "allow-failure: true", "exclude: src/"):
+                     "ignore: [SC2086]", "skip-checks: true", "disable=all", "allow-failure: true", "exclude: src/",
+                     "    if: false", "    if: ${{ false }}", "  run: make lint || true", "git commit --no-verify",
+                     "    secrets: inherit"):
             with self.subTest(line=line):
                 [row] = policy.findings([added(WORKFLOW, "name: ci", line)])
                 self.assertEqual((row["severity"], row["line"]), ("high", 2))
@@ -102,6 +104,12 @@ class PolicyFindingTests(unittest.TestCase):
         [row] = policy.findings([edited("disabled/ci.yml", "", status="renamed", previous=WORKFLOW)])
         self.assertEqual((row["path"], row["severity"]), ("disabled/ci.yml", "high"))
         self.assertIn(WORKFLOW, row["message"])
+
+    def test_a_rename_into_a_policy_path_says_so(self):
+        [row] = policy.findings([edited(WORKFLOW, "", status="renamed", previous="disabled/ci.yml")])
+        self.assertEqual(row["severity"], "high")
+        self.assertIn("without a text change", row["message"])
+        self.assertNotIn("not available", row["message"])
 
     def test_a_policy_file_without_a_patch_is_high(self):
         file = source.File(WORKFLOW, "", "modified", absent=True)
@@ -181,6 +189,16 @@ class ReviewIntegrationTests(unittest.TestCase):
         self.assertIn("- ` CLAUDE.md `:1 — [Medium] ` Review policy file changed `.", body)
         self.assertLess(body.index("CLAUDE.md `:1"), body.index("a.py `:1"))
         self.assertEqual(len(report["findings"]), 1)
+
+    def test_a_policy_file_outside_the_selected_paths_is_still_reported(self):
+        args = cli.parser().parse_args(["--repo", self.root, "--cache-dir", str(Path(self.root) / "cache"),
+                                        "--change", "org/repo#1", "--max-input-tokens", "6000", "--path", "a.py"])
+        files = [added("a.py", "x = 1"), added("AGENTS.md", "x")]
+        with patch.object(cli, "forge_change", return_value=source.Change(HEAD, files, "org/repo#1")), \
+             patch.object(cli, "scan_files", return_value=[]), \
+             patch.object(engine, "invoke", return_value={"findings": [], "dropped": [], "cursor_usage": None}):
+            report, _ = cli.run_request(args)
+        self.assertEqual([row["path"] for row in report["policy_findings"]], ["AGENTS.md"])
 
     def test_the_finding_cap_does_not_hide_policy_findings(self):
         model = [{"path": "a.py", "line": 1, "end_line": 1, "title": f"Bug {n}", "message": "Broken.",
