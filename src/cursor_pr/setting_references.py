@@ -43,10 +43,11 @@ def replacements(file):
                 statements = ast.parse(row.value.strip()).body
             except (SyntaxError, ValueError, RecursionError):
                 continue
-            if len(statements) != 1 or not (definition := declaration(statements[0])):
+            if (len(statements) != 1 or not isinstance(statements[0], ast.Expr)
+                    or not environ_method(statements[0].value, "setdefault")):
                 continue
-            key, _ = definition
-            if SETTING_NAME.fullmatch(key):
+            key = literal(call_argument(statements[0].value))
+            if key is not None and SETTING_NAME.fullmatch(key):
                 if row.is_removed:
                     before.append((key, row.source_line_no))
                 else:
@@ -122,12 +123,19 @@ def call_argument(node):
 
 
 def declaration(node):
-    if isinstance(node, ast.Expr) and environ_method(node.value, "setdefault"):
-        call = node.value
-        if len(call.args) == 2 and not call.keywords:
-            if key := literal(call.args[0]):
-                return key, call.args[1]
-    return None
+    if not isinstance(node, ast.Expr) or not environ_method(node.value, "setdefault"):
+        return None
+    call = node.value
+    parameters = ("key", "value")
+    if len(call.args) > len(parameters) or any(isinstance(arg, ast.Starred) for arg in call.args):
+        return None
+    bound = dict(zip(parameters, call.args))
+    for keyword in call.keywords:
+        if keyword.arg not in parameters or keyword.arg in bound:
+            return None
+        bound[keyword.arg] = keyword.value
+    key = literal(bound.get("key"))
+    return (key, bound["value"]) if key and "value" in bound else None
 
 
 def default_at(body, key, line):

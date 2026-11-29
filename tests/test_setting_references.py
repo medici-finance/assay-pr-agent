@@ -229,10 +229,10 @@ class SettingReferenceTests(unittest.TestCase):
 
     def test_legal_whitespace_does_not_hide_a_competing_declaration(self):
         self.write("settings.py", 'import os\nos.environ.setdefault("OLD_SETTING", "off")\n')
-        self.write("worker.py", 'import os\nos . environ . setdefault ("\\x4fLD_SETTING", "worker")\n')
+        self.write("worker.py", 'import os\nos . environ . setdefault (key="\\x4fLD_SETTING", value="worker")\n')
         self.base = self.commit("separate app uses the same key")
         self.write("settings.py", 'import os\nos.environ.setdefault("NEW_SETTING", "off")\n')
-        self.write("worker.py", 'import os\nos . environ . setdefault ("WORKER_SETTING", "worker")\n')
+        self.write("worker.py", 'import os\nos . environ . setdefault (key="WORKER_SETTING", value="worker")\n')
         report = self.scan(self.commit("both apps rename the same key"))
         self.assertEqual(2, len(report["groups"]))
         self.assertTrue(all("ambiguous" in group for group in report["groups"]))
