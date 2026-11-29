@@ -87,8 +87,9 @@ class DispositionTests(unittest.TestCase):
         confirmed, = self.run_cli()["findings"]
         self.assertEqual(confirmed["thread"], confirmed["id"])
         self.mark(confirmed, "fixed")
-        # The earlier head's review arrives late. It is placed first; the later sighting stays open
-        # and its thread keeps the id it was first given, as outcomes.derive promises.
+        # The earlier head's review arrives late and is placed first, so the order of the thread
+        # changes. The later sighting stays open, keeps its confirmation, and keeps the thread id
+        # it was first given (the thread keeps the id of its first recorded sighting).
         self.assertEqual(outcomes.commit(self.state, first), {"open": 1, "repeated": 1})
         report = self.run_cli()
         current, = report["findings"]
