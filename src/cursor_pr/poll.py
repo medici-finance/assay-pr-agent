@@ -90,6 +90,8 @@ class Jobs:
                 project TEXT NOT NULL, number INTEGER NOT NULL, head TEXT NOT NULL,
                 PRIMARY KEY(project, number, head))""")
             db.execute(auto_preferences.SCHEMA)
+            db.execute(auto_preferences.CLOSURES)
+            db.execute(self.TIERS)
             # An automatic dispatch may already have spent tokens. Never replay it after a restart.
             db.execute("""UPDATE requests SET status='failed', prepared=NULL
                 WHERE comment=0 AND status='started'""")
@@ -158,38 +160,15 @@ class Jobs:
         with closing(sqlite3.connect(self.path)) as db:
             return auto_preferences.read(db, project, number)
 
-    def subscribed_changes(self, project, numbers, complete):
+    def subscribed_changes(self, project, numbers, complete=None):
         open_numbers = set(numbers)
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with closing(sqlite3.connect(self.path)) as db:
+            if complete is not None:
+                auto_preferences.reconcile_open(db, project, open_numbers, complete)
             preferences = db.execute("""SELECT number, preference, actor FROM automatic_review_preferences
                                       WHERE project=?""", (project.key,)).fetchall()
-            if complete:
-                db.executemany("DELETE FROM automatic_review_preferences WHERE project=? AND number=?",
-                               [(project.key, number) for number, _, _ in preferences if number not in open_numbers])
         return {number for number, preference, actor in preferences
                 if number in open_numbers and preference == "subscribed" and actor in project.requesters}
-
-    def record_auto_preference(self, project, number, comment, kind, actor, created, *, acknowledge=False):
-        """Store a command and its preference together. An earlier command cannot undo a later one."""
-        with closing(sqlite3.connect(self.path)) as db, db:
-            job = project.key, number, comment
-            if not db.execute("""INSERT OR IGNORE INTO requests (project, number, comment, status)
-                VALUES (?, ?, ?, 'queued')""", job).rowcount:
-                return False
-            db.execute(self.TIERS)
-            db.execute("INSERT INTO tiers VALUES (?,?,?,?)", (*job, kind))
-            if acknowledge:
-                db.execute("INSERT INTO acknowledgements (project, number, comment) VALUES (?,?,?)", job)
-            preference = {"auto-unsubscribe": "stopped", "auto-subscribe": "subscribed"}.get(kind)
-            if preference == "stopped" or (preference == "subscribed" and auto_preferences.permitted(project)):
-                db.execute("""INSERT INTO automatic_review_preferences VALUES (?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(project, number) DO UPDATE SET
-                        preference=excluded.preference, actor=excluded.actor,
-                        created=excluded.created, comment=excluded.comment
-                    WHERE (excluded.created, excluded.comment) >
-                          (automatic_review_preferences.created, automatic_review_preferences.comment)""",
-                           (project.key, number, preference, actor, created, comment))
-            return True
 
     def enqueue_automatic(self, project, number, head, *, once):
         # Zero identifies the automatic slot. Actual comments are positive and native check IDs use
@@ -622,12 +601,13 @@ def run_automatic(projects, automatic_numbers, state, jobs, since, setup_changed
     try:
         project = projects.get(key)
         if (project is not None and not setup_changed()
-                and auto_preferences.effective(project, jobs.auto_preference(project, number)) != "manual"
-                and refresh_auto_preferences(project, number, jobs, since[key], acknowledge=acknowledge)
-                and not setup_changed()
                 and auto_preferences.effective(project, jobs.auto_preference(project, number)) != "manual"):
-            tier = getattr(project, "default_tier", "regular")
-            status = run_review(project, number, state, tier, comment, automatic_pin=jobs.automatic_pin(job))
+            with closing(sqlite3.connect(jobs.path)) as db:
+                verified = refresh_auto_preferences(project, number, db, since[key], acknowledge=acknowledge)
+            if (verified and not setup_changed()
+                    and auto_preferences.effective(project, jobs.auto_preference(project, number)) != "manual"):
+                tier = getattr(project, "default_tier", "regular")
+                status = run_review(project, number, state, tier, comment, automatic_pin=jobs.automatic_pin(job))
     except Exception:
         status = "failed"
         log.exception("Automatic review failed for %s #%d", key, number)

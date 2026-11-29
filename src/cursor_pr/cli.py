@@ -30,7 +30,7 @@ from .artifacts import forge_go_report
 from .checks import blob, go_report, scan_files
 from .sync import scan_checkout, target_checkout
 from . import forge_status, inline
-from .discovery import COMMANDS, DROPPED_COMMANDS, context_comments, help_text
+from .discovery import COMMANDS, DROPPED_COMMANDS, context_comments, help_text, refresh_auto_preferences
 from .engine import (MAX_FINDINGS, CursorFailure, fit_verification, merge_findings, pack, prompt_advisories, rank,
                      render_sections, review, token_counts, tokens, visible_advisories)
 from .source import (ReviewError, automatic_git_change, automatic_snapshot, ci_refs, classify_absent, forge_change,
@@ -263,6 +263,8 @@ def with_context(files, checks, packed, estimated, dropped, limit, cap, names, r
 
 def run_pass(row, prompt, anchors, args, source, *, cap, timeout, originals=None, **options):
     """Run one pass and record billing data only for fresh provider calls."""
+    if getattr(args, "automatic_review_snapshot", None) is not None:
+        check_automatic_commands(args)
     before = engine.started
     if args.explain_dropped and originals is None:
         options["explain_dropped"] = True
@@ -835,6 +837,19 @@ def automatic_project(args):
     return auto_preferences.as_project(project, mode)
 
 
+def check_automatic_commands(args):
+    project = args.forge_project
+    _, number, _ = request_row(args)
+    try:
+        with open_queue(args) as db:
+            since = auto_preferences.activation(db, project)
+            if since is None or not refresh_auto_preferences(project, number, db, since):
+                raise ReviewError("Could not verify automatic review commands for this change")
+    except sqlite3.Error as err:
+        raise ReviewError(f"Review queue: {err}") from err
+    automatic_project(args)
+
+
 def confirm_automatic_snapshot(args, snapshot):
     first, target = snapshot
     current, current_target = automatic_snapshot(args.change, args.expected_change_url, automatic_project(args),
@@ -877,6 +892,7 @@ def execute_review(args, verification_resources):
             with target_checkout(root, automatic_checkout, project, first["baseRef"], target) as base_checkout:
                 change = automatic_git_change(base_checkout, automatic_checkout, first, target)
             args.automatic_review_snapshot = first, target
+            check_automatic_commands(args)
             confirm_automatic_snapshot(args, args.automatic_review_snapshot)
         else:
             change = forge_change(args.change, args.expected_change_url, project=project, with_description=True)
@@ -1238,6 +1254,7 @@ def run_request(args):
     if args.post:
         try:
             if automatic is not None:
+                check_automatic_commands(args)
                 confirm_automatic_snapshot(args, automatic)
             publish(args.change, report["head"], report, project=getattr(args, "forge_project", None),
                     state=getattr(args, "forge_state", None))

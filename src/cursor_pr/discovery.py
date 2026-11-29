@@ -1,5 +1,6 @@
 """Discover review requests in the current open forge conversations."""
 from bisect import bisect_right
+from contextlib import closing
 from datetime import datetime
 from itertools import batched
 import logging
@@ -227,15 +228,17 @@ def exact_gitlab_time(project, number, note, since, *, timeout=15):
     return created.timestamp() if created.tzinfo is not None and created >= since else None
 
 
-def auto_preference_commands(project, number, notes, jobs, since, *, acknowledge=False, deadline=None):
+def auto_preference_commands(project, number, notes, db, since, *, acknowledge=False, deadline=None):
     changed = False
     verified = True
     listed = since.replace(microsecond=0)
     for note in notes:
+        if deadline is not None and time.monotonic() >= deadline:
+            return changed, False
         if not is_request(project, number, note, listed, auto_preferences.COMMANDS):
             continue
         comment = note["databaseId"]
-        if not 0 < comment < 2**63 or jobs.recorded(project.key, number, comment):
+        if not 0 < comment < 2**63 or auto_preferences.recorded(db, project, number, comment):
             continue
         if project.provider == "gitlab":
             timeout = 15 if deadline is None else min(15, deadline - time.monotonic())
@@ -248,25 +251,27 @@ def auto_preference_commands(project, number, notes, jobs, since, *, acknowledge
                 verified = False
                 continue
             if created is None:
-                jobs.enqueue(project.key, number, comment, "ignored")
+                with db:
+                    auto_preferences.ignore(db, (project.key, number, comment))
                 continue
         else:
             created = datetime.fromisoformat(note["createdAt"]).timestamp()
         kind = auto_preferences.COMMANDS[note["body"].strip()]
-        changed |= jobs.record_auto_preference(project, number, comment, kind, note["authorId"], created,
-                                               acknowledge=acknowledge)
+        changed |= auto_preferences.record(db, project, number, comment, kind, note["authorId"], created,
+                                           acknowledge=acknowledge)
     return changed, verified
 
 
-def refresh_auto_preferences(project, number, jobs, since, *, acknowledge=False):
+def refresh_auto_preferences(project, number, db, since, *, acknowledge=False):
     # The previous poll may have waited behind manual jobs. Check the change again before allowing
     # its automatic review to proceed, even when its last scheduled thread read was complete.
     deadline = time.monotonic() + 5
     notes = comment_threads(project, [number], timeout=5)[0].get(number)
     if notes is None:
         return False
-    return auto_preference_commands(project, number, notes, jobs, since,
-                                    acknowledge=acknowledge, deadline=deadline)[1]
+    _, verified = auto_preference_commands(project, number, notes, db, since,
+                                           acknowledge=acknowledge, deadline=deadline)
+    return verified and time.monotonic() < deadline
 
 
 SHEPHERD_COMMANDS = {"/shepherd", "/shepherd stop"}
@@ -368,8 +373,9 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
         read += len(threads)
         active = set()
         for number, notes in threads.items():
-            changed, verified = auto_preference_commands(project, number, notes, jobs, since,
-                                                          acknowledge=ack is not None)
+            with closing(sqlite3.connect(jobs.path)) as db:
+                changed, verified = auto_preference_commands(project, number, notes, db, since,
+                                                              acknowledge=ack is not None)
             if changed or not verified:
                 active.add(number)
             if shepherd is not None:
@@ -419,7 +425,7 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
                           time.time(), *idle)
     if automatic_numbers is not None and auto_preferences.permitted(project):
         automatic_numbers[project.key] = (open_numbers if project.auto_review.mode != "manual"
-                                          else jobs.subscribed_changes(project, open_numbers, False))
+                                          else jobs.subscribed_changes(project, open_numbers))
     if handoff_failed:
         # Public requests from this read have been recorded. A discovered stop may still
         # be uncommitted, so the caller must defer this project's private inference until the next read.

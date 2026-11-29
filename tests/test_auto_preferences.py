@@ -1,10 +1,15 @@
+from contextlib import closing, nullcontext
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
+import sqlite3
+import subprocess
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+
+import httpx
 
 from cursor_pr import auto_preferences, cli
 from cursor_pr.config import AutoReview, project_from
@@ -106,7 +111,8 @@ class AutomaticPreferenceTests(unittest.TestCase):
         project = replace(self.project, auto_review=replace(self.project.auto_review, mode="on-push"))
         self.jobs.enqueue_automatic(project.key, 3, HEAD, once=False)
         job = self.jobs.next()
-        self.jobs.record_auto_preference(project, 3, 2, "auto-unsubscribe", 9, 20)
+        with closing(sqlite3.connect(self.jobs.path)) as db:
+            auto_preferences.record(db, project, 3, 2, "auto-unsubscribe", 9, 20)
         args = SimpleNamespace(forge_project=project, own_row=True, queue=self.jobs.path, request=job,
                                change=f"{project.slug}#3", expected_change_url=project.change_url(3), expected_head=HEAD)
         with self.assertRaisesRegex(ReviewError, "Automatic review was disabled"):
@@ -116,6 +122,87 @@ class AutomaticPreferenceTests(unittest.TestCase):
             with self.assertRaisesRegex(ReviewError, "Automatic review has been disabled"):
                 cli.confirm_automatic_snapshot(args, (self.change(project), HEAD))
             snapshot.assert_not_called()
+
+    def child_args(self):
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(self.state), "-c", "user.name=Fixture",
+                                            "-c", "user.email=test@example.invalid", *args], text=True).strip()
+
+        git("init", "-q")
+        for value in ("one", "two"):
+            (self.state / "change.py").write_text(f"VALUE = {value!r}\n")
+            git("add", "change.py")
+            git("commit", "-qm", value)
+        base, head = git("rev-parse", "HEAD~1"), git("rev-parse", "HEAD")
+        project = replace(self.project, auto_review=replace(self.project.auto_review, mode="on-push"))
+        self.jobs.enqueue_automatic(project.key, 3, head, once=False)
+        job = self.jobs.next()
+        args = cli.parser().parse_args(["--repo", str(self.state), "--change", f"{project.slug}#3",
+                                        "--expected-change-url", project.change_url(3), "--expected-head", head,
+                                        "--queue", str(self.jobs.path), "--request", job[0], str(job[1]), str(job[2]),
+                                        "--post", "--max-input-tokens", "6000"])
+        args.own_row, args.forge_project, args.forge_state = True, project, self.state
+        return project, base, head, args
+
+    def test_stop_written_during_checkout_is_discovered_before_claim(self):
+        project, base, head, args = self.child_args()
+        checked_out = False
+
+        def checkout(*_, **__):
+            nonlocal checked_out
+            checked_out = True
+            return nullcontext(self.state)
+
+        def comments(*_, **__):
+            self.assertTrue(checked_out)
+            return {3: [self.note("/review unsubscribe", 2)]}, True
+
+        with patch("cursor_pr.cli.scan_checkout", side_effect=checkout), \
+                patch("cursor_pr.cli.automatic_snapshot", return_value=(self.change(project, head), base)), \
+                patch("cursor_pr.discovery.comment_threads", side_effect=comments), \
+                patch("cursor_pr.cli.review") as model, patch("cursor_pr.cli.publish") as publish:
+            with self.assertRaisesRegex(ReviewError, "Automatic review has been disabled"):
+                cli.run_request(args)
+            model.assert_not_called()
+            publish.assert_not_called()
+        self.assertFalse(self.jobs.automatic_spent(project.key, 3))
+        self.assertEqual(("stopped", 9), self.jobs.auto_preference(project, 3))
+        self.assertEqual((project.key, 3, 2), self.jobs.next(automatic=False))
+
+    def test_stop_written_during_inference_suppresses_all_review_publication(self):
+        project, base, head, args = self.child_args()
+        notes = []
+
+        def inference(*_, **__):
+            notes.append(self.note("/review unsubscribe", 2))
+            return dict(findings=[], dropped=[], cursor_usage={"input_tokens": 30}), False
+
+        with patch("cursor_pr.cli.automatic_snapshot", return_value=(self.change(project, head), base)), \
+                patch("cursor_pr.discovery.comment_threads", return_value=({3: notes}, True)), \
+                patch("cursor_pr.cli.review", side_effect=inference) as model, \
+                patch("cursor_pr.cli.publish") as publish, patch("cursor_pr.cli.forge_status.outcome") as status, \
+                patch("cursor_pr.cli.inline.outcome") as inline:
+            report, code = cli.run_request(args)
+            self.assertEqual(("failed", 2), (report["publication"], code))
+            self.assertIn("Automatic review has been disabled", report["publication_error"])
+            model.assert_called_once()
+            publish.assert_not_called()
+            inline.assert_not_called()
+            status.assert_not_called()
+        self.assertTrue(self.jobs.automatic_spent(project.key, 3))
+        self.assertEqual(("stopped", 9), self.jobs.auto_preference(project, 3))
+
+    def test_incomplete_child_command_read_defers_attempt(self):
+        project, base, head, args = self.child_args()
+        with patch("cursor_pr.cli.automatic_snapshot", return_value=(self.change(project, head), base)), \
+                patch("cursor_pr.discovery.comment_threads", return_value=({}, False)) as comments, \
+                patch("cursor_pr.cli.review") as model, patch("cursor_pr.cli.publish") as publish:
+            with self.assertRaisesRegex(ReviewError, "Could not verify automatic review commands"):
+                cli.run_request(args)
+            comments.assert_called_once_with(project, [3], timeout=5)
+            model.assert_not_called()
+            publish.assert_not_called()
+        self.assertFalse(self.jobs.automatic_spent(project.key, 3))
 
     def test_subscription_does_not_override_project_or_change_boundaries(self):
         subscribe = self.note("/review subscribe", 1)
@@ -163,3 +250,23 @@ class AutomaticPreferenceTests(unittest.TestCase):
         with patch("cursor_pr.discovery.exact_gitlab_time", side_effect=[None, 7]):
             self.assertEqual(0, self.tick([subscribe, stop], project=project)[0])
         self.assertEqual(("stopped", 9), self.jobs.auto_preference(project, 3))
+
+    def test_unverified_gitlab_subscribe_does_not_replay_after_confirmed_closure(self):
+        project = project_from(dict(provider="gitlab", url="https://gitlab.com/acme/api", checkout=str(self.state),
+            requester_ids=[9], auto_review=dict(mode="manual", contributors=[7], target_branches=["main"])))
+        self.since[project.key] = self.jobs.activated(project.key)
+        activated = self.since[project.key].timestamp()
+        old = self.note("/review subscribe", 1, project=project)
+        with patch("cursor_pr.discovery.exact_gitlab_time", side_effect=httpx.ConnectError("fixture")):
+            self.assertEqual((0, []), self.tick([old], project=project))
+        self.assertFalse(self.jobs.recorded(project.key, 3, 1))
+        with patch("cursor_pr.discovery.open_changes", return_value=([], True)), \
+                patch("cursor_pr.auto_preferences.time.time", return_value=activated + 10):
+            poll_project(project, self.jobs, self.since[project.key])
+        self.jobs = Jobs(self.state)
+        with patch("cursor_pr.discovery.exact_gitlab_time", return_value=activated + 1):
+            self.assertEqual((0, []), self.tick([old], project=project))
+        self.assertIsNone(self.jobs.auto_preference(project, 3))
+        fresh = self.note("/review subscribe", 20, project=project)
+        with patch("cursor_pr.discovery.exact_gitlab_time", return_value=activated + 20):
+            self.assertEqual(1, self.tick([old, fresh], project=project)[0])
