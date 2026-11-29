@@ -54,11 +54,12 @@ class LayaManifestTests(unittest.TestCase):
         selectors = [to for to in rule["to"] if "podSelector" in to]
         blocks = [to["ipBlock"] for to in rule["to"] if "ipBlock" in to]
         self.assertEqual(selectors, [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": "laya"}}}])
-        self.assertEqual(len(blocks), 1, "one Service CIDR for the pre-DNAT case")
-        network = ipaddress.ip_network(blocks[0]["cidr"])
-        self.assertTrue(network.is_private, network)
-        self.assertGreaterEqual(network.prefixlen, 12, "no wider than a typical Service CIDR")
-        self.assertNotIn("except", blocks[0])
+        self.assertEqual(len(blocks), 1, "one address for the pre-DNAT case")
+        # Only laya's own ClusterIP, pinned on the Service: a Service-CIDR block would open
+        # port 8080 on every Service (and, post-DNAT, on any host) in that range.
+        cluster_ip = self.service["spec"]["clusterIP"]
+        self.assertTrue(ipaddress.ip_address(cluster_ip).is_private, cluster_ip)
+        self.assertEqual(blocks[0], {"cidr": cluster_ip + "/32"})
 
     def test_service_port_matches_the_container(self):
         container = self.deployment["spec"]["template"]["spec"]["containers"][0]

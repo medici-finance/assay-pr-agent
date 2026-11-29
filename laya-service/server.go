@@ -197,13 +197,20 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_, _ = w.Write(append(body, '\n'))
 }
 
-// refuseUnread answers a request whose body was not read and closes the connection.
+// refuseUnread answers a request whose body was not read and closes the connection. After the
+// answer is flushed the read deadline is moved to now, so net/http stops draining the unread body
+// (it would otherwise keep reading a slow upload until the server's read timeout) and releases
+// the socket at once.
 func refuseUnread(w http.ResponseWriter, status int, retryAfter, msg string) {
 	if retryAfter != "" {
 		w.Header().Set("Retry-After", retryAfter)
 	}
 	w.Header().Set("Connection", "close")
 	writeError(w, status, msg)
+	rc := http.NewResponseController(w)
+	if rc.Flush() == nil {
+		_ = rc.SetReadDeadline(time.Now())
+	}
 }
 
 func writeError(w http.ResponseWriter, status int, msg string) {

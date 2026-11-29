@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"io"
 	"fmt"
 	"net"
 	"net/http"
@@ -24,7 +25,7 @@ func startServer(t *testing.T, s *Server) string {
 
 // slowRejection sends headers announcing a body, then trickles the body, and returns the
 // response the server sends before the body is complete, or fails after budget.
-func slowRejection(t *testing.T, addr string, budget time.Duration) *http.Response {
+func slowRejection(t *testing.T, addr string, budget time.Duration) (*http.Response, *bufio.Reader, net.Conn) {
 	t.Helper()
 	conn, err := net.Dial("tcp", addr)
 	if err != nil {
@@ -48,11 +49,12 @@ func slowRejection(t *testing.T, addr string, budget time.Duration) *http.Respon
 		}
 	}()
 	conn.SetReadDeadline(time.Now().Add(budget))
-	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, nil)
 	if err != nil {
 		t.Fatalf("no response within %s while the body was still arriving: %v", budget, err)
 	}
-	return resp
+	return resp, br, conn
 }
 
 func TestRejectionDoesNotWaitForASlowBody(t *testing.T) {
@@ -68,12 +70,18 @@ func TestRejectionDoesNotWaitForASlowBody(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			s := newTestServer(&stub{}, DefaultLimits)
 			setup(s)
-			resp := slowRejection(t, startServer(t, s), 2*time.Second)
+			resp, br, conn := slowRejection(t, startServer(t, s), 2*time.Second)
 			if resp.StatusCode != 503 || resp.Header.Get("Retry-After") == "" {
 				t.Errorf("got %d (Retry-After %q), want 503 with Retry-After", resp.StatusCode, resp.Header.Get("Retry-After"))
 			}
 			if !resp.Close { // set from the response's "Connection: close"
 				t.Errorf("the connection is kept open for a body nobody will read")
+			}
+			// The server must also let go of the socket rather than keep reading the trickle.
+			io.Copy(io.Discard, resp.Body)
+			conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+			if _, err := br.ReadByte(); err != io.EOF {
+				t.Errorf("server still holds the connection after the refusal: %v", err)
 			}
 		})
 	}
