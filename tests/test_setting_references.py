@@ -121,6 +121,20 @@ class SettingReferenceTests(unittest.TestCase):
         refs = report["groups"][0]["references"]
         self.assertEqual([2, 3, 4], [ref["line"] for ref in refs if ref["path"] == "extra.py"])
 
+    def test_counts_distinct_reads_on_one_line(self):
+        line = 'value = (os.getenv("OLD_SETTING"), os.environ["OLD_SETTING"])'
+        self.write("app.py", f"import os\n{line}\n")
+        report = self.scan(self.commit("place both reads on the same line"))
+        group, = report["groups"]
+        first = line.index('"OLD_SETTING"')
+        second = line.index('"OLD_SETTING"', first + 1)
+        columns = [first + 1, second + 1]
+        self.assertEqual(3, group["reference_count"])
+        self.assertEqual(columns, [ref["column"] for ref in group["references"] if ref["path"] == "app.py"])
+        summary = "\n".join(setting_references.summary(report))
+        for column in columns:
+            self.assertIn(f":2:{column}.", summary)
+
     def test_multiline_key_span_and_literal_only_repair(self):
         self.write("extra.py", 'import os\nvalue = os.getenv(\n    "OLD_"\n    "SETTING",\n)\n')
         head = self.commit("read with a multiline key")

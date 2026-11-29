@@ -177,7 +177,7 @@ def direct_read(node):
     else:
         return None
     if key := literal(argument):
-        return key, argument.lineno, argument.end_lineno
+        return key, argument.lineno, argument.end_lineno, argument.col_offset + 1
     return None
 
 
@@ -302,16 +302,19 @@ def scan(root, head, files, *, base_root, base):
                 if key := default_key(node):
                     existing_keys.add(key)
                 if read := direct_read(node):
-                    key, start, end = read
-                    locations.setdefault(key, set()).add((start, end))
+                    key, start, end, column = read
+                    locations.setdefault(key, []).append((start, end, column))
         for group in groups:
             rows = sorted(locations.get(group["old"], ()))
             group["reference_count"] += len(rows)
+            line_counts = Counter(start for start, _, _ in rows)
             left = MAX_LOCATIONS - len(group["references"])
-            for start, end in rows[:left]:
+            for start, end, column in rows[:left]:
                 reference = dict(path=path, line=start)
                 if end > start:
                     reference["end_line"] = end
+                if line_counts[start] > 1:
+                    reference["column"] = column
                 group["references"].append(reference)
     claims = Counter(group["old"] for group in groups)
     for group in groups:
@@ -363,6 +366,13 @@ def resolved_groups(groups, root, before, after, path):
     return {group["id"] for group in groups if old[group["old"]] > new[group["old"]]}
 
 
+def shown_reference(reference, path_limit=200):
+    location = f"{shown_path(reference['path'], path_limit)}:{reference['line']}"
+    if "column" in reference:
+        location += f":{reference['column']}"
+    return location
+
+
 def repeated_notice(groups):
     # The full bounded locations remain in the worker journal and in the review's JSON.
     count = sum(group["reference_count"] for group in groups)
@@ -372,7 +382,7 @@ def repeated_notice(groups):
         for ref in group["references"]:
             if len(locations) == 5:
                 break
-            location = f"{shown_path(group['old'], 60)} at {shown_path(ref['path'], 65)}:{ref['line']}"
+            location = f"{shown_path(group['old'], 60)} at {shown_reference(ref, 65)}"
             size = len(location.encode("utf-8")) + 2
             if size <= room:
                 room -= size
@@ -412,7 +422,7 @@ def summary(result):
             continue
         count = group["reference_count"]
         rows.append(f"- {rename} at {location}. Located {count} direct reads of the old name in the searched source.")
-        rows.extend(f"- {rename}. Old-key read at {shown_path(item['path'])}:{item['line']}."
+        rows.extend(f"- {rename}. Old-key read at {shown_reference(item)}."
                     for item in group["references"])
         if count > len(group["references"]):
             rows.append(f"- {rename}. {count - len(group['references'])} additional read locations omitted.")
