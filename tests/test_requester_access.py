@@ -102,6 +102,8 @@ class RequesterAccessTests(unittest.TestCase):
         }
         for path, value in cases.items():
             self.assertIs(self.allowed(self.gitlab, {**paths, path: (200, value)}), False)
+        # A merge in progress may still fail, so a locked merge request is unknown, not a denial.
+        self.assertIsNone(self.allowed(self.gitlab, {**paths, f"{root}/merge_requests/3": (200, dict(mr, state="locked"))}))
         for level in (20, 25, "30", None):
             self.assertIs(self.allowed(self.gitlab, {**paths, f"{root}/members/all/42": (200, dict(member, access_level=level))}), False)
         awaiting = dict(member, membership_state="awaiting")
@@ -694,21 +696,28 @@ class RequesterAccessTests(unittest.TestCase):
         project = self.gitlab
         since = datetime(2026, 1, 1, tzinfo=timezone.utc)
         jobs = Jobs(self.state)
-        notes = [self.review_note(project, 3, 41, 81), self.review_note(project, 3, 42, 82)]
+        # 42's first note has an unexpected shape; its next note must still be read.
+        notes = [self.review_note(project, 3, 41, 81), self.review_note(project, 3, 42, 83),
+                 self.review_note(project, 3, 42, 82)]
 
         def note_read(project, number, note, *, seconds):
             if note["authorId"] == 41:
                 raise subprocess.TimeoutExpired("pr-agent-forge", seconds)
+            if note["databaseId"] == 83:
+                raise TypeError("unexpected note shape")
             return dict(id=note["databaseId"])
 
         with patch.object(discovery, "open_changes", return_value=([3], True)), \
              patch.object(discovery, "comment_threads", return_value=({3: notes}, True)), \
              patch.object(discovery, "verified_gitlab_note", side_effect=note_read), \
              patch.object(requester_access, "allowed", return_value=True), \
-             self.assertLogs("cursor_pr.discovery", level="ERROR"):
+             self.assertLogs("cursor_pr.discovery", level="ERROR") as logs:
             discovery.poll_project(project, jobs, since)
         self.assertFalse(jobs.recorded(project.key, 3, 81))
+        self.assertFalse(jobs.recorded(project.key, 3, 83))
         self.assertTrue(jobs.recorded(project.key, 3, 82))
+        # Each failure stays with its own note instead of abandoning the rest of the author's group.
+        self.assertFalse([line for line in logs.output if "Writer authorization failed" in line])
 
     def test_a_deleted_change_settles_its_queued_writer_request(self):
         since = {self.github.key: datetime(2026, 1, 1, tzinfo=timezone.utc)}

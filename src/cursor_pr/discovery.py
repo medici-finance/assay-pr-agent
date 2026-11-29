@@ -270,7 +270,8 @@ def record_review(project, jobs, number, note, acknowledge, *, bounded=False):
                 public = public_gitlab_request(project, number, note)
             else:
                 public = verified_gitlab_note(project, number, note, seconds=NOTE_SECONDS) is not None
-        except (OSError, ValueError, ReviewError, httpx.HTTPError, RecursionError, subprocess.SubprocessError, KeyError):
+        except (OSError, ValueError, ReviewError, httpx.HTTPError, RecursionError, subprocess.SubprocessError, KeyError,
+                TypeError, AttributeError):
             # A slow or malformed token mint is as unknown as a failed note read.
             log.exception("Could not verify GitLab note %s!%d/%d", project.slug, number, comment)
             return None
@@ -296,14 +297,14 @@ def writer_reads(jobs, intake, acknowledge, queued=(), dispatch=None):
     READS_PER_CYCLE forge reads run: role checks, author recoveries and GitLab note reads. The rest wait
     for the next cycle. dispatch(project, job, allowed) settles or starts a queued request."""
     order = jobs.read_order
-    present, notes = {}, set()
+    present, notes = {}, {}  # Dicts, so arrival turns follow the listing order.
     for project, candidates, _, _ in intake:
         for (number, author, comment), note in candidates.items():
             present.setdefault((project.key, number, author), (project, {}))[1][comment] = note
             if project.provider == "gitlab":
                 # Each GitLab note read is its own item within its author's group, so notes whose
                 # verification keeps failing cannot hold back a later one.
-                notes.add((project.key, number, author, comment))
+                notes[project.key, number, author, comment] = None
     for project, job, author in queued:
         # A row queued before authors were stored is its own item until its author is read again.
         present.setdefault((project.key, job[1], author if author is not None else ("comment", job[2])),

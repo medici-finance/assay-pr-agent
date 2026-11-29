@@ -123,6 +123,8 @@ async def gitlab_writer(client, project, number, author):
     if mr is False:
         return False
     target, source, iid = mr.get("target_project_id"), mr.get("source_project_id"), mr.get("iid")
+    if mr.get("state") == "locked":
+        return None  # A merge in progress can still fail and leave the merge request open.
     if (mr.get("state") != "opened" or not same_gitlab_change(mr.get("web_url"), project, number)
             or type(iid) is not int or iid != number or type(target) is not int or target < 1
             or type(source) is not int or source != target):
