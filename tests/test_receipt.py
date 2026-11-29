@@ -418,7 +418,7 @@ class ReceiptTests(unittest.TestCase):
             self.assertIsNone(source.receipt_state(path))
             self.assertEqual(list((state / "publications").glob("*.posted")), [])
 
-    def test_legacy_marker_stops_old_retries_but_allows_a_new_fitted_body(self):
+    def test_legacy_alias_does_not_confirm_a_different_fitted_body(self):
         project = SimpleNamespace(key="github/org/repo", visibility="private")
         head = "a" * 40
         with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge") as forge:
@@ -430,8 +430,9 @@ class ReceiptTests(unittest.TestCase):
                                 legacy_dedupe_body="legacy")
             source.post_comment(project, 1, head, "First fitted retry", state, dedupe_body="first",
                                 legacy_dedupe_body="legacy")
+            source.post_comment(project, 1, head, "Legacy rendering retry", state, dedupe_body="legacy")
         self.assertEqual([call.kwargs["publication"]["AlreadyPosted"] for call in forge.call_args_list],
-                         [False, True, False, True])
+                         [False, False, False, True, True])
 
     def test_a_replacement_receipt_is_not_a_legacy_match_for_a_different_summary(self):
         project = SimpleNamespace(key="github/org/repo", visibility="private")

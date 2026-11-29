@@ -192,6 +192,25 @@ def link_replacement_receipt(path, primary):
             os.close(descriptor)
 
 
+def posted_marker(path, fitted_key, marker_key):
+    """Check the fitted key and identify markers that confirm their own path."""
+    if not path.is_file():
+        return False, False
+    saved = path.read_text()
+    if saved == "posted\n":
+        return True, True
+    if not saved.startswith("{"):
+        return saved == fitted_key + "\n", saved == marker_key + "\n"
+    try:
+        record = json.loads(saved)
+    except ValueError:
+        return False, False
+    if not isinstance(record.get("state"), str) or "request" not in record:
+        return False, False
+    # Older JSON receipts were stored at the exact fitted path and didn't record the key.
+    return record.get("fitted_key", marker_key) == fitted_key, True
+
+
 def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy_dedupe_body=None, recovery=None):
     if project is None:
         raise ReviewError("Use a --change address from the configured review projects")
@@ -208,19 +227,11 @@ def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy
         for key in sorted(set(keys)):
             lock = locks.enter_context((directory / (key + ".lock")).open("a"))
             fcntl.flock(lock, fcntl.LOCK_EX)
-        fitted_posted = primary.is_file()
+        fitted_posted, _ = posted_marker(primary, keys[0], keys[0])
         posted = fitted_posted
-        legacy_receipt = False
-        if not posted and legacy is not None and legacy.is_file():
-            saved = legacy.read_text()
-            posted = saved in ("posted\n", keys[0] + "\n")
-            if not posted and saved.startswith("{"):
-                try:
-                    previous = json.loads(saved)
-                    legacy_receipt = isinstance(previous.get("state"), str) and "request" in previous
-                    posted = legacy_receipt and previous.get("fitted_key") == keys[0]
-                except (AttributeError, ValueError):
-                    pass
+        legacy_owned = False
+        if not posted and legacy is not None:
+            posted, legacy_owned = posted_marker(legacy, keys[0], keys[1])
         marker = None
         if recovery is not None and not posted:
             path, outcome = recovery
@@ -258,8 +269,11 @@ def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy
 
         try:
             if not posted and marker is None:
-                private_file(primary, "posted")
-            if legacy is not None and not legacy_receipt and (not posted or (fitted_posted and not legacy.is_file())):
+                # Keep the sentinel for older single-key callers. Replacing an alias must
+                # name the fitted key so the alias can't confirm a different rendering again.
+                primary_value = "posted" if legacy is None and not primary.is_file() else keys[0]
+                private_file(primary, primary_value)
+            if legacy is not None and not legacy_owned and (not posted or (fitted_posted and not legacy.is_file())):
                 # Older workers check for the file. New workers also verify which fitted body it records.
                 private_file(legacy, keys[0])
         except OSError as err:

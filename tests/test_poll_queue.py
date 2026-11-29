@@ -751,7 +751,7 @@ class RequestRowTests(unittest.TestCase):
             self.assertEqual((code, report["forge_status"], report["inline_publication"]), (0, "posted", "posted"))
             check.assert_called_once()
             notes.assert_called_once()
-            self.assertEqual(post.call_args_list[0], post.call_args_list[1])
+            post.assert_called_once()
 
     def test_a_refused_confirmation_does_not_skip_an_ordinary_reviews_forge_writes(self):
         head = "b" * 40

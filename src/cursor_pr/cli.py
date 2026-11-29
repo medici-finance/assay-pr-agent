@@ -1127,12 +1127,14 @@ def claim_head(args, head, provider=None):
 def claim_row(args, head, provider):
     with open_queue(args) as db, db:
         db.execute("BEGIN IMMEDIATE")
-        row = db.execute("""SELECT head, prepared FROM requests WHERE project=? AND number=? AND comment=?
+        row = db.execute("""SELECT head, prepared, fallback_head, fallback_status FROM requests
+            WHERE project=? AND number=? AND comment=?
             AND status='started'""", request_row(args)).fetchone()
         if row is None:
             raise ReviewError("The queue has no running request for this review")
         if row[0] and row[0] != head:
             raise ReviewError(f"Change is at {head}, not at {row[0]}, the head of its interrupted start")
+        args.confirmed_summary = (row[2], row[3]) if row[1] is not None else None
         db.execute("UPDATE requests SET head=? WHERE project=? AND number=? AND comment=?",
                    (head, *request_row(args)))
         if provider is not None and row[1] is None:
@@ -1970,12 +1972,13 @@ def finish_request(args, report, code, *, replacement=False, diagnostic_only=Fal
             path = replacement_receipt(args.queue.parent, request_row(args), report["head"]) if args.request else None
             args.replacement_receipt = path
             options["recovery"] = (path, report["state"])
-        try:
-            publish(args.change, report["head"], report, project=getattr(args, "forge_project", None),
-                    state=getattr(args, "forge_state", None), **options)
-        except (ReviewError, OSError, ValueError, subprocess.TimeoutExpired) as err:
-            return dict(report, publication="failed", publication_error=str(err) or type(err).__name__,
-                        publication_failure_stage="forge" if isinstance(err, ForgeCommentError) else "summary"), 2
+        if getattr(args, "confirmed_summary", None) != (report["head"], report["state"]):
+            try:
+                publish(args.change, report["head"], report, project=getattr(args, "forge_project", None),
+                        state=getattr(args, "forge_state", None), **options)
+            except (ReviewError, OSError, ValueError, subprocess.TimeoutExpired) as err:
+                return dict(report, publication="failed", publication_error=str(err) or type(err).__name__,
+                            publication_failure_stage="forge" if isinstance(err, ForgeCommentError) else "summary"), 2
         report["publication"] = "posted-or-already-present"
         if args.request and recover_replacement:
             # Record the confirmed result before optional work. A readable link alone cannot show
