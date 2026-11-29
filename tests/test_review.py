@@ -462,7 +462,8 @@ class ReviewTest(unittest.TestCase):
                         raise source.ReviewError(retry_failure)
                     return prepare(review_args, report, result)
 
-                with patch.object(source, "run_forge", side_effect=forge), \
+                with patch.dict(os.environ, {"REVIEW_STATE_DIR": str(state)}), \
+                     patch.object(source, "run_forge", side_effect=forge), \
                      patch.object(cli, "prepare_publication", side_effect=prepare_reports), \
                      patch.object(inline, "run_forge", side_effect=forge), \
                      patch.object(inline, "reviewer", return_value=17), \
@@ -475,6 +476,13 @@ class ReviewTest(unittest.TestCase):
                 self.assertEqual((report["model_invocations"], report["model_usage"]), (calls, usage))
                 self.assertEqual((report["cursor_invocations"], report["cursor_usage"]), (calls, usage))
                 self.assertEqual(report["receipt"]["model_calls"], 1)
+                ledger = state / cli.outcomes.NAME
+                if summaries:
+                    with contextlib.closing(sqlite3.connect(ledger)) as db:
+                        recorded = db.execute("SELECT head FROM reviewed_heads ORDER BY rowid").fetchall()
+                    self.assertEqual(recorded, [(sha,) for sha, _ in summaries])
+                else:
+                    self.assertFalse(ledger.exists())
                 cli.settle(args, cli.review_outcome(report), head=report["head"])
                 attempts, final_head, status = (1, self.head, "failed") if when == "pinned" else (2, revised, "reviewed")
                 if when == "twice":
