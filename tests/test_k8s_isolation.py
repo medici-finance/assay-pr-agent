@@ -71,8 +71,13 @@ class IsolationTests(unittest.TestCase):
             for container in pod["containers"]:
                 self.assertTrue(container["securityContext"]["readOnlyRootFilesystem"])
                 self.assertFalse(container["securityContext"]["allowPrivilegeEscalation"])
+        self.assertEqual(self.objects["Deployment", "pr-agent-setup"]["spec"]["replicas"], 1)
         setup = self.pod("setup")
-        self.assertFalse(setup.get("volumes"))
+        # Only the in-memory directory for the editor token: no state, secret or projected volume.
+        self.assertEqual(setup.get("volumes"), [{"name": "editor-token",
+                                                 "emptyDir": {"medium": "Memory", "sizeLimit": "1Mi"}}])
+        self.assertEqual(self.container("setup", "setup")["volumeMounts"],
+                         [{"name": "editor-token", "mountPath": "/run/pr-agent-setup"}])
         self.assertFalse(self.container("setup", "setup").get("envFrom"))
 
     def test_role_private_state_and_credentials(self):

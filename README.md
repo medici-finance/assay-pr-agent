@@ -152,23 +152,29 @@ Only one poller may use a state volume. A second poller on the same volume waits
 
 ### Request a shepherd
 
-A deployment can accept two extra top-level commands from its configured human requesters. To enable intake, give the poller and its separately operated shepherd worker a dedicated, persistent private directory via `SHEPHERD_STATE_DIR` (absolute path, owned by their service UID, mode 0700). Share only this directory between them. Use one poller for the directory. Keep the worker's branch-write credentials outside the reviewer. The default deployment leaves intake off.
+A deployment can accept two extra top-level commands from its configured human requesters. To enable intake, give the poller a private, persistent ledger directory via `SHEPHERD_STATE_DIR` (absolute path, owned by its service UID, mode 0700). The reviewer's handoff API opens that same ledger. Workers connect over authenticated HTTPS and have private journals. Use one poller for the ledger. Keep the worker's branch-write credentials outside the reviewer. The default deployment leaves intake off.
 
-Post `/shepherd` to adopt an existing open change, or `/shepherd stop` to cancel its active run. The poller checks both commands with the existing requester, comment and GitLab visibility rules. The first activation records when listening starts. Fresh commands after that time survive a restart. GitHub comment times are whole seconds, so there a command posted in the activation's own second counts as after it; GitLab's single-note lookup compares the exact time. Stops take effect once the poller sees them. Repeating a start during an active run preserves its spend and owner. After a stop or terminal result, a new start opens a fresh run. GitHub reports whole-second timestamps, so there post the new start in a later second than the terminal result so that it can be distinguished from an earlier duplicate. On GitLab the poller compares the note's full-precision time from its single-note lookup. Keep the handoff directory private and persistent across restarts. To shut down shepherding entirely, stop the worker and remove the poller's opt-in setting.
+Post `/shepherd` to adopt an existing open change, or `/shepherd stop` to cancel its active run. The poller checks both commands with the existing requester, comment and GitLab visibility rules. The first activation records when listening starts. Fresh commands after that time survive a restart. GitHub comment times are whole seconds, so there a command posted in the activation's own second counts as after it; GitLab's single-note lookup compares the exact time. Stops take effect once the poller sees them. Repeating a start during an active run preserves its spend and owner. After a stop or terminal result, a new start opens a fresh run. GitHub reports whole-second timestamps, so there post the new start in a later second than the terminal result so that it can be distinguished from an earlier duplicate. On GitLab the poller compares the note's full-precision time from its single-note lookup. Keep the reviewer ledger and each worker journal private and persistent across restarts. To shut down shepherding entirely, stop the worker and remove the poller's opt-in setting.
 
 The worker can request one independent regular review per adoption and commit. The poller binds the review to the requested SHA before inference and returns its result privately. Each review reserves the full effective regular review input-token budget before it starts, including cached and interrupted attempts. Repair prompts and reviews share one cumulative `SHEPHERD_MAX_INPUT_TOKENS` allowance per adoption (default five times the effective regular review budget). Set the same allowance on both services. Polling and waiting use zero model tokens. Partial coverage, interrupted reviews and exhausted budgets remain explicit in the receipt. The queue holds pointers, counters and review evidence and contains no forge credentials.
 
+See the [handoff deployment and migration guide](k8s/shepherd/README.md) for the Kubernetes overlay, optional Compose services and offline cutover.
+
 ### Run the shepherd worker
 
-Run one instance per project using the same image as the reviewer. Give the two processes a dedicated private volume at `SHEPHERD_STATE_DIR`. The worker needs its own project configuration, model credential or login volume, and a short-lived worker token with read access to the change, discussions and CI, plus permission to post PR/MR notes and fast-forward the permitted source branches. Keep the reviewer’s configuration and credentials on the reviewer. Restrict the worker identity to the intended repository without branch-protection bypass. Rotate its token by restarting the worker with a fresh secret.
+Run one instance per project using the same image as the reviewer. Give each role its own persistent volume at `SHEPHERD_STATE_DIR`. The worker needs its own project configuration, model credential or login volume, and a short-lived worker token with read access to the change, discussions and CI, plus permission to post PR/MR notes and fast-forward the permitted source branches. Keep the reviewer’s configuration and credentials on the reviewer. Restrict the worker identity to the intended repository without branch-protection bypass. Rotate its token by restarting the worker with a fresh secret.
 
-For example, run the following **inside the worker container** after mounting its secret files and the shared handoff directory. The project key is the forge name followed by the project URL without `https://`. Use matching requester IDs, visibility, input-token limit and cumulative limit in both services.
+For example, run the following **inside the worker container** after mounting its secret files, projected settings and private journal. The project key is the forge name followed by the project URL without `https://`. Use matching requester IDs, visibility, input-token limit and cumulative limit in both services.
 
 ```sh
 export SHEPHERD_PROJECT=github/github.com/example/service
 export SHEPHERD_BRANCH_PREFIX=work/
 export SHEPHERD_TOKEN_FILE=/run/secrets/shepherd-token
-export SHEPHERD_STATE_DIR=/shepherd
+export SHEPHERD_STATE_DIR=/worker/private
+export SHEPHERD_SETTINGS_FILE=/etc/assay/settings/settings.json
+export SHEPHERD_HANDOFF_URL=https://pr-agent-handoff:8443
+export SHEPHERD_HANDOFF_CA_FILE=/run/handoff/ca.crt
+export SHEPHERD_HANDOFF_TOKEN_FILE=/run/handoff/token
 export SHEPHERD_REQUIRED_CHECKS='["15368/unit-tests"]'
 export REVIEW_PROJECTS='[{"provider":"github","url":"https://github.com/example/service","requester_ids":[12345],"managed":true,"visibility":"private"}]'
 export REVIEW_MAX_INPUT_TOKENS=6000
@@ -379,6 +385,12 @@ Code context comes from Git objects at the reviewed head. Earlier comments come 
 Each tier's findings cap is a setting: `REVIEW_MAX_FINDINGS` for regular, `REVIEW_MAX_FINDINGS_MID` for mid and `REVIEW_MAX_FINDINGS_MAX` for max, each an integer from 1 to 12 and 6 by default. The container environment overrides the saved setup, which the settings page edits, and `--max-findings` overrides the requested tier's cap for one run. Each review pass validates findings, ranks them by severity and applies its limit. A max review's first and deep passes ask for the mid cap, and the report keeps up to the max cap across them. The deep pass can update the severity of a repeated finding and still contribute up to the mid cap in new findings. The cap is part of the prompt text, so a cached answer is reused only under the same cap. The upper bound of 12 keeps every finding in the 16 KiB comment even when each is shortened to its compact form and written in four-byte characters.
 
 The first prompt of a mid or max review can use up to 1.75 times the configured limit. Max planning reserves half the configured limit for verification. Verification can use all remaining tier tokens once the review prompts are sized. The first call may run for 240 seconds, the deep pass for 480 and verification for 120. Every provider reads its prompt on standard input. The JSON includes `tier`, `delivered`, `base_input_tokens`, `passes`, `context` and `verification`. The `max_input_tokens` field is the tier’s whole budget. Any allowed requester can use any tier.
+
+### Monthly input allowances
+
+Set `REVIEW_MONTHLY_INPUT_TOKENS` in the reviewer environment to cap estimated input tokens across each configured forge installation. An optional positive `monthly_input_tokens` on a project entry adds a repository allocation inside that limit. Keep one persistent reviewer state volume per set of installations. The allowance resets on the first day of each UTC month.
+
+Each fresh provider call reserves its full estimated prompt before it starts, within both applicable allowances. Cache hits use no new allowance. Interrupted or failed calls keep their reservation. The report identifies passes skipped for the monthly limit. The allowance measures estimated input tokens rather than provider invoices, and estimation requests make no reservation.
 
 ### Static analysis
 

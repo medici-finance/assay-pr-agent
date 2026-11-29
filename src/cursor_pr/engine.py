@@ -1347,7 +1347,7 @@ def invoke(prompt, model, anchors, limit=MAX_FINDINGS, timeout=120, *, verificat
 
 
 def review(prompt, model, anchors, cache, source, *, limit=MAX_FINDINGS, timeout=120, originals=None,
-           parse=None, version=None, explain_dropped=False, first_pass_keys=()):
+           parse=None, version=None, explain_dropped=False, first_pass_keys=(), reserve_input=None):
     """A cached model answer. A prompt with its own answer format passes its parser and its own
     cache version, so that neither format is ever read as the other."""
     signature = json.dumps([version or VERSION, "pr-agent:0.50.0", model, source, prompt], ensure_ascii=False)
@@ -1386,6 +1386,8 @@ def review(prompt, model, anchors, cache, source, *, limit=MAX_FINDINGS, timeout
             extra["parse"] = parse
         if first_pass_keys:
             extra["first_pass_keys"] = first_pass_keys
+        if reserve_input is not None:
+            reserve_input()
         result = invoke(prompt, model, anchors, **extra)
         if parse is not None:
             pass  # Not a list of findings: its own parser has checked all there is to check.
