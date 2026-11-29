@@ -20,6 +20,7 @@ from markdown_it import MarkdownIt
 import yaml
 from tiktoken import encoding_name_for_model
 
+from . import severity
 from .source import TRUNCATED, ReviewError, hunks
 from .login import auth_mode, login_directory, login_env
 from .setup import state_dir
@@ -250,6 +251,7 @@ def pack(files, checks, skip=frozenset(), title="", description="", *,
     review_model = "\n\nclass Review(BaseModel):"
     instructions = instructions.replace(
         review_model,
+        '\n    severity: Literal["critical", "high", "medium", "low"]  # Expected impact in the stated scenario.'
         '\n    verification_status: Literal["unverified"] | None = None  # Set when attribution evidence is incomplete.'
         '\n    relevant_code: str | None = None  # Whole source lines from the cited head range.'
         + review_model,
@@ -287,6 +289,9 @@ def pack(files, checks, skip=frozenset(), title="", description="", *,
               "the patch, not findings, and a finding still has to cite head lines present in the shown hunks." if notices else "")
     prompt = (instructions + "\nUse only the supplied " + sources + "." + about + " Do not use tools. "
               "For code findings, state the trigger, observable behavior on base and head, and the causal change. "
+              "Rate demonstrated impact as critical for widespread loss or compromise, high for a major loss "
+              "of correctness, availability or security, medium for a bounded functional regression, or low for "
+              "a minor actionable defect. Give higher-severity defects priority within the finding limit. "
               "A scanner baseline_match can have new reachability or impact. "
               "Serialize the YAML review as strict JSON (a YAML subset). Return one JSON object, "
               "without prose or fences. Example for no findings: "
@@ -382,7 +387,8 @@ def verification(findings, files, radius=15, *, comparison=None, source_radius=N
             rows += comparison(file, finding["line"], finding["end_line"], window)
         shown.append(f"## {finding['path']} around lines {finding['line']}-{finding['end_line']}\n" + "\n".join(rows))
     listed = [{"relevant_file": f["path"], "start_line": f["line"], "end_line": f["end_line"],
-               "issue_header": f["title"], "issue_content": f["message"]} for f in findings]
+               "issue_header": f["title"], "issue_content": f["message"],
+               **({"severity": f["severity"]} if severity.value(f) != severity.UNKNOWN else {})} for f in findings]
     return ("You are checking the findings of a code review against the code they cite. Drop a finding when "
             "the evidence disproves it or the code shown is sufficient to judge it and does not support it. "
             "For code findings compare the same concrete scenario on base and head, including reachability "
@@ -438,14 +444,19 @@ def kept(findings, answer):
 
 
 def merge_findings(first, second):
-    """Keep distinct findings in pass order, retaining any verified quote."""
+    """Keep distinct findings, retaining any verified quote and the strongest severity assessment."""
     merged = {}
     for finding in (*first, *second):
         key = finding_key(finding)
         if key not in merged:
             merged[key] = finding
-        elif finding.get("evidence") == "verified" and merged[key].get("evidence") != "verified":
-            merged[key] = dict(merged[key], evidence="verified")
+        else:
+            previous = merged[key]
+            if finding.get("evidence") == "verified" and previous.get("evidence") != "verified":
+                previous = dict(previous, evidence="verified")
+            if severity.rank(finding) < severity.rank(previous):
+                previous = dict(previous, severity=finding["severity"])
+            merged[key] = previous
     return list(merged.values())
 
 
@@ -477,7 +488,7 @@ YAML_TAG = "tag:yaml.org,2002:"
 YAML_VALUE_ERRORS = (ValueError, TypeError, LookupError, AttributeError, OverflowError, yaml.YAMLError)
 FINDING_TEXT_FIELDS = ("relevant_file", "issue_header", "issue_content", "relevant_code")
 FINDING_LINE_FIELDS = ("start_line", "end_line")
-ANSWER_FIELDS = frozenset(("review", "key_issues_to_review", "verification_status",
+ANSWER_FIELDS = frozenset(("review", "key_issues_to_review", "verification_status", "severity",
                            *FINDING_TEXT_FIELDS, *FINDING_LINE_FIELDS))
 
 
@@ -574,6 +585,10 @@ def answer_finding(fields, loader, scalars):
             if status.tag != YAML_TAG + "str" or status.value not in ("confirmed", "unverified"):
                 return None
             item["verification_status"] = status.value
+    level = fields.get("severity")
+    if (isinstance(level, yaml.ScalarNode) and level.tag == YAML_TAG + "str"
+            and (rating := severity.normalized(level.value)) != severity.UNKNOWN):
+        item["severity"] = rating
     quote = fields.get("relevant_code")
     if quote is not None and not (isinstance(quote, yaml.ScalarNode)
                                   and quote.tag == YAML_TAG + "null"
@@ -657,7 +672,51 @@ def model_text(raw):
     return text, usage if isinstance(usage, dict) else None
 
 
-def parse_answer(raw, anchors, limit=MAX_FINDINGS, *, verification=False, explain_dropped=False):
+def over_limit(finding, *, explain_dropped=False):
+    row = {"path": finding["path"], "line": finding["line"], "reason": OVER_LIMIT}
+    if explain_dropped:
+        row["end_line"] = finding["end_line"]
+    return row
+
+
+def bounded_drops(dropped):
+    rows = []
+    path_budget = DROPPED_PATH_CHARS
+    for row in dropped:
+        path_size = len(row["path"])
+        if path_size > path_budget:
+            row = dict(row, path="")
+        else:
+            path_budget -= path_size
+        rows.append(row)
+    return rows
+
+
+def cap_findings(rows, limit, first_pass_keys, *, explain_dropped):
+    """Rank distinct findings and reserve the deep pass's cap for findings it adds."""
+    distinct = merge_findings((), (valid for valid, why in rows if why is None))
+    kept, excess = [], {}
+    for issue in sorted(distinct, key=severity.rank):
+        key = finding_key(issue)
+        if key in first_pass_keys:
+            kept.append(issue)
+        elif limit:
+            kept.append(issue)
+            limit -= 1
+        else:
+            excess[key] = over_limit(issue, explain_dropped=explain_dropped)
+
+    dropped = []
+    for valid, why in rows:
+        if why is None:
+            why = excess.pop(finding_key(valid), None)
+        if why is not None:
+            dropped.append(why)
+    return kept, dropped
+
+
+def parse_answer(raw, anchors, limit=MAX_FINDINGS, *, verification=False, explain_dropped=False,
+                 first_pass_keys=()):
     answer, usage = model_text(raw)
     if verification:
         # A verdict can remove original findings, so validate its entire YAML document.
@@ -669,27 +728,14 @@ def parse_answer(raw, anchors, limit=MAX_FINDINGS, *, verification=False, explai
             raise ReviewError("Invalid YAML verifier response") from None
         if not isinstance(issues, list) or len(issues) > limit:
             raise ReviewError("Invalid verifier finding list")
-        checked = (finding(issue, anchors, verification=True) for issue in issues)
+        rows = [finding(issue, anchors, verification=True) for issue in issues]
+        # Keep duplicate verdicts visible so kept() can reject the entire verifier response.
+        clean = [valid for valid, why in rows if why is None]
+        dropped = [why for _, why in rows if why is not None]
     else:
-        checked = answer_findings(answer, anchors, explain_dropped=explain_dropped)
-    # A bad finding costs the others nothing: the call is already paid for and there is no retry.
-    clean, dropped = [], []
-    path_budget = DROPPED_PATH_CHARS
-    for valid, why in checked:
-        if not why and len(clean) < limit:
-            clean.append(dict(valid))
-            continue
-        if not why:
-            why = {"path": valid["path"], "line": valid["line"], "reason": OVER_LIMIT}
-            if explain_dropped:
-                why["end_line"] = valid["end_line"]
-        path_size = len(why["path"])
-        if path_size > path_budget:
-            why = dict(why, path="")
-        else:
-            path_budget -= path_size
-        dropped.append(why)
-    return {"findings": clean, "dropped": dropped, "cursor_usage": usage}
+        rows = list(answer_findings(answer, anchors, explain_dropped=explain_dropped))
+        clean, dropped = cap_findings(rows, limit, first_pass_keys, explain_dropped=explain_dropped)
+    return {"findings": clean, "dropped": bounded_drops(dropped), "cursor_usage": usage}
 
 
 def finding(issue, anchors, *, normalized=False, verification=False, evidence_budget=None):
@@ -721,6 +767,8 @@ def finding(issue, anchors, *, normalized=False, verification=False, evidence_bu
     if not header or not body:
         return None, dict(dropped, reason="empty finding")
     valid = {"path": path, "line": start, "end_line": end, "title": header, "message": body}
+    if (level := severity.value(issue)) != severity.UNKNOWN:
+        valid["severity"] = level
     status = issue.get("verification_status")
     if status is not None:
         if status not in ("confirmed", "unverified"):
@@ -1208,7 +1256,7 @@ def failure_usage(output):
 
 
 def invoke(prompt, model, anchors, limit=MAX_FINDINGS, timeout=120, *, verification=False, parse=None,
-           explain_dropped=False):
+           explain_dropped=False, first_pass_keys=()):
     """One call of the provider CLI. `parse` reads an answer that is not a list of findings."""
     global started
     backend = provider()
@@ -1300,14 +1348,15 @@ def invoke(prompt, model, anchors, limit=MAX_FINDINGS, timeout=120, *, verificat
     try:
         if parse is not None:
             return parse(response.stdout, anchors)
-        return parse_answer(response.stdout, anchors, limit, verification=verification, explain_dropped=explain_dropped)
+        return parse_answer(response.stdout, anchors, limit, verification=verification, explain_dropped=explain_dropped,
+                            first_pass_keys=first_pass_keys)
     except (ReviewError, ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError) as err:
         raise CursorFailure(f"{label} returned an invalid review: " + type(err).__name__,
                             failure_usage(response.stdout)) from err
 
 
 def review(prompt, model, anchors, cache, source, *, limit=MAX_FINDINGS, timeout=120, originals=None,
-           parse=None, version=None, explain_dropped=False, reserve_input=None):
+           parse=None, version=None, explain_dropped=False, first_pass_keys=(), reserve_input=None):
     """A cached model answer. A prompt with its own answer format passes its parser and its own
     cache version, so that neither format is ever read as the other."""
     signature = json.dumps([version or VERSION, "pr-agent:0.50.0", model, source, prompt], ensure_ascii=False)
@@ -1315,6 +1364,9 @@ def review(prompt, model, anchors, cache, source, *, limit=MAX_FINDINGS, timeout
         signature = json.dumps(["strict-verifier", signature])
     elif explain_dropped and parse is None:
         signature = json.dumps(["explain-dropped", signature])
+    if first_pass_keys:
+        # A deep result depends on which findings the first pass already selected.
+        signature = json.dumps(["first-pass-findings", limit, sorted(first_pass_keys), signature])
     if provider() != "cursor" or os.getenv("REVIEW_CURSOR_TEAM_ID"):
         signature = json.dumps([provider(), os.getenv("REVIEW_CURSOR_TEAM_ID") if provider() == "cursor" else None, signature])
     key = hashlib.sha256(signature.encode()).hexdigest()
@@ -1341,6 +1393,8 @@ def review(prompt, model, anchors, cache, source, *, limit=MAX_FINDINGS, timeout
             extra["explain_dropped"] = True
         if parse is not None:
             extra["parse"] = parse
+        if first_pass_keys:
+            extra["first_pass_keys"] = first_pass_keys
         if reserve_input is not None:
             reserve_input()
         result = invoke(prompt, model, anchors, **extra)

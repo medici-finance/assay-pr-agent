@@ -71,6 +71,18 @@ class SarifLogTests(unittest.TestCase):
             ("GHSA-1234-5678-9abc", "warning", "osv-scanner: requests 2.25.1", location("uv.lock"))])
         self.assertEqual(run["invocations"], [{"executionSuccessful": True}])
 
+    def test_model_severity_is_preserved_with_a_stable_fingerprint(self):
+        existing = report()
+        legacy = sarif.log(existing)["runs"][0]["results"][0]
+        totals = dict(critical=1, high=0, medium=0, low=0, unknown=0)
+        severity = dict(existing["findings"][0], severity="critical")
+        run = sarif.log(dict(existing, findings=[severity], severity_counts=totals))["runs"][0]
+        result = run["results"][0]
+        self.assertEqual(result["level"], "error")
+        self.assertEqual(result["properties"], {"severity": "critical"})
+        self.assertEqual(result["partialFingerprints"], legacy["partialFingerprints"])
+        self.assertEqual(run["properties"]["severity_counts"], totals)
+
     def test_line_hashes_are_what_the_upload_action_computes(self):
         # The values come from github/codeql-action's src/fingerprints.ts, run on each input with Node.
         line = b"alpha beta gamma delta epsilon zeta eta theta iota kappa\n"
