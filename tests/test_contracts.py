@@ -255,6 +255,14 @@ class TestSiblingContracts(unittest.TestCase):
         self.assertEqual(report["advisories"], [])
         self.assertTrue(report["indirection"])
 
+    def test_property_reference_with_its_own_base_does_not_establish_absence(self):
+        exact = {"$ref": "config.schema.json#/properties/region"}
+        old = schema(properties={"one": exact | {"$id": "local-service-shape"}})
+        new = schema(properties={"one": exact})
+        report, _ = self.compare(use=new, extra={(BASE, USE): old}, statuses={2: "modified"})
+        self.assertEqual(report["advisories"], [])
+        self.assertTrue(report["unsupported_reference_scope"])
+
     def test_control_character_in_a_direct_reference_site_discloses_coverage(self):
         target = {"$ref": "config.schema.json#/properties/region"}
         report, _ = self.compare(use=schema(properties={"not\nprintable": target, "plain": target}))

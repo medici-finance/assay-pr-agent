@@ -107,10 +107,12 @@ def unreserved(match):
 def local_resource(path, location):
     if not location:
         return path
-    if (not URI_PATH.fullmatch(location) or location.startswith("/") or "//" in location
-            or URI_SCHEME.match(location)):
+    if not URI_PATH.fullmatch(location) or location.startswith("/") or "//" in location:
         return None
-    return urljoin(RESOURCE_ROOT + path, URI_ESCAPE.sub(unreserved, location)).removeprefix(RESOURCE_ROOT)
+    location = URI_ESCAPE.sub(unreserved, location)
+    if URI_SCHEME.match(location):
+        return None
+    return urljoin(RESOURCE_ROOT + path, location).removeprefix(RESOURCE_ROOT)
 
 
 def refkey(path, ref, coverage):
@@ -146,7 +148,11 @@ def references(path, document, coverage):
     sites = [(root_ref, "/$ref")]
     if not ignores_properties(document):
         for name, node in properties(document).items():
-            if isinstance(node, dict) and "$ref" in node and "$id" not in node and "$schema" not in node:
+            if isinstance(node, dict) and "$ref" in node:
+                if "$id" in node or "$schema" in node:
+                    # An unsupported reference scope may already resolve to this same key.
+                    coverage["unsupported_reference_scope"] = True
+                    return None
                 if not usable_name(name):
                     coverage["capped"] = True
                     continue
@@ -525,6 +531,8 @@ def summary(result):
         lines.append("Sibling configuration comparison reached its coverage limit.")
     if result.get("indirection"):
         lines.append("Sibling configuration comparison skipped a local indirect schema reference.")
+    if result.get("unsupported_reference_scope"):
+        lines.append("Sibling configuration comparison skipped a reference with its own schema base or dialect.")
     if count := result.get("unavailable_files"):
         lines.append(f"Sibling configuration comparison could not read {count} schema file(s).")
     if result["unavailable"]:
