@@ -214,24 +214,40 @@ def apply(db, plan):
     return project, number
 
 
-def merge(prior, current):
-    """The stored citation for a same-head rerun, or None to keep it. The result is the same in any order.
+EVIDENCE = ("source", "unique", "context", "anchored")
 
-    Complete evidence replaces partial evidence that quoted the same lines. Reviews that disagree,
-    as when the target branch moved and the patch changed, leave a citation that can no longer link:
-    two complete reviews with different evidence, or any two that quoted different code.
+
+def merge(prior, current):
+    """The stored citation after a same-head rerun, or None to keep the stored one.
+
+    The stored citation keeps every distinct citation of the sighting under `citations`, and
+    the rest of it is a pure function of that set, so any arrival order gives the same result:
+
+    - It is conflicted, non-unique and unlinkable when the set holds two different quotes (partial
+      or complete) or two complete citations whose evidence differs.
+    - Otherwise it is a complete citation if there is one, else a partial one with a quote, else
+      any of them.
     """
-    if not (isinstance(prior, dict) and isinstance(current, dict)) or prior.get("conflicted"):
+    if not (isinstance(prior, dict) and isinstance(current, dict)):
         return None
-    if prior.get("source") and current.get("source") and prior["source"] != current["source"]:
-        return json.dumps(dict(prior, unique=False, conflicted=True))
-    if not complete(current):
-        return None
-    if not complete(prior):
-        return json.dumps(current)
-    if all(prior.get(key) == current.get(key) for key in ("source", "unique", "context", "anchored")):
-        return None
-    return json.dumps(dict(prior, unique=False, conflicted=True))
+    seen = members(prior) | members(current)
+    cites = [json.loads(member) for member in sorted(seen)]
+    quotes = {json.dumps(cited["source"]) for cited in cites if cited.get("source")}
+    whole = [cited for cited in cites if complete(cited)]
+    evidence = {json.dumps([cited.get(key) for key in EVIDENCE]) for cited in whole}
+    if len(quotes) > 1 or len(evidence) > 1:
+        chosen = dict((whole or cites)[0], unique=False, conflicted=True)
+    else:
+        chosen = (whole or [cited for cited in cites if cited.get("source")] or cites)[0]
+    result = dict(chosen, citations=sorted(seen))
+    return None if result == prior else json.dumps(result)
+
+
+def members(cited):
+    """The distinct citations a stored citation stands for."""
+    if isinstance(cited.get("citations"), list):
+        return set(cited["citations"])
+    return {json.dumps({key: value for key, value in cited.items() if key != "conflicted"}, sort_keys=True)}
 
 
 def complete(cited):

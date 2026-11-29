@@ -348,13 +348,44 @@ class OutcomeTests(unittest.TestCase):
         issue = finding("a.py", 1)
         whole = outcomes.citation(issue, {1: "suspect()", 2: "other()"}, True)
         same = outcomes.citation(issue, {1: "suspect()"}, False)
-        self.assertEqual(json.loads(outcomes.merge(same, whole)), whole)
-        self.assertIsNone(outcomes.merge(whole, same))
+        for prior, current in ((same, whole), (whole, same)):
+            merged = json.loads(outcomes.merge(prior, current))
+            self.assertEqual({key: value for key, value in merged.items() if key != "citations"}, whole)
         # A partial review that quoted different code at those lines conflicts in either order.
         other = outcomes.citation(issue, {1: "old()"}, False)
         for prior, current in ((other, whole), (whole, other)):
             merged = json.loads(outcomes.merge(prior, current))
             self.assertEqual((merged["unique"], merged["conflicted"]), (False, True))
+
+    def test_same_head_citations_fold_to_one_result_in_any_order(self):
+        import itertools
+
+        issue = finding("a.py", 1)
+        empty = outcomes.citation(issue, {2: "other()"}, False)
+        partial_a = outcomes.citation(issue, {1: "suspect()"}, False)
+        partial_b = outcomes.citation(issue, {1: "old()"}, False)
+        complete_a = outcomes.citation(issue, {1: "suspect()", 2: "other()"}, True)
+
+        def fold(order):
+            stored = None
+            for cited in order:
+                if stored is None:
+                    stored = json.dumps(cited)
+                    continue
+                stored = outcomes.merge(json.loads(stored), cited) or stored
+            return json.loads(stored)
+
+        for members, conflicted in (((empty, partial_a, partial_b, complete_a), True),
+                                    ((empty, partial_a, complete_a), False),
+                                    ((empty, partial_b, partial_a), True),
+                                    ((empty, partial_a), False)):
+            with self.subTest(members=len(members), conflicted=conflicted):
+                results = {json.dumps(fold(order), sort_keys=True) for order in itertools.permutations(members)}
+                self.assertEqual(len(results), 1)
+                result = json.loads(results.pop())
+                self.assertEqual(bool(result.get("conflicted")), conflicted)
+                if not conflicted and complete_a in members:
+                    self.assertEqual((result["unique"], result["source"]), (True, ["suspect()"]))
 
     def test_a_complete_rerun_with_a_different_quote_is_not_a_repeat_of_it(self):
         issue = finding("a.py", 1)
