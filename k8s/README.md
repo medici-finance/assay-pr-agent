@@ -131,7 +131,7 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
   sha and run the block below. It refuses anything but a full lowercase sha,
   the only form that names a published tag. It sets the same tag in
   `kustomization.yaml` (what `apply -k` deploys) and `deployment.yaml` (for
-  `kubectl apply -f`). It applies only if both files changed; otherwise it
+  `kubectl apply -f`). It applies only if both files now carry the tag; otherwise it
   restores both from their `.bak` copies. Every failure ends non-zero. The
   block runs in a subshell from the repository root, so your shell stays where
   it was, and it has no comments, so it pastes into zsh as well.
