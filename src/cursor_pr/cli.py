@@ -482,14 +482,10 @@ def rejection_rows(dropped):
     return rows
 
 
-def render_publication(format_summary, report, max_bytes, *, annotation=()):
-    """Fit the review first, then add optional text outside its retry identity."""
-    extra = comment_text(annotation) if annotation else ""
+def render_publication(format_summary, report, max_bytes):
+    """Fit the posted content and use it for retry identity without the variable costs."""
     if "receipt" not in report:
-        text = format_summary([])
-        if extra and size_of(text + extra) <= max_bytes:
-            return text + extra, {"dedupe_body": text}
-        return text, {}
+        return format_summary([]), {}
 
     cost, coverage = receipt.render(report["receipt"])
     # Different billing text must leave the same room for evidence on a cached retry.
@@ -502,19 +498,10 @@ def render_publication(format_summary, report, max_bytes, *, annotation=()):
 
     fitted_footer = comment_text(receipt.footer([fitted_cost, coverage]))
     content = text.removesuffix(fitted_footer)
-    footer = comment_text(receipt.footer([cost, coverage]))
+    text = content + comment_text(receipt.footer([cost, coverage]))
     legacy_body = receipt.dedupe_body(format_summary([]), report)
     visible = content + comment_text(receipt.footer([coverage]))
-    text = content + footer
-    if extra and size_of(text + extra) <= max_bytes:
-        text = content + extra + footer
     return text, {"dedupe_body": visible, "legacy_dedupe_body": legacy_body}
-
-
-def tracked_summary(tracked):
-    if not tracked or not any(tracked.values()):
-        return []
-    return [f"Tracked findings for this change: {tracked['open']} open. {tracked['repeated']} repeat sightings."]
 
 
 def publish(address, head, report, *, project=None, state=None):
@@ -671,8 +658,8 @@ def publish(address, head, report, *, project=None, state=None):
                                     coverage_label=coverage_label, withheld=withheld)
         return text
 
-    text, options = render_publication(format_comment, report, FORGE_COMMENT_BYTES,
-                                       annotation=tracked_summary(report.get("outcomes")))
+    # Ledger counts stay out of the comment: the ledger records this review only after the post.
+    text, options = render_publication(format_comment, report, FORGE_COMMENT_BYTES)
     if size_of(text) > FORGE_COMMENT_BYTES:
         raise ReviewError("Review exceeded the forge comment limit")
     post_comment(project, int(number), head, text, state, **options)

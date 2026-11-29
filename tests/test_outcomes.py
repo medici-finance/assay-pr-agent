@@ -369,7 +369,7 @@ class OutcomeTests(unittest.TestCase):
         self.record("a", [finding("a.py", 2)], shown)
         self.assertEqual(self.record("b", [finding("a.py", 2), finding("a.py", 2)], shown), {"open": 1, "repeated": 1})
 
-    def test_outcome_counts_do_not_change_the_publication_identity(self):
+    def test_outcome_counts_change_neither_the_comment_nor_its_identity(self):
         head = "b" * 40
         report = {"provider": "cursor", "state": "reviewed", "findings": [], "checks": [], "omitted": [],
                   "receipt": {}}
@@ -378,9 +378,8 @@ class OutcomeTests(unittest.TestCase):
             cli.publish("org/repo#7", head, report)
             cli.publish("org/repo#7", head, dict(report, outcomes={"open": 1, "repeated": 1}))
         first, later = post.call_args_list
-        self.assertNotIn("Tracked findings", first.args[3])
-        self.assertIn("1 repeat sightings", later.args[3])
-        self.assertEqual(first.kwargs, later.kwargs)
+        self.assertNotIn("Tracked findings", later.args[3])
+        self.assertEqual(first, later)
 
     def test_outcome_summary_cannot_crowd_out_a_comment_that_otherwise_fits(self):
         head = "b" * 40
@@ -398,16 +397,26 @@ class OutcomeTests(unittest.TestCase):
                     cli.publish("org/repo#7", head, dict(report, outcomes={"open": 1, "repeated": 0}))
                 self.assertEqual(original, post.call_args)
 
-    def test_reviews_of_one_change_report_only_open_findings_and_repeat_sightings(self):
+    def test_only_the_json_report_carries_committed_counts(self):
         issue = finding("app.py", 2)
         lines = ["before()", "suspect()", "after()"]
         first, body = self.review("a" * 40, lines, [issue], "--post")
         self.assertEqual(first["outcomes"], {"open": 1, "repeated": 0})
-        self.assertIn("1 open. 0 repeat sightings", body)
         later, body = self.review("b" * 40, lines, [issue], "--post")
         self.assertEqual(later["outcomes"], {"open": 1, "repeated": 1})
-        self.assertIn("1 open. 1 repeat sightings", body)
-        self.assertNotIn("accept rate", body)
+        # The ledger records a review after its post, so the comment never states its counts.
+        self.assertIn("Possible Bug", body)
+        self.assertNotIn("Tracked findings", body)
+        self.assertNotIn("repeat sightings", body)
+
+    def test_a_failed_ledger_commit_leaves_no_counts_in_the_posted_comment(self):
+        lines = ["before()", "suspect()", "after()"]
+        with patch.object(outcomes, "commit", side_effect=sqlite3.OperationalError("database or disk is full")):
+            report, body = self.review("a" * 40, lines, [finding("app.py", 2)], "--post")
+        self.assertEqual(report["publication"], "posted-or-already-present")
+        self.assertIn("Possible Bug", body)
+        self.assertNotIn("Tracked findings", body)
+        self.assertNotIn("outcomes", report)
 
     def test_missing_or_unwritable_state_does_not_prevent_publication(self):
         with patch.dict(os.environ, {"REVIEW_STATE_DIR": str(self.tmp / "missing")}):
