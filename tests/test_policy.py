@@ -313,6 +313,23 @@ class OutputTests(unittest.TestCase):
         [note] = forge_status.annotations(value)
         self.assertEqual((note["path"], note["start_line"], note["annotation_level"]), (WORKFLOW, 2, "failure"))
 
+    def test_policy_findings_never_displace_model_annotations(self):
+        model = [{"path": "src/app.py", "line": n, "end_line": n, "title": f"Bug {n}", "message": "Broken.",
+                  "severity": "low"} for n in range(1, forge_status.ANNOTATIONS + 1)]
+        value = {"state": "reviewed", "head": HEAD, "findings": model, "checks": [], "omitted": [],
+                 "policy_findings": [self.finding()]}
+        notes = forge_status.annotations(value)
+        self.assertEqual(notes, forge_status.annotations(dict(value, policy_findings=[])))
+        self.assertEqual(len(notes), forge_status.ANNOTATIONS)
+        self.assertNotIn(WORKFLOW, [note["path"] for note in notes])
+
+    def test_policy_findings_fill_spare_annotation_slots(self):
+        model = [{"path": "src/app.py", "line": 1, "end_line": 1, "title": "Bug", "message": "Broken.",
+                  "severity": "low"}]
+        value = {"state": "reviewed", "head": HEAD, "findings": model, "checks": [], "omitted": [],
+                 "policy_findings": [self.finding(), self.finding(path="CODEOWNERS", line=None, end_line=None)]}
+        self.assertEqual([note["path"] for note in forge_status.annotations(value)], ["src/app.py", WORKFLOW])
+
     def test_the_receipt_counts_policy_findings(self):
         built = receipt.build({"provider": "claude", "state": "reviewed", "model_invocations": 0, "cache_hit": False,
                                "estimated_input_tokens": 1, "max_input_tokens": 6000, "full_input_tokens": 1,
