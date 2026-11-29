@@ -94,7 +94,8 @@ class WorkerTests(unittest.TestCase):
 
         def repair(*args, reserve, **kwargs):
             self.assertTrue(reserve(340))
-            return Mock(status="proposed", patch=b"patch")
+            return Mock(status="proposed", patch=b"--- a/src/service.py\n+++ b/src/service.py\n"
+                        b"@@ -3,1 +3,1 @@\n-old lookup\n+repaired lookup\n")
 
         propose.side_effect = repair
         self.worker.process(self.job)
@@ -108,6 +109,30 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(("blocked", [shifted]), (record["state"], record["remaining_setting_groups"]))
         self.assertIn("src/service.py `:12", record["reason"])
         self.assertIn("coverage was incomplete", record["reason"])
+        self.assertEqual((1, 12340), self.queue.usage(self.job))
+        propose.assert_called_once()
+
+    @patch("cursor_pr.shepherd_worker.propose")
+    def test_unrelated_repair_keeps_a_setting_advisory_advisory(self, propose):
+        group = dict(id="c" * 64, old="OLD_SETTING", new="NEW_SETTING", incomplete=False,
+                     reference_count=1, references=[dict(path="src/service.py", line=3)])
+        self.reviewed(self.snap.head, ["unrelated wrong result"], setting_groups=[group])
+        self.repo.repair_commit.return_value = new = "d" * 40
+        # The renderer may replace a block that contains unmodified lines alongside the actual edit.
+        patch_bytes = (b"--- a/src/service.py\n+++ b/src/service.py\n"
+                       b"@@ -3,2 +3,2 @@\n-old lookup\n-unrelated wrong result\n"
+                       b"+old lookup\n+fixed unrelated result\n")
+
+        def repair(*args, reserve, **kwargs):
+            self.assertTrue(reserve(340))
+            return Mock(status="proposed", patch=patch_bytes)
+
+        propose.side_effect = repair
+        self.worker.process(self.job)
+        self.forge.snapshot.return_value = replace(self.snap, head=new)
+        self.reviewed(new, setting_groups=[group])
+        self.worker.process(self.job)
+        self.assertEqual("ready", self.record()["state"])
         self.assertEqual((1, 12340), self.queue.usage(self.job))
         propose.assert_called_once()
 

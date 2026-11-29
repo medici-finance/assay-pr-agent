@@ -191,6 +191,21 @@ class SettingReferenceTests(unittest.TestCase):
                          [(row["path"], row["reason"]) for row in report["skipped_paths"]])
         self.assertEqual(3, report["groups"][0]["reference_count"])
 
+    def test_moved_file_does_not_hide_a_competing_rename(self):
+        self.write("other.py", 'import os\nos.environ.setdefault("OLD_SETTING", "worker")\n')
+        self.base = self.commit("base before independent rename")
+        self.write("settings.py", 'import os\nos.environ.setdefault("NEW_SETTING", "off")\n')
+        (self.root / "other.py").unlink()
+        self.write("worker.py", 'import os\nos.environ.setdefault("NEW_WORKER_SETTING", "worker")\n')
+        head = self.commit("competing rename in a moved file")
+        modified = next(file for file in local_change(self.root, self.base, head).files if file.path == "settings.py")
+        moved = File("worker.py", '@@ -1,2 +1,2 @@\n import os\n-os.environ.setdefault("OLD_SETTING", "worker")\n'
+                     '+os.environ.setdefault("NEW_WORKER_SETTING", "worker")\n', "renamed", previous="other.py")
+        report = setting_references.scan(self.root, head, [modified, moved], base_root=self.root, base=self.base)
+        group, = report["groups"]
+        self.assertIn("competing declaration changes", group["ambiguous"])
+        self.assertEqual([], group["references"])
+
     def test_comment_location_is_self_contained_and_normalizes_withheld_text(self):
         self.write("private\npath.py", 'import os\nvalue = os.getenv("OLD_SETTING")\n')
         report = self.scan(self.commit("another reader"))

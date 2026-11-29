@@ -7,6 +7,7 @@ import re
 import symtable
 import time
 
+from unidiff import PatchSet
 from unidiff.errors import UnidiffParseError
 
 from .scanners import fence, withheld
@@ -14,6 +15,8 @@ from .source import ReviewError, blob_entry, blob_prefix, command_prefix, hunks,
 
 DECLARATION = re.compile(r"^\s*os\.environ\.setdefault\(\s*['\"]([A-Za-z_][A-Za-z0-9_]{0,79})['\"]")
 MODES = (b"100644", b"100755")
+MODIFIED = ("M", "modified")
+RENAMED = ("R", "renamed")
 MAX_BYTES = 128 * 1024
 MAX_FILES = 512
 MAX_CHANGED_FILES = 512
@@ -160,8 +163,9 @@ def scan(root, head, files, *, base_root, base):
     changed_files = 0
     remaining_patch = MAX_REQUEST_PATCH_BYTES
     for file in files:
-        if not (file.path.endswith(".py") and file.status in ("M", "modified", "D", "removed", "deleted")
-                and file.patch and not file.absent):
+        python_path = file.path.endswith(".py") or bool(file.previous and file.previous.endswith(".py"))
+        if (not python_path or file.status not in (*MODIFIED, *RENAMED, "D", "removed", "deleted")
+                or not file.patch or file.absent):
             continue
         changed_files += 1
         if changed_files > MAX_CHANGED_FILES:
@@ -181,6 +185,9 @@ def scan(root, head, files, *, base_root, base):
         discovery["unpaired_locations"].extend(dict(path=file.path, line=line) for line, _ in unpaired[:left])
         for _, keys in unpaired:
             ambiguous_keys.update(keys)
+        if file.status in RENAMED:
+            ambiguous_keys.update(old for (old, _), _ in pairs)
+            continue
         if len(candidates) + len(pairs) > MAX_GROUPS:
             return dict(discovery, reason="too many possible declaration renames")
         candidates.extend((file.path, before, after) for before, after in pairs)
@@ -271,10 +278,41 @@ def continuity(result):
             if size <= remaining:
                 remaining -= size
                 locations.append(ref)
+        declaration = group["declaration"]
+        size = len(json.dumps(declaration))
+        if size <= remaining:
+            remaining -= size
+        else:
+            declaration = None
         groups.append(dict(id=group["id"], old=group["old"], new=group["new"], references=locations,
-                           reference_count=count, incomplete=bool(result.get("skipped") or result.get("reason")
-                                                                  or result.get("unpaired_hunks"))))
+                           declaration=declaration, declaration_line=group["line"], reference_count=count,
+                           incomplete=bool(len(locations) < count or declaration is None or result.get("skipped")
+                                           or result.get("reason") or result.get("unpaired_hunks"))))
     return groups
+
+
+def touched_groups(groups, patch):
+    """Link a repair to exact old-side lines that the validated patch actually changes."""
+    if not groups:
+        return set()
+    try:
+        changes = PatchSet(patch.decode("utf-8"))
+    except (UnicodeDecodeError, UnidiffParseError, ValueError):
+        return set()
+    removed = set()
+    for change in changes:
+        for hunk in change:
+            retained = Counter(row.value for row in hunk if row.is_added)
+            for row in hunk:
+                if not row.is_removed:
+                    continue
+                if retained[row.value]:
+                    retained[row.value] -= 1
+                else:
+                    removed.add((change.path, row.source_line_no))
+    return {group["id"] for group in groups
+            if ((group.get("declaration"), group.get("declaration_line")) in removed
+                or any((ref["path"], ref["line"]) in removed for ref in group["references"]))}
 
 
 def repeated_notice(groups):
