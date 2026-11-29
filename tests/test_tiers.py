@@ -162,11 +162,21 @@ class TierTests(unittest.TestCase):
                 self.assertEqual(passes[failing]["state"], "not sent")
                 self.assertEqual(passes[failing]["applied"], [".assay-review.md"])
                 rows = cli.guidance_rows(report["review_rules"])
+                self.assertFalse(any("not read" in row for row in rows))
                 self.assertIn(f"Repository guidance, {failing}: not sent, the pass did not complete.", rows)
                 if sent:
                     self.assertNotIn("state", passes[sent])
                     self.assertTrue(any(row.startswith(f"Repository guidance, {sent}: ") and "not sent" not in row
                                         for row in rows))
+
+    def test_summary_says_when_guidance_could_not_be_read(self):
+        for state, reason in (("timed-out", "ran out of time"), ("base-unavailable", "could not be read")):
+            rows = cli.guidance_rows({"state": state, "passes": {}, "tree_capped": False, "omitted": [],
+                                      "unread_matching_rules": 0})
+            self.assertEqual(len(rows), 1)
+            self.assertIn(reason, rows[0])
+        self.assertEqual(cli.guidance_rows({"state": "no-review-scope", "passes": {}, "tree_capped": False,
+                                            "omitted": [], "unread_matching_rules": 0}), [])
 
     def test_regular_transient_retry_charges_both_attempts_and_caches_success(self):
         invoke = subprocess.run

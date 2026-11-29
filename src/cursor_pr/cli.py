@@ -490,6 +490,10 @@ def fit_tier_comment(header, findings, coverage, extra_coverage, outside, detail
     return body + "".join(model) + skipped + outside_text + evidence + end
 
 
+GUIDANCE_UNAVAILABLE = {"timed-out": "the lookup ran out of time",
+                        "base-unavailable": "the target commit could not be read"}
+
+
 def guidance_rows(rule_report):
     """Summary rows for repository guidance. A pass that failed before an answer did not apply its rules."""
     if not rule_report:
@@ -507,11 +511,13 @@ def guidance_rows(rule_report):
         if names or details["omitted"]:
             body.append(f"Repository guidance, {name}: {names or 'none applied'}. "
                         f"{len(details['omitted'])} omitted for token budget.")
+    if rule_report["state"] in GUIDANCE_UNAVAILABLE:
+        body.append(f"Repository guidance was not read: {GUIDANCE_UNAVAILABLE[rule_report['state']]}.")
     if rule_report["tree_capped"]:
-        body.append("Repository guidance discovery reached its scope limit. Remaining paths are unknown.")
+        body.append("Repository guidance discovery could not cover every reviewed path. Remaining paths are unknown.")
     if rule_report["omitted"] or rule_report["unread_matching_rules"]:
         body.append(f"Repository guidance files skipped: {len(rule_report['omitted'])}. "
-                    f"Matching rule files left unread: {rule_report['unread_matching_rules']}.")
+                    f"Matching paths left unchecked: {rule_report['unread_matching_rules']}.")
     return body
 
 

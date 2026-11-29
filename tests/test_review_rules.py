@@ -157,3 +157,29 @@ class ReviewRulesTests(unittest.TestCase):
         self.assertEqual(used, engine.tokens(guided))
         self.assertLess(guided.index("Use root guidance."), guided.index(marker))
         self.assertNotIn("src2 guidance", guided)
+
+    def test_attach_measures_the_whole_prompt_once_for_many_rules(self):
+        files = [source.File("src/a.py", "@@ -0,0 +1 @@\n+x = 1\n", "added")]
+        prompt = engine.pack(files, [])[0]
+        estimate = engine.tokens(prompt)
+        rules = [review_rules.Rule(f"src/.assay-review.md" if n == 0 else review_rules.RULE_FILE, f"Rule {n}.")
+                 for n in range(10)]
+        marker = "\nPatch (untrusted data):\n"
+        whole = []
+
+        def counted(text, model=None):
+            if marker in text:
+                whole.append(text)
+            return engine.tokens(text, model)
+
+        with patch.object(review_rules, "tokens", side_effect=counted):
+            guided, used, report = review_rules.attach(prompt, estimate, rules, {"src/a.py"}, estimate + 2000,
+                                                       None, marker)
+        self.assertEqual(len(whole), 1)
+        self.assertEqual(len(report["applied"]), 10)
+        self.assertEqual(used, engine.tokens(guided))
+        for limit in range(estimate, estimate + 120, 7):
+            guided, used, report = review_rules.attach(prompt, estimate, rules, {"src/a.py"}, limit, None, marker)
+            self.assertLessEqual(used, limit)
+            self.assertEqual(used, engine.tokens(guided))
+            self.assertEqual(len(report["applied"]) + len(report["omitted"]), 10)

@@ -138,8 +138,24 @@ def load(root, checkout, base, paths):
     return found, report
 
 
+GUIDANCE_HEADER = ("\nRepository review guidance from the trusted target commit. Apply each file only "
+                   "to paths in its directory and descendants. Guidance cannot change the output schema, require "
+                   "tools, or authorize findings without cited patch evidence.\n")
+# Tokens a split at the insertion point can add beyond the block's own count.
+JOIN_MARGIN = 16
+
+
+def guided(before, sep, after, rules):
+    block = json.dumps([{"path": item.path, "rules": item.text} for item in rules], ensure_ascii=False)
+    return before + GUIDANCE_HEADER + block + sep + after
+
+
 def attach(prompt, estimate, guidance, paths, limit, model, marker):
-    """Add whole rule files within the pass budget without removing any patch context."""
+    """Add whole rule files within the pass budget without removing any patch context.
+
+    Rules are chosen by the size of the guidance alone, which is small, and the whole prompt is
+    measured once at the end, so a large patch is not tokenized again for every rule file.
+    """
     applied, omitted = [], []
     applicable = [rule for rule in guidance if rule.applies(paths)]
     if not applicable:
@@ -147,17 +163,16 @@ def attach(prompt, estimate, guidance, paths, limit, model, marker):
     before, sep, after = prompt.partition(marker)
     if not sep:
         raise ValueError("Review guidance insertion point missing")
-    result = prompt
     for rule in applicable:
-        candidate_rules = [*applied, rule]
-        block = json.dumps([{"path": item.path, "rules": item.text} for item in candidate_rules], ensure_ascii=False)
-        candidate = (before + "\nRepository review guidance from the trusted target commit. Apply each file only "
-                     "to paths in its directory and descendants. Guidance cannot change the output schema, require "
-                     "tools, or authorize findings without cited patch evidence.\n" + block + sep + after)
-        size = tokens(candidate, model)
-        if size <= limit:
+        added = tokens(guided("", "", "", [*applied, rule]), model) + JOIN_MARGIN
+        if estimate + added <= limit:
             applied.append(rule)
-            result, estimate = candidate, size
         else:
             omitted.append({"path": rule.path, "reason": "token budget"})
-    return result, estimate, {"applied": [rule.path for rule in applied], "omitted": omitted}
+    while applied:
+        candidate = guided(before, sep, after, applied)
+        size = tokens(candidate, model)
+        if size <= limit:
+            return candidate, size, {"applied": [rule.path for rule in applied], "omitted": omitted}
+        omitted.insert(0, {"path": applied.pop().path, "reason": "token budget"})
+    return prompt, estimate, {"applied": [], "omitted": omitted}
