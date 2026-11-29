@@ -52,8 +52,12 @@ SELECT project, number, comment, candidate AS event, delivery
 FROM handoff_push_receipts WHERE delivery <> 'delivered'
 UNION ALL
 SELECT project, number, comment, kind || ':' || candidate AS event, delivery
-FROM handoff_recovery_receipts WHERE delivery NOT IN ('delivered', 'superseded');
+FROM handoff_recovery_receipts JOIN pushes USING (project, number, comment, candidate)
+WHERE delivery NOT IN ('delivered', 'superseded') AND NOT (kind = 'push-unknown' AND confirmed = 1);
 ```
+
+The query leaves out an unknown-outcome notice once its push is confirmed. Its row can stay
+`uncertain`, but the landed or absence receipt replaces it: do not post it by hand.
 
 Recovery receipts (`push-unknown` and `push-absent`) have their own listing, so a worker from
 before them never receives one. Either service can be upgraded first: a newer worker against an

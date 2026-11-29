@@ -360,6 +360,10 @@ class HandoffTests(unittest.TestCase):
         with sqlite3.connect(self.queue.path) as db:
             self.assertEqual(db.execute("SELECT kind,delivery FROM handoff_recovery_receipts ORDER BY kind").fetchall(),
                              [(PUSH_ABSENT, "delivered"), (PUSH_UNKNOWN, "uncertain")])
+            # The operator guide's outstanding-notice query must not ask for the stale notice.
+            guide = (Path(__file__).parents[1] / "k8s/shepherd/README.md").read_text()
+            query = guide[guide.index("SELECT project, number, comment, kind ||"):]
+            self.assertEqual(db.execute(query[:query.index(";") + 1]).fetchall(), [])
 
     def test_older_worker_receipt_listing_never_carries_recovery_rows(self):
         self.exhausted_candidate()
