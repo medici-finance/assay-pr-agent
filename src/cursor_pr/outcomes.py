@@ -13,6 +13,8 @@ import time
 
 NAME = "outcomes.sqlite3"
 VERSION = 3
+# A stalled run must not hold up the commits of others.
+LOCK_WAIT_SECONDS = 10
 
 
 def scope(address):
@@ -88,7 +90,15 @@ def set_aside_unsupported(database):
     try:
         if not stat.S_ISREG(os.fstat(lock).st_mode):
             raise OSError("The finding ledger lock must be a regular file")
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        deadline = time.monotonic() + LOCK_WAIT_SECONDS
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Another run is setting the finding ledger aside") from None
+                time.sleep(0.05)
         if not database.exists():
             return
         with closing(sqlite3.connect(database)) as db:

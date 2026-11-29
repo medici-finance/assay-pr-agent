@@ -409,19 +409,38 @@ class OutcomeTests(unittest.TestCase):
                     (self.tmp / outcomes.NAME).write_bytes(b"junk" * 1000)
                 start = threading.Barrier(4)
 
+                errors = []
+
                 def run(head):
                     start.wait()
-                    self.record(head, [finding("a.py", 1, title=head)], shown)
+                    try:
+                        self.record(head, [finding("a.py", 1, title=head)], shown)
+                    except Exception as err:  # Reported below with the thread's result.
+                        errors.append(repr(err))
 
                 workers = [threading.Thread(target=run, args=(f"h{n}",)) for n in range(4)]
                 for worker in workers:
                     worker.start()
                 for worker in workers:
                     worker.join(30)
+                self.assertEqual(errors, [])
                 self.assertEqual(len(list(self.tmp.glob(outcomes.NAME + ".unsupported-*"))), 1)
                 with closing(sqlite3.connect(self.tmp / outcomes.NAME)) as db:
                     self.assertEqual(sorted(db.execute("SELECT head FROM reviewed_heads")),
                                      [("h0",), ("h1",), ("h2",), ("h3",)])
+
+    def test_a_stalled_holder_of_the_set_aside_lock_cannot_hold_up_a_commit(self):
+        import fcntl
+        import time
+
+        self.record("a", [], {})
+        held = os.open(self.tmp / (outcomes.NAME + ".lock"), os.O_CREAT | os.O_WRONLY, 0o600)
+        self.addCleanup(os.close, held)
+        fcntl.flock(held, fcntl.LOCK_EX)
+        started = time.monotonic()
+        with patch.object(outcomes, "LOCK_WAIT_SECONDS", 0.2), self.assertRaises(TimeoutError):
+            self.record("b", [], {})
+        self.assertLess(time.monotonic() - started, 5)
 
     def test_a_posted_review_without_findings_records_its_head(self):
         self.review("a" * 40, ["fine()"], [], "--post")
