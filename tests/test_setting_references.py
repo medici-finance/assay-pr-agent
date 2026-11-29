@@ -1,0 +1,105 @@
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from cursor_pr import cli, setting_references
+from cursor_pr.source import local_change
+
+
+class SettingReferenceTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.temp = Path(temp.name)
+        self.root = self.temp / "repo"
+        self.root.mkdir()
+        self.git("init", "-q")
+        self.write("settings.py", 'import os\nos.environ.setdefault("OLD_SETTING", "off")\n')
+        self.write("app.py", 'import os\na = os.getenv("OLD_SETTING")\nb = os.environ["OLD_SETTING"]\n')
+        self.write("adapter.py", 'import os\nc = os.environ.get("OLD_SETTING")\n')
+        self.write("unrelated.py", 'import os\nlog = "OLD_SETTING"\nvalue = os.getenv("ANOTHER_SETTING")\n')
+        self.base = self.commit("base")
+        self.write("settings.py", 'import os\nos.environ.setdefault("NEW_SETTING", "off")\n')
+        self.head = self.commit("rename")
+
+    def git(self, *args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=Test", "-c", "user.email=test@example.org", *args],
+            cwd=self.root, text=True).strip()
+
+    def write(self, path, text):
+        (self.root / path).write_text(text)
+
+    def commit(self, message):
+        self.git("add", "-A")
+        self.git("commit", "-qm", message)
+        return self.git("rev-parse", "HEAD")
+
+    def scan(self, head=None):
+        change = local_change(self.root, self.base, head or self.head)
+        return setting_references.scan(self.root, change.head, change.files, base_root=self.root, base=self.base)
+
+    def test_groups_three_immutable_uses_and_keeps_identity_after_line_shift(self):
+        self.write("adapter.py", 'import os\nc = os.environ.get("UNCOMMITTED_SETTING")\n')
+        result = self.scan()
+        group, = result["groups"]
+        self.assertEqual((4, 0, 3), (result["checked"], result["skipped"], group["reference_count"]))
+        self.assertEqual([("adapter.py", 2), ("app.py", 2), ("app.py", 3)],
+                         [(row["path"], row["line"]) for row in group["references"]])
+        self.write("adapter.py", '# Inserted after the first review\nimport os\nc = os.environ.get("OLD_SETTING")\n')
+        self.write("settings.py", '# Heading\nimport os\nos.environ.setdefault("NEW_SETTING", "off")\n')
+        shifted, = self.scan(self.commit("shift lines"))["groups"]
+        self.assertEqual(group["id"], shifted["id"])
+        self.assertEqual((3, 3), (shifted["line"], shifted["references"][0]["line"]))
+
+    def test_reports_bounded_or_ambiguous_files(self):
+        self.write("shadowed.py", 'import os\ndef lookup(os):\n    return os.getenv("OLD_SETTING")\n')
+        self.write("syntax.py", 'def )\n')
+        (self.root / "linked.py").symlink_to("adapter.py")
+        head = self.commit("unsupported inputs")
+        result = self.scan(head)
+        self.assertEqual(["linked.py", "shadowed.py", "syntax.py"],
+                         [row["path"] for row in result["skipped_paths"]])
+        self.assertEqual(3, result["groups"][0]["reference_count"])
+
+        with patch.object(setting_references, "MAX_FILES", 2), patch.object(setting_references, "MAX_LOCATIONS", 1):
+            limited = self.scan(head)
+        self.assertEqual((2, 5), (limited["checked"], limited["skipped"]))
+        group, = limited["groups"]
+        self.assertEqual((3, 1), (group["reference_count"], len(group["references"])))
+
+    def test_a_different_default_does_not_pair_two_settings(self):
+        self.write("settings.py", 'import os\nos.environ.setdefault("NEW_SETTING", "on")\n')
+        self.assertIsNone(self.scan(self.commit("also change default")))
+
+    def test_review_and_comment_expose_advisory_without_provider(self):
+        argv = ["cursor-review", "--repo", str(self.root), "--base", self.base,
+                "--head", self.head, "--estimate"]
+        env = {"REVIEW_STATE_DIR": str(self.temp / "state")}
+        stream = io.StringIO()
+        with patch.dict(os.environ, env), patch("sys.argv", argv), contextlib.redirect_stdout(stream), \
+                patch.object(cli.engine, "invoke") as invoke:
+            self.assertEqual(0, cli.main())
+            invoke.assert_not_called()
+        report = json.loads(stream.getvalue())
+        self.assertEqual(3, report["setting_references"]["groups"][0]["reference_count"])
+
+        posted = dict(report, state="reviewed")
+        with patch.object(cli, "post_comment") as comment:
+            cli.publish("group/repo#19", self.head, posted, state=self.temp / "state")
+        body = comment.call_args.args[3]
+        self.assertIn("Located 3 direct reads of the old name", body)
+        self.assertIn("Examined 4 tracked Python files", body)
+        self.assertNotIn("unrelated.py", body)
+
+        stream = io.StringIO()
+        with patch.dict(os.environ, env), patch("sys.argv", argv + ["--path", "settings.py"]), \
+                contextlib.redirect_stdout(stream):
+            self.assertEqual(0, cli.main())
+        self.assertNotIn("setting_references", json.loads(stream.getvalue()))

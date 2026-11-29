@@ -1,0 +1,198 @@
+"""Group direct Python reads of a renamed environment setting in immutable source."""
+import ast
+import hashlib
+import json
+import re
+import symtable
+import time
+
+from unidiff.errors import UnidiffParseError
+
+from .scanners import fence, withheld
+from .source import ReviewError, blob_entry, blob_prefix, command_prefix, hunks, valid_sha
+
+DECLARATION = re.compile(r"^\s*os\.environ\.setdefault\(\s*['\"]([A-Z_][A-Z0-9_]{0,79})['\"]")
+MODES = (b"100644", b"100755")
+MAX_BYTES = 128 * 1024
+MAX_FILES = 512
+MAX_GROUPS = 8
+MAX_LOCATIONS = 32
+SCAN_SECONDS = 8
+
+
+def replacements(file):
+    """Pair one removed and one added single-line declaration within the same hunk."""
+    try:
+        for hunk in hunks(file):
+            before, after = [], []
+            for row in hunk:
+                if match := DECLARATION.match(row.value):
+                    if row.is_removed:
+                        before.append((match[1], row.source_line_no))
+                    elif row.is_added:
+                        after.append((match[1], row.target_line_no))
+            if len(before) == len(after) == 1 and before[0][0] != after[0][0]:
+                yield before[0], after[0]
+    except (ReviewError, UnidiffParseError, ValueError):
+        return
+
+
+def source_tree(repo, oid, filename, deadline):
+    raw = blob_prefix(repo, oid, MAX_BYTES + 1, deadline)
+    if raw is None or len(raw) > MAX_BYTES:
+        return None, "blob unavailable or too large"
+    try:
+        text = raw.decode("utf-8")
+        tree = ast.parse(text, filename=filename)
+        symbols = symtable.symtable(text, filename, "exec")
+    except (SyntaxError, UnicodeDecodeError, RecursionError, ValueError):
+        return None, "Python source could not be parsed"
+    imports = [alias for node in tree.body if isinstance(node, ast.Import) for alias in node.names
+               if (alias.asname or alias.name.split(".", 1)[0]) == "os"]
+    if len(imports) != 1 or imports[0].name != "os":
+        return (), ""
+
+    pending = [symbols]
+    while pending:
+        block = pending.pop()
+        if "os" in block.get_identifiers():
+            symbol = block.lookup("os")
+            if (symbol.is_assigned() or symbol.is_parameter() or symbol.is_namespace()
+                    or (block is not symbols and symbol.is_imported())):
+                return None, "os binding could not be established"
+        pending.extend(block.get_children())
+    if any(isinstance(node, ast.ImportFrom) and any(
+            alias.name == "*" or (alias.asname or alias.name) == "os" for alias in node.names)
+           for node in ast.walk(tree)):
+        return None, "os binding could not be established"
+    return tree.body, ""
+
+
+def os_attribute(node, name):
+    return (isinstance(node, ast.Attribute) and node.attr == name
+            and isinstance(node.value, ast.Name) and node.value.id == "os")
+
+
+def literal(node):
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
+
+
+def default_at(body, key, line):
+    for node in body:
+        if not isinstance(node, ast.Expr) or node.lineno != line or node.end_lineno != line:
+            continue
+        call = node.value
+        if (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                and call.func.attr == "setdefault" and os_attribute(call.func.value, "environ")
+                and len(call.args) == 2 and not call.keywords and literal(call.args[0]) == key):
+            return ast.dump(call.args[1])
+    return None
+
+
+def declaration_blob(root, revision, path, deadline):
+    entry = blob_entry(root, revision, path, deadline).split()
+    if len(entry) != 3 or entry[0] not in MODES:
+        return None
+    return source_tree(root, entry[2].decode("ascii"), path, deadline)[0]
+
+
+def direct_read(node):
+    if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load) and os_attribute(node.value, "environ"):
+        return literal(node.slice)
+    if isinstance(node, ast.Call) and node.args:
+        func = node.func
+        if os_attribute(func, "getenv") or (isinstance(func, ast.Attribute) and func.attr == "get"
+                                            and os_attribute(func.value, "environ")):
+            return literal(node.args[0])
+    return None
+
+
+def scan(root, head, files, *, base_root, base):
+    candidates = []
+    for file in files:
+        if (file.path.endswith(".py") and file.status in ("M", "modified") and file.patch
+                and not file.absent and "os.environ.setdefault(" in file.patch):
+            for before, after in replacements(file):
+                candidates.append((file.path, before, after))
+                if len(candidates) > MAX_GROUPS:
+                    return {"reason": "too many possible declaration renames", "groups": []}
+    if not candidates:
+        return None
+    if not (valid_sha(base) and valid_sha(head)):
+        return {"reason": "comparison commits unavailable", "groups": []}
+    deadline = time.monotonic() + SCAN_SECONDS
+    groups = []
+    for path, (old, old_line), (new, line) in candidates:
+        before = declaration_blob(base_root, base, path, deadline)
+        if before is None and base_root != root:
+            before = declaration_blob(root, base, path, deadline)
+        after = declaration_blob(root, head, path, deadline)
+        if before is None or after is None:
+            return {"reason": "could not inspect possible declaration rename", "groups": []}
+        default = default_at(before, old, old_line)
+        if default is not None and default == default_at(after, new, line):
+            group_id = hashlib.sha256(json.dumps([path, old, new]).encode()).hexdigest()
+            if all(group["id"] != group_id for group in groups):
+                groups.append(dict(id=group_id, declaration=path, line=line, old=old, new=new,
+                                   references=[], reference_count=0))
+    if not groups:
+        return None
+
+    listing = command_prefix(["git", "--no-replace-objects", "-C", str(root),
+                              "ls-tree", "-r", "-z", "--full-tree", head],
+                             1024 * 1024 + 1, timeout=max(0, deadline - time.monotonic()))
+    result = dict(groups=groups, checked=0, skipped=0, skipped_paths=[])
+    if listing is None or len(listing) > 1024 * 1024 or (listing and not listing.endswith(b"\0")):
+        return dict(result, reason="head tree listing unavailable or above the size limit")
+    for row in listing.split(b"\0"):
+        entry, _, raw_path = row.partition(b"\t")
+        mode, _, oid = (entry.split(b" ") if entry else (b"", b"", b""))
+        if not raw_path.endswith(b".py") and mode != b"160000":
+            continue
+        path = raw_path.decode("utf-8", "replace")
+        if mode not in MODES:
+            body, reason = None, "submodule or non-regular source"
+        elif result["checked"] + result["skipped"] >= MAX_FILES or time.monotonic() >= deadline:
+            body, reason = None, "file or time limit reached"
+        else:
+            body, reason = source_tree(root, oid.decode("ascii"), path, deadline)
+        if body is None:
+            result["skipped"] += 1
+            if len(result["skipped_paths"]) < 10:
+                result["skipped_paths"].append(dict(path=path, reason=reason))
+            continue
+        result["checked"] += 1
+        locations = {}
+        for statement in body:
+            for node in ast.walk(statement):
+                if key := direct_read(node):
+                    locations.setdefault(key, set()).add(node.lineno)
+        for group in groups:
+            rows = sorted(locations.get(group["old"], ()))
+            group["reference_count"] += len(rows)
+            left = MAX_LOCATIONS - len(group["references"])
+            group["references"].extend(dict(path=path, line=line) for line in rows[:left])
+    return result
+
+
+def summary(result):
+    rows = ["", "Environment setting rename advisory for direct Python lookups."]
+    if "checked" in result and "reason" not in result:
+        rows.append(f"Examined {result['checked']} tracked Python files and skipped {result['skipped']} paths.")
+    if "reason" in result:
+        rows.append(f"Coverage incomplete ({result['reason']}).")
+    for item in result.get("skipped_paths", ()):
+        rows.append(f"- Skipped {shown_path(item['path'])} ({item['reason']}).")
+    for group in result["groups"]:
+        count = group["reference_count"]
+        location = f"{shown_path(group['declaration'])}:{group['line']}"
+        rows.append(f"- Possible rename at {location} from {shown_path(group['old'])} to "
+                    f"{shown_path(group['new'])}. Located {count} direct reads of the old name in the searched source.")
+        rows.extend(f"  - {shown_path(item['path'])}:{item['line']}" for item in group["references"])
+        if count > len(group["references"]):
+            rows.append(f"  - {count - len(group['references'])} additional locations omitted.")
+    return rows
+
+
+def shown_path(value):
+    return "a withheld identifier" if withheld(value) else fence(value, 200)
