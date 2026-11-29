@@ -247,15 +247,31 @@ class GuidanceTargetTests(unittest.TestCase):
             git(clone, "remote", "set-url", "origin", f"file://{source}")
             # Only the name check can refuse these: the clone has a working origin and a main branch.
             self.assertEqual(guidance_target.ci_target_tip(clone, "main")[1], True)
+            run, asked = guidance_target.git_output, []
+
+            def recorded(root, *args, **options):
+                asked.append(args)
+                return run(root, *args, **options)
+
             for name in ("--upload-pack=x", "@{-1}", "a..b"):
-                with self.subTest(name=name):
+                with self.subTest(name=name), patch.object(guidance_target, "git_output", side_effect=recorded):
+                    asked.clear()
                     self.assertEqual(guidance_target.ci_target_tip(clone, name), (None, False))
+                    self.assertFalse(any("ls-remote" in args for args in asked), asked)
+            # Only a GitLab merge request pipeline asks the remote, even with a working origin.
+            with patch.dict(os.environ, {"PATH": os.environ["PATH"]}, clear=True), \
+                 patch.object(guidance_target, "git_output", side_effect=recorded):
+                asked.clear()
+                self.assertEqual(guidance_target.ci_target_tip(clone, "main"), (None, False))
+                self.assertEqual(asked, [])
+            # The fetch fills in objects only: the runner's tracking ref stays where the runner left it.
+            tracked = git(clone, "rev-parse", "refs/remotes/origin/main")
+            git(source, "commit", "-q", "--allow-empty", "-m", "moved again")
+            self.assertEqual(guidance_target.ci_target_tip(clone, "main"), (git(source, "rev-parse", "HEAD"), True))
+            self.assertEqual(git(clone, "rev-parse", "refs/remotes/origin/main"), tracked)
             # A checkout without an origin remote never reads a path named origin from the head's tree.
             git(clone, "remote", "remove", "origin")
             git(clone, "update-ref", "refs/remotes/origin/main", on_main)
-            self.assertEqual(guidance_target.ci_target_tip(clone, "main"), (None, False))
-        # Only a GitLab merge request pipeline asks the remote.
-        with patch.dict(os.environ, {"PATH": os.environ["PATH"]}, clear=True):
             self.assertEqual(guidance_target.ci_target_tip(clone, "main"), (None, False))
 
     def test_a_remote_tip_that_cannot_be_had_locally_never_falls_back_to_an_older_ref(self):
