@@ -63,13 +63,13 @@ def replacements(file):
 def source_tree(repo, oid, filename, deadline):
     raw = blob_prefix(repo, oid, MAX_BYTES + 1, deadline)
     if raw is None or len(raw) > MAX_BYTES:
-        return None, "blob unavailable or too large"
+        return None, "blob unavailable or too large", ""
     try:
         text = raw.decode("utf-8")
         tree = ast.parse(text, filename=filename)
         symbols = symtable.symtable(text, filename, "exec")
     except (SyntaxError, UnicodeDecodeError, RecursionError, ValueError):
-        return None, "Python source could not be parsed"
+        return None, "Python source could not be parsed", ""
     top_level = {node for node in tree.body if isinstance(node, ast.Import)}
     direct_imports = 0
     for node in ast.walk(tree):
@@ -77,17 +77,21 @@ def source_tree(repo, oid, filename, deadline):
             for alias in node.names:
                 if (alias.asname or alias.name.split(".", 1)[0]) == "os":
                     if node not in top_level or alias.name != "os":
-                        return None, "os binding could not be established"
+                        return None, "os binding could not be established", ""
                     direct_imports += 1
+                elif alias.name == "os":
+                    # An aliased module can declare or read a setting the literal search cannot see.
+                    return None, "os binding could not be established", ""
         elif isinstance(node, ast.ImportFrom):
-            if any(alias.name == "*" or (alias.asname or alias.name) == "os" for alias in node.names):
-                return None, "os binding could not be established"
+            if any(alias.name == "*" or (alias.asname or alias.name) == "os"
+                   or (node.module == "os" and alias.name in ("environ", "getenv")) for alias in node.names):
+                return None, "os binding could not be established", ""
         elif isinstance(node, ast.Attribute) and not isinstance(node.ctx, ast.Load):
             if (os_attribute(node, "getenv") or os_attribute(node, "environ")
                     or (node.attr in ("get", "setdefault") and os_attribute(node.value, "environ"))):
-                return None, "the environment lookup API is reassigned or deleted"
+                return None, "the environment lookup API is reassigned or deleted", ""
     if not direct_imports:
-        return (), ""
+        return (), "", text
 
     pending = [symbols]
     while pending:
@@ -96,9 +100,16 @@ def source_tree(repo, oid, filename, deadline):
             symbol = block.lookup("os")
             if (symbol.is_assigned() or symbol.is_parameter() or symbol.is_namespace()
                     or (block is not symbols and symbol.is_imported())):
-                return None, "os binding could not be established"
+                return None, "os binding could not be established", ""
         pending.extend(block.get_children())
-    return tree.body, ""
+    return tree.body, "", text
+
+
+def character_column(lines, line, offset):
+    """Convert an AST UTF-8 byte offset to a one-based character column."""
+    if not 0 < line <= len(lines):
+        return offset + 1
+    return len(lines[line - 1].encode("utf-8")[:offset].decode("utf-8", "replace")) + 1
 
 
 def os_attribute(node, name):
@@ -177,7 +188,7 @@ def direct_read(node):
     else:
         return None
     if key := literal(argument):
-        return key, argument.lineno, argument.end_lineno, argument.col_offset + 1
+        return key, argument.lineno, argument.end_lineno, argument.col_offset
     return None
 
 
@@ -190,6 +201,7 @@ def scan(root, head, files, *, base_root, base):
     unknown = 0
     changed_files = 0
     remaining_patch = MAX_REQUEST_PATCH_BYTES
+    unparsed = 0
     for file in files:
         python_path = file.path.endswith(".py") or bool(file.previous and file.previous.endswith(".py"))
         if not python_path or file.status not in (*MODIFIED, *RENAMED, "D", "removed", "deleted"):
@@ -216,6 +228,8 @@ def scan(root, head, files, *, base_root, base):
             continue
         result = replacements(file)
         if result is None:
+            # This patch mentions a setting default, so a rename it holds must stay disclosed.
+            unparsed += 1
             discovery["unavailable_patches"] = discovery.get("unavailable_patches", 0) + 1
             continue
         pairs, unpaired = result
@@ -231,7 +245,7 @@ def scan(root, head, files, *, base_root, base):
             return dict(discovery, reason="too many possible declaration renames")
         candidates.extend((file.path, before, after) for before, after in pairs)
     if not candidates:
-        return discovery if discovery["unpaired_hunks"] else None
+        return discovery if discovery["unpaired_hunks"] or unparsed else None
     if not (valid_sha(base) and valid_sha(head)):
         return dict(discovery, reason="comparison commits unavailable")
     old_bodies = {}
@@ -265,7 +279,7 @@ def scan(root, head, files, *, base_root, base):
             groups.append(dict(id=group_id, declaration=path, line=line, old=old, new=new,
                                references=[], reference_count=0))
     if not groups:
-        return discovery if discovery["unpaired_hunks"] else None
+        return discovery if discovery["unpaired_hunks"] or unparsed else None
     if unknown:
         for group in groups:
             group["ambiguous"] = "unavailable old Python sources may contain competing declarations"
@@ -276,6 +290,8 @@ def scan(root, head, files, *, base_root, base):
                              1024 * 1024 + 1, timeout=max(0, deadline - time.monotonic()))
     result = dict(discovery, groups=groups, checked=0, skipped=0, skipped_paths=[])
     if listing is None or len(listing) > 1024 * 1024 or (listing and not listing.endswith(b"\0")):
+        for group in groups:
+            group["ambiguous"] = "the head tree could not be listed for old-key reads"
         return dict(result, reason="head tree listing unavailable or above the size limit")
     existing_keys = set()
     for row in listing.split(b"\0"):
@@ -285,11 +301,11 @@ def scan(root, head, files, *, base_root, base):
             continue
         path = raw_path.decode("utf-8", "replace")
         if mode not in MODES:
-            body, reason = None, "submodule or non-regular source"
+            body, reason, text = None, "submodule or non-regular source", ""
         elif result["checked"] + result["skipped"] >= MAX_FILES or time.monotonic() >= deadline:
-            body, reason = None, "file or time limit reached"
+            body, reason, text = None, "file or time limit reached", ""
         else:
-            body, reason = source_tree(root, oid.decode("ascii"), path, deadline)
+            body, reason, text = source_tree(root, oid.decode("ascii"), path, deadline)
         if body is None:
             result["skipped"] += 1
             if len(result["skipped_paths"]) < 10:
@@ -297,13 +313,14 @@ def scan(root, head, files, *, base_root, base):
             continue
         result["checked"] += 1
         locations = {}
+        lines = re.split(r"\r\n|\r|\n", text)
         for statement in body:
             for node in ast.walk(statement):
                 if key := default_key(node):
                     existing_keys.add(key)
                 if read := direct_read(node):
-                    key, start, end, column = read
-                    locations.setdefault(key, []).append((start, end, column))
+                    key, start, end, offset = read
+                    locations.setdefault(key, []).append((start, end, character_column(lines, start, offset)))
         for group in groups:
             rows = sorted(locations.get(group["old"], ()))
             group["reference_count"] += len(rows)

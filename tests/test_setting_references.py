@@ -99,6 +99,33 @@ class SettingReferenceTests(unittest.TestCase):
                          [row["path"] for row in report["skipped_paths"]])
         self.assertEqual(3, report["groups"][0]["reference_count"])
 
+    def test_aliased_environment_imports_are_skipped_not_searched_as_empty(self):
+        for name, source in (("aliased.py", 'import os as _os\n_os.environ.setdefault("OLD_SETTING", "worker")\n'),
+                             ("from_environ.py", 'from os import environ\nenviron.setdefault("OLD_SETTING", "worker")\n'),
+                             ("from_getenv.py", 'from os import getenv\nvalue = getenv("OLD_SETTING")\n')):
+            with self.subTest(name=name):
+                self.write(name, source)
+                report = self.scan(self.commit(f"aliased lookup in {name}"))
+                self.assertIn(name, [row["path"] for row in report["skipped_paths"]])
+                self.assertEqual([], setting_references.continuity(report))
+                (self.root / name).unlink()
+
+    def test_unparsed_declaration_patch_is_disclosed_without_a_group(self):
+        change = local_change(self.root, self.base, self.head)
+        broken = [File(file.path, "not a patch os.environ.setdefault(", file.status) for file in change.files]
+        report = setting_references.scan(self.root, self.head, broken, base_root=self.root, base=self.base)
+        self.assertEqual(([], 1), (report["groups"], report["unavailable_patches"]))
+        self.assertIn("Could not inspect 1 changed Python patches", "\n".join(setting_references.summary(report)))
+
+    def test_unlisted_head_tree_does_not_report_zero_reads(self):
+        with patch.object(setting_references, "command_prefix", return_value=None):
+            report = self.scan()
+        group, = report["groups"]
+        self.assertIn("head tree could not be listed", group["ambiguous"])
+        summary = "\n".join(setting_references.summary(report))
+        self.assertNotIn("Located 0 direct reads", summary)
+        self.assertEqual([], setting_references.continuity(report))
+
     def test_second_environment_default_leaves_references_ungrouped(self):
         for definition in ('os.environ.setdefault("OLD_SETTING", "off")\n',
                            'value = os.environ.setdefault("OLD_SETTING", "off")\n',
@@ -134,6 +161,15 @@ class SettingReferenceTests(unittest.TestCase):
         summary = "\n".join(setting_references.summary(report))
         for column in columns:
             self.assertIn(f":2:{column}.", summary)
+
+    def test_same_line_columns_count_characters_after_non_ascii_text(self):
+        line = 'note = "\u00e9\u00e9"; value = (os.getenv("OLD_SETTING"), os.environ["OLD_SETTING"])'
+        self.write("app.py", f"import os\n{line}\n")
+        report = self.scan(self.commit("non-ASCII text before two reads"))
+        first = line.index('"OLD_SETTING"')
+        second = line.index('"OLD_SETTING"', first + 1)
+        self.assertEqual([first + 1, second + 1],
+                         [ref["column"] for ref in report["groups"][0]["references"] if ref["path"] == "app.py"])
 
     def test_multiline_key_span_and_literal_only_repair(self):
         self.write("extra.py", 'import os\nvalue = os.getenv(\n    "OLD_"\n    "SETTING",\n)\n')
