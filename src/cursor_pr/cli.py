@@ -1238,7 +1238,7 @@ def execute_review(args, verification_resources):
     if args.post and not args.explain_dropped and os.getenv("REVIEW_STATE_DIR"):
         # Only successfully completed passes provide evidence about what was shown.
         shown = {path: {line: rendered[path][1][line] for line in lines} for path, lines in coverage.items()}
-        complete = {path for path, lines in coverage.items() if lines == rendered[path][1].keys() and path not in unavailable}
+        complete = {path for path, lines in coverage.items() if set(lines) == rendered[path][1].keys() and path not in unavailable}
         args.outcome_evidence = change.identity, change.head, findings, shown, complete
     return report, 2 if incomplete or degraded or lowered else 0
 
