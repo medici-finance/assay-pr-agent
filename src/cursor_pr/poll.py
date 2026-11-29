@@ -36,6 +36,7 @@ UNRECORDED = "marked failed, the head it started at was not recorded, a new /rev
 REVIEW_SECONDS = 1800
 # How long the supervisor is given to end a review before the poller stops waiting for it.
 STOP_SECONDS = 30
+ROLE_DISPATCH_SECONDS = 5
 # How long what a review printed is still read for once its supervisor has ended.
 DRAIN_SECONDS = 2
 # How long a poller waits for the lock at its start. A poller that was just stopped leaves the lock
@@ -62,6 +63,7 @@ class Jobs:
         self.read = {}
         self.role_pending = {}
         self.role_projects = ()
+        self.writer_dispatch = ()
         settled = []
         with closing(sqlite3.connect(self.path)) as db, db:
             # One transaction for the schema and the recovery: sqlite3 opens none for DDL by itself,
@@ -146,8 +148,17 @@ class Jobs:
         with closing(sqlite3.connect(self.path)) as db:
             return db.execute("SELECT requester FROM requests WHERE project=? AND number=? AND comment=?", job).fetchone()[0]
 
-    def next(self):
+    def queued(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            return db.execute("""SELECT project, number, comment, requester FROM requests
+                WHERE status='queued' ORDER BY rowid""").fetchall()
+
+    def next(self, job=None):
         with closing(sqlite3.connect(self.path)) as db, db:
+            if job is not None:
+                return db.execute("""UPDATE requests SET status='started', attempts=attempts+1
+                    WHERE project=? AND number=? AND comment=? AND status='queued'
+                    RETURNING project, number, comment""", job).fetchone()
             return db.execute("""UPDATE requests SET status='started', attempts=attempts+1 WHERE rowid=(
                 SELECT rowid FROM requests WHERE status='queued' ORDER BY rowid LIMIT 1)
                 RETURNING project, number, comment""").fetchone()
@@ -255,12 +266,12 @@ class Jobs:
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("DELETE FROM acknowledgements WHERE project=? AND number=? AND comment=?", job)
 
-    def finish(self, job, status):
+    def finish(self, job, status, *, queued=False):
         """Settle a review the child did not settle itself, and return how the request ended."""
         with closing(sqlite3.connect(self.path)) as db, db:
-            # The review child settles its own row. This is for a review that did not get that far.
+            # The child settles its own row. Parent-side rejection can also end an unstarted row.
             db.execute("""UPDATE requests SET status=?, prepared=NULL WHERE project=? AND number=? AND comment=?
-                AND status='started'""", (status, *job))
+                AND status=?""", (status, *job, "queued" if queued else "started"))
             row = db.execute("SELECT status, attempts FROM requests WHERE project=? AND number=? AND comment=?",
                              job).fetchone()
         if row and row[0] == "failed" and row[1] > 1:
@@ -538,6 +549,57 @@ def read_all(descriptor, seconds):
     return None
 
 
+def dispatch_review(project, state, jobs, job, runner, ack, *, allowed):
+    key, number, comment = job
+    status = "failed"
+    if not allowed:
+        if project is not None:
+            log.warning("Review of %s #%d comment %d lost requester authorization before inference", *job)
+        status = jobs.finish(job, status, queued=True)
+    elif jobs.next(job):
+        if ack is not None:
+            ack.starting(project, number, comment)
+        try:
+            tier = jobs.tier(job)
+            extra = () if tier == "regular" else (tier,)
+            status = (runner(project, number, state, *extra) if runner
+                      else run_review(project, number, state, tier, comment))
+        except Exception:
+            log.exception("Review failed for %s #%d comment %d", key, number, comment)
+        # The child settles its row before its report can fail.
+        status = jobs.finish(job, status)
+    else:
+        return
+    if ack is not None and project is not None:
+        ack.finished(project, number, comment, status)
+
+
+def dispatch_writer_reviews(projects, state, jobs, waiting, runner, ack):
+    """Verify current permissions before claiming a request, with one deadline for all lookups."""
+    deadline = time.monotonic() + ROLE_DISPATCH_SECONDS
+    pending = dict.fromkeys(job for job in jobs.writer_dispatch if job in waiting)
+    pending.update(dict.fromkeys(waiting))
+    retry = []
+    for job in list(pending):
+        if time.monotonic() >= deadline:
+            break
+        project = projects[job[0]]
+        try:
+            decision = requester_access.allowed(project, job[1], waiting[job], deadline=deadline)
+        except Exception:
+            log.exception("Could not verify requester before dispatch of %s #%d comment %d", *job)
+            decision = None
+        pending.pop(job)
+        if decision is False:
+            dispatch_review(project, state, jobs, job, runner, ack, allowed=False)
+        elif decision is True and time.monotonic() < deadline:
+            dispatch_review(project, state, jobs, job, runner, ack, allowed=True)
+        else:
+            retry.append(job)
+    pending.update(dict.fromkeys(retry))
+    jobs.writer_dispatch = tuple(pending)
+
+
 def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
     if ack is not None:
         ack.settle(projects)
@@ -586,28 +648,16 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
         admit_writer_reviews(projects, jobs, writer_candidates, ack is not None)
     if ack is not None:
         ack.mark(projects)
-    while job := jobs.next():
-        key, number, comment = job
-        status = "failed"
-        if key in projects:
-            if ack is not None:
-                ack.starting(projects[key], number, comment)
-            try:
-                project, author = projects[key], jobs.requester(job)
-                legacy_allowlist = author is None and project.requester_policy == requester_access.ALLOWLIST
-                if legacy_allowlist or requester_access.allowed(project, number, author) is True:
-                    tier = jobs.tier(job)
-                    extra = () if tier == "regular" else (tier,)
-                    status = (runner(project, number, state, *extra) if runner
-                              else run_review(project, number, state, tier, comment))
-                else:
-                    log.warning("Review of %s #%d comment %d lost requester authorization before inference", *job)
-            except Exception:
-                log.exception("Review failed for %s #%d comment %d", key, number, comment)
-        # The row, not the report, says how it ended: the child settles it before its report can fail.
-        status = jobs.finish(job, status)
-        if ack is not None and key in projects:
-            ack.finished(projects[key], number, comment, status)
+    writer_waiting = {}
+    for key, number, comment, author in jobs.queued():
+        project = projects.get(key)
+        job = key, number, comment
+        if project is not None and project.requester_policy == requester_access.FORGE_WRITE:
+            writer_waiting[job] = author
+        else:
+            allowed = project is not None and project.requester_policy == requester_access.ALLOWLIST and (
+                author is None or author in project.requesters)
+            dispatch_review(project, state, jobs, job, runner, ack, allowed=allowed)
     if queue is not None:
         try:
             # No private review runs between cycles. A temporary database outage may have
@@ -616,6 +666,10 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
             shepherd_reviews(queue, projects, state, pending)
         except (sqlite3.Error, OSError, SettingsUnavailable):
             log.exception("Shepherd review queue unavailable; will retry next cycle")
+    if writer_waiting:
+        dispatch_writer_reviews(projects, state, jobs, writer_waiting, runner, ack)
+    else:
+        jobs.writer_dispatch = ()
 
 
 @contextmanager

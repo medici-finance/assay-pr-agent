@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -11,7 +12,7 @@ import httpx
 
 from cursor_pr import cli, discovery, requester_access
 from cursor_pr.config import project_from
-from cursor_pr.poll import Jobs, cycle, run_review
+from cursor_pr.poll import Jobs, ROLE_DISPATCH_SECONDS, cycle, run_review
 
 
 class RequesterAccessTests(unittest.TestCase):
@@ -266,6 +267,50 @@ class RequesterAccessTests(unittest.TestCase):
         self.assertEqual([call.args[0].key for call in allowed.call_args_list], list(projects))
         for project in projects.values():
             self.assertFalse(jobs.recorded(project.key, 3, 81))
+
+    def test_queued_writer_checks_share_a_deadline_without_delaying_numeric_requests_or_counting_attempts(self):
+        numeric = project_from(dict(provider="github", url="https://github.com/acme/numeric",
+                                    checkout=str(self.state), requester_ids=[7]))
+        projects = {project.key: project for project in (self.github, numeric)}
+        since = {key: datetime(2026, 1, 1, tzinfo=timezone.utc) for key in projects}
+        jobs = Jobs(self.state)
+        jobs.enqueue(self.github.key, 3, 81, author=41)
+        self.assertEqual(jobs.next(), (self.github.key, 3, 81))
+        with sqlite3.connect(jobs.path) as db:
+            db.execute("UPDATE requests SET head=?, prepared=?", ("a" * 40, "prior report"))
+        with self.assertLogs("cursor_pr.poll", level="WARNING"):
+            jobs = Jobs(self.state)
+        for number in range(4, 31):
+            jobs.enqueue(self.github.key, number, 80 + number, author=number + 38)
+        jobs.enqueue(numeric.key, 31, 111)  # A legacy allowlist row has no stored author.
+        jobs.enqueue(numeric.key, 32, 112, author=7)
+        current = 100
+        events = []
+
+        def lookup(project, number, author, *, deadline):
+            nonlocal current
+            self.assertEqual(project, self.github)
+            self.assertEqual(deadline, current + ROLE_DISPATCH_SECONDS)
+            events.append(("verify", number))
+            current = deadline
+            return None
+
+        def run(project, number, state):
+            self.assertEqual(project, numeric)
+            events.append(("run", number))
+            return "reviewed"
+
+        with patch.object(discovery, "open_changes", return_value=([], True)), \
+             patch.object(discovery.time, "monotonic", side_effect=lambda: current), \
+             patch.object(requester_access, "allowed", side_effect=lookup):
+            cycle(projects, self.state, jobs, since, run)
+            cycle(projects, self.state, jobs, since, run)
+        self.assertEqual(events, [("run", 31), ("run", 32), ("verify", 3), ("verify", 4)])
+        with sqlite3.connect(jobs.path) as db:
+            rows = db.execute("""SELECT number, status, attempts, head, prepared FROM requests
+                WHERE project=? ORDER BY rowid""", (self.github.key,)).fetchall()
+        self.assertEqual(rows, [(3, "queued", 1, "a" * 40, "prior report"),
+                                *((number, "queued", 0, "", None) for number in range(4, 31))])
 
     @staticmethod
     def review_note(project, number, author, comment):
