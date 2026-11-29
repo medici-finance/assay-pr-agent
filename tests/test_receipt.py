@@ -297,6 +297,18 @@ class ReceiptTests(unittest.TestCase):
         self.assertEqual([call.kwargs["publication"]["AlreadyPosted"] for call in forge.call_args_list],
                          [False, True, False])
 
+    def test_unreadable_confirmation_directory_prevents_a_duplicate_write(self):
+        project = SimpleNamespace(key="github/org/repo", visibility="private")
+        head = "a" * 40
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge") as forge, \
+             patch.object(Path, "iterdir", side_effect=OSError("directory unavailable")):
+            state = Path(tmp)
+            path = source.replacement_receipt(state, (project.key, 1, 81), head)
+            self.assertIsNone(source.receipt_state(path))
+            with self.assertRaisesRegex(OSError, "directory unavailable"):
+                source.post_comment(project, 1, head, "Replacement summary", state)
+            forge.assert_not_called()
+
     def test_failed_forge_write_cannot_record_a_replacement_confirmation(self):
         project = SimpleNamespace(key="github/org/repo", visibility="private")
         head = "a" * 40

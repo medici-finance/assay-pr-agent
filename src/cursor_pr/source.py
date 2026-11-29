@@ -3,6 +3,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import fcntl
+from fnmatch import fnmatchcase
 import hashlib
 from itertools import chain
 import json
@@ -136,15 +137,28 @@ def replacement_receipt(state, request, head):
     return state / "publications" / (key + ".replacement")
 
 
+def confirmed_records(directory, pattern):
+    try:
+        for path in directory.iterdir():
+            if fnmatchcase(path.name, pattern):
+                yield path
+    except FileNotFoundError:
+        return
+
+
 def receipt_state(path):
     # A confirmation saved after a marker failure also acts as the exact summary's deduplication record.
-    alternatives = (path.parent / "confirmed").glob(f"*.{path.stem}.replacement")
-    for candidate in chain((path,), alternatives):
-        try:
-            if outcome := candidate.read_text(encoding="utf-8").strip():
-                return outcome
-        except (OSError, ValueError):
-            continue
+    alternatives = confirmed_records(path.parent / "confirmed", f"*.{path.stem}.replacement")
+    try:
+        for candidate in chain((path,), alternatives):
+            try:
+                if outcome := candidate.read_text(encoding="utf-8").strip():
+                    return outcome
+            except (OSError, ValueError):
+                continue
+    except OSError:
+        # A broken receipt directory leaves the queue's other confirmation paths available.
+        return None
     return None
 
 
@@ -166,7 +180,7 @@ def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy
             lock = locks.enter_context((directory / (key + ".lock")).open("a"))
             fcntl.flock(lock, fcntl.LOCK_EX)
         fitted_posted = primary.is_file()
-        posted = fitted_posted or any(path.is_file() for path in confirmed.glob(f"{keys[0]}.*.replacement"))
+        posted = fitted_posted or any(path.is_file() for path in confirmed_records(confirmed, f"{keys[0]}.*.replacement"))
         if not posted and legacy is not None and legacy.is_file():
             posted = legacy.read_text() in ("posted\n", keys[0] + "\n")
         run_forge("comment", project, publication=publication(project, number, head, body, posted))
