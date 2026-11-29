@@ -78,6 +78,17 @@ class ManualInstallTests(TestCase):
         self.assertEqual(staged[0]["kind"], "Namespace")
         self.assertEqual({item["kind"] for item in staged[1]["items"]}, {"NetworkPolicy"})
 
+    def test_workload_custom_resources_wait_for_their_prerequisites(self):
+        objects = self.rendered_objects() + [{"apiVersion": "argoproj.io/v1alpha1", "kind": "Rollout",
+                                              "metadata": {"name": "pr-agent-reviewer", "namespace": "pr-agent-isolated"}}]
+        with patch.object(installer, "ensure_seed"), patch.object(installer, "apply") as apply:
+            apply.side_effect = [None, None, CalledProcessError(1, "kubectl")]
+            with self.assertRaises(CalledProcessError):
+                installer.reconcile(yaml.safe_dump_all(objects))
+        submitted = [item["kind"] for call in apply.call_args_list for item in call.args[0].get("items", [])]
+        self.assertNotIn("Rollout", submitted)
+        self.assertNotIn("Deployment", submitted)
+
     def test_concurrent_create_and_failed_create(self):
         seed = {"metadata": {"name": installer.SEED, "namespace": "example"}}
         missing = CompletedProcess([], 0, stdout="")

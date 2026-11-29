@@ -8,8 +8,11 @@ import yaml
 
 
 SEED = "pr-agent-shepherd-settings"
-WORKLOADS = {"Pod", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "ReplicationController",
-             "Job", "CronJob"}
+# Built-in kinds that only prepare for workloads. Everything else, including workload custom
+# resources such as an Argo Rollout, is applied last, after its prerequisites succeeded.
+DEPENDENCIES = {"ConfigMap", "Secret", "ServiceAccount", "Service", "PersistentVolumeClaim", "Role", "RoleBinding",
+                "ClusterRole", "ClusterRoleBinding", "ResourceQuota", "LimitRange", "PodDisruptionBudget",
+                "PriorityClass", "StorageClass", "Endpoints", "EndpointSlice"}
 
 
 def apply(document):
@@ -48,10 +51,10 @@ def reconcile(stream):
             seeds.append(doc)
         elif doc["kind"] == "NetworkPolicy":
             policies.append(doc)
-        elif doc["kind"] in WORKLOADS:
-            workloads.append(doc)
-        else:
+        elif doc["kind"] in DEPENDENCIES:
             resources.append(doc)
+        else:
+            workloads.append(doc)
     if len(seeds) != 1 or not seeds[0]["metadata"].get("namespace"):
         raise ValueError("Expected one namespaced pr-agent-shepherd-settings ConfigMap")
     for namespace in namespaces:
