@@ -135,6 +135,23 @@ class RepairTest(unittest.TestCase):
         sources, patches = repair.capture(self.repo, base, head, ["value.py", "other.py"])
         self.assertEqual(list(sources), ["other.py"])
 
+    def test_a_very_large_directory_replacing_an_allowlisted_file_cannot_block_another(self):
+        (self.repo / "other.py").write_text("OTHER = 0\n")
+        self.git("add", "other.py")
+        self.git("commit", "-qm", "other")
+        base = self.git("rev-parse", "HEAD").decode().strip()
+        blob = self.git("hash-object", "-w", "--stdin", data=b"PART = 0\n").decode().strip()
+        # More than 1 MiB of descendant names, built from objects without touching the filesystem.
+        rows = "".join(f"100644 blob {blob}\tpart{index:06d}{'x' * 40}.py\n" for index in range(25_000))
+        package = self.git("mktree", data=rows.encode()).decode().strip()
+        other = self.git("hash-object", "-w", "--stdin", data=b"OTHER = 1\n").decode().strip()
+        root = self.git("mktree", data=f"100644 blob {other}\tother.py\n040000 tree {package}\tvalue.py\n".encode())
+        head = self.git("commit-tree", root.decode().strip(), "-p", base, "-m", "huge directory").decode().strip()
+        self.git("update-ref", "HEAD", head)
+        sources, patches = repair.capture(self.repo, base, head, ["value.py", "other.py"])
+        self.assertEqual(list(sources), ["other.py"])
+        self.assertEqual(list(patches), ["other.py"])
+
     def test_environment_pathspec_settings_do_not_change_the_capture(self):
         # The other settings already make ls-tree refuse its pathspec, which fails closed.
         for name in ("GIT_LITERAL_PATHSPECS", "GIT_NOGLOB_PATHSPECS"):

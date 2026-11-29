@@ -19,7 +19,6 @@ MAX_BLOB = 48 * 1024
 MAX_DIFF = 48 * 1024
 MAX_LINES = 2048
 MAX_EDIT = 4096
-MAX_LISTING = 1024 * 1024
 PATHSPEC_SETTINGS = {"GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"}
 
 INSTRUCTION = """Propose one small edit to address the supplied review or CI evidence.
@@ -70,6 +69,34 @@ def read_lines(repo, commit, path, deadline):
     return [line + "\n" for line in lines[:-1]]
 
 
+def tree_entries(repo, revision, paths, deadline, env):
+    """Map each exact path to its (mode, type, object) entry at revision, or None on failure.
+
+    ls-tree lists a named directory as one tree entry unless another named path lies inside it,
+    in which case it lists that directory's children. Paths of equal depth cannot contain one
+    another, so querying one depth at a time keeps the output to one entry per named path.
+    """
+    entries = {}
+    for depth in sorted({path.count("/") for path in paths}):
+        batch = [path for path in paths if path.count("/") == depth]
+        limit = sum(len(path) + 96 for path in batch)
+        listing = command_prefix(["git", "--no-replace-objects", "-C", str(repo), "ls-tree", "-z", "--full-tree",
+                                  revision, "--", *batch], limit + 1,
+                                 timeout=max(0, deadline - time.monotonic()), env=env)
+        if listing is None or len(listing) > limit or (listing and not listing.endswith(b"\0")):
+            return None
+        wanted = set(batch)
+        for row in listing[:-1].split(b"\0") if listing else ():
+            meta, tab, raw = row.partition(b"\t")
+            fields = meta.split(b" ")
+            if not tab or len(fields) != 3:
+                return None
+            path = raw.decode("utf-8", "replace")
+            if path in wanted:
+                entries[path] = tuple(fields)
+    return entries
+
+
 def capture(repo, base, head, allowed_paths):
     deadline = time.monotonic() + 30
     if not valid_sha(base) or not valid_sha(head):
@@ -82,33 +109,26 @@ def capture(repo, base, head, allowed_paths):
     if not selected or sum(len(path) + 1 for path in selected) > 128 * 1024:
         return None
     # Compare Git objects only. Avoid checkout filters, textconv drivers and untrusted file contents.
-    # A pathspec also matches a directory of that name, so the listing can include descendants
-    # of an allowlisted name. They are dropped before anything is counted: only exact allowlisted
-    # entries count toward the 32-file limit. eligible() admits no glob or magic characters, and
-    # the environment's pathspec settings are removed so only this per-path magic applies.
+    # eligible() admits no glob or magic characters, and the environment's pathspec settings are
+    # removed so each name is matched literally.
     env = {key: value for key, value in child_env().items() if key not in PATHSPEC_SETTINGS}
-    names = command_prefix(["git", "--no-replace-objects", "-C", str(repo), "diff-tree",
-                            "-r", "-z", "--no-commit-id", "--name-status", "--no-renames", "--diff-filter=AM",
-                            base, head, "--", *(f":(literal){path}" for path in selected)], MAX_LISTING + 1,
-                           timeout=max(0, deadline - time.monotonic()), env=env)
-    if names == b"":
-        return {}, {}
-    if not names or len(names) > MAX_LISTING or not names.endswith(b"\0"):
+    before, after = (tree_entries(repo, revision, selected, deadline, env) for revision in (base, head))
+    if before is None or after is None:
         return None
-    fields = names[:-1].split(b"\0")
-    if len(fields) % 2:
-        return None
-    chosen = set(selected)
-    entries = [(status, raw) for status, raw in zip(fields[::2], fields[1::2])
-               if raw.decode("utf-8", "replace") in chosen]
+    entries = []
+    for path in selected:
+        new_entry, old_entry = after.get(path), before.get(path)
+        if new_entry is None or new_entry[:2] != (b"100644", b"blob") or old_entry == new_entry:
+            continue
+        if old_entry is None or old_entry[1] == b"tree":
+            entries.append((b"A", path))
+        elif old_entry[1] == b"blob" and old_entry[0] in (b"100644", b"100755"):
+            entries.append((b"M", path))
     if len(entries) > 32:
         return None
     sources, patches = {}, {}
     diff_bytes = 0
-    for status, raw in entries:
-        path = raw.decode("utf-8", "replace")
-        if path not in allowed_paths or not eligible(path):
-            continue
+    for status, path in entries:
         old = [] if status == b"A" else read_lines(repo, base, path, deadline)
         new = read_lines(repo, head, path, deadline)
         if old is None or not new:
