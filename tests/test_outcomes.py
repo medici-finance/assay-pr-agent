@@ -259,6 +259,20 @@ class OutcomeTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(posted["outcomes"], {"open": 1, "repeated": 0})
 
+    def test_a_fresh_review_commits_its_sighting_after_a_transient_preview_error(self):
+        ledger = outcomes.ledger
+
+        def briefly_busy(state, *, persist):
+            if not persist:
+                raise sqlite3.OperationalError("database is locked")
+            return ledger(state, persist=True)
+
+        with patch.object(outcomes, "ledger", side_effect=briefly_busy):
+            report, body = self.review("a" * 40, ["suspect()"], [finding("app.py", 1)], "--post")
+        self.assertIn("Possible Bug", body)
+        self.assertNotIn("Tracked findings", body)
+        self.assertEqual(report["outcomes"], {"open": 1, "repeated": 0})
+
     def test_outcome_counts_do_not_change_the_publication_identity(self):
         head = "b" * 40
         report = {"provider": "cursor", "state": "reviewed", "findings": [], "checks": [], "omitted": [],
@@ -271,6 +285,18 @@ class OutcomeTests(unittest.TestCase):
         self.assertNotIn("Tracked findings", first.args[3])
         self.assertIn("1 repeat sightings", later.args[3])
         self.assertEqual(first.kwargs, later.kwargs)
+
+    def test_outcome_summary_cannot_crowd_out_a_comment_that_otherwise_fits(self):
+        head = "b" * 40
+        report = {"provider": "cursor", "state": "reviewed", "findings": [finding("app.py", 1)],
+                  "checks": [], "omitted": [], "receipt": {}}
+        with patch.object(cli.receipt, "render", return_value=("Cost", "Coverage")), \
+             patch.object(cli, "post_comment") as post:
+            cli.publish("org/repo#7", head, report)
+            original = post.call_args
+            with patch.object(cli, "FORGE_COMMENT_BYTES", cli.size_of(original.args[3])):
+                cli.publish("org/repo#7", head, dict(report, outcomes={"open": 1, "repeated": 0}))
+        self.assertEqual(original, post.call_args)
 
     def test_reviews_of_one_change_report_only_open_findings_and_repeat_sightings(self):
         issue = finding("app.py", 2)
@@ -290,7 +316,7 @@ class OutcomeTests(unittest.TestCase):
         report, _ = self.review("c" * 40, ["x = 2"], [finding("app.py", 1)])
         self.assertNotIn("outcomes", report)
         self.assertFalse((self.tmp / outcomes.NAME).exists())
-        with patch.object(outcomes, "prepare", side_effect=OSError("read-only")):
+        with patch.object(outcomes, "publication_lock", side_effect=OSError("read-only")):
             report, _ = self.review("b" * 40, ["x = 1"], [finding("app.py", 1)], "--post")
         self.assertEqual((report["state"], "outcomes" in report), ("reviewed", False))
 

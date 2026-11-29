@@ -113,14 +113,18 @@ def ledger(state, *, persist):
             db.commit()
 
 
-def prepare(state, address, head, findings, anchors, complete_paths):
-    """Preview counts without writing posted sightings or repeat links."""
+def publication_plan(address, head, findings, anchors, complete_paths):
+    """Capture the reviewed sightings without opening the ledger."""
     project, number = scope(address)
     rows = [(f["path"], f["line"], f["end_line"], digest(f),
              json.dumps(citation(f, anchors.get(f["path"], {}), f["path"] in complete_paths))) for f in findings]
-    plan = dict(project=project, number=number, head=head, rows=rows)
-    with ledger(state, persist=False) as db:
-        return apply(db, plan), plan
+    return dict(project=project, number=number, head=head, rows=rows)
+
+
+def prepare(state, address, head, findings, anchors, complete_paths):
+    """Prepare a plan and preview its counts without writing to the ledger."""
+    plan = publication_plan(address, head, findings, anchors, complete_paths)
+    return preview(state, plan), plan
 
 
 def apply(db, plan):

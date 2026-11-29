@@ -652,6 +652,8 @@ def publish(address, head, report, *, project=None, state=None):
         # Finding rows may fit differently with a running total, so fit the identity without it.
         stable, options = render_publication(lambda lines: format_comment(lines, None), report, FORGE_COMMENT_BYTES)
         options.setdefault("dedupe_body", stable)
+        if size_of(text) > FORGE_COMMENT_BYTES:
+            text = stable  # Prefer publishing the full findings when the optional counts do not fit.
     if size_of(text) > FORGE_COMMENT_BYTES:
         raise ReviewError("Review exceeded the forge comment limit")
     post_comment(project, int(number), head, text, state, **options)
@@ -1195,13 +1197,12 @@ def run_request(args):
                 resources.enter_context(outcomes.publication_lock(state, report["source"]))
                 locked = True
                 if args.outcome_evidence:
-                    report["outcomes"], report["_outcome_plan"] = outcomes.prepare(state, *args.outcome_evidence)
-                else:
-                    report["outcomes"] = outcomes.preview(state, report["_outcome_plan"])
+                    report["_outcome_plan"] = outcomes.publication_plan(*args.outcome_evidence)
+                report["outcomes"] = outcomes.preview(state, report["_outcome_plan"])
             except (OSError, ValueError, KeyError, sqlite3.Error) as err:
                 if not locked:
                     report.pop("_outcome_plan", None)
-                # A queued sighting can still be committed if SQLite recovers after the preview.
+                # A captured sighting can still be committed if SQLite recovers after the preview.
                 report.pop("outcomes", None)
                 print(f"cursor-review: finding ledger preview failed: {type(err).__name__}", file=sys.stderr)
         return finish_request(args, report, code)
