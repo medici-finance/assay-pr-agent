@@ -720,3 +720,23 @@ func TestRejectsTrailingDataInALineOrTheQuestions(t *testing.T) {
 		t.Errorf("trailing questions data: exit %d: %s", code, stderr)
 	}
 }
+
+func TestAHeavilyEscapedTextAtTheLimitIsRead(t *testing.T) {
+	dir := t.TempDir()
+	text := strings.Repeat("\x01", maxStateBytes) // each byte is six in JSON: \u0001
+	line, _ := json.Marshal(record{Text: text, Question: "real", Label: "real", Source: "s"})
+	path := filepath.Join(dir, "examples.jsonl")
+	_ = os.WriteFile(path, append(line, '\n'), 0o600)
+	qs := map[string]calibration.QuestionSpec{"real": {ID: "real", Type: "yesno", Instructions: "Q?", Options: []string{"real", "nit"}}}
+	if _, _, err := readExamples(path, qs, 10, 1<<30); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTheReaderStopsAtTheByteLimitWhateverTheFileGrewTo(t *testing.T) {
+	h := newHarness(t, 50)
+	qs, _, _ := readQuestions(h.questions)
+	if _, _, err := readExamples(h.examples, qs, 100, 200); err == nil || !strings.Contains(err.Error(), "--max-input-bytes") {
+		t.Errorf("err = %v", err)
+	}
+}

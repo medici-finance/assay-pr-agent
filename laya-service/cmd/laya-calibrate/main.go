@@ -95,7 +95,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, e env) in
 		fmt.Fprintf(stderr, "laya-calibrate: questions: %v\n", err)
 		return exitInvalid
 	}
-	examples, dataHash, err := readExamples(opts.examples, questions, opts.maxExamples)
+	examples, dataHash, err := readExamples(opts.examples, questions, opts.maxExamples, opts.maxInputBytes)
 	if err != nil {
 		fmt.Fprintf(stderr, "laya-calibrate: examples: %v\n", err)
 		return exitInvalid

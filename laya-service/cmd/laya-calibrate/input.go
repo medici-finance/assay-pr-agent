@@ -211,15 +211,18 @@ type example struct {
 // readExamples reads the JSONL examples file. Every line must parse and name a known question
 // and one of its options; the first that does not stops the run, since a fit on silently
 // dropped data would not be the fit the file describes. Blank lines are skipped.
-func readExamples(path string, questions map[string]calibration.QuestionSpec, max int) ([]*example, string, error) {
+func readExamples(path string, questions map[string]calibration.QuestionSpec, max int, maxBytes int64) ([]*example, string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, "", err
 	}
 	defer f.Close()
 	h := sha256.New()
-	sc := bufio.NewScanner(io.TeeReader(f, h))
-	sc.Buffer(make([]byte, 0, 64<<10), 4*maxStateBytes)
+	// The size was checked before reading; the limit also holds when the file grows meanwhile.
+	limited := &io.LimitedReader{R: f, N: maxBytes + 1}
+	sc := bufio.NewScanner(io.TeeReader(limited, h))
+	// A line holds a text of up to maxStateBytes, which JSON escaping can make six times longer.
+	sc.Buffer(make([]byte, 0, 64<<10), 6*maxStateBytes+64<<10)
 	var out []*example
 	n := 0
 	for sc.Scan() {
@@ -234,6 +237,10 @@ func readExamples(path string, questions map[string]calibration.QuestionSpec, ma
 		dec := json.NewDecoder(bytes.NewReader(line))
 		dec.DisallowUnknownFields()
 		var r record
+		if limited.N <= 0 {
+			// The line may be cut where the limit fell: report the limit, not the cut.
+			return nil, "", fmt.Errorf("the examples file is larger than --max-input-bytes %d", maxBytes)
+		}
 		if err := dec.Decode(&r); err != nil {
 			return nil, "", fmt.Errorf("line %d: %v", n, err)
 		}
@@ -266,6 +273,9 @@ func readExamples(path string, questions map[string]calibration.QuestionSpec, ma
 	}
 	if err := sc.Err(); err != nil {
 		return nil, "", fmt.Errorf("line %d: %v", n+1, err)
+	}
+	if limited.N <= 0 {
+		return nil, "", fmt.Errorf("the examples file is larger than --max-input-bytes %d", maxBytes)
 	}
 	if len(out) == 0 {
 		return nil, "", errors.New("no examples")
