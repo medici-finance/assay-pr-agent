@@ -5,6 +5,7 @@ from urllib.parse import quote
 
 import httpx
 
+from .shepherd_recheck import app_evidence
 from .source import valid_sha
 
 # The pipeline-wide test report is repair context only: it names no job, so it never decides
@@ -26,6 +27,7 @@ class Snapshot:
     evidence: tuple
     human: bool
     ci_identities: tuple = ()
+    app_check: tuple = ()
 
 
 THREADS = """
@@ -147,6 +149,7 @@ class Forge:
         seen = set()
         pending = False
         required_failed = other_failed = False
+        app_check = ()
         for run in runs:
             key = f'{run["app"]["id"]}/{run["name"]}'
             failed = run["status"] == "completed" and run["conclusion"] not in ("success", "skipped", "neutral")
@@ -158,6 +161,7 @@ class Forge:
             if key in seen:
                 raise Handoff("The required check has ambiguous results.")
             seen.add(key)
+            app_check = app_evidence(run, key, self.checks)
             if run["status"] != "completed":
                 pending = True
             elif failed:
@@ -179,7 +183,7 @@ class Forge:
                 raise Handoff("An additional check failed. Inspect its result on the change.")
         pending = pending or combined not in ("SUCCESS", "FAILURE", "ERROR")
         return Snapshot(head, base, pr["head"]["ref"], pr["base"]["ref"],
-                        pending or seen != self.checks, tuple(sorted(evidence)), human)
+                        pending or seen != self.checks, tuple(sorted(evidence)), human, app_check=app_check)
 
     def gitlab_snapshot(self, number, project):
         path = f"/merge_requests/{number}"

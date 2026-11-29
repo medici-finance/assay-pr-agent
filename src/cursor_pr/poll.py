@@ -17,6 +17,8 @@ import threading
 import time
 
 from .config import FINDINGS_SETTINGS, load_config
+from .shepherd_recheck import policy as recheck_policy, review_parameters
+from .source import valid_sha
 from .shepherd_queue import ShepherdQueue
 from .shepherd_settings import SettingsUnavailable, locked_settings
 from .credentials import SETUP_INPUTS, forge_credentials
@@ -393,7 +395,14 @@ def private_result(stdout, head):
         omitted = report.get("omitted_findings", 0) + len(findings) - len(bounded)
         if omitted:
             return dict(head=head, state=incomplete(state), findings=bounded, omitted_findings=omitted)
-        return dict(head=head, state=state, findings=findings)
+        result = dict(head=head, state=state, findings=findings)
+        revisions = report.get("review_revisions")
+        if (isinstance(revisions, dict) and valid_sha(revisions.get("base"))
+                and revisions.get("preimage") == revisions["base"]):
+            result["review_revisions"] = {"base": revisions["base"], "inputs": {
+                key: report.get(key) for key in ("max_input_tokens", "max_findings", "provider", "model")
+            }}
+        return result
     except (AttributeError, KeyError, IndexError, TypeError, ValueError):
         return failed
 
@@ -423,6 +432,12 @@ def shepherd_reviews(queue, projects, state, pending):
                 if not settings.permits(actor) or actor not in project.requesters:
                     continue
                 base, limit, _ = settings.limits(base, limit, 5)
+            pinned = None
+            if settings and project.provider == "github":
+                try:
+                    pinned = recheck_policy(project, settings, state)
+                except (OSError, ValueError, TypeError, KeyError):
+                    log.warning("Could not bind private review policy for an evidence-only recheck")
             if not queue.start_review(job, head, base, limit):
                 continue
         result = dict(state="failed", head=head, findings=[])
@@ -430,6 +445,15 @@ def shepherd_reviews(queue, projects, state, pending):
             result = run_review(project, number, state, private_head=head, private_budget=base)
         except Exception:
             log.exception("Shepherd review failed for %s #%d", key, number)
+        revisions = result.pop("review_revisions", None)
+        if revisions and pinned and result["state"] in ("reviewed", "empty") and result["findings"] == []:
+            try:
+                with locked_settings() as live:
+                    if (live == settings and revisions["inputs"] == review_parameters(state, live)
+                            and recheck_policy(project, live, state) == pinned):
+                        result["recheck_binding"] = {"base": revisions["base"], "revision": live.identity, "policy": pinned}
+            except (SettingsUnavailable, OSError, ValueError, TypeError, KeyError):
+                log.warning("Could not finish binding private review policy for an evidence-only recheck")
         queue.reviewed(job, head, result)
         # At most one private inference per cycle. A candidate whose fresh read failed, or whose
         # reservation was refused, did not take the slot, so a later candidate may.
@@ -528,6 +552,18 @@ def read_all(descriptor, seconds):
     return None
 
 
+def publish_recheck_policies(queue, projects, state, settings):
+    policies = {}
+    if settings is not None:
+        for key, project in projects.items():
+            if project.provider == "github":
+                try:
+                    policies[key] = recheck_policy(project, settings, state)
+                except (OSError, ValueError, TypeError, KeyError):
+                    log.warning("Could not project the review policy for an evidence-only recheck")
+    queue.publish_recheck_policies(settings.identity if settings else "static", policies)
+
+
 def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
     if ack is not None:
         ack.settle(projects)
@@ -545,11 +581,13 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
                         key: replace(p, requesters=frozenset(i for i in p.requesters if settings.permits(i)))
                         for key, p in projects.items()}
                     queue.reconcile(allowed)
+                    publish_recheck_policies(queue, projects, state, settings)
                 pending = queue.pending_reviews()
             except SettingsUnavailable as err:
                 # Revocations in the bootstrap configuration still apply; private reviews stay paused.
                 log.warning("Shepherd settings unavailable: %s", err)
                 queue.reconcile(projects)
+                queue.publish_recheck_policies("static", {})
     except (sqlite3.Error, OSError, ValueError):
         log.exception("Shepherd handoff unavailable; will retry next cycle")
         queue = None
@@ -710,12 +748,19 @@ def main():
         if mine_seconds:
             threading.Thread(target=history.mine_periodically, args=(projects, state, mine_seconds),
                              name="qualgen-miner", daemon=True).start()
-        while not watch.changed():
-            if watch.enabled and any(p.managed and not p.checkout.is_dir() for p in projects.values()):
-                watch.wait(2)
-                continue
-            cycle(projects, state, jobs, since, ack=ack, idle=idle)
-            watch.wait(args.interval)
+        try:
+            while not watch.changed():
+                if watch.enabled and any(p.managed and not p.checkout.is_dir() for p in projects.values()):
+                    watch.wait(2)
+                    continue
+                cycle(projects, state, jobs, since, ack=ack, idle=idle)
+                watch.wait(args.interval)
+        finally:
+            if jobs.shepherd is not None:
+                try:
+                    jobs.shepherd.publish_recheck_policies("static", {})
+                except (OSError, sqlite3.Error):
+                    log.warning("Could not withdraw the recheck policy projection; it will expire")
 
 
 if __name__ == "__main__":

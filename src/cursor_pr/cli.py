@@ -1028,6 +1028,8 @@ def execute_review(args, verification_resources):
               "findings": [], "cursor_usage": None, "full_input_tokens": full, "degraded": degraded,
               "drift": drifted, "passes": passes, "context": list(context_fates.values()),
               "verification": {"state": "not-needed"}, "delivered": planned_tier, "max_findings": caps[tier]}
+    if expected_head is not None and valid_sha(change.base) and valid_sha(patch_base):
+        report["review_revisions"] = {"base": change.base, "preimage": patch_base}
     if static:
         report["static_checks"] = [static[key] for key in sorted(static)]
     if backend == "cursor" and os.getenv("REVIEW_CURSOR_TEAM_ID"):
