@@ -315,6 +315,30 @@ class DispositionTests(unittest.TestCase):
         # The two citations of one sighting disagree, so neither can identify a repeat.
         self.assertEqual(self.post(NEXT), {"open": 2, "repeated": 0})
 
+    def test_a_change_never_writes_under_another_installations_key(self):
+        lower, upper = ("https://gitlab.example/gitlab/team/app/-/merge_requests/3",
+                        "https://gitlab.example/GitLab/team/app/-/merge_requests/3")
+        outcomes.commit(self.state, outcomes.publication_plan(lower, FIRST, [FINDING], SOURCE, {"app.py"}))
+        other = dict(FINDING, line=4, end_line=4, title="Second")
+        outcomes.commit(self.state, outcomes.publication_plan(upper, NEXT, [other], SOURCE, {"app.py"}))
+        with closing(sqlite3.connect(self.state / outcomes.NAME)) as db:
+            self.assertEqual(sorted(db.execute("SELECT project, head FROM findings")),
+                             [("https://gitlab.example/GitLab/team/app/-/merge_requests", NEXT),
+                              ("https://gitlab.example/gitlab/team/app/-/merge_requests", FIRST)])
+        self.assertEqual([row["title"] for row in self.run_cli(change=lower)["findings"]], ["First"])
+
+    def test_the_listing_shows_the_folded_citation_of_a_duplicated_sighting(self):
+        self.post()
+        with closing(sqlite3.connect(self.state / outcomes.NAME)) as db, db:
+            (raw,), = db.execute("SELECT cited FROM findings").fetchall()
+            db.execute("""INSERT INTO findings SELECT 'https://github.com/Acme/App/pull', number, head, path,
+                          start, "end", digest, ? FROM findings""", (json.dumps(dict(json.loads(raw), source=["other()"])),))
+        folded = outcomes.merge(json.loads(raw), dict(json.loads(raw), source=["other()"]))
+        with outcomes.ledger(self.state, persist=False) as db:
+            _, _, cited = outcomes.sightings(db, *outcomes.scope(CHANGE))
+        self.assertEqual([outcomes.loaded(raw) for raw in cited.values()], [json.loads(folded)])
+        self.assertTrue(json.loads(folded)["conflicted"])
+
     def test_one_sighting_recorded_under_two_spellings_counts_once(self):
         self.post()
         with closing(sqlite3.connect(self.state / outcomes.NAME)) as db, db:

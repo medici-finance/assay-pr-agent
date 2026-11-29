@@ -76,10 +76,15 @@ def spellings(db, project, number):
 
 
 def resolve(db, project, number):
-    """The project key a new row of this change is written under: the canonical one if the ledger
-    already uses it or holds none, else the first recorded spelling."""
+    """The project key a new row of this change is written under: the canonical one, unless the
+    ledger holds the change only under other spellings of the same canonical address.
+
+    The key #91's build wrote is read but never written to: on a host whose installation paths
+    differ only in case it can be another installation's canonical key.
+    """
     wanted, recorded = canonical(project), spellings(db, project, number)
-    return wanted if wanted in recorded else recorded[0]
+    same = [name for name in recorded if canonical(name) == wanted]
+    return wanted if wanted in same or not same else same[0]
 
 
 def matching(column, keys):
@@ -322,12 +327,10 @@ def complete(cited):
     return cited.get("complete", bool(cited.get("unique")))
 
 
-def derive(db, project, number):
-    """Replay the change's sightings in the order their heads were first reviewed.
+def sightings(db, project, number):
+    """The change's sightings under every spelling, in replay order.
 
-    Returns {(head, path, start, end, digest): (status, thread)}. Only facts are stored, so the
-    links always follow the recorded order, whenever each fact arrived. The open sightings stay
-    indexed by path, wording and quote across the replay, so each sighting is read once.
+    Returns ({head: [identity]}, {identity: rowid}, {identity: citation}).
     """
     heads, recorded, citations, keys = defaultdict(list), {}, {}, spellings(db, project, number)
     # A head is placed by its first review under any spelling of the change, ties by that row's age.
@@ -351,6 +354,17 @@ def derive(db, project, number):
             continue
         heads[head].append(identity)
         recorded[identity], citations[identity] = order, raw
+    return heads, recorded, citations
+
+
+def derive(db, project, number):
+    """Replay the change's sightings in the order their heads were first reviewed.
+
+    Returns {(head, path, start, end, digest): (status, thread)}. Only facts are stored, so the
+    links always follow the recorded order, whenever each fact arrived. The open sightings stay
+    indexed by path, wording and quote across the replay, so each sighting is read once.
+    """
+    heads, recorded, citations = sightings(db, project, number)
     states, open_by_quote, quote_of, chain_of = {}, defaultdict(dict), {}, {}
     for head, identities in heads.items():
         pairs, cited = [], []
@@ -452,11 +466,7 @@ def finding_report(db, project, number):
     """The open sighting of each thread with its disposition, for an operator to confirm."""
     derived = derive(db, project, number)
     current = confirmed(derived, dispositions(db, project, number))
-    keys = spellings(db, project, number)
-    cited = {}
-    for row in db.execute(f'SELECT head, path, start, "end", digest, cited FROM findings '
-                          f'WHERE {matching("project", keys)} AND number=? ORDER BY rowid', (*keys, number)):
-        cited.setdefault(tuple(row[:5]), loaded(row[5]))
+    cited = {identity: loaded(raw) for identity, raw in sightings(db, project, number)[2].items()}
     findings = []
     for identity in sorted(current, key=lambda identity: (identity[1:4], thread_id(*identity))):
         head, path, start, end, _ = identity
