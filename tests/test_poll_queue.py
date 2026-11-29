@@ -727,7 +727,7 @@ class RequestRowTests(unittest.TestCase):
                 report, code = cli.run_request(args)
             recorded.assert_called_once()
             self.assertEqual((report["head"], report["publication"], code), (head, "posted-or-already-present", 0))
-            self.assertEqual(post.call_args_list[0], post.call_args_list[1])
+            post.assert_called_once()
 
     def test_the_first_confirmed_summary_can_replay_unfinished_forge_writes(self):
         head = "b" * 40
