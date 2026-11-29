@@ -837,13 +837,13 @@ class RequesterAccessTests(unittest.TestCase):
              patch.object(discovery, "verified_gitlab_note", side_effect=note_read), \
              patch.object(requester_access, "allowed", return_value=True), \
              self.assertLogs("cursor_pr.discovery", level="ERROR"):
-            # cap - 2 failing notes fill each poll's requests after the role read; the later one must still come.
+            # The failing notes fill each turn's note reads; the later one must still come once they rotate.
             with patch.object(discovery, "REQUESTS_PER_CYCLE", discovery.ROLE_REQUESTS + (cap - 2) * discovery.NOTE_REQUESTS):
-                while not jobs.recorded(project.key, 3, 999) and polls < 3:
+                while not jobs.recorded(project.key, 3, 999) and polls < 10:
                     discovery.poll_project(project, jobs, since)
                     polls += 1
         self.assertTrue(jobs.recorded(project.key, 3, 999))
-        self.assertLessEqual(polls, 2)
+        self.assertLessEqual(polls, -(-cap // discovery.NOTES_PER_TURN))  # cap notes, a few per turn.
 
     def test_a_gitlab_group_is_not_started_on_the_last_read_of_a_cycle(self):
         project = self.gitlab
@@ -974,6 +974,27 @@ class RequesterAccessTests(unittest.TestCase):
         with sqlite3.connect(jobs.path) as db:
             left = db.execute("SELECT count(*) FROM requests WHERE status='queued' AND number=3").fetchone()[0]
         self.assertEqual(left, 15)
+
+    def test_one_gitlab_author_with_many_notes_gets_a_few_note_reads_per_turn(self):
+        project = self.gitlab
+        since = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        jobs = Jobs(self.state)
+        many = [self.review_note(project, 3, 41, 1000 + index) for index in range(50)]  # Each read is slow.
+        other = self.review_note(project, 4, 42, 2000)
+        read = []
+
+        def note_read(project, number, note, *, seconds):
+            read.append(note["authorId"])
+            return dict(id=note["databaseId"])
+
+        with patch.object(discovery, "open_changes", return_value=([3, 4], True)), \
+             patch.object(discovery, "comment_threads", side_effect=lambda project, numbers: (
+                 {number: {3: many, 4: [other]}[number] for number in numbers}, True)), \
+             patch.object(discovery, "verified_gitlab_note", side_effect=note_read), \
+             patch.object(requester_access, "allowed", return_value=True):
+            discovery.poll_project(project, jobs, since)
+        self.assertEqual(read.count(41), discovery.NOTES_PER_TURN)
+        self.assertTrue(jobs.recorded(project.key, 4, 2000))  # The other author is read in the first cycle.
 
     def test_a_further_queued_request_waits_when_its_read_is_unavailable(self):
         since = {self.github.key: datetime(2026, 1, 1, tzinfo=timezone.utc)}

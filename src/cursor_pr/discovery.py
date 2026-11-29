@@ -24,6 +24,9 @@ REQUESTS_PER_CYCLE = 48
 # and the role; a missing change reads its project instead and stops there. Author recovery reads the
 # change and the comment, or the change and its project when the change is missing.
 ROLE_REQUESTS, NOTE_REQUESTS, AUTHOR_REQUESTS = 3, 1, 2
+# GitLab note reads per author group turn. Each can take up to NOTE_SECONDS, so the group then goes to the
+# back and its other notes wait for its next turn, as a dispatch does.
+NOTES_PER_TURN = 4
 # Each forge call has its own time limit, so no lookup can use up the time of the next one.
 NOTE_SECONDS = 15
 # A request is a comment holding exactly one of these commands. The value is the review tier, or
@@ -370,6 +373,7 @@ def writer_reads(jobs, intake, acknowledge, queued=(), dispatch=None):
                 dispatch_queued()
             # Within the group, notes are served by when each was last read, new ones from their arrival.
             ordered = sorted(comments, key=lambda comment: order[key + (comment,)]) if gitlab else list(comments)
+            noted = 0
             for comment in ordered:
                 note_key = key + (comment,)
                 if decision is False:
@@ -380,9 +384,10 @@ def writer_reads(jobs, intake, acknowledge, queued=(), dispatch=None):
                         settled = False  # Recorded on a fresh read next cycle.
                         continue
                     if gitlab:
-                        if reads + NOTE_REQUESTS > REQUESTS_PER_CYCLE:
+                        if noted >= NOTES_PER_TURN or reads + NOTE_REQUESTS > REQUESTS_PER_CYCLE:
                             settled = False
                             continue
+                        noted += 1
                         reads += NOTE_REQUESTS
                         order[note_key] = jobs.next_read_turn()
                     if record_review(project, jobs, number, comments[comment], acknowledge, bounded=True) is None:
