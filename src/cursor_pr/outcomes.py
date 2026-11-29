@@ -10,6 +10,7 @@ import sqlite3
 import stat
 import sys
 import time
+from urllib.parse import urlsplit
 
 NAME = "outcomes.sqlite3"
 VERSION = 3
@@ -17,9 +18,44 @@ VERSION = 3
 LOCK_WAIT_SECONDS = 10
 
 
+DEFAULT_PORTS = {"https": 443, "http": 80}
+
+
+def canonical(address):
+    """One spelling for an address: lower-case scheme, host and path, no default port, no trailing slash.
+
+    GitHub owners and repositories and GitLab project paths are case-insensitive. An address that
+    cannot be read this way is returned unchanged.
+    """
+    try:
+        url = urlsplit(address)
+        port = url.port
+    except ValueError:
+        return address
+    if not url.scheme or not url.hostname or url.username or url.password or url.query or url.fragment:
+        return address
+    scheme = url.scheme.lower()
+    host = f"[{url.hostname}]" if ":" in url.hostname else url.hostname  # An IPv6 literal keeps its brackets.
+    netloc = host if port in (None, DEFAULT_PORTS.get(scheme)) else f"{host}:{port}"
+    return f"{scheme}://{netloc}{url.path.rstrip('/').lower()}"
+
+
 def scope(address):
-    project, _, number = address.rpartition("/")
+    project, _, number = canonical(address).rpartition("/")
     return project, int(number)
+
+
+def resolve(db, project, number):
+    """The project key the ledger already uses for this change, else the canonical one.
+
+    Rows written before addresses were made canonical keep the spelling they were recorded under,
+    so a change keeps one history whichever spelling names it.
+    """
+    wanted = canonical(project)
+    recorded = sorted(name for name, in db.execute(
+        "SELECT project FROM reviewed_heads WHERE number=? UNION SELECT project FROM findings WHERE number=?",
+        (number, number)) if canonical(name) == wanted)
+    return wanted if not recorded or wanted in recorded else recorded[0]
 
 
 def digest(finding):
@@ -32,7 +68,9 @@ def thread_id(head, path, start, end, key):
 
 def citation(finding, anchors, complete):
     start, end = finding["line"], finding["end_line"]
-    result = {"title": finding["title"], "source": [], "unique": False, "context": [], "anchored": False}
+    # The message tells apart findings with the same title and range when an operator confirms one.
+    result = {"title": finding["title"], "message": finding["message"],
+              "source": [], "unique": False, "context": [], "anchored": False}
     if end - start >= len(anchors) or any(n not in anchors for n in range(start, end + 1)):
         return result
     source = [anchors[n].removesuffix("\n") for n in range(start, end + 1)]
@@ -189,6 +227,7 @@ def publication_plan(address, head, findings, anchors, complete_paths, *, seen=N
 def apply(db, plan):
     """Record the plan's facts. Nothing derived from other sightings is stored."""
     project, number, head, rows = (plan[key] for key in ("project", "number", "head", "rows"))
+    project = resolve(db, project, number)
     seen = plan.get("seen")
     if not isinstance(seen, float) or not math.isfinite(seen):
         seen = time.time()
@@ -309,10 +348,99 @@ def summary(db, project, number):
     return {"open": counts["open"], "repeated": counts["repeated"]}
 
 
-def commit(state, plan):
-    """Record the plan's facts, then derive the counts. A derivation error never loses the facts."""
+def commit(state, plan, *, accepted=None):
+    """Record the plan's facts, then derive the counts. A derivation error never loses the facts.
+
+    A dict passed as `accepted` receives the change's confirmed dispositions, read in the same
+    connection after the counts. It stays empty when they cannot be read.
+    """
     with ledger(state, persist=True) as db:
         project, number = apply(db, plan)
         db.commit()
         # Read after the commit, in the same connection, without taking the write lock again.
-        return summary(db, project, number)
+        counts = summary(db, project, number)
+        if accepted is not None:
+            try:
+                accepted.update(acceptance(db, project, number))
+            except Exception as err:  # The counts are read; the dispositions are optional.
+                print(f"cursor-review: finding dispositions could not be read: {type(err).__name__}", file=sys.stderr)
+        return counts
+
+
+DISPOSITIONS = ("fixed", "dismissed", "pending")
+
+
+def dispositions(db, project, number):
+    """The latest disposition an operator recorded for each sighting: {identity: (disposition, by, at)}.
+
+    Dispositions are facts about one sighting, keyed by the sighting itself, never by a derived
+    thread id. A ledger no operator has written to has no table for them.
+    """
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='finding_dispositions'").fetchone():
+        return {}
+    latest = {}
+    for head, path, start, end, key, disposition, by, at in db.execute("""
+            SELECT head, path, start, "end", digest, disposition, recorded_by, recorded FROM finding_dispositions
+            WHERE project=? AND number=? ORDER BY rowid""", (project, number)):
+        latest[(head, path, start, end, key)] = (disposition, by, at)
+    return latest
+
+
+def confirmed(derived, recorded):
+    """The disposition that counts for each open sighting. A repeated sighting's confirmation no longer counts."""
+    return {identity: recorded.get(identity, ("pending", None, None))
+            for identity, (status, _) in derived.items() if status == "open"}
+
+
+def tally(current):
+    counts = Counter(disposition for disposition, _, _ in current.values())
+    fixed, dismissed = counts["fixed"], counts["dismissed"]
+    return {"fixed": fixed, "dismissed": dismissed, "pending": len(current) - fixed - dismissed,
+            "accept_rate": 100 * fixed / (fixed + dismissed) if fixed + dismissed else None}
+
+
+def acceptance(db, project, number):
+    """Fixed findings as a share of the confirmed ones, among the change's open sightings."""
+    return tally(confirmed(derive(db, project, number), dispositions(db, project, number)))
+
+
+def finding_report(db, project, number):
+    """The open sighting of each thread with its disposition, for an operator to confirm."""
+    derived = derive(db, project, number)
+    current = confirmed(derived, dispositions(db, project, number))
+    cited = {tuple(row[:5]): loaded(row[5]) for row in db.execute(
+        'SELECT head, path, start, "end", digest, cited FROM findings WHERE project=? AND number=?', (project, number))}
+    findings = []
+    for identity in sorted(current, key=lambda identity: (identity[1:4], thread_id(*identity))):
+        head, path, start, end, _ = identity
+        details = cited.get(identity) if isinstance(cited.get(identity), dict) else {}
+        disposition, by, at = current[identity]
+        findings.append(dict(id=thread_id(*identity), thread=derived[identity][1], head=head, path=path, line=start,
+                             end_line=end, title=details.get("title"), message=details.get("message"),
+                             disposition=disposition, recorded_by=by, recorded_at=at))
+    counts = Counter(status for status, _ in derived.values())
+    return {"outcomes": {"open": counts["open"], "repeated": counts["repeated"]},
+            "dispositions": tally(current), "findings": findings}
+
+
+def record_disposition(db, project, number, finding, head, disposition, by, at):
+    """Record an operator's disposition of an open sighting, named by its own id and head."""
+    if disposition not in DISPOSITIONS:
+        raise ValueError("Unknown disposition")
+    derived = derive(db, project, number)
+    matches = [identity for identity in derived if thread_id(*identity) == finding]
+    if not matches:
+        raise ValueError("Unknown finding for this change")
+    identity, = matches
+    if identity[0] != head:
+        raise ValueError("The finding was recorded at a different head. List the findings again.")
+    if derived[identity][0] != "open":
+        raise ValueError("A later review repeated this finding. List the findings again and confirm its latest sighting.")
+    db.execute("""CREATE TABLE IF NOT EXISTS finding_dispositions (
+        project TEXT NOT NULL, number INTEGER NOT NULL, head TEXT NOT NULL, path TEXT NOT NULL,
+        start INTEGER NOT NULL, "end" INTEGER NOT NULL, digest TEXT NOT NULL,
+        disposition TEXT NOT NULL CHECK(disposition IN ('fixed','dismissed','pending')),
+        recorded_by TEXT NOT NULL, recorded TEXT NOT NULL)""")
+    db.execute("CREATE INDEX IF NOT EXISTS finding_dispositions_change ON finding_dispositions(project, number)")
+    db.execute("INSERT INTO finding_dispositions VALUES (?,?,?,?,?,?,?,?,?,?)",
+               (project, number, *identity, disposition, by, at))
