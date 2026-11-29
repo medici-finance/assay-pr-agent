@@ -325,6 +325,11 @@ class Worker:
                     if path.exists() or path.with_suffix(".needs-human").exists() or not self.queue.reserve_probe(job, candidate):
                         continue
                 record = self.read_journal(job)
+                if remote:
+                    # Count the ledger's reserved probes, not successful reads: a probe whose forge
+                    # read failed is still spent, and the last permitted one must leave an observation.
+                    record["probes"] = record.get("probes", 0) + 1
+                    self.save(job, record)
                 if not isinstance(self.queue, RemoteQueue) and record.get("recheck_after", 0) > time.time():
                     continue
                 tip = self.forge.last_change_head(number)
@@ -334,9 +339,10 @@ class Worker:
                     record["negative_reads"] = record.get("negative_reads", 0) + 1
                     record["recheck_after"] = time.time() + 60
                     record["observed_tip"] = tip
-                    if not remote or record["negative_reads"] < 3:
+                    reads = record["probes"] if remote else record["negative_reads"]
+                    if not remote or reads < 3:
                         self.save(job, record)
-                    if record["negative_reads"] < 3:
+                    if reads < 3:
                         continue
                 if remote:
                     durable_private_file(path, json.dumps({"number": number, "comment": comment, "candidate": candidate,

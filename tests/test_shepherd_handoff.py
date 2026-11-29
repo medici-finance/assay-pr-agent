@@ -560,13 +560,27 @@ class HandoffTests(unittest.TestCase):
         runtime = self.runtime()
         self.assertTrue(self.worker.admit_push(self.job, self.head, self.next, kind="merge"))
         self.queue.commands(*self.job[:2], [(12, 17, "/shepherd stop")])
-        runtime.save(self.job, {"commits": [], "candidate": self.next, "kind": "merge", "negative_reads": 2})
+        runtime.save(self.job, {"commits": [], "candidate": self.next, "kind": "merge", "negative_reads": 2, "probes": 2})
         self.forge.last_change_head.return_value = "d"*40
         self.forge.contains_commit.return_value = present
         for seen in (1000, 1060):
             with patch("cursor_pr.shepherd_queue.time.time", return_value=seen):
                 self.assertTrue(self.worker.reserve_probe(self.job, self.next))
         return runtime, runtime.observation_path(self.job, self.next)
+
+    def test_failed_forge_read_still_leaves_an_observation_for_the_last_probe(self):
+        runtime = self.runtime()
+        self.assertTrue(self.worker.admit_push(self.job, self.head, self.next, kind="merge"))
+        self.queue.commands(*self.job[:2], [(12, 17, "/shepherd stop")])
+        runtime.save(self.job, {"commits": [], "candidate": self.next, "kind": "merge"})
+        self.forge.contains_commit.return_value = False
+        self.forge.last_change_head.side_effect = [httpx.ReadTimeout("forge"), "d"*40, "d"*40]
+        for seen in (1000, 1060, 1120):
+            with patch("cursor_pr.shepherd_queue.time.time", return_value=seen), self.assertNoLogs(level="ERROR"):
+                runtime.reconcile_inactive()
+        path = runtime.observation_path(self.job, self.next)
+        self.assertTrue(path.with_suffix(".reported").is_file() or path.exists())
+        self.assertEqual(self.queue.inactive_pushes(self.project), [])
 
     def test_final_positive_observation_replays_after_restart_and_reports_undo_without_forge_probe(self):
         runtime, path = self.final_probe(True)
