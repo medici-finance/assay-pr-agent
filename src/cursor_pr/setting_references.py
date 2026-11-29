@@ -13,7 +13,7 @@ from unidiff.errors import UnidiffParseError
 from .scanners import fence, withheld
 from .source import ReviewError, blob_entry, blob_prefix, command_prefix, hunks, valid_sha
 
-DECLARATION = re.compile(r"^\s*os\.environ\.setdefault\(\s*['\"]([A-Za-z_][A-Za-z0-9_]{0,79})['\"]")
+SETTING_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,79}")
 MODES = (b"100644", b"100755")
 MODIFIED = ("M", "modified")
 RENAMED = ("R", "renamed")
@@ -37,11 +37,20 @@ def replacements(file):
     for hunk in patch:
         before, after = [], []
         for row in hunk:
-            if match := DECLARATION.match(row.value):
+            if not (row.is_removed or row.is_added) or "setdefault" not in row.value:
+                continue
+            try:
+                statements = ast.parse(row.value.strip()).body
+            except (SyntaxError, ValueError, RecursionError):
+                continue
+            if len(statements) != 1 or not (definition := declaration(statements[0])):
+                continue
+            key, _ = definition
+            if SETTING_NAME.fullmatch(key):
                 if row.is_removed:
-                    before.append((match[1], row.source_line_no))
-                elif row.is_added:
-                    after.append((match[1], row.target_line_no))
+                    before.append((key, row.source_line_no))
+                else:
+                    after.append((key, row.target_line_no))
         if not before:
             continue
         if len(before) == len(after) == 1 and before[0][0] != after[0][0]:
@@ -183,7 +192,7 @@ def scan(root, head, files, *, base_root, base):
                 or (patch_bytes := len(file.patch.encode("utf-8", errors="surrogatepass"))) > patch_room):
             return dict(discovery, reason="patch size limit reached while looking for possible renames")
         remaining_patch -= patch_bytes
-        if "os.environ.setdefault(" not in file.patch:
+        if "setdefault" not in file.patch:
             continue
         result = replacements(file)
         if result is None:

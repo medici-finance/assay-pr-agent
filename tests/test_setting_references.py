@@ -227,6 +227,17 @@ class SettingReferenceTests(unittest.TestCase):
         self.assertIn("competing declaration changes", group["ambiguous"])
         self.assertEqual([], group["references"])
 
+    def test_legal_whitespace_does_not_hide_a_competing_declaration(self):
+        self.write("settings.py", 'import os\nos.environ.setdefault("OLD_SETTING", "off")\n')
+        self.write("worker.py", 'import os\nos . environ . setdefault ("\\x4fLD_SETTING", "worker")\n')
+        self.base = self.commit("separate app uses the same key")
+        self.write("settings.py", 'import os\nos.environ.setdefault("NEW_SETTING", "off")\n')
+        self.write("worker.py", 'import os\nos . environ . setdefault ("WORKER_SETTING", "worker")\n')
+        report = self.scan(self.commit("both apps rename the same key"))
+        self.assertEqual(2, len(report["groups"]))
+        self.assertTrue(all("ambiguous" in group for group in report["groups"]))
+        self.assertEqual([], setting_references.continuity(report))
+
     def test_unavailable_old_side_leaves_possible_competing_declarations_unknown(self):
         self.write("settings.py", 'import os\nos.environ.setdefault("OLD_SETTING", "off")\n')
         self.write("other.py", 'import os\nos.environ.setdefault("OLD_SETTING", "worker")\n')
