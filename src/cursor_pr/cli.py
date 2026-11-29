@@ -768,7 +768,7 @@ def open_queue(args):
     return closing(sqlite3.connect(args.queue.resolve().as_uri() + "?mode=rw", uri=True))
 
 
-def claim_head(args, head):
+def claim_head(args, head, provider=None):
     # The row of the request under review takes the head before any other work. A repeat of the
     # request finds the head of its interrupted start there and is refused at another. Read and
     # written in one transaction on the row the poller reads, so the two cannot disagree.
@@ -783,18 +783,25 @@ def claim_head(args, head):
                 raise ReviewError(f"Change is at {head}, not at {row[0]}, the head of its interrupted start")
             db.execute("UPDATE requests SET head=? WHERE project=? AND number=? AND comment=?",
                        (head, *request_row(args)))
+            if provider is not None and row[1] is None:
+                # A fresh execution is admitted with the head it claims. A prepared replay keeps its own.
+                args.usage_attempt = usage.start(db, request_row(args), provider)
             return row[1]
     except sqlite3.Error as err:
         raise ReviewError(f"Review queue: {err}") from err
 
 
-def prepare_publication(args, report, code):
+def prepare_publication(args, report, code, *, publication=True):
     # A restart can retry the same publication without repeating a model call or changing its text.
+    # The execution's usage settles in the same transaction, so a saved publication is never unaccounted.
     try:
         with open_queue(args) as db, db:
-            db.execute("""UPDATE requests SET prepared=? WHERE project=? AND number=? AND comment=?
-                AND status='started' AND head=? AND prepared IS NULL""",
-                       (json.dumps([report, code]), *request_row(args), report["head"]))
+            if publication:
+                db.execute("""UPDATE requests SET prepared=? WHERE project=? AND number=? AND comment=?
+                    AND status='started' AND head=? AND prepared IS NULL""",
+                           (json.dumps([report, code]), *request_row(args), report["head"]))
+            if attempt := report.get("usage_attempt"):
+                usage.record(db, request_row(args), attempt, report)
     except sqlite3.Error as err:
         raise ReviewError(f"Review queue: {err}") from err
 
@@ -941,11 +948,10 @@ def execute_review(args, verification_resources):
     if args.request:
         if not getattr(args, "own_row", False):
             raise ReviewError("The request's row was not checked against the change")
-        prepared = claim_head(args, change.head)
+        prepared = claim_head(args, change.head, provider=providers.provider())
         if prepared is not None:
             report, code = json.loads(prepared)
             return report, code
-        args.usage_attempt = usage.start(args.queue.parent, request_row(args), providers.provider())
 
     # A visual review reports no findings, so a cap that is set wrongly is not its problem.
     caps = {} if args.visual else max_findings(state_dir().resolve(), tier=args.tier, override=args.max_findings)
@@ -1307,8 +1313,8 @@ def run_request(args):
         report["comment_request"] = True
     if args.request and (attempt := getattr(args, "usage_attempt", None)):
         report["usage_attempt"] = attempt
-    # Preserve the raw provider result for replay. Usage settles before publication preparation.
-    prepared = report.copy() if args.request and args.post else None
+    if args.request and (args.post or "usage_attempt" in report):
+        prepare_publication(args, report, code, publication=args.post)
     backend = report["provider"]
     if backend != "cursor":
         report["model_invocations"] = report["cursor_invocations"]
@@ -1319,10 +1325,6 @@ def run_request(args):
     if "help" not in report:
         # The answer to /help reviews nothing, so it has no cost or coverage to account for.
         report["receipt"] = receipt.build(report)
-        if args.request and (attempt := report.get("usage_attempt")):
-            usage.finish(args.queue.parent, request_row(args), backend, attempt, report)
-    if prepared is not None:
-        prepare_publication(args, prepared, code)
     if args.post:
         try:
             publish(args.change, report["head"], report, project=getattr(args, "forge_project", None),

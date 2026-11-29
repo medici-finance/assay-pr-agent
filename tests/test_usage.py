@@ -7,7 +7,14 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from cursor_pr import cli, usage
+from cursor_pr import cli, poll, usage
+
+
+def raw(calls, provider_usage=None, **fields):
+    """A provider result as `execute` returns it and the queue saves it for replay."""
+    return dict(dict(provider="codex", state="reviewed", head="a" * 40, cursor_invocations=calls,
+                     cursor_usage=provider_usage, estimated_input_tokens=70, max_input_tokens=100,
+                     cache_hit=False, checks=[], findings=[]), **fields)
 
 
 class ReviewUsageTests(unittest.TestCase):
@@ -15,32 +22,40 @@ class ReviewUsageTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.state = Path(temp.name)
+        self.queue = self.state / usage.NAME
         self.project = "github/github.com/acme/app"
         self.attempts = {}
 
     def observe(self, day, request, provider, value=None):
-        with patch.object(usage, "datetime") as clock:
+        with patch.object(usage, "datetime") as clock, closing(sqlite3.connect(self.queue)) as db, db:
             clock.now.return_value = datetime(2026, 11, day, tzinfo=timezone.utc)
             if value is None:
-                self.attempts[request, provider] = usage.start(self.state, request, provider)
+                self.attempts[request, provider] = usage.start(db, request, provider)
             else:
-                usage.finish(self.state, request, provider, self.attempts[request, provider], value)
+                usage.record(db, request, self.attempts[request, provider], value)
 
     def report(self):
         return usage.report(self.state, date(2026, 11, 1), date(2026, 11, 5))
 
+    def started(self, number=3, comment=81):
+        poll.Jobs(self.state).enqueue(self.project, number, comment, status="started")
+        args = cli.parser().parse_args(["--change", f"acme/app#{number}", "--post", "--queue", str(self.queue),
+                                        "--request", self.project, str(number), str(comment)])
+        args.own_row = True
+        return args
+
+    def prepared(self, number=3, comment=81):
+        with closing(sqlite3.connect(self.queue)) as db:
+            return db.execute("SELECT prepared FROM requests WHERE project=? AND number=? AND comment=?",
+                              (self.project, number, comment)).fetchone()[0]
+
     def test_provider_totals_distinguish_replays_cache_and_incomplete_attempts(self):
         first = (self.project, 3, 81)
-        completed = {
-            "receipt": {"model_calls": 1, "usage": {"input": 90, "output": 3}},
-            "passes": [{"estimated_input_tokens": 77, "model_invocations": 1, "model_usage": {"input_tokens": 90}},
-                       {"estimated_input_tokens": 40, "model_invocations": 0}],
-            "findings": [{"severity": "high", "relevant_code": "private"}, {"message": "secret"}],
-        }
-        cached = {
-            "receipt": {"model_calls": 0, "usage": {}}, "cache_hit": True,
-            "estimated_input_tokens": 77, "findings": [],
-        }
+        completed = raw(1, {"input_tokens": 90, "output_tokens": 3},
+                        passes=[{"estimated_input_tokens": 77, "model_invocations": 1, "model_usage": {"input_tokens": 90}},
+                                {"estimated_input_tokens": 40, "model_invocations": 0}],
+                        findings=[{"severity": "high", "relevant_code": "private"}, {"message": "secret"}])
+        cached = raw(0, cache_hit=True, estimated_input_tokens=77)
         self.observe(1, first, "cursor")
         self.observe(2, first, "codex")
         self.observe(2, first, "codex", completed)
@@ -60,8 +75,8 @@ class ReviewUsageTests(unittest.TestCase):
         self.assertEqual(codex["provider_tokens"], {"input": 90, "output": 3})
         self.assertEqual((codex["severity"]["unknown"], codex["severity"]["high"]), (1, 1))
         self.assertEqual((cursor["incomplete_attempts"], cursor["model_calls"]), (1, 0))
-        self.assertNotIn(b"private", (self.state / usage.NAME).read_bytes())
-        self.assertNotIn(b"secret", (self.state / usage.NAME).read_bytes())
+        self.assertNotIn(b"private", self.queue.read_bytes())
+        self.assertNotIn(b"secret", self.queue.read_bytes())
 
     def test_current_dispositions_are_counted_once_and_stale_confirmations_are_excluded(self):
         self.observe(2, (self.project, 3, 81), "cursor")
@@ -82,54 +97,66 @@ class ReviewUsageTests(unittest.TestCase):
         self.assertEqual(self.report()["repositories"][0]["confirmed_dispositions"], {"fixed": 1, "dismissed": 1})
 
     def test_pre_install_publication_retry_is_not_backdated_to_the_replay_day(self):
-        args = cli.parser().parse_args(["--change", "acme/app#24", "--post", "--queue", str(self.state / "requests.sqlite3"),
-                                        "--request", self.project, "24", "81"])
-        completed = dict(provider="cursor", state="reviewed", head="a"*40, cursor_invocations=1,
-                         cursor_usage={"input_tokens": 88}, estimated_input_tokens=70, max_input_tokens=100,
-                         cache_hit=False, checks=[], findings=[])
-        with patch.object(cli, "execute", return_value=(completed, 0)), \
-             patch.object(cli, "prepare_publication"), patch.object(cli, "publish"), \
-             patch.object(cli.forge_status, "outcome"):
+        args = self.started(24, 81)
+        with patch.object(cli, "execute", return_value=(raw(1, {"input_tokens": 88}), 0)), \
+             patch.object(cli, "publish"), patch.object(cli.forge_status, "outcome"):
             cli.run_request(args)
         self.assertEqual(self.report()["repositories"], [])
 
-    def test_accounting_can_finish_after_a_transient_lock_at_admission(self):
-        request = (self.project, 3, 81)
-        with patch.object(usage, "ledger", side_effect=sqlite3.OperationalError("busy")):
-            self.observe(2, request, "cursor")
-        self.observe(3, request, "cursor", {"receipt": {"model_calls": 1, "usage": {"input": 88}},
-                                           "estimated_input_tokens": 70, "findings": []})
-        row = usage.report(self.state, date(2026, 11, 2), date(2026, 11, 3))["repositories"][0]["providers"][0]
-        self.assertEqual((row["model_calls"], row["provider_usage_missing"]), (1, 1))
-
-    def test_completed_execution_is_accounted_even_if_preparing_publication_fails(self):
-        request = (self.project, 3, 81)
-        self.observe(2, request, "codex")
-        args = cli.parser().parse_args(["--change", "acme/app#3", "--post", "--queue", str(self.state / "requests.sqlite3"),
-                                        "--request", self.project, "3", "81"])
-        args.usage_attempt = self.attempts[request, "codex"]
-        raw = dict(provider="codex", state="reviewed", head="a"*40, cursor_invocations=1,
-                   cursor_usage={"input_tokens": 81, "output_tokens": 4}, estimated_input_tokens=70,
-                   max_input_tokens=100, cache_hit=False, checks=[], findings=[])
-
-        def fail_preparation(_, prepared, status):
-            self.assertEqual((prepared["cursor_invocations"], status), (1, 0))
-            self.assertNotIn("model_invocations", prepared)
-            raise cli.ReviewError("busy")
-
-        with patch.object(cli, "execute", return_value=(raw, 0)), \
-             patch.object(cli, "prepare_publication", side_effect=fail_preparation):
-            with self.assertRaisesRegex(cli.ReviewError, "busy"):
+    def test_usage_settles_with_the_saved_publication_and_a_replay_does_not_repeat_it(self):
+        args = self.started()
+        with patch.object(usage, "datetime") as clock:
+            clock.now.return_value = datetime(2026, 11, 2, tzinfo=timezone.utc)
+            self.assertIsNone(cli.claim_head(args, "a" * 40, provider="codex"))
+        result = raw(1, {"input_tokens": 81, "output_tokens": 4})
+        stopped = cli.Stopped("stopped by its supervisor")
+        with patch.object(cli, "execute", return_value=(result, 0)), patch.object(cli, "publish", side_effect=stopped):
+            with self.assertRaises(cli.Stopped):
                 cli.run_request(args)
+        # The stop came after the prepared publication was saved, so its usage is already settled with it.
+        saved = self.prepared()
+        self.assertIsNotNone(saved)
         scope = self.report()["repositories"][0]["providers"][0]
-        self.assertEqual((scope["model_calls"], scope["provider_tokens"]["input"]), (1, 81))
+        self.assertEqual((scope["model_calls"], scope["incomplete_attempts"], scope["provider_tokens"]["input"]),
+                         (1, 0, 81))
+        # The restarted child claims the same row and finds the prepared result.
+        again = cli.parser().parse_args(["--change", "acme/app#3", "--post", "--queue", str(self.queue),
+                                         "--request", self.project, "3", "81"])
+        again.own_row = True
+        self.assertEqual(cli.claim_head(again, "a" * 40, provider="codex"), saved)
+        self.assertFalse(hasattr(again, "usage_attempt"))
+        with patch.object(cli, "execute", return_value=tuple(json.loads(saved))), \
+             patch.object(cli, "publish"), patch.object(cli.forge_status, "outcome"):
+            cli.run_request(again)
+        scope = self.report()["repositories"][0]
+        self.assertEqual((scope["reviews"], scope["providers"][0]["model_calls"]), (1, 1))
+        # Nothing is kept outside the queue: no ledger file and no spool of deferred results.
+        self.assertEqual(sorted(path.name for path in self.state.iterdir()), [usage.NAME])
+
+    def test_a_refused_queue_write_saves_neither_the_publication_nor_its_usage(self):
+        args = self.started()
+        cli.claim_head(args, "a" * 40, provider="codex")
+        with patch.object(cli, "execute", return_value=(raw(1, {"input_tokens": 81}), 0)), \
+             patch.object(usage, "record", side_effect=sqlite3.OperationalError("database is locked")), \
+             patch.object(cli, "publish") as publish:
+            with self.assertRaisesRegex(cli.ReviewError, "locked"):
+                cli.run_request(args)
+        publish.assert_not_called()
+        self.assertIsNone(self.prepared())
+        scope = usage.report(self.state, date(2000, 1, 1), date(2100, 1, 1))["repositories"][0]["providers"][0]
+        self.assertEqual(scope["incomplete_attempts"], 1)
+
+    def test_help_answer_is_not_an_execution(self):
+        args = self.started()
+        cli.claim_head(args, "a" * 40)
+        self.assertFalse(hasattr(args, "usage_attempt"))
+        self.assertFalse(self.report()["ledger_available"])
 
     def test_queue_restart_keeps_each_attempt_in_its_own_date_range(self):
         request = (self.project, 3, 81)
         self.observe(1, request, "cursor")
         self.observe(2, request, "cursor")
-        self.observe(3, request, "cursor", {"receipt": {"model_calls": 1, "usage": {"input": 88}},
-                                           "estimated_input_tokens": 70, "findings": []})
+        self.observe(3, request, "cursor", raw(1, {"input_tokens": 88}))
         first = usage.report(self.state, date(2026, 11, 1), date(2026, 11, 2))["repositories"][0]["providers"][0]
         second = usage.report(self.state, date(2026, 11, 2), date(2026, 11, 3))["repositories"][0]["providers"][0]
         self.assertEqual((first["model_calls"], first["incomplete_attempts"]), (0, 1))
@@ -137,8 +164,8 @@ class ReviewUsageTests(unittest.TestCase):
         report = self.report()["repositories"][0]
         self.assertEqual((report["reviews"], report["providers"][0]["reviews"]), (1, 1))
 
-    def test_partially_initialized_ledger_reads_as_empty(self):
-        (self.state / usage.NAME).touch()
+    def test_queue_without_usage_schema_reads_as_unavailable(self):
+        poll.Jobs(self.state)
         output = self.report()
         self.assertEqual(output["repositories"], [])
         self.assertFalse(output["ledger_available"])
@@ -148,76 +175,6 @@ class ReviewUsageTests(unittest.TestCase):
         output = self.report()
         self.assertEqual(output["repositories"], [])
         self.assertTrue(output["ledger_available"])
-
-    def test_result_refused_by_a_locked_ledger_settles_on_the_next_write(self):
-        request = (self.project, 3, 81)
-        self.observe(2, request, "codex")
-        with patch.object(usage, "ledger", side_effect=sqlite3.OperationalError("database is locked")):
-            self.observe(2, request, "codex", {"receipt": {"model_calls": 1, "usage": {"input": 88, "output": 2}},
-                                               "estimated_input_tokens": 70, "findings": [{"severity": "low"}]})
-        pending = list((self.state / usage.PENDING).iterdir())
-        self.assertEqual(len(pending), 1)
-        self.assertNotIn(b"secret", pending[0].read_bytes())
-        before = self.report()
-        self.assertEqual((before["repositories"][0]["providers"][0]["incomplete_attempts"],
-                          before["deferred_results"]), (1, 1))
-        self.observe(4, (self.project, 5, 90), "cursor")
-        codex = next(row for row in self.report()["repositories"][0]["providers"] if row["provider"] == "codex")
-        self.assertEqual((codex["model_calls"], codex["incomplete_attempts"], codex["severity"]["low"]), (1, 0, 1))
-        self.assertEqual(list((self.state / usage.PENDING).iterdir()), [])
-        self.assertEqual(self.report()["deferred_results"], 0)
-
-    def test_malformed_deferred_result_does_not_stop_later_accounting(self):
-        directory = self.state / usage.PENDING
-        directory.mkdir()
-        (directory / "bad.json").write_text('{"attempt": "x", "admitted": "2026-11-02", "provider": "codex", '
-                                            '"request": ["p", 99999999999999999999999, 1], "result": "{}"}')
-        (directory / "worse.json").write_text('{"attempt": "y"')
-        request = (self.project, 3, 81)
-        self.observe(2, request, "codex")
-        self.observe(2, request, "codex", {"receipt": {"model_calls": 0, "usage": {}}, "findings": []})
-        output = self.report()
-        row = output["repositories"][0]["providers"][0]
-        self.assertEqual((row["incomplete_attempts"], row["reviews"]), (0, 1))
-        self.assertEqual(output["deferred_results"], 0)
-        self.assertEqual(sorted(path.name for path in directory.iterdir()), ["bad.rejected", "worse.rejected"])
-
-    def test_settled_file_that_cannot_be_removed_does_not_defer_a_recorded_result(self):
-        request, later = (self.project, 3, 81), (self.project, 4, 90)
-        self.observe(2, request, "codex")
-        self.observe(3, later, "codex")
-        with patch.object(usage, "ledger", side_effect=sqlite3.OperationalError("database is locked")):
-            self.observe(2, request, "codex", {"receipt": {"model_calls": 0, "usage": {}}, "findings": []})
-        with patch.object(Path, "unlink", side_effect=PermissionError("denied")):
-            self.observe(3, later, "codex", {"receipt": {"model_calls": 0, "usage": {}}, "findings": []})
-        self.assertEqual(self.report()["deferred_results"], 1)
-        self.observe(4, (self.project, 5, 91), "cursor")
-        output = self.report()
-        self.assertEqual(output["deferred_results"], 0)
-        codex = next(row for row in output["repositories"][0]["providers"] if row["provider"] == "codex")
-        self.assertEqual(codex["incomplete_attempts"], 0)
-
-    def test_transient_read_failure_keeps_a_deferred_result_pending(self):
-        request = (self.project, 3, 81)
-        self.observe(2, request, "codex")
-        with patch.object(usage, "ledger", side_effect=sqlite3.OperationalError("database is locked")):
-            self.observe(2, request, "codex", {"receipt": {"model_calls": 0, "usage": {}}, "findings": []})
-        with patch.object(Path, "read_bytes", side_effect=OSError("busy")):
-            self.observe(3, (self.project, 5, 90), "cursor")
-        self.assertEqual(self.report()["deferred_results"], 1)
-        self.observe(3, (self.project, 5, 91), "cursor")
-        self.assertEqual(self.report()["deferred_results"], 0)
-
-    def test_undecodable_or_misshapen_deferred_results_are_set_aside(self):
-        directory = self.state / usage.PENDING
-        directory.mkdir()
-        (directory / "binary.json").write_bytes(b"\xff\xfe{")
-        (directory / "deep.json").write_text("[" * 100000)
-        (directory / "shape.json").write_text('{"attempt": "z", "admitted": "2026-11-02", "provider": "codex", '
-                                             '"request": ["%s", 3, 80], "result": "{}"}' % self.project)
-        self.observe(2, (self.project, 3, 81), "codex")
-        self.assertEqual(sorted(path.suffix for path in directory.iterdir()), [".rejected"] * 3)
-        self.assertEqual(self.report()["repositories"][0]["reviews"], 1)
 
     def test_misshapen_ledger_row_counts_as_incomplete(self):
         self.observe(2, (self.project, 3, 81), "codex")
@@ -244,10 +201,8 @@ class ReviewUsageTests(unittest.TestCase):
         return row
 
     def summarize(self, row):
-        report = {"passes": [row], "findings": [], "model_invocations": row["model_invocations"],
-                  "model_usage": row.get("model_usage"), "cursor_invocations": 0, "checks": [],
-                  "estimated_input_tokens": row["estimated_input_tokens"], "max_input_tokens": 1000, "cache_hit": False, "state": "reviewed"}
-        report["receipt"] = cli.receipt.build(report)
+        report = raw(row["model_invocations"], row.get("model_usage"), passes=[row],
+                     estimated_input_tokens=row["estimated_input_tokens"])
         return json.loads(usage.summary(report))
 
     def test_retry_after_an_unreported_call_is_accounted_per_attempt(self):
@@ -266,35 +221,28 @@ class ReviewUsageTests(unittest.TestCase):
                                                  ("called", 1, {"input_tokens": 15, "output_tokens": 2})))
         self.assertEqual((value["calls"], value["estimate"], value["missing_usage"]), (2, 100, True))
 
-    def test_interrupted_deferral_is_counted(self):
-        (self.state / usage.PENDING).mkdir()
-        (self.state / usage.PENDING / ("a" * 32 + ".tmp")).write_text("{")
-        self.assertEqual(self.report()["deferred_results"], 1)
-
     def test_retry_answered_from_cache_reserves_only_the_first_attempt(self):
         value = self.summarize(self.retried_pass(("failed", 1, {"input_tokens": 10, "output_tokens": 1}),
                                                  ("cached", 0, None)))
         self.assertEqual((value["calls"], value["estimate"], value["missing_usage"]), (1, 50, False))
 
     def test_unknown_call_count_keeps_the_pass_reservations(self):
-        value = json.loads(usage.summary({
-            "receipt": {"model_calls": None, "usage": {}}, "findings": [],
-            "passes": [{"estimated_input_tokens": 60, "model_invocations": 1}]}))
+        value = json.loads(usage.summary(raw(None, passes=[{"estimated_input_tokens": 60, "model_invocations": 1}])))
         self.assertEqual((value["calls"], value["estimate"], value["missing_usage"]), (None, 60, True))
         self.assertTrue(usage.well_formed(value))
 
     def test_unexpected_report_shape_does_not_block_publication(self):
         request = (self.project, 3, 81)
         self.observe(2, request, "codex")
-        self.observe(2, request, "codex", {"receipt": {"model_calls": 1, "usage": {}}, "findings": [None]})
+        self.observe(2, request, "codex", raw(1, findings=[None]))
         self.assertEqual(self.report()["repositories"][0]["providers"][0]["incomplete_attempts"], 1)
-
-    def test_deferred_result_with_an_unsafe_identity_is_not_written(self):
-        usage.defer(self.state, {"id": "../escape", "admitted": "2026-11-02"}, (self.project, 3, 81), "codex", "{}")
-        self.assertFalse((self.state / usage.PENDING).exists())
 
     def test_missing_ledger_is_reported_without_creating_a_file(self):
         output = self.report()
         self.assertEqual(output["repositories"], [])
         self.assertFalse(output["ledger_available"])
-        self.assertFalse((self.state / usage.NAME).exists())
+        self.assertFalse(self.queue.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
