@@ -275,20 +275,34 @@ def wait_running(name, namespace, deadline):
 
 
 def api_endpoints(deadline):
-    """The API server's backend addresses and ports from the `kubernetes` EndpointSlices."""
+    """Every API Service IP and port, and every backend address and port from its EndpointSlices.
+
+    Both the control and the runtime check all of them, so a dual-stack cluster's second Service
+    IP is proven reachable by the control before the runtime's failure to reach it counts.
+    """
+    try:
+        service = json.loads(bounded(deadline, "get", "service", "kubernetes", "-n", "default", "-o", "json"))
+    except (Inconclusive, ValueError) as err:
+        fail(f"could not read the kubernetes Service in namespace default ({err})")
+    spec = service.get("spec") or {}
+    addresses = spec.get("clusterIPs") or [spec.get("clusterIP")]
+    ports = [p["port"] for p in spec.get("ports") or [] if p.get("protocol", "TCP") == "TCP" and p.get("port")]
+    endpoints = [[address, port] for address in addresses if address and address != "None" for port in ports]
+    if not endpoints:
+        fail("the kubernetes Service in namespace default has no cluster IP and TCP port")
     try:
         found = json.loads(bounded(deadline, "get", "endpointslices", "-n", "default", "-l",
                                    "kubernetes.io/service-name=kubernetes", "-o", "json"))
     except (Inconclusive, ValueError) as err:
         fail(f"could not read the API server's EndpointSlices in namespace default ({err})")
-    endpoints = []
+    backends = []
     for item in found.get("items") or []:
         ports = [p["port"] for p in item.get("ports") or [] if p.get("protocol", "TCP") == "TCP" and p.get("port")]
         for endpoint in item.get("endpoints") or []:
-            endpoints += [[address, port] for address in endpoint.get("addresses") or [] for port in ports]
-    if not endpoints:
+            backends += [[address, port] for address in endpoint.get("addresses") or [] for port in ports]
+    if not backends:
         fail("the API server's EndpointSlices in namespace default list no TCP backend")
-    return endpoints
+    return endpoints + backends
 
 
 def check(name, namespace, deadline, *options):
@@ -446,7 +460,10 @@ def reconcile(stream, timeout=PROBE_TIMEOUT):
     for doc in workloads:
         # An autoscaler that is still live could scale a recreated target up at once, so a
         # target of one is created only with the workload batch, after the probe.
-        if (group(doc), doc["kind"]) in SCALABLE and doc["metadata"]["name"] not in scaled:
+        # An Argo Rollout is created only after the probe too: its preview or canary counts can
+        # start pods even at zero replicas.
+        if ((group(doc), doc["kind"]) in SCALABLE - {("argoproj.io", "Rollout")}
+                and doc["metadata"]["name"] not in scaled):
             create_absent(at_zero(doc), "--save-config")
     # Scaling a workload down, or pausing its KEDA scaler at zero, starts no pod, so it is applied
     # before the probe. A failed probe then still stops a worker the overlay is taking offline.

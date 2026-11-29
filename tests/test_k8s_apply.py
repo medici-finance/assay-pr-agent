@@ -40,6 +40,8 @@ class ManualInstallTests(TestCase):
                  "pr-agent-shepherd": False, **(reach or {})}
         cluster = {"objects": {}, "events": [], "checks": [], "calls": [], "reach": reach,
                    "dns": dns or {}, "phases": phases or {}, "pods": {}, "targets": [],
+                   "service": {"spec": {"clusterIP": "10.96.0.1", "clusterIPs": ["10.96.0.1", "fd00:10:96::1"],
+                                        "ports": [{"name": "https", "port": 443, "protocol": "TCP"}]}},
                    "slices": {"items": [
                        {"addressType": "IPv4", "ports": [{"name": "https", "port": 6443, "protocol": "TCP"}],
                         "endpoints": [{"addresses": ["203.0.113.10"]}, {"addresses": ["203.0.113.11"]}]},
@@ -63,6 +65,11 @@ class ManualInstallTests(TestCase):
             events, objects = cluster["events"], cluster["objects"]
             if verb == "get" and args[2] == "-f":
                 return CompletedProcess(args, 0, stdout="x/y" if key(doc) in objects else "")
+            if verb == "get" and args[2] == "service":
+                self.assertEqual(args[3:6], ["kubernetes", "-n", "default"])
+                if cluster["service"] is None:
+                    return CompletedProcess(args, 1, stdout="", stderr="services is forbidden")
+                return CompletedProcess(args, 0, stdout=json.dumps(cluster["service"]), stderr="")
             if verb == "get" and args[2] == "endpointslices":
                 self.assertEqual(args[3:7], ["-n", "default", "-l", "kubernetes.io/service-name=kubernetes"])
                 if cluster["slices"] is None:
@@ -186,8 +193,26 @@ class ManualInstallTests(TestCase):
     def test_every_api_backend_is_passed_to_every_check(self):
         cluster = self.cluster()
         self.install(cluster, self.rendered_objects())
-        expected = [["203.0.113.10", 6443], ["203.0.113.11", 6443], ["2001:db8::10", 6443]]
+        # Both Service IPs and every backend go to the control as well as the runtime.
+        expected = [["10.96.0.1", 443], ["fd00:10:96::1", 443],
+                    ["203.0.113.10", 6443], ["203.0.113.11", 6443], ["2001:db8::10", 6443]]
         self.assertEqual(cluster["targets"], [expected] * 3)
+
+    def test_unreadable_api_service_fails_closed(self):
+        cluster = self.cluster()
+        cluster["service"] = None
+        self.fail_install(cluster, self.rendered_objects(), "could not read the kubernetes Service.*forbidden")
+        self.assertEqual(cluster["checks"], [])
+
+    def test_a_new_rollout_is_not_created_before_the_probe(self):
+        rollout = {"apiVersion": "argoproj.io/v1alpha1", "kind": "Rollout",
+                   "metadata": {"name": "canary", "namespace": "pr-agent-isolated"},
+                   "spec": {"replicas": 1, "strategy": {"blueGreen": {"previewReplicaCount": 1}},
+                            "template": {"metadata": {"labels": {"app": "canary"}}, "spec": {}}}}
+        cluster = self.cluster(reach={"pr-agent-reviewer": True})
+        with self.assertRaises(RuntimeError):
+            self.install(cluster, self.rendered_objects() + [rollout], clock=count(0, 1).__next__, timeout=20)
+        self.assertNotIn(("Rollout", "canary"), cluster["objects"])
 
     def test_unreadable_or_empty_api_endpoint_slices_fail_closed(self):
         for slices, message in ((None, "could not read the API server's EndpointSlices.*forbidden"),
@@ -461,7 +486,7 @@ class ManualInstallTests(TestCase):
         self.install(cluster, self.rendered_objects(), timeout=20)
         probe_calls = [(args, kwargs) for args, kwargs in cluster["calls"]
                        if any(verb in args for verb in ("exec", "delete"))
-                       or "get" in args and ("pod" in args or "endpointslices" in args) or "create" in args and installer.PROBE in kwargs.get("input", "")]
+                       or "get" in args and ("pod" in args or "endpointslices" in args or "service" in args) or "create" in args and installer.PROBE in kwargs.get("input", "")]
         self.assertEqual(sum("create" in args for args, _ in probe_calls), 3)
         self.assertTrue(probe_calls)
         for args, kwargs in probe_calls:

@@ -201,13 +201,13 @@ does not start workloads until it has seen the policies take effect:
    A readiness probe that never runs keeps each pod out of Service
    endpoints, so a Service that selects the reviewer's labels does not send
    traffic to a probe pod (unless it publishes not-ready addresses; see below).
-4. It reads the API server's real backend addresses and ports, for both
-   IP families, from the `kubernetes` EndpointSlices in `default`. If it
-   cannot read them, or they list no TCP backend, it stops here and fails
-   closed.
+4. It reads every cluster IP and port of the `kubernetes` Service, and the
+   API server's real backend addresses and ports from its EndpointSlices,
+   for both IP families, in `default`. If it cannot read them, or they list
+   no TCP address, it stops here and fails closed.
 5. Using `kubectl exec`, it checks each runtime in rounds. In a round the
-   control pod must reach the API server at `KUBERNETES_SERVICE_HOST` and
-   at every backend address. Then the runtime's pod must resolve
+   control pod must reach the API server at `KUBERNETES_SERVICE_HOST`, at
+   every Service IP and at every backend address. Then the runtime's pod must resolve
    `kubernetes.default.svc` through the cluster DNS within 10 seconds (its
    policy allows this), and must fail to connect to the Service address, to
    any other address the name resolves to (such as a dual-stack cluster's
@@ -226,8 +226,9 @@ does not start workloads until it has seen the policies take effect:
    policy whether the probe passed or not.
 
 The operator running the helper needs permission to create and delete pods
-and NetworkPolicies in the namespace, to `exec` into pods, and to list
-`endpointslices` (group `discovery.k8s.io`) in the `default` namespace. Each kubectl
+and NetworkPolicies in the namespace, to `exec` into pods, and to read
+the `kubernetes` Service and list `endpointslices` (group
+`discovery.k8s.io`) in the `default` namespace. Each kubectl
 call during the probe is bounded by the remaining time, and the cleanup
 calls by 30 seconds each.
 
@@ -264,7 +265,8 @@ another with a 3-second connect timeout, inside a 30-second limit per
 eight API backend addresses can exceed that limit, and the probe then fails
 closed. A workload that an autoscaler or a Rollout
 `workloadRef` targets is created only after the probe, even when it is new.
-An Argo Rollout is never applied before the probe, even at zero replicas,
+An Argo Rollout is never created or applied before the probe, even at zero
+replicas,
 because its preview or canary counts can start pods on their own. The message names the runtime and quotes the last real
 observation. If the control pod could not reach the API server, check that
 no cluster-wide policy blocks it. A reachable API server usually means the CNI does not enforce
