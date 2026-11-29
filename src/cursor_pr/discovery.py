@@ -3,6 +3,7 @@ from datetime import datetime
 from itertools import batched
 import logging
 import os
+import sqlite3
 import time
 from urllib.parse import quote
 
@@ -71,7 +72,14 @@ def comment_threads(project, numbers, *, verb="comments"):
                 or not isinstance(row.get("comments"), list)):
             raise ReviewError("Mismatched change comment item")
         threads[number] = row["comments"]
-    complete = not result.get("partial") and set(threads) == set(numbers)
+    # The helper reads each change on its own and returns its thread only when that whole read
+    # succeeded: a failed or capped read is listed in partial and its thread left out. So every
+    # returned thread is complete by itself, and complete says whether all the asked-for ones came back.
+    partial = result.get("partial") or []
+    if (not isinstance(partial, list) or any(type(number) is not int or number not in numbers
+                                             or number in threads for number in partial)):
+        raise ReviewError("Mismatched partial change list")
+    complete = not partial and set(threads) == set(numbers)
     if not complete:
         log.warning("Incomplete comment read for %s; missing threads will be polled again", project.key)
     return threads, complete
@@ -83,11 +91,11 @@ def signature(notes):
                              if isinstance(note.get("createdAt"), str) and len(note["createdAt"]) <= 64), default=""))
 
 
-def is_request(project, number, note, since):
+def is_request(project, number, note, since, commands=COMMANDS):
     author, comment = note.get("authorId"), note.get("databaseId")
     if (type(author) is not int or author not in project.requesters
             or type(comment) is not int or comment < 1 or not isinstance(note.get("body"), str)
-            or note["body"].strip() not in COMMANDS or not note.get("createdAt")
+            or note["body"].strip() not in commands or not note.get("createdAt")
             or note["createdAt"] != note.get("updatedAt")):
         return False
     try:
@@ -141,31 +149,117 @@ def context_comments(project, number):
             and author["id"] in project.requesters and not author.get("bot")]
 
 
-def public_gitlab_request(project, number, note):
+def verified_gitlab_note(project, number, note):
+    """GitLab's own copy of a listed command note, or None unless it is a public, unedited note by the same human."""
     # The list adapter omits note visibility and rounds GitLab timestamps to
     # seconds. Check both on this single candidate before a public response.
     notes_url, token = gitlab_notes(project, number)
     url = f"{notes_url}/{note['databaseId']}"
     response = httpx.get(url, headers={"PRIVATE-TOKEN": token}, follow_redirects=False, timeout=15, **client_options())
     if response.status_code == 404:
-        return False
+        return None
     response.raise_for_status()
     latest = response.json()
-    return (visible_gitlab_note(latest, number) and latest.get("id") == note["databaseId"]
+    if (visible_gitlab_note(latest, number) and latest.get("id") == note["databaseId"]
             and latest.get("author", {}).get("id") == note["authorId"]
             and not latest["author"].get("bot") and latest.get("body", "").strip() == note["body"].strip()
-            and bool(latest.get("created_at")) and latest["created_at"] == latest.get("updated_at"))
+            and bool(latest.get("created_at")) and latest["created_at"] == latest.get("updated_at")):
+        return latest
+    return None
 
 
-def poll_project(project, jobs, since, ack=None, idle=None):
+def public_gitlab_request(project, number, note):
+    return verified_gitlab_note(project, number, note) is not None
+
+
+def exact_gitlab_time(project, number, note, since):
+    """The verified note's full-precision creation time, or None if it is not public or predates since."""
+    latest = verified_gitlab_note(project, number, note)
+    if latest is None:
+        return None
+    try:
+        created = datetime.fromisoformat(latest["created_at"])
+    except (TypeError, ValueError):
+        return None
+    return created.timestamp() if created.tzinfo is not None and created >= since else None
+
+
+SHEPHERD_COMMANDS = {"/shepherd", "/shepherd stop"}
+
+
+def shepherd_commands(queue, project, number, notes, since, complete):
+    # Both forges' conversation lists give whole seconds, while activation is stored to the microsecond.
+    # Screen the list at its own precision, so a command in the activation's second is not lost.
+    # On GitHub that second counts as after activation, as it has no finer time. On GitLab the
+    # single-note lookup, which has GitLab's full timestamp, is then held to the exact activation,
+    # and that full timestamp is also what the restart cutoff compares with the exact end of a run.
+    listed = since.replace(microsecond=0)
+    candidates = [note for note in notes if is_request(project, number, note, listed, SHEPHERD_COMMANDS)]
+    if not candidates:
+        return False, complete
+    last = queue.watermark(project.key, number)
+    verified = []
+    created = {}
+    for note in candidates:
+        if note["databaseId"] <= last:
+            continue
+        posted = datetime.fromisoformat(note["createdAt"]).timestamp()
+        if project.provider == "gitlab":
+            try:
+                posted = exact_gitlab_time(project, number, note, since)
+            except (OSError, ValueError, ReviewError, httpx.HTTPError):
+                log.exception("Could not verify GitLab shepherd command %s!%d/%d", project.slug, number, note["databaseId"])
+                complete = False
+                continue
+            if posted is None:
+                continue
+        verified.append((note["databaseId"], note["authorId"], note["body"].strip()))
+        created[note["databaseId"]] = posted
+    if not complete:
+        # An unread command could be a stop. Apply known stops, defer starts until a complete read.
+        verified = [row for row in verified if row[2] == "/shepherd stop"]
+    queue.commands(project.key, number, verified, created=created)
+    return bool(verified) or not complete, complete
+
+
+def refresh_shepherd_commands(queue, project, number):
+    """Read one adopted change's commands again just before its private review is dispatched, so a
+    stop posted while the cycle's public reviews ran takes effect first. True only for a complete read."""
+    notes = comment_threads(project, [number])[0].get(number)
+    if notes is None:
+        return False
+    # A returned thread was read completely (see comment_threads).
+    return shepherd_commands(queue, project, number, notes, queue.activated(project.key), True)[1]
+
+
+def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, review_numbers=(), seen=None):
     """Read new requests; return how many open changes were read and how many were left for a later cycle.
 
     idle is (poll interval, cap). A change whose complete read found nothing new waits twice as long
     before its next read, up to the cap. New comments or a request return it to the poll interval.
+
+    review_numbers are changes with a queued private review. Each one whose commands this read
+    verified is added to seen; only those may have their private review dispatched this cycle.
     """
     numbers, listing_complete = open_changes(project)
     waiting = (jobs.waiting(project.key, numbers, time.time(), idle[1], listing_complete)
                if idle is not None else set())
+    review_numbers = set(review_numbers)
+    waiting.difference_update(review_numbers)
+    handoff_failed = False
+    if shepherd is not None:
+        try:
+            shepherd_since = shepherd.activated(project.key)
+            # A change with an active adoption is read every cycle: its stop must not wait for the
+            # idle schedule while the worker can still spend.
+            waiting.difference_update(number for key, number, _ in shepherd.active() if key == project.key)
+            if listing_complete:
+                # A complete listing confirms which adopted changes are no longer open.
+                shepherd.closed(project.key, numbers)
+        except (sqlite3.Error, OSError):
+            log.exception("Shepherd activation unavailable for %s; will retry next cycle", project.key)
+            shepherd = None
+            handoff_failed = True
     due = [number for number in numbers if number not in waiting]
     read = 0
     for numbers in batched(due, 16):
@@ -177,6 +271,20 @@ def poll_project(project, jobs, since, ack=None, idle=None):
         read += len(threads)
         active = set()
         for number, notes in threads.items():
+            if shepherd is not None:
+                try:
+                    # Completeness is per change: a returned thread was read completely even when
+                    # another change in this batch failed, and a change that failed has no thread here.
+                    changed, verified = shepherd_commands(shepherd, project, number, notes, shepherd_since, True)
+                    if number in review_numbers and verified and seen is not None:
+                        seen.add((project.key, number))
+                    if changed:
+                        active.add(number)
+                except (sqlite3.Error, OSError):
+                    log.exception("Shepherd handoff unavailable for %s; will retry next cycle", project.key)
+                    active.add(number)
+                    shepherd = None
+                    handoff_failed = True
             for note in notes:
                 if not is_request(project, number, note, since):
                     continue
@@ -206,4 +314,8 @@ def poll_project(project, jobs, since, ack=None, idle=None):
             jobs.observed(project.key, [(number, *signature(notes), number in active)
                                         for number, notes in threads.items() if complete or number in active],
                           time.time(), *idle)
+    if handoff_failed:
+        # Public requests from this read have been recorded. A discovered stop may still
+        # be uncommitted, so the caller must defer this project's private inference until the next read.
+        raise ReviewError("Incomplete shepherd command handoff")
     return read, len(waiting)
