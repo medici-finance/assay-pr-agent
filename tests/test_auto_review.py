@@ -88,19 +88,24 @@ class AutomaticReviewTests(unittest.TestCase):
             args = SimpleNamespace(forge_project=project, own_row=True, queue=state / "requests.sqlite3",
                                    request=(project.key, str(number), str(comment)))
             cli.claim_head(args, head)
+            cli.reserve_automatic_attempt(args, head)
             return "reviewed"
 
         with patch("cursor_pr.poll.poll_project"), patch("cursor_pr.poll.run_review", side_effect=child) as review:
             cycle({project.key: project}, self.state, self.jobs, self.since, setup_changed=setup_changed)
             return review.mock_calls
 
-    def cli_dispatch(self, first, last, project, *, publication=None):
+    def cli_dispatch(self, first, last, project, *, inference=None, publication=None, publish_error=None):
         stdout, stderr = io.StringIO(), io.StringIO()
+        snapshots = [first, last]
+        if inference is not None:
+            snapshots.append(inference)
+        snapshots.append(publication or last)
 
         def supervised(args, *, cwd, env):
             with patch.dict(os.environ, env, clear=True), patch("sys.argv", ["cursor-review", *args[4:]]), \
-                 patch("cursor_pr.source.run_forge", side_effect=[first, last, publication or last]), \
-                 patch("cursor_pr.cli.publish") as summary, \
+                 patch("cursor_pr.source.run_forge", side_effect=snapshots), \
+                 patch("cursor_pr.cli.publish", side_effect=publish_error) as summary, \
                  patch("cursor_pr.cli.forge_status.outcome", return_value="skipped") as status, \
                  patch("cursor_pr.cli.inline.outcome", return_value={}) as inline, \
                  redirect_stdout(stdout), redirect_stderr(stderr):
@@ -169,11 +174,21 @@ class AutomaticReviewTests(unittest.TestCase):
     def test_started_dispatch_with_a_reservation_is_not_replayed(self):
         self.discover()
         job = self.jobs.next()
-        cli.claim_head(SimpleNamespace(forge_project=self.project, own_row=True,
-                                       queue=self.state / "requests.sqlite3", request=job), HEAD)
+        args = SimpleNamespace(forge_project=self.project, own_row=True,
+                               queue=self.state / "requests.sqlite3", request=job)
+        cli.claim_head(args, HEAD)
+        cli.reserve_automatic_attempt(args, HEAD)
         self.jobs = Jobs(self.state)
         self.discover()
         self.assertIsNone(self.jobs.next())
+
+    def test_interrupted_scan_without_a_reserved_attempt_can_be_retried(self):
+        self.discover()
+        job = self.jobs.next()
+        cli.claim_head(SimpleNamespace(own_row=True, queue=self.jobs.path, request=job), HEAD)
+        self.jobs = Jobs(self.state)
+        self.discover()
+        self.assertEqual(self.jobs.next(), job)
 
     def test_cli_pins_and_reserves_only_after_same_head_eligibility(self):
         project = replace(self.project, auto_review=replace(self.project.auto_review, mode="once-when-ready"))
@@ -324,10 +339,13 @@ class AutomaticReviewTests(unittest.TestCase):
     def test_each_uncached_pass_rechecks_automatic_policy_before_billing(self):
         context = self.detail()
         project = replace(self.project, monthly_input_tokens=5000)
+        self.discover(project=project)
+        job = self.jobs.next()
         args = SimpleNamespace(automatic_review_snapshot=(context, NEXT), explain_dropped=False,
                                model=None, cache_dir=self.state / "cache", change="acme/api#3",
                                expected_change_url=context["url"], forge_project=project, expected_head=HEAD,
-                               forge_state=self.state)
+                               forge_state=self.state, own_row=True, queue=self.jobs.path, request=job)
+        cli.claim_head(args, HEAD)
         first, second = {"estimated_input_tokens": 100}, {"estimated_input_tokens": 200}
         with patch.object(cli, "automatic_snapshot", side_effect=[(context, NEXT), (context, HEAD)]) as refresh, \
              patch.object(cli.monthly_budget, "reserve_project") as reserve, \
@@ -341,6 +359,7 @@ class AutomaticReviewTests(unittest.TestCase):
             self.assertEqual(refresh.call_count, 2)
             reserve.assert_called_once_with(self.state, project, 100)
             provider.assert_called_once()
+            self.assertTrue(self.jobs.automatic_spent(project.key, 3))
 
     def test_discovery_rotates_and_manual_jobs_have_priority(self):
         with patch("cursor_pr.discovery.automatic_head", return_value=HEAD) as eligible:
@@ -488,7 +507,7 @@ class AutomaticReviewTests(unittest.TestCase):
             provider.assert_not_called()
         self.assertFalse(active)
 
-    def test_same_head_retarget_before_publish_suppresses_all_forge_writes_and_keeps_attempt(self):
+    def test_retarget_before_a_no_model_summary_keeps_the_head_eligible_for_retry(self):
         base, _, last = self.history()
         self.discover(last)
         detail = self.detail(headSha=last, baseSha=base, changedFiles=0)
@@ -496,8 +515,58 @@ class AutomaticReviewTests(unittest.TestCase):
                                       publication=detail | {"baseRef": "outside-policy"})
         self.assertEqual(json.loads(output)["publication"], "failed")
         self.assertEqual(self.publication_calls, (0, 0, 0))
-        self.assertTrue(self.jobs.automatic_spent(self.project.key, 3))
+        self.assertFalse(self.jobs.automatic_spent(self.project.key, 3))
         self.discover(last)
+        self.assertIsNotNone(self.jobs.next())
+
+    def test_draft_during_scans_leaves_once_when_ready_available_for_the_same_head(self):
+        project = replace(self.project, auto_review=replace(self.project.auto_review, mode="once-when-ready"))
+        base, _, _ = self.history()
+        (self.state / "code.py").write_text("changed = 1\n")
+        self.git("add", "code.py")
+        self.git("commit", "-qm", "add code")
+        head = self.git("rev-parse", "HEAD")
+        detail = self.detail(project, headSha=head, baseSha=base)
+        self.discover(head, project=project)
+        with patch.object(engine, "invoke", return_value={"findings": [], "cursor_usage": None}) as provider:
+            output, _ = self.cli_dispatch(detail, detail, project, inference=detail | {"draft": True})
+            self.assertEqual(json.loads(output)["publication"], "failed")
+            self.assertEqual(self.publication_calls, (0, 0, 0))
+            self.assertFalse(self.jobs.automatic_spent(project.key, 3))
+            provider.assert_not_called()
+            self.discover(head, project=project)
+            output, failure = self.cli_dispatch(detail, detail, project, inference=detail)
+            self.assertEqual(json.loads(output)["publication"], "posted-or-already-present", failure)
+            self.assertTrue(self.jobs.automatic_spent(project.key, 3))
+            provider.assert_called_once()
+
+    def test_paid_attempt_survives_a_later_eligibility_refusal(self):
+        base, _, _ = self.history()
+        (self.state / "code.py").write_text("changed = 1\n")
+        self.git("add", "code.py")
+        self.git("commit", "-qm", "add code")
+        head = self.git("rev-parse", "HEAD")
+        detail = self.detail(headSha=head, baseSha=base)
+        self.discover(head)
+        with patch.object(engine, "invoke", return_value={"findings": [], "cursor_usage": None}) as provider:
+            output, _ = self.cli_dispatch(detail, detail, self.project, inference=detail,
+                                          publication=detail | {"draft": True})
+        self.assertEqual(json.loads(output)["publication"], "failed")
+        self.assertEqual(self.publication_calls, (0, 0, 0))
+        self.assertTrue(self.jobs.automatic_spent(self.project.key, 3))
+        provider.assert_called_once()
+        self.discover(head)
+        self.assertIsNone(self.jobs.next())
+
+    def test_uncertain_summary_write_preserves_a_no_model_attempt(self):
+        base, _, head = self.history()
+        self.discover(head)
+        detail = self.detail(headSha=head, baseSha=base)
+        output, _ = self.cli_dispatch(detail, detail, self.project, publish_error=OSError("write outcome unknown"))
+        self.assertEqual(json.loads(output)["publication"], "failed")
+        self.assertEqual(self.publication_calls, (1, 0, 0))
+        self.assertTrue(self.jobs.automatic_spent(self.project.key, 3))
+        self.discover(head)
         self.assertIsNone(self.jobs.next())
 
     def test_project_default_selects_tier_and_automatic_request_posts_expected_head(self):

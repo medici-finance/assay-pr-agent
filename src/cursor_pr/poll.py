@@ -88,7 +88,8 @@ class Jobs:
             db.execute("""CREATE TABLE IF NOT EXISTS automatic_review_attempts (
                 project TEXT NOT NULL, number INTEGER NOT NULL, head TEXT NOT NULL,
                 PRIMARY KEY(project, number, head))""")
-            # An automatic dispatch may already have spent tokens. Never replay it after a restart.
+            # End an interrupted automatic dispatch. Discovery may queue it again only if it
+            # never recorded a potential model call or summary write in the attempt history.
             db.execute("""UPDATE requests SET status='failed', prepared=NULL
                 WHERE comment=0 AND status='started'""")
             db.execute("""CREATE TABLE IF NOT EXISTS activations (

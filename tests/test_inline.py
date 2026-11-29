@@ -162,6 +162,7 @@ class InlineTests(unittest.TestCase):
     def test_automatic_gate_runs_for_each_inline_write_and_keeps_the_posted_summary(self):
         verdicts = [None, None, None, source.ReviewError("Automatic review eligibility changed")]
         with patch.object(cli, "confirm_automatic_snapshot", side_effect=verdicts) as guard, \
+             patch.object(cli, "reserve_automatic_attempt"), \
              self.assertLogs(LOG, level="WARNING"):
             report, code, _ = self.exercise("github", "--post", "--inline-comments", automatic=True)
         self.assertEqual(guard.call_count, 4)  # Provider, summary, first inline comment, refused second inline comment.

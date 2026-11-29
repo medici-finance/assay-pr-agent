@@ -273,10 +273,16 @@ def run_pass(row, prompt, anchors, args, source, *, cap, timeout, originals=None
     if monthly or automatic is not None:
         def reserve_input():
             if automatic is not None:
+                if getattr(args, "automatic_review_denied", False):
+                    raise ReviewError("Automatic review eligibility changed")
+                args.automatic_review_denied = True
                 confirm_automatic_snapshot(args, automatic)
+                args.automatic_review_denied = False
             if monthly:
                 state = getattr(args, "forge_state", None) or state_dir().resolve()
                 monthly_budget.reserve_project(state, project, row["estimated_input_tokens"])
+            if automatic is not None:
+                reserve_automatic_attempt(args, args.expected_head)
 
         options["reserve_input"] = reserve_input
     try:
@@ -711,19 +717,39 @@ def claim_head(args, head):
             if row[0] and row[0] != head:
                 raise ReviewError(f"Change is at {head}, not at {row[0]}, the head of its interrupted start")
             project, number, comment = request_row(args)
-            if comment == 0:
-                once = args.forge_project.auto_review.mode == "once-when-ready"
-                if (args.forge_project.auto_review.mode == "manual" or row[0] != head
-                        or not db.execute("""INSERT OR IGNORE INTO automatic_review_attempts
-                            SELECT ?1, ?2, ?3 WHERE NOT ?4 OR NOT EXISTS (
-                                SELECT 1 FROM automatic_review_attempts WHERE project=?1 AND number=?2)""",
-                            (project, number, head, once)).rowcount):
-                    raise ReviewError("Automatic review was disabled or already attempted")
+            if comment == 0 and row[0] != head:
+                raise ReviewError("Automatic review has no queued source head")
             db.execute("UPDATE requests SET head=? WHERE project=? AND number=? AND comment=?",
                        (head, project, number, comment))
             return row[1]
     except sqlite3.Error as err:
         raise ReviewError(f"Review queue: {err}") from err
+
+
+def reserve_automatic_attempt(args, head):
+    """Commit the automatic review's exact head just before its first model call or summary."""
+    project, number, comment = request_row(args)
+    attempt = project, number, head
+    if getattr(args, "automatic_attempt_reserved", None) == attempt:
+        return
+    mode = args.forge_project.auto_review.mode
+    if comment != 0 or not getattr(args, "own_row", False) or mode == "manual":
+        raise ReviewError("Automatic review was disabled or did not own its queued request")
+    try:
+        with open_queue(args) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            inserted = db.execute("""INSERT OR IGNORE INTO automatic_review_attempts
+                SELECT ?1, ?2, ?3 WHERE EXISTS (
+                    SELECT 1 FROM requests WHERE project=?1 AND number=?2 AND comment=0
+                    AND head=?3 AND status='started')
+                AND (NOT ?4 OR NOT EXISTS (
+                    SELECT 1 FROM automatic_review_attempts WHERE project=?1 AND number=?2))""",
+                (*attempt, mode == "once-when-ready"))
+            if not inserted.rowcount:
+                raise ReviewError("Automatic review is no longer running or was already attempted")
+    except sqlite3.Error as err:
+        raise ReviewError(f"Review queue: {err}") from err
+    args.automatic_attempt_reserved = attempt
 
 
 def prepare_publication(args, report, code):
@@ -1246,7 +1272,10 @@ def run_request(args):
     if args.post:
         try:
             if before_post is not None:
+                if getattr(args, "automatic_review_denied", False):
+                    raise ReviewError("Automatic review eligibility changed before inference")
                 before_post()
+                reserve_automatic_attempt(args, report["head"])
             publish(args.change, report["head"], report, project=getattr(args, "forge_project", None),
                     state=getattr(args, "forge_state", None))
         except (ReviewError, OSError, ValueError, subprocess.TimeoutExpired) as err:
