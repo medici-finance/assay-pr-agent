@@ -18,7 +18,8 @@ import json, pathlib, sys
 here = pathlib.Path(__file__).parent
 prompt = sys.stdin.read()
 kind = ("verification" if prompt.startswith("You are checking the findings")
-        else "proposed" if "Proposed repository review guidance from the head" in prompt else "review")
+        else "proposed" if "Proposed repository review guidance from the head" in prompt
+        else "deep" if "Look for what only this wider view shows" in prompt else "review")
 with open(here / "prompts", "a") as log:
     log.write(json.dumps([kind, prompt]) + "\\n")
 answer = (here / (kind + ".answer")).read_text()
@@ -176,6 +177,35 @@ class ProposedGuidanceTests(unittest.TestCase):
         self.assertIn("Decisive findings the proposed rules did not reproduce, so they may weaken review: 1.", rows)
         self.assertIn("Findings only with the proposed rules: 1.", rows)
         self.assertIn("Two model runs vary, so these differences are indicative, not proof.", rows)
+
+    def test_only_reported_decisive_findings_count_as_suppressed(self):
+        self.propose()
+        self.answers(review=answer(finding(42, "Kept"), finding(40, "Below the cap", severity="low")),
+                     proposed=answer(), deep=answer(), verification=verified(finding(42, "Kept"),
+                                                                       finding(40, "Below the cap", severity="low")))
+        _, report = self.check("--proposed-guidance-pass", "--tier", "max", "--max-findings", "1")
+        self.assertEqual(report["omitted_findings"], 1)
+        self.assertEqual([item["title"] for item in report["findings"]], ["Kept"])
+        self.assertEqual([item["title"] for item in report["proposed_guidance"]["only_with_current"]], ["Kept"])
+
+    def test_an_error_in_the_advisory_pass_does_not_end_the_review(self):
+        self.propose()
+        _, plain = self.check(cache="plain")
+        with patch.object(cli, "unmatched", side_effect=TypeError("bad finding")):
+            code, report = self.check("--proposed-guidance-pass")
+        self.assertEqual((code, report["state"], report["findings"]), (0, plain["state"], plain["findings"]))
+        self.assertEqual((report["proposed_guidance"]["state"], report["proposed_guidance"]["reason"]),
+                         ("failed", "TypeError"))
+
+    def test_the_first_rule_file_of_a_directory_is_compared_with_no_rules(self):
+        self.write("src/.assay-review.md", "HEAD SRC: a new rule.")
+        self.commit("Add the first source rules")
+        _, report = self.check("--proposed-guidance-pass", "--path", "src/app.py")
+        result = report["proposed_guidance"]
+        self.assertEqual((result["state"], result["changed_rules"]), ("completed", ["src/.assay-review.md"]))
+        self.assertEqual(result["applied"], [".assay-review.md", "src/.assay-review.md"])
+        proposed = [prompt for kind, prompt in self.prompts() if kind == "proposed"]
+        self.assertIn("HEAD SRC", proposed[0])
 
     def test_the_comment_has_a_separate_collapsed_advisory_section(self):
         self.propose()

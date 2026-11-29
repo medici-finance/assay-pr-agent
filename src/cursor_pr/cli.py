@@ -601,8 +601,18 @@ def run_proposed(result, prompt, locations, args, source, *, cap, timeout, left,
                                               f"tokens) is below its estimated {size}")
         return
     row = {"name": "proposed-guidance", "estimated_input_tokens": size, "state": "planned"}
-    answer, error = run_pass(row, prompt, locations, args, source, cap=cap, timeout=timeout)
     result["pass"] = row
+    try:
+        run_and_compare(result, row, prompt, locations, args, source, cap=cap, timeout=timeout, first=first,
+                decisive=decisive)
+    except (ReviewError, OSError, ValueError, KeyError, TypeError, AttributeError,
+            subprocess.TimeoutExpired) as err:
+        # An advisory failure is reported in its own field and never ends the review.
+        result.update(state="failed", reason=type(err).__name__)
+
+
+def run_and_compare(result, row, prompt, locations, args, source, *, cap, timeout, first, decisive):
+    answer, error = run_pass(row, prompt, locations, args, source, cap=cap, timeout=timeout)
     if row["state"] == "monthly-budget-skipped":
         result.update(state="skipped", reason=row["budget_reason"])
         return
@@ -1422,12 +1432,6 @@ def execute_review(args, verification_resources):
             findings = [dict(finding, verification_status="unverified") for finding in findings]
     if completed and not all_findings_dropped:
         report["severity_counts"] = severity.counts(findings)
-    if proposed_prompt is not None:
-        # Advisory only: after every decisive pass, with its own reservation, and writing only its own field.
-        name, _, locations, _ = unguided
-        run_proposed(report["proposed_guidance"], proposed_prompt, locations, args, change.identity,
-                     cap=cap, timeout=TIMEOUTS["max" if name == "deep" else first_tier],
-                     left=budget - report["estimated_input_tokens"], first=first_findings, decisive=findings)
     findings.sort(key=severity.rank)
     cap = caps[tier]
     if len(findings) > cap:
@@ -1441,6 +1445,13 @@ def execute_review(args, verification_resources):
                                                      deep_order.get(engine.finding_key(issue), len(deep_order))))
         selected_keys = {engine.finding_key(issue) for issue in ranked[:cap]}
         findings = [issue for issue in findings if engine.finding_key(issue) in selected_keys]
+    if proposed_prompt is not None:
+        # Advisory only: after every decisive pass, with its own reservation, and writing only its own field.
+        # It is compared with the findings the review reports, after verification and the tier's cap.
+        name, _, locations, _ = unguided
+        run_proposed(report["proposed_guidance"], proposed_prompt, locations, args, change.identity,
+                     cap=caps[first_tier], timeout=TIMEOUTS["max" if name == "deep" else first_tier],
+                     left=budget - report["estimated_input_tokens"], first=first_findings, decisive=findings)
     report.update(findings=findings, dropped=dropped_findings, cursor_usage=total_usage(passes),
                   cache_hit=bool(passes) and all(row["state"] == "cached" for row in passes),
                   cursor_invocations=sum(row["model_invocations"] for row in passes))
