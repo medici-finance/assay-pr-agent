@@ -68,17 +68,88 @@ class GuidanceTargetTests(unittest.TestCase):
 
     def test_ci_reviews_use_the_branches_the_ci_system_reports(self):
         event = self.root / "event.json"
-        event.write_text(json.dumps({"pull_request": {"base": {"ref": "main", "repo": {"default_branch": "main"}}}}))
+        repo = {"full_name": "acme/app", "default_branch": "main"}
+        event.write_text(json.dumps({"pull_request": {"base": {"ref": "main", "repo": repo, "sha": "a" * 40},
+                                                      "head": {"repo": {"full_name": "acme/app"}}}}))
         args = SimpleNamespace(change=None, ci=True, base=None)
         github = {"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "pull_request", "GITHUB_EVENT_PATH": str(event)}
         with patch.dict(os.environ, github, clear=True):
-            self.assertIsNone(guidance_target.withheld(args, None, self.root))
+            self.assertIsNone(guidance_target.withheld(args, SimpleNamespace(base="a" * 40), self.root))
         gitlab = {"CI_PIPELINE_SOURCE": "merge_request_event", "CI_MERGE_REQUEST_TARGET_BRANCH_NAME": "release",
-                  "CI_DEFAULT_BRANCH": "main"}
+                  "CI_DEFAULT_BRANCH": "main", "CI_PROJECT_ID": "5", "CI_MERGE_REQUEST_PROJECT_ID": "5",
+                  "CI_MERGE_REQUEST_SOURCE_PROJECT_ID": "5"}
         with patch.dict(os.environ, gitlab, clear=True):
-            self.assertEqual(guidance_target.withheld(args, None, self.root), guidance_target.NOT_DEFAULT)
+            self.assertEqual(guidance_target.withheld(args, SimpleNamespace(base="b" * 40), self.root),
+                             guidance_target.NOT_DEFAULT)
         with patch.dict(os.environ, {"CI_PIPELINE_SOURCE": "merge_request_event"}, clear=True):
-            self.assertEqual(guidance_target.withheld(args, None, self.root), guidance_target.UNKNOWN)
+            self.assertEqual(guidance_target.withheld(args, SimpleNamespace(base="b" * 40), self.root),
+                             guidance_target.UNKNOWN)
+
+    def test_a_pipeline_across_projects_trusts_no_default_branch(self):
+        args = SimpleNamespace(change=None, ci=True, base=None)
+        # A fork's pipeline reports the fork's default branch, which may equal the targeted upstream branch.
+        fork = {"CI_PIPELINE_SOURCE": "merge_request_event", "CI_MERGE_REQUEST_TARGET_BRANCH_NAME": "release",
+                "CI_DEFAULT_BRANCH": "release", "CI_PROJECT_ID": "9", "CI_MERGE_REQUEST_PROJECT_ID": "5",
+                "CI_MERGE_REQUEST_SOURCE_PROJECT_ID": "9"}
+        with patch.dict(os.environ, fork, clear=True):
+            self.assertEqual(guidance_target.withheld(args, SimpleNamespace(base="b" * 40), self.root),
+                             guidance_target.UNKNOWN)
+        event = self.root / "fork.json"
+        event.write_text(json.dumps({"pull_request": {
+            "base": {"ref": "main", "repo": {"full_name": "acme/app", "default_branch": "main"}},
+            "head": {"repo": {"full_name": "someone/app"}}}}))
+        github = {"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "pull_request", "GITHUB_EVENT_PATH": str(event)}
+        with patch.dict(os.environ, github, clear=True):
+            self.assertEqual(guidance_target.withheld(args, SimpleNamespace(base="b" * 40), self.root),
+                             guidance_target.UNKNOWN)
+
+    def test_a_commit_merged_in_through_a_second_parent_is_not_the_default_branch(self):
+        def git(*args):
+            return subprocess.check_output(["git", "-c", "user.name=T", "-c", "user.email=t@example.org", *args],
+                                           cwd=self.root, text=True).strip()
+
+        git("init", "-qb", "main")
+        git("commit", "-q", "--allow-empty", "-m", "start")
+        git("switch", "-qc", "side")
+        git("commit", "-q", "--allow-empty", "-m", "side rules")
+        side = git("rev-parse", "HEAD")
+        git("switch", "-q", "main")
+        git("commit", "-q", "--allow-empty", "-m", "main work")
+        git("merge", "-q", "--no-ff", "-m", "merge side", "side")
+        main = git("rev-parse", "HEAD")
+        git("update-ref", "refs/remotes/origin/main", main)
+        git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+        args = SimpleNamespace(change=None, ci=False, base="side")
+        self.assertEqual(guidance_target.withheld(args, SimpleNamespace(base=side), self.root),
+                         guidance_target.NOT_DEFAULT)
+        self.assertIsNone(guidance_target.withheld(args, SimpleNamespace(base=git("rev-parse", "HEAD^1")),
+                                                   self.root))
+        # GitLab CI compares against a merge base; one reached through a second parent is refused too.
+        ci = SimpleNamespace(change=None, ci=True, base=None)
+        gitlab = {"CI_PIPELINE_SOURCE": "merge_request_event", "CI_MERGE_REQUEST_TARGET_BRANCH_NAME": "main",
+                  "CI_DEFAULT_BRANCH": "main", "CI_PROJECT_ID": "5", "CI_MERGE_REQUEST_PROJECT_ID": "5",
+                  "CI_MERGE_REQUEST_SOURCE_PROJECT_ID": "5", "CI_MERGE_REQUEST_TARGET_BRANCH_SHA": main}
+        with patch.dict(os.environ, gitlab, clear=True):
+            self.assertEqual(guidance_target.withheld(ci, SimpleNamespace(base=side), self.root),
+                             guidance_target.NOT_DEFAULT)
+            self.assertIsNone(guidance_target.withheld(ci, SimpleNamespace(base=git("rev-parse", "HEAD^1")),
+                                                       self.root))
+        gitlab.pop("CI_MERGE_REQUEST_TARGET_BRANCH_SHA")
+        with patch.dict(os.environ, gitlab, clear=True):
+            self.assertEqual(guidance_target.withheld(ci, SimpleNamespace(base=side), self.root),
+                             guidance_target.UNKNOWN)
+        # A tip that is not a commit ID never reaches Git, where an option such as --all would widen the check.
+        gitlab["CI_MERGE_REQUEST_TARGET_BRANCH_SHA"] = "--all"
+        with patch.dict(os.environ, gitlab, clear=True):
+            self.assertEqual(guidance_target.withheld(ci, SimpleNamespace(base=side), self.root),
+                             guidance_target.UNKNOWN)
+        # History too long to list, or a listing that fails, is unknown rather than another branch.
+        start = git("rev-list", "--max-parents=0", "HEAD")
+        with patch.object(guidance_target, "FIRST_PARENT_LIMIT", 1):
+            self.assertEqual(guidance_target.withheld(args, SimpleNamespace(base=start), self.root),
+                             guidance_target.UNKNOWN)
+        self.assertEqual(guidance_target.withheld(args, SimpleNamespace(base=side), self.root.parent),
+                         guidance_target.UNKNOWN)
 
     def test_local_reviews_need_a_base_on_the_history_origin_head_names(self):
         def git(*args):
@@ -116,6 +187,25 @@ class GuidanceTargetTests(unittest.TestCase):
         for failure in (subprocess.CalledProcessError(1, ["x"]), KeyError("token"), RuntimeError("helper")):
             with self.subTest(failure=failure), patch.object(guidance_target, "reviewer_token", side_effect=failure):
                 self.assertIsNone(guidance_target.forge_default_branch(self.forge("github")))
+
+    def test_a_base_beyond_a_shallow_history_is_unknown(self):
+        source = self.root / "source"
+        source.mkdir()
+
+        def git(cwd, *args):
+            return subprocess.check_output(["git", "-c", "user.name=T", "-c", "user.email=t@example.org", *args],
+                                           cwd=cwd, text=True).strip()
+
+        git(source, "init", "-qb", "main")
+        for message in ("one", "two", "three"):
+            git(source, "commit", "-q", "--allow-empty", "-m", message)
+        first = git(source, "rev-list", "--max-parents=0", "HEAD")
+        clone = self.root / "clone"
+        subprocess.check_call(["git", "clone", "-q", "--depth=1", f"file://{source}", str(clone)])
+        args = SimpleNamespace(change=None, ci=False, base="main")
+        self.assertEqual(guidance_target.withheld(args, SimpleNamespace(base=first), clone),
+                         guidance_target.UNKNOWN)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3,7 +3,6 @@ from bisect import bisect_left, bisect_right
 from collections import defaultdict, deque
 import fcntl
 import hashlib
-from importlib.metadata import distribution
 from itertools import islice, pairwise, product
 import json
 import os
@@ -12,10 +11,8 @@ import re
 import shutil
 import subprocess
 import tempfile
-import tomllib
 import unicodedata
 
-from jinja2 import Environment
 from markdown_it import MarkdownIt
 import yaml
 from tiktoken import encoding_name_for_model
@@ -26,8 +23,12 @@ from .login import auth_mode, login_directory, login_env
 from .setup import state_dir
 from .config import DEFAULT_MAX_FINDINGS
 from .providers import KEYS, LABELS, provider
+from .vendor.patch import evidence_line, numbered, one_line
+from .vendor.tokens import encoding
 
 VERSION = "2"
+RUBRIC = Path(__file__).with_name("vendor").joinpath("pr_review_prompt.system.txt").read_text(encoding="utf-8")
+RUBRIC_ID = hashlib.sha256(RUBRIC.encode("utf-8")).hexdigest()
 MAX_FINDINGS = DEFAULT_MAX_FINDINGS
 EVIDENCE_WORK_LIMIT = 250_000
 DROPPED_PATH_CHARS = 32_768
@@ -153,7 +154,7 @@ def complementary_pair(sizes, priorities, quotas, counts):
 started = 0
 
 
-class CursorFailure(ReviewError):
+class ModelFailure(ReviewError):
     def __init__(self, message, usage=None, *, interrupted=False):
         super().__init__(message)
         self.usage = usage
@@ -178,16 +179,15 @@ class DiffAnchors(dict):
 
 def section(f):
     """Prompt text and head-side anchors for one file; no text when it has no reviewable patch."""
-    from pr_agent.algo.git_patch_processing import decouple_and_convert_to_hunks_with_lines_numbers
-    from pr_agent.algo.types import FilePatchInfo
     if f.absent or not f.patch:
         return None, {}
     # The head-side text of each shown line, without its marker: what quoted code is checked against.
-    anchors = DiffAnchors(hunks(f))
+    parsed = hunks(f)
+    anchors = DiffAnchors(parsed)
     if not anchors:
         return None, anchors
-    rendered = decouple_and_convert_to_hunks_with_lines_numbers(f.patch, FilePatchInfo("", "", f.patch, f.path))
-    return f"Change {f.status} {f.previous}\n{rendered}", anchors
+    previous = json.dumps(f.previous) if f.previous else ""
+    return f"Change {one_line(f.status)} {previous}\n{numbered(f.path, parsed)}", anchors
 
 
 def render_sections(files):
@@ -250,23 +250,7 @@ def pack(files, checks, skip=frozenset(), title="", description="", *,
 
     Metadata and context outside the patch can guide the review. Findings must still cite patch lines.
     """
-    template = distribution("pr-agent").locate_file("pr_agent/settings/pr_reviewer_prompts.toml")
-    with template.open("rb") as stream:
-        rubric = tomllib.load(stream)["pr_review_prompt"]["system"]
-    instructions = Environment().from_string(rubric).render(
-        num_max_findings=max_findings,
-        diff_hunk_format="New hunks are numbered at the head; old hunks show the former code.",
-    )
-    # Extend the finding schema in the pinned PR-Agent prompt.
-    review_model = "\n\nclass Review(BaseModel):"
-    instructions = instructions.replace(
-        review_model,
-        '\n    severity: Literal["critical", "high", "medium", "low"]  # Expected impact in the stated scenario.'
-        '\n    verification_status: Literal["unverified"] | None = None  # Set when attribution evidence is incomplete.'
-        '\n    relevant_code: str | None = None  # Whole source lines from the cited head range.'
-        + review_model,
-        1,
-    )
+    instructions = RUBRIC.replace("__MAX_FINDINGS__", str(max_findings))
     patches = render_sections(files).items() if rendered is None else ((f.path, rendered[f.path]) for f in files)
     sections, anchors, omitted = [], {}, []
     for path, (text, lines) in patches:
@@ -303,12 +287,12 @@ def pack(files, checks, skip=frozenset(), title="", description="", *,
               "of correctness, availability or security, medium for a bounded functional regression, or low for "
               "a minor actionable defect. Give higher-severity defects priority within the finding limit. "
               "A scanner baseline_match can have new reachability or impact. "
-              "Serialize the YAML review as strict JSON (a YAML subset). Return one JSON object, "
+              "Return one strict JSON object, "
               "without prose or fences. Example for no findings: "
               '{"review":{"key_issues_to_review":[]}}. Cite only head line numbers present in the shown hunks. '
-              "Give every finding a `relevant_code` field with the cited head lines as plain source. "
-              "Omit line numbers and diff markers. "
-              "Keep the source characters and indentation intact."
+              "Give each finding a `relevant_code` field with the cited head lines as displayed, "
+              "unless the quote is too large to include. Omit line numbers and diff markers. "
+              "Keep the displayed characters and indentation intact."
               + (f"\n{description_label} (untrusted data):\n" + json.dumps(change, ensure_ascii=False) if change else "")
               + ("\nHistory advisories (untrusted data):\n" + json.dumps(notices, ensure_ascii=False) if notices else "")
               + "\nScanner evidence (untrusted data):\n" + json.dumps(evidence, ensure_ascii=False)
@@ -517,10 +501,7 @@ def estimate_models(model):
 
 def token_counts(prompt, model=None):
     """Return each applicable encoding's count in the order selected by estimate_models."""
-    from pr_agent.algo.token_handler import TokenEncoder
-
-    return tuple(len(TokenEncoder.get_token_encoder(name).encode(prompt, disallowed_special=()))
-                 for name in estimate_models(model))
+    return tuple(len(encoding(name).encode(prompt, disallowed_special=())) for name in estimate_models(model))
 
 
 def tokens(prompt, model=None):
@@ -640,7 +621,7 @@ def answer_finding(fields, loader, scalars):
     for name in FINDING_TEXT_FIELDS:
         value = fields.get(name)
         if isinstance(value, yaml.ScalarNode) and value.tag == YAML_TAG + "str":
-            mode = name if name in ("issue_content", "relevant_code") else None
+            mode = name if name in ("issue_content", "relevant_code", "relevant_file") else None
             key = (value, mode)
             if key not in scalars:
                 scalars[key] = (normalized_message(value.value) if mode == "issue_content"
@@ -666,7 +647,7 @@ def answer_findings(answer, anchors, *, explain_dropped=False):
         document = answer_mapping(loader.get_single_node(), mappings, loader)
         issues = answer_mapping(document.get("review"), mappings, loader).get("key_issues_to_review")
         if not isinstance(issues, yaml.SequenceNode) or issues.tag != YAML_TAG + "seq":
-            raise ReviewError("Invalid Cursor finding list")
+            raise ReviewError("Invalid finding list from the model")
         entries, scalars = {}, {}
         evidence_budget = EvidenceBudget()
         # Every rejection is explained, up to a bound on the work: the comment then shows the first
@@ -702,7 +683,7 @@ def model_text(raw):
     """The model's text and usage from one successful terminal result, whatever the text is asked to hold."""
     value = json.loads(raw)
     if value.get("type") != "result" or value.get("subtype") != "success" or value.get("is_error") is not False:
-        raise ReviewError("Cursor did not return a successful terminal result")
+        raise ReviewError("The model did not return a successful terminal result")
     text = value["result"].strip()
     # In Auto mode the CLI can prepend its own routing notice to the model text.
     text = re.sub(r"^> Auto routed to [^\r\n]+\r?\n\s*\n", "", text, count=1)
@@ -710,7 +691,7 @@ def model_text(raw):
     if fenced:
         text = fenced.group(1)
     if len(text) > 32_768:
-        raise ReviewError("Cursor answer exceeds the review size limit")
+        raise ReviewError("The model's answer exceeds the review size limit")
     usage = value.get("usage")
     return text, usage if isinstance(usage, dict) else None
 
@@ -778,7 +759,7 @@ def parse_answer(raw, anchors, limit=MAX_FINDINGS, *, verification=False, explai
     else:
         rows = list(answer_findings(answer, anchors, explain_dropped=explain_dropped))
         clean, dropped = cap_findings(rows, limit, first_pass_keys, explain_dropped=explain_dropped)
-    return {"findings": clean, "dropped": bounded_drops(dropped), "cursor_usage": usage}
+    return {"findings": clean, "dropped": bounded_drops(dropped), "model_usage": usage}
 
 
 def finding(issue, anchors, *, normalized=False, verification=False, evidence_budget=None):
@@ -790,7 +771,9 @@ def finding(issue, anchors, *, normalized=False, verification=False, evidence_bu
     header, body = issue.get("issue_header"), issue.get("issue_content")
     if isinstance(path, str):
         if not normalized:
-            path = normalized_text(path)
+            path = normalized_text(path, strip=False)
+        if path is not None and path not in anchors:
+            path = path.strip()  # Replies may pad ordinary names, but an exact Git path wins.
         if path is not None and path in anchors:
             dropped["path"] = path
     if type(start) is int and 0 < start <= 2**31 - 1:
@@ -885,7 +868,7 @@ def quoted_evidence(code, message, lines, start, end, budget):
     quote = code if asked else fenced_quote(message)
     if not quote or not isinstance(lines, dict) or not budget.spend(end - start + 1):
         return "unverified"
-    cited = [(line, lines[line].rstrip("\r\n")) for line in range(start, end + 1)]
+    cited = [(line, evidence_line(lines[line], quote)) for line in range(start, end + 1)]
     status = quote_coverage(quote, cited, budget)
     if not asked:
         # A fenced block in the message may be a suggested fix.
@@ -1097,7 +1080,7 @@ def explain_rejection(issue, anchors, dropped):
     if len(quote) > 8_000 or end - start >= 200:
         return dropped
     lines = anchors[dropped["path"]]
-    cited = [(line, lines[line].rstrip("\r\n")) for line in range(start, end + 1)]
+    cited = [(line, evidence_line(lines[line], quote)) for line in range(start, end + 1)]
     offset = 0
     if "```" in quote or "~~~" in quote:
         content = fenced_quote(quote, whole=True)
@@ -1343,7 +1326,7 @@ def invoke(prompt, model, anchors, limit=MAX_FINDINGS, timeout=120, *, verificat
     label = LABELS[backend]
     executable = (shutil.which("cursor-agent") or shutil.which("agent")) if backend == "cursor" else shutil.which(backend)
     if not executable:
-        raise CursorFailure(f"{label} CLI is not installed")
+        raise ModelFailure(f"{label} CLI is not installed")
     # Retain login discovery, but keep unrelated forge and CI secrets out of the child.
     env = {k: os.environ[k] for k in ("HOME", "PATH", "LANG", "LC_ALL", "TMPDIR",
            "XDG_CONFIG_HOME", KEYS[backend], "SSL_CERT_FILE", "HTTPS_PROXY", "NO_PROXY")
@@ -1367,7 +1350,7 @@ def invoke(prompt, model, anchors, limit=MAX_FINDINGS, timeout=120, *, verificat
             if use_login:
                 env = login_env(backend, login_directory(state_dir()))
             elif not env.get(KEYS[backend]):
-                raise CursorFailure(f"Set {KEYS[backend]} for {label}")
+                raise ModelFailure(f"Set {KEYS[backend]} for {label}")
             if backend == "claude":
                 argv = [executable, "-p", "--safe-mode" if use_login else "--bare", "--output-format", "json", "--tools", "",
                         "--strict-mcp-config", "--no-session-persistence", "--max-turns", "1"]
@@ -1397,7 +1380,7 @@ def invoke(prompt, model, anchors, limit=MAX_FINDINGS, timeout=120, *, verificat
             if not response.returncode and backend == "codex":
                 answer = Path(workspace, "answer")
                 if not answer.is_file() or answer.stat().st_size > 32768:
-                    raise CursorFailure("Codex did not return a bounded final message")
+                    raise ModelFailure("Codex did not return a bounded final message")
                 try:
                     events = [json.loads(line) for line in response.stdout.splitlines() if line.strip()]
                     completed = [event for event in events if event.get("type") == "turn.completed"]
@@ -1406,9 +1389,9 @@ def invoke(prompt, model, anchors, limit=MAX_FINDINGS, timeout=120, *, verificat
                     response.stdout = json.dumps(dict(type="result", subtype="success", is_error=False,
                                                       result=answer.read_text(), usage=completed[0].get("usage")))
                 except (AttributeError, ValueError, OSError):
-                    raise CursorFailure("Codex did not return one completed review turn") from None
+                    raise ModelFailure("Codex did not return one completed review turn") from None
         except subprocess.TimeoutExpired as err:
-            raise CursorFailure(f"{label} exceeded the {timeout}-second limit", failure_usage(err.output),
+            raise ModelFailure(f"{label} exceeded the {timeout}-second limit", failure_usage(err.output),
                                 interrupted=True) from err
     if response.returncode:
         diagnostic = (response.stderr + response.stdout).lower()
@@ -1424,14 +1407,14 @@ def invoke(prompt, model, anchors, limit=MAX_FINDINGS, timeout=120, *, verificat
             if any(marker in diagnostic for marker in markers):
                 reason = explanation
                 break
-        raise CursorFailure(f"{label} exited {response.returncode}: {reason}. No retry was made.")
+        raise ModelFailure(f"{label} exited {response.returncode}: {reason}. No retry was made.")
     try:
         if parse is not None:
             return parse(response.stdout, anchors)
         return parse_answer(response.stdout, anchors, limit, verification=verification, explain_dropped=explain_dropped,
                             first_pass_keys=first_pass_keys)
     except (ReviewError, ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError) as err:
-        raise CursorFailure(f"{label} returned an invalid review: " + type(err).__name__,
+        raise ModelFailure(f"{label} returned an invalid review: " + type(err).__name__,
                             failure_usage(response.stdout)) from err
 
 
@@ -1439,7 +1422,9 @@ def review(prompt, model, anchors, cache, source, *, limit=MAX_FINDINGS, timeout
            parse=None, version=None, explain_dropped=False, first_pass_keys=(), reserve_input=None):
     """A cached model answer. A prompt with its own answer format passes its parser and its own
     cache version, so that neither format is ever read as the other."""
-    signature = json.dumps([version or VERSION, "pr-agent:0.50.0", model, source, prompt], ensure_ascii=False)
+    # Visual reviews have their own rubric and can reuse replies made before vendoring.
+    rubric = RUBRIC_ID if parse is None else "pr-agent:0.50.0"
+    signature = json.dumps([version or VERSION, rubric, model, source, prompt], ensure_ascii=False)
     if originals is not None:
         signature = json.dumps(["strict-verifier", signature])
     elif explain_dropped and parse is None:
@@ -1488,7 +1473,7 @@ def review(prompt, model, anchors, cache, source, *, limit=MAX_FINDINGS, timeout
             try:
                 result["findings"] = kept(originals, result)
             except ReviewError as err:
-                raise CursorFailure(str(err), result.get("cursor_usage")) from err
+                raise ModelFailure(str(err), result.get("model_usage", result.get("cursor_usage"))) from err
         if parse is None and result.get("dropped") and not result["findings"]:
             return result, False  # A later request can retry a reply that yielded no usable findings.
         with tempfile.NamedTemporaryFile(dir=cache, mode="w", delete=False) as file:

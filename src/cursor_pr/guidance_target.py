@@ -12,7 +12,7 @@ from urllib.parse import quote
 import httpx
 
 from .gitlab_tls import client_options
-from .source import child_env, reviewer_token
+from .source import child_env, reviewer_token, valid_sha
 
 NOT_DEFAULT = "not-default-branch"
 UNKNOWN = "default-branch-unknown"
@@ -45,15 +45,25 @@ def forge_default_branch(project):
 
 
 def ci_branches():
-    """The target and default branch names the CI system reports, each None when absent."""
+    """The target and default branch names the CI system reports, each None when absent.
+
+    The CI default branch is that of the project running the pipeline. In a pipeline across projects,
+    such as one from a fork, it need not be the target project's, so no default is trusted there.
+    """
     if os.getenv("GITHUB_ACTIONS") == "true" and os.getenv("GITHUB_EVENT_NAME") == "pull_request":
         try:
-            base = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["pull_request"]["base"]
-            return base.get("ref"), base["repo"].get("default_branch")
+            pr = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["pull_request"]
+            base, head = pr["base"], pr["head"]
+            same = isinstance(base["repo"]["full_name"], str) and base["repo"]["full_name"] == (
+                (head.get("repo") or {}).get("full_name"))
+            return base.get("ref"), base["repo"].get("default_branch") if same else None
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return None, None
     if os.getenv("CI_PIPELINE_SOURCE") == "merge_request_event":
-        return os.getenv("CI_MERGE_REQUEST_TARGET_BRANCH_NAME"), os.getenv("CI_DEFAULT_BRANCH")
+        projects = {os.getenv(name) for name in ("CI_PROJECT_ID", "CI_MERGE_REQUEST_PROJECT_ID",
+                                                 "CI_MERGE_REQUEST_SOURCE_PROJECT_ID")}
+        same = len(projects) == 1 and None not in projects and "" not in projects
+        return os.getenv("CI_MERGE_REQUEST_TARGET_BRANCH_NAME"), os.getenv("CI_DEFAULT_BRANCH") if same else None
     return None, None
 
 
@@ -75,23 +85,71 @@ def withheld(args, change, root):
         target, default = change.base_ref, forge_default_branch(getattr(args, "forge_project", None))
     elif getattr(args, "ci", False):
         target, default = ci_branches()
+        tip = ci_target_tip()
+        if target and default and target == default and change.base != tip:
+            # GitLab compares against the merge base, which a merge's second parent can supply: it
+            # must be on the target tip's first-parent history like a local base.
+            if not tip:
+                return UNKNOWN
+            listed = on_history(root, change.base, tip)
+            if listed is not True:
+                return UNKNOWN if listed is None else NOT_DEFAULT
     else:
-        # Locally the rules come from the base commit itself, so it must be on the history origin/HEAD
-        # names: that commit or one before it, as after a fetch that moved origin ahead of local main.
+        # Locally the rules come from the base commit itself, so it must be on the first-parent history
+        # origin/HEAD names: that commit or one before it, as after a fetch that moved origin ahead.
         default = local_default_commit(root)
         if not default or not change.base:
             return UNKNOWN
-        return None if on_history(root, change.base, default) else NOT_DEFAULT
+        listed = on_history(root, change.base, default)
+        return None if listed else UNKNOWN if listed is None else NOT_DEFAULT
     if not default or not target:
         return UNKNOWN
     return None if target == default else NOT_DEFAULT
 
 
+FIRST_PARENT_LIMIT = 20_000
+
+
 def on_history(root, commit, tip):
-    """Whether commit is tip or one of its ancestors. Any failure answers no."""
+    """Whether commit is tip or on its first-parent history; None when that cannot be told.
+
+    A commit reached only through a merge's second parent was on another branch, not the default
+    branch, even when the merge brought it in. A failed listing, or a commit older than the
+    FIRST_PARENT_LIMIT commits listed, is unknown.
+    """
+    if not (valid_sha(commit) and valid_sha(tip)):
+        return None  # Only commit IDs reach Git here, never an option or a ref name.
     try:
-        return subprocess.run(["git", "--no-replace-objects", "-C", str(root), "merge-base", "--is-ancestor",
-                               commit, tip], env=child_env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                              stderr=subprocess.DEVNULL, timeout=READ_SECONDS).returncode == 0
+        listed = subprocess.run(["git", "--no-replace-objects", "-C", str(root), "rev-list", "--first-parent",
+                                 f"--max-count={FIRST_PARENT_LIMIT + 1}", tip], env=child_env(),
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=READ_SECONDS)
     except (OSError, subprocess.SubprocessError):
-        return False
+        return None
+    if listed.returncode != 0:
+        return None
+    commits = listed.stdout.decode("ascii", "replace").split()
+    if commit in commits[:FIRST_PARENT_LIMIT]:
+        return True
+    if len(commits) > FIRST_PARENT_LIMIT or shallow(root):
+        return None  # The listing stopped before the whole history, so the commit may lie beyond it.
+    return False
+
+
+def shallow(root):
+    """Whether the checkout's history is cut off. Any failure counts as cut off."""
+    try:
+        result = subprocess.run(["git", "-C", str(root), "rev-parse", "--is-shallow-repository"], env=child_env(),
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=READ_SECONDS)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return result.returncode != 0 or result.stdout.strip() != b"false"
+
+
+def ci_target_tip():
+    """The target branch's tip commit the CI system reports, or None."""
+    if os.getenv("GITHUB_ACTIONS") == "true" and os.getenv("GITHUB_EVENT_NAME") == "pull_request":
+        try:
+            return json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["pull_request"]["base"]["sha"]
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+    return os.getenv("CI_MERGE_REQUEST_TARGET_BRANCH_SHA") or None
