@@ -201,9 +201,24 @@ class SummaryScannerTests(unittest.TestCase):
                            state="could-not-check", reason="database unavailable")
         advisories = [{"line": None, "rule": f"OSV-FIXTURE-{index}", "message": "fixturelib 1.0.0"}
                       for index in range(30)]
-        comment = scanners.summary([unavailable, scanners.completed("osv-scanner", LOCK, "local", advisories)])
+        # The advisories come first, so an ordering by input would drop the unavailable scan.
+        comment = scanners.summary([scanners.completed("osv-scanner", LOCK, "local", advisories), unavailable])
         self.assertIn("other/uv.lock — could not check: database unavailable", comment[2])
         self.assertEqual(comment[-1], "1 additional entries omitted.")
+
+    def test_a_long_path_leaves_the_advisory_whole_and_cuts_its_description_visibly(self):
+        path = "deep/" * 39 + "uv.lock"
+        advisory = [{"line": None, "rule": "OSV-FIXTURE-9", "message": "fixturelib 1.0.0",
+                     "advisory_summary": "word " * 50 + "end"}]
+        row = scanners.summary([scanners.completed("osv-scanner", path, "local", advisory)])[2]
+        self.assertIn("OSV-FIXTURE-9 fixturelib 1.0.0 — word", row)
+        self.assertTrue(row.endswith("… `"), row)
+        self.assertLessEqual(len(row), len("- `  `") + scanners.ROW_LIMIT)
+        # A row with no room left keeps the advisory and drops the description.
+        crowded_path = "d/" * 194 + "uv.lock"  # The row without a description is 448 characters.
+        crowded = scanners.summary([scanners.completed("osv-scanner", crowded_path, "local", advisory)])[2]
+        self.assertIn("OSV-FIXTURE-9 fixturelib 1.0.0", crowded)
+        self.assertNotIn("word", crowded)
 
     def files_sorted(self):
         return sorted(self.files, key=lambda item:item.path)

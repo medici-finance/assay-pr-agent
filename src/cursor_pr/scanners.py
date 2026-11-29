@@ -17,6 +17,8 @@ from .source import ReviewError, git
 
 TOOLS = ("hadolint", "zizmor", "osv-scanner")
 ADVISORY_SUMMARY_LIMIT = 300
+# Characters of one static-check row in the posted comment.
+ROW_LIMIT = 450
 LOCKFILES = set("""conan.lock package_config.json pubspec.lock cabal.project.freeze mix.lock go.mod gradle.lockfile buildscript-gradle.lockfile
 package-lock.json pnpm-lock.yaml yarn.lock bun.lock packages.lock.json packages.config pom.xml composer.lock Pipfile.lock
 poetry.lock requirements.txt pdm.lock pylock.toml uv.lock Gemfile.lock gems.locked Cargo.lock
@@ -238,6 +240,19 @@ def fence(value, limit=None):
     return f"{marks} {text} {marks}"
 
 
+def with_description(finding, text):
+    """An advisory row with its description in the room the row cap leaves, cut visibly if it must be.
+
+    The advisory ID, package and version come first and are never shortened for the description.
+    """
+    room = ROW_LIMIT - len(finding) - len(" — ")
+    if not text or room < 2:
+        return finding
+    if len(text) > room:
+        text = text[:room - 1].rstrip() + "…"
+    return f"{finding} — {text}"
+
+
 def summary(checks):
     lines = ["Static checks"]
     unavailable, advisories, findings = [], [], []
@@ -249,8 +264,7 @@ def summary(checks):
             location = check["path"] + (f":{row['line']}" if row["line"] else "")
             finding = f"{label} {location} — {row['rule']} {row['message']}"
             if check["tool"] == "osv-scanner":
-                text = row.get("advisory_summary")
-                advisories.append(f"{finding} — {text}" if text else finding)
+                advisories.append(with_description(finding, row.get("advisory_summary")))
             else:
                 findings.append(finding)
     for tool in TOOLS:
@@ -262,7 +276,7 @@ def summary(checks):
             lines.append(f"- {tool}: {ci} CI, {len(group)-ci} local, {count} findings, {incomplete} incomplete.")
     entries = unavailable + advisories + findings
     for finding in entries[:30]:
-        lines.append(f"- {fence(finding, 450)}")
+        lines.append(f"- {fence(finding, ROW_LIMIT)}")
     if len(entries) > 30:
         lines.append(f"{len(entries)-30} additional entries omitted.")
     return lines
