@@ -397,19 +397,21 @@ def private_result(stdout, head):
 
 
 def shepherd_reviews(queue, projects, state, pending):
+    fresh = {}  # One read per change this cycle, whatever its outcome, however many heads it has queued.
     for key, number, comment, head, _ in pending:
         job = key, number, comment
         project = projects[key]
         base = setup.max_input_tokens(state)
         limit = int(os.environ.get("SHEPHERD_MAX_INPUT_TOKENS", 5 * base))
-        try:
-            # The cycle's command read is from before its public reviews, which can take long.
-            # A stop posted meanwhile must be applied before this review is charged and started.
-            fresh = refresh_shepherd_commands(queue, project, number)
-        except Exception:
-            log.exception("Shepherd command read failed for %s #%d; its review waits", key, number)
-            fresh = False
-        if not fresh:
+        if (key, number) not in fresh:
+            try:
+                # The cycle's command read is from before its public reviews, which can take long.
+                # A stop posted meanwhile must be applied before this review is charged and started.
+                fresh[key, number] = refresh_shepherd_commands(queue, project, number)
+            except Exception:
+                log.exception("Shepherd command read failed for %s #%d; its review waits", key, number)
+                fresh[key, number] = False
+        if not fresh[key, number]:
             continue
         if not queue.start_review(job, head, base, limit):
             continue

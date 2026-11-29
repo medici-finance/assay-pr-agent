@@ -505,3 +505,16 @@ class ShepherdIntakeTests(unittest.TestCase):
         run.assert_called_once()
         self.assertEqual(run.call_args.kwargs["private_head"], "c" * 40)
         self.assertIsNone(self.queue.review_result(self.job, self.head))
+
+    def test_a_change_is_read_once_before_dispatch_however_many_heads_it_has_queued(self):
+        self.jobs.shepherd = self.queue
+        start = self.note(91, "/shepherd")
+        self.poll([start])
+        self.queue.request_review(self.job, self.head)
+        self.queue.request_review(self.job, "c" * 40)
+        with patch("cursor_pr.discovery.open_changes", return_value=([7], True)), \
+             patch("cursor_pr.discovery.comment_threads", side_effect=[({7: [start]}, True), RuntimeError("slow")]) as read, \
+             patch("cursor_pr.poll.run_review") as run, self.assertLogs("cursor_pr.poll", level="ERROR"):
+            cycle({self.project.key: self.project}, self.path, self.jobs, {self.project.key: self.now-timedelta(days=1)})
+        self.assertEqual(read.call_count, 2)
+        run.assert_not_called()
