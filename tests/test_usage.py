@@ -181,6 +181,17 @@ class ReviewUsageTests(unittest.TestCase):
         self.assertEqual(output["deferred_results"], 0)
         self.assertEqual(sorted(path.name for path in directory.iterdir()), ["bad.rejected", "worse.rejected"])
 
+    def test_transient_read_failure_keeps_a_deferred_result_pending(self):
+        request = (self.project, 3, 81)
+        self.observe(2, request, "codex")
+        with patch.object(usage, "ledger", side_effect=sqlite3.OperationalError("database is locked")):
+            self.observe(2, request, "codex", {"receipt": {"model_calls": 0, "usage": {}}, "findings": []})
+        with patch.object(Path, "read_text", side_effect=OSError("busy")):
+            self.observe(3, (self.project, 5, 90), "cursor")
+        self.assertEqual(self.report()["deferred_results"], 1)
+        self.observe(3, (self.project, 5, 91), "cursor")
+        self.assertEqual(self.report()["deferred_results"], 0)
+
     def test_unexpected_report_shape_does_not_block_publication(self):
         request = (self.project, 3, 81)
         self.observe(2, request, "codex")

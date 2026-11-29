@@ -76,15 +76,20 @@ def settle(state, db):
         if path.is_symlink():
             continue
         try:
-            row = json.loads(path.read_text())
+            text = path.read_text()
+        except OSError:
+            log.warning("A deferred review usage result could not be read and stays pending")
+            continue
+        try:
+            row = json.loads(text)
             project, number, request = row["request"]
             record(db, str(row["attempt"]), (str(project), int(number), int(request)), str(row["provider"]),
                    str(row["admitted"]), str(row["result"]))
-        except (OSError, ValueError, KeyError, TypeError, OverflowError,
+        except (ValueError, KeyError, TypeError, OverflowError,
                 sqlite3.InterfaceError, sqlite3.ProgrammingError):
             # These are raised before the statement runs, so the caller's transaction is intact.
             # Set the file aside so it is neither retried nor counted as waiting.
-            log.warning("A deferred review usage result could not be read and was set aside")
+            log.warning("A malformed deferred review usage result was set aside")
             try:
                 path.replace(path.with_suffix(".rejected"))
             except OSError:
