@@ -29,11 +29,16 @@ def shown_lines(anchors, *, exact=True):
             for n, value in sorted(anchors.items()) if (text := normalize(value))]
 
 
-def occurrences(shown, quoted, anchors):
+def source_lines(shown, anchors):
+    return [anchors[n].rstrip("\r\n") for n in range(shown[0][0], shown[-1][0] + 1)]
+
+
+def occurrences(shown, quoted, anchors, source=None):
     for start in range(len(shown) - len(quoted) + 1):
         window = shown[start:start + len(quoted)]
         if [text for _, text in window] == quoted and contiguous(anchors, window[0][0], window[-1][0]):
-            yield start
+            if source is None or source_lines(window, anchors) == source:
+                yield start
 
 
 def contiguous(numbers, low, high):
@@ -54,12 +59,14 @@ def cited(finding, anchors):
     through = sum(n <= finding["end_line"] for n, _ in shown)
     if through == before or not contiguous(numbers, finding["line"], finding["end_line"]):
         return {"lines": [], "context": ("", ""), "duplicates": False, "exact": True}
-    quoted = [text for _, text in shown[before:through]]
+    window = shown[before:through]
+    quoted = [text for _, text in window]
+    source = source_lines(window, numbers)
     neighbors = context(shown, before, through, numbers)
     texts = [text for _, text in shown]
-    return {"lines": quoted, "context": neighbors,
+    return {"lines": quoted, "source": source, "context": neighbors,
             "fix_context": [text if text and texts.count(text) == 1 else "" for text in neighbors],
-            "duplicates": sum(1 for _ in occurrences(shown, quoted, numbers)) > 1, "exact": True}
+            "duplicates": sum(1 for _ in occurrences(shown, quoted, numbers, source)) > 1, "exact": True}
 
 
 def citation_span(prior, shown, anchors):
@@ -100,7 +107,7 @@ def disposition(prior, anchors, start):
         return "unaddressed" if len(prior) == 1 and " ".join(anchors.get(start, "").split()) == prior[0] else "gone"
     shown = shown_lines(anchors, exact=prior.get("exact", False))
     quoted = prior["lines"]
-    matches = list(occurrences(shown, quoted, anchors))
+    matches = list(occurrences(shown, quoted, anchors, prior.get("source")))
     if span := citation_span(prior, shown, anchors):
         low, high, side = span
         relocated = False
@@ -119,7 +126,26 @@ def disposition(prior, anchors, start):
     return "gone"
 
 
-def repeated_at(path, start, old, prior, evidence):
+def covers_bracketed_location(finding, prior, anchors):
+    """Allow the new citation to include an old neighbor if it still cites the original location."""
+    shown = shown_lines(anchors, exact=prior.get("exact", False))
+    span = citation_span(prior, shown, anchors)
+    if not span or span[2] != "both":
+        return False
+    low, high, _ = span
+    first, last = finding["line"], finding["end_line"]
+    if low == high or not (shown[low - 1][0] <= first <= shown[high - 1][0]
+                           and shown[low][0] <= last <= shown[high][0]):
+        return False
+    quoted = prior["lines"]
+    matches = [index for index in occurrences(shown, quoted, anchors, prior.get("source"))
+               if low <= index and index + len(quoted) <= high]
+    # A nearby new warning must not take over an unchanged original occurrence.
+    return not matches or any(first <= shown[index][0] and shown[index + len(quoted) - 1][0] <= last
+                              for index in matches)
+
+
+def repeated_at(path, start, old, prior, evidence, anchors):
     for index, (finding, key, current) in enumerate(evidence):
         if finding["path"] != path or key != old:
             continue
@@ -137,6 +163,8 @@ def repeated_at(path, start, old, prior, evidence):
         bracketed = all(old and old == new for old, new in zip(old_context, neighbors, strict=True))
         same_line = not any(old_context) and not prior["duplicates"] and not current["duplicates"] and finding["line"] == start
         if bracketed or (prior["lines"] == lines and (anchored or same_line)):
+            return index
+        if lines and covers_bracketed_location(finding, prior, anchors):
             return index
     return None
 
@@ -180,7 +208,7 @@ def prepare(state, address, head, findings, anchors, changed_paths=None, complet
                 continue
             prior = json.loads(raw)
             cited_lines = prior if isinstance(prior, list) else prior["lines"]
-            repeated = repeated_at(path, start, old, prior, unmatched) if cited_lines else None
+            repeated = repeated_at(path, start, old, prior, unmatched, anchors.get(path, {})) if cited_lines else None
             if repeated is not None and not reverted:
                 unmatched.pop(repeated)
                 status = "repeated"
@@ -196,6 +224,32 @@ def prepare(state, address, head, findings, anchors, changed_paths=None, complet
         return apply(db, plan), plan
 
 
+def enrich_citation(db, identity, end, raw):
+    """Preserve a finding's state while adding context discovered on the same head."""
+    previous_end, previous_raw = db.execute(
+        'SELECT "end", cited FROM findings WHERE project=? AND number=? AND head=? AND path=? AND start=? AND digest=?',
+        identity,
+    ).fetchone()
+    previous, current = json.loads(previous_raw), json.loads(raw)
+    if not current["lines"]:
+        return
+    if isinstance(previous, dict) and previous["lines"]:
+        if previous_end != end or previous["lines"] != current["lines"]:
+            return
+        neighbors = list(current["context"])
+        unique = list(recorded_context(current))
+        for index, text in enumerate(previous["context"]):
+            if not neighbors[index]:
+                neighbors[index] = text
+                unique[index] = recorded_context(previous)[index]
+            elif text == neighbors[index] and not recorded_context(previous)[index]:
+                unique[index] = ""
+        current.update(context=neighbors, fix_context=unique,
+                       duplicates=previous["duplicates"] or current["duplicates"])
+    db.execute('UPDATE findings SET "end"=?, cited=? WHERE project=? AND number=? AND head=? AND path=? AND start=? AND digest=?',
+               (end, json.dumps(current), *identity))
+
+
 def apply(db, plan):
     project, number, head, updates, rows = plan
     # A prepared retry cannot overwrite an outcome advanced by another published review.
@@ -203,17 +257,24 @@ def apply(db, plan):
         db.execute("""UPDATE findings SET status=?, later_head=?
                       WHERE project=? AND number=? AND head=? AND path=? AND start=? AND digest=?
                       AND ((status=? AND later_head IS ?)
-                           OR (status='unaddressed' AND later_head=? AND ?='repeated'))""",
+                           OR (status IN ('unaddressed', 'fixed') AND later_head=? AND ?='repeated'))""",
                    (status, head, project, number, previous, path, start, old, status_before, later_before, head, status))
-    for row in rows:
-        db.execute("INSERT OR IGNORE INTO findings VALUES (?,?,?,?,?,?,?,?,?,?)",
-                   (project, number, head, *row, "open", None))
+    for path, start, end, key, raw in rows:
+        inserted = db.execute("INSERT OR IGNORE INTO findings VALUES (?,?,?,?,?,?,?,?,?,?)",
+                              (project, number, head, path, start, end, key, raw, "open", None))
+        if not inserted.rowcount:
+            enrich_citation(db, (project, number, head, path, start, key), end, raw)
     counts = dict.fromkeys(("fixed", "unaddressed", "gone", "repeated", "open"), 0)
     for status, n in db.execute("SELECT status, COUNT(*) FROM findings WHERE project=? AND number=? GROUP BY status",
                                 (project, number)):
         counts[status] = n
     settled = counts["fixed"] + counts["unaddressed"]
     return dict(counts, accept_rate=round(100 * counts["fixed"] / settled) if settled else None)
+
+
+def preview(state, plan):
+    with ledger(state, persist=False) as db:
+        return apply(db, plan)
 
 
 def commit(state, plan):

@@ -496,7 +496,16 @@ def render_publication(format_summary, report, max_bytes):
     return text, {"dedupe_body": visible, "legacy_dedupe_body": legacy_body}
 
 
-def publish(address, head, report, *, project=None, state=None):
+def tracked_summary(tracked):
+    if not tracked or not any(tracked[key] for key in ("fixed", "unaddressed", "gone", "repeated")):
+        return []
+    rate = f"{tracked['accept_rate']}%" if tracked["accept_rate"] is not None else "not available"
+    return [f"Tracked findings for this change: {tracked['fixed']} fixed and {tracked['unaddressed']} left unchanged "
+            f"at a later review (accept rate {rate}). {tracked['gone']} gone from the change with no sign of a fix. "
+            f"{tracked['repeated']} raised again. {tracked['open']} awaiting a later review."]
+
+
+def publish(address, head, report, *, project=None, state=None, outcome_snapshot=None):
     _, number = address.rsplit("#", 1)
     state = state if state is not None else state_dir()
     if "help" in report:
@@ -565,12 +574,7 @@ def publish(address, head, report, *, project=None, state=None):
             # A prepared report from an older worker recorded the omitted count and the capped list.
             finding_cap = report.get("max_findings", len(report["findings"]))
             body.append(f"{omitted_findings} {noun} omitted by the {finding_cap}-finding tier limit.")
-    tracked = report.get("outcomes")
-    if tracked and any(tracked[key] for key in ("fixed", "unaddressed", "gone", "repeated")):
-        rate = f"{tracked['accept_rate']}%" if tracked["accept_rate"] is not None else "not available"
-        body.append(f"Tracked findings for this change: {tracked['fixed']} fixed and {tracked['unaddressed']} left unchanged "
-                    f"at a later review (accept rate {rate}). {tracked['gone']} gone from the change with no sign of a fix. "
-                    f"{tracked['repeated']} raised again. {tracked['open']} awaiting a later review.")
+    tracked_position = len(body)
     # Paths come from the PR and titles/messages from the model: quote them as code
     # so the reviewer identity never posts a Markdown link or @mention for an attacker.
     header, body = body, []
@@ -629,22 +633,29 @@ def publish(address, head, report, *, project=None, state=None):
     outside = [f"- Outside review coverage: {fence(path)}" for path in report["omitted"]]
     extra_label = "Not reviewed" if failed_coverage else "Not reviewed (token limit)"
     extra = [f"- {extra_label}: {extra_coverage} more files"] if extra_coverage else []
-    def format_comment(lines):
+    def format_comment(lines, tracked):
+        headings = header[:tracked_position] + tracked_summary(tracked) + header[tracked_position:]
         footer = receipt.footer(lines)
-        text = comment_text(intro + coverage + extra + header + findings + body + outside + footer)
+        text = comment_text(intro + coverage + extra + headings + findings + body + outside + footer)
         # The forge helper refuses a body over 16 KiB: shorten rather than lose the whole comment.
         if tier == "regular" and findings and size_of(text) > FORGE_COMMENT_BYTES:
-            before = comment_text(intro + coverage + extra + header + ["Some findings were shortened to fit the forge comment."])
+            before = comment_text(intro + coverage + extra + headings + ["Some findings were shortened to fit the forge comment."])
             after = comment_text(body + outside + footer)
             rows = bounded_findings(report["findings"], FORGE_COMMENT_BYTES - size_of(before + after))
             if rows is not None:
                 text = before + "".join(rows) + after
         if size_of(text) > FORGE_COMMENT_BYTES:
-            text = fit_tier_comment(intro + header, report["findings"], coverage, extra_coverage, outside, body, footer,
+            text = fit_tier_comment(intro + headings, report["findings"], coverage, extra_coverage, outside, body, footer,
                                     coverage_label=coverage_label)
         return text
 
-    text, options = render_publication(format_comment, report, FORGE_COMMENT_BYTES)
+    tracked = report.get("outcomes")
+    text, options = render_publication(lambda lines: format_comment(lines, tracked), report, FORGE_COMMENT_BYTES)
+    if outcome_snapshot is not None and outcome_snapshot != tracked:
+        # Keep the prepared comment's identity even if later publications have changed its counts.
+        original, options = render_publication(lambda lines: format_comment(lines, outcome_snapshot),
+                                               report, FORGE_COMMENT_BYTES)
+        options.setdefault("dedupe_body", original)
     if size_of(text) > FORGE_COMMENT_BYTES:
         raise ReviewError("Review exceeded the forge comment limit")
     post_comment(project, int(number), head, text, state, **options)
@@ -1171,6 +1182,7 @@ def visual_review(args, change, files, all_files, checks, static, qualgen, drift
 def run_request(args):
     args.outcome_evidence = None
     report, code = execute(args)
+    outcome_snapshot = report.get("outcomes", {}) if "_outcome_plan" in report else None
     with ExitStack() as resources:
         if args.post and (args.outcome_evidence or "_outcome_plan" in report):
             try:
@@ -1178,13 +1190,15 @@ def run_request(args):
                 resources.enter_context(outcomes.publication_lock(state, report["source"]))
                 if args.outcome_evidence:
                     report["outcomes"], report["_outcome_plan"] = outcomes.prepare(state, *args.outcome_evidence)
+                else:
+                    report["outcomes"] = outcomes.preview(state, report["_outcome_plan"])
             except (OSError, ValueError, KeyError, sqlite3.Error):
                 report.pop("_outcome_plan", None)  # A lock or ledger failure must not prevent publication.
                 report.pop("outcomes", None)
-        return finish_request(args, report, code)
+        return finish_request(args, report, code, outcome_snapshot=outcome_snapshot)
 
 
-def finish_request(args, report, code):
+def finish_request(args, report, code, *, outcome_snapshot=None):
     if args.explain_dropped:
         report["explain_dropped"] = True
         if args.request:
@@ -1209,7 +1223,7 @@ def finish_request(args, report, code):
     if args.post:
         try:
             publish(args.change, report["head"], report, project=getattr(args, "forge_project", None),
-                    state=getattr(args, "forge_state", None))
+                    state=getattr(args, "forge_state", None), outcome_snapshot=outcome_snapshot)
         except (ReviewError, OSError, ValueError, subprocess.TimeoutExpired) as err:
             report.pop("outcomes", None)
             return dict(report, publication="failed", publication_error=str(err) or type(err).__name__), 2
