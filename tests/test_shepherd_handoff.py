@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 
 import httpx
 
-from cursor_pr.shepherd_client import RemoteQueue, Unavailable
+from cursor_pr.shepherd_client import PUSH_ABSENT, PUSH_UNKNOWN, RemoteQueue, Unavailable
 from cursor_pr.shepherd_handoff import Rejected, Service, authenticate
 from cursor_pr.shepherd_forge import Handoff, Snapshot
 from cursor_pr.shepherd_worker import Worker
@@ -187,6 +187,203 @@ class HandoffTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT attempts,disposition FROM handoff_rechecks").fetchone(),
                              (3, "needs-human"))
 
+
+    def test_exhausted_forge_reads_publish_one_unknown_receipt_without_more_work(self):
+        runtime = self.runtime()
+        self.assertTrue(self.worker.admit_push(self.job, self.head, self.next, kind="merge"))
+        self.queue.commands(*self.job[:2], [(12, 17, "/shepherd stop")])
+        runtime.save(self.job, {"commits": [], "candidate": self.next, "kind": "merge"})
+        self.forge.last_change_head.side_effect = httpx.ReadTimeout("forge unavailable")
+
+        with patch("cursor_pr.shepherd_worker.propose") as propose:
+            for now in (1000, 1060, 1120, 1180, 1240, 1300):
+                with patch("cursor_pr.shepherd_queue.time.time", return_value=now):
+                    runtime.reconcile_inactive()
+                    runtime.deliver_receipts()
+            propose.assert_not_called()
+        self.assertEqual(self.forge.last_change_head.call_count, 3)
+        self.forge.notice.assert_called_once()
+        self.assertIn(f"Push outcome was unknown when automatic reconciliation ended for candidate `{self.next}`.",
+                      self.forge.notice.call_args.args[1])
+        self.assertIn("Maintainer inspection", self.forge.notice.call_args.args[1])
+        self.repo.push.assert_not_called()
+        self.assertEqual(self.worker.usage(self.job), [0, 0])
+        self.assertEqual(self.worker.active(), [])
+        with sqlite3.connect(self.queue.path) as db:
+            self.assertEqual(db.execute("SELECT candidate,delivery FROM handoff_recovery_receipts").fetchall(),
+                             [(self.next, "delivered")])
+            self.assertEqual(db.execute("SELECT confirmed FROM pushes").fetchone(), (0,))
+
+    def test_corrupt_worker_journal_and_restart_preserve_the_exact_unknown_receipt(self):
+        runtime = self.runtime()
+        self.assertTrue(self.worker.admit_push(self.job, self.head, self.next, kind="merge"))
+        self.queue.commands(*self.job[:2], [(12, 17, "/shepherd stop")])
+        journal = runtime.path(self.job)
+        original = b"[" * 10000
+        journal.write_bytes(original)
+        for now in (1000, 1060):
+            with patch("cursor_pr.shepherd_queue.time.time", return_value=now):
+                runtime.reconcile_inactive()
+        self.forge.last_change_head.assert_not_called()
+        self.service.queue = ShepherdQueue(self.root / "ledger")
+        runtime = self.runtime()
+        with patch("cursor_pr.shepherd_queue.time.time", return_value=1120):
+            runtime.reconcile_inactive()
+        # A ledger from an older handoff build can already mark the probe exhausted.
+        with sqlite3.connect(self.queue.path) as db:
+            db.execute("UPDATE handoff_rechecks SET disposition='needs-human'")
+        self.service.queue = ShepherdQueue(self.root / "ledger")
+        runtime = self.runtime()
+        with patch("cursor_pr.shepherd_queue.time.time", return_value=1180):
+            pending, = self.worker.pending_receipts()
+            self.assertEqual(pending[:3], [73, 11, PUSH_UNKNOWN])
+            self.assertEqual(pending[-1], self.next)
+            runtime.deliver_receipts()
+            runtime.reconcile_inactive()
+            runtime.deliver_receipts()
+        self.assertEqual(journal.read_bytes(), original)
+        self.forge.last_change_head.assert_not_called()
+        self.forge.notice.assert_called_once()
+        self.assertIn(self.next, self.forge.notice.call_args.args[1])
+        self.assertEqual(self.worker.usage(self.job), [0, 0])
+
+    def test_late_confirmation_supersedes_pending_unknown_receipt(self):
+        self.assertTrue(self.worker.admit_push(self.job, self.head, self.next, kind="merge"))
+        self.queue.commands(*self.job[:2], [(12, 17, "/shepherd stop")])
+        for now in (1000, 1060, 1120):
+            with patch("cursor_pr.shepherd_queue.time.time", return_value=now):
+                self.assertTrue(self.worker.reserve_probe(self.job, self.next))
+        with patch("cursor_pr.shepherd_queue.time.time", return_value=1180):
+            pending, = self.worker.pending_receipts()
+            self.assertEqual(pending[2], PUSH_UNKNOWN)
+            self.assertTrue(self.worker.landed(self.job, self.next))
+            self.assertFalse(self.worker.take_receipt(self.job, f"{PUSH_UNKNOWN}:{self.next}"))
+            pending, = self.worker.pending_receipts()
+            self.assertEqual(pending[2], "merge")
+        with sqlite3.connect(self.queue.path) as db:
+            self.assertEqual(db.execute("SELECT delivery FROM handoff_recovery_receipts").fetchone(), ("superseded",))
+
+    def exhausted_candidate(self):
+        runtime = self.runtime()
+        self.assertTrue(self.worker.admit_push(self.job, self.head, self.next, kind="merge"))
+        self.queue.commands(*self.job[:2], [(12, 17, "/shepherd stop")])
+        for now in (1000, 1060, 1120):
+            with patch("cursor_pr.shepherd_queue.time.time", return_value=now):
+                self.assertTrue(self.worker.reserve_probe(self.job, self.next))
+        return runtime
+
+    def test_late_landed_observation_fences_a_claimed_unknown_before_notice(self):
+        runtime = self.exhausted_candidate()
+        take = self.worker.take_receipt
+
+        def settle_after_claim(job, event):
+            self.assertEqual(event, f"{PUSH_UNKNOWN}:{self.next}")
+            self.assertTrue(take(job, event))
+            self.assertTrue(self.worker.landed(job, self.next))
+            return True
+
+        with patch.object(self.worker, "take_receipt", side_effect=settle_after_claim):
+            runtime.deliver_receipts()
+        self.forge.notice.assert_not_called()
+        runtime.deliver_receipts()
+        runtime.deliver_receipts()
+        self.forge.notice.assert_called_once()
+        self.assertIn(f"Pushed merge commit `{self.next}`.", self.forge.notice.call_args.args[1])
+
+    def test_retry_of_lost_prepublication_grant_rechecks_the_outcome(self):
+        runtime = self.exhausted_candidate()
+        self.dropped["receipt-current"] = 1
+
+        def settle_after_lost_reply(action):
+            self.assertEqual(action, "receipt-current")
+            self.assertTrue(self.worker.landed(self.job, self.next))
+
+        self.after_drop = settle_after_lost_reply
+        runtime.deliver_receipts()
+        self.forge.notice.assert_not_called()
+        runtime.deliver_receipts()
+        runtime.deliver_receipts()
+        self.forge.notice.assert_called_once()
+        self.assertIn(f"Pushed merge commit `{self.next}`.", self.forge.notice.call_args.args[1])
+
+    def test_prepublication_grant_refusal_keeps_the_claim_retryable_on_restart(self):
+        runtime = self.exhausted_candidate()
+        self.busy["receipt-current"] = 1
+        with self.assertRaises(Unavailable):
+            runtime.deliver_receipts()
+        self.forge.notice.assert_not_called()
+        restarted = self.runtime()
+        restarted.deliver_receipts()
+        restarted.deliver_receipts()
+        self.forge.notice.assert_called_once()
+        self.assertIn(f"`{self.next}`", self.forge.notice.call_args.args[1])
+
+    def test_absent_observation_during_send_delivers_one_authoritative_followup(self):
+        runtime = self.exhausted_candidate()
+
+        def settle_in_flight(number, message):
+            self.assertIn("was unknown when automatic reconciliation ended", message)
+            self.assertIn(self.next, message)
+            self.assertTrue(self.worker.settle_push(self.job, self.next))
+
+        self.forge.notice.side_effect = settle_in_flight
+        runtime.deliver_receipts()
+        self.forge.notice.side_effect = None
+        self.assertTrue(self.worker.settle_push(self.job, self.next))  # Replay the same proof.
+        row, = self.worker.pending_receipts()
+        self.assertEqual(row[2], PUSH_ABSENT)
+        runtime.deliver_receipts()
+        runtime.deliver_receipts()
+        self.assertEqual(self.forge.notice.call_count, 2)
+        self.assertIn(f"The final probe report confirmed candidate `{self.next}` was absent. "
+                      "This resolves the earlier unknown outcome.", self.forge.notice.call_args.args[1])
+        self.assertEqual(self.worker.usage(self.job), [0, 0])
+        self.repo.push.assert_not_called()
+
+    def test_absence_after_lost_prepublication_grant_does_not_claim_an_unposted_notice(self):
+        runtime = self.exhausted_candidate()
+        self.dropped["receipt-current"] = 1
+
+        def settle_after_lost_reply(action):
+            self.assertEqual(action, "receipt-current")
+            self.assertTrue(self.worker.settle_push(self.job, self.next))
+
+        self.after_drop = settle_after_lost_reply
+        runtime.deliver_receipts()
+        self.forge.notice.assert_not_called()
+        runtime.deliver_receipts()
+        runtime.deliver_receipts()
+        self.forge.notice.assert_called_once()
+        message = self.forge.notice.call_args.args[1]
+        self.assertIn(f"The final probe report confirmed candidate `{self.next}` was absent", message)
+        self.assertNotIn("resolves the earlier unknown outcome", message)
+        with sqlite3.connect(self.queue.path) as db:
+            self.assertEqual(db.execute("SELECT kind,delivery FROM handoff_recovery_receipts ORDER BY kind").fetchall(),
+                             [(PUSH_ABSENT, "delivered"), (PUSH_UNKNOWN, "uncertain")])
+            # The operator guide's outstanding-notice query must not ask for the stale notice.
+            guide = (Path(__file__).parents[1] / "k8s/shepherd/README.md").read_text()
+            query = guide[guide.index("SELECT project, number, comment, kind ||"):]
+            self.assertEqual(db.execute(query[:query.index(";") + 1]).fetchall(), [])
+
+    def test_older_worker_receipt_listing_never_carries_recovery_rows(self):
+        self.exhausted_candidate()
+        with patch("cursor_pr.shepherd_queue.time.time", return_value=1180):
+            self.assertEqual(self.worker.call("receipts"), [])
+            row, = self.worker.pending_receipts()
+        self.assertEqual(row[2], PUSH_UNKNOWN)
+
+    def test_worker_against_older_handoff_still_lists_terminal_receipts(self):
+        self.assertTrue(self.worker.finish(self.job, "blocked", reason="Stopped.", head=None))
+        with patch.dict("cursor_pr.shepherd_handoff.VERBS") as verbs:
+            del verbs["recovery-receipts"]
+            row, = self.worker.pending_receipts()
+        self.assertEqual(row[2:4], ["blocked", "Stopped."])
+
+    def test_busy_recovery_listing_does_not_hold_back_terminal_receipts(self):
+        self.assertTrue(self.worker.finish(self.job, "blocked", reason="Stopped.", head=None))
+        self.busy["recovery-receipts"] = 1
+        row, = self.worker.pending_receipts()
+        self.assertEqual(row[2:4], ["blocked", "Stopped."])
 
     def test_reviewer_rechecks_deadline_even_without_worker_or_api_call(self):
         self.assertTrue(self.worker.request_review(self.job, self.head))
@@ -653,6 +850,8 @@ class HandoffTests(unittest.TestCase):
         self.forge.last_change_head.assert_not_called()
         self.assertTrue(path.with_suffix(".reported").is_file())
         self.assertFalse(path.exists())
+        with patch("cursor_pr.shepherd_queue.time.time", return_value=1300):
+            self.assertEqual(self.worker.pending_receipts(), [])
 
     def test_final_observation_acknowledgement_budget_preserves_manual_evidence(self):
         runtime, path = self.final_probe(True)
