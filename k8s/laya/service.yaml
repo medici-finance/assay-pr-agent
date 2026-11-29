@@ -9,8 +9,10 @@ spec:
   # Pinned so that the pr-agent-to-laya egress rule can name exactly this address for CNIs
   # that apply egress policy before Service DNAT (network.yaml). It must lie inside the
   # cluster's Service CIDR (kube-apiserver --service-cluster-ip-range): 10.96.0.0/12 is the
-  # kubeadm default. On k3s (10.43.0.0/16) use, say, 10.43.80.80 here and in network.yaml.
-  clusterIP: 10.96.80.80
+  # kubeadm default. On k3s (10.43.0.0/16) use, say, 10.43.0.80 here and in network.yaml.
+  # The address is in the low band the apiserver keeps for static assignment (Kubernetes
+  # 1.26+ hands out dynamic ClusterIPs from the top of the range first).
+  clusterIP: 10.96.0.80
   selector:
     app.kubernetes.io/name: laya
   ports:

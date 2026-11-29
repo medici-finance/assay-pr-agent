@@ -49,7 +49,7 @@ spec:
             matchLabels:
               app.kubernetes.io/name: laya
         - ipBlock:
-            cidr: 10.96.80.80/32
+            cidr: 10.96.0.80/32
       ports:
         - protocol: TCP
           port: 8080

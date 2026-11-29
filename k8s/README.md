@@ -144,7 +144,7 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
   on port 8080 only. It names laya two ways. A `podSelector` covers CNIs that
   apply egress policy after Service DNAT (Cilium, Calico). An `ipBlock` with
   laya's own ClusterIP as a `/32` covers CNIs that see the ClusterIP before
-  DNAT. The Service pins that address (`clusterIP: 10.96.80.80`, inside the
+  DNAT. The Service pins that address (`clusterIP: 10.96.0.80`, inside the
   kubeadm default `10.96.0.0/12`). If your `--service-cluster-ip-range`
   differs (k3s: `10.43.0.0/16`), choose a free address in it and set it in
   both `service.yaml` and `network.yaml`. The Service is refused at apply time

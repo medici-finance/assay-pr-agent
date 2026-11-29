@@ -94,7 +94,7 @@ Errors are `{"error": "..."}` with these statuses:
 | `400` | Not JSON, not valid UTF-8 (including an escaped lone surrogate such as `\ud800`), an unknown field, or a question Laya would refuse. |
 | `413` | Body, state or question count over the limits. |
 | `415` | `Content-Type` is not `application/json`. |
-| `503` | The model is still loading, the server is shutting down, more than `LAYA_MAX_CONCURRENT` + `LAYA_MAX_QUEUE` requests are already in (refused before the body is read), or no inference slot became free within the request timeout. `Retry-After` is set. A refusal made before the body is read also closes the connection, so a slow upload does not delay it. |
+| `503` | The model is still loading, the server is shutting down, more than `LAYA_MAX_CONCURRENT` + `LAYA_MAX_QUEUE` requests are already in (refused before the body is read), or no inference slot became free within the request timeout. `Retry-After` is set. A refusal made before the body is read is sent at once, even while a slow upload is still arriving, and the connection is closed afterwards. |
 | `504` | The forward passes did not finish within the request timeout (also when an answer arrives after it). |
 
 The log carries sizes and timings only, never the state or the questions.
