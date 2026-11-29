@@ -17,6 +17,14 @@ NAME = "pr-agent-shepherd-settings"
 KEY = "settings.json"
 MAX_REQUEST_BYTES = 128 * 1024  # The operator envelope may contain a pretty-printed document.
 SERVICE_ACCOUNT = Path("/var/run/secrets/kubernetes.io/serviceaccount")
+# The largest revision increase one save may make. Revisions stop below MAX_REVISION (2**64)
+# and a runtime refuses any revision below its checkpoint, so a single save near the ceiling
+# would end every later edit. At 1000 per save, reaching the ceiling takes over 10**16 saves,
+# while one save still covers a restored ConfigMap a few hundred revisions behind and a few
+# saves cover one further behind. A mistyped extra digit or two on a revision is refused.
+# Only this editor enforces the step: a runtime that was stopped or lagged behind the
+# projection must still accept the sum of many routine saves.
+MAX_REVISION_STEP = 1000
 
 
 class Store:
@@ -68,8 +76,12 @@ class Store:
         current = self.get()
         if body["resourceVersion"] != current["resourceVersion"]:
             raise Conflict
-        if current["settings"] is not None and proposed.revision <= current["settings"]["revision"]:
-            raise ValueError("Supply a strictly higher settings revision")
+        # A missing or invalid stored document counts as revision 0, so a repair cannot skip the step.
+        stored = 0 if current["settings"] is None else current["settings"]["revision"]
+        if not stored < proposed.revision <= stored + MAX_REVISION_STEP:
+            raise RevisionRefused(f"Supply a revision from {stored + 1} to {stored + MAX_REVISION_STEP}. "
+                                  f"One save may raise the stored revision {stored} by at most "
+                                  f"{MAX_REVISION_STEP}.")
         # Include the GET precondition in the write. A second operator may have saved since get().
         saved = self.request("PATCH", json={"metadata": {"resourceVersion": current["resourceVersion"]},
                              "data": {KEY: encoded}, "binaryData": {KEY: None}})
@@ -78,6 +90,10 @@ class Store:
 
 class Conflict(Exception):
     pass
+
+
+class RevisionRefused(ValueError):
+    """A valid document whose revision this save cannot make; the message names the allowed range."""
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -114,6 +130,8 @@ class Handler(BaseHTTPRequestHandler):
             if err.response.status_code == 409:
                 return self.respond(409, {"error": "Settings changed. Read the new resourceVersion."})
             return self.respond(502, {"error": "Kubernetes refused the settings request"})
+        except RevisionRefused as err:
+            return self.respond(400, {"error": str(err)})
         except (ValueError, RecursionError):
             return self.respond(400, {"error": "Invalid settings or revision"})
         except (OSError, httpx.HTTPError, KeyError):

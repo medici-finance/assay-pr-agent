@@ -12,7 +12,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from cursor_pr.shepherd_settings import CHECKPOINT, MAX_BYTES, SettingsUnavailable, document, parse, read_settings
-from cursor_pr.shepherd_settings_setup import Conflict, Handler, KEY, Store
+from cursor_pr.shepherd_settings_setup import (Conflict, Handler, KEY, MAX_REVISION_STEP, RevisionRefused,
+                                               Store)
 
 
 class SettingsTests(unittest.TestCase):
@@ -93,16 +94,72 @@ class SettingsTests(unittest.TestCase):
                 self.assertIsNone(read_settings())
                 self.assertFalse((Path(tmp) / CHECKPOINT).exists())
 
-    def test_repaired_maximum_integer_revision_can_advance_again(self):
+    def test_maximum_integer_revision_can_advance_again(self):
         with patch.dict(os.environ, self.cluster):
             store = Store()
-        resource = {"metadata": {"resourceVersion": "3"}, "data": {KEY: "broken"}}
-        store.request = Mock(return_value=resource)
-        body = {"resourceVersion": "3", "settings": self.seed | {"revision": 2**63 - 1}}
-        store.put(body)
-        resource["data"] = store.request.call_args.kwargs["json"]["data"]
-        body["settings"]["revision"] += 1
+        stored = json.dumps(self.seed | {"revision": 2**63 - 1})
+        store.request = Mock(return_value={"metadata": {"resourceVersion": "3"}, "data": {KEY: stored}})
+        body = {"resourceVersion": "3", "settings": self.seed | {"revision": 2**63}}
         self.assertEqual(store.put(body)["settings"]["revision"], 2**63)
+
+    def put_over_http(self, store, body):
+        with HTTPServer(("127.0.0.1", 0), Handler) as server:
+            server.store = store
+            thread = Thread(target=server.handle_request)
+            thread.start()
+            conn = http.client.HTTPConnection(*server.server_address, timeout=3)
+            try:
+                with patch.object(Handler, "log_message"):
+                    conn.request("PUT", "/settings", json.dumps(body), {"Content-Type": "application/json"})
+                    response = conn.getresponse()
+                    return response.status, json.loads(response.read())
+            finally:
+                conn.close()
+                thread.join(3)
+
+    def test_editor_refuses_a_revision_step_beyond_the_limit_and_writes_nothing(self):
+        self.assertEqual(MAX_REVISION_STEP, 1000)
+        with patch.dict(os.environ, self.cluster):
+            store = Store()
+        resource = {"metadata": {"resourceVersion": "5"}, "data": {KEY: json.dumps(self.seed | {"revision": 40})}}
+        store.request = Mock(return_value=resource)
+        for revision in (1041, 2**64 - 1):
+            with self.subTest(revision=revision):
+                status, body = self.put_over_http(store, {"resourceVersion": "5",
+                                                          "settings": self.seed | {"revision": revision}})
+                self.assertEqual(status, 400)
+                self.assertEqual(body["error"], "Supply a revision from 41 to 1040. One save may raise "
+                                 "the stored revision 40 by at most 1000.")
+        for revision in (40, 39):  # The editor still refuses a reused or lower revision.
+            with self.subTest(revision=revision), self.assertRaises(RevisionRefused):
+                store.put({"resourceVersion": "5", "settings": self.seed | {"revision": revision}})
+        self.assertNotIn(("PATCH",), [call.args for call in store.request.call_args_list])
+        saved = store.put({"resourceVersion": "5", "settings": self.seed | {"revision": 1040}})
+        self.assertEqual(saved["settings"]["revision"], 1040)
+        self.assertEqual(store.request.call_args.args, ("PATCH",))
+        self.assertEqual(json.loads(store.request.call_args.kwargs["json"]["data"][KEY])["revision"], 1040)
+
+    def test_repairing_an_invalid_document_counts_from_revision_zero(self):
+        with patch.dict(os.environ, self.cluster):
+            store = Store()
+        store.request = Mock(return_value={"metadata": {"resourceVersion": "3"}, "data": {KEY: "broken"}})
+        with self.assertRaisesRegex(RevisionRefused, "from 1 to 1000"):
+            store.put({"resourceVersion": "3", "settings": self.seed | {"revision": 2**64 - 1}})
+        self.assertEqual([call.args for call in store.request.call_args_list], [("GET",)])
+        store.put({"resourceVersion": "3", "settings": self.seed | {"revision": 1000}})
+        self.assertEqual(store.request.call_args.args, ("PATCH",))
+
+    def test_runtime_accepts_routine_saves_made_while_it_was_stopped(self):
+        # The step limit is per save. A runtime that missed many saves accepts their total.
+        with tempfile.TemporaryDirectory() as tmp:
+            projection = Path(tmp) / "settings.json"
+            with patch.dict(os.environ, SHEPHERD_STATE_DIR=tmp, SHEPHERD_SETTINGS_FILE=str(projection)):
+                for revision in (3, 3 + 5 * MAX_REVISION_STEP):
+                    projection.write_text(json.dumps(self.seed | {"revision": revision}))
+                    self.assertEqual(read_settings().revision, revision)
+                projection.write_text(json.dumps(self.seed | {"revision": 4}))
+                with self.assertRaises(SettingsUnavailable):
+                    read_settings()
 
     def test_revisions_are_bounded_below_the_decoder_limit(self):
         self.assertEqual(parse(self.seed | {"revision": 2**64 - 1}).revision, 2**64 - 1)

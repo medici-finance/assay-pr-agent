@@ -360,11 +360,19 @@ curl --fail-with-body -X PUT -H 'Content-Type: application/json' \
 ```
 
 On HTTP 409, read the latest settings, reconcile the edits and submit the
-next revision. After restoring an older ConfigMap, use the current resourceVersion
-and jump directly to a revision above both runtime checkpoints. If GET returns `"settings": null`, the ConfigMap contains a
-missing or invalid settings document. Supply its returned resourceVersion and
-a complete, valid document whose revision exceeds the last revision accepted
-by either runtime. Setup listens on loopback and accepts JSON writes only through
+next revision. Each save must raise the stored revision by at least 1 and at
+most 1,000 (`MAX_REVISION_STEP`). The editor refuses any other revision with
+HTTP 400, names the allowed range and leaves the ConfigMap unchanged. The step
+keeps routine edits far below the revision ceiling of 2^64 - 1. After restoring
+an older ConfigMap, use the current resourceVersion and save until the revision
+exceeds both runtime checkpoints. If the checkpoints are more than 1,000 ahead,
+this takes several saves, and the runtimes stay paused until the last one. If GET
+returns `"settings": null`, the ConfigMap contains a missing or invalid settings
+document. The editor treats it as revision 0. Supply the returned resourceVersion
+and a complete, valid document, then step up the same way past the last revision
+either runtime accepted. Only the editor enforces the step. A runtime accepts any
+higher revision, because a role that was stopped or lagging must accept the total
+of the saves it missed. Setup listens on loopback and accepts JSON writes only through
 the operator port-forward. The namespace Role limits the Kubernetes PATCH to
 the seeded ConfigMap. The revision is a positive increasing integer. Schema
 1 requires `enabled` and accepts optional `max_input_tokens` (per model
@@ -389,3 +397,26 @@ An operation already admitted can finish. To drain during a cutover, disable
 shepherding, wait for both projected files to show the new revision and check
 for outstanding admissions before stopping processes. File-based installations
 without `SHEPHERD_SETTINGS_FILE` retain their existing setup flow.
+
+### Recover from a revision past the step
+
+A ConfigMap changed outside the editor, for example with `kubectl edit`, is not
+held to the step. If a runtime accepted a revision near the ceiling, the editor
+cannot save a higher one. Reset the checkpoints to recover. This drops rollback
+protection until each role accepts the new revision, so keep both roles stopped
+until the last step.
+
+1. Scale `pr-agent-reviewer` and `pr-agent-shepherd` to zero replicas.
+2. Replace the settings with a valid document at a low revision. The editor
+   refuses a lower revision, so use `kubectl`:
+
+   ```sh
+   kubectl -n pr-agent-isolated patch configmap pr-agent-shepherd-settings --type merge \
+     -p '{"data":{"settings.json":"{\"schema\":1,\"revision\":1,\"enabled\":false}"}}'
+   ```
+
+3. From a maintenance Pod that mounts each role's volume, delete
+   `shepherd-settings.checkpoint` from its `SHEPHERD_STATE_DIR`. Leave the
+   ledger and worker journal in place.
+4. Restore the replicas. Each role records the projected revision as its new
+   checkpoint on its first load. Continue with ordinary editor saves.
