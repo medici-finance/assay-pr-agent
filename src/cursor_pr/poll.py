@@ -145,6 +145,14 @@ class Jobs:
                 SELECT rowid FROM requests WHERE status='queued' ORDER BY rowid LIMIT 1)
                 RETURNING project, number, comment""").fetchone()
 
+    def retry_native_validation(self, jobs):
+        # Keep these rows outside the dispatch loop until the next cycle. A request gets one
+        # retry and shares the existing native attempt limit across interruptions and lookup failures.
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.executemany("""UPDATE requests SET status=CASE WHEN attempts < 2 THEN 'queued' ELSE 'failed' END,
+                prepared=CASE WHEN attempts < 2 THEN prepared ELSE NULL END
+                WHERE project=? AND number=? AND comment=? AND status='started'""", jobs)
+
     def pending(self, project, number):
         with closing(sqlite3.connect(self.path)) as db:
             return db.execute("SELECT 1 FROM requests WHERE project=? AND number=? AND status IN ('queued','started')",
@@ -577,6 +585,7 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
         log.info("Read the comments of %d open changes; %d quiet ones are due in a later cycle", *polled)
     if ack is not None:
         ack.mark(projects)
+    revalidations = []
     while job := jobs.next():
         key, number, comment = job
         status = "failed"
@@ -593,12 +602,19 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
                 else:
                     log.warning("Native check rerun %d for %s #%d no longer has an authorized requester or installation",
                                 -comment, key, number)
+            except native_rerun.RevalidationUnavailable:
+                log.warning("Repository identity unavailable for native check rerun %d on %s #%d",
+                            -comment, key, number)
+                revalidations.append(job)
+                continue
             except Exception:
                 log.exception("Review failed for %s #%d request %d", key, number, comment)
         # The row, not the report, says how it ended: the child settles it before its report can fail.
         status = jobs.finish(job, status)
         if ack is not None and key in projects and comment > 0:
             ack.finished(projects[key], number, comment, status)
+    if revalidations:
+        jobs.retry_native_validation(revalidations)
     if queue is not None:
         try:
             # No private review runs between cycles. A temporary database outage may have

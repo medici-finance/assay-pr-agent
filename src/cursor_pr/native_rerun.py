@@ -21,6 +21,10 @@ from .source import ReviewError, reviewer_token, valid_sha
 MAX_DELIVERY_BYTES = 2 * 1024 * 1024
 
 
+class RevalidationUnavailable(Exception):
+    """The repository identity could not be revalidated because its lookup was interrupted."""
+
+
 def positive(value):
     return type(value) is int and 0 < value < 2**63
 
@@ -118,7 +122,16 @@ def current_repository_id(project):
         response.raise_for_status()
         key = response.json()["id"]
         return key if positive(key) else None
-    except (ReviewError, httpx.HTTPError, OSError, ValueError, KeyError, TypeError):
+    except httpx.HTTPStatusError as error:
+        response = error.response
+        if (response.status_code == 429 or response.status_code >= 500
+                or (response.status_code == 403 and
+                    ("Retry-After" in response.headers or response.headers.get("X-RateLimit-Remaining") == "0"))):
+            raise RevalidationUnavailable from error
+        return None
+    except (ReviewError, httpx.RequestError, OSError) as error:
+        raise RevalidationUnavailable from error
+    except (ValueError, KeyError, TypeError):
         return None
 
 

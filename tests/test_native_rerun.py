@@ -10,6 +10,8 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+import httpx
+
 from cursor_pr import cli, native_rerun
 from cursor_pr.config import project_from
 from cursor_pr.poll import Jobs, cycle
@@ -141,6 +143,44 @@ class NativeRerunTests(unittest.TestCase):
         self.jobs.finish(self.job, "failed")
         self.assertIn("use /review", native_rerun.enqueue(self.state, item))
         self.assertIsNone(self.jobs.next())
+
+    def test_temporary_repository_lookup_waits_for_next_cycle_without_starving_comments(self):
+        item = self.request()
+        native_rerun.enqueue(self.state, item)
+        self.jobs.enqueue(self.project.key, 3, 91)
+        runner = Mock(return_value="reviewed")
+        request = httpx.Request("GET", "https://api.github.com/repos/acme/repo")
+        unavailable = httpx.Response(503, request=request)
+        restored = httpx.Response(200, json={"id": 43}, request=request)
+        scope = {native_rerun.APP_ID: "16", native_rerun.INSTALL_ID: "17"}
+        report = dict(state="reviewed", publication="posted-or-already-present", forge_status="posted")
+        with patch.dict(os.environ, scope), patch("cursor_pr.poll.poll_project"), \
+             patch.object(native_rerun, "reviewer_token", return_value="fixture"), \
+             patch.object(native_rerun.httpx, "get", side_effect=[unavailable, restored]) as lookup, \
+             patch("cursor_pr.poll.supervised", return_value=json.dumps(report).encode()) as child:
+            cycle(self.projects, self.state, self.jobs, {self.project.key: None}, runner=runner)
+            self.assertEqual(lookup.call_count, 1)
+            self.assertIn("recorded rerun", native_rerun.enqueue(self.state, item))
+            runner.assert_called_once()
+            child.assert_not_called()
+            cycle(self.projects, self.state, self.jobs, {self.project.key: None}, runner=runner)
+        child.assert_called_once()
+        self.assertEqual(lookup.call_count, 2)
+        self.assertIsNone(self.jobs.next())
+
+    def test_repeated_lookup_timeout_offers_fallback_after_a_bounded_retry(self):
+        item = self.request()
+        native_rerun.enqueue(self.state, item)
+        scope = {native_rerun.APP_ID: "16", native_rerun.INSTALL_ID: "17"}
+        with patch.dict(os.environ, scope), patch("cursor_pr.poll.poll_project"), \
+             patch.object(native_rerun, "reviewer_token", return_value="fixture"), \
+             patch.object(native_rerun.httpx, "get", side_effect=httpx.ReadTimeout("fixture")) as lookup, \
+             patch("cursor_pr.poll.supervised") as child:
+            for _ in range(3):
+                cycle(self.projects, self.state, self.jobs, {self.project.key: None})
+        child.assert_not_called()
+        self.assertEqual(lookup.call_count, 2)
+        self.assertIn("use /review", native_rerun.enqueue(self.state, item))
 
     def test_replacement_repository_cannot_dispatch_the_original_signed_request(self):
         self.assertEqual(native_rerun.enqueue(self.state, self.request()), "queued")
