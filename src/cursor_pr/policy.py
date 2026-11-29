@@ -22,19 +22,33 @@ DEFAULTS = (
     ".shellcheckrc", ".eslintrc*", ".semgrepignore", "osv-scanner.toml",
     ".hadolint.yaml", ".hadolint.yml", "zizmor.yml", "zizmor.yaml", "actionlint.yaml", "actionlint.yml",
     "pytest.ini", "eslint.config.*", ".semgrep.yml", ".semgrep.yaml", ".semgrep/**", ".github/actions/**",
+    ".cursor/rules/**", ".cursorrules", "GEMINI.md", ".github/copilot-instructions.md", ".eslintignore",
 )
+
+
+def key_value(key, value):
+    """A YAML or JSON `key: value` pair, either side optionally quoted, as a pattern."""
+    quote = "['\"]?"
+    return rf"(?<![\w-]){quote}{key}{quote}\s*:\s*{quote}{value}{quote}(?![\w-])"
+
+
 # Added text that loosens a check. A keyword must start a word, where `_` also ends one, so `CI_SKIP`
-# and `LINT_DISABLE` count and "shallow" does not; `-Dskip` covers Maven's `-DskipTests`.
+# and `LINT_DISABLE` count and "shallow" does not; `-Dskip` covers Maven's `-DskipTests`. Key and value
+# pairs go through key_value, so `if: false`, `"if": false` and `'if': "${{ false }}"` all count.
 # It errs toward high: any removed line counts as weakening on its own.
-WEAKENING = re.compile(r"(?<![a-z0-9])(ignore|skip|disable|allow|exclud)|-Dskip|continue-on-error|pull_request_target"
-                       r"|write-all|\bif:\s*['\"]?(\$\{\{\s*)?false\b|\|\|\s*true\b|--no-verify|secrets:\s*inherit"
-                       r"|skippermissions|bypasspermissions|\bset\s+\+e\b|--exit-zero", re.IGNORECASE)
+WEAKENING = re.compile("|".join((
+    r"(?<![a-z0-9])(ignore|skip|disable|allow|exclud)", r"-Dskip", r"continue-on-error", r"pull_request_target",
+    r"write-all", key_value("if", r"(\$\{\{\s*)?false(\s*\}\})?"), key_value("secrets", "inherit"),
+    r"\|\|\s*true\b", r"--no-verify", r"skippermissions", r"bypasspermissions", r"\bset\s+\+e\b", r"--exit-zero",
+)), re.IGNORECASE)
 
 
 def every_line_loosens(path):
     """In an ownership or ignore file, any added line can take a path out of review or a scan."""
     name = path.rpartition("/")[2]
     return name == "CODEOWNERS" or name.endswith("ignore")
+
+
 RUBRIC = ("Changes to files that control review, CI, ownership or scanner policy are in scope; "
           "flag any that weaken checks.")
 REMOVED = ("removed", "deleted", "D")

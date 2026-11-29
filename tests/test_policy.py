@@ -35,7 +35,8 @@ class PolicyPathTests(unittest.TestCase):
                      "web/.eslintrc.cjs", ".semgrepignore", "osv-scanner.toml", ".hadolint.yaml",
                      "zizmor.yml", ".github/zizmor.yml", "actionlint.yaml", ".github/actionlint.yaml", "pytest.ini",
                      "eslint.config.js", "web/eslint.config.mjs", ".semgrep.yml", ".semgrep/rules/a.yml",
-                     ".github/actions/lint/action.yml"):
+                     ".github/actions/lint/action.yml", ".cursor/rules/review.mdc", ".cursorrules", "GEMINI.md",
+                     ".github/copilot-instructions.md", ".eslintignore", "web/.eslintignore"):
             with self.subTest(path=path):
                 self.assertTrue(policy.matches(path, policy.patterns()))
 
@@ -88,7 +89,8 @@ class PolicyFindingTests(unittest.TestCase):
                      "    if: false", "    if: ${{ false }}", "  run: make lint || true", "git commit --no-verify",
                      "    secrets: inherit", "  CI_SKIP: true", "mvn -DskipTests", "LINT_DISABLE=1",
                      '"dangerouslySkipPermissions": true', '"defaultMode": "bypassPermissions"', "    if: 'false'",
-                     "set +e", "ruff check --exit-zero"):
+                     "set +e", "ruff check --exit-zero", '"if": false', "'if': false", '  "if": "${{ false }}"',
+                     '"secrets": "inherit"', "'secrets': inherit"):
             with self.subTest(line=line):
                 [row] = policy.findings([added(WORKFLOW, "name: ci", line)])
                 self.assertEqual((row["severity"], row["line"]), ("high", 2))
@@ -152,7 +154,8 @@ class PolicyFindingTests(unittest.TestCase):
         self.assertIn("disabled/ci.yml", row["message"])
 
     def test_weakening_words_inside_other_words_do_not_count(self):
-        for line in ("fetch-depth: 1  # shallow clone", "# follow the docs", "uses: actions/checkout@v4"):
+        for line in ("fetch-depth: 1  # shallow clone", "# follow the docs", "uses: actions/checkout@v4",
+                     '"verify": false', "notif: false"):
             with self.subTest(line=line):
                 [row] = policy.findings([added(WORKFLOW, "name: ci", line)])
                 self.assertEqual(row["severity"], "medium")
