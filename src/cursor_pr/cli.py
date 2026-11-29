@@ -782,28 +782,37 @@ def claim_head(args, head, provider=None):
     # request finds the head of its interrupted start there and is refused at another. Read and
     # written in one transaction on the row the poller reads, so the two cannot disagree.
     try:
-        with open_queue(args) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            row = db.execute("""SELECT head, prepared FROM requests WHERE project=? AND number=? AND comment=?
-                AND status='started'""", request_row(args)).fetchone()
-            if row is None:
-                raise ReviewError("The queue has no running request for this review")
-            if row[0] and row[0] != head:
-                raise ReviewError(f"Change is at {head}, not at {row[0]}, the head of its interrupted start")
-            db.execute("UPDATE requests SET head=? WHERE project=? AND number=? AND comment=?",
-                       (head, *request_row(args)))
-            if provider is not None and row[1] is None:
-                # A fresh execution is admitted with the head it claims. A prepared replay keeps its own
-                # and never consults the provider setting.
-                try:
-                    name = provider()
-                except ValueError:
-                    name = None  # The review reports the setting itself; the claim stands without usage.
-                if name is not None and (attempt := usage.start(db, request_row(args), name)) is not None:
-                    args.usage_attempt = attempt
-            return row[1]
+        try:
+            return claim_row(args, head, provider)
+        except usage.TransactionEnded as err:
+            # The usage write ended the transaction. The claim does not depend on it: claim again without it.
+            print(f"cursor-review: review usage was not recorded: {err}", file=sys.stderr)
+            return claim_row(args, head, None)
     except sqlite3.Error as err:
         raise ReviewError(f"Review queue: {err}") from err
+
+
+def claim_row(args, head, provider):
+    with open_queue(args) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("""SELECT head, prepared FROM requests WHERE project=? AND number=? AND comment=?
+            AND status='started'""", request_row(args)).fetchone()
+        if row is None:
+            raise ReviewError("The queue has no running request for this review")
+        if row[0] and row[0] != head:
+            raise ReviewError(f"Change is at {head}, not at {row[0]}, the head of its interrupted start")
+        db.execute("UPDATE requests SET head=? WHERE project=? AND number=? AND comment=?",
+                   (head, *request_row(args)))
+        if provider is not None and row[1] is None:
+            # A fresh execution is admitted with the head it claims. A prepared replay keeps its own
+            # and never consults the provider setting.
+            try:
+                name = provider()
+            except ValueError:
+                name = None  # The review reports the setting itself; the claim stands without usage.
+            if name is not None and (attempt := usage.start(db, request_row(args), name)) is not None:
+                args.usage_attempt = attempt
+        return row[1]
 
 
 def confirm_queued_writer(args):
@@ -837,16 +846,26 @@ def prepare_publication(args, report, code, *, publication=True):
     # A restart can retry the same publication without repeating a model call or changing its text.
     # The execution's usage settles in the same transaction, so a saved publication is never unaccounted.
     try:
-        with open_queue(args) as db, db:
+        try:
+            save_prepared(args, report, code, publication, getattr(args, "usage_attempt", None))
+        except usage.TransactionEnded as err:
+            # The usage write ended the transaction. The publication does not depend on it: save it without usage.
+            print(f"cursor-review: review usage was not recorded: {err}", file=sys.stderr)
             if publication:
-                db.execute("""UPDATE requests SET prepared=? WHERE project=? AND number=? AND comment=?
-                    AND status='started' AND head=? AND prepared IS NULL""",
-                           (json.dumps([report, code]), *request_row(args), report["head"]))
-            # Only a fresh execution carries an attempt. A replay's usage was settled with its publication.
-            if attempt := getattr(args, "usage_attempt", None):
-                usage.record(db, request_row(args), attempt, report)
+                save_prepared(args, report, code, publication, None)
     except sqlite3.Error as err:
         raise ReviewError(f"Review queue: {err}") from err
+
+
+def save_prepared(args, report, code, publication, attempt):
+    with open_queue(args) as db, db:
+        if publication:
+            db.execute("""UPDATE requests SET prepared=? WHERE project=? AND number=? AND comment=?
+                AND status='started' AND head=? AND prepared IS NULL""",
+                       (json.dumps([report, code]), *request_row(args), report["head"]))
+        # Only a fresh execution carries an attempt. A replay's usage was settled with its publication.
+        if attempt:
+            usage.record(db, request_row(args), attempt, report)
 
 
 def settle(args, status):
@@ -1395,7 +1414,7 @@ def finish_request(args, report, code):
         # Nothing is published, so the usage record is advisory and a queue error must not cost the result.
         try:
             prepare_publication(args, report, code, publication=False)
-        except ReviewError as err:
+        except (ReviewError, OSError, RuntimeError) as err:  # RuntimeError: a symlink loop before Python 3.13.
             print(f"cursor-review: could not record review usage: {err}", file=sys.stderr)
     outcome_plan = report.pop("_outcome_plan", None)
     backend = report["provider"]
