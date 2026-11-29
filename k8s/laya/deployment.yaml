@@ -1,0 +1,71 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: laya
+  labels:
+    app.kubernetes.io/name: laya
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: laya
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: laya
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 45
+      # imagePullSecrets:
+      #   - name: ghcr-pull
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: laya
+          # Weights, ONNX Runtime and the exported graph are in the image; the pod needs no egress.
+          image: ghcr.io/medici-finance/assay-pr-agent-laya:main
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            # ONNX Runtime threads for one forward pass. Keep it at or below the CPU limit.
+            - name: LAYA_THREADS
+              value: "4"
+            # Forward passes at once. Each one uses LAYA_THREADS threads; more waiting
+            # requests queue for up to the request timeout and then get 503.
+            - name: LAYA_MAX_CONCURRENT
+              value: "1"
+            - name: LAYA_REQUEST_TIMEOUT_SECONDS
+              value: "30"
+          resources:
+            requests:
+              cpu: "2"
+              memory: 3Gi
+            limits:
+              cpu: "4"
+              memory: 4Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 2

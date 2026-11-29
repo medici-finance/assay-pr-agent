@@ -1,0 +1,148 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log"
+	"mime"
+	"net/http"
+	"sync/atomic"
+	"time"
+
+	"github.com/NandhaKishorM/laya/laya-go/schema"
+)
+
+// Classifier answers questions about one state. *agent.Agent satisfies it through laya().
+type Classifier interface {
+	Predict(ctx context.Context, state string, qs schema.Questions) (schema.Prediction, error)
+}
+
+// Server is the HTTP surface. It answers 503 on /readyz and /v1/classify until SetClassifier
+// has been called.
+type Server struct {
+	limits     Limits
+	timeout    time.Duration
+	model      ResponseModel
+	slots      chan struct{}
+	classifier atomic.Pointer[Classifier]
+	logf       func(format string, args ...any)
+}
+
+// NewServer returns a server that runs at most concurrent predictions at once; a request waits
+// for a slot for at most its timeout.
+func NewServer(lim Limits, timeout time.Duration, concurrent int, model ResponseModel) *Server {
+	return &Server{
+		limits:  lim,
+		timeout: timeout,
+		model:   model,
+		slots:   make(chan struct{}, concurrent),
+		logf:    log.Printf,
+	}
+}
+
+// SetClassifier marks the model loaded.
+func (s *Server) SetClassifier(c Classifier) { s.classifier.Store(&c) }
+
+func (s *Server) loaded() Classifier {
+	if p := s.classifier.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+// Handler routes the three endpoints.
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		if s.loaded() == nil {
+			writeError(w, http.StatusServiceUnavailable, "model is loading")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
+	})
+	mux.HandleFunc("POST /v1/classify", s.classify)
+	return mux
+}
+
+func (s *Server) classify(w http.ResponseWriter, r *http.Request) {
+	if mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mt != "application/json" {
+		writeError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
+		return
+	}
+	if r.ContentLength > s.limits.MaxBodyBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, "request body is too large")
+		return
+	}
+	c := s.loaded()
+	if c == nil {
+		w.Header().Set("Retry-After", "10")
+		writeError(w, http.StatusServiceUnavailable, "model is loading")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), s.timeout)
+	defer cancel()
+	req, err := decodeRequest(http.MaxBytesReader(w, r.Body, s.limits.MaxBodyBytes+1), s.limits)
+	if err != nil {
+		var re *RequestError
+		var mbe *http.MaxBytesError
+		switch {
+		case errors.As(err, &re):
+			writeError(w, re.Status, re.Message)
+		case errors.As(err, &mbe):
+			writeError(w, http.StatusRequestEntityTooLarge, "request body is too large")
+		default:
+			writeError(w, http.StatusBadRequest, "cannot read request body")
+		}
+		return
+	}
+	select {
+	case s.slots <- struct{}{}:
+	case <-ctx.Done():
+		w.Header().Set("Retry-After", "5")
+		writeError(w, http.StatusServiceUnavailable, "busy: no inference slot became free in time")
+		return
+	}
+	start := time.Now()
+	pred, err := c.Predict(ctx, req.state, req.schema)
+	<-s.slots
+	if err != nil {
+		if ctx.Err() != nil {
+			writeError(w, http.StatusGatewayTimeout, "inference did not finish in time")
+			return
+		}
+		var qe *schema.QuestionError
+		if errors.As(err, &qe) {
+			writeError(w, http.StatusBadRequest, qe.Error())
+			return
+		}
+		s.logf("classify: inference failed: %v", err)
+		writeError(w, http.StatusInternalServerError, "inference failed")
+		return
+	}
+	resp, err := buildResponse(req, pred, s.model)
+	if err != nil {
+		s.logf("classify: %v", err)
+		writeError(w, http.StatusInternalServerError, "inference returned an unusable answer")
+		return
+	}
+	// Only sizes and timing: the state and the questions may hold private repository text.
+	s.logf("classify: questions=%d state_bytes=%d input_tokens=%d truncated=%t took=%s",
+		len(req.questions), len(req.state), resp.Usage.InputTokens, resp.Usage.Truncated,
+		time.Since(start).Round(time.Millisecond))
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}

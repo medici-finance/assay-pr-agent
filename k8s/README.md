@@ -95,6 +95,55 @@ kubectl exec -n pr-agent deploy/pr-agent -c setup -- touch /state/.reauth
   the setup port with your own Traefik `IngressRoute` (limit it to the Traefik
   namespace).
 
+## Laya classification service
+
+`k8s/laya/` is an optional, separate Kustomization for the
+[Laya service](../laya-service/README.md): typed `choice`, `yesno` and `score`
+questions about a text, answered on CPU in the cluster with a probability per
+option. It is not listed in `k8s/kustomization.yaml`, so Flux does not apply it
+unless you add it. Apply it after `pr-agent.yaml` has created the namespace:
+
+```sh
+kubectl apply -k k8s/laya
+kubectl -n pr-agent rollout status deploy/laya
+```
+
+Other pods in the `pr-agent` namespace call it at:
+
+```
+http://laya.pr-agent.svc:8080/v1/classify
+```
+
+```sh
+kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
+  http://laya.pr-agent.svc:8080/v1/classify -H 'Content-Type: application/json' \
+  -d '{"state":"cleanup() ignores the error from os.Remove","questions":[{"id":"severity","type":"choice","instructions":"How severe is this review finding?","options":["nit","low","medium","high"]}]}'
+```
+
+- Image: `ghcr.io/medici-finance/assay-pr-agent-laya:main`, published by
+  `.github/workflows/laya-container.yml`. The weights, ONNX Runtime and the
+  exported graph are in the image; the pod downloads nothing.
+- No authentication. The `laya` NetworkPolicy admits only pods of the
+  `pr-agent` namespace, on port 8080, and denies all egress, DNS included.
+  NetworkPolicy does not filter the kubelet's probes from the node.
+- `pr-agent-egress` blocks private ranges, which include the pod and Service
+  networks, so `pr-agent-to-laya` adds one egress rule for the `pr-agent` pods:
+  the `laya` pods on 8080. A client in another namespace (for example
+  `pr-agent-isolated`) needs a `namespaceSelector` entry in the `laya` ingress
+  rule and an egress rule of its own.
+- Resources: requests 2 CPU and 3Gi, limits 4 CPU and 4Gi, with
+  `LAYA_THREADS=4`. Measured locally the process holds 1.5 GiB after short
+  requests and 2.4 GiB after the largest request the defaults admit. A short
+  finding takes well under a second; eight questions over a state that fills
+  the 512-token window took up to about 20 seconds. `LAYA_MAX_CONCURRENT=1`
+  runs one forward pass at a time; other requests wait up to
+  `LAYA_REQUEST_TIMEOUT_SECONDS` and then get `503`.
+- `/healthz` (liveness) answers as soon as the process serves HTTP; `/readyz`
+  (readiness) once the model is loaded, about 3 seconds after start.
+- Runs as UID 65532 with a read-only root filesystem, no capabilities and the
+  `RuntimeDefault` seccomp profile, within the namespace's `restricted` Pod
+  Security level. It needs no writable volume.
+
 ## Isolated reviewer and shepherd
 
 Use the standalone `k8s/isolated` Kustomization for the separate setup,

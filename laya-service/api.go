@@ -1,0 +1,410 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"regexp"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/NandhaKishorM/laya/laya-go/schema"
+)
+
+// Question types this service accepts. yesno is laya's "noul".
+const (
+	typeChoice = "choice"
+	typeYesNo  = "yesno"
+	typeScore  = "score"
+)
+
+// Limits bounds one request. Every field must be positive.
+type Limits struct {
+	MaxBodyBytes        int64
+	MaxStateBytes       int
+	MaxQuestions        int
+	MaxOptions          int
+	MaxInstructionBytes int
+	MaxLabelBytes       int
+}
+
+// DefaultLimits are the limits used when the environment sets none. The English checkpoint reads
+// at most 512 tokens per question, so a longer state is truncated (and reported as such in
+// usage); the state cap only stops a client from making the tokenizer chew on megabytes.
+var DefaultLimits = Limits{
+	MaxBodyBytes:        256 << 10,
+	MaxStateBytes:       64 << 10,
+	MaxQuestions:        8,
+	MaxOptions:          32,
+	MaxInstructionBytes: 2048,
+	MaxLabelBytes:       256,
+}
+
+var questionID = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
+
+// ClassifyRequest is the body of POST /v1/classify.
+type ClassifyRequest struct {
+	State     *string           `json:"state"`
+	Questions []RequestQuestion `json:"questions"`
+}
+
+// RequestQuestion is one question. Options are the answer labels: for a choice the options to pick
+// from, for a score the ordered levels (index 0 first), for a yesno the optional pair of labels
+// [yes-label, no-label] the answer is reported under (default ["yes", "no"]). Descriptions map a
+// label to the text the model is shown for it (choice and yesno only).
+type RequestQuestion struct {
+	ID           string            `json:"id"`
+	Type         string            `json:"type"`
+	Instructions string            `json:"instructions"`
+	Options      []string          `json:"options"`
+	Descriptions map[string]string `json:"descriptions"`
+}
+
+// RequestError is a client error: the request is refused with its status and message.
+type RequestError struct {
+	Status  int
+	Message string
+}
+
+func (e *RequestError) Error() string { return e.Message }
+
+func badRequest(format string, args ...any) *RequestError {
+	return &RequestError{Status: 400, Message: fmt.Sprintf(format, args...)}
+}
+
+// question is one validated question: what to ask the model and how to report its answer.
+type question struct {
+	id     string
+	typ    string
+	labels []string // response labels, in option order; yesno: [yes, no]
+}
+
+// parsedRequest is a validated request.
+type parsedRequest struct {
+	state     string
+	questions []question
+	schema    schema.Questions
+}
+
+// decodeRequest reads and validates one request body, which must already be bounded by the caller.
+func decodeRequest(body io.Reader, lim Limits) (*parsedRequest, error) {
+	data, err := io.ReadAll(io.LimitReader(body, lim.MaxBodyBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > lim.MaxBodyBytes {
+		return nil, &RequestError{Status: 413, Message: fmt.Sprintf("request body is larger than %d bytes", lim.MaxBodyBytes)}
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	var req ClassifyRequest
+	if err := dec.Decode(&req); err != nil {
+		return nil, badRequest("invalid JSON body: %v", err)
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, badRequest("invalid JSON body: unexpected data after the request object")
+	}
+	return validate(&req, lim)
+}
+
+func validate(req *ClassifyRequest, lim Limits) (*parsedRequest, error) {
+	if req.State == nil {
+		return nil, badRequest("state is required")
+	}
+	state := *req.State
+	if strings.TrimSpace(state) == "" {
+		return nil, badRequest("state must not be empty")
+	}
+	if len(state) > lim.MaxStateBytes {
+		return nil, &RequestError{Status: 413, Message: fmt.Sprintf("state is larger than %d bytes", lim.MaxStateBytes)}
+	}
+	if !utf8.ValidString(state) {
+		return nil, badRequest("state is not valid UTF-8")
+	}
+	if len(req.Questions) == 0 {
+		return nil, badRequest("questions must hold at least one question")
+	}
+	if len(req.Questions) > lim.MaxQuestions {
+		return nil, &RequestError{Status: 413, Message: fmt.Sprintf("at most %d questions per request", lim.MaxQuestions)}
+	}
+	out := &parsedRequest{state: state}
+	entries := make([]schema.Entry, 0, len(req.Questions))
+	seen := make(map[string]bool, len(req.Questions))
+	for i, rq := range req.Questions {
+		if !questionID.MatchString(rq.ID) {
+			return nil, badRequest("questions[%d]: id must match %s", i, questionID)
+		}
+		if seen[rq.ID] {
+			return nil, badRequest("questions[%d]: duplicate id %q", i, rq.ID)
+		}
+		seen[rq.ID] = true
+		q, sq, err := buildQuestion(rq, lim)
+		if err != nil {
+			return nil, badRequest("question %q: %s", rq.ID, err.Error())
+		}
+		out.questions = append(out.questions, q)
+		entries = append(entries, schema.Ask(rq.ID, sq))
+	}
+	qs, err := schema.NewQuestions(entries...)
+	if err != nil {
+		return nil, badRequest("%v", err)
+	}
+	out.schema = qs
+	return out, nil
+}
+
+func checkText(what, s string, max int) error {
+	if strings.TrimSpace(s) == "" {
+		return fmt.Errorf("%s must not be empty", what)
+	}
+	if len(s) > max {
+		return fmt.Errorf("%s is longer than %d bytes", what, max)
+	}
+	if !utf8.ValidString(s) {
+		return fmt.Errorf("%s is not valid UTF-8", what)
+	}
+	return nil
+}
+
+func checkLabels(labels []string, lim Limits) error {
+	seen := make(map[string]bool, len(labels))
+	for i, l := range labels {
+		if err := checkText(fmt.Sprintf("options[%d]", i), l, lim.MaxLabelBytes); err != nil {
+			return err
+		}
+		if seen[l] {
+			return fmt.Errorf("options[%d]: duplicate option %q", i, l)
+		}
+		seen[l] = true
+	}
+	return nil
+}
+
+func checkDescriptions(desc map[string]string, labels []string, lim Limits) error {
+	known := make(map[string]bool, len(labels))
+	for _, l := range labels {
+		known[l] = true
+	}
+	for k, v := range desc {
+		if !known[k] {
+			return fmt.Errorf("descriptions: %q is not one of the options", k)
+		}
+		if err := checkText(fmt.Sprintf("descriptions[%q]", k), v, lim.MaxInstructionBytes); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func buildQuestion(rq RequestQuestion, lim Limits) (question, schema.Question, error) {
+	if err := checkText("instructions", rq.Instructions, lim.MaxInstructionBytes); err != nil {
+		return question{}, schema.Question{}, err
+	}
+	q := question{id: rq.ID, typ: rq.Type}
+	var sq schema.Question
+	var err error
+	switch rq.Type {
+	case typeChoice, typeScore:
+		// The exported graph needs at least two option markers per row.
+		if len(rq.Options) < 2 {
+			return q, sq, errors.New("needs at least 2 options")
+		}
+		if len(rq.Options) > lim.MaxOptions {
+			return q, sq, fmt.Errorf("at most %d options", lim.MaxOptions)
+		}
+		if err := checkLabels(rq.Options, lim); err != nil {
+			return q, sq, err
+		}
+		q.labels = append([]string(nil), rq.Options...)
+		if rq.Type == typeChoice {
+			if err := checkDescriptions(rq.Descriptions, rq.Options, lim); err != nil {
+				return q, sq, err
+			}
+			opts := make([]schema.Option, len(rq.Options))
+			for i, l := range rq.Options {
+				opts[i] = schema.Option{Label: l}
+				if d, ok := rq.Descriptions[l]; ok {
+					opts[i].Criterion = d
+				}
+			}
+			sq, err = schema.Choice(rq.Instructions, opts...)
+		} else {
+			if len(rq.Descriptions) > 0 {
+				return q, sq, errors.New("descriptions are not supported for score; the options are the level texts")
+			}
+			levels := make([]any, len(rq.Options))
+			for i, l := range rq.Options {
+				levels[i] = l
+			}
+			sq, err = schema.Score(rq.Instructions, levels...)
+		}
+	case typeYesNo:
+		labels := rq.Options
+		if len(labels) == 0 {
+			labels = []string{"yes", "no"}
+		} else if len(labels) != 2 {
+			return q, sq, errors.New("options must be omitted or be the two labels [yes-label, no-label]")
+		}
+		if err := checkLabels(labels, lim); err != nil {
+			return q, sq, err
+		}
+		if err := checkDescriptions(rq.Descriptions, labels, lim); err != nil {
+			return q, sq, err
+		}
+		q.labels = append([]string(nil), labels...)
+		spec := schema.NoulSpec{}
+		if d, ok := rq.Descriptions[labels[0]]; ok {
+			spec.True = d
+		}
+		if d, ok := rq.Descriptions[labels[1]]; ok {
+			spec.False = d
+		}
+		sq, err = schema.NoulWith(rq.Instructions, spec)
+	case "":
+		return q, sq, errors.New("type is required (choice, yesno or score)")
+	default:
+		return q, sq, fmt.Errorf("unknown type %q (choice, yesno or score)", rq.Type)
+	}
+	if err != nil {
+		return q, sq, err
+	}
+	return q, sq, nil
+}
+
+// Probabilities is label -> probability, written in option order.
+type Probabilities struct {
+	Labels []string
+	P      []float64
+}
+
+// MarshalJSON writes the object with its keys in option order.
+func (p Probabilities) MarshalJSON() ([]byte, error) {
+	var b bytes.Buffer
+	b.WriteByte('{')
+	for i, l := range p.Labels {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		k, err := json.Marshal(l)
+		if err != nil {
+			return nil, err
+		}
+		b.Write(k)
+		b.WriteByte(':')
+		b.WriteString(strconv.FormatFloat(p.P[i], 'f', -1, 64))
+	}
+	b.WriteByte('}')
+	return b.Bytes(), nil
+}
+
+// ResponseAnswer is the answer to one question.
+type ResponseAnswer struct {
+	ID            string        `json:"id"`
+	Type          string        `json:"type"`
+	Answer        string        `json:"answer"`
+	Probabilities Probabilities `json:"probabilities"`
+	// Score is the expected level index sum(i * p[i]); score questions only.
+	Score *float64 `json:"score,omitempty"`
+	// AnswerConfidence is the probability of the reported answer; Confidence is laya's per-type
+	// confidence (normalised entropy for choice and score, max(p, 1-p) for yesno).
+	AnswerConfidence float64 `json:"answer_confidence"`
+	Confidence       float64 `json:"confidence"`
+}
+
+// ResponseUsage reports what the model read.
+type ResponseUsage struct {
+	InputTokens        int      `json:"input_tokens"`
+	StateTokens        int      `json:"state_tokens"`
+	StateTokensDropped int      `json:"state_tokens_dropped"`
+	Truncated          bool     `json:"truncated"`
+	TruncatedQuestions []string `json:"truncated_questions"`
+}
+
+// ResponseModel names the checkpoint that answered.
+type ResponseModel struct {
+	Name     string `json:"name"`
+	Revision string `json:"revision"`
+}
+
+// ClassifyResponse is the body of a successful POST /v1/classify.
+type ClassifyResponse struct {
+	Answers []ResponseAnswer `json:"answers"`
+	Usage   ResponseUsage    `json:"usage"`
+	Model   ResponseModel    `json:"model"`
+}
+
+func round4(x float64) float64 { return math.Round(x*1e4) / 1e4 }
+
+// buildResponse maps laya's prediction onto the questions of req, in request order.
+func buildResponse(req *parsedRequest, pred schema.Prediction, model ResponseModel) (*ClassifyResponse, error) {
+	resp := &ClassifyResponse{Model: model}
+	for _, q := range req.questions {
+		ans, ok := pred.Answers.Get(q.id)
+		if !ok {
+			return nil, fmt.Errorf("model returned no answer for question %q", q.id)
+		}
+		ra := ResponseAnswer{ID: q.id, Type: q.typ}
+		base := ans.Base()
+		ra.AnswerConfidence, ra.Confidence = base.AnswerConfidence, base.Confidence
+		var probs []float64
+		switch a := ans.(type) {
+		case *schema.ChoiceAnswer:
+			if q.typ != typeChoice {
+				return nil, fmt.Errorf("question %q: model returned a choice answer", q.id)
+			}
+			probs = probabilities(a.Probabilities)
+		case *schema.ScoreAnswer:
+			if q.typ != typeScore {
+				return nil, fmt.Errorf("question %q: model returned a score answer", q.id)
+			}
+			probs = probabilities(a.Probabilities)
+			s := a.Score
+			ra.Score = &s
+		case *schema.NoulAnswer:
+			if q.typ != typeYesNo {
+				return nil, fmt.Errorf("question %q: model returned a yes/no answer", q.id)
+			}
+			probs = []float64{a.Noul, round4(1 - a.Noul)}
+		default:
+			return nil, fmt.Errorf("question %q: unknown answer type %T", q.id, ans)
+		}
+		if len(probs) != len(q.labels) {
+			return nil, fmt.Errorf("question %q: model returned %d probabilities for %d options", q.id, len(probs), len(q.labels))
+		}
+		best := 0
+		for i, p := range probs {
+			if math.IsNaN(p) || math.IsInf(p, 0) {
+				return nil, fmt.Errorf("question %q: model returned a non-finite probability", q.id)
+			}
+			if p > probs[best] {
+				best = i
+			}
+		}
+		ra.Answer = q.labels[best]
+		ra.Probabilities = Probabilities{Labels: q.labels, P: probs}
+		resp.Answers = append(resp.Answers, ra)
+	}
+	u := pred.Usage
+	resp.Usage = ResponseUsage{
+		InputTokens:        u.InputTokens,
+		StateTokens:        u.StateTokens,
+		StateTokensDropped: u.StateTokensDropped,
+		Truncated:          u.Truncated,
+		TruncatedQuestions: append([]string{}, u.TruncatedQuestions...),
+	}
+	return resp, nil
+}
+
+// probabilities reads laya's probabilities in label (level) order, which is the order the
+// options were given in.
+func probabilities(ps schema.Probabilities) []float64 {
+	out := make([]float64, len(ps))
+	for i, p := range ps {
+		out[i] = p.P
+	}
+	return out
+}

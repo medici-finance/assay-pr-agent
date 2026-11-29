@@ -1,0 +1,178 @@
+// Command laya-service serves the Laya decision model over HTTP: POST /v1/classify answers typed
+// choice, yes/no and score questions about one text with a probability per option. The model runs
+// in process on ONNX Runtime's CPU provider; nothing is sent anywhere else.
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"strconv"
+	"syscall"
+	"time"
+
+	"github.com/NandhaKishorM/laya/laya-go/agent"
+	"github.com/NandhaKishorM/laya/laya-go/onnx"
+	"github.com/NandhaKishorM/laya/laya-go/schema"
+)
+
+type config struct {
+	addr       string
+	checkpoint string
+	graph      string
+	threads    int
+	concurrent int
+	perPass    int
+	timeout    time.Duration
+	limits     Limits
+	model      ResponseModel
+}
+
+func envString(name, def string) string {
+	if v := os.Getenv(name); v != "" {
+		return v
+	}
+	return def
+}
+
+func envInt(name string, def int) (int, error) {
+	v := os.Getenv(name)
+	if v == "" {
+		return def, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("%s must be a non-negative integer, got %q", name, v)
+	}
+	return n, nil
+}
+
+func envPositive(name string, def int) (int, error) {
+	n, err := envInt(name, def)
+	if err == nil && n == 0 {
+		err = fmt.Errorf("%s must be positive", name)
+	}
+	return n, err
+}
+
+func loadConfig() (config, error) {
+	c := config{
+		addr:       envString("LAYA_LISTEN", ":8080"),
+		checkpoint: envString("LAYA_CHECKPOINT_DIR", "/opt/laya/checkpoint"),
+		graph:      envString("LAYA_ONNX_PATH", "/opt/laya/onnx/laya.onnx"),
+		limits:     DefaultLimits,
+		model: ResponseModel{
+			Name:     envString("LAYA_MODEL_NAME", "convaiinnovations/laya"),
+			Revision: envString("LAYA_MODEL_REVISION", "unknown"),
+		},
+	}
+	var errs []error
+	var err error
+	collect := func(e error) {
+		if e != nil {
+			errs = append(errs, e)
+		}
+	}
+	c.threads, err = envInt("LAYA_THREADS", 0)
+	collect(err)
+	c.concurrent, err = envPositive("LAYA_MAX_CONCURRENT", 1)
+	collect(err)
+	c.perPass, err = envPositive("LAYA_QUESTIONS_PER_PASS", 4)
+	collect(err)
+	secs, err := envPositive("LAYA_REQUEST_TIMEOUT_SECONDS", 30)
+	collect(err)
+	c.timeout = time.Duration(secs) * time.Second
+	body, err := envPositive("LAYA_MAX_BODY_BYTES", int(c.limits.MaxBodyBytes))
+	collect(err)
+	c.limits.MaxBodyBytes = int64(body)
+	c.limits.MaxStateBytes, err = envPositive("LAYA_MAX_STATE_BYTES", c.limits.MaxStateBytes)
+	collect(err)
+	c.limits.MaxQuestions, err = envPositive("LAYA_MAX_QUESTIONS", c.limits.MaxQuestions)
+	collect(err)
+	c.limits.MaxOptions, err = envPositive("LAYA_MAX_OPTIONS", c.limits.MaxOptions)
+	collect(err)
+	if c.limits.MaxOptions < 2 {
+		collect(errors.New("LAYA_MAX_OPTIONS must be at least 2"))
+	}
+	if c.limits.MaxStateBytes > int(c.limits.MaxBodyBytes) {
+		collect(errors.New("LAYA_MAX_STATE_BYTES must not exceed LAYA_MAX_BODY_BYTES"))
+	}
+	return c, errors.Join(errs...)
+}
+
+// laya adapts *agent.Agent to Classifier.
+type laya struct {
+	a       *agent.Agent
+	perPass int
+}
+
+func (l laya) Predict(ctx context.Context, state string, qs schema.Questions) (schema.Prediction, error) {
+	return predictInChunks(ctx, qs, l.perPass, func(ctx context.Context, sub schema.Questions) (schema.Prediction, error) {
+		return l.a.Predict(ctx, state, sub)
+	})
+}
+
+func openModel(c config) (*agent.Agent, error) {
+	var opts []onnx.Option
+	if c.threads > 0 {
+		opts = append(opts, onnx.WithIntraOpThreads(c.threads))
+	}
+	sess, err := onnx.Open(c.graph, opts...)
+	if err != nil {
+		return nil, err
+	}
+	// agent.Open closes the session when it fails.
+	return agent.Open(os.DirFS(c.checkpoint), sess)
+}
+
+func main() {
+	log.SetFlags(log.LstdFlags | log.LUTC)
+	c, err := loadConfig()
+	if err != nil {
+		log.Fatalf("configuration: %v", err)
+	}
+	srv := NewServer(c.limits, c.timeout, c.concurrent, c.model)
+	httpServer := &http.Server{
+		Addr:              c.addr,
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      c.timeout + 15*time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    16 << 10,
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+
+	failed := make(chan error, 2)
+	go func() {
+		start := time.Now()
+		a, err := openModel(c)
+		if err != nil {
+			failed <- fmt.Errorf("loading the model: %w", err)
+			return
+		}
+		srv.SetClassifier(laya{a: a, perPass: c.perPass})
+		log.Printf("model %s@%s loaded in %s", c.model.Name, c.model.Revision, time.Since(start).Round(time.Millisecond))
+	}()
+	go func() {
+		log.Printf("listening on %s", c.addr)
+		if err := httpServer.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+			failed <- err
+		}
+	}()
+	select {
+	case err := <-failed:
+		log.Fatal(err)
+	case <-ctx.Done():
+	}
+	shutdown, cancel := context.WithTimeout(context.Background(), c.timeout+5*time.Second)
+	defer cancel()
+	if err := httpServer.Shutdown(shutdown); err != nil {
+		log.Printf("shutdown: %v", err)
+	}
+}
