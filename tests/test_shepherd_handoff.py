@@ -602,6 +602,18 @@ class HandoffTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT attempts,disposition FROM handoff_rechecks").fetchone(),
                              (3, "needs-human"))
 
+    def test_inconclusive_final_probe_renamed_to_pending_is_not_replayed_into_settlement(self):
+        path = self.inconclusive_final_probe([httpx.ReadTimeout("forge"), httpx.ConnectError("forge"), "d"*40])
+        self.assertIs(json.loads(path.with_suffix(".needs-human").read_text())["inconclusive"], True)
+        path.with_suffix(".needs-human").replace(path)
+        runtime = self.runtime()
+        with patch("cursor_pr.shepherd_queue.time.time", return_value=1300):
+            runtime.reconcile_inactive()
+        self.assertFalse(path.exists())
+        self.assertFalse(path.with_suffix(".reported").exists())
+        self.assertTrue(path.with_suffix(".needs-human").is_file())
+        self.assertEqual(self.queue.inactive_pushes(self.project), [(73, 11, self.next)])
+
     def test_ledger_numbers_each_reserved_probe(self):
         self.assertTrue(self.worker.admit_push(self.job, self.head, self.next, kind="merge"))
         self.queue.commands(*self.job[:2], [(12, 17, "/shepherd stop")])

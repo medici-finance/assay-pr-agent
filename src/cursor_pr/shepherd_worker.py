@@ -285,7 +285,9 @@ class Worker:
             candidate = observation["candidate"]
             if (path != self.observation_path(job, candidate) or not valid_sha(candidate) or not valid_sha(observation["tip"])
                     or not all(type(n) is int and n > 0 for n in job[1:]) or type(observation["present"]) is not bool
-                    or type(observation["reports"]) is not int or not 0 <= observation["reports"] <= 3):
+                    or type(observation["reports"]) is not int or not 0 <= observation["reports"] <= 3
+                    or observation.get("inconclusive", False) is not False):
+                # An inconclusive final probe must never be replayed into a settlement.
                 raise ValueError("Invalid private probe observation")
             if observation["reports"] < 3:
                 observation["reports"] += 1
@@ -350,7 +352,8 @@ class Worker:
                         # the operator instead of reporting it for settlement.
                         durable_private_file(path.with_suffix(".needs-human"), json.dumps({
                             "number": number, "comment": comment, "candidate": candidate, "tip": tip,
-                            "present": False, "reports": 0, "negative_reads": record["negative_reads"]}))
+                            "present": False, "reports": 0, "inconclusive": True,
+                            "negative_reads": record["negative_reads"]}))
                         log.warning("Inconclusive final probe needs inspection for %s %s", project, number)
                         continue
                 if remote:
