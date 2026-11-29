@@ -1,4 +1,4 @@
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import io
 import json
 from dataclasses import replace
@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from cursor_pr import cli, source
+from cursor_pr import cli, engine, source
 from cursor_pr.config import AutoReview, load_config, project_from
 from cursor_pr.discovery import automatic_head, discover_automatic, poll_project
 from cursor_pr.poll import Jobs, cycle, run_review
@@ -264,6 +264,27 @@ class AutomaticReviewTests(unittest.TestCase):
                 if total < per_read:
                     self.assertTrue(any(args[1] < per_read for args, _ in read.call_args_list))
 
+    def test_mutable_attributes_cannot_hide_automatic_text_patches(self):
+        self.history()
+        script = self.state / "script.py"
+        script.write_text("before = 1\n")
+        self.git("add", script.name)
+        self.git("commit", "-qm", "before")
+        base = self.git("rev-parse", "HEAD")
+        script.write_text("after = 1\n")
+        binary = self.state / "raw.bin"
+        binary.write_bytes(b"\0new")
+        self.git("add", script.name, binary.name)
+        self.git("commit", "-qm", "after")
+        head = self.git("rev-parse", "HEAD")
+        (self.state / ".git" / "info" / "attributes").write_text("*.py -diff\n")
+        self.assertIn("Binary files", self.git("diff", base, head, "--", script.name))
+        change = automatic_git_change(self.state, self.state, self.detail(headSha=head), base)
+        files = {file.path: file for file in change.files}
+        self.assertIn("+after = 1", files[script.name].patch)
+        self.assertTrue(files[binary.name].patch_unavailable)
+        self.assertFalse(files[binary.name].known_no_text)
+
     def test_gitlab_resolves_the_allowed_target_by_exact_branch_api(self):
         row = self.row | dict(provider="gitlab", url="https://gitlab.com/acme/api")
         row["auto_review"] = row["auto_review"] | {"target_branches": ["release/stable"]}
@@ -283,6 +304,39 @@ class AutomaticReviewTests(unittest.TestCase):
             branch.json.return_value["name"] = "outside-policy"
             with self.assertRaisesRegex(ReviewError, "no immutable revision"):
                 automatic_snapshot("acme/api#3", url, project, HEAD)
+
+    def test_gitlab_rechecks_the_mr_after_looking_up_its_target(self):
+        project = project_from(self.row | dict(provider="gitlab", url="https://gitlab.com/acme/api"))
+        original = self.detail(project)
+        target = Mock()
+        target.json.return_value = {"name": "main", "commit": {"id": NEXT}}
+        url = project.change_url(3)
+        for updated in (original | {"draft": True}, original | {"baseRef": "release/stable"}):
+            with self.subTest(updated=updated), \
+                 patch.dict(os.environ, {"GITLAB_API_BASE": "https://gitlab.com/api/v4"}), \
+                 patch("cursor_pr.source.run_forge", side_effect=[original, updated]) as metadata, \
+                 patch("cursor_pr.source.reviewer_token", return_value="fixture"), \
+                 patch("cursor_pr.source.httpx.get", return_value=target):
+                with self.assertRaisesRegex(ReviewError, "eligibility changed during the target lookup"):
+                    automatic_snapshot("acme/api#3", url, project, HEAD)
+                self.assertEqual(metadata.call_count, 2)
+
+    def test_each_uncached_pass_rechecks_automatic_policy_before_billing(self):
+        context = self.detail()
+        args = SimpleNamespace(automatic_review_snapshot=(context, NEXT), explain_dropped=False,
+                               model=None, cache_dir=self.state / "cache", change="acme/api#3",
+                               expected_change_url=context["url"], forge_project=self.project, expected_head=HEAD)
+        first, second = {}, {}
+        with patch.object(cli, "automatic_snapshot", side_effect=[(context, NEXT), (context, HEAD)]) as refresh, \
+             patch.object(engine, "invoke", return_value={"findings": [], "cursor_usage": None}) as provider:
+            result, error = cli.run_pass(first, "first prompt", {}, args, context["url"], cap=3, timeout=120)
+            self.assertEqual((result["findings"], error, first["state"]), ([], None, "called"))
+            result, error = cli.run_pass(second, "second prompt", {}, args, context["url"], cap=3, timeout=120)
+            self.assertIsNone(result)
+            self.assertIn("eligibility changed", error)
+            self.assertEqual((second["state"], second["model_invocations"]), ("failed", 0))
+            self.assertEqual(refresh.call_count, 2)
+            provider.assert_called_once()
 
     def test_discovery_rotates_and_manual_jobs_have_priority(self):
         with patch("cursor_pr.discovery.automatic_head", return_value=HEAD) as eligible:
@@ -389,6 +443,46 @@ class AutomaticReviewTests(unittest.TestCase):
                         complete_target, complete_source, self.detail(headSha=head, baseRef="release/stable"), target)
                     self.assertEqual((change.head, change.base, change.patch_base), (head, target, base))
             self.assertEqual([call.args[3] for call in fetch.call_args_list], list(refs))
+
+    def test_automatic_checks_and_drift_use_the_divergent_verified_target_checkout(self):
+        common, _, head = self.history()
+        target = self.state / "target"
+        subprocess.run(["git", "clone", "-q", "--no-local", str(self.state), str(target)], check=True)
+        subprocess.run(["git", "-C", str(target), "checkout", "-q", "--detach", common], check=True)
+        subprocess.run(["git", "-C", str(target), "-c", "user.name=Fixture",
+                        "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty",
+                        "-qm", "release advanced"], check=True)
+        base = subprocess.check_output(["git", "-C", str(target), "rev-parse", "HEAD"], text=True).strip()
+        project = replace(self.project, auto_review=replace(self.project.auto_review,
+                                                            target_branches=frozenset({"release/stable"})))
+        detail = self.detail(project, headSha=head, baseSha=base, baseRef="release/stable")
+        active = False
+
+        @contextmanager
+        def verified_target(*args):
+            nonlocal active
+            active = True
+            try:
+                yield target
+            finally:
+                active = False
+
+        def scan(*args, base_root, base):
+            self.assertTrue(active)
+            self.assertEqual((base_root, base), (target, common))
+            return []
+
+        self.discover(head, project=project, baseRef="release/stable")
+        with patch.object(cli, "target_checkout", side_effect=verified_target), \
+             patch.object(cli, "scan_files", side_effect=scan) as scans, \
+             patch.object(engine, "invoke") as provider:
+            output, failure = self.cli_dispatch(detail, detail, project)
+            report = json.loads(output)
+            self.assertEqual((report["drift"]["state"], report["drift"]["base"], report["drift"]["behind"]),
+                             ("complete", base, 1), failure)
+            scans.assert_called_once()
+            provider.assert_not_called()
+        self.assertFalse(active)
 
     def test_same_head_retarget_before_publish_suppresses_all_forge_writes_and_keeps_attempt(self):
         base, _, last = self.history()

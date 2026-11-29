@@ -267,6 +267,8 @@ def run_pass(row, prompt, anchors, args, source, *, cap, timeout, originals=None
     before = engine.started
     if args.explain_dropped and originals is None:
         options["explain_dropped"] = True
+    if (automatic := getattr(args, "automatic_review_snapshot", None)) is not None:
+        options["before_invoke"] = partial(confirm_automatic_snapshot, args, automatic)
     try:
         answer, cached = review(prompt, args.model, anchors, args.cache_dir, source,
                                 limit=cap, timeout=timeout, originals=originals, **options)
@@ -848,7 +850,7 @@ def execute_review(args, verification_resources):
         raise ReviewError("--expected-change-url requires --change")
     if args.go_analysis_producer and not args.expected_change_url:
         raise ReviewError("--go-analysis-producer requires --expected-change-url")
-    automatic_checkout = None
+    automatic_checkout, base_checkout = None, root
     if args.change:
         project = getattr(args, "forge_project", None)
         if args.request and request_row(args)[2] == 0:
@@ -858,8 +860,9 @@ def execute_review(args, verification_resources):
             number = args.change.rsplit("#", 1)[1]
             automatic_checkout = verification_resources.enter_context(scan_checkout(
                 root, project, number, expected_head, full_history=True))
-            with target_checkout(root, automatic_checkout, project, first["baseRef"], target) as base_checkout:
-                change = automatic_git_change(base_checkout, automatic_checkout, first, target)
+            base_checkout = verification_resources.enter_context(
+                target_checkout(root, automatic_checkout, project, first["baseRef"], target))
+            change = automatic_git_change(base_checkout, automatic_checkout, first, target)
             args.automatic_review_snapshot = first, target
             confirm_automatic_snapshot(args, args.automatic_review_snapshot)
         else:
@@ -906,12 +909,12 @@ def execute_review(args, verification_resources):
             checkout = resources.enter_context(scan_checkout(root, project, number, change.head))
             if hasattr(args, "sarif_resources"):
                 args.sarif_checkout = checkout
-        patch_base = drift.patch_base(root, checkout, change)
+        patch_base = drift.patch_base(base_checkout, checkout, change)
         if args.change:
-            all_files = classify_absent(checkout, change.head, all_files, base_root=root, base=patch_base,
+            all_files = classify_absent(checkout, change.head, all_files, base_root=base_checkout, base=patch_base,
                                         supplied_base=bool(change.patch_base))
             files = all_files[:len(files)]
-        checks = scan_files(checkout, change.head, files, base_root=root, base=patch_base)
+        checks = scan_files(checkout, change.head, files, base_root=base_checkout, base=patch_base)
         deadline = time.monotonic() + 180
         for tool, path in missing:
             remaining = deadline - time.monotonic()
@@ -921,7 +924,10 @@ def execute_review(args, verification_resources):
             else:
                 static[tool, path] = {"tool": tool, "path": path, "source": "local", "state": "could-not-check",
                                       "findings": [], "reason": "static check time budget exhausted"}
-        if args.change:
+        if automatic_checkout is not None:
+            drifted = drift.check(base_checkout, change.head, change.base, files,
+                                  head_repo=None if checkout == base_checkout else checkout)
+        elif args.change:
             drifted = drift.forge(root, checkout, change, bool(project), files)
         else:
             drifted = drift.check(root, change.head, drift_base, files)
@@ -933,7 +939,7 @@ def execute_review(args, verification_resources):
             except (ReviewError, OSError, ValueError, KeyError, TypeError, AttributeError,
                     subprocess.TimeoutExpired, httpx.HTTPError):
                 notes = None
-        raw = context.gather(args.tier, root, checkout, change, files, drifted, notes)
+        raw = context.gather(args.tier, base_checkout, checkout, change, files, drifted, notes)
     go = None
     if args.go_report:
         go = go_report(args.go_report, change.head)
@@ -1102,7 +1108,7 @@ def execute_review(args, verification_resources):
         before = len(findings)
         left = budget - report["estimated_input_tokens"]
         report["verification"] = {"state": "unavailable", "before": before}
-        comparison = context.verification_comparison(root, checkout, patch_base, change.head)
+        comparison = context.verification_comparison(base_checkout, checkout, patch_base, change.head)
         check, size = fit_verification(findings, files, left, comparison, model=args.model)
         if check is not None:
             row = {"name": "verification", "estimated_input_tokens": size, "state": "planned"}
