@@ -876,6 +876,14 @@ def execute(args):
             args.cache_dir = cache_dir
 
 
+def preflight_line(change, tier, planned, estimated, budget):
+    """The line logged before inference: the depth asked for and, when the prompts that fit hold less
+    context than that, the depth they do hold, with the planned estimate and the cumulative limit."""
+    depth = tier if planned in (None, tier) else f"{tier} (context fits {planned})"
+    return (f"cursor-review: {change} {depth} review plans {estimated:,} estimated input tokens "
+            f"with a cumulative limit of {budget:,}\n")
+
+
 def best_effort_diagnostic(text):
     """Write one short line to standard error only when that cannot hold up the review.
 
@@ -1157,8 +1165,7 @@ def execute_review(args, verification_resources):
         return dict(report, state="estimate"), 2 if incomplete_estimate else 0
 
     if args.change and plans:
-        best_effort_diagnostic(f"cursor-review: {args.change} {tier} review plans {report['estimated_input_tokens']:,} "
-                               f"estimated input tokens with a cumulative limit of {budget:,}\n")
+        best_effort_diagnostic(preflight_line(args.change, tier, planned_tier, report["estimated_input_tokens"], budget))
 
     completed, coverage, findings, deep_findings, last_error = [], {}, [], [], None
     dropped_findings = []

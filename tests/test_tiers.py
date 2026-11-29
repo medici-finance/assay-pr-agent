@@ -131,6 +131,13 @@ class TierTests(unittest.TestCase):
                     self.assertGreater(report["estimated_input_tokens"], 0)
         self.assertEqual(self.prompts(), [])
 
+    def test_preflight_line_names_the_depth_the_planned_prompts_hold_when_it_is_less(self):
+        self.assertEqual(cli.preflight_line("acme/app#3", "max", "max", 1200, 60000),
+                         "cursor-review: acme/app#3 max review plans 1,200 estimated input tokens "
+                         "with a cumulative limit of 60,000\n")
+        self.assertIn(" max (context fits mid) review plans 1,200 ",
+                      cli.preflight_line("acme/app#3", "max", "mid", 1200, 60000))
+
     def test_planned_estimate_diagnostic_skips_a_full_stderr_pipe_instead_of_blocking(self):
         read_end, write_end = os.pipe()
         self.addCleanup(os.close, read_end)
