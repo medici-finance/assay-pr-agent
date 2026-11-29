@@ -172,6 +172,31 @@ class OutcomeTests(unittest.TestCase):
         later = self.record("b" * 40, [], anchors({"a.py": ["if allowed:", "    suspect()"]}))
         self.assertEqual((later["fixed"], later["unaddressed"]), (1, 0))
 
+    def test_edit_inside_a_citation_is_a_fix(self):
+        self.record("a" * 40, [finding("a.py", 2, end=4)], anchors({
+            "a.py": ["before()", "start()", "suspect()", "end()", "after()"],
+        }))
+        later = self.record("b" * 40, [], anchors({
+            "a.py": ["before()", "start()", "corrected()", "end()", "after()"],
+        }))
+        self.assertEqual((later["fixed"], later["gone"]), (1, 0))
+
+    def test_inserting_code_before_an_unchanged_citation_is_not_a_fix(self):
+        self.record("a" * 40, [finding("a.py", 2)], anchors({"a.py": ["before()", "suspect()"]}))
+        later = self.record("b" * 40, [], anchors({"a.py": ["before()", "inserted()", "suspect()"]}))
+        self.assertEqual((later["fixed"], later["unaddressed"]), (0, 1))
+
+    def test_the_same_finding_can_repeat_after_an_edit_at_its_location(self):
+        self.record("a" * 40, [finding("a.py", 2)], anchors({"a.py": ["before()", "suspect(a)", "after()"]}))
+        later = self.record("b" * 40, [finding("a.py", 2)], anchors({"a.py": ["before()", "suspect(b)", "after()"]}))
+        self.assertEqual((later["fixed"], later["repeated"]), (0, 1))
+
+    def test_an_incomplete_file_does_not_close_an_unshown_citation(self):
+        self.record("a" * 40, [finding("a.py", 2)], anchors({"a.py": ["before()", "suspect()"]}))
+        summary, _ = outcomes.prepare(self.tmp, CHANGE_URL, "b" * 40, [], {"a.py": {20: "other()"}},
+                                      changed_paths={"a.py"}, complete_paths=set())
+        self.assertEqual((summary["open"], summary["gone"]), (1, 0))
+
     def test_cited_lines_cannot_match_across_unshown_lines(self):
         self.record("a" * 40, [finding("a.py", 1, end=2)], {"a.py": {1: "first()", 2: "last()"}})
         later = self.record("b" * 40, [], {"a.py": {4: "first()", 90: "last()"}})
@@ -233,7 +258,7 @@ class OutcomeTests(unittest.TestCase):
         tracked, plan = outcomes.prepare(
             self.tmp, CHANGE_URL, head, [finding("a.py", 1)], anchors({"a.py": ["suspect()"]}),
         )
-        prepared = json.dumps({"provider": "cursor", "state": "reviewed", "head": head, "cursor_invocations": 1,
+        prepared = json.dumps({"provider": "cursor", "source": CHANGE_URL, "state": "reviewed", "head": head, "cursor_invocations": 1,
                                "cursor_usage": None, "outcomes": tracked, "_outcome_plan": plan})
         args = cli.parser().parse_args(["--change", "org/repo#7", "--post"])
         with patch.object(cli, "execute", side_effect=lambda args: (json.loads(prepared), 0)), \

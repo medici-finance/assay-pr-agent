@@ -8,6 +8,7 @@ base) is `gone`, and does not count as fixed.
 import hashlib
 import json
 from contextlib import closing, contextmanager
+import fcntl
 import sqlite3
 
 NAME = "outcomes.sqlite3"
@@ -61,29 +62,25 @@ def cited(finding, anchors):
             "duplicates": sum(1 for _ in occurrences(shown, quoted, numbers)) > 1, "exact": True}
 
 
-def replaced_in_diff(prior, anchors):
-    """Whether this diff shows the cited place holding other code: evidence that the code changed.
-
-    A recorded neighbor that was adjacent to the cited lines must appear exactly once, and the next
-    shown line on the cited side, in the same hunk, must not be the cited line.
-    """
-    # Earlier ledgers stripped indentation and cannot prove that source changed.
-    if not prior.get("exact"):
-        return False
-    shown = shown_lines(anchors)
+def citation_span(prior, shown, anchors):
+    """Find the visible portion of the original location using its unique neighbors."""
     texts = [text for _, text in shown]
-    for side, neighbor in enumerate(prior.get("fix_context", ())):
-        if not neighbor or texts.count(neighbor) != 1:
-            continue
-        index = texts.index(neighbor)
-        other = index + 1 if side == 0 else index - 1
-        if not 0 <= other < len(shown):
-            continue
-        low, high = sorted((shown[index][0], shown[other][0]))
-        expected = prior["lines"][0] if side == 0 else prior["lines"][-1]
-        if contiguous(anchors, low, high) and texts[other] != expected:
-            return True
-    return False
+    neighbors = recorded_context(prior)
+    before, after = (texts.index(text) if text and texts.count(text) == 1 else None for text in neighbors)
+    if before is not None and after is not None:
+        if before < after and contiguous(anchors, shown[before][0], shown[after][0]):
+            return before + 1, after, "both"
+    elif before is not None:
+        end = before + 1
+        while end < len(shown) and contiguous(anchors, shown[end - 1][0], shown[end][0]):
+            end += 1
+        return before + 1, end, "before"
+    elif after is not None:
+        start = after
+        while start and contiguous(anchors, shown[start - 1][0], shown[start][0]):
+            start -= 1
+        return start, after, "after"
+    return None
 
 
 def same_context(old, current):
@@ -92,22 +89,31 @@ def same_context(old, current):
 
 def recorded_context(prior):
     if prior.get("exact"):
-        return prior["context"]
+        return prior.get("fix_context", ("", ""))
     return tuple(text if adjacent else "" for text, adjacent
                  in zip(prior["context"], prior.get("adjacent", (False, False)), strict=True))
 
 
-def still_shown(prior, anchors, start):
-    """Whether this diff still shows the cited lines, at the cited place when they occur more than once."""
+def disposition(prior, anchors, start):
+    """Classify the visible source after checking it is at the recorded location."""
     if isinstance(prior, list):
-        return len(prior) == 1 and " ".join(anchors.get(start, "").split()) == prior[0]
+        return "unaddressed" if len(prior) == 1 and " ".join(anchors.get(start, "").split()) == prior[0] else "gone"
     shown = shown_lines(anchors, exact=prior.get("exact", False))
     quoted = prior["lines"]
     matches = list(occurrences(shown, quoted, anchors))
-    old = recorded_context(prior)
-    if not any(old):
-        return not prior["duplicates"] and len(matches) == 1 and shown[matches[0]][0] == start
-    return any(same_context(old, context(shown, index, index + len(quoted), anchors)) for index in matches)
+    if span := citation_span(prior, shown, anchors):
+        low, high, side = span
+        for index in matches:
+            if low <= index and index + len(quoted) <= high and (
+                    side == "both" or not prior["duplicates"] or index == low and side == "before"
+                    or index + len(quoted) == high and side == "after"):
+                return "unaddressed"
+        if prior.get("exact") and (side == "both" or high - low >= len(quoted)):
+            return "fixed"
+    elif not any(recorded_context(prior)) and not prior["duplicates"] and len(matches) == 1:
+        if shown[matches[0]][0] == start:
+            return "unaddressed"
+    return "gone"
 
 
 def repeated_at(path, start, old, prior, evidence):
@@ -120,11 +126,13 @@ def repeated_at(path, start, old, prior, evidence):
             continue
         exact = prior.get("exact", False)
         lines = current["lines"] if exact else [line.lstrip() for line in current["lines"]]
-        neighbors = current["context"] if exact else [line.lstrip() for line in current["context"]]
+        neighbors = recorded_context(current)
+        if not exact:
+            neighbors = [line.lstrip() for line in neighbors]
         old_context = recorded_context(prior)
-        same_place = (same_context(old_context, neighbors) if any(old_context)
-                      else not prior["duplicates"] and not current["duplicates"] and finding["line"] == start)
-        if prior["lines"] == lines and same_place:
+        anchored = same_context(old_context, neighbors)
+        same_line = not any(old_context) and not prior["duplicates"] and not current["duplicates"] and finding["line"] == start
+        if anchored or (prior["lines"] == lines and same_line):
             return index
     return None
 
@@ -149,7 +157,7 @@ def ledger(state, *, persist):
             db.commit()
 
 
-def prepare(state, address, head, findings, anchors, changed_paths=None):
+def prepare(state, address, head, findings, anchors, changed_paths=None, complete_paths=None):
     """Preview the summary and prepare the affected rows for the post-publication write."""
     project, _, number = address.rpartition("/")
     number = int(number)
@@ -163,7 +171,7 @@ def prepare(state, address, head, findings, anchors, changed_paths=None):
         for previous, path, start, old, raw, status_before, later_before in earlier:
             reverted = changed_paths is not None and path not in changed_paths
             # A present but unshown file might have been deselected or skipped for the budget.
-            if not reverted and not anchors.get(path):
+            if not reverted and (not anchors.get(path) or complete_paths is not None and path not in complete_paths):
                 continue
             prior = json.loads(raw)
             cited_lines = prior if isinstance(prior, list) else prior["lines"]
@@ -173,14 +181,8 @@ def prepare(state, address, head, findings, anchors, changed_paths=None):
             elif repeated is not None:
                 unmatched.pop(repeated)
                 status = "repeated"
-            elif still_shown(prior, anchors[path], start):
-                status = "unaddressed"
-            elif not isinstance(prior, list) and replaced_in_diff(prior, anchors[path]):
-                status = "fixed"
             else:
-                # The cited code left the diff and the diff does not show what replaced it: a revert or a
-                # rebase looks the same as a fix that restored the base's code, so none of them counts.
-                status = "gone"
+                status = disposition(prior, anchors[path], start)
             updates.append((status, previous, path, start, old, status_before, later_before))
         rows = [(f["path"], f["line"], f["end_line"], key, json.dumps(current)) for f, key, current in evidence]
         plan = (project, number, head, updates, rows)
@@ -210,3 +212,14 @@ def apply(db, plan):
 def commit(state, plan):
     with ledger(state, persist=True) as db:
         return apply(db, plan)
+
+
+@contextmanager
+def publication_lock(state, address):
+    """Serialize outcome previews with publication for a single forge change."""
+    locks = state / "outcome-locks"
+    locks.mkdir(mode=0o700, exist_ok=True)
+    key = hashlib.sha256(address.encode()).hexdigest()
+    with (locks / key).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield

@@ -1112,13 +1112,10 @@ def execute_review(args, verification_resources):
     else:
         report["state"] = "partial" if incomplete else ("reviewed" if has_text else "empty")
     if args.post and not args.explain_dropped and os.getenv("REVIEW_STATE_DIR") and state_dir().is_dir():
-        try:
-            # Only successfully completed passes provide evidence about what was shown.
-            shown = {path: {line: rendered[path][1][line] for line in lines} for path, lines in coverage.items()}
-            report["outcomes"], report["_outcome_plan"] = outcomes.prepare(
-                state_dir(), change.identity, change.head, findings, shown, paths)
-        except (OSError, ValueError, KeyError, sqlite3.Error):
-            pass  # An unavailable ledger must not prevent publication.
+        # Only successfully completed passes provide evidence about what was shown.
+        shown = {path: {line: rendered[path][1][line] for line in lines} for path, lines in coverage.items()}
+        complete = {path for path, lines in coverage.items() if lines == rendered[path][1].keys() and path not in unavailable}
+        args.outcome_evidence = change.identity, change.head, findings, shown, paths, complete
     return report, 2 if incomplete or degraded or lowered else 0
 
 
@@ -1171,7 +1168,21 @@ def visual_review(args, change, files, all_files, checks, static, qualgen, drift
 
 
 def run_request(args):
+    args.outcome_evidence = None
     report, code = execute(args)
+    with ExitStack() as resources:
+        if args.post and (args.outcome_evidence or "_outcome_plan" in report):
+            try:
+                state = state_dir()
+                resources.enter_context(outcomes.publication_lock(state, report["source"]))
+                if args.outcome_evidence:
+                    report["outcomes"], report["_outcome_plan"] = outcomes.prepare(state, *args.outcome_evidence)
+            except (OSError, ValueError, KeyError, sqlite3.Error):
+                report.pop("_outcome_plan", None)  # A lock or ledger failure must not prevent publication.
+        return finish_request(args, report, code)
+
+
+def finish_request(args, report, code):
     if args.explain_dropped:
         report["explain_dropped"] = True
         if args.request:
