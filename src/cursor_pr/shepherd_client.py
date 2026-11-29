@@ -1,5 +1,6 @@
 """Shepherd worker transport. No local ledger access or reviewer verbs."""
 import hashlib
+import logging
 import os
 from pathlib import Path
 import re
@@ -11,6 +12,8 @@ import httpx
 
 from .credentials import durable_private_file, validate_token
 from .source import valid_sha
+
+log = logging.getLogger(__name__)
 
 # The handoff's definite answer that a request committed nothing, for example a busy ledger.
 NOT_COMMITTED = 429
@@ -134,11 +137,12 @@ class RemoteQueue:
         try:
             return receipts + self.call("recovery-receipts")
         except Unavailable as error:
+            # A handoff that predates recovery receipts has none to list (404). Any other failure
+            # leaves them pending for the next poll and must not hold back the receipts above.
             cause = error.__cause__
-            # A handoff that predates recovery receipts has none to list.
-            if isinstance(cause, httpx.HTTPStatusError) and cause.response.status_code == 404:
-                return receipts
-            raise
+            if not (isinstance(cause, httpx.HTTPStatusError) and cause.response.status_code == 404):
+                log.warning("Could not list shepherd recovery receipts")
+            return receipts
 
     def take_receipt(self, job, event):
         return self.grant("take-receipt", job, event=event)

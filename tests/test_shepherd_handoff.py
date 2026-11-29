@@ -379,6 +379,12 @@ class HandoffTests(unittest.TestCase):
             row, = self.worker.pending_receipts()
         self.assertEqual(row[2:4], ["blocked", "Stopped."])
 
+    def test_busy_recovery_listing_does_not_hold_back_terminal_receipts(self):
+        self.assertTrue(self.worker.finish(self.job, "blocked", reason="Stopped.", head=None))
+        self.busy["recovery-receipts"] = 1
+        row, = self.worker.pending_receipts()
+        self.assertEqual(row[2:4], ["blocked", "Stopped."])
+
     def test_reviewer_rechecks_deadline_even_without_worker_or_api_call(self):
         self.assertTrue(self.worker.request_review(self.job, self.head))
         with sqlite3.connect(self.queue.path) as db:
