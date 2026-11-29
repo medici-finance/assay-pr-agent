@@ -266,6 +266,13 @@ class ReviewUsageTests(unittest.TestCase):
                                                  ("cached", 0, None)))
         self.assertEqual((value["calls"], value["estimate"], value["missing_usage"]), (1, 50, False))
 
+    def test_unknown_call_count_keeps_the_pass_reservations(self):
+        value = json.loads(usage.summary({
+            "receipt": {"model_calls": None, "usage": {}}, "findings": [],
+            "passes": [{"estimated_input_tokens": 60, "model_invocations": 1}]}))
+        self.assertEqual((value["calls"], value["estimate"], value["missing_usage"]), (None, 60, True))
+        self.assertTrue(usage.well_formed(value))
+
     def test_unexpected_report_shape_does_not_block_publication(self):
         request = (self.project, 3, 81)
         self.observe(2, request, "codex")

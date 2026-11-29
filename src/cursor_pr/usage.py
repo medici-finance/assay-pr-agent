@@ -10,12 +10,12 @@ from pathlib import Path
 import sqlite3
 import uuid
 
-from .receipt import usage_totals
+from .receipt import USAGE_KEYS, usage_totals
 from .setup import state_dir
 
 NAME = "review-usage.sqlite3"
 PENDING = "review-usage-pending"
-TOKEN_FIELDS = ("input", "cached", "cache_write", "output")
+TOKEN_FIELDS = tuple(name for name, _ in USAGE_KEYS)  # The receipt names every stored counter.
 SEVERITIES = ("critical", "high", "medium", "low", "unknown")
 log = logging.getLogger(__name__)
 
@@ -146,8 +146,7 @@ def provider_attempts(report):
     estimate already holds both reservations; any other pass is one attempt."""
     passes = report.get("passes")
     if not passes:
-        sample = usage_totals(report.get("model_usage"))
-        return [(report["estimated_input_tokens"], {"input", "output"} <= sample.keys())]
+        return [(report["estimated_input_tokens"], {"input", "output"} <= report["receipt"]["usage"].keys())]
     attempts = []
     for row in passes:
         if not row.get("model_invocations"):
@@ -170,7 +169,8 @@ def provider_attempts(report):
 def summary(report):
     """Numeric metadata only: no patch, source, model text or credential."""
     calls = report["receipt"]["model_calls"]
-    attempts = provider_attempts(report) if calls else []
+    # An unknown call count (None) still keeps the reservations the passes record.
+    attempts = provider_attempts(report) if calls != 0 else []
     if calls and not attempts:
         # Calls outside any recorded pass have no estimate of their own; their usage is the receipt's.
         attempts = [(0, {"input", "output"} <= report["receipt"]["usage"].keys())]
