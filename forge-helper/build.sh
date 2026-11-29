@@ -10,8 +10,15 @@ trap 'rm -rf "$workspace"' EXIT
 inline_source=tools/desk/internal/deskkit/standaloneinline.go
 mkdir -p "$workspace/$(dirname "$inline_source")"
 cp "$assay/$inline_source" "$workspace/$inline_source"
-git -C "$workspace" init --quiet
-git -C "$workspace" apply "$PWD/inline-display-prefix.patch"
+(
+    # A caller's repository variables can redirect Git even when given -C.
+    repo_variables=$(git rev-parse --local-env-vars)
+    for variable in $repo_variables; do
+        unset "$variable"
+    done
+    git -C "$workspace" init --quiet
+    git -C "$workspace" apply "$PWD/inline-display-prefix.patch"
+)
 cat > "$workspace/write-overlay.go" <<'GO'
 package main
 
