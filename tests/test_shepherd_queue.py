@@ -410,7 +410,7 @@ class ShepherdIntakeTests(unittest.TestCase):
         start = self.note(91, "/shepherd")
         self.poll([start])
         self.queue.request_review(self.job, self.head)
-        for second in (RuntimeError("forge down"), ({7: [start]}, False), ({}, True)):
+        for second in (RuntimeError("forge down"), ({}, False), ({}, True)):
             with patch("cursor_pr.discovery.open_changes", return_value=([7], True)), \
                  patch("cursor_pr.discovery.comment_threads", side_effect=[({7: [start]}, True), second]), \
                  patch("cursor_pr.poll.run_review") as run:
@@ -518,3 +518,36 @@ class ShepherdIntakeTests(unittest.TestCase):
             cycle({self.project.key: self.project}, self.path, self.jobs, {self.project.key: self.now-timedelta(days=1)})
         self.assertEqual(read.call_count, 2)
         run.assert_not_called()
+
+    def test_one_failed_change_in_a_batch_holds_back_only_itself(self):
+        def thread(number, *notes):
+            return [self.note(comment, body, url=f"{self.project.change_url(number)}#issuecomment-{comment}")
+                    for comment, body in notes]
+        self.jobs.shepherd = self.queue
+        self.queue.commands(self.project.key, 8, [(80, 42, "/shepherd")])
+        self.queue.commands(self.project.key, 7, [(91, 42, "/shepherd")])
+        self.queue.request_review((self.project.key, 8, 80), "c" * 40)  # Oldest in the queue.
+        self.queue.request_review(self.job, self.head)
+        seven, nine = thread(7, (91, "/shepherd")), thread(9, (99, "/shepherd"))
+        batch = dict(items=[dict(number=7, comments=seven), dict(number=9, comments=nine)], partial=[8])
+        fresh = dict(items=[dict(number=7, comments=seven)], partial=[])
+        with patch("cursor_pr.discovery.open_changes", return_value=([7, 8, 9], True)), \
+             patch("cursor_pr.discovery.run_forge", side_effect=[batch, fresh]), \
+             patch("cursor_pr.poll.run_review", return_value=dict(head=self.head, state="reviewed", findings=[])) as run, \
+             self.assertLogs("cursor_pr.discovery", level="WARNING"):
+            cycle({self.project.key: self.project}, self.path, self.jobs, {self.project.key: self.now-timedelta(days=1)})
+        # The fully read changes proceed: 9 is adopted and 7's private review runs.
+        self.assertIn((self.project.key, 9, 99), self.queue.active())
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[1], 7)
+        # The change whose read failed stays held: still adopted, its review still queued and uncharged.
+        self.assertIn((self.project.key, 8, 80), self.queue.active())
+        self.assertIsNone(self.queue.review_result((self.project.key, 8, 80), "c" * 40))
+        self.assertEqual(self.queue.usage((self.project.key, 8, 80)), (0, 0))
+
+    def test_a_partial_list_that_names_a_returned_thread_is_refused(self):
+        from cursor_pr.discovery import comment_threads
+        from cursor_pr.source import ReviewError
+        with patch("cursor_pr.discovery.run_forge", return_value=dict(items=[dict(number=7, comments=[])], partial=[7])):
+            with self.assertRaises(ReviewError):
+                comment_threads(self.project, [7, 8])

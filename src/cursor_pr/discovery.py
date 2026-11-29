@@ -72,7 +72,14 @@ def comment_threads(project, numbers, *, verb="comments"):
                 or not isinstance(row.get("comments"), list)):
             raise ReviewError("Mismatched change comment item")
         threads[number] = row["comments"]
-    complete = not result.get("partial") and set(threads) == set(numbers)
+    # The helper reads each change on its own and returns its thread only when that whole read
+    # succeeded: a failed or capped read is listed in partial and its thread left out. So every
+    # returned thread is complete by itself, and complete says whether all the asked-for ones came back.
+    partial = result.get("partial") or []
+    if (not isinstance(partial, list) or any(type(number) is not int or number not in numbers
+                                             or number in threads for number in partial)):
+        raise ReviewError("Mismatched partial change list")
+    complete = not partial and set(threads) == set(numbers)
     if not complete:
         log.warning("Incomplete comment read for %s; missing threads will be polled again", project.key)
     return threads, complete
@@ -218,11 +225,11 @@ def shepherd_commands(queue, project, number, notes, since, complete):
 def refresh_shepherd_commands(queue, project, number):
     """Read one adopted change's commands again just before its private review is dispatched, so a
     stop posted while the cycle's public reviews ran takes effect first. True only for a complete read."""
-    threads, complete = comment_threads(project, [number])
-    notes = threads.get(number)
+    notes = comment_threads(project, [number])[0].get(number)
     if notes is None:
         return False
-    return shepherd_commands(queue, project, number, notes, queue.activated(project.key), complete)[1]
+    # A returned thread was read completely (see comment_threads).
+    return shepherd_commands(queue, project, number, notes, queue.activated(project.key), True)[1]
 
 
 def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, review_numbers=(), seen=None):
@@ -266,7 +273,9 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
         for number, notes in threads.items():
             if shepherd is not None:
                 try:
-                    changed, verified = shepherd_commands(shepherd, project, number, notes, shepherd_since, complete)
+                    # Completeness is per change: a returned thread was read completely even when
+                    # another change in this batch failed, and a change that failed has no thread here.
+                    changed, verified = shepherd_commands(shepherd, project, number, notes, shepherd_since, True)
                     if number in review_numbers and verified and seen is not None:
                         seen.add((project.key, number))
                     if changed:
