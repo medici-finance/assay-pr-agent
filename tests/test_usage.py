@@ -17,6 +17,14 @@ def raw(calls, provider_usage=None, **fields):
                      cache_hit=False, checks=[], findings=[]), **fields)
 
 
+class NeutralNameTests(unittest.TestCase):
+    def test_provider_neutral_counts_win_over_the_deprecated_cursor_aliases(self):
+        neutral = dict(raw(0, None), model_invocations=1, model_usage={"input": 10, "output": 2})
+        older = raw(1, {"input": 10, "output": 2})
+        self.assertEqual(json.loads(usage.summary(neutral))["calls"], 1)
+        self.assertEqual(json.loads(usage.summary(neutral)), json.loads(usage.summary(older)))
+
+
 class ReviewUsageTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

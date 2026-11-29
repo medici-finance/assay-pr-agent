@@ -123,9 +123,10 @@ def provider_attempts(report, billed):
 def summary(report):
     """Numeric metadata only: no patch, source, model text or credential.
 
-    It reads the raw result that is saved for replay, where `cursor_*` carries every backend's counts."""
-    calls = report["cursor_invocations"]
-    billed = usage_totals(report.get("cursor_usage"))
+    It reads the raw result that is saved for replay. Results from older workers carry every
+    backend's counts under the deprecated `cursor_*` names."""
+    calls = report["model_invocations"] if "model_invocations" in report else report["cursor_invocations"]
+    billed = usage_totals(report.get("model_usage") if "model_invocations" in report else report.get("cursor_usage"))
     # An unknown call count (None) still keeps the reservations the passes record.
     attempts = provider_attempts(report, billed) if calls != 0 else []
     if calls and not attempts:
