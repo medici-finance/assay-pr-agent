@@ -150,14 +150,14 @@ def partial_clone(repo, deadline):
     return status != 1
 
 
-def read_phases(repositories, deadline):
+def read_phases(repositories, deadline, local_only_supported):
     """Reads that cannot fetch, then reads that may fetch, each as checkouts and Git options.
 
     Every object is first sought in the local phase in every checkout; only what that phase did not
     find goes to the fetching phase. Without --no-lazy-fetch, only a checkout that is not a partial
     clone can be read without the risk of a fetch, so partial clones are read only in the second phase.
     """
-    if lazy_fetch_option_supported():
+    if local_only_supported:
         return [(repo, LOCAL_ONLY) for repo in repositories], [(repo, MAY_FETCH) for repo in repositories]
     partial = {repo: partial_clone(repo, deadline) for repo in repositories}
     return ([(repo, MAY_FETCH) for repo in repositories if not partial[repo]],
@@ -191,11 +191,12 @@ def load(root, checkout, base, paths):
         return [], report
     if not valid_sha(base):
         return [], report
-    lazy_fetch_option_supported()  # Probed before the lookup's own time budget starts.
+    # Probed once, before the lookup's own time budget starts.
+    local_only_supported = lazy_fetch_option_supported()
     deadline = time.monotonic() + READ_SECONDS
     paths, report["tree_capped"] = candidate_paths(paths)
     repositories = tuple(dict.fromkeys((root, checkout)))
-    phases = read_phases(repositories, deadline)
+    phases = read_phases(repositories, deadline, local_only_supported)
     listed = None
     for steps in phases:
         _, listed = first_read(steps, lambda repo, options: candidate_entries(repo, base, paths, deadline, options))

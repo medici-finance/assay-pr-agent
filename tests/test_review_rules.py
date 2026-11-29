@@ -451,3 +451,17 @@ class ReviewRulesTests(unittest.TestCase):
         with patch.object(review_rules.subprocess, "run", return_value=subprocess.CompletedProcess([], -9)):
             self.assertFalse(review_rules.lazy_fetch_option_supported())
         self.assertEqual(review_rules.LAZY_FETCH_OPTION, {})
+
+    def test_the_probe_runs_once_per_lookup_and_outside_its_budget(self):
+        self.write(".assay-review.md", "root")
+        base = self.commit()
+        probes = []
+
+        def failing():
+            probes.append(1)
+            return False
+
+        with patch.object(review_rules, "lazy_fetch_option_supported", side_effect=failing):
+            rules, _ = review_rules.load(self.root, self.root, base, {"a.py"})
+        self.assertEqual([rule.path for rule in rules], [".assay-review.md"])
+        self.assertEqual(len(probes), 1)
