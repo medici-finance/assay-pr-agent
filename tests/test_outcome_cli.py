@@ -71,6 +71,22 @@ class DispositionTests(unittest.TestCase):
                          {(2, 2, "Why it matters"), (2, 3, "Why it matters"), (2, 2, "Another problem")})
         self.assertEqual(len({row["id"] for row in listed}), 3)
 
+    def test_nearly_unanimous_dispositions_are_not_displayed_as_unanimous(self):
+        self.post(findings=tuple(dict(FINDING, title=f"Finding {index}") for index in range(200)))
+        with outcomes.ledger(self.state, persist=True) as db:
+            db.execute("""INSERT INTO finding_dispositions
+                SELECT project, number, thread, head, CASE rowid WHEN 1 THEN 'dismissed' ELSE 'fixed' END
+                FROM findings""")
+        summary = self.run_cli()["outcomes"]
+        self.assertEqual((summary["fixed"], summary["dismissed"], summary["accept_rate"]), (199, 1, 99.5))
+        self.assertIn("Accept rate 99.5%", " ".join(cli.tracked_summary(summary)))
+
+    def test_display_does_not_round_very_small_or_large_non_unanimous_rates_to_endpoints(self):
+        for rate, expected in ((0.001, "<0.01%"), (99.999, ">99.99%")):
+            with self.subTest(rate=rate):
+                counts = dict(open=0, repeated=0, fixed=1, dismissed=1, accept_rate=rate)
+                self.assertIn(f"Accept rate {expected}", " ".join(cli.tracked_summary(counts)))
+
     def test_confirmations_are_scoped_to_the_change(self):
         self.post()
         finding, = self.run_cli()["findings"]

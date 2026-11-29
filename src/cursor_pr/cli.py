@@ -499,9 +499,15 @@ def tracked_summary(tracked):
     if not tracked or not any(tracked.values()):
         return []
     rows = [f"Tracked findings for this change: {tracked['open']} open. {tracked['repeated']} repeat sightings."]
-    if tracked.get("accept_rate") is not None:
+    if (rate := tracked.get("accept_rate")) is not None:
+        if 0 < rate < 0.01:
+            percentage = "<0.01"
+        elif 99.99 < rate < 100:
+            percentage = ">99.99"
+        else:
+            percentage = f"{rate:.2f}".rstrip("0").rstrip(".")
         rows.append(f"Confirmed dispositions: {tracked['fixed']} fixed, {tracked['dismissed']} dismissed. "
-                    f"Accept rate {tracked['accept_rate']}%.")
+                    f"Accept rate {percentage}%.")
     return rows
 
 

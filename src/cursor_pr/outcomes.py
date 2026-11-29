@@ -190,7 +190,7 @@ def summary(db, project, number):
         GROUP BY d.disposition""", (project, number)))
     confirmed = counts["fixed"] + counts["dismissed"]
     counts["open"] -= confirmed
-    return dict(counts, accept_rate=round(100 * counts["fixed"] / confirmed) if confirmed else None)
+    return dict(counts, accept_rate=100 * counts["fixed"] / confirmed if confirmed else None)
 
 
 def disposition_report(state, address):
