@@ -54,6 +54,16 @@ class ProviderNeutralNamesTests(unittest.TestCase):
         self.assertEqual((queued["cursor_invocations"], queued["cursor_usage"]), (1, {"input_tokens": 5}))
         self.assertEqual((report["cursor_invocations"], report["cursor_usage"]), (0, None))
 
+    def test_older_queued_cache_hit_does_not_report_cached_usage(self):
+        args = cli.parser().parse_args(["--change", "org/repo#1", "--post"])
+        prepared = {"provider": "cursor", "head": "a" * 40, "state": "reviewed", "map": {},
+                    "cache_hit": True, "cursor_invocations": 0, "cursor_usage": None,
+                    "model_usage": {"input_tokens": 5}}
+        with patch.object(cli, "publish"), patch.object(cli.receipt, "build", return_value={}):
+            result, _ = cli.finish_request(args, prepared, 0)
+        self.assertEqual((result["model_invocations"], result["model_usage"], result["cursor_usage"]),
+                         (0, None, None))
+
 
 if __name__ == "__main__":
     unittest.main()

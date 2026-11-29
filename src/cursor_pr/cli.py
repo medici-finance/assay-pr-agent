@@ -1206,9 +1206,10 @@ def finish_request(args, report, code, *, outcome_snapshot=None):
     if args.request:
         # Only a review asked for by comment can point at another comment command: a poller reads it.
         report["comment_request"] = True
-    # A queued publication prepared by an older worker carries only the Cursor-named metrics.
-    report.setdefault("model_invocations", report.get("cursor_invocations"))
-    report.setdefault("model_usage", report.get("cursor_usage"))
+    # Older workers recorded authoritative metrics under the Cursor names. A cached visual
+    # answer from a new worker can also have leaked its model_usage into that older report.
+    if "model_invocations" not in report:
+        report.update(model_invocations=report.get("cursor_invocations"), model_usage=report.get("cursor_usage"))
     if args.request and args.post:
         # Older workers read raw provider metrics from these names when resuming a queued post.
         prepare_publication(args, dict(report, cursor_invocations=report["model_invocations"],
