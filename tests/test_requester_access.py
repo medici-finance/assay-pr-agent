@@ -1,5 +1,6 @@
 import asyncio
 from datetime import datetime, timezone
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -10,7 +11,7 @@ import httpx
 
 from cursor_pr import cli, discovery, requester_access
 from cursor_pr.config import project_from
-from cursor_pr.poll import Jobs, cycle
+from cursor_pr.poll import Jobs, cycle, run_review
 
 
 class RequesterAccessTests(unittest.TestCase):
@@ -144,6 +145,32 @@ class RequesterAccessTests(unittest.TestCase):
             with self.assertRaisesRegex(cli.ReviewError, "before inference"):
                 cli.confirm_queued_writer(args)
         check.assert_called_once_with(project, 3, 42)
+
+    def test_child_preserves_writer_authorization_and_the_monthly_allowance(self):
+        project = project_from(dict(provider="github", url=self.github.url, checkout=str(self.state),
+                                    requester_ids=[], requester_policy="forge-write", monthly_input_tokens=10))
+        jobs = Jobs(self.state)
+        jobs.enqueue(project.key, 3, 81, author=42)
+        self.assertEqual(jobs.next(), (project.key, 3, 81))
+        report = json.dumps({"state": "reviewed", "publication": "posted-or-already-present"}).encode()
+        with patch("cursor_pr.poll.supervised", return_value=report) as child:
+            run_review(project, 3, self.state, comment=81)
+        args = cli.parser().parse_args(["--change", "acme/app#3", "--queue", str(jobs.path),
+                                        "--request", project.key, "3", "81", "--cache-dir", str(self.state / "cache")])
+        args.forge_project = project_from(json.loads(child.call_args.kwargs["env"]["REVIEW_FORGE_PROJECT"]))
+        args.forge_state = self.state
+        self.assertEqual(args.forge_project, project)
+        row = {"estimated_input_tokens": 11}
+        with patch.object(requester_access, "allowed", side_effect=[False, True]), \
+             patch.object(cli.engine, "invoke") as inference:
+            with self.assertRaisesRegex(cli.ReviewError, "before inference"):
+                cli.run_pass(row, "test prompt", {}, args, project.url, cap=3, timeout=5)
+            self.assertFalse((self.state / cli.monthly_budget.NAME).exists())
+            reply, reason = cli.run_pass(row, "test prompt", {}, args, project.url, cap=3, timeout=5)
+        self.assertIsNone(reply)
+        self.assertIn("monthly review input allowance exhausted", reason)
+        self.assertEqual(row["state"], "monthly-budget-skipped")
+        inference.assert_not_called()
 
     def test_poll_bounds_role_lookups_and_leaves_other_comments_for_later(self):
         project = self.github

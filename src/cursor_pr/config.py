@@ -36,6 +36,7 @@ class Project:
     go_analysis: str = ""
     managed: bool = False
     scanner_ci: dict = field(default_factory=dict)
+    monthly_input_tokens: int | None = None
     requester_policy: str = "allowlist"
 
     @property
@@ -116,7 +117,11 @@ def project_from(row):
         raise ValueError("go_analysis must be a GitHub workflow filename or numeric ID")
     settings = row.get("scanner_ci", {})
     ci_config(settings, row["provider"])
-    return Project(row["provider"], url, slug, checkout, frozenset(ids), visibility, producer, managed, settings, policy)
+    allocation = row.get("monthly_input_tokens")
+    if allocation is not None and (type(allocation) is not int or not 0 < allocation < 2**63):
+        raise ValueError("monthly_input_tokens must be a positive SQLite-sized integer")
+    return Project(row["provider"], url, slug, checkout, frozenset(ids), visibility, producer, managed, settings,
+                   monthly_input_tokens=allocation, requester_policy=policy)
 
 
 def prompt_config(*, visibility=False, default_gitlab=None):
@@ -188,8 +193,9 @@ def load_config(state):
         raise ValueError("Run cursor-review-setup with a TTY or set REVIEW_PROJECTS")
     projects = parse_projects(rows)
     if save:
+        stored_fields = ("provider", "url", "checkout", "requester_ids", "visibility", "go_analysis", "managed",
+                         "scanner_ci", "gitlab_base", "monthly_input_tokens", "requester_policy")
         with tempfile.NamedTemporaryFile(mode="w", dir=state, delete=False) as temp:
-            json.dump({"projects": [{k: row[k] for k in ("provider", "url", "checkout", "requester_ids", "visibility", "go_analysis", "managed", "scanner_ci", "gitlab_base", "requester_policy") if k in row}
-                                    for row in rows]}, temp)
+            json.dump({"projects": [{key: row[key] for key in stored_fields if key in row} for row in rows]}, temp)
         os.replace(temp.name, path)
     return projects

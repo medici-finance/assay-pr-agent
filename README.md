@@ -390,6 +390,12 @@ Each tier's findings cap is a setting: `REVIEW_MAX_FINDINGS` for regular, `REVIE
 
 The first prompt of a mid or max review can use up to 1.75 times the configured limit. Max planning reserves half the configured limit for verification. Verification can use all remaining tier tokens once the review prompts are sized. The first call may run for 240 seconds, the deep pass for 480 and verification for 120. Every provider reads its prompt on standard input. The JSON includes `tier`, `delivered`, `base_input_tokens`, `passes`, `context` and `verification`. The `max_input_tokens` field is the tier’s whole budget. Any allowed requester can use any tier.
 
+### Monthly input allowances
+
+Set `REVIEW_MONTHLY_INPUT_TOKENS` in the reviewer environment to cap estimated input tokens across each configured forge installation. An optional positive `monthly_input_tokens` on a project entry adds a repository allocation inside that limit. Keep one persistent reviewer state volume per set of installations. The allowance resets on the first day of each UTC month.
+
+Each fresh provider call reserves its full estimated prompt before it starts, within both applicable allowances. Cache hits use no new allowance. Interrupted or failed calls keep their reservation. The report identifies passes skipped for the monthly limit. The allowance measures estimated input tokens rather than provider invoices, and estimation requests make no reservation.
+
 ### Static analysis
 
 ShellCheck and actionlint run on the reviewed head’s Git blobs in a temporary directory. The runner uses stdin and the tool defaults. To avoid duplicate shell findings, actionlint’s embedded ShellCheck integration is disabled. Standalone ShellCheck covers changed `.sh` and `.bash` files. If a forge head is absent locally, an applicable scanner reports `could-not-check`. For modified files with an available immutable base, the same tool checks the base blob when a head finding maps to unchanged source. The JSON and model evidence keep the head diagnostics and mark matches with `baseline_match`. A complete review groups matches that were shown to the model. The comment lists each match the model could not see. A matched warning can still lead to a model finding if the patch changes its reachability or impact. A failed or unavailable comparison leaves each head diagnostic visible on its own. The extra scan uses local runtime only.

@@ -340,7 +340,8 @@ def run_review(project, number, state, tier="regular", comment=None, *, private_
     env["REVIEW_STATE_DIR"] = str(state)
     env["REVIEW_FORGE_PROJECT"] = json.dumps(dict(provider=project.provider, url=project.url,
         managed=project.managed, checkout=str(project.checkout), requester_ids=sorted(project.requesters),
-        visibility=project.visibility, requester_policy=project.requester_policy,
+        visibility=project.visibility, monthly_input_tokens=project.monthly_input_tokens,
+        requester_policy=project.requester_policy,
         gitlab_base=project.url.removesuffix("/" + project.slug)))
     for key in ("REVIEW_PROJECTS", *SETUP_INPUTS):
         env.pop(key, None)
