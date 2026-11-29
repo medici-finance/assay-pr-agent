@@ -195,6 +195,22 @@ class SettingReferenceTests(unittest.TestCase):
         self.assertIn("competing declaration changes", group["ambiguous"])
         self.assertEqual([], setting_references.continuity(report))
 
+    def test_an_unpaired_hunk_blocks_grouping_when_its_old_source_has_no_os_import(self):
+        # The old source contributes no counted default, so only the unpaired hunk's keys show the competitor.
+        self.write("settings.py", 'import os\nos.environ.setdefault("OLD_SETTING", "off")\n')
+        self.write("other.py", 'os.environ.setdefault("OLD_SETTING", "on")\n'
+                   'os.environ.setdefault("OLD_SECOND", "off")\n')
+        self.base = self.commit("competing declarations without a direct os import")
+        self.write("settings.py", 'import os\nos.environ.setdefault("NEW_SETTING", "off")\n')
+        self.write("other.py", 'os.environ.setdefault("NEW_B", "on")\n'
+                   'os.environ.setdefault("NEW_SECOND", "off")\n')
+        report = self.scan(self.commit("rename to competing new keys"))
+        self.assertEqual(1, report["unpaired_hunks"])
+        group, = report["groups"]
+        self.assertIn("competing declaration changes", group["ambiguous"])
+        self.assertEqual((0, []), (group["reference_count"], group["references"]))
+        self.assertEqual([], setting_references.continuity(report))
+
     def test_private_receipt_keeps_bounded_group_locations_without_turning_them_into_findings(self):
         result = self.scan()
         payload = dict(head=self.head, state="reviewed", findings=[], checks=[], setting_references=result)
