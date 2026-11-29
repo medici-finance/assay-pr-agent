@@ -98,6 +98,28 @@ class OutcomeTests(unittest.TestCase):
         self.record("a", [finding("a.py", 2)], first)
         self.assertEqual(self.record("b", [finding("a.py", 2)], edited), counts(2, 0))
 
+    def test_visible_neighbor_conflict_still_counts_when_another_neighbor_is_unavailable(self):
+        first = anchors({"a.py": ["before()", "suspect()", "after()"]})
+        edited = anchors({"a.py": ["different()", "suspect()"]})
+        self.record("a", [finding("a.py", 2)], first)
+        self.assertEqual(self.record("b", [finding("a.py", 2)], edited), counts(2, 0))
+
+    def test_same_head_same_start_with_different_end_is_two_sightings(self):
+        shown = anchors({"a.py": ["before()", "suspect()", "other()", "after()"]})
+        self.record("a", [finding("a.py", 2)], shown)
+        self.assertEqual(self.record("a", [finding("a.py", 2, end=3)], shown), counts(2, 0))
+        self.assertEqual(self.record("b", [finding("a.py", 2, end=3)], shown), counts(2, 1))
+
+    def test_preview_and_commit_refuse_a_symlinked_database(self):
+        original = self.tmp / "original.db"
+        original.touch()
+        (self.tmp / outcomes.NAME).symlink_to(original)
+        for persist in (False, True):
+            with self.subTest(persist=persist), self.assertRaisesRegex(OSError, "symlink"):
+                with outcomes.ledger(self.tmp, persist=persist):
+                    self.fail("Opened the target of a symlink")
+        self.assertEqual(original.stat().st_size, 0)
+
     def test_an_edit_and_a_narrower_citation_both_leave_the_original_open(self):
         shown = anchors({"a.py": ["before()", "connect()", "send(secret)", "after()"]})
         edited = anchors({"a.py": ["before()", "connect()", "send(other)", "after()"]})
@@ -161,12 +183,15 @@ class OutcomeTests(unittest.TestCase):
         shown = anchors({"a.py": ["suspect()"]})
         self.record("a", [finding("a.py", 1)], shown)
         with sqlite3.connect(self.tmp / outcomes.NAME) as db:
-            db.execute("ALTER TABLE findings DROP COLUMN thread")
+            db.execute('CREATE TABLE earlier AS SELECT project,number,head,path,start,"end",digest,cited,status FROM findings')
+            db.execute("DROP TABLE findings")
+            db.execute("ALTER TABLE earlier RENAME TO findings")
+            db.execute("ALTER TABLE findings ADD COLUMN later_head")
             db.execute("UPDATE findings SET status='fixed', later_head='b', cited=?", (json.dumps(["suspect()"]),))
             db.execute("PRAGMA user_version=1")
         self.assertEqual(self.record("b", [], {}), counts(1, 0))
         with sqlite3.connect(self.tmp / outcomes.NAME) as db:
-            self.assertEqual(db.execute("SELECT head, length(thread), later_head FROM findings").fetchall(), [("a", 24, None)])
+            self.assertEqual(db.execute("SELECT head, length(thread), status FROM findings").fetchall(), [("a", 24, "open")])
 
     def test_legacy_prepared_reports_keep_sightings_and_drop_inferred_outcomes(self):
         old = ["https://github.com/org/repo/pull", 7, "a", [["fixed"]], [["a.py", 1, 1, "old", '["suspect()"]']]]

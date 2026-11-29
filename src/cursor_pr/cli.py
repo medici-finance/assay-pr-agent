@@ -1236,8 +1236,9 @@ def finish_request(args, report, code):
         if outcome_plan is not None:
             try:
                 report["outcomes"] = outcomes.commit(state_dir(), outcome_plan)
-            except (OSError, ValueError, KeyError, sqlite3.Error):
+            except (OSError, ValueError, KeyError, sqlite3.Error) as err:
                 report.pop("outcomes", None)
+                print(f"cursor-review: finding ledger update failed: {type(err).__name__}", file=sys.stderr)
     # The check says how a review for defects ended, and a visual review is none: posted under the
     # same name it would replace that review's findings, or pass for one that never ran.
     # The answer to /help is no review at all.
