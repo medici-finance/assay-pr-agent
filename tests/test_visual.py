@@ -476,6 +476,12 @@ class VisualTests(unittest.TestCase):
         self.assertTrue(self.check()[1]["cache_hit"])
         self.assertEqual(len(self.prompts()), 1)
 
+    def test_visual_estimate_uses_the_selected_model(self):
+        model = "gpt-4-turbo"
+        code, report = self.check("--model", model)
+        self.assertEqual((code, report["state"]), (0, "reviewed"))
+        self.assertEqual(report["estimated_input_tokens"], engine.tokens(self.prompts()[0], model))
+
     def test_budget_is_the_visual_one_and_over_it_only_the_map_is_left(self):
         code, report = self.check("--max-input-tokens", "1")
         self.assertEqual((code, report["state"]), (2, "over-budget"))
@@ -519,6 +525,7 @@ class VisualTests(unittest.TestCase):
         self.answer.write_text(json.dumps({"review": {"key_issues_to_review": []}}))
         code, report = self.check("--model", "another-model")
         self.assertEqual((code, report["state"], report["model_invocations"]), (2, "model-unavailable", 1))
+        self.assertEqual(report["receipt"]["failed"], len(report["map"]["shown"]))
         self.assertEqual(report["map"]["to_read"], 7)
         self.assertEqual(len(self.prompts()), 3)
 
@@ -842,7 +849,8 @@ class VisualRequestTests(unittest.TestCase):
 
     def test_a_visual_report_is_not_posted_as_the_review_check(self):
         report = {"provider": "cursor", "state": "reviewed", "head": "a" * 40, "omitted": [], "checks": [], "findings": [],
-                  "cursor_invocations": 1, "cursor_usage": None, "map": {}}
+                  "cursor_invocations": 1, "cursor_usage": None, "map": {},
+                  "estimated_input_tokens": 1200, "max_input_tokens": 6000}
         args = cli.parser().parse_args(["--change", "acme/app#3", "--visual", "--forge-status"])
         with patch.object(cli, "execute", return_value=(report, 0)), patch.object(cli.forge_status, "post") as post, \
                 patch.dict(os.environ, {"REVIEW_FORGE_STATUS": "1"}):

@@ -16,8 +16,9 @@ import threading
 import time
 
 from .config import FINDINGS_SETTINGS, load_config
+from .shepherd_queue import ShepherdQueue
 from .credentials import SETUP_INPUTS, forge_credentials
-from .discovery import poll_project
+from .discovery import poll_project, refresh_shepherd_commands
 from .manager import ConfigurationWatch
 from .login import auth_mode, ensure_session, login_directory
 from . import acknowledge, buildinfo, history, setup, providers
@@ -51,6 +52,8 @@ class Jobs:
     to the row itself, each in one transaction, so no restart finds them disagreeing."""
 
     def __init__(self, state):
+        self.shepherd = None
+        self.shepherd_directory = None
         self.path = state / "requests.sqlite3"
         # When this process last read each change, by the steady clock. Not kept across a restart,
         # after which the saved wall-clock times are all there is.
@@ -271,11 +274,8 @@ class Jobs:
             return row[0] if row else "regular"
 
 
-def run_review(project, number, state, tier="regular", comment=None):
-    address = f"{project.slug}#{number}"
-    argv = [sys.executable, "-I", "-m", "cursor_pr.cli", "--repo", str(project.checkout),
-            "--change", address, "--expected-change-url", project.change_url(number),
-            "--post", "--cache-dir", str(state / "cache")]
+def review_options(project, state, tier, private_budget=None):
+    argv = []
     if history.interval():
         argv.extend(["--qualgen-store", str(history.store_for(state, project))])
     if project.scanner_ci:
@@ -286,7 +286,9 @@ def run_review(project, number, state, tier="regular", comment=None):
     # value when the environment is silent.
     visual = tier == "visual"
     budget = "REVIEW_VISUAL_MAX_INPUT_TOKENS" if visual else "REVIEW_MAX_INPUT_TOKENS"
-    if os.getenv(budget):
+    if private_budget is not None:
+        argv.extend(["--max-input-tokens", str(private_budget)])
+    elif os.getenv(budget):
         argv.extend(["--max-input-tokens", os.environ[budget]])
     if not visual and os.getenv(FINDINGS_SETTINGS[tier]):
         argv.extend(["--max-findings", os.environ[FINDINGS_SETTINGS[tier]]])
@@ -296,11 +298,34 @@ def run_review(project, number, state, tier="regular", comment=None):
         argv.append("--visual")
     elif tier != "regular":
         argv.extend(["--tier", tier])
+    return argv
+
+
+def run_review(project, number, state, tier="regular", comment=None, *, private_head=None, private_budget=None):
+    address = f"{project.slug}#{number}"
+    argv = [sys.executable, "-I", "-m", "cursor_pr.cli", "--repo", str(project.checkout),
+            "--change", address, "--expected-change-url", project.change_url(number),
+            "--cache-dir", str(state / "cache")]
+    if private_head is None:
+        argv.append("--post")
+    else:
+        argv.extend(["--expected-head", private_head])
+    if tier == "help":
+        # Answered from the command table: no history, scanner, budget, cap or model is its concern.
+        argv.append("--help-comment")
+    else:
+        # A dropped-finding diagnostic is a fresh review at its tier, with the rejections explained.
+        argv.extend(review_options(project, state, tier.removeprefix("dropped-"),
+                                   private_budget if private_head is not None else None))
+        if tier.startswith("dropped-"):
+            argv.append("--explain-dropped")
     if comment is not None:
         # The child keeps the request's row itself: the head it resolves, which a repeat of the
         # request is held to, and how it ended, for a poller that stops before it can read the report.
         argv.extend(["--queue", str(state / "requests.sqlite3"), "--request", project.key, str(number), str(comment)])
     env = dict(os.environ)
+    if private_head is not None:
+        env["REVIEW_FORGE_STATUS"] = "0"
     env["CURSOR_REVIEW_POLLER_CHILD"] = "1"
     env["REVIEW_STATE_DIR"] = str(state)
     env["REVIEW_FORGE_PROJECT"] = json.dumps(dict(provider=project.provider, url=project.url,
@@ -312,6 +337,8 @@ def run_review(project, number, state, tier="regular", comment=None):
         if key.startswith("REVIEW_SECRET_"):
             del env[key]
     stdout = supervised(argv, cwd=project.checkout, env=env)
+    if private_head is not None:
+        return private_result(stdout, private_head)
     if stdout is None:
         log.warning("Review %s did not end within %d seconds and was stopped", address, REVIEW_SECONDS + STOP_SECONDS)
         return "failed"
@@ -325,6 +352,78 @@ def run_review(project, number, state, tier="regular", comment=None):
         log.warning("Review %s publication failed: %r", address,
                     report.get("publication_error", "reason not reported"))
     return report["state"] if report.get("publication") == "posted-or-already-present" else "failed"
+
+
+def private_result(stdout, head):
+    """Keep only actionable evidence for the worker. Incomplete evidence cannot establish readiness."""
+    failed = dict(head=head, state="failed", findings=[])
+    if stdout is None:
+        return dict(head=head, state="interrupted", findings=[])
+    try:
+        report = json.loads(stdout)
+        if report["head"] != head:
+            return failed
+        state = report["state"]
+        findings = [{key: item[key] for key in ("path", "line", "end_line", "title", "message")}
+                    for item in report["findings"]]
+        for check in [*report["checks"], *report.get("static_checks", [])]:
+            for row in check["findings"]:
+                if row.get("baseline_match"):
+                    continue
+                findings.append(dict(path=row.get("path") or check["path"], line=row["line"], end_line=row["line"],
+                                     title=row["rule"], message=row.get("message", "")))
+        # Incomplete coverage cannot establish readiness, but an outcome other than a completed
+        # review (over-budget, model-unavailable, ...) is kept: it says why the review did not run.
+        def incomplete(state):
+            return "partial" if state in ("reviewed", "empty") else state
+        if report.get("dropped") or report.get("not_reviewable") or report.get("omitted") or report.get("omitted_findings"):
+            state = incomplete(state)
+        bounded = []
+        remaining = 128 * 1024
+        for finding in findings:
+            if len(bounded) == 100:
+                break
+            size = len(json.dumps(finding)) + 2
+            if size > remaining:
+                continue
+            bounded.append(finding)
+            remaining -= size
+        omitted = report.get("omitted_findings", 0) + len(findings) - len(bounded)
+        if omitted:
+            return dict(head=head, state=incomplete(state), findings=bounded, omitted_findings=omitted)
+        return dict(head=head, state=state, findings=findings)
+    except (AttributeError, KeyError, IndexError, TypeError, ValueError):
+        return failed
+
+
+def shepherd_reviews(queue, projects, state, pending):
+    fresh = {}  # One read per change this cycle, whatever its outcome, however many heads it has queued.
+    for key, number, comment, head, _ in pending:
+        job = key, number, comment
+        project = projects[key]
+        base = setup.max_input_tokens(state)
+        limit = int(os.environ.get("SHEPHERD_MAX_INPUT_TOKENS", 5 * base))
+        if (key, number) not in fresh:
+            try:
+                # The cycle's command read is from before its public reviews, which can take long.
+                # A stop posted meanwhile must be applied before this review is charged and started.
+                fresh[key, number] = refresh_shepherd_commands(queue, project, number)
+            except Exception:
+                log.exception("Shepherd command read failed for %s #%d; its review waits", key, number)
+                fresh[key, number] = False
+        if not fresh[key, number]:
+            continue
+        if not queue.start_review(job, head, base, limit):
+            continue
+        result = dict(state="failed", head=head, findings=[])
+        try:
+            result = run_review(project, number, state, private_head=head, private_budget=base)
+        except Exception:
+            log.exception("Shepherd review failed for %s #%d", key, number)
+        queue.reviewed(job, head, result)
+        # At most one private inference per cycle. A candidate whose fresh read failed, or whose
+        # reservation was refused, did not take the slot, so a later candidate may.
+        return
 
 
 def supervised(argv, **options):
@@ -422,14 +521,33 @@ def read_all(descriptor, seconds):
 def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
     if ack is not None:
         ack.settle(projects)
+    queue = jobs.shepherd
+    pending = []
+    try:
+        if queue is None and jobs.shepherd_directory is not None:
+            queue = jobs.shepherd = ShepherdQueue(jobs.shepherd_directory)
+        if queue is not None:
+            queue.reconcile(projects)
+            pending = queue.pending_reviews()
+    except (sqlite3.Error, OSError, ValueError):
+        log.exception("Shepherd handoff unavailable; will retry next cycle")
+        queue = None
     polled = [0, 0]
+    seen = set()
     for project in projects.values():
         try:
-            counts = poll_project(project, jobs, since[project.key], ack, idle)
+            numbers = {row[1] for row in pending if row[0] == project.key}
+            counts = poll_project(project, jobs, since[project.key], ack, idle, shepherd=queue,
+                                  review_numbers=numbers, seen=seen)
             if idle is not None:
                 polled = [total + count for total, count in zip(polled, counts)]
         except Exception:
             log.exception("Poll failed for %s; will retry next cycle", project.key)
+            # A stop may have been observed but not committed: no private review of this project
+            # runs this cycle. Other projects keep their command intake and their reviews.
+            seen = {change for change in seen if change[0] != project.key}
+            pending = [row for row in pending if row[0] != project.key]
+    pending = [row for row in pending if (row[0], row[1]) in seen]
     if idle is not None:
         log.info("Read the comments of %d open changes; %d quiet ones are due in a later cycle", *polled)
     if ack is not None:
@@ -451,6 +569,14 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
         status = jobs.finish(job, status)
         if ack is not None and key in projects:
             ack.finished(projects[key], number, comment, status)
+    if queue is not None:
+        try:
+            # No private review runs between cycles. A temporary database outage may have
+            # prevented the last review from saving its result after spending its reservation.
+            queue.interrupted()
+            shepherd_reviews(queue, projects, state, pending)
+        except (sqlite3.Error, OSError):
+            log.exception("Shepherd review queue unavailable; will retry next cycle")
 
 
 @contextmanager
@@ -493,7 +619,7 @@ def container_main():
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Poll GitHub and GitLab for /review and /visual-review comments")
+    parser = argparse.ArgumentParser(description="Poll GitHub and GitLab for /review, /review-dropped, /visual-review and /help comments")
     parser.add_argument("--state-dir", type=Path, default=setup.state_dir())
     parser.add_argument("--interval", type=int,
                         help="seconds to wait after each cycle (default 120)")
@@ -529,7 +655,15 @@ def main():
             idle_max = int(os.getenv("REVIEW_POLL_IDLE_MAX_SECONDS", "900"))
             if idle_max < 1:
                 raise ValueError("REVIEW_POLL_IDLE_MAX_SECONDS must be positive")
-            setup.max_input_tokens(state)
+            base_tokens = setup.max_input_tokens(state)
+            shepherd_directory = None
+            if directory := os.getenv("SHEPHERD_STATE_DIR"):
+                resolved = Path(directory).resolve()
+                if state.is_relative_to(resolved) or resolved.is_relative_to(state):
+                    raise ValueError("SHEPHERD_STATE_DIR and reviewer state must be disjoint directories")
+                if not 0 < int(os.environ.get("SHEPHERD_MAX_INPUT_TOKENS", 5 * base_tokens)) < 2**63:
+                    raise ValueError("SHEPHERD_MAX_INPUT_TOKENS must be a positive SQLite integer")
+                shepherd_directory = ShepherdQueue.directory(directory)
             setup.visual_max_input_tokens(state)
             setup.max_findings(state)
             mine_seconds = history.interval()
@@ -540,6 +674,7 @@ def main():
             parser.exit(2, f"Polling configuration: {err}\n")
         logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
         jobs = Jobs(state)
+        jobs.shepherd_directory = shepherd_directory
         ack = acknowledge.Acknowledgement(jobs, state)
         since = {key: jobs.activated(key) for key in projects}
         log.info("Polling %s with %d seconds between cycles", ", ".join(projects), args.interval)

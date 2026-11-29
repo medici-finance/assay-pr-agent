@@ -177,6 +177,19 @@ class TierTests(unittest.TestCase):
             cli.publish("org/repo#1", self.head, report)
         self.assertIn("Some retained findings are unverified.", post.call_args.args[3])
 
+    def test_max_estimates_each_prompt_with_the_selected_model(self):
+        model = "gpt-4-turbo"
+        code, report = self.check("--tier", "max", "--model", model)
+        self.assertEqual((code, report["state"]), (0, "reviewed"))
+        prompts = self.prompts()
+        self.assertEqual([kind for kind, _ in prompts], ["review", "deep", "verification"])
+        self.assertEqual(
+            [(row["name"], row["estimated_input_tokens"]) for row in report["passes"]],
+            [(kind, engine.tokens(prompt, model)) for kind, prompt in prompts],
+        )
+        self.assertTrue(any(engine.tokens(prompt, model) != engine.tokens(prompt, "gpt-4o")
+                            for _, prompt in prompts))
+
     def test_max_reuses_the_mid_prompt_then_runs_a_deep_pass(self):
         self.check("--tier", "mid")
         mid_prompt = self.prompts()[0][1]
@@ -189,6 +202,11 @@ class TierTests(unittest.TestCase):
         self.assertEqual(deep.count("double the value"), 1)
         self.assertEqual([(row["name"], row["state"]) for row in report["passes"]],
                          [("review", "cached"), ("deep", "called"), ("verification", "called")])
+        self.assertFalse(report["receipt"]["cache_hit"])
+        self.assertEqual(report["receipt"]["cached_passes"], 1)
+        with patch.object(cli, "post_comment") as post:
+            cli.publish("org/repo#1", self.head, report)
+        self.assertIn("Receipt: 2 model calls (1 cached pass).", post.call_args.args[3])
         self.assertEqual(report["passes"][0]["estimated_input_tokens"], engine.tokens(mid_prompt))
         self.assertNotIn("model_usage", report["passes"][0])
         self.assertEqual([row["model_usage"]["input_tokens"] for row in report["passes"][1:]], [50, 15])
@@ -297,6 +315,23 @@ class TierTests(unittest.TestCase):
         self.assertEqual(plain["degraded"], [])
         self.assertEqual((advised["delivered"], advised["degraded"]), ("max", []))
 
+    def test_history_can_use_spare_capacity_in_the_nonlimiting_encoding(self):
+        target = "src/app.py"
+        self.write(target, (self.root / target).read_text() + "#" + " tiktoken" * 500 + "\n")
+        self.commit("Add token-heavy patch")
+        self.answers(review=answer())
+        raw = {"change description": "Look at return handling.\n" + " hello" * 160}
+        notice = "日本語のテキストです" * 14
+        qualgen = {"state": "complete", "advisories": [
+            {"path": target, "kind": "co-change", "detail": notice},
+        ], "unscreened": []}
+        with patch.object(context, "gather", return_value=raw), patch.object(cli.history, "screen", return_value=qualgen):
+            _, baseline = self.check("--tier", "mid")
+            code, advised = self.check("--tier", "mid", "--qualgen-store", str(self.root / "qualgen"))
+        self.assertEqual((code, advised["state"]), (0, "reviewed"))
+        self.assertIn(notice, self.prompts()[-1][1])
+        self.assertLessEqual(advised["estimated_input_tokens"], baseline["estimated_input_tokens"])
+
     def test_history_leaves_room_to_verify_a_mid_finding(self):
         issue = dict(finding(42, "Check the returned value"), issue_content="behavior " * 1330 + "here")
         self.answers(review=answer(issue), verification=verified_answer(issue))
@@ -359,7 +394,29 @@ class TierTests(unittest.TestCase):
                 self.assertEqual([row["name"] for row in report["passes"]],
                                  (["deep", "verification"] if deep_only_scope else ["review", "deep", "verification"]))
                 self.assertEqual([item["path"] for item in report["findings"]], ["src/data.py"])
+                reviewed = 1 if deep_only_scope else 2
+                self.assertEqual(report["receipt"]["coverage"]["reviewed"], reviewed)
+                self.assertEqual((report["receipt"]["skipped"], mid["receipt"]["skipped"]), (0, 1))
                 self.assertLessEqual(report["estimated_input_tokens"], report["max_input_tokens"])
+
+    def test_a_failed_deep_pass_is_not_reported_as_a_budget_skip(self):
+        self.write("src/data.py", "".join(f"VALUE_{n} = {n}  # generated row\n" for n in range(250)))
+        self.commit("add data rows")
+        self.answers(review=answer(), deep="fail")
+        code, report = self.check("--tier", "max", "--max-input-tokens", "1000")
+        self.assertEqual((code, report["state"], report["degraded"]), (2, "degraded", ["src/data.py"]))
+        self.assertEqual(report["receipt"]["skipped"], 0)
+        self.assertEqual(report["receipt"]["failed"], 1)
+        with patch.object(cli, "post_comment") as post:
+            cli.publish("org/repo#1", self.head, report)
+        comment = post.call_args.args[3]
+        self.assertIn("- Not reviewed (pass failed): ` src/data.py `", comment)
+        self.assertNotIn("Not reviewed (token limit)", comment)
+        with patch.object(cli, "MAX_DEGRADED_ROWS", 0), patch.object(cli, "post_comment") as post:
+            cli.publish("org/repo#1", self.head, report)
+        compact = post.call_args.args[3]
+        self.assertNotIn("src/data.py", compact)
+        self.assertIn("Unreviewed after a pass failed: 1.", compact)
 
     def test_max_collects_dropped_findings_from_both_review_passes(self):
         real = finding(42, "Real")
