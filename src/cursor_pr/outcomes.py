@@ -142,11 +142,15 @@ def ledger(state, *, persist):
         if database.exists():
             # Not read-only: SQLite must be able to roll back a journal a crashed writer left behind.
             with closing(sqlite3.connect(database)) as db:
+                # One snapshot for both checks, so a ledger being created is seen whole or not at all.
+                db.execute("BEGIN")
                 version = db.execute("PRAGMA user_version").fetchone()[0]
+                tables = db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table'").fetchone()[0]
+                db.rollback()
                 if version == VERSION:
                     yield db
                     return
-                if db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table'").fetchone()[0]:
+                if tables:
                     raise OSError("The finding ledger was written by an unsupported build")
         with closing(sqlite3.connect(":memory:")) as db:
             create(db)
@@ -213,10 +217,15 @@ def apply(db, plan):
 def merge(prior, current):
     """The stored citation for a same-head rerun, or None to keep it. The result is the same in any order.
 
-    Complete evidence replaces partial evidence. Two complete reviews that disagree, as when the
-    target branch moved and the patch changed, leave a citation that can no longer link.
+    Complete evidence replaces partial evidence that quoted the same lines. Reviews that disagree,
+    as when the target branch moved and the patch changed, leave a citation that can no longer link:
+    two complete reviews with different evidence, or any two that quoted different code.
     """
-    if not (isinstance(prior, dict) and isinstance(current, dict)) or not complete(current) or prior.get("conflicted"):
+    if not (isinstance(prior, dict) and isinstance(current, dict)) or prior.get("conflicted"):
+        return None
+    if prior.get("source") and current.get("source") and prior["source"] != current["source"]:
+        return json.dumps(dict(prior, unique=False, conflicted=True))
+    if not complete(current):
         return None
     if not complete(prior):
         return json.dumps(current)

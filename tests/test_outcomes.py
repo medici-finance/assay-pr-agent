@@ -346,11 +346,44 @@ class OutcomeTests(unittest.TestCase):
 
     def test_partial_and_complete_reruns_agree_in_either_order(self):
         issue = finding("a.py", 1)
-        partial = outcomes.citation(issue, {1: "old()"}, False)
         whole = outcomes.citation(issue, {1: "suspect()", 2: "other()"}, True)
-        merged = outcomes.merge(partial, whole)
-        self.assertEqual(json.loads(merged), whole)
-        self.assertIsNone(outcomes.merge(whole, partial))
+        same = outcomes.citation(issue, {1: "suspect()"}, False)
+        self.assertEqual(json.loads(outcomes.merge(same, whole)), whole)
+        self.assertIsNone(outcomes.merge(whole, same))
+        # A partial review that quoted different code at those lines conflicts in either order.
+        other = outcomes.citation(issue, {1: "old()"}, False)
+        for prior, current in ((other, whole), (whole, other)):
+            merged = json.loads(outcomes.merge(prior, current))
+            self.assertEqual((merged["unique"], merged["conflicted"]), (False, True))
+
+    def test_a_complete_rerun_with_a_different_quote_is_not_a_repeat_of_it(self):
+        issue = finding("a.py", 1)
+        self.record("a", [issue], {"a.py": {1: "old()"}}, complete=set())
+        self.record("a", [issue], anchors({"a.py": ["suspect()", "other()"]}))
+        self.assertEqual(self.record("b", [issue], anchors({"a.py": ["suspect()", "other()"]})), {"open": 2, "repeated": 0})
+
+    def test_a_reader_never_sees_tables_without_the_version_that_created_them(self):
+        (self.tmp / outcomes.NAME).touch()
+        connect, created = sqlite3.connect, []
+
+        class Racing(sqlite3.Connection):
+            def execute(self, sql, *args):
+                if sql.startswith("SELECT COUNT(*) FROM sqlite_master") and not created:
+                    created.append(True)
+                    # Another run initialises the ledger between the reader's two queries.
+                    try:
+                        with closing(connect(self.tmp_path, timeout=0)) as writer:
+                            writer.execute("BEGIN IMMEDIATE")
+                            outcomes.create(writer)
+                            writer.commit()
+                    except sqlite3.OperationalError:
+                        pass  # The reader's snapshot holds the writer off until it is done.
+                return super().execute(sql, *args)
+
+        Racing.tmp_path = self.tmp / outcomes.NAME
+        with patch.object(outcomes.sqlite3, "connect", side_effect=lambda *a, **k: connect(*a, factory=Racing, **k)):
+            with outcomes.ledger(self.tmp, persist=False) as db:
+                self.assertEqual(outcomes.derive(db, "https://github.com/org/repo/pull", 7), {})
 
     def test_a_partial_rerun_never_changes_complete_evidence(self):
         issue = finding("a.py", 1)
