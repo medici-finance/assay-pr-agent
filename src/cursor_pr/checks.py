@@ -1,16 +1,19 @@
 """Read immutable blobs and normalize local tooling into compact review evidence."""
+import ast
+from codecs import BOM_UTF8
 from collections import Counter
 import json
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 
 from unidiff.errors import UnidiffParseError
 
-from .source import ReviewError, base_line, hunks, child_env, git
+from .source import ReviewError, base_line, blob_entry, blob_prefix, hunks, child_env, git, valid_sha
 
 BASE_SCAN_SECONDS = 30
 RELATED_LOCATION = re.compile(r"(at line:)([0-9]+)(?=,col:[0-9]+)")
@@ -198,3 +201,76 @@ def scan_files(root, head, files, *, base_root=None, base=""):
         except (ReviewError, ValueError, TypeError, KeyError, OSError, subprocess.TimeoutExpired):
             result["reason"] = "immutable source unavailable or scanner failed"
     return checks
+
+
+PYTHON_SYNTAX = "python-syntax"
+PYTHON_GRAMMAR = f"{sys.version_info.major}.{sys.version_info.minor}"
+PYTHON_PIN = re.compile(re.escape(PYTHON_GRAMMAR.encode("ascii")) + rb"(?:\.[0-9]+)?(?:\r?\n)?")
+SYNTAX_BLOB_LIMIT = 48 * 1024
+
+
+def python_source(root, revision, path, deadline, limit=SYNTAX_BLOB_LIMIT):
+    entry = blob_entry(root, revision, path, deadline).split()
+    if len(entry) != 3 or entry[0] not in (b"100644", b"100755") or entry[1] != b"blob":
+        return None
+    content = blob_prefix(root, entry[2].decode("ascii"), limit + 1, deadline)
+    return content if content is not None and len(content) <= limit else None
+
+
+def python_grammar_pinned(root, head, base_root, base, deadline):
+    path = ".python-version"
+    pin = blob_entry(base_root, base, path, deadline)
+    if not pin and root != base_root:
+        pin = blob_entry(root, base, path, deadline)
+    # Compare exact Git entries, including mode and blob ID. The change cannot replace its pin.
+    if not pin or pin != blob_entry(root, head, path, deadline):
+        return False
+    content = python_source(root, head, path, deadline, limit=64)
+    return content is not None and PYTHON_PIN.fullmatch(content) is not None
+
+
+def has_shebang(content):
+    return content.partition(b"\n")[0].removeprefix(BOM_UTF8).lstrip().startswith(b"#!")
+
+
+def python_syntax_checks(root, head, files, *, base_root, base):
+    """Optional corroboration for a new parse error in a modified regular Python file."""
+    if not valid_sha(base):
+        return []
+    results = []
+    grammar_pinned = None
+    deadline = time.monotonic() + 10
+    for file in files:
+        if time.monotonic() >= deadline:
+            break
+        if not file.path.endswith(".py") or file.status not in ("modified", "M") or file.patch_unavailable:
+            continue
+        try:
+            content = python_source(root, head, file.path, deadline)
+            if content is None:
+                continue
+            try:
+                ast.parse(content)
+            except SyntaxError as error:
+                if type(error.lineno) is not int or error.lineno < 1:
+                    continue
+                old = python_source(base_root, base, file.path, deadline)
+                if old is None and root != base_root:
+                    old = python_source(root, base, file.path, deadline)
+                if old is None:
+                    continue
+                ast.parse(old)
+                grammar = None
+                # A script can select its own interpreter independently of the repository pin.
+                if not has_shebang(content) and not has_shebang(old):
+                    if grammar_pinned is None:
+                        grammar_pinned = python_grammar_pinned(root, head, base_root, base, deadline)
+                    if grammar_pinned:
+                        grammar = PYTHON_GRAMMAR
+                finding = dict(path=file.path, line=error.lineno, rule=PYTHON_SYNTAX, message=error.msg)
+                results.append(dict(tool=PYTHON_SYNTAX, state="complete", source="local", preimage=base,
+                                    grammar=grammar, findings=[finding]))
+        except (ReviewError, ValueError, SyntaxError, RecursionError, OSError, subprocess.TimeoutExpired):
+            # Without a readable, previously valid preimage, this check cannot corroborate a repair.
+            continue
+    return results

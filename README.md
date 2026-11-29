@@ -158,6 +158,31 @@ Post `/shepherd` to adopt an existing open change, or `/shepherd stop` to cancel
 
 The worker can request one independent regular review per adoption and commit. The poller binds the review to the requested SHA before inference and returns its result privately. Each review reserves the full effective regular review input-token budget before it starts, including cached and interrupted attempts. Repair prompts and reviews share one cumulative `SHEPHERD_MAX_INPUT_TOKENS` allowance per adoption (default five times the effective regular review budget). Set the same allowance on both services. Polling and waiting use zero model tokens. Partial coverage, interrupted reviews and exhausted budgets remain explicit in the receipt. The queue holds pointers, counters and review evidence and contains no forge credentials.
 
+### Evidence that can start a shepherd repair
+
+The private review records whether a finding came from a model or a scanner, whether its quote
+matched the exact head, and whether a separate verification pass confirmed it. A matching quote
+alone leaves the finding advisory. The private regular review keeps its existing token budget
+and does not start an additional verification pass.
+
+For an automatic edit, the worker requires separate verification with a matching quote, or a
+local parser showing that a modified regular Python source file has a syntax error its immutable
+preimage did not have. The parser reads bytes from Git and executes no source code. An unchanged
+regular `.python-version` must match the reviewer's Python major and minor version. A missing,
+changed or mismatched pin leaves the syntax finding advisory. A shebang in either revision also
+leaves it advisory because the script can choose its own interpreter. At least one corroborated
+finding must name an approved repair path. A proposal edits one file, which can
+be another eligible file on the operator's allowlist when the change requires a companion edit.
+
+A configured Go analysis producer and a matching head and repository establish which CI report
+was read. They do not prove the pull request was isolated from its producer or artifacts, so
+CI diagnostics and summaries remain advisory for repair admission. Standalone forge comments,
+local report files and older records without provenance also remain advisory. Unresolved advice
+goes to a maintainer before the worker spends a repair attempt or marks the change ready.
+The current model finding format carries no machine-check identifier. A finding with similar text
+or a nearby location cannot dismiss an advisory as a duplicate of a parser diagnostic.
+A maintainer can act on the existing feedback directly. There is no separate confirmation command.
+
 ### Run the shepherd worker
 
 Run one instance per project using the same image as the reviewer. Give the two processes a dedicated private volume at `SHEPHERD_STATE_DIR`. The worker needs its own project configuration, model credential or login volume, and a short-lived worker token with read access to the change, discussions and CI, plus permission to post PR/MR notes and fast-forward the permitted source branches. Keep the reviewer’s configuration and credentials on the reviewer. Restrict the worker identity to the intended repository without branch-protection bypass. Rotate its token by restarting the worker with a fresh secret.

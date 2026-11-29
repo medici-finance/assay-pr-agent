@@ -8,7 +8,9 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+from cursor_pr.checks import PYTHON_GRAMMAR
 from cursor_pr.config import Project
+from cursor_pr.poll import private_result
 from cursor_pr.shepherd_forge import Forge, Handoff, Snapshot
 from cursor_pr.shepherd_git import Workspace
 from cursor_pr.shepherd_queue import ShepherdQueue
@@ -21,7 +23,7 @@ class WorkerTests(unittest.TestCase):
         self.addCleanup(root.cleanup)
         self.root = Path(root.name)
         self.queue = ShepherdQueue(self.root)
-        self.project = Project("github", "https://github.com/org/repo", "org/repo", self.root, frozenset({27}))
+        self.project = Project("github", "https://github.com/org/repo", "org/repo", self.root, frozenset({27}), go_analysis="go-lint")
         self.forge = Mock(project=self.project)
         self.repo = Mock()
         self.job = (self.project.key, 12, 32)
@@ -29,12 +31,18 @@ class WorkerTests(unittest.TestCase):
         self.snap = Snapshot("a"*40, "b"*40, "work/x", "main", False, (), False)
         self.forge.snapshot.return_value = self.snap
         self.repo.fetch.return_value = self.snap.base
-        self.worker = Worker(self.queue, self.forge, self.root, lambda _: self.repo, 6000, 30000, 2, frozenset({"src/service.py"}))
+        self.worker = Worker(self.queue, self.forge, self.root, lambda _: self.repo, 6000, 30000, 2, frozenset({"src/service.py", "src/other.py"}))
 
     def reviewed(self, head, findings=(), state="reviewed"):
         self.queue.request_review(self.job, head)
         self.assertTrue(self.queue.start_review(self.job, head, 6000, 30000))
         self.queue.reviewed(self.job, head, dict(head=head, state=state, findings=list(findings)))
+
+    def diagnostic(self, head, message="expected ':'", *, path="src/service.py", preimage=None):
+        raw = dict(head=head, state="reviewed", findings=[], checks=[
+            dict(tool="python-syntax", state="complete", source="local", preimage=preimage or self.snap.base,
+                 grammar=PYTHON_GRAMMAR, findings=[dict(path=path, line=8, rule="python-syntax", message=message)])])
+        return private_result(json.dumps(raw), head)["findings"][0]
 
     def record(self):
         return json.loads(self.worker.path(self.job).read_text())
@@ -68,14 +76,16 @@ class WorkerTests(unittest.TestCase):
 
     @patch("cursor_pr.shepherd_worker.propose")
     def test_repair_records_one_push_and_requests_independent_candidate_review(self, propose):
-        self.reviewed(self.snap.head, ["wrong result"])
+        self.reviewed(self.snap.head, [self.diagnostic(self.snap.head)])
         self.repo.repair_commit.return_value = new = "c"*40
+        companion = b"--- a/src/other.py\n+++ b/src/other.py\n@@ -1 +1 @@\n-old()\n+new()\n"
         def repair(*args, reserve, **kwargs):
-            self.assertEqual(kwargs["allowed_paths"], {"src/service.py"})
+            self.assertEqual(kwargs["allowed_paths"], {"src/service.py", "src/other.py"})
             self.assertTrue(reserve(340))
-            return Mock(status="proposed", patch=b"patch")
+            return Mock(status="proposed", patch=companion)
         propose.side_effect = repair
         self.worker.process(self.job)
+        self.repo.repair_commit.assert_called_once_with(self.snap.head, companion)
         self.repo.push.assert_called_once_with(self.snap, new)
         self.assertEqual(self.queue.usage(self.job), (1, 6340))
         self.assertTrue(self.queue.pending_reviews())
@@ -107,7 +117,7 @@ class WorkerTests(unittest.TestCase):
         policy = self.root / "settings.json"
         value = {"schema": 1, "revision": 1, "enabled": True}
         policy.write_text(json.dumps(value))
-        self.reviewed(self.snap.head, ["fix it"])
+        self.reviewed(self.snap.head, [self.diagnostic(self.snap.head, "fix it")])
         self.repo.repair_commit.return_value = "c"*40
         def repair(*args, reserve, **kwargs):
             self.assertTrue(reserve(40))
@@ -133,7 +143,7 @@ class WorkerTests(unittest.TestCase):
         import fcntl
         policy = self.root / "settings.json"
         policy.write_text(json.dumps({"schema": 1, "revision": 1, "enabled": True}))
-        self.reviewed(self.snap.head, ["fix it"])
+        self.reviewed(self.snap.head, [self.diagnostic(self.snap.head, "fix it")])
         held = []
         reserve_ledger = self.queue.reserve
         def ledger(*args, **kwargs):
@@ -314,7 +324,7 @@ class WorkerTests(unittest.TestCase):
 
     @patch("cursor_pr.shepherd_worker.propose")
     def test_stale_forge_head_after_own_push_waits(self, propose):
-        self.reviewed(self.snap.head, ["wrong result"])
+        self.reviewed(self.snap.head, [self.diagnostic(self.snap.head)])
         new = self.repo.repair_commit.return_value = "c"*40
         propose.return_value = Mock(status="proposed", patch=b"patch")
         self.worker.process(self.job)
@@ -330,7 +340,7 @@ class WorkerTests(unittest.TestCase):
 
     @patch("cursor_pr.shepherd_worker.propose")
     def test_reset_to_the_replaced_head_after_confirmation_is_another_writer(self, propose):
-        self.reviewed(self.snap.head, ["wrong result"])
+        self.reviewed(self.snap.head, [self.diagnostic(self.snap.head)])
         new = self.repo.repair_commit.return_value = "c"*40
         propose.return_value = Mock(status="proposed", patch=b"patch")
         self.worker.process(self.job)
@@ -341,26 +351,125 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.record()["state"], "blocked")
 
     @patch("cursor_pr.shepherd_worker.propose")
-    def test_unchanged_pipeline_report_does_not_mark_new_job_failure_as_repeat(self, propose):
-        new = self.repo.repair_commit.return_value = "c"*40
-        propose.return_value = Mock(status="proposed", patch=b"patch")
-        report = "Failed test cases: Suite/test_x"
-        self.forge.snapshot.return_value = replace(self.snap, evidence=(report,), ci_identities=("job-a",))
+    def test_raw_ci_summary_and_thread_are_advisory(self, propose):
+        self.forge.snapshot.return_value = replace(
+            self.snap, evidence=("Failed test cases: Suite/test_x", "Please fix this"), ci_identities=("job-a",))
         self.reviewed(self.snap.head)
         self.worker.process(self.job)
-        self.forge.snapshot.return_value = replace(self.snap, head=new, evidence=(report,), ci_identities=("job-b",))
-        self.reviewed(new)
+        propose.assert_not_called()
+        self.repo.push.assert_not_called()
+        self.assertEqual(self.queue.usage(self.job), (0, 6000))
+        self.assertEqual(self.record()["state"], "blocked")
+        self.assertIn("advisory", self.record()["reason"])
+
+    @patch("cursor_pr.shepherd_worker.propose")
+    def test_same_finding_without_corroborating_provenance_never_funds_or_pushes(self, propose):
+        finding = self.diagnostic(self.snap.head)
+        raw = {key: value for key, value in finding.items() if key != "provenance"}
+        report = dict(head=self.snap.head, state="reviewed", checks=[],
+                      findings=[dict(raw, evidence="verified", verification_status="confirmed")])
+        advice, = private_result(json.dumps(report), self.snap.head)["findings"]
+        self.assertEqual({key: value for key, value in advice.items() if key != "provenance"}, raw)
+        self.reviewed(self.snap.head, [advice])
         self.worker.process(self.job)
-        self.assertEqual(propose.call_count, 2)
+        propose.assert_not_called()
+        self.repo.push.assert_not_called()
+        self.assertEqual(self.queue.usage(self.job), (0, 6000))
+        self.assertEqual(self.record()["state"], "blocked")
+        self.assertIn("advisory", self.record()["reason"])
+
+    def test_corroborated_findings_allow_target_sync_and_re_review(self):
+        self.reviewed(self.snap.head, [self.diagnostic(self.snap.head)])
+        moved = replace(self.snap, base="d" * 40)
+        self.forge.snapshot.return_value = moved
+        self.repo.fetch.return_value = self.snap.base
+        candidate = self.repo.merge_base_tip.return_value = "c" * 40
+        self.worker.process(self.job)
+        self.repo.push.assert_called_once_with(moved, candidate)
+        self.assertEqual(self.queue.pending_reviews()[0][3], candidate)
+        self.assertEqual(self.queue.usage(self.job), (0, 6000))
+
+    def test_known_advisory_cannot_be_bypassed_by_synchronizing_a_behind_branch(self):
+        self.reviewed(self.snap.head, ["legacy finding"])
+        self.repo.fetch.return_value = "d" * 40
+        self.worker.process(self.job)
+        self.repo.merge_base_tip.assert_not_called()
+        self.repo.push.assert_not_called()
+        self.assertEqual(self.queue.usage(self.job), (0, 6000))
+        self.assertEqual(self.record()["state"], "blocked")
+
+    def test_dropped_findings_cannot_be_bypassed_by_target_synchronization(self):
+        self.reviewed(self.snap.head, state="findings-dropped")
+        self.repo.fetch.return_value = "d" * 40
+        self.worker.process(self.job)
+        self.repo.merge_base_tip.assert_not_called()
+        self.repo.push.assert_not_called()
+        self.assertEqual(self.queue.usage(self.job), (0, 6000))
+        self.assertIn("incomplete", self.record()["reason"])
+
+    @patch("cursor_pr.shepherd_worker.propose")
+    def test_same_parser_title_and_location_do_not_dismiss_model_advice(self, propose):
+        diagnostic = self.diagnostic(self.snap.head)
+        advice = {field: value for field, value in diagnostic.items() if field != "provenance"}
+        advice["provenance"] = {"source": "model", "head": self.snap.head, "quote_match": "verified"}
+        self.reviewed(self.snap.head, [diagnostic, advice])
+        self.worker.process(self.job)
+        propose.assert_not_called()
+        self.repo.push.assert_not_called()
+        self.assertEqual(self.queue.usage(self.job), (0, 6000))
+        self.assertIn("advisory", self.record()["reason"])
+
+    @patch("cursor_pr.shepherd_worker.propose")
+    def test_mixed_current_findings_cannot_hide_unresolved_legacy_advice(self, propose):
+        self.reviewed(self.snap.head, [self.diagnostic(self.snap.head), "legacy finding"])
+        self.worker.process(self.job)
+        propose.assert_not_called()
+        self.repo.push.assert_not_called()
+        self.assertEqual(self.queue.usage(self.job), (0, 6000))
+        self.assertEqual(self.record()["state"], "blocked")
+
+    @patch("cursor_pr.shepherd_worker.propose")
+    def test_configured_head_bound_go_producer_cannot_fund_a_repair(self, propose):
+        raw = dict(head=self.snap.head, state="reviewed", findings=[], checks=[
+            dict(tool="go-analysis", state="complete", evidence_producer="go-lint", findings=[
+                dict(path="src/service.py", line=8, rule="lint", message="fix",
+                     analyzer="staticcheck", disposition="new")])])
+        receipt = private_result(json.dumps(raw), self.snap.head)
+        self.assertEqual(receipt["findings"][0]["provenance"]["source"], "ci-reported")
+        self.reviewed(self.snap.head, receipt["findings"])
+        self.worker.process(self.job)
+        propose.assert_not_called()
+        self.repo.push.assert_not_called()
+        self.assertEqual(self.queue.usage(self.job), (0, 6000))
+        self.assertIn("advisory", self.record()["reason"])
+
+    @patch("cursor_pr.shepherd_worker.propose")
+    def test_corroboration_alone_cannot_widen_permitted_paths(self, propose):
+        self.reviewed(self.snap.head, [self.diagnostic(self.snap.head, path="src/excluded.py")])
+        self.worker.process(self.job)
+        propose.assert_not_called()
+        self.repo.push.assert_not_called()
+        self.assertEqual(self.queue.usage(self.job), (0, 6000))
+        self.assertIn("permitted repair paths", self.record()["reason"])
+
+    @patch("cursor_pr.shepherd_worker.propose")
+    def test_moved_head_is_rechecked_before_funding_a_corroborated_finding(self, propose):
+        self.reviewed(self.snap.head, [self.diagnostic(self.snap.head)])
+        self.forge.snapshot.side_effect = [self.snap, replace(self.snap, head="c" * 40)]
+        self.worker.process(self.job)
+        propose.assert_not_called()
+        self.repo.push.assert_not_called()
+        self.assertEqual(self.queue.usage(self.job), (0, 6000))
+        self.assertIn("moved", self.record()["reason"])
 
     @patch("cursor_pr.shepherd_worker.propose")
     def test_persistent_subset_is_a_handoff(self, propose):
         new = self.repo.repair_commit.return_value = "c"*40
         propose.return_value = Mock(status="proposed", patch=b"patch")
-        self.reviewed(self.snap.head, ["one", "two"])
+        self.reviewed(self.snap.head, [self.diagnostic(self.snap.head, title) for title in ("one", "two")])
         self.worker.process(self.job)
         self.forge.snapshot.return_value = replace(self.snap, head=new)
-        self.reviewed(new, ["two"])
+        self.reviewed(new, [self.diagnostic(new, "two")])
         self.worker.process(self.job)
         self.assertEqual(self.record()["state"], "blocked")
         propose.assert_called_once()

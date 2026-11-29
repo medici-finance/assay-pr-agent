@@ -27,7 +27,7 @@ from .config import (DEFAULT_MAX_FINDINGS, DEFAULT_MAX_INPUT_TOKENS, DEFAULT_VIS
                      MAX_FINDINGS_LIMIT, load_config, project_from)
 from .credentials import forge_credentials
 from .artifacts import forge_go_report
-from .checks import blob, go_report, scan_files
+from .checks import blob, go_report, python_syntax_checks, scan_files
 from .sync import scan_checkout
 from . import forge_status, inline
 from .discovery import COMMANDS, DROPPED_COMMANDS, context_comments, help_text
@@ -880,6 +880,8 @@ def execute_review(args, verification_resources):
                                         supplied_base=bool(change.patch_base))
             files = all_files[:len(files)]
         checks = scan_files(checkout, change.head, files, base_root=root, base=patch_base)
+        if expected_head is not None:
+            checks.extend(python_syntax_checks(checkout, change.head, files, base_root=root, base=patch_base))
         deadline = time.monotonic() + 180
         for tool, path in missing:
             remaining = deadline - time.monotonic()
@@ -907,6 +909,8 @@ def execute_review(args, verification_resources):
         go = go_report(args.go_report, change.head)
     elif args.go_analysis_producer:
         go = forge_go_report(change.identity, args.go_analysis_producer, change.head, root)
+        if expected_head is not None:
+            go["evidence_producer"] = args.go_analysis_producer
     if go is not None:
         go["findings"] = [row for row in go["findings"] if row["path"] in selected]
         checks.append(go)
