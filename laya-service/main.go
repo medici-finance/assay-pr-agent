@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime"
 	"strconv"
 	"syscall"
 	"time"
@@ -120,11 +121,13 @@ func (l laya) Predict(ctx context.Context, state string, qs schema.Questions) (s
 }
 
 func openModel(c config) (*agent.Agent, error) {
-	var opts []onnx.Option
-	if c.threads > 0 {
-		opts = append(opts, onnx.WithIntraOpThreads(c.threads))
+	threads := c.threads
+	if threads == 0 {
+		// ONNX Runtime would size its pool from the host's cores; GOMAXPROCS follows the
+		// container's CPU limit.
+		threads = runtime.GOMAXPROCS(0)
 	}
-	sess, err := onnx.Open(c.graph, opts...)
+	sess, err := onnx.Open(c.graph, onnx.WithIntraOpThreads(threads))
 	if err != nil {
 		return nil, err
 	}

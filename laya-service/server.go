@@ -91,11 +91,6 @@ func (s *Server) classify(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "model is loading")
 		return
 	}
-	// Two budgets of s.timeout each: one for the wait for a slot, one for the forward pass, so
-	// a request that queued for a long time still gets a whole pass instead of a remainder that
-	// would end in a 504 and waste the slot.
-	wait, cancelWait := context.WithTimeout(r.Context(), s.timeout)
-	defer cancelWait()
 	req, err := decodeRequest(http.MaxBytesReader(w, r.Body, s.limits.MaxBodyBytes+1), s.limits)
 	if err != nil {
 		var re *RequestError
@@ -110,6 +105,12 @@ func (s *Server) classify(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	// Two budgets of s.timeout each: one for the wait for a slot, one for the request's forward
+	// passes, so a request that queued for a long time still gets its whole budget instead of a
+	// remainder that would end in a 504 and waste the slot. The body read is bounded by the
+	// server's ReadTimeout.
+	wait, cancelWait := context.WithTimeout(r.Context(), s.timeout)
+	defer cancelWait()
 	select {
 	case s.slots <- struct{}{}:
 	case <-wait.Done():
@@ -156,11 +157,19 @@ func (s *Server) predict(ctx context.Context, c Classifier, req *parsedRequest) 
 	return c.Predict(ctx, req.state, req.schema)
 }
 
+// writeJSON encodes before it writes the status, so a value that cannot be encoded (a NaN from
+// the model) is a 500 rather than a 200 with an empty body.
 func writeJSON(w http.ResponseWriter, status int, v any) {
+	body, err := json.Marshal(v)
+	if err != nil {
+		log.Printf("encoding the response: %v", err)
+		status = http.StatusInternalServerError
+		body = []byte(`{"error":"cannot encode the response"}`)
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
+	_, _ = w.Write(append(body, '\n'))
 }
 
 func writeError(w http.ResponseWriter, status int, msg string) {

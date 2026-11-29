@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -435,19 +436,19 @@ func TestDrainFailsReadiness(t *testing.T) {
 }
 
 func TestQueuedRequestGetsAWholeInferenceBudget(t *testing.T) {
-	// The first request holds the slot for 150 ms of a 200 ms timeout; the second waits that
-	// long and must then still get its own 200 ms, which a 100 ms pass fits in.
+	// The first request holds the slot for 1.8 s of a 2 s timeout; the second waits that long
+	// and must then still get its own 2 s, which a 0.3 s pass fits in.
 	gate := make(chan struct{})
-	st := &slow{first: gate, pass: 100 * time.Millisecond, in: make(chan struct{}, 1)}
+	st := &slow{first: gate, pass: 300 * time.Millisecond, in: make(chan struct{}, 1)}
 	s := newTestServer(st, DefaultLimits)
-	s.timeout = 200 * time.Millisecond
+	s.timeout = 2 * time.Second
 	h := s.Handler()
 	first := make(chan int)
 	go func() { first <- post(t, h, severityRequest).Code }()
 	<-st.entered()
 	second := make(chan int)
 	go func() { second <- post(t, h, severityRequest).Code }()
-	time.Sleep(150 * time.Millisecond)
+	time.Sleep(1800 * time.Millisecond) // most of the second request's slot wait
 	close(gate)
 	if code := <-first; code != 200 {
 		t.Errorf("first: got %d", code)
@@ -493,5 +494,28 @@ func TestBuildResponseRejectsReorderedProbabilities(t *testing.T) {
 	pred := schema.Prediction{Answers: schema.Answers{{ID: "a", Answer: &schema.ChoiceAnswer{Probabilities: swapped}}}}
 	if _, err := buildResponse(req, pred, testModel); err == nil {
 		t.Error("probabilities in another order than the options were accepted")
+	}
+}
+
+func TestChoiceAnswerIsLayasPick(t *testing.T) {
+	req, err := validate(&ClassifyRequest{State: ptr("s"), Questions: []RequestQuestion{
+		{ID: "a", Type: typeChoice, Instructions: "i", Options: []string{"x", "y"}},
+	}}, DefaultLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tied := schema.Probabilities{{Label: schema.Text("x"), P: 0.5}, {Label: schema.Text("y"), P: 0.5}}
+	pred := schema.Prediction{Answers: schema.Answers{{ID: "a", Answer: &schema.ChoiceAnswer{Choice: schema.Text("y"), Probabilities: tied}}}}
+	resp, err := buildResponse(req, pred, testModel)
+	if err != nil || resp.Answers[0].Answer != "y" {
+		t.Errorf("tie after rounding: got %+v, %v; want laya's pick y", resp, err)
+	}
+}
+
+func TestUnencodableResponseIsA500(t *testing.T) {
+	w := httptest.NewRecorder()
+	writeJSON(w, http.StatusOK, map[string]float64{"x": math.NaN()})
+	if w.Code != 500 || !strings.Contains(w.Body.String(), "error") {
+		t.Errorf("got %d %q, want 500 with an error body", w.Code, w.Body)
 	}
 }

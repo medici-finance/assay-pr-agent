@@ -36,9 +36,10 @@ spec:
             - name: http
               containerPort: 8080
           env:
-            # ONNX Runtime threads for one forward pass. Keep it at or below the CPU limit.
+            # ONNX Runtime threads for one forward pass. One below the CPU limit leaves the
+            # HTTP server (and so the probes) CPU while a pass runs.
             - name: LAYA_THREADS
-              value: "4"
+              value: "3"
             # Forward passes at once. Each one uses LAYA_THREADS threads; more waiting
             # requests queue for up to the request timeout and then get 503.
             - name: LAYA_MAX_CONCURRENT
@@ -70,4 +71,4 @@ spec:
               port: http
             periodSeconds: 5
             timeoutSeconds: 3
-            failureThreshold: 2
+            failureThreshold: 3

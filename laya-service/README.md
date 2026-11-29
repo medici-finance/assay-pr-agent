@@ -121,9 +121,9 @@ Environment variables; the image sets the paths.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `LAYA_LISTEN` | `:8080` | Listen address. |
-| `LAYA_THREADS` | ONNX Runtime default | Intra-op threads per forward pass; keep at or below the CPU limit. |
+| `LAYA_THREADS` | the container's CPU limit (`GOMAXPROCS`) | Intra-op threads per forward pass; keep at or below the CPU limit. |
 | `LAYA_MAX_CONCURRENT` | `1` | Forward passes at once; other requests wait. |
-| `LAYA_REQUEST_TIMEOUT_SECONDS` | `30` | The longest a request waits for a slot, and separately the longest its forward passes may take, so a request can take up to twice this. Keep the pod's `terminationGracePeriodSeconds` above twice this plus 10. |
+| `LAYA_REQUEST_TIMEOUT_SECONDS` | `30` | The longest a request waits for a slot, and separately the longest all of its forward passes together may take, so a request can take up to twice this. Keep the pod's `terminationGracePeriodSeconds` above twice this plus 10. |
 | `LAYA_MAX_BODY_BYTES` | `262144` | Request body limit. |
 | `LAYA_MAX_STATE_BYTES` | `65536` | `state` limit. |
 | `LAYA_MAX_QUESTIONS` | `8` | Questions per request. |

@@ -132,7 +132,8 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
   `pr-agent-isolated`) needs a `namespaceSelector` entry in the `laya` ingress
   rule and an egress rule of its own.
 - Resources: requests 2 CPU and 3Gi, limits 4 CPU and 4Gi, with
-  `LAYA_THREADS=4`. Measured locally the process holds 1.5 GiB after short
+  `LAYA_THREADS=3` (one CPU left for the HTTP server and the probes).
+  Measured locally the process holds 1.5 GiB after short
   requests and 2.4 GiB after the largest request the defaults admit. A short
   finding takes well under a second; eight questions over a state that fills
   the 512-token window took up to about 20 seconds. `LAYA_MAX_CONCURRENT=1`

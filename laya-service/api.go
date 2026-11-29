@@ -387,6 +387,15 @@ func buildResponse(req *parsedRequest, pred schema.Prediction, model ResponseMod
 				best = i
 			}
 		}
+		// A choice reports laya's own pick, which it made before rounding; probabilities
+		// that tie after rounding would otherwise name the first of them.
+		if a, ok := ans.(*schema.ChoiceAnswer); ok {
+			for i, l := range q.labels {
+				if l == a.Choice.Key() {
+					best = i
+				}
+			}
+		}
 		ra.Answer = q.labels[best]
 		ra.Probabilities = Probabilities{Labels: q.labels, P: probs}
 		resp.Answers = append(resp.Answers, ra)
