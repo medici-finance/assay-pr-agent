@@ -91,7 +91,7 @@ Errors are `{"error": "..."}` with these statuses:
 
 | Status | When |
 | --- | --- |
-| `400` | Not JSON, not valid UTF-8, an unknown field, or a question Laya would refuse. |
+| `400` | Not JSON, not valid UTF-8 (including an escaped lone surrogate such as `\ud800`), an unknown field, or a question Laya would refuse. |
 | `413` | Body, state or question count over the limits. |
 | `415` | `Content-Type` is not `application/json`. |
 | `503` | The model is still loading, the server is shutting down, more than `LAYA_MAX_CONCURRENT` + `LAYA_MAX_QUEUE` requests are already in (refused before the body is read), or no inference slot became free within the request timeout. `Retry-After` is set. |

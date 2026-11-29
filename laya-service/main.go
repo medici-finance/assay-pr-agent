@@ -157,6 +157,19 @@ func openModel(c config) (*agent.Agent, error) {
 	return agent.Open(os.DirFS(c.checkpoint), sess)
 }
 
+// newHTTPServer is the listener configuration main uses.
+func newHTTPServer(addr string, h http.Handler, timeout time.Duration) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           h,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       bodyReadTimeout,
+		WriteTimeout:      writeTimeout(timeout),
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    16 << 10,
+	}
+}
+
 func main() {
 	log.SetFlags(log.LstdFlags | log.LUTC)
 	c, err := loadConfig()
@@ -164,15 +177,7 @@ func main() {
 		log.Fatalf("configuration: %v", err)
 	}
 	srv := NewServer(c.limits, c.timeout, c.concurrent, c.queue, c.model)
-	httpServer := &http.Server{
-		Addr:              c.addr,
-		Handler:           srv.Handler(),
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       bodyReadTimeout,
-		WriteTimeout:      writeTimeout(c.timeout),
-		IdleTimeout:       60 * time.Second,
-		MaxHeaderBytes:    16 << 10,
-	}
+	httpServer := newHTTPServer(c.addr, srv.Handler(), c.timeout)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
 

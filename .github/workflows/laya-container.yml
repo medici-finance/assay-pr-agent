@@ -13,9 +13,11 @@ permissions:
   contents: read
   packages: write
 
+# Queued, not cancelled: a run cancelled inside the tag/push loop would leave the
+# aliases pointing at different images.
 concurrency:
   group: publish-laya-container-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   publish:
