@@ -266,8 +266,8 @@ class ReviewRulesTests(unittest.TestCase):
         now = [0]
         read = review_rules.read_blob
 
-        def last_read(repo, oid, deadline, lazy):
-            data = read(repo, oid, deadline, lazy)
+        def last_read(repo, oid, deadline, options):
+            data = read(repo, oid, deadline, options)
             now[0] = review_rules.READ_SECONDS + 1
             return data
 
@@ -347,3 +347,38 @@ class ReviewRulesTests(unittest.TestCase):
                 self.assertLessEqual(used, limit)
                 self.assertEqual(used, engine.tokens(guided))
                 self.assertEqual(len(report["applied"]) + len(report["omitted"]), 12)
+
+    def partial_clone_of_root(self):
+        self.git("config", "uploadpack.allowFilter", "true")
+        clones = tempfile.TemporaryDirectory()
+        self.addCleanup(clones.cleanup)
+        primary = Path(clones.name) / "partial"
+        subprocess.check_call(["git", "clone", "-q", "--no-checkout", "--filter=blob:none",
+                               f"file://{self.root}", str(primary)])
+        return primary
+
+    def test_without_the_local_only_option_a_full_checkout_is_read_before_a_partial_clone(self):
+        self.assertTrue(review_rules.lazy_fetch_option_supported())
+        self.write("src/.assay-review.md", "from the trusted target")
+        base = self.commit()
+        primary = self.partial_clone_of_root()
+        self.assertTrue(review_rules.partial_clone(primary, time.monotonic() + 5))
+        self.assertFalse(review_rules.partial_clone(self.root, time.monotonic() + 5))
+        calls = []
+        run = review_rules.command_prefix
+
+        def recorded(args, limit, **options):
+            calls.append(args)
+            # Older Git rejects the option, as this one would if it lacked it.
+            return None if "--no-lazy-fetch" in args else run(args, limit, **options)
+
+        with patch.object(review_rules, "lazy_fetch_option_supported", return_value=False), \
+             patch.object(review_rules, "command_prefix", side_effect=recorded):
+            rules, report = review_rules.load(primary, self.root, base, {"src/a.py"})
+            self.assertEqual([rule.text for rule in rules], ["from the trusted target"])
+            self.assertFalse(any("--no-lazy-fetch" in args for args in calls))
+            touched = {args[args.index("-C") + 1] for args in calls}
+            self.assertEqual(touched, {str(self.root)})
+            # A partial clone alone still reads, fetching on demand as the last resort.
+            rules, report = review_rules.load(primary, primary, base, {"src/a.py"})
+            self.assertEqual([rule.text for rule in rules], ["from the trusted target"])

@@ -1,11 +1,13 @@
 """Review guidance read only from the immutable target commit."""
 from dataclasses import dataclass
+import functools
 import json
 import re
+import subprocess
 import time
 
 from .engine import tokens
-from .source import command_prefix, valid_sha
+from .source import child_env, command_prefix, valid_sha
 
 RULE_FILE = ".assay-review.md"
 MAX_RULE_FILES = 64
@@ -79,12 +81,12 @@ def candidate_paths(paths):
     return candidates, unknown
 
 
-def candidate_entries(repo, base, candidates, deadline, lazy):
+def candidate_entries(repo, base, candidates, deadline, options):
     """The matching tree entries and whether the listing was clipped, or None when unavailable."""
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         return None
-    arguments = ["git", *LAZY_OPTIONS[lazy], "--no-replace-objects", "--literal-pathspecs", "-C", str(repo),
+    arguments = ["git", *options, "--no-replace-objects", "--literal-pathspecs", "-C", str(repo),
                  "ls-tree", "-z", "--full-tree", base + "^{commit}", "--", *sorted(candidates)]
     tree = command_prefix(arguments, MAX_TREE_BYTES + 1, timeout=remaining)
     if tree is None:
@@ -106,25 +108,63 @@ def candidate_entries(repo, base, candidates, deadline, lazy):
 
 # A partial clone fetches a missing object on demand, which can stall. Every checkout is first
 # asked for objects it already holds; only then may one fetch, with whatever time is left.
-LAZY_OPTIONS = {False: ("--no-lazy-fetch",), True: ()}
+LOCAL_ONLY = ("--no-lazy-fetch",)
+MAY_FETCH = ()
 
 
-def read_blob(repo, oid, deadline, lazy):
+@functools.cache
+def lazy_fetch_option_supported():
+    """Git 2.45 and later accept --no-lazy-fetch; older Git rejects the option outright."""
+    try:
+        return subprocess.run(["git", *LOCAL_ONLY, "version"], env=child_env(), stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def partial_clone(repo, deadline):
+    """Whether Git may fetch missing objects for this checkout. Unknown counts as partial."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return True
+    try:
+        status = subprocess.run(["git", "-C", str(repo), "config", "--get-regexp",
+                                 r"^(extensions\.partialclone|remote\..*\.promisor)$"], env=child_env(),
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                timeout=remaining).returncode
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return status != 1
+
+
+def read_plan(repositories, deadline):
+    """Checkouts and Git options in the order to try them, with any on-demand fetch last.
+
+    Without --no-lazy-fetch, a read in a partial clone may fetch. A checkout that is not a partial
+    clone cannot fetch, so it is read first, and partial clones only after every such checkout.
+    """
+    if lazy_fetch_option_supported():
+        return [(repo, LOCAL_ONLY) for repo in repositories] + [(repo, MAY_FETCH) for repo in repositories]
+    partial = {repo: partial_clone(repo, deadline) for repo in repositories}
+    return ([(repo, MAY_FETCH) for repo in repositories if not partial[repo]]
+            + [(repo, MAY_FETCH) for repo in repositories if partial[repo]])
+
+
+def read_blob(repo, oid, deadline, options):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         return None
-    command = ["git", *LAZY_OPTIONS[lazy], "--no-replace-objects", "--literal-pathspecs", "-C", str(repo),
+    command = ["git", *options, "--no-replace-objects", "--literal-pathspecs", "-C", str(repo),
                "cat-file", "blob", oid]
     return command_prefix(command, MAX_FILE_BYTES + 1, timeout=remaining)
 
 
-def first_read(repositories, attempt):
-    """Try every checkout without fetching, then every checkout with fetching allowed."""
-    for lazy in (False, True):
-        for repo in repositories:
-            result = attempt(repo, lazy)
-            if result is not None:
-                return repo, result
+def first_read(plan, attempt):
+    """The first checkout in the plan that answers, and its answer."""
+    for repo, options in plan:
+        result = attempt(repo, options)
+        if result is not None:
+            return repo, result
     return None, None
 
 
@@ -140,14 +180,14 @@ def load(root, checkout, base, paths):
     deadline = time.monotonic() + READ_SECONDS
     paths, report["tree_capped"] = candidate_paths(paths)
     repositories = tuple(dict.fromkeys((root, checkout)))
-    repo, listed = first_read(repositories, lambda repo, lazy: candidate_entries(repo, base, paths, deadline, lazy))
+    plan = read_plan(repositories, deadline)
+    _, listed = first_read(plan, lambda repo, options: candidate_entries(repo, base, paths, deadline, options))
     if listed is None:
         if time.monotonic() >= deadline:
             report["state"] = "timed-out"
         return [], report
     entries, clipped = listed
     report["tree_capped"] |= clipped
-    readers = tuple(dict.fromkeys((repo, *repositories)))
 
     found, total = [], 0
     report["state"] = "available"
@@ -159,7 +199,7 @@ def load(root, checkout, base, paths):
         if mode not in REGULAR_MODES:
             report["omitted"].append({"path": path, "reason": "not a regular file"})
             continue
-        _, data = first_read(readers, lambda reader, lazy: read_blob(reader, oid.decode("ascii"), deadline, lazy))
+        _, data = first_read(plan, lambda reader, options: read_blob(reader, oid.decode("ascii"), deadline, options))
         if data is None:
             report["omitted"].append({"path": path, "reason": "could not read"})
         elif len(data) > MAX_FILE_BYTES or total + len(data) > MAX_TOTAL_BYTES:
