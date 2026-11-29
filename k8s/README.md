@@ -140,9 +140,10 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
 
   `kustomize edit` needs the standalone `kustomize` binary. Without it, change
   `newTag` in `kustomization.yaml` by hand. Apply this directory with
-  `kubectl apply -k`. `deployment.yaml` on its own carries the tag
-  `set-by-kustomization`, which is never published, so an `apply -f` fails
-  visibly with `ImagePullBackOff` instead of running a stale image.
+  `kubectl apply -k`. On its own, `deployment.yaml` names a published build by
+  digest (the first pinned one), so a plain `kubectl apply -f` pulls a real,
+  immutable image. That digest is not updated with each rollout, so use
+  `apply -k` to move to a newer build.
 - No authentication. The `laya` NetworkPolicy admits only pods of the
   `pr-agent` namespace, on port 8080, and denies all egress, DNS included.
   NetworkPolicy does not filter the kubelet's probes from the node.

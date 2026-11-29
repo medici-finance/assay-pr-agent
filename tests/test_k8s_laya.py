@@ -104,15 +104,18 @@ class LayaManifestTests(unittest.TestCase):
             self.assertEqual(container["readinessProbe"]["httpGet"]["path"], "/readyz")
             self.assertIn("limits", container["resources"])
 
-    def test_the_image_is_pinned_in_one_place_by_kustomize(self):
-        # The Kustomization's images: entry is the only pin: kustomize sets the structured field
-        # (never a comment), and a moving tag such as :main would leave the pod template
-        # unchanged after a publish, so a reapply would roll nothing out.
+    def test_the_standalone_manifest_names_a_published_immutable_image(self):
+        # kubectl apply -f deployment.yaml must run a real build: a digest is pullable and cannot
+        # move (neither :latest, a moving :main under IfNotPresent, nor an unpublished
+        # placeholder). The Kustomization's newTag replaces it on apply -k.
         container = self.deployment["spec"]["template"]["spec"]["containers"][0]
-        # deployment.yaml carries a tag that is never published, so an apply -f instead of -k
-        # fails visibly (ImagePullBackOff) rather than running a cached :latest.
-        self.assertEqual(container["image"], IMAGE + ":set-by-kustomization")
+        self.assertRegex(container["image"], r"^%s@sha256:[0-9a-f]{64}$" % re.escape(IMAGE))
         self.assertEqual(container["imagePullPolicy"], "IfNotPresent")
+
+    def test_the_image_is_pinned_by_kustomize(self):
+        # The Kustomization's images: entry is the pin apply -k uses: kustomize sets the
+        # structured field (never a comment), and a moving tag such as :main would leave the
+        # pod template unchanged after a publish, so a reapply would roll nothing out.
         kustomization = yaml.safe_load((LAYA / "kustomization.yaml").read_text())
         [image] = kustomization["images"]
         self.assertEqual(image["name"], IMAGE)
