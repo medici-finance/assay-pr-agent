@@ -1,0 +1,77 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pr-agent-shepherd
+spec:
+  replicas: 0
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: pr-agent-shepherd
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: pr-agent-shepherd
+    spec:
+      serviceAccountName: pr-agent-shepherd
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: shepherd
+          image: ghcr.io/medici-finance/assay-pr-agent:main
+          command: ["/opt/reviewer/.venv/bin/python", "-m", "cursor_pr.shepherd_worker"]
+          envFrom:
+            - configMapRef:
+                name: pr-agent-site-policy
+            - secretRef:
+                name: pr-agent-shepherd-model
+          env:
+            - name: SHEPHERD_SETTINGS_FILE
+              value: /etc/assay/settings/settings.json
+            - name: SHEPHERD_TOKEN_FILE
+              value: /run/shepherd/token
+            # The worker's private journal: the 0700 child of the 2770 journal volume root.
+            - name: SHEPHERD_STATE_DIR
+              value: /worker/private
+            - name: REVIEW_STATE_DIR
+              value: /tmp
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: settings
+              mountPath: /etc/assay/settings
+              readOnly: true
+            - name: branch-token
+              mountPath: /run/shepherd
+              readOnly: true
+            - name: journal
+              mountPath: /worker
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: settings
+          configMap:
+            name: pr-agent-shepherd-settings
+        - name: branch-token
+          secret:
+            secretName: pr-agent-shepherd-branch
+            items:
+              - key: token
+                path: token
+        - name: journal
+          persistentVolumeClaim:
+            claimName: pr-agent-worker-journal
+        - name: tmp
+          emptyDir:
+            sizeLimit: 1Gi
