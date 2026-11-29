@@ -325,10 +325,12 @@ def derive(db, project, number):
     indexed by path, wording and quote across the replay, so each sighting is read once.
     """
     heads, recorded, keys = defaultdict(list), {}, spellings(db, project, number)
-    # A head is placed by its first review under any spelling of the change.
+    # A head is placed by its first review under any spelling of the change, ties by that row's age.
     for head, path, start, end, key, raw, order in db.execute(f"""
-            WITH h AS (SELECT head, MIN(seen) AS seen, MIN(rowid) AS placed FROM reviewed_heads
-                       WHERE {matching("project", keys)} AND number=? GROUP BY head)
+            WITH ranked AS (SELECT head, seen, rowid AS placed,
+                                   ROW_NUMBER() OVER (PARTITION BY head ORDER BY seen, rowid) AS rank
+                            FROM reviewed_heads WHERE {matching("project", keys)} AND number=?),
+                 h AS (SELECT head, seen, placed FROM ranked WHERE rank=1)
             SELECT f.head, f.path, f.start, f."end", f.digest, f.cited, f.rowid FROM findings f
             LEFT JOIN h ON h.head=f.head
             WHERE {matching("f.project", keys)} AND f.number=? ORDER BY COALESCE(h.seen, 0), h.placed, f.rowid""",

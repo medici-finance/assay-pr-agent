@@ -282,6 +282,19 @@ class DispositionTests(unittest.TestCase):
         current, = self.run_cli()["findings"]
         self.assertEqual(current["head"], NEXT)
 
+    def test_a_tie_in_first_review_time_follows_the_row_that_gave_the_time(self):
+        with closing(sqlite3.connect(self.state / outcomes.NAME)) as db, db:
+            outcomes.create(db)
+            legacy = "https://github.com/Acme/App/pull"
+            db.execute("INSERT INTO reviewed_heads VALUES (?, 7, ?, 5.0)", (legacy, FIRST))
+            db.execute("INSERT INTO reviewed_heads VALUES ('https://github.com/acme/app/pull', 7, ?, 3.0)", (NEXT,))
+            db.execute("INSERT INTO reviewed_heads VALUES ('https://github.com/acme/app/pull', 7, ?, 3.0)", (FIRST,))
+        # Both heads were first reviewed at 3.0; NEXT's row was added first, so NEXT comes first.
+        for head in (FIRST, NEXT):
+            outcomes.commit(self.state, self.plan(head, seen=3.0))
+        current, = self.run_cli()["findings"]
+        self.assertEqual(current["head"], FIRST)
+
     def test_one_sighting_recorded_under_two_spellings_counts_once(self):
         self.post()
         with closing(sqlite3.connect(self.state / outcomes.NAME)) as db, db:
