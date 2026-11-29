@@ -28,14 +28,13 @@ CHANGE_PATH = re.compile(r"(?P<prefix>.*?)(?P<project>/[^/]+/[^/]+)(?P<route>/(?
                          re.IGNORECASE)
 
 
-def canonical(address, *, whole_path=False):
+def canonical(address):
     """One spelling for an address: lower-case scheme and host, no default port, no trailing slash.
 
     GitHub owners and repositories, GitLab project paths and the route are compared without case,
     so they are lower-cased. A GitLab installation path before the project keeps its case: two
     installations on one host can differ only in it. An address that cannot be read this way is
-    returned unchanged. With `whole_path`, the whole path is lower-cased, as the build merged in
-    #91 stored it.
+    returned unchanged.
     """
     try:
         url = urlsplit(address)
@@ -48,9 +47,7 @@ def canonical(address, *, whole_path=False):
     host = f"[{url.hostname}]" if ":" in url.hostname else url.hostname  # An IPv6 literal keeps its brackets.
     netloc = host if port in (None, DEFAULT_PORTS.get(scheme)) else f"{host}:{port}"
     path = url.path.rstrip("/")
-    if whole_path:
-        path = path.lower()
-    elif parts := CHANGE_PATH.fullmatch(path):
+    if parts := CHANGE_PATH.fullmatch(path):
         path = parts["prefix"] + (parts["project"] + parts["route"]).lower() + (parts["rest"] or "")
     return f"{scheme}://{netloc}{path}"
 
@@ -65,26 +62,19 @@ def spellings(db, project, number):
 
     Rows written before addresses were made canonical keep the spelling they were recorded under,
     and one change can have rows under several. Readers read them together, so no history is hidden.
-    The build merged in #91 lower-cased the whole path, an installation path included; the key it
-    would have written for this address is read too.
     """
-    wanted, legacy = canonical(project), canonical(project, whole_path=True)
+    wanted = canonical(project)
     recorded = sorted({name for name, in db.execute(
         "SELECT project FROM reviewed_heads WHERE number=? UNION SELECT project FROM findings WHERE number=?",
-        (number, number)) if canonical(name) == wanted or name == legacy})
+        (number, number)) if canonical(name) == wanted})
     return recorded or [wanted]
 
 
 def resolve(db, project, number):
-    """The project key a new row of this change is written under: the canonical one, unless the
-    ledger holds the change only under other spellings of the same canonical address.
-
-    The key #91's build wrote is read but never written to: on a host whose installation paths
-    differ only in case it can be another installation's canonical key.
-    """
+    """The project key a new row of this change is written under: the canonical one if the ledger
+    already uses it or holds none, else the first recorded spelling."""
     wanted, recorded = canonical(project), spellings(db, project, number)
-    same = [name for name in recorded if canonical(name) == wanted]
-    return wanted if wanted in same or not same else same[0]
+    return wanted if wanted in recorded else recorded[0]
 
 
 def matching(column, keys):

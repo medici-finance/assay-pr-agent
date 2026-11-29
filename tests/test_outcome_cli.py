@@ -293,15 +293,18 @@ class DispositionTests(unittest.TestCase):
         current, = self.run_cli()["findings"]
         self.assertEqual(current["head"], FIRST)
 
-    def test_rows_of_the_build_that_lower_cased_the_whole_path_are_read_with_the_actual_url(self):
-        change = "https://gitlab.example/GitLab/team/app/-/merge_requests/3"
-        outcomes.commit(self.state, outcomes.publication_plan(change, FIRST, [FINDING], SOURCE, {"app.py"}))
-        # The build merged in #91 stored the whole path lower-cased.
-        self.respell("https://gitlab.example/gitlab/team/app/-/merge_requests")
-        listed, = self.run_cli(change=change)["findings"]
-        self.assertEqual(listed["title"], "First")
-        tracked = outcomes.commit(self.state, outcomes.publication_plan(change, NEXT, [FINDING], SOURCE, {"app.py"}))
-        self.assertEqual(tracked, {"open": 1, "repeated": 1})
+    def test_installation_paths_that_differ_in_case_never_share_a_history(self):
+        upper, lower = ("https://gitlab.example/GitLab/team/app/-/merge_requests/3",
+                        "https://gitlab.example/gitlab/team/app/-/merge_requests/3")
+        outcomes.commit(self.state, outcomes.publication_plan(upper, FIRST, [FINDING], SOURCE, {"app.py"}))
+        # The same finding at a later head of the other installation's change is not its repeat.
+        tracked = outcomes.commit(self.state, outcomes.publication_plan(lower, NEXT, [FINDING], SOURCE, {"app.py"}))
+        self.assertEqual(tracked, {"open": 1, "repeated": 0})
+        for change, head in ((upper, FIRST), (lower, NEXT)):
+            with self.subTest(change=change):
+                report = self.run_cli(change=change)
+                self.assertEqual(([row["head"] for row in report["findings"]], report["outcomes"]),
+                                 ([head], {"open": 1, "repeated": 0}))
 
     def test_one_sighting_with_different_citations_under_two_spellings_does_not_link(self):
         self.post()
