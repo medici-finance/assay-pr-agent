@@ -1,5 +1,6 @@
 """Run a single project-scoped shepherd worker. Its private journal survives process restarts."""
 from contextlib import ExitStack
+from dataclasses import replace
 import argparse
 import fcntl
 import hashlib
@@ -15,7 +16,7 @@ import time
 
 import httpx
 
-from . import gitlab_tls
+from . import gitlab_tls, shepherd_behavior
 from .config import load_config
 from .credentials import private_file, validate_token
 from .setup import max_input_tokens, state_dir
@@ -57,8 +58,9 @@ class Worker:
         if not self.authorized(job):
             raise Handoff("Adoption has stopped or the requester lost access.")
         live = self.forge.snapshot(job[1])
-        if live != snapshot:
+        if replace(live, behavior=()) != replace(snapshot, behavior=()):
             raise Handoff("The change or its evidence moved during this operation.")
+        return live
 
     def process(self, job):
         self.settings = read_settings()
@@ -137,8 +139,8 @@ class Worker:
                         raise Handoff("Independent review is incomplete. Inspect its state and remaining budget.")
                     evidence = list(snap.evidence) + review["findings"]
                     if not evidence:
-                        self.check(job, snap)
-                        self.finish(job, record, "ready", "Ready for maintainer review.", snap)
+                        verified = self.check(job, snap)
+                        self.finish(job, record, "ready", "Ready for maintainer review.", verified)
                         return
                     blob = json.dumps(evidence, ensure_ascii=True)
                     feedback_keys = [hashlib.sha256(json.dumps(item, sort_keys=True).encode()).hexdigest()
@@ -170,7 +172,10 @@ class Worker:
                     commit = repo.repair_commit(snap.head, result.patch)
                     kind = "repair"
                     update = {"repaired_feedback": feedback_keys}
-                self.check(job, snap)
+                verified = self.check(job, snap)
+                if kind == "repair":
+                    update["behavior_parent"] = {"head": verified.head, "base": verified.base, "candidate": commit,
+                                                 "checks": list(verified.behavior)}
                 prepared = dict(record, candidate=commit, kind=kind, unprepared=record, **update)
                 self.save(job, prepared)
                 try:
@@ -248,6 +253,7 @@ class Worker:
             log.warning("Could not publish shepherd receipt for %s %s", *job[:2])
 
     def finish(self, job, record, state, reason, snap):
+        reason += shepherd_behavior.evidence(record, snap)
         if self.queue.finish(job, state, reason=reason):
             record.update(state=state, reason=reason)
             try:
@@ -294,6 +300,7 @@ def main():
     required = json.loads(os.getenv("SHEPHERD_REQUIRED_CHECKS", "[]"))
     if not isinstance(required, list) or any(not isinstance(c, str) or not c for c in required):
         raise ValueError("SHEPHERD_REQUIRED_CHECKS must be a JSON list of app-ID/check names")
+    targeted = json.loads(os.getenv(shepherd_behavior.CONFIG, "{}"))
     budget = max_input_tokens(state)
     total = int(os.getenv("SHEPHERD_MAX_INPUT_TOKENS", budget * 5))
     attempts = int(os.getenv("SHEPHERD_MAX_ATTEMPTS", "2"))
@@ -323,7 +330,7 @@ def main():
                 from urllib.parse import urlsplit
                 url = relay["REVIEW_GITLAB_LOCAL_ORIGIN"] + urlsplit(url).path
                 ca = relay["REVIEW_GITLAB_LOCAL_CA"]
-        forge = Forge(project, token, verify, prefix, set(required))
+        forge = Forge(project, token, verify, prefix, set(required), targeted=targeted)
         stack.callback(forge.client.close)
         worker = Worker(queue, forge, directory, lambda path: Workspace(path, url, token, forge.github, ca),
                         budget, total, attempts, frozenset(paths))

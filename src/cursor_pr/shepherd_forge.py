@@ -5,6 +5,7 @@ from urllib.parse import quote
 
 import httpx
 
+from . import shepherd_behavior
 from .source import valid_sha
 
 # The pipeline-wide test report is repair context only: it names no job, so it never decides
@@ -26,6 +27,7 @@ class Snapshot:
     evidence: tuple
     human: bool
     ci_identities: tuple = ()
+    behavior: tuple = ()
 
 
 THREADS = """
@@ -46,11 +48,12 @@ query($owner:String!, $repo:String!, $number:Int!) {
 
 
 class Forge:
-    def __init__(self, project, token, verify, prefix, checks):
+    def __init__(self, project, token, verify, prefix, checks, *, targeted=None):
         self.project = project
         self.github = project.provider == "github"
         self.prefix = prefix
         self.checks = checks
+        self.targeted = shepherd_behavior.settings({} if targeted is None else targeted, self.github, checks)
         if self.github:
             if project.url != "https://github.com/" + project.slug or not checks:
                 raise ValueError("GitHub needs a github.com project and required app-ID/check names")
@@ -179,7 +182,8 @@ class Forge:
                 raise Handoff("An additional check failed. Inspect its result on the change.")
         pending = pending or combined not in ("SUCCESS", "FAILURE", "ERROR")
         return Snapshot(head, base, pr["head"]["ref"], pr["base"]["ref"],
-                        pending or seen != self.checks, tuple(sorted(evidence)), human)
+                        pending or seen != self.checks, tuple(sorted(evidence)), human,
+                        behavior=shepherd_behavior.github_checks(runs, head, self.targeted) if self.targeted else ())
 
     def gitlab_snapshot(self, number, project):
         path = f"/merge_requests/{number}"
@@ -194,7 +198,7 @@ class Forge:
         if pipeline.get("sha") != head and (pipeline.get("ref") or "").endswith(("/merge", "/train")):
             raise Handoff("The merged-results pipeline cannot verify the exact source head.")
         pending = pipeline.get("sha") != head or pipeline.get("status") != "success"
-        ci_keys = []
+        ci_keys, jobs, report = [], [], {}
         if pipeline.get("sha") == head and pipeline.get("status") == "failed":
             jobs = self.get(f'/pipelines/{int(pipeline["id"])}/jobs?scope%5B%5D=failed&per_page=100')
             # The jobs endpoint omits trigger (bridge) jobs. A failed downstream pipeline is not
@@ -227,6 +231,19 @@ class Forge:
             if failures:
                 evidence.append(TEST_REPORT + ", ".join(failures)[:1600])
             pending = False
+        behavior = ()
+        if self.targeted and pipeline.get("sha") == head:
+            try:
+                if pipeline.get("status") == "success":
+                    pipeline_id = int(pipeline["id"])
+                    jobs = self.get(f"/pipelines/{pipeline_id}/jobs?per_page=100")
+                    if len(jobs) < 100:
+                        report = self.get(f"/pipelines/{pipeline_id}/test_report")
+                if report:
+                    behavior = shepherd_behavior.gitlab_checks(jobs, report["test_suites"], int(pipeline["id"]),
+                                                               head, self.targeted)
+            except (Handoff, httpx.HTTPError, ValueError, KeyError, TypeError):
+                pass  # An optional targeted result cannot become evidence by default.
         # detailed_merge_status names only the first failing check, so a failed pipeline or an
         # open discussion hides a requested change. Read each reviewer's state as well.
         reviewers = self.get(path + "/reviewers?per_page=100")
@@ -245,7 +262,7 @@ class Forge:
                                                     "path": pos.get("new_path"), "line": pos.get("new_line"),
                                                     "body": note["body"][:1200]}, sort_keys=True))
         return Snapshot(head, target["commit"]["id"], mr["source_branch"], mr["target_branch"],
-                        pending, tuple(sorted(evidence)), human, tuple(sorted(ci_keys)))
+                        pending, tuple(sorted(evidence)), human, tuple(sorted(ci_keys)), behavior)
 
     def last_change_head(self, number):
         """Reconcile an already-admitted push even if the change has since closed."""

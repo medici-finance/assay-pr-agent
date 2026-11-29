@@ -67,6 +67,23 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.record()["state"], "blocked")
 
     @patch("cursor_pr.shepherd_worker.propose")
+    def test_ready_receipt_cites_targeted_failure_and_success_for_actual_candidate(self, propose):
+        check = ("42/targeted", "loader/reject_missing_key")
+        self.snap = replace(self.snap, behavior=((*check, "failure"),))
+        self.forge.snapshot.return_value = self.snap
+        self.reviewed(self.snap.head, ["wrong result"])
+        candidate = "c"*40
+        self.repo.repair_commit.return_value = candidate
+        propose.return_value = Mock(status="proposed", patch=b"patch")
+        self.worker.process(self.job)
+        self.forge.snapshot.return_value = replace(self.snap, head=candidate, behavior=((*check, "success"),))
+        self.reviewed(candidate)
+        self.worker.process(self.job)
+        self.assertEqual(self.record()["state"], "ready")
+        self.assertIn(f"failed on parent `{self.snap.head}` and passed on candidate `{candidate}`",
+                      self.record()["reason"])
+
+    @patch("cursor_pr.shepherd_worker.propose")
     def test_repair_records_one_push_and_requests_independent_candidate_review(self, propose):
         self.reviewed(self.snap.head, ["wrong result"])
         self.repo.repair_commit.return_value = new = "c"*40

@@ -184,6 +184,15 @@ The worker adopts same-repository source branches under the configured prefix. I
 
 Progress and terminal reasons survive in JSON files beside the private queue. A forge notice contains the reviewed SHA or repair commit and reserved input-token count. When the forge is unreachable, inspect the journal for the local receipt. A stop takes effect once the poller records it; a push already accepted by the forge remains in branch history. To disable the feature, stop the worker first, then remove the poller's handoff-directory setting and rotate or revoke the worker credential. Preserve the private volume to retain accounting history.
 
+### Verify a repair with a targeted CI result
+
+An operator can set `SHEPHERD_TARGETED_CHECKS` on the project worker to a JSON object of trusted CI producers and exact regression selectors. Use a producer whose CI definition and result metadata the changed branch cannot control.
+
+- On GitHub, map a required `app-ID/check name` to a selector. The exact-head check must carry the same selector in its external ID as `assay-regression/v1/<selector>`.
+- On GitLab, map an exact `stage/job name` to a JUnit `classname/test name`. The suite must identify a single exact-head job as its producer.
+
+A repair receipt reports behavioral evidence only when the same check fails on the parent and passes on that candidate against the same target. A general green suite, skipped test, different selector, moved target or missing result leaves behavior unproven. The worker reads existing CI results without scheduling jobs or spending model tokens on this check.
+
 ### Diagnose dropped findings
 
 When a review reports `findings-dropped`, post a comment containing just `/review-dropped` to run a fresh review of the current head. The summary of a review requested by comment names this command. One posted from a pipeline or the command line does not, because no poller may be reading that change's comments. Use `/review-dropped mid` or `/review-dropped max` to rerun the corresponding tier with its usual token budget. The reviewer skips the shared cache, applies the same validation, and adds details for up to five distinct rejections, counting the rest. Rejections that would show the same detail are shown once. It explains at most 50 rejections; past that, a repeat can be counted as one more omitted detail. Findings dropped only because the reply exceeded the finding limit passed the checks, so they appear in the counts but get no detail row. A diagnostic lists the recorded file and cited lines where available, plus the first unmatched row in a quoted snippet or a hint when removing copied diff markers makes the rows match. Rejected replies from earlier runs are discarded. The comment describes the new reply and can therefore report different findings or none at all.
