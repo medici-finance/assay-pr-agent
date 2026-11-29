@@ -255,6 +255,10 @@ class ReviewUsageTests(unittest.TestCase):
         (self.state / usage.NAME).rmdir()
         (self.state / usage.NAME).symlink_to(self.state / "missing")
         self.assertFalse(self.report()["ledger_available"])
+        (self.state / usage.NAME).unlink()
+        (self.state / usage.NAME).symlink_to(self.state / "loop")
+        (self.state / "loop").symlink_to(self.state / usage.NAME)
+        self.assertFalse(self.report()["ledger_available"])
 
     def test_missing_ledger_is_reported_without_creating_a_file(self):
         output = self.report()

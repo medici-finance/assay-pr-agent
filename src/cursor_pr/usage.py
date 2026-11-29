@@ -117,7 +117,10 @@ def stored(result):
 def rows(path, since, until):
     """Return whether the ledger is initialized, and its attempts in the date range."""
     # Resolved the way the review child opens the queue, so a queue linked to another volume is read too.
-    path = path.resolve()
+    try:
+        path = path.resolve()
+    except RuntimeError:  # A symlink loop, before Python 3.13 raised it as OSError.
+        return False, []
     if not path.is_file():
         return False, []
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
