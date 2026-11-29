@@ -177,6 +177,19 @@ class TierTests(unittest.TestCase):
             cli.publish("org/repo#1", self.head, report)
         self.assertIn("Some retained findings are unverified.", post.call_args.args[3])
 
+    def test_max_estimates_each_prompt_with_the_selected_model(self):
+        model = "gpt-4-turbo"
+        code, report = self.check("--tier", "max", "--model", model)
+        self.assertEqual((code, report["state"]), (0, "reviewed"))
+        prompts = self.prompts()
+        self.assertEqual([kind for kind, _ in prompts], ["review", "deep", "verification"])
+        self.assertEqual(
+            [(row["name"], row["estimated_input_tokens"]) for row in report["passes"]],
+            [(kind, engine.tokens(prompt, model)) for kind, prompt in prompts],
+        )
+        self.assertTrue(any(engine.tokens(prompt, model) != engine.tokens(prompt, "gpt-4o")
+                            for _, prompt in prompts))
+
     def test_max_reuses_the_mid_prompt_then_runs_a_deep_pass(self):
         self.check("--tier", "mid")
         mid_prompt = self.prompts()[0][1]
@@ -301,6 +314,23 @@ class TierTests(unittest.TestCase):
             _, advised = self.check(*args, "--qualgen-store", str(self.root / "qualgen"))
         self.assertEqual(plain["degraded"], [])
         self.assertEqual((advised["delivered"], advised["degraded"]), ("max", []))
+
+    def test_history_can_use_spare_capacity_in_the_nonlimiting_encoding(self):
+        target = "src/app.py"
+        self.write(target, (self.root / target).read_text() + "#" + " tiktoken" * 500 + "\n")
+        self.commit("Add token-heavy patch")
+        self.answers(review=answer())
+        raw = {"change description": "Look at return handling.\n" + " hello" * 160}
+        notice = "日本語のテキストです" * 14
+        qualgen = {"state": "complete", "advisories": [
+            {"path": target, "kind": "co-change", "detail": notice},
+        ], "unscreened": []}
+        with patch.object(context, "gather", return_value=raw), patch.object(cli.history, "screen", return_value=qualgen):
+            _, baseline = self.check("--tier", "mid")
+            code, advised = self.check("--tier", "mid", "--qualgen-store", str(self.root / "qualgen"))
+        self.assertEqual((code, advised["state"]), (0, "reviewed"))
+        self.assertIn(notice, self.prompts()[-1][1])
+        self.assertLessEqual(advised["estimated_input_tokens"], baseline["estimated_input_tokens"])
 
     def test_history_leaves_room_to_verify_a_mid_finding(self):
         issue = dict(finding(42, "Check the returned value"), issue_content="behavior " * 1330 + "here")

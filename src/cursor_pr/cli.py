@@ -1,5 +1,5 @@
 import argparse
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 import fcntl
 import hashlib
 from contextlib import ExitStack, closing
@@ -32,7 +32,7 @@ from .sync import scan_checkout
 from . import forge_status
 from .discovery import COMMANDS, DROPPED_COMMANDS, context_comments, help_text
 from .engine import (MAX_FINDINGS, CursorFailure, fit_verification, merge_findings, pack, prompt_advisories, rank,
-                     render_sections, review, tokens, visible_advisories)
+                     render_sections, review, token_counts, tokens, visible_advisories)
 from .source import (ReviewError, ci_refs, classify_absent, forge_change, local_change, open_change, post_comment,
                      valid_sha)
 from . import visual
@@ -50,7 +50,7 @@ DEEP_FOCUS = ("Look for what only this wider view shows: a caller the change bre
 USED = ("included", "truncated")
 
 
-def add_history(files, checks, packed, estimate, limit, dropped, advisories, **options):
+def add_history(files, checks, packed, estimate, limit, dropped, advisories, *, model=None, **options):
     """Fit a prefix of the notices without changing the chosen patch scope or tier context."""
     if estimate >= limit:
         return packed, estimate
@@ -60,7 +60,7 @@ def add_history(files, checks, packed, estimate, limit, dropped, advisories, **o
     while smallest <= largest:
         count = (smallest + largest) // 2
         candidate = pack(files, checks, skipped, advisories=notices[:count], **options)
-        candidate_size = tokens(candidate[0])
+        candidate_size = tokens(candidate[0], model)
         if candidate_size <= limit:
             packed, estimate = candidate, candidate_size
             smallest = count + 1
@@ -70,7 +70,7 @@ def add_history(files, checks, packed, estimate, limit, dropped, advisories, **o
 
 
 def fit(files, checks, limit, cap=MAX_FINDINGS, *, title="", description="", focus="", advisories=(), rendered=None,
-        scoped=False, commit_messages=False, description_truncated=False):
+        scoped=False, commit_messages=False, description_truncated=False, model=None):
     """Fill the prompt with reviewable patches first and use spare space for history."""
     if rendered is None:
         rendered = render_sections(files)
@@ -78,11 +78,11 @@ def fit(files, checks, limit, cap=MAX_FINDINGS, *, title="", description="", foc
                    commit_messages=commit_messages, description_truncated=description_truncated)
     if advisories:
         original = pack(files, checks, title=title, description=description, advisories=advisories, **options)
-        original_size = tokens(original[0]) if original[3] else 0
+        original_size = tokens(original[0], model) if original[3] else 0
         if original_size <= limit:
             return original, original_size, original_size, []
 
-    packed, estimate, full, dropped, has_metadata = fit_patch(files, checks, limit, title, description, **options)
+    packed, estimate, full, dropped, has_metadata = fit_patch(files, checks, limit, title, description, model=model, **options)
     if not advisories:
         return packed, estimate, full, dropped
     if estimate > limit:
@@ -90,23 +90,24 @@ def fit(files, checks, limit, cap=MAX_FINDINGS, *, title="", description="", foc
     if not has_metadata:
         title = description = ""
     packed, estimate = add_history(files, checks, packed, estimate, limit, dropped, advisories,
-                                   title=title, description=description, **options)
+                                   title=title, description=description, model=model, **options)
     return packed, estimate, original_size, dropped
 
 
-def fit_patch(files, checks, limit, title, description, **options):
+def fit_patch(files, checks, limit, title, description, *, model=None, **options):
     """Pack the prompt, leaving out whole files until it fits the input budget.
 
     Returns the prompt, token estimates, skipped paths and whether author context was kept.
     """
-    prompt, anchors, unseen, has_text = full_pack = pack(
-        files, checks, title=title, description=description, **options)
-    estimated = full = tokens(prompt) if has_text else 0
+    full_pack = pack(files, checks, title=title, description=description, **options)
+    counts = token_counts(full_pack[0], model) if full_pack[3] else (0,)
+    full_counts = counts
+    full = max(counts)
     if full <= limit:
         return full_pack, full, full, [], bool(title or description)
     if title or description:
         plain = pack(files, checks, **options)
-        plain_estimate = tokens(plain[0])
+        plain_estimate = tokens(plain[0], model)
         if plain_estimate <= limit:
             return plain, plain_estimate, full, [], False
     # Measure each file with its scanner evidence before choosing what to leave out.
@@ -116,48 +117,115 @@ def fit_patch(files, checks, limit, title, description, **options):
         for finding in check["findings"]:
             findings_by_path[finding["path"]].append(finding)
     singleton = dict(options, scoped=options["scoped"] or len(files) > 1)
-    overhead = tokens(pack([], [], title=title, description=description, **singleton)[0])
+    overhead = token_counts(pack([], [], title=title, description=description, **singleton)[0], model)
     sizes = {}
+    fits_alone = set()
     for file in files:
         if options["rendered"][file.path][0] is not None:
             file_checks = [{"findings": findings_by_path.get(file.path, ())}]
             standalone, _, _, _ = pack([file], file_checks, title=title, description=description, **singleton)
-            sizes[file.path] = tokens(standalone) - overhead
-    queue = sorted(sizes, key=lambda path: (overhead + sizes[path] <= limit, rank(path), -sizes[path], path))
+            standalone_counts = token_counts(standalone, model)
+            if max(standalone_counts) <= limit:
+                fits_alone.add(file.path)
+            sizes[file.path] = tuple(size - shared for size, shared in zip(standalone_counts, overhead))
+    priorities = {path: (path in fits_alone, rank(path)) for path in sizes}
+    if len(overhead) == 1:
+        queue = deque(sorted(sizes, key=lambda path: (priorities[path], -sizes[path][0], path)))
+
+        def next_path(_counts):
+            return queue.popleft()
+    else:
+        next_path = engine.EncodingDropOrder(sizes, priorities).pop
+
+    def pack_scope(skipped):
+        return pack(files, checks, frozenset(skipped), title, description, **options)
+
+    def narrow_prefix(order, first, packed, counted, fixed=frozenset()):
+        # Check exact counts because standalone and combined token boundaries differ.
+        last = len(order)
+        while max(counted) <= limit and first < last:
+            length = (first + last) // 2
+            candidate = pack_scope(fixed.union(order[:length]))
+            candidate_counts = token_counts(candidate[0], model)
+            if max(candidate_counts) <= limit:
+                packed, counted, last = candidate, candidate_counts, length
+            else:
+                first = length + 1
+        return packed, counted, order[:last]
+
+    packed = full_pack
     dropped = []
+    skipped = set()
     batch_start = 0
-    while estimated > limit and queue:
-        # Per-file sizes are approximate, so the last file only leaves after a real recount.
+    while max(counts) > limit and len(skipped) < len(sizes):
         batch_start = len(dropped)
-        dropped.append(queue.pop(0))
-        freed = sizes[dropped[-1]]
-        while len(queue) > 1 and freed < estimated - limit:
-            dropped.append(queue.pop(0))
-            freed += sizes[dropped[-1]]
-        prompt, anchors, unseen, has_text = pack(files, checks, frozenset(dropped), title, description, **options)
-        estimated = tokens(prompt) if has_text else 0
-    # The final batch may have removed too much because tokenizer boundaries
-    # differ between standalone patches and the combined prompt.
-    smallest, largest = batch_start + 1, len(dropped)
-    while estimated <= limit and smallest < largest:
-        count = (smallest + largest) // 2
-        candidate = pack(files, checks, frozenset(dropped[:count]), title, description, **options)
-        candidate_size = tokens(candidate[0])
-        if candidate_size <= limit:
-            prompt, anchors, unseen, has_text = candidate
-            estimated = candidate_size
-            largest = count
-        else:
-            smallest = count + 1
-    del dropped[largest:]
-    fits = has_text and estimated <= limit
-    if (title or description) and (not fits or len(dropped) > 1):
-        fitted, estimate, _, skipped, _ = fit_patch(files, checks, limit, "", "", **options)
-        if fitted[3] and estimate <= limit and (not fits or len(skipped) < len(dropped)):
-            return fitted, estimate, full, skipped, False
+        # The estimates are approximate, so recount before removing the last file.
+        while len(dropped) == batch_start or (len(skipped) < len(sizes) - 1 and max(counts) > limit):
+            path = next_path(counts)
+            counts = tuple(total - size for total, size in zip(counts, sizes[path]))
+            skipped.add(path)
+            dropped.append(path)
+        packed = pack_scope(skipped)
+        counts = token_counts(packed[0], model) if packed[3] else (0,)
+    packed, counts, dropped = narrow_prefix(dropped, batch_start + 1, packed, counts)
+    skipped = set(dropped)
+    fits = packed[3] and max(counts) <= limit
+    if fits and len(overhead) > 1 and len(skipped) > 1:
+        # An earlier greedy choice can become unnecessary after later removals.
+        # Plan restorations together and recount once, then trim the batch if needed.
+        restored = []
+        projected = counts
+        for path in reversed(dropped):
+            if len(restored) == len(skipped) - 1:
+                break  # The full prompt is already known to be over budget.
+            added = tuple(total + size for total, size in zip(projected, sizes[path]))
+            if path in fits_alone and max(added) <= limit:
+                restored.append(path)
+                projected = added
+        if restored:
+            fixed = skipped.difference(restored)
+            candidate = pack_scope(fixed)
+            candidate_counts = token_counts(candidate[0], model)
+            if max(candidate_counts) <= limit:
+                packed, counts = candidate, candidate_counts
+                skipped = fixed
+            else:
+                packed, counts, omitted = narrow_prefix(restored[::-1], 1, packed, counts, fixed)
+                skipped = fixed.union(omitted)
+        if len(skipped) > 2:
+            quotas = Counter(priorities[path] for path in skipped)
+            pair = engine.complementary_pair(sizes, priorities, quotas, full_counts)
+            if pair:
+                candidate = pack_scope(pair)
+                candidate_counts = token_counts(candidate[0], model)
+                if max(candidate_counts) <= limit:
+                    packed, counts, pair = narrow_prefix(pair, 1, candidate, candidate_counts)
+                    skipped = set(pair)
+        if len(skipped) > 1:
+            # Large reductions in opposite encodings can work together even when
+            # each looks weak on its own. Try one alternate order within the
+            # number of removals already made at each priority.
+            remaining = Counter(priorities[path] for path in skipped)
+            alternate = []
+            for path in sorted(sizes, key=lambda path: (priorities[path], -max(sizes[path]), path)):
+                priority = priorities[path]
+                if remaining[priority]:
+                    alternate.append(path)
+                    remaining[priority] -= 1
+                    if len(alternate) == len(skipped) - 1:
+                        break
+            candidate = pack_scope(alternate)
+            candidate_counts = token_counts(candidate[0], model)
+            if max(candidate_counts) <= limit:
+                packed, counts, alternate = narrow_prefix(alternate, 1, candidate, candidate_counts)
+                skipped = set(alternate)
+    if (title or description) and (not fits or len(skipped) > 1):
+        fitted, estimate, _, without_metadata, _ = fit_patch(files, checks, limit, "", "", model=model, **options)
+        if fitted[3] and estimate <= limit and (not fits or len(without_metadata) < len(skipped)):
+            return fitted, estimate, full, without_metadata, False
     if not fits:
         return full_pack, full, full, [], bool(title or description)
-    return (prompt, anchors, unseen, has_text), estimated, full, sorted(dropped), bool(title or description)
+    return packed, max(counts), full, sorted(skipped), bool(title or description)
 
 
 def shown_description(kind, fates):
@@ -168,21 +236,23 @@ def shown_description(kind, fates):
 
 
 def with_context(files, checks, packed, estimated, dropped, limit, cap, names, raw, *, rendered, focus="",
-                 scoped=False, description_kind=""):
+                 scoped=False, description_kind="", model=None):
     """Fit tier-specific context to an already selected scope."""
-    text, fates = context.assemble(names, raw, limit - estimated - (120 if focus else 80))
+    room = limit - (120 if focus else 80)
+    allowance = tuple(room - count for count in token_counts(packed[0], model))
+    text, fates = context.assemble(names, raw, allowance, model=model)
     options = dict(max_findings=cap, focus=focus, rendered=rendered, scoped=scoped)
     baseline = estimated
     if text:
         skipped = frozenset(dropped)
         wider = pack(files, checks, skipped, context=text, **options)
-        size = tokens(wider[0])
+        size = tokens(wider[0], model)
         if size <= limit:
             packed, estimated, baseline = wider, size, size
             kind = shown_description(description_kind, fates)
             if kind:
                 guided = pack(files, checks, skipped, context=text, context_description=kind, **options)
-                guided_size = tokens(guided[0])
+                guided_size = tokens(guided[0], model)
                 if guided_size <= baseline:
                     packed, estimated = guided, guided_size
         else:
@@ -863,7 +933,8 @@ def execute_review(args, verification_resources):
     if tier == "regular":
         regular_options = dict(title=change.title, description=change.description, advisories=advisories,
                                commit_messages=not args.change, description_truncated=change.description_truncated)
-    first_pack, estimated, full, dropped = fit(files, checks, limit, cap, rendered=rendered, scoped=scoped, **regular_options)
+    first_pack, estimated, full, dropped = fit(files, checks, limit, cap, rendered=rendered, scoped=scoped,
+                                              model=args.model, **regular_options)
     prompt, anchors, unseen, has_text = first_pack
     plans = []
     fates = context.assemble(context.MID, raw, 0)[1] if tier != "regular" else []
@@ -873,7 +944,7 @@ def execute_review(args, verification_resources):
         if tier != "regular":
             first_pack, estimated, fates, first_context, first_baseline = with_context(
                 files, checks, first_pack, estimated, dropped, limit, cap, context.MID, raw,
-                rendered=rendered, scoped=scoped, description_kind=description_kind)
+                rendered=rendered, scoped=scoped, description_kind=description_kind, model=args.model)
             prompt = first_pack[0]
         plans.append(({"name": "review", "estimated_input_tokens": estimated, "state": "planned"}, prompt, anchors, fates))
         first_paths = {path for path, lines in anchors.items() if lines}
@@ -883,12 +954,12 @@ def execute_review(args, verification_resources):
         # The reserve is for planning. Verification may use any tokens left after actual prompts.
         deep_limit = budget - (first_baseline if plans else 0) - base // 2
         deep_pack, deep_size, _, deep_dropped = fit(
-            files, checks, deep_limit, cap, focus=DEEP_FOCUS, rendered=rendered, scoped=scoped)
+            files, checks, deep_limit, cap, focus=DEEP_FOCUS, rendered=rendered, scoped=scoped, model=args.model)
         deep_anchors = deep_pack[1]
         if deep_size <= deep_limit:
             deep_pack, deep_size, deep_fates, deep_context, _ = with_context(
                 files, checks, deep_pack, deep_size, deep_dropped, deep_limit, cap, context.DEEP, raw,
-                rendered=rendered, focus=DEEP_FOCUS, scoped=scoped, description_kind=description_kind)
+                rendered=rendered, focus=DEEP_FOCUS, scoped=scoped, description_kind=description_kind, model=args.model)
             new_paths = any(lines and path not in first_paths for path, lines in deep_anchors.items())
             extra_context = any(row["name"] not in context.MID and row["state"] in USED for row in deep_fates)
             if new_paths or extra_context:
@@ -901,7 +972,7 @@ def execute_review(args, verification_resources):
         # Share the existing context allowance. The original pass sizes bound
         # history-bearing prompts, preserving the patch scope and verification budget.
         history_name = "history advisories (untrusted data)"
-        for index, (row, _, locations, blocks) in enumerate(plans):
+        for index, (row, original_prompt, locations, blocks) in enumerate(plans):
             is_deep = row["name"] == "deep"
             names, skipped, original_context = ((context.DEEP, deep_dropped, deep_context) if is_deep
                                                  else (context.MID, dropped, first_context))
@@ -909,8 +980,13 @@ def execute_review(args, verification_resources):
             if not original_context or not notices:
                 continue
             history_text = "\n".join(json.dumps(notice, ensure_ascii=False) for notice in notices)
+            allowance = tuple(
+                context_size + row["estimated_input_tokens"] - prompt_size
+                for context_size, prompt_size in zip(token_counts(original_context, args.model),
+                                                     token_counts(original_prompt, args.model))
+            )
             wider, fates_with_history = context.assemble(
-                (*names, history_name), {**raw, history_name: history_text}, tokens(original_context))
+                (*names, history_name), {**raw, history_name: history_text}, allowance, model=args.model)
             replacements = fates_with_history[:-1]
             previous_kind = shown_description(description_kind, blocks)
             replacement_kind = shown_description(description_kind, replacements)
@@ -923,7 +999,7 @@ def execute_review(args, verification_resources):
             candidate = pack(files, checks, frozenset(skipped), context=wider, max_findings=cap,
                              focus=DEEP_FOCUS if is_deep else "", rendered=rendered, scoped=scoped,
                              context_description=replacement_kind)[0]
-            size = tokens(candidate)
+            size = tokens(candidate, args.model)
             if size <= row["estimated_input_tokens"]:
                 row["estimated_input_tokens"] = size
                 blocks[:] = replacements
@@ -992,7 +1068,7 @@ def execute_review(args, verification_resources):
         left = budget - report["estimated_input_tokens"]
         report["verification"] = {"state": "unavailable", "before": before}
         comparison = context.verification_comparison(root, checkout, patch_base, change.head)
-        check, size = fit_verification(findings, files, left, comparison)
+        check, size = fit_verification(findings, files, left, comparison, model=args.model)
         if check is not None:
             row = {"name": "verification", "estimated_input_tokens": size, "state": "planned"}
             passes.append(row)
@@ -1045,7 +1121,7 @@ def visual_review(args, change, files, all_files, checks, static, qualgen, drift
     this prompt either.
     """
     prompt, anchors, unseen, has_text = visual.pack(files)
-    estimated = tokens(prompt) if has_text else 0
+    estimated = tokens(prompt, args.model) if has_text else 0
     selected = {f.path for f in files}
     omitted = sorted(set(unseen) | {f.path for f in all_files if f.path not in selected})
     shown = {f.path for f in files if visual.shows_hunks(f)}
