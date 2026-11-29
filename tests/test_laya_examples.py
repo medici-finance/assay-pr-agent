@@ -213,6 +213,27 @@ class LayaExamplesTests(unittest.TestCase):
         self.assertIn("Why it matters: word word", text)
         self.assertTrue(text.endswith("\nCited line: suspect()"))
 
+    def test_a_huge_title_is_cut_too(self):
+        self.gone("T" * 5000, CHANGE)
+        (example,), _ = self.export()
+        self.assertLessEqual(len(example["text"]), laya_examples.MAX_STATE_CHARS)
+        self.assertIn("Finding: TTT", example["text"])
+
+    def test_a_lone_surrogate_does_not_stop_the_export(self):
+        self.gone("Broken \ud83d emoji", CHANGE)
+        out = self.state / "examples.jsonl"
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(laya_examples.main(["--out", str(out)]), 0)
+        self.assertEqual(len(out.read_text().splitlines()), 1)
+
+    def test_the_export_keeps_the_newest_threads_up_to_the_cap(self):
+        self.gone("Older", CHANGE)
+        self.gone("Newer", OTHER)
+        lines, counts = laya_examples.export(self.state, now=NOW, limit=1)
+        (row,) = map(json.loads, lines)
+        self.assertIn("Finding: Newer", row["text"])
+        self.assertEqual(counts["skipped:over-limit"], 1)
+
     def test_verification_lines_when_the_ledger_has_them(self):
         self.gone("Unchecked error", CHANGE)
         with closing(sqlite3.connect(self.state / outcomes.NAME)) as db:

@@ -64,6 +64,10 @@ IGNORED_MIN_HEADS = 3
 # About 300 tokens at four characters a token. The model reads 512 per question, part of which
 # the question and its options take, and a longer state made its first-option bias worse.
 MAX_STATE_CHARS = 1200
+# A title or path longer than this is cut, so the state cap holds whatever the ledger stored.
+MAX_HEAD_CHARS = 300
+# laya-calibrate's default --max-examples: an export never larger than the job accepts.
+MAX_EXAMPLES = 20000
 SETTLED_DAYS = 14
 
 
@@ -158,8 +162,11 @@ def state_of(raw, path, line, cited_line=True):
     cited = outcomes.loaded(raw)
     if not isinstance(cited, dict) or not line_text(cited.get("title")):
         return None, False
-    head = ["Code review finding", f"File: {path} (line {line})", f"Language: {language(path)}",
-            f"Finding: {line_text(cited['title'])}"]
+    def short(text):
+        return text if len(text) <= MAX_HEAD_CHARS else text[:MAX_HEAD_CHARS - 1] + "…"
+
+    head = ["Code review finding", f"File: {short(path)} (line {line})", f"Language: {language(path)}",
+            f"Finding: {short(line_text(cited['title']))}"]
     message = line_text(cited.get("message"))
     summary = cited.get("summary") if isinstance(cited.get("summary"), dict) else {}
     tail = [f"{name}: {line_text(summary.get(key))}" for name, key in (("Trigger", "trigger"), ("Consequence", "consequence"))
@@ -186,10 +193,11 @@ def train_row(state, label):
     return {"state": state, "questions": [question], "expected": {QUESTION: label}}
 
 
-def export(state, *, derived=True, cited_line=True, fmt="calibrate", now=None):
-    """The examples as JSONL lines, and the counts for the summary."""
+def export(state, *, derived=True, cited_line=True, fmt="calibrate", now=None, limit=MAX_EXAMPLES):
+    """The examples as JSONL lines, and the counts for the summary. Past limit, the threads last
+    seen longest ago are left out, so the export stays within what laya-calibrate accepts."""
     now = time.time() if now is None else now
-    counts, lines = Counter(), []
+    counts, rows = Counter(), []
     with closing(open_read_only(state)) as db:
         counts["dispositions_table"] = int(has_dispositions(db))
         changes = db.execute("SELECT DISTINCT project, number FROM findings ORDER BY project, number").fetchall()
@@ -212,12 +220,17 @@ def export(state, *, derived=True, cited_line=True, fmt="calibrate", now=None):
                     continue
                 row = (train_row(text, result) if fmt == "laya-train" else
                        {"text": text, "question": QUESTION, "label": result, "source": source, "evidence": evidence})
-                lines.append(json.dumps(row, ensure_ascii=False) + "\n")
-                counts[evidence] += 1
-                counts["label:" + result] += 1
-                counts["without_message"] += not has_message
+                # ASCII escapes: a lone surrogate in a stored message stays writable.
+                rows.append((sightings[-1][0], len(rows), json.dumps(row) + "\n", evidence, result, has_message))
         db.rollback()
-    return lines, counts
+    kept = sorted(sorted(rows, key=lambda r: (-r[0], r[1]))[:limit], key=lambda r: r[1])
+    if len(rows) > len(kept):
+        counts["skipped:over-limit"] = len(rows) - len(kept)
+    for _, _, _, evidence, result, has_message in kept:
+        counts[evidence] += 1
+        counts["label:" + result] += 1
+        counts["without_message"] += not has_message
+    return [r[2] for r in kept], counts
 
 
 def summary(counts, derived):

@@ -247,7 +247,9 @@ Cited line: <the first line the finding cited>
 ```
 
 Never a diff. It is kept under 1200 characters (about 300 tokens): the message is cut first, then
-the cited line and the verification lines are dropped; the title and file never are. The cited
+the cited line and the verification lines are dropped; the title and file are cut only past 300
+characters each. The export holds at most 20000 examples, the job's default `--max-examples`:
+past that, the threads last seen longest ago are left out, and the summary counts them. The cited
 line is reviewed source code, but the one line the forge already shows beside the comment, and it
 helped the model; `--no-cited-line` leaves it out. Sightings recorded before the ledger kept
 messages have no `Why it matters` line. An example is left out when its text holds what the
