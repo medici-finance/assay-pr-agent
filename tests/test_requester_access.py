@@ -1029,8 +1029,10 @@ class RequesterAccessTests(unittest.TestCase):
         jobs.enqueue(self.github.key, 3, 82, author=42)
         runner = Mock(return_value="reviewed")
         with patch.object(discovery, "open_changes", return_value=([], True)), \
-             patch.object(requester_access, "allowed", side_effect=[True, None]):
+             patch.object(requester_access, "allowed", side_effect=[True, None]) as access:
             cycle({self.github.key: self.github}, self.state, jobs, since, runner)
+            cycle({self.github.key: self.github}, self.state, jobs, since, runner)  # Its own read is unavailable.
+        self.assertEqual(access.call_count, 2)
         runner.assert_called_once()
         with sqlite3.connect(jobs.path) as db:
             states = dict(db.execute("SELECT comment, status FROM requests").fetchall())
