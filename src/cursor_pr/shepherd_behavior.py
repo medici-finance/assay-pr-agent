@@ -1,5 +1,4 @@
 """Exact parent/candidate behavior checks provided by operator-selected CI."""
-from collections import Counter
 import json
 import re
 
@@ -7,6 +6,7 @@ from .scanners import fence
 
 CONFIG = "SHEPHERD_TARGETED_CHECKS"
 EXTERNAL_ID_PREFIX = "assay-regression/v1/"
+GITLAB_ARTIFACT = "assay-regression.json"
 
 
 def settings(rows, github, required):
@@ -38,63 +38,35 @@ def github_checks(runs, head, base, selectors):
     return tuple(sorted(observed))
 
 
-def gitlab_candidates(jobs, pipeline, head, selectors):
+def gitlab_checks(jobs, pipeline, head, base, selectors, read_artifact):
+    # Inspect all current job states so a retried, pending or duplicated producer
+    # cannot be hidden by selecting only completed jobs.
+    by_producer = {}
     for job in jobs:
         stage, name = job.get("stage"), job.get("name")
         if not isinstance(stage, str) or "/" in stage or not isinstance(name, str):
-            continue  # A stage cannot contain the separator used in configured producer keys.
+            continue
         producer = f"{stage}/{name}"
-        selector = selectors.get(producer)
-        if (selector and (job.get("commit") or {}).get("id") == head
-                and (job.get("pipeline") or {}).get("id") == pipeline and job.get("allow_failure") is False
-                and job.get("status") in ("success", "failed")):
-            yield job, producer, selector
+        if producer in selectors:
+            by_producer[producer] = None if producer in by_producer else job
 
-
-def gitlab_checks(jobs, suites, pipeline, head, base, selectors):
     observed = []
-    for job, producer, selector in gitlab_candidates(jobs, pipeline, head, selectors):
-        cases = [case.get("status") for suite in suites if suite.get("build_ids") == [job["id"]]
-                 for case in suite.get("test_cases", [])
-                 if case.get("classname") == f"{base}:{selector[0]}" and case.get("name") == selector[1]]
-        identifier = json.dumps(selector, ensure_ascii=False)
-        if cases == ["success"] and job.get("status") == "success":
-            observed.append((producer, identifier, "success"))
-        elif len(cases) == 1 and cases[0] in ("failed", "error") and job.get("status") == "failed":
-            observed.append((producer, identifier, "failure"))
+    for producer, job in by_producer.items():
+        if not job:
+            continue
+        job_id = job.get("id")
+        status = {"success": "success", "failed": "failure"}.get(job.get("status"))
+        if (type(job_id) is not int or job_id <= 0 or not status or job.get("allow_failure") is not False
+                or (job.get("commit") or {}).get("id") != head
+                or (job.get("pipeline") or {}).get("id") != pipeline):
+            continue
+        expected = {"schema": 1, "job_id": job_id, "pipeline_id": pipeline, "head": head, "target": base,
+                    "selector": selectors[producer], "outcome": status}
+        result = read_artifact(job_id)
+        if (isinstance(result, dict) and all(type(result.get(key)) is int for key in ("schema", "job_id", "pipeline_id"))
+                and result == expected):
+            observed.append((producer, json.dumps(selectors[producer], ensure_ascii=False), status))
     return tuple(sorted(observed))
-
-
-def gitlab_suites(full, summary):
-    """Join complete, uniquely named suites with their authoritative job attribution."""
-    fields = ("total_count", "success_count", "failed_count", "skipped_count", "error_count")
-    details = full["test_suites"]
-    attribution = summary["test_suites"]
-    counts = {}
-    for suite in attribution:
-        name = suite["name"]
-        counts[name] = None if name in counts else suite
-    seen = set()
-    repeated = set()
-    for suite in details:
-        name = suite["name"]
-        if name in seen:
-            repeated.add(name)
-        seen.add(name)
-    if repeated or seen != counts.keys():
-        return []
-    result = []
-    for suite in details:
-        name = suite["name"]
-        owned = counts.get(name)
-        outcomes = Counter(case["status"] for case in suite["test_cases"])
-        if (not owned or owned.get("suite_error") or not isinstance(owned.get("build_ids"), list)
-                or len(suite["test_cases"]) != suite["total_count"]
-                or not all(suite[key] == owned[key] for key in fields)
-                or any(outcomes[status] != suite[f"{status}_count"] for status in ("success", "failed", "skipped", "error"))):
-            return []  # A hidden case could make a visible result ambiguous.
-        result.append(dict(suite, build_ids=owned.get("build_ids")))
-    return result
 
 
 def unique(rows):
@@ -120,7 +92,11 @@ def evidence(record, snapshot):
         verified = [(producer, selector) for (producer, selector), state in before.items()
                     if state == "failure" and after.get((producer, selector)) == "success"]
         if verified:
+            count = len(verified)
+            receipt = (f" Behavior evidence: {count} targeted {'check' if count == 1 else 'checks'} failed on "
+                       f"parent `{baseline['head']}` and passed on candidate `{snapshot.head}`.")
             matches = ", ".join(f"{fence(producer)} / {fence(selector)}" for producer, selector in verified)
-            return (f" Behavior evidence: {matches} failed on parent `{baseline['head']}` and passed on "
-                    f"candidate `{snapshot.head}`.")
+            if len(matches.encode("utf-8")) <= 512:
+                receipt += f" Matching checks: {matches}."
+            return receipt
     return " Behavior evidence remains unproven. No matching targeted failure and success were established."

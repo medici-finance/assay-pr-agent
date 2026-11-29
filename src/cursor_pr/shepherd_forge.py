@@ -198,7 +198,7 @@ class Forge:
         if pipeline.get("sha") != head and (pipeline.get("ref") or "").endswith(("/merge", "/train")):
             raise Handoff("The merged-results pipeline cannot verify the exact source head.")
         pending = pipeline.get("sha") != head or pipeline.get("status") != "success"
-        ci_keys, jobs, report = [], [], {}
+        ci_keys = []
         if pipeline.get("sha") == head and pipeline.get("status") == "failed":
             jobs = self.get(f'/pipelines/{int(pipeline["id"])}/jobs?scope%5B%5D=failed&per_page=100')
             # The jobs endpoint omits trigger (bridge) jobs. A failed downstream pipeline is not
@@ -249,26 +249,26 @@ class Forge:
                                                     "path": pos.get("new_path"), "line": pos.get("new_line"),
                                                     "body": note["body"][:1200]}, sort_keys=True))
         behavior = ()
-        if self.targeted and pipeline.get("sha") == head:
+        pipeline_id = pipeline.get("id")
+        if (self.targeted and type(pipeline_id) is int and pipeline_id > 0
+                and pipeline.get("project_id") == project["id"] and pipeline.get("sha") == head
+                and pipeline.get("status") in ("success", "failed")):
             try:
-                pipeline_id = int(pipeline["id"])
-                status = pipeline.get("status")
-                if status in ("success", "failed"):
-                    successful = self.get(f"/pipelines/{pipeline_id}/jobs?scope%5B%5D=success&per_page=100")
-                    if not isinstance(successful, list) or len(successful) >= 100:
-                        raise Handoff("The complete set of successful CI jobs could not be read.")
-                    jobs = [*jobs, *successful]
-                if any(shepherd_behavior.gitlab_candidates(jobs, pipeline_id, head, self.targeted)):
-                    if not report:
-                        report = self.get(f"/pipelines/{pipeline_id}/test_report")
-                    summary = self.get(f"/pipelines/{pipeline_id}/test_report_summary")
-                    suites = shepherd_behavior.gitlab_suites(report, summary)
-                    behavior = shepherd_behavior.gitlab_checks(jobs, suites, pipeline_id, head, target["commit"]["id"],
-                                                               self.targeted)
-            except (Handoff, httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
-                pass  # An optional targeted result cannot become evidence by default.
+                jobs = self.get(f"/pipelines/{pipeline_id}/jobs?per_page=100")
+                if not isinstance(jobs, list) or len(jobs) >= 100:
+                    raise Handoff("The complete set of CI jobs could not be read.")
+                behavior = shepherd_behavior.gitlab_checks(jobs, pipeline_id, head, target["commit"]["id"],
+                                                           self.targeted, self.targeted_artifact)
+            except (Handoff, httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+                pass  # An unavailable optional targeted result cannot become evidence.
         return Snapshot(head, target["commit"]["id"], mr["source_branch"], mr["target_branch"],
                         pending, tuple(sorted(evidence)), human, tuple(sorted(ci_keys)), behavior)
+
+    def targeted_artifact(self, job_id):
+        try:
+            return self.get(f"/jobs/{job_id}/artifacts/{shepherd_behavior.GITLAB_ARTIFACT}")
+        except (Handoff, httpx.HTTPError, ValueError, RecursionError):
+            return None
 
     def last_change_head(self, number):
         """Reconcile an already-admitted push even if the change has since closed."""

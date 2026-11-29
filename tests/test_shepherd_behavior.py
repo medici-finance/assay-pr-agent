@@ -1,5 +1,6 @@
 from dataclasses import replace
 import unittest
+from unittest.mock import Mock
 
 from cursor_pr import shepherd_behavior as behavior
 from cursor_pr.shepherd_forge import Snapshot
@@ -29,43 +30,39 @@ class ShepherdBehaviorTests(unittest.TestCase):
                 self.assertIn("unproven", behavior.evidence(record, replace(self.snap, behavior=result)))
         self.assertIn("unproven", behavior.evidence(record, replace(self.snap, base="d"*40, behavior=after)))
 
-    def test_gitlab_requires_single_attributed_case_and_exact_pipeline_head(self):
-        configured = {"test/focus": ["loader", "reject_missing_key"]}
+    def test_gitlab_requires_a_matching_receipt_from_one_exact_pipeline_job(self):
+        selector = ["loader", "reject_missing_key"]
+        configured = {"test/focus": selector}
         job = dict(stage="test", name="focus", id=21, pipeline={"id": 9},
                    commit={"id": self.candidate}, allow_failure=False, status="success")
-        case = dict(classname=f"{self.base}:loader", name="reject_missing_key", status="success")
-        suite = dict(build_ids=[21], test_cases=[case])
-        self.assertEqual(behavior.gitlab_checks([job], [suite], 9, self.candidate, self.base, configured),
-                         (("test/focus", '["loader", "reject_missing_key"]', "success"),))
-        for items, suites, pipeline in (([job], [dict(suite, build_ids=[21, 22])], 9),
-                                        ([job], [dict(suite, test_cases=[case, case])], 9),
-                                        ([job], [suite], 10),
-                                        ([dict(job, status="skipped")], [suite], 9),
-                                        ([job], [dict(suite, test_cases=[dict(case, classname=f"{self.base}:loader/reject",
-                                                                            name="missing_key")])], 9)):
-            self.assertEqual(behavior.gitlab_checks(items, suites, pipeline, self.candidate, self.base, configured), ())
+        receipt = dict(schema=1, job_id=21, pipeline_id=9, head=self.candidate, target=self.base,
+                       selector=selector, outcome="success")
+        read = Mock(return_value=receipt)
+        checks = behavior.gitlab_checks([job], 9, self.candidate, self.base, configured, read)
+        self.assertEqual(checks, (("test/focus", '["loader", "reject_missing_key"]', "success"),))
+        read.assert_called_once_with(21)
+        for items in ([job, dict(job, id=22, status="running")], [job, job],
+                      [dict(job, status="skipped")], [dict(job, allow_failure=True)],
+                      [dict(job, stage="test/focus", name="")], [dict(job, commit={"id": self.parent})],
+                      [dict(job, pipeline={"id": 10})]):
+            with self.subTest(items=items):
+                read.reset_mock()
+                self.assertEqual(behavior.gitlab_checks(items, 9, self.candidate, self.base, configured, read), ())
+                read.assert_not_called()
 
-    def test_gitlab_report_and_summary_need_complete_unambiguous_attribution(self):
-        counts = dict(name="focus", total_count=1, success_count=1, failed_count=0, skipped_count=0, error_count=0)
-        full = {"test_suites": [dict(counts, test_cases=[{"status": "success"}])]}
-        summary = {"test_suites": [dict(counts, build_ids=[21], suite_error=None)]}
-        self.assertEqual(behavior.gitlab_suites(full, summary)[0]["build_ids"], [21])
-        contradictory = {"test_suites": [dict(counts, test_cases=[{"status": "failed"}])]}
-        self.assertEqual(behavior.gitlab_suites(contradictory, summary), [])
-        self.assertEqual(behavior.gitlab_suites(full, {"test_suites": summary["test_suites"] * 2}), [])
-        self.assertEqual(behavior.gitlab_suites(full, {"test_suites": [dict(counts, total_count=2)]}), [])
-        truncated = dict(counts, name="truncated", total_count=2, test_cases=[{"status": "success"}])
-        owned = dict(counts, name="truncated", total_count=2, build_ids=[21], suite_error=None)
-        self.assertEqual(behavior.gitlab_suites({"test_suites": [*full["test_suites"], truncated]},
-                                                {"test_suites": [*summary["test_suites"], owned]}), [])
+        for wrong in (None, dict(receipt, outcome="failure"), dict(receipt, target="d"*40),
+                      dict(receipt, selector=["loader/reject", "missing_key"]),
+                      dict(receipt, job_id=20), dict(receipt, pipeline_id=10), dict(receipt, schema=True)):
+            with self.subTest(receipt=wrong):
+                read.return_value = wrong
+                self.assertEqual(behavior.gitlab_checks([job], 9, self.candidate, self.base, configured, read), ())
 
-    def test_gitlab_stage_and_job_names_do_not_alias_another_producer(self):
-        selectors = {"integration tests/api/regression": ["loader", "same"]}
-        self.assertEqual(behavior.settings(selectors, False, set()), selectors)
-        job = dict(stage="integration tests/api", name="regression", id=21, pipeline={"id": 9},
-                   commit={"id": self.candidate}, allow_failure=False, status="success")
-        suite = dict(build_ids=[21], test_cases=[dict(classname=f"{self.base}:loader", name="same", status="success")])
-        self.assertEqual(behavior.gitlab_checks([job], [suite], 9, self.candidate, self.base, selectors), ())
+        parent_job = dict(job, id=18, commit={"id": self.parent}, status="failed")
+        read.return_value = dict(receipt, job_id=18, head=self.parent, outcome="failure")
+        before = behavior.gitlab_checks([parent_job], 9, self.parent, self.base, configured, read)
+        record = {"behavior_parent": dict(head=self.parent, base=self.base, candidate=self.candidate, checks=before)}
+        self.assertIn("failed on parent", behavior.evidence(record, replace(self.snap, behavior=checks)))
+        self.assertIn("unproven", behavior.evidence(record, self.snap))
 
     def test_operator_must_explicitly_approve_a_required_github_producer(self):
         with self.assertRaisesRegex(ValueError, "required checks"):

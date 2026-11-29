@@ -84,6 +84,13 @@ class WorkerTests(unittest.TestCase):
         self.assertIn(f"failed on parent `{self.snap.head}` and passed on candidate `{candidate}`",
                       self.record()["reason"])
 
+    def test_disabling_targeted_behavior_omits_old_journal_evidence(self):
+        record = {"behavior_parent": {"head": "d"*40, "base": self.snap.base,
+                                      "candidate": self.snap.head, "checks": []}}
+        self.worker.finish(self.job, record, "blocked", "Stopped.", self.snap)
+        self.assertEqual(self.record()["reason"], "Stopped.")
+        self.assertNotIn("Behavior evidence", self.forge.notice.call_args.args[1])
+
     @patch("cursor_pr.shepherd_worker.propose")
     def test_repair_records_one_push_and_requests_independent_candidate_review(self, propose):
         self.reviewed(self.snap.head, ["wrong result"])
@@ -180,7 +187,7 @@ class WorkerTests(unittest.TestCase):
         self.repo.fetch.return_value = "d"*40
         self.repo.merge_base_tip.return_value = candidate = "c"*40
         admit = self.queue.admit_push
-        def reload(*args):
+        def reload(*args, **kwargs):
             # A second process cannot accept a different revision during this admission.
             directory = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
             try:
@@ -188,7 +195,7 @@ class WorkerTests(unittest.TestCase):
                     fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
             finally:
                 os.close(directory)
-            granted = admit(*args)
+            granted = admit(*args, **kwargs)
             settings.write_text(json.dumps(original | {"revision": 2, "enabled": False}))
             return granted
         with patch.dict(os.environ, SHEPHERD_STATE_DIR=str(self.root), SHEPHERD_SETTINGS_FILE=str(settings)), \
@@ -470,6 +477,39 @@ class ForgeTests(unittest.TestCase):
         mr.update(source_project_id=99)
         with self.assertRaises(Handoff):
             forge.snapshot(1)
+
+    def test_gitlab_targeted_evidence_reads_only_the_exact_job_artifact(self):
+        project = Project("gitlab", "https://gitlab.example/g/r", "g/r", Path("/tmp"), frozenset({1}))
+        forge = Forge(project, "unused", True, "work/", set(), targeted={"test/focus": ["loader", "reject"]})
+        self.addCleanup(forge.client.close)
+        head, base = "a"*40, "b"*40
+        pipeline = dict(sha=head, id=9, project_id=3, status="success")
+        job = dict(id=21, name="focus", stage="test", pipeline={"id": 9}, commit={"id": head},
+                   status="success", allow_failure=False)
+        path = "/jobs/21/artifacts/assay-regression.json"
+        rows = {"/merge_requests/1": dict(iid=1, state="opened", source_project_id=3, target_project_id=3,
+                sha=head, target_branch="main", source_branch="work/x", head_pipeline=pipeline),
+                "/repository/branches/main": dict(commit={"id": base}),
+                "/merge_requests/1/discussions?per_page=100": [],
+                "/merge_requests/1/reviewers?per_page=100": [],
+                "/pipelines/9/jobs?per_page=100": [job],
+                path: dict(schema=1, job_id=21, pipeline_id=9, head=head, target=base,
+                           selector=["loader", "reject"], outcome="success")}
+        forge.get = Mock(side_effect=rows.__getitem__)
+        evidence = forge.gitlab_snapshot(1, {"id": 3}).behavior
+        self.assertEqual(evidence, (("test/focus", '["loader", "reject"]', "success"),))
+        self.assertIn(path, [call.args[0] for call in forge.get.call_args_list])
+        self.assertFalse(any("test_report" in call.args[0] for call in forge.get.call_args_list))
+
+        forge.get.reset_mock()
+        rows["/pipelines/9/jobs?per_page=100"].append(dict(job, id=22, status="running"))
+        self.assertEqual(forge.gitlab_snapshot(1, {"id": 3}).behavior, ())
+        self.assertNotIn(path, [call.args[0] for call in forge.get.call_args_list])
+
+        forge.get.reset_mock()
+        pipeline["project_id"] = 4
+        self.assertEqual(forge.gitlab_snapshot(1, {"id": 3}).behavior, ())
+        self.assertNotIn("/pipelines/9/jobs?per_page=100", [call.args[0] for call in forge.get.call_args_list])
 
     def test_distinct_failed_pipeline_jobs_keep_their_run_identity(self):
         project = Project("gitlab", "https://gitlab.example/g/r", "g/r", Path("/tmp"), frozenset({1}))
