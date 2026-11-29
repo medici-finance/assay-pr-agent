@@ -10,9 +10,16 @@ from unittest.mock import patch
 from cursor_pr import history
 
 COUPLED = "historically coupled to beta.py, gamma.py, not in this screened set — check that partner too"
-UNMINED = ("never/mined.py: could-not-screen — no hotspot record for this path: it was never seen by "
-           "a `qualgen mine` run against this tracking root")
-UNREADABLE = "Qualgen printed {} this reviewer could not read, so this list may be missing advisories."
+
+
+def takes_json():
+    try:
+        return "--json" in subprocess.run(["qualgen", "check", "--help"], capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+JSON_CHECK = takes_json()
 
 
 class HistoryTests(unittest.TestCase):
@@ -59,8 +66,13 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual((self.store / "current").resolve(), previous)
         history.refresh(self.repo, self.store)
         self.assertEqual(history.mined_tip(self.store / "current"), new_head)
-        paths = {"-source[1].py", "new.py"}
-        result = history.screen(self.repo, self.store, paths, new_head)
+
+    @unittest.skipUnless(JSON_CHECK, "needs a qualgen whose check takes --json, as the image's does")
+    def test_real_check_takes_a_filename_that_starts_with_a_dash_and_has_glob_characters(self):
+        self.advance(1)
+        head = self.advance(2)
+        history.refresh(self.repo, self.store)
+        result = history.screen(self.repo, self.store, {"-source[1].py", "new.py"}, head)
         self.assertEqual(result["unscreened"], ["new.py"])
         self.assertEqual({a["path"] for a in result["advisories"]}, {"-source[1].py"})
         self.assertIn("partner.py", str(result["advisories"]))
@@ -70,149 +82,126 @@ class HistoryTests(unittest.TestCase):
         with patch.dict(os.environ, {"REVIEW_QUALGEN_INTERVAL_SECONDS": "0"}):
             self.assertEqual(history.interval(), 0)
 
-    def test_unreadable_check_output_keeps_parsed_advisories_and_says_so(self):
-        head = self.snapshot()
-        notice = "-source[1].py: NOTICE coupling-partner — historically coupled to partner.py, not in this screened set — check that partner too"
-        with patch.object(history, "verified", return_value=True), patch.object(history, "qualgen",
-                return_value=notice + '\n{"path": "partner.py", "notice": "PRIVATE-MARKER"}\n\n'), \
-                self.assertLogs(history.log, level="WARNING") as logs:
-            result = history.screen(self.repo, self.store, {"-source[1].py", "partner.py"}, head)
-        self.assertEqual(result["advisories"], [{"path": "-source[1].py", "kind": "coupling-partner",
-                         "detail": "historically coupled to partner.py, not in this screened set — check that partner too"}])
-        self.assertEqual((result["state"], result["unscreened"]), ("partial", ["partner.py"]))
-        self.assertEqual(result["unrecognized"], {"lines": 1, "paths": ["partner.py"]})
-        self.assertEqual(history.summary(result), [
-            f"Qualgen history advisories (baseline {head[:12]})",
-            f"- ` -source[1].py — coupling-partner: {result['advisories'][0]['detail']} `",
-            "- ` partner.py — Qualgen output could not be read `", UNREADABLE.format("1 line")])
-        # One warning, and neither it nor the summary repeats Qualgen's text.
-        self.assertEqual(len(logs.output), 1)
-        self.assertNotIn("PRIVATE-MARKER", logs.output[0] + "".join(history.summary(result)))
+    def answer(self, head, *files, **more):
+        return json.dumps({"schema_version": "qualgen-check-v1", "repo_head": head, "files": list(files), "extensions": {}} | more)
 
-    def test_unreadable_check_output_never_reads_as_a_clean_screen(self):
+    def test_check_is_asked_for_json_with_literal_paths_and_its_entries_are_read(self):
         head = self.snapshot()
-        quiet, unmined = "partner.py: no advisory signal in this screen", "mate.py: could-not-screen — never seen by a mine run"
-        lost = ["- ` mate.py — Qualgen output could not be read `", "- ` partner.py — Qualgen output could not be read `"]
-        record = '{"path": "partner.py", "notice": "PRIVATE-MARKER"}'
-        # (check output, unscreened, unreadable paths, rows, unreadable lines)
-        cases = ((record + '\n{"path": "mate.py"}', ["mate.py", "partner.py"], ["mate.py", "partner.py"], lost, 2),
-                 (record, ["mate.py", "partner.py"], ["mate.py", "partner.py"], lost, 1),
-                 (quiet + "\nqualgen check: PRIVATE-MARKER", ["mate.py"], ["mate.py"], lost[:1], 1),
-                 ("PRIVATE-MARKER: no advisory signal in this screen", ["mate.py", "partner.py"], ["mate.py", "partner.py"], lost, 1),
-                 (quiet + "\nmate.py: no advisory signal in this screen\nPRIVATE-MARKER", [], [], [], 1),
-                 (quiet + "\n" + unmined + "\nPRIVATE-MARKER", ["mate.py"], [],
-                  ["- ` mate.py — insufficient history or unable to screen `"], 1))
-        for output, unscreened, unreadable, rows, count in cases:
-            with self.subTest(output=output):
-                with patch.object(history, "verified", return_value=True), patch.object(history, "qualgen", return_value=output), \
-                        self.assertLogs(history.log, level="WARNING") as logs:
-                    result = history.screen(self.repo, self.store, {"partner.py", "mate.py"}, head)
-                self.assertEqual((result["state"], result["advisories"], result["unscreened"]), ("partial", [], unscreened))
-                self.assertEqual(result["unrecognized"], {"lines": count, "paths": unreadable})
-                # An unreadable file is not passed off as one with insufficient history.
-                note = UNREADABLE.format(f"{count} line{'s' if count > 1 else ''}")
-                summary = history.summary(result)
-                self.assertEqual(summary, [f"Qualgen history advisories (baseline {head[:12]})", *rows, note])
-                # One warning, without the line it is about.
+        coupled = {"kind": "coupling-partner", "detail": COUPLED}
+        rot = {"kind": "reference-rot", "detail": "names gone.md, which the checkout does not have"}
+        files = [dict(path="-source[1].py", could_not_screen=False, advisories=[coupled, rot], later_key=1),
+                 dict(path="gone[1].py", could_not_screen=True, reason="no measurable mined history for this path", advisories=[rot]),
+                 dict(path="partner.py", could_not_screen=False, advisories=[{"kind": "kind-of-a-later-release", "detail": "shown as it is"}])]
+        paths = {"-source[1].py", "gone[1].py", "partner.py"}
+        # An extension this reviewer does not know, and keys added later, are left alone.
+        output = self.answer(head, *files, extensions={"extra-analysis": {"version": 7, "data": {"x": 1}}}, later="key")
+        with patch.object(history, "qualgen", return_value=output) as check, self.assertNoLogs(history.log, level="WARNING"):
+            result = history.screen(self.repo, self.store, paths, head)
+        # Glob characters and a path the checkout does not have go to Qualgen as they are written.
+        self.assertEqual(check.call_args.args, ("check", self.repo, self.store / "current", "--json", "--literal-paths", "--",
+                                                "-source[1].py", "gone[1].py", "partner.py"))
+        self.assertEqual((result["state"], result["unscreened"], result["history_head"]), ("partial", ["gone[1].py"], head))
+        # A path without mined history keeps what was read from the checkout.
+        self.assertEqual(result["advisories"], [
+            dict(coupled, path="-source[1].py"), dict(rot, path="-source[1].py"), dict(rot, path="gone[1].py"),
+            {"path": "partner.py", "kind": "kind-of-a-later-release", "detail": "shown as it is"}])
+        self.assertEqual(history.summary(result)[-1], "- ` gone[1].py — insufficient history or unable to screen `")
+        # reference-rot was read from the checkout, which is at another commit than the one reviewed.
+        with patch.object(history, "qualgen", return_value=self.answer("b" * 40, *files)):
+            elsewhere = history.screen(self.repo, self.store, paths, head)
+        self.assertEqual([a["kind"] for a in elsewhere["advisories"]], ["coupling-partner", "kind-of-a-later-release"])
+        with patch.object(history, "qualgen", return_value=self.answer(head, dict(path="partner.py", could_not_screen=False, advisories=[]))):
+            quiet = history.screen(self.repo, self.store, {"partner.py"}, head)
+        self.assertEqual((quiet["state"], quiet["unscreened"]), ("complete", []))
+        self.assertEqual(history.summary(quiet)[-1], "No historical advisories for the selected files.")
+
+    def test_an_answer_in_another_format_leaves_the_screen_unavailable(self):
+        head = self.snapshot()
+        entry = dict(path="partner.py", could_not_screen=False, advisories=[{"kind": "coupling-partner", "detail": "PRIVATE-MARKER"}])
+        good = json.loads(self.answer(head, entry))
+        outputs = ["partner.py: NOTICE coupling-partner — PRIVATE-MARKER\n",  # The prose of a release before the option.
+                   "", "[]", json.dumps(good | {"schema_version": "qualgen-check-v2"}),
+                   json.dumps({k: v for k, v in good.items() if k != "schema_version"}),
+                   json.dumps(good | {"repo_head": "PRIVATE-MARKER"}), json.dumps(good | {"files": {"partner.py": entry}}),
+                   self.answer(head, entry | {"could_not_screen": "no"}), self.answer(head, entry | {"advisories": None}),
+                   self.answer(head, entry | {"path": 7}), self.answer(head, entry | {"advisories": [{"kind": "", "detail": "x"}]}),
+                   self.answer(head, entry | {"advisories": [{"kind": "coupling-partner"}]}), self.answer(head, "PRIVATE-MARKER"),
+                   json.dumps({k: v for k, v in good.items() if k != "extensions"}), self.answer(head, entry, extensions=[]),
+                   self.answer(head, entry, entry | {"advisories": []})]
+        for output in outputs:
+            with self.subTest(output=output[:60]):
+                with patch.object(history, "qualgen", return_value=output), self.assertLogs(history.log, level="WARNING") as logs:
+                    result = history.screen(self.repo, self.store, {"partner.py"}, head)
+                # None of it is used: not the entries that would have been readable either.
+                self.assertEqual(result, {"state": "unavailable", "advisories": [], "unscreened": [], "history_head": head,
+                                          "reason": "unsupported-format"})
+                self.assertEqual(history.summary(result), [
+                    "Qualgen history unavailable for this review. The installed Qualgen does not answer in the format this reviewer reads."])
+                # One warning, and neither it nor the summary repeats what Qualgen printed.
                 self.assertEqual(len(logs.output), 1)
-                self.assertNotIn("PRIVATE-MARKER", logs.output[0] + "".join(summary))
-        # Blank lines carry nothing and are not drift.
-        with patch.object(history, "verified", return_value=True), patch.object(history, "qualgen", return_value=quiet + "\n\n"):
+                self.assertNotIn("PRIVATE-MARKER", logs.output[0])
+
+    def test_a_qualgen_from_before_the_option_or_one_that_fails_leaves_the_screen_unavailable(self):
+        head = self.snapshot()
+        refusal = subprocess.CalledProcessError(1, "qualgen", stderr="qualgen: unknown flag: --json\nRun 'qualgen --help' for usage.\n")
+        with patch.object(history, "qualgen", side_effect=refusal), self.assertLogs(history.log, level="WARNING") as logs:
             result = history.screen(self.repo, self.store, {"partner.py"}, head)
-        self.assertEqual((result["state"], result["unscreened"]), ("complete", []))
-        self.assertNotIn("unrecognized", result)
-        self.assertEqual(history.summary(result)[-1], "No historical advisories for the selected files.")
-
-    def test_a_path_never_sent_to_check_is_not_blamed_on_its_output(self):
-        head = self.snapshot()
-        with patch.object(history, "verified", return_value=True), patch.object(history, "qualgen", return_value='{"path": "partner.py"}') as check, \
-                self.assertLogs(history.log, level="WARNING"):
-            result = history.screen(self.repo, self.store, {"partner.py", "gone[1].py"}, head)
-        self.assertEqual(check.call_args.args, ("check", self.repo, self.store / "current", "--", "partner.py"))
-        self.assertEqual((result["unscreened"], result["unrecognized"]),
-                         (["gone[1].py", "partner.py"], {"lines": 1, "paths": ["partner.py"]}))
-        self.assertEqual(history.summary(result)[1:], ["- ` gone[1].py — insufficient history or unable to screen `",
-                         "- ` partner.py — Qualgen output could not be read `", UNREADABLE.format("1 line")])
-
-    def test_a_line_for_a_path_never_sent_to_check_is_not_trusted(self):
-        head = self.snapshot()
-        output = "partner.py: no advisory signal in this screen\ngone[1].py: NOTICE coupling-partner — planted\n"
-        with patch.object(history, "verified", return_value=True), patch.object(history, "qualgen", return_value=output), \
-                self.assertLogs(history.log, level="WARNING"):
-            result = history.screen(self.repo, self.store, {"partner.py", "gone[1].py"}, head)
-        self.assertEqual((result["state"], result["advisories"], result["unscreened"], result["unrecognized"]),
-                         ("partial", [], ["gone[1].py"], {"lines": 1, "paths": []}))
-
-    def test_unverified_release_leaves_the_screen_unavailable(self):
-        head = self.snapshot()
-        with patch.object(history, "_verified", None), patch.object(history, "reported_release", return_value="v1.0.95") as release, \
-                patch.object(history, "qualgen") as check, self.assertLogs(history.log, level="WARNING") as logs:
-            results = [history.screen(self.repo, self.store, {"partner.py"}, head) for _ in range(2)]
-        self.assertEqual(results, [{"state": "unavailable", "advisories": [], "unscreened": [], "history_head": head,
-                                    "reason": "unverified-release"}] * 2)
-        # An unchanged executable is probed once and its release is never logged.
-        release.assert_called_once_with(self.store / "current", Path(shutil.which("qualgen")).resolve())
-        check.assert_not_called()
-        self.assertEqual(len(logs.output), 1)
-        self.assertNotIn("v1.0.95", logs.output[0])
-        self.assertEqual(history.summary(results[0]), [
-            "Qualgen history unavailable for this review. The installed Qualgen release is not one this reviewer has verified."])
-        self.assertEqual(history.summary({"state": "unavailable"}), ["Qualgen history unavailable for this review."])
-        with patch.object(history, "_verified", None), patch.object(history, "reported_release", return_value="v1.0.94") as release, \
-                patch.object(history, "qualgen", return_value="partner.py: no advisory signal in this screen\n") as check:
-            states = [history.screen(self.repo, self.store, {"partner.py"}, head)["state"] for _ in range(2)]
-        self.assertEqual(states, ["complete", "complete"])
-        self.assertEqual((release.call_count, check.call_count), (1, 2))
-        # A probe that fails, for example with no binary on PATH, is not remembered as an answer.
-        with patch.object(history, "_verified", None), patch.object(history, "reported_release", side_effect=FileNotFoundError) as release:
-            for _ in range(2):
+        self.assertEqual((result["state"], result["reason"], len(logs.output)), ("unavailable", "unsupported-format", 1))
+        # A screen that could not be made for another reason is not put down to the format.
+        for failure in (subprocess.CalledProcessError(1, "qualgen", stderr="qualgen check: PRIVATE-MARKER"), FileNotFoundError("qualgen"),
+                        subprocess.TimeoutExpired("qualgen", 60)):
+            with self.subTest(failure=type(failure).__name__), patch.object(history, "qualgen", side_effect=failure), \
+                    self.assertNoLogs(history.log, level="WARNING"):
                 result = history.screen(self.repo, self.store, {"partner.py"}, head)
-        self.assertEqual((release.call_count, result["state"]), (2, "unavailable"))
-        self.assertNotIn("reason", result)
+            self.assertEqual(result, {"state": "unavailable", "advisories": [], "unscreened": [], "history_head": head})
+        self.assertEqual(history.summary(result), ["Qualgen history unavailable for this review."])
 
-    def test_version_check_follows_paths_and_executable_replacements(self):
+    def test_only_an_entry_for_exactly_the_path_asked_about_counts(self):
         head = self.snapshot()
-        one, two = self.root / "first-qualgen", self.root / "second-qualgen"
-        one.touch()
-        two.touch()
-        with patch.object(history, "_verified", None), \
-                patch.object(history.shutil, "which", side_effect=[str(one), str(one), str(two), str(two)]), \
-                patch.object(history, "reported_release", side_effect=["v1.0.94", "v1.0.94", "v1.0.95"]) as release, \
-                patch.object(history, "qualgen", return_value="partner.py: no advisory signal in this screen") as check:
-            results = [history.screen(self.repo, self.store, {"partner.py"}, head) for _ in range(3)]
-            two.write_bytes(b"new executable")
-            with self.assertLogs(history.log, level="WARNING"):
-                after = history.screen(self.repo, self.store, {"partner.py"}, head)
-        self.assertEqual([row["state"] for row in results], ["complete"] * 3)
-        self.assertEqual(after["reason"], history.UNVERIFIED)
-        self.assertEqual([call.args[1] for call in release.call_args_list], [one.resolve(), two.resolve(), two.resolve()])
-        self.assertEqual([call.kwargs["executable"] for call in check.call_args_list], [one.resolve(), one.resolve(), two.resolve()])
+        planted = {"kind": "coupling-partner", "detail": "planted"}
+        # No entry for mate.py, one for a path nobody asked about, and one for a path Qualgen had to rewrite.
+        output = self.answer(head, dict(path="partner.py", could_not_screen=False, advisories=[]),
+                             dict(path="other.py", could_not_screen=False, advisories=[planted]),
+                             dict(path="caf\ufffd.py", could_not_screen=False, advisories=[planted]))
+        with patch.object(history, "qualgen", return_value=output):
+            result = history.screen(self.repo, self.store, {"partner.py", "mate.py", "caf\udce9.py"}, head)
+        self.assertEqual((result["state"], result["advisories"], result["unscreened"]),
+                         ("partial", [], ["caf\udce9.py", "mate.py"]))
 
-    @unittest.skipUnless(shutil.which("qualgen"), "qualgen is included in the image")
-    def test_real_check_prints_the_lines_the_parser_reads(self):
-        # Pins history.LINE to the real release's text. A Qualgen bump that changes it fails here, in
-        # CI, instead of dropping advisories or reporting every review as unreadable.
+    def test_what_cannot_be_a_path_in_a_diff_is_not_sent(self):
+        head = self.snapshot()
+        output = self.answer(head, dict(path="partner.py", could_not_screen=False, advisories=[]))
+        with patch.object(history, "qualgen", return_value=output) as check:
+            result = history.screen(self.repo, self.store, {"partner.py", "/etc/passwd", "../outside.py", "bell\x07.py"}, head)
+        self.assertEqual(check.call_args.args[5:], ("--", "partner.py"))
+        self.assertEqual((result["state"], result["unscreened"]), ("partial", ["../outside.py", "/etc/passwd", "bell\x07.py"]))
+        with patch.object(history, "qualgen") as check:
+            result = history.screen(self.repo, self.store, {"/etc/passwd"}, head)
+        check.assert_not_called()
+        self.assertEqual((result["state"], result["unscreened"]), ("partial", ["/etc/passwd"]))
+
+    @unittest.skipUnless(JSON_CHECK, "needs a qualgen whose check takes --json, as the image's does")
+    def test_real_check_answers_in_the_format_this_reviewer_reads(self):
+        # Ties the reader to what the Qualgen in the image prints. A Qualgen whose core changed
+        # fails here, in CI, and not as reviews without history.
         for n in (1, 2, 3):
-            for name in ("alpha.py", "beta.py", "gamma.py"):
+            for name in ("alpha.py", "beta.py", "gamma.py", "opt[1].py"):
                 (self.repo / name).write_text(f"value = {n}\n")
             self.git("add", "--all")
             self.git("commit", "-qm", str(n))
+        (self.repo / "opt[1].py").unlink()  # --literal-paths screens a path the checkout no longer has.
+        self.git("add", "--all")
+        self.git("commit", "-qm", "4")
         history.refresh(self.repo, self.store)
-        tracking = self.store / "current"
-        def check(*paths):
-            return history.qualgen("check", self.repo, tracking, "--", *paths, timeout=60)
-        self.assertEqual(check("alpha.py", "beta.py", "gamma.py", "never/mined.py"),
-                         "alpha.py: no advisory signal in this screen\nbeta.py: no advisory signal in this screen\n"
-                         f"gamma.py: no advisory signal in this screen\n{UNMINED}\n")
-        self.assertEqual(check("alpha.py", "never/mined.py"),
-                         f"alpha.py: NOTICE coupling-partner — {COUPLED}\n{UNMINED}\n")
-        # Lines that did not change need only the new release added.
-        self.assertIn(history.reported_release(tracking), history.VERIFIED_RELEASES, "add this release to VERIFIED_RELEASES")
-        head = history.tip(self.repo)
-        quiet = history.screen(self.repo, self.store, {"alpha.py", "beta.py", "gamma.py", "never/mined.py"}, head)
+        tracking, head = self.store / "current", history.tip(self.repo)
+        raw = json.loads(history.qualgen("check", self.repo, tracking, "--json", "--literal-paths", "--", "alpha.py", "never/mined.py",
+                                         timeout=60))
+        self.assertEqual((raw["schema_version"], raw["repo_head"], [f["path"] for f in raw["files"]]),
+                         (history.SCHEMA, head, ["alpha.py", "never/mined.py"]))
+        with self.assertNoLogs(history.log, level="WARNING"):
+            quiet = history.screen(self.repo, self.store, {"alpha.py", "beta.py", "gamma.py", "opt[1].py", "never/mined.py"}, head)
+            advised = history.screen(self.repo, self.store, {"alpha.py", "never/mined.py"}, head)
         self.assertEqual((quiet["state"], quiet["advisories"], quiet["unscreened"]), ("partial", [], ["never/mined.py"]))
-        advised = history.screen(self.repo, self.store, {"alpha.py", "never/mined.py"}, head)
         self.assertEqual((advised["state"], advised["unscreened"]), ("partial", ["never/mined.py"]))
-        self.assertEqual(advised["advisories"], [{"path": "alpha.py", "kind": "coupling-partner", "detail": COUPLED}])
-        for result in (quiet, advised):
-            self.assertNotIn("unrecognized", result)
+        self.assertEqual([(a["path"], a["kind"]) for a in advised["advisories"]], [("alpha.py", "coupling-partner")])
+        self.assertIn("beta.py", advised["advisories"][0]["detail"])

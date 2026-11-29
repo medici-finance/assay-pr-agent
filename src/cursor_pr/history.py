@@ -5,7 +5,6 @@ import json
 import logging
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import time
@@ -17,12 +16,11 @@ from .source import valid_sha
 log = logging.getLogger(__name__)
 HEADER = Path("docs/quality/mine.json")
 DEFAULT_INTERVAL = 86400
-# `qualgen check` prints prose, not structured data: tests/test_history.py reads LINE from each real
-# release named here, and any other release leaves the screen unavailable rather than parsed.
-VERIFIED_RELEASES = frozenset({"v1.0.94"})
-LINE = re.compile(r"(.+?): (NOTICE ([\w-]+) — (.+)|could-not-screen — .+|no advisory signal in this screen)")
-UNVERIFIED = "unverified-release"
-_verified = None  # The last executable identity and the result of its version probe
+# `qualgen check --json` answers in a versioned format (Assay's schemas/qualgen-check-v1.json). The
+# core named here is the one this reviewer reads. An answer under another version, or a Qualgen
+# too old to take the option, leaves the screen unavailable: nothing is guessed from it.
+SCHEMA = "qualgen-check-v1"
+UNSUPPORTED = "unsupported-format"
 
 
 def interval():
@@ -48,38 +46,45 @@ def tip(repo):
     return sha
 
 
-def qualgen(mode, repo, tracking, *args, timeout, executable="qualgen"):
+def qualgen(mode, repo, tracking, *args, timeout):
     # git-sync uses a relative gitdir in a linked worktree. go-git needs its physical path.
-    return subprocess.run([executable, mode, "--repo", str(repo.resolve()), "--out", str(tracking), *args],
+    return subprocess.run(["qualgen", mode, "--repo", str(repo.resolve()), "--out", str(tracking), *args],
                           cwd=tracking, env={"PATH": os.environ["PATH"]}, check=True, text=True,
                           encoding="utf-8", capture_output=True, timeout=timeout).stdout
 
 
-def reported_release(cwd, executable="qualgen"):
-    # Run from the tracking root, as for check, and never from inside the repository.
-    return subprocess.run([executable, "--version"], cwd=cwd, env={"PATH": os.environ["PATH"]}, check=True, text=True,
-                          encoding="utf-8", capture_output=True, timeout=30).stdout.strip()
+class Unsupported(ValueError):
+    """Qualgen did not answer in the format this reviewer reads."""
 
 
-def verified(cwd):
-    """Return the resolved Qualgen executable if this version is known to the parser."""
-    global _verified
-    name = shutil.which("qualgen")
-    if not name:
-        raise FileNotFoundError("qualgen")
-    executable = Path(name).resolve(strict=True)
-    stat = executable.stat()
-    identity = (executable, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
-    cached = _verified
-    if cached is None or cached[0] != identity:
-        supported = reported_release(cwd, executable) in VERIFIED_RELEASES
-        _verified = (identity, supported)
-        if not supported:
-            # The release qualgen reported is not echoed: it is unverified tool output.
-            log.warning("Qualgen on PATH is not a verified release; history screening is unavailable")
-    else:
-        supported = cached[1]
-    return executable if supported else None
+def screened(output):
+    """(checkout commit, {path: entry}) from one `check --json` answer, or Unsupported.
+
+    The whole core is checked before any of it is used. Extensions and keys this reviewer does not
+    know are left alone, as the format allows.
+    """
+    try:
+        answer = json.loads(output)
+    except ValueError:
+        raise Unsupported("not JSON") from None
+    if not isinstance(answer, dict) or answer.get("schema_version") != SCHEMA:
+        raise Unsupported("another schema version")
+    head, files = answer.get("repo_head"), answer.get("files")
+    if (not isinstance(head, str) or not valid_sha(head) or not isinstance(files, list)
+            or not isinstance(answer.get("extensions"), dict)):
+        raise Unsupported("invalid core")
+    entries = {}
+    for entry in files:
+        if not (isinstance(entry, dict) and isinstance(entry.get("path"), str)
+                and type(entry.get("could_not_screen")) is bool and isinstance(entry.get("advisories"), list)
+                and all(isinstance(a, dict) and isinstance(a.get("kind"), str) and a["kind"]
+                        and isinstance(a.get("detail"), str) for a in entry["advisories"])):
+            raise Unsupported("invalid file entry")
+        # Qualgen answers once per path. A second entry would make one of them win unseen.
+        if entry["path"] in entries:
+            raise Unsupported("repeated file entry")
+        entries[entry["path"]] = entry
+    return head, entries
 
 
 def mined_tip(snapshot):
@@ -138,54 +143,38 @@ def screen(repo, store, paths, head):
         with locked(store, fcntl.LOCK_SH):
             snapshot = store / "current"
             result["history_head"] = mined_tip(snapshot)
-            executable = verified(snapshot)
-            if executable is None:
-                return dict(result, reason=UNVERIFIED)
-            # check also consults checkout HEAD for live reference-rot notices.
-            same_head = tip(repo) == head
-            literals = []
-            for path in sorted(paths):
-                if (not path.isprintable() or Path(path).is_absolute() or ".." in Path(path).parts):
-                    result["unscreened"].append(path)
-                    continue
-                # Qualgen treats wildcard characters as globs. Escape literal metacharacters
-                # for Go's filepath.Match, and keep missing glob paths visible as unscreened.
-                if any(c in path for c in "*?["):
-                    if not (repo / path).exists():
-                        result["unscreened"].append(path)
-                        continue
-                    path = re.sub(r"([\\*?\[])", r"\\\1", path)
-                literals.append(path)
-            output = qualgen("check", repo, snapshot, "--", *literals, timeout=60,
-                             executable=executable) if literals else ""
-            same_head = same_head and tip(repo) == head
-        # Paths withheld above never reached Qualgen, so they say nothing about its output.
-        sent = set(paths) - set(result["unscreened"])
-        unrecognized, seen = 0, set()
-        for line in output.splitlines():
-            if not line.strip():
+            # Only what cannot be a filename in a diff is held back. --literal-paths takes the rest
+            # as written: glob characters, and paths the checkout no longer has.
+            sent = sorted(path for path in paths
+                          if path.isprintable() and not Path(path).is_absolute() and ".." not in Path(path).parts)
+            try:
+                output = qualgen("check", repo, snapshot, "--json", "--literal-paths", "--", *sent, timeout=60) if sent else None
+            except subprocess.CalledProcessError as err:
+                # A Qualgen from before the option refuses it. Any other failure is a screen that
+                # could not be made, as it was before. Nothing else of what it printed is read.
+                if "unknown flag" in (err.stderr or ""):
+                    raise Unsupported("it does not take --json") from None
+                raise
+        commit, entries = screened(output) if sent else (head, {})
+        seen = set()
+        for path in sent:
+            # An entry is this path's by exact equality. One Qualgen had to rewrite is not.
+            entry = entries.get(path)
+            if entry is None:
                 continue
-            # A known status for a path this review did not screen is as unexpected as any other text.
-            match = LINE.fullmatch(line)
-            if not match or match[1] not in sent:
-                unrecognized += 1
-                continue
-            path, status, kind, detail = match.groups()
-            seen.add(path)
-            if status.startswith("could-not-screen"):
-                result["unscreened"].append(path)
-            elif kind and (kind != "reference-rot" or same_head):
-                result["advisories"].append({"path": path, "kind": kind, "detail": detail})
-        missing = sent - seen
-        if unrecognized:
-            # Advisories that did parse are kept: each matched the verified shape for a screened path,
-            # and dropping them would lose real warnings behind a visible format problem. A path with
-            # no recognised line stays unscreened, so unreadable output never reads as a clean screen.
-            # Only counts and screened paths are kept: check output carries repository text.
-            result["unrecognized"] = {"lines": unrecognized, "paths": sorted(missing)}
-            log.warning("Qualgen check printed %d line(s) this reviewer could not read", unrecognized)
-        result["unscreened"] = sorted(set(result["unscreened"]) | (set(paths) - seen))
-        result["state"] = "partial" if result["unscreened"] or unrecognized else "complete"
+            if not entry["could_not_screen"]:
+                seen.add(path)
+            # A path without mined history can still carry what was read from the checkout.
+            for advisory in entry["advisories"]:
+                # reference-rot is read from the checkout, which is this review's only at its head.
+                if advisory["kind"] != "reference-rot" or commit == head:
+                    result["advisories"].append({"path": path, "kind": advisory["kind"], "detail": advisory["detail"]})
+        result["unscreened"] = sorted(set(paths) - seen)
+        result["state"] = "partial" if result["unscreened"] else "complete"
+    except Unsupported as err:
+        # The reason is one of this module's own: what Qualgen printed may carry repository text.
+        log.warning("Qualgen check did not answer in the %s format (%s); history screening is unavailable", SCHEMA, err)
+        return dict(result, reason=UNSUPPORTED)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         pass
     return result
@@ -194,23 +183,17 @@ def screen(repo, store, paths, head):
 def summary(result):
     if result["state"] == "unavailable":
         return ["Qualgen history unavailable for this review." +
-                (" The installed Qualgen release is not one this reviewer has verified." if result.get("reason") == UNVERIFIED else "")]
+                (" The installed Qualgen does not answer in the format this reviewer reads."
+                 if result.get("reason") == UNSUPPORTED else "")]
     rows = [f"- {a['path']} — {a['kind']}: {a['detail']}" for a in result["advisories"]]
-    drift = result.get("unrecognized")
-    unreadable = set(drift["paths"]) if drift else ()
-    rows.extend(f"- {p} — " + ("Qualgen output could not be read" if p in unreadable else "insufficient history or unable to screen")
-                for p in result["unscreened"])
+    rows.extend(f"- {p} — insufficient history or unable to screen" for p in result["unscreened"])
     head = result.get("history_head", "")[:12]
     lines = [f"Qualgen history advisories (baseline {head})" if head else "Qualgen history advisories"]
-    note = (f"Qualgen printed {drift['lines']} line{'s' if drift['lines'] > 1 else ''} this reviewer could not read, "
-            "so this list may be missing advisories.") if drift else None
     if not rows:
-        return lines + [note or "No historical advisories for the selected files."]
+        return lines + ["No historical advisories for the selected files."]
     # Leave room in the forge comment for scanner and model findings.
     for row in rows[:20]:
         lines.append(f"- {fence(row[2:], 500)}")
     if len(rows) > 20:
         lines.append(f"{len(rows) - 20} additional Qualgen entries omitted from this comment.")
-    if note:
-        lines.append(note)
     return lines
