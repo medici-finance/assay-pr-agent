@@ -157,6 +157,17 @@ class ReportedModelTests(unittest.TestCase):
         self.assertIsNone(providers.public_model("https://user:token@gateway.internal"))
         self.assertEqual(providers.public_model(
             "bedrock/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc"), "abc")
+        # A Bedrock runtime URL carries the ARN percent-encoded; a literal ARN in a URL keeps no query.
+        self.assertEqual(providers.public_model(
+            "https://bedrock-runtime.us-east-1.amazonaws.com/model/"
+            "arn%3Aaws%3Abedrock%3Aus-east-1%3A123456789012%3Aapplication-inference-profile%2Fabc"), "abc")
+        self.assertEqual(providers.public_model(
+            "https://gw.example/v1/arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-x"
+            "?key=SECRET"), "anthropic.claude-x")
+        # A truncated ARN whose tail is a geography stem is withheld or kept, never a crash.
+        self.assertEqual(providers.public_model("arn:aws:bedrock:us-east-1:123456789012:inference-profile/us"), "us")
+        # A scheme-style ID names its model where a URL names its host.
+        self.assertEqual(providers.public_model("ollama://llama3"), "llama3")
         self.assertEqual(providers.public_model(
             "https://us-east5-aiplatform.googleapis.com/v1/projects/acme-prod/locations/us-east5/endpoints/42"), "42")
 

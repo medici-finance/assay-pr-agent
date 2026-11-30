@@ -4,7 +4,7 @@ import json
 import os
 import re
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 import shutil
 import subprocess
 import tempfile
@@ -36,21 +36,31 @@ def public_model(name):
     if not isinstance(name, str):
         return None
     name = name.strip()
+    if "://" in name:
+        # A URL or URI: never its host, credentials, query or fragment. Its path is decoded first, so an ARN
+        # it carries percent-encoded (a Bedrock runtime URL) is reduced like any other ARN below.
+        parts = urlsplit(name)
+        if parts.path.strip("/"):
+            name = unquote(parts.path.rstrip("/"))
+        elif re.fullmatch(r"[A-Za-z0-9_-]+", parts.netloc):
+            return parts.netloc  # A scheme-style ID such as `ollama://llama3`, not a host.
+        else:
+            return None
+        if not re.search(r"(?:^|/)arn:", name, re.IGNORECASE):
+            return re.split(r"[\\/]", name)[-1] or None
     # A gateway can prefix an ARN with its own route, as in LiteLLM's `bedrock/arn:aws:bedrock:...`.
     if arn := re.search(r"(?:^|/)(arn:.*)$", name, re.IGNORECASE):
         name = arn.group(1)
     if name.lower().startswith("arn:"):
         _, slash, tail = name.rpartition("/")
         name = tail if slash else ""
-        if name and name.split(".", 1)[0] + "." in GEOGRAPHY:
-            name = name.split(".", 1)[1]
+        for prefix in GEOGRAPHY:
+            if name.startswith(prefix):
+                name = name.removeprefix(prefix)
+                break
         return name if name and not ACCOUNT.search(name) else None
     if vertex := VERTEX.fullmatch(name):
         return vertex["id"]
-    if "://" in name:
-        # A URL or URI: its path's last segment alone, never its host, credentials, query or fragment.
-        path = urlsplit(name).path.rstrip("/")
-        return path.rpartition("/")[2] or None
     # A Google Cloud resource name and a POSIX or Windows file path.
     if name.startswith(("projects/", "/", "~/", "./", "../", "\\")) or re.match(r"[A-Za-z]:[\\/]", name):
         name = re.split(r"[\\/]", name.rstrip("/\\"))[-1]
