@@ -809,7 +809,7 @@ def publish_recheck_policies(queue, projects, state, settings):
     queue.publish_recheck_policies(settings.identity if settings else "static", policies)
 
 
-# Failures of an automatic review before it records an attempt, after which that head is not queued again.
+# Failures of an automatic review before it records an attempt, after which that head backs off.
 AUTOMATIC_FAILURE_LIMIT = 3
 # Seconds such a head then waits after each failure before it is tried again.
 AUTOMATIC_FAILURE_BACKOFF = 3600
