@@ -768,38 +768,51 @@ class CheckScriptTests(TestCase):
         self.assertFalse(result["dns"])
 
     @staticmethod
+    @contextlib.contextmanager
     def listener_with_a_refused_ipv6_twin():
-        """A listener on 127.0.0.1 whose port this test held on ::1 until now, and closed so it is refused."""
+        """A listener on 127.0.0.1 whose port this test holds on ::1, bound but not listening, so it is refused.
+
+        Linux refuses a connect to a bound socket that is not listening, so the port stays held for the whole
+        test and nothing else can listen there. macOS drops such a connect instead, which would wait out the
+        script's connect timeout, so there the port is let go just before the check runs: another process
+        would have to bind that one ephemeral port on ::1 within the moment a subprocess takes to start.
+        Without IPv6 a connect to ::1 fails at once, and nothing can listen there either.
+        """
         for _ in range(20):
             try:
                 held = socket.socket(socket.AF_INET6)
-            except OSError:  # No IPv6: a connect to ::1 fails at once, and nothing can listen there.
+            except OSError:
                 held = None
-            with contextlib.closing(held) if held else contextlib.nullcontext():
-                if held:
-                    try:
-                        held.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
-                        held.bind(("::1", 0))
-                    except OSError:  # No IPv6 loopback address, the same.
-                        held.close()
-                        held = None
-                server = socket.socket()
+            if held:
                 try:
-                    server.bind(("127.0.0.1", held.getsockname()[1] if held else 0))
-                except OSError as err:
-                    server.close()
-                    if err.errno == errno.EADDRINUSE:
-                        continue
-                    raise
+                    held.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                    held.bind(("::1", 0))
+                except OSError:  # No IPv6 loopback address.
+                    held.close()
+                    held = None
+            server = socket.socket()
+            try:
+                server.bind(("127.0.0.1", held.getsockname()[1] if held else 0))
+            except OSError as err:
+                server.close()
+                if held:
+                    held.close()
+                if err.errno == errno.EADDRINUSE:
+                    continue
+                raise
+            with server, contextlib.closing(held) if held else contextlib.nullcontext():
                 server.listen()
-                return server
+                if held and sys.platform == "darwin":
+                    held.close()
+                yield server
+            return
         raise AssertionError("no port free on both 127.0.0.1 and ::1")
 
     def test_every_resolved_api_address_must_be_blocked(self):
         # The primary address is blocked, but another address the name resolves to is reachable,
         # as with a dual-stack cluster's second API Service IP.
-        # The primary is ::1 on the listener's port, which this test held there and closed, so it is refused at
-        # once: an address that never answers would wait out the script's whole connect timeout.
+        # The primary is ::1 on the listener's port, which this test holds there so that it is refused at once:
+        # an address that never answers would wait out the script's whole connect timeout.
         with self.listener_with_a_refused_ipv6_twin() as server:
             port = server.getsockname()[1]
             env = {"KUBERNETES_SERVICE_HOST": "::1", "KUBERNETES_SERVICE_PORT": str(port),

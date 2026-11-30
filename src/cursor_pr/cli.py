@@ -36,9 +36,9 @@ from .forge_status import review_outcome
 from .discovery import COMMANDS, DROPPED_COMMANDS, context_comments, help_text, refresh_auto_preferences
 from .engine import (MAX_FINDINGS, ModelFailure, fit_verification, merge_findings, pack, prompt_advisories, rank,
                      render_sections, review, token_counts, tokens, visible_advisories)
-from .source import (ForgeCommentError, ReviewError, automatic_git_change, automatic_snapshot, ci_refs, classify_absent,
-                     commit, forge_change, local_change, open_change, post_comment, receipt_state, replacement_receipt,
-                     valid_sha, withheld_identifiers)
+from .source import (AutomaticIneligible, ForgeCommentError, ReviewError, automatic_git_change, automatic_snapshot,
+                     ci_refs, classify_absent, commit, forge_change, local_change, open_change, post_comment,
+                     receipt_state, replacement_receipt, valid_sha, withheld_identifiers)
 from . import guidance_target, visual
 
 
@@ -1462,7 +1462,15 @@ def confirm_automatic_snapshot(args, snapshot):
     first, _ = snapshot
     # The review stays bound to the target commit it compared against. A later commit on the same
     # target branch changes no eligibility; a retarget, new author or other repository does.
-    current, _ = automatic_snapshot(args.change, args.expected_change_url, automatic_project(args), args.expected_head)
+    # The mode is read once: a change set to manual is a verdict, not a failed read.
+    project = automatic_project(args)
+    try:
+        current, _ = automatic_snapshot(args.change, args.expected_change_url, project, args.expected_head)
+    except AutomaticIneligible:
+        raise
+    except (ReviewError, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired, httpx.HTTPError):
+        # A failed read says nothing about eligibility: read once more before treating it as lost.
+        current, _ = automatic_snapshot(args.change, args.expected_change_url, project, args.expected_head)
     if any(first.get(key) != current.get(key) for key in ("baseRef", "authorId", "sourceRepoId", "targetRepoId")):
         raise ReviewError("Automatic review eligibility changed")
 
@@ -2116,6 +2124,14 @@ def review_and_publish(args, *, replacement=False, keep_original=False):
     report.pop("outcomes", None)
     if not os.getenv("REVIEW_STATE_DIR"):
         report.pop("_outcome_plan", None)
+    elif not os.path.isdir(state_dir()):  # False, never an error, when the path cannot even be looked up.
+        # Findings are tracked only in an existing directory: say so once, rather than fail after the post.
+        report.pop("_outcome_plan", None)
+        # Only where a defect review would have tracked its findings, and once for the original and its replacement.
+        if args.post and args.outcome_evidence and not getattr(args, "untracked_said", False):
+            args.untracked_said = True
+            print(f"cursor-review: findings are not tracked: REVIEW_STATE_DIR {str(state_dir())!r} is not a directory "
+                  "this review can reach", file=sys.stderr)
     elif args.post and args.outcome_evidence:
         try:
             # The plan reads no ledger. The ledger is touched only after the post.
