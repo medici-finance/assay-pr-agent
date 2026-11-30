@@ -63,7 +63,7 @@ KEPT = ("HOME", "PATH", "LANG", "LC_ALL", "TMPDIR", "SSL_CERT_FILE", "HTTPS_PROX
 # What --real adds: the provider, its login or key, and the review settings that size a review. No
 # forge, publication or feature toggle is passed: the run's own options decide which advisories run.
 PROVIDER_SETTINGS = ("REVIEW_PROVIDER", "REVIEW_MODEL", "REVIEW_AUTH_MODE", "REVIEW_LOGIN_PROFILE", "REVIEW_LOGIN_DIR",
-                     "REVIEW_CURSOR_TEAM_ID", "REVIEW_STATE_DIR", "REVIEW_MAX_INPUT_TOKENS",
+                     "REVIEW_CURSOR_TEAM_ID", "REVIEW_MAX_INPUT_TOKENS",
                      "REVIEW_VISUAL_MAX_INPUT_TOKENS", "REVIEW_SECURITY_MAX_INPUT_TOKENS", "REVIEW_MAX_FINDINGS",
                      "REVIEW_MAX_FINDINGS_MID", "REVIEW_MAX_FINDINGS_MAX", "REVIEW_POLICY_PATHS",
                      "REVIEW_WITHHELD_IDENTIFIERS", "CURSOR_CONFIG_DIR")
@@ -125,8 +125,11 @@ class Suite:
 
 def safe_path(path):
     parts = path.split("/")
-    return (bool(path) and not path.startswith("/") and "\\" not in path and parts[0] != ".git"
-            and all(part not in ("", ".", "..") for part in parts) and not any(ord(c) < 32 for c in path))
+    # No component may be a Git directory in any case: a case-insensitive file system writes .GIT/config
+    # into the replay's own .git, and a nested one makes an embedded repository.
+    return (bool(path) and not path.startswith("/") and "\\" not in path
+            and all(part not in ("", ".", "..") and part.lower() != ".git" for part in parts)
+            and not any(ord(c) < 32 for c in path))
 
 
 def check_case(case, where):
@@ -194,19 +197,28 @@ def imported(path, entry):
     if not isinstance(rows, list):
         raise BenchError(f"{path}: a security fixture file holds a list of cases")
     for row in rows:
-        ident = "security-" + row["name"]
-        case = {"schema": CASE, "id": ident, "split": "development", "family": entry.get("family", "security-fixtures"),
-                "about": row.get("about", ""), "commands": ["security"],
-                "source": {"files": {"base": row["base"], "head": row["head"]}},
-                "context": {"target_is_default_branch": bool(row.get("policy_on_default_branch"))},
-                "artifacts": {"scanners": row.get("scanners", [])}}
-        expected = row["expected"]
-        label = {"schema": LABEL, "case": ident,
-                 "defects": [{"id": f"D{n}", "path": path_, "lines": [line, line], "severity": rating}
-                             for n, (path_, line, rating) in enumerate(expected["findings"], 1)],
-                 "security": {"candidates": expected.get("candidates", {}), "policy": expected["policy"]}}
-        validate(label, "label", path)
-        yield case, label, {"schema": STUB, "case": ident, "answers": {"security": [row["stub_answer"]]}}
+        try:
+            yield imported_row(row, entry, path)
+        except (KeyError, TypeError, ValueError) as err:
+            raise BenchError(f"{path}: a security fixture row is malformed ({type(err).__name__}: {err})") from None
+
+
+def imported_row(row, entry, path):
+    ident = "security-" + row["name"]
+    case = {"schema": CASE, "id": ident, "split": "development", "family": entry.get("family", "security-fixtures"),
+            "about": row.get("about", ""), "commands": ["security"],
+            "source": {"files": {"base": row["base"], "head": row["head"]}},
+            "context": {"target_is_default_branch": bool(row.get("policy_on_default_branch"))},
+            "artifacts": {"scanners": row.get("scanners", [])}}
+    expected = row["expected"]
+    label = {"schema": LABEL, "case": ident,
+             "defects": [{"id": f"D{n}", "path": path_, "lines": [line, line], "severity": rating}
+                         for n, (path_, line, rating) in enumerate(expected["findings"], 1)],
+             "security": {"candidates": expected.get("candidates", {}), "policy": expected["policy"]}}
+    validate(label, "label", path)
+    stub = {"schema": STUB, "case": ident, "answers": {"security": [row["stub_answer"]]}}
+    validate(stub, "stub", path)
+    return case, label, stub
 
 
 # Building a case's repository
@@ -256,6 +268,8 @@ def materialize(case, directory, repositories):
         for n, entry in enumerate(history):
             when = (datetime.fromisoformat(entry["date"]) if entry.get("date")
                     else FROZEN - timedelta(days=len(history) + 1 - n))
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)  # Never the host's zone: the commit IDs stay the same everywhere.
             write_files(repo, entry["files"], entry.get("removed", ()))
             commit(repo, entry["message"], when, entry.get("author", AUTHOR))
         write_files(repo, files["base"])
@@ -327,15 +341,21 @@ class Allowance:
 
 
 def review_env(mode, operator, state, shim_dir):
+    """The environment of one review. Its state directory is always the run's fresh one; a real run keeps
+    only the operator's provider login, read where the operator's own reviews read it."""
     env = {name: operator[name] for name in KEPT if name in operator}
+    env["REVIEW_STATE_DIR"] = str(state)
     if mode == "real":
         keys = set(providers.KEYS.values())
         for name, value in operator.items():
             if name in PROVIDER_SETTINGS or name in keys or (name.endswith("_API_KEY_FILE") and name[:-5] in keys):
                 env[name] = value
+        if "REVIEW_LOGIN_DIR" not in env:
+            home = Path(operator.get("HOME") or Path.home())
+            own = Path(operator.get("REVIEW_STATE_DIR") or home / ".local/state/cursor-review")
+            env["REVIEW_LOGIN_DIR"] = str(own / "provider-login")
     else:
-        env.update(REVIEW_PROVIDER="cursor", REVIEW_STATE_DIR=str(state),
-                   PATH=str(shim_dir) + os.pathsep + operator.get("PATH", os.defpath))
+        env.update(REVIEW_PROVIDER="cursor", PATH=str(shim_dir) + os.pathsep + operator.get("PATH", os.defpath))
     return env
 
 
@@ -357,6 +377,10 @@ def run_case(case, label, stub, command, options, workdir, allowance):
             repo, base, head = materialize(case, directory, options.repositories)
         except Unavailable as err:
             record.update(outcome="skipped", reason=str(err))
+            return score(record, None, label)
+        except (OSError, subprocess.SubprocessError, ValueError) as err:
+            # A case that could not be written or fetched in time fails on its own; the run goes on.
+            record.update(outcome="failed", reason=f"could not build the case: {type(err).__name__}: {err}"[:500])
             return score(record, None, label)
         state = directory / "state"
         state.mkdir(mode=0o700)
@@ -425,6 +449,8 @@ def run_case(case, label, stub, command, options, workdir, allowance):
         try:
             report = json.loads(out.getvalue())
         except ValueError:
+            report = None
+        if not isinstance(report, dict):
             record.update(outcome="failed", reason=(err.getvalue().strip() or "no report")[-500:])
             return score(record, None, label)
         record.update(outcome=report.get("state", "failed"), **observed(report))
@@ -485,17 +511,26 @@ def overlaps(finding, defect, slack=SLACK):
 
 
 def match(findings, defects):
-    """Pairs each defect with at most one finding on it. Returns matched pairs, the other findings and the missed defects."""
-    left = list(findings)
-    pairs, missed = [], []
-    for defect in defects:
-        hit = next((f for f in left if overlaps(f, defect)), None)
-        if hit is None:
-            missed.append(defect)
-        else:
-            left.remove(hit)
-            pairs.append((defect, hit))
-    return pairs, left, missed
+    """Pairs as many defects as possible each with a different finding on it, whatever order the findings
+    came in. Returns the matched pairs, the other findings and the missed defects."""
+    near = [[i for i, f in enumerate(findings) if overlaps(f, d)] for d in defects]
+    owner = {}  # finding index -> defect index
+
+    def claim(d, seen):
+        for i in near[d]:
+            if i not in seen:
+                seen.add(i)
+                if i not in owner or claim(owner[i], seen):
+                    owner[i] = d
+                    return True
+        return False
+
+    for d in range(len(defects)):
+        claim(d, set())
+    matched = {d: i for i, d in owner.items()}
+    pairs = [(defects[d], findings[matched[d]]) for d in range(len(defects)) if d in matched]
+    missed = [defects[d] for d in range(len(defects)) if d not in matched]
+    return pairs, [f for i, f in enumerate(findings) if i not in owner], missed
 
 
 def applies(defect, command):
@@ -575,7 +610,7 @@ def advisory_match(expected, actual):
 def score(record, report, label):
     """Adds the scores to a run record. A run without a report scores every labelled defect as missed."""
     command = record["command"]
-    findings = list((report or {}).get("findings") or [])
+    findings = [f for f in (report or {}).get("findings") or [] if isinstance(f, dict)]
     if command in FINDING_COMMANDS or command.startswith("external:"):
         defects = [d for d in label.get("defects", []) if applies(d, command)]
         pairs, extra, missed = match(findings, defects)
@@ -625,7 +660,8 @@ def scorecard(runs, price=None):
         outcomes = Counter(run["outcome"] for run in mine)
         scored = [run["score"] for run in mine if "score" in run]
         tp, fp, fn = (sum(s[k] for s in scored) for k in ("tp", "fp", "fn"))
-        benign = [run for run in mine if "score" in run and run["score"]["defects"] == 0]
+        # Only a benign control that was reviewed can show whether the command stays quiet.
+        benign = [run for run in mine if "score" in run and run["score"]["defects"] == 0 and run["outcome"] in COMPLETED]
         called = [run for run in mine if run.get("model_invocations")]
         metered = [run for run in called if run.get("reported_usage")]
         estimated = [run.get("estimated_input_tokens") or 0 for run in mine]
@@ -672,7 +708,7 @@ def scorecard(runs, price=None):
             continue
         values = [run["advisories"][kind] for run in mine]
         tp, fp, fn = (sum(v[k] for v in values) for k in ("tp", "fp", "fn"))
-        controls = [v for v in values if v["expected"] == 0]
+        controls = [v for v in values if v["expected"] == 0 and v["ran"]]
         rows["advisory:" + kind] = {
             "runs": len(mine), "ran": sum(1 for v in values if v["ran"]), "expected": sum(v["expected"] for v in values),
             "tp": tp, "fp": fp, "fn": fn, "precision": ratio(tp, tp + fp), "recall": ratio(tp, tp + fn),
@@ -696,8 +732,8 @@ def external_runs(suite, name, directory, commands):
         if path.is_file():
             data = read(path)
             findings = data.get("findings") if isinstance(data, dict) else None
-            if not isinstance(findings, list):
-                raise BenchError(f"{path}: an external result holds a findings list")
+            if not isinstance(findings, list) or not all(isinstance(f, dict) for f in findings):
+                raise BenchError(f"{path}: an external result is an object with a list of findings")
             usage = data.get("usage") if isinstance(data.get("usage"), dict) else None
             report = {"findings": findings}
             record.update(outcome="reviewed", model_invocations=1 if usage else 0, reported_usage=usage,
@@ -766,7 +802,8 @@ def parse_repository(value):
     name, sep, path = value.partition("=")
     if not sep or not name or not path:
         raise argparse.ArgumentTypeError("use NAME=PATH")
-    return name, Path(path)
+    # Resolved here: git would read a relative path against the replay's own repository.
+    return name, Path(path).expanduser().resolve()
 
 
 def parse_price(value):
@@ -852,6 +889,8 @@ def run_suite(args):
                                  pre_existing_advisories=args.pre_existing_advisories,
                                  repositories=repositories, cache_dir=args.cache_dir.resolve() if args.cache_dir else None)
     wanted = args.commands or list(COMMANDS)
+    # Read before any replay: a malformed external file must not cost a real run's spend.
+    external = [(name, external_runs(suite, name, directory, wanted)) for name, directory in args.external]
     runs = []
     with tempfile.TemporaryDirectory(prefix="review-bench-") as workdir:
         for ident in sorted(suite.cases):
@@ -861,9 +900,8 @@ def run_suite(args):
             for command in [c for c in COMMANDS if c in wanted and c in case["commands"]]:
                 runs.append(run_case(case, suite.labels[ident], suite.stubs.get(ident), command, options,
                                      workdir, allowance))
-    for name, directory in args.external:
-        runs.extend(run for run in external_runs(suite, name, directory, wanted)
-                    if not args.cases or run["case"] in args.cases)
+    for name, rows in external:
+        runs.extend(row for row in rows if not args.cases or row["case"] in args.cases)
     return {"schema": RESULTS, "suite": {"path": str(suite.directory), **suite.roster()}, "mode": mode,
             "provider": provider, "model": args.model, "agent_version": buildinfo.version(),
             "rules": {"review": engine.VERSION, "rubric": engine.RUBRIC_ID[:16], "visual": visual.VERSION,
@@ -877,6 +915,17 @@ def run_suite(args):
             "runs": runs, "scorecard": scorecard(runs, args.price)}
 
 
+def flat(row, prefix=""):
+    """A scorecard row with nested counts (outcomes, assertions, security agreement) as dotted keys."""
+    values = {}
+    for key, value in row.items():
+        if isinstance(value, dict):
+            values.update(flat(value, f"{prefix}{key}."))
+        else:
+            values[prefix + key] = value
+    return values
+
+
 def compare(baseline, candidate):
     """Metric changes per scorecard row, only between two runs of the same roster."""
     if baseline.get("schema") != RESULTS or candidate.get("schema") != RESULTS:
@@ -886,10 +935,9 @@ def compare(baseline, candidate):
                          "rerun the baseline on the candidate's roster before comparing")
     rows = {}
     for name in sorted(set(baseline["scorecard"]) | set(candidate["scorecard"])):
-        old, new = baseline["scorecard"].get(name, {}), candidate["scorecard"].get(name, {})
+        old, new = flat(baseline["scorecard"].get(name, {})), flat(candidate["scorecard"].get(name, {}))
         rows[name] = {key: {"baseline": old.get(key), "candidate": new.get(key)}
-                      for key in sorted(set(old) | set(new)) if not isinstance(old.get(key, new.get(key)), dict)
-                      and old.get(key) != new.get(key)}
+                      for key in sorted(set(old) | set(new)) if old.get(key) != new.get(key)}
     return {"roster": baseline["suite"]["digest"], "baseline": {"mode": baseline["mode"], "agent_version": baseline["agent_version"]},
             "candidate": {"mode": candidate["mode"], "agent_version": candidate["agent_version"]}, "changes": rows}
 
