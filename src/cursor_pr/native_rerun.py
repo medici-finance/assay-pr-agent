@@ -171,7 +171,7 @@ def notify_failure(database, project, job):
         head = signed_head(database, job)
         post_check(project, number, head, failure_check(project, number, head))
         return True
-    except (RevalidationUnavailable, ReviewError, httpx.HTTPError, OSError, ValueError, KeyError, sqlite3.Error):
+    except Exception:  # A notice is best effort: it must never end the child's report or the poller's cycle.
         log.warning("Native check rerun %d for %s #%d failed and its failed check could not be posted",
                     -comment, project.key, number)
         return False

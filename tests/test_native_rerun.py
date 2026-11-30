@@ -244,6 +244,22 @@ class NativeRerunTests(unittest.TestCase):
                     cli.main()
                 self.assertEqual(publish.called, published)
 
+    def test_publication_check_reads_no_head_without_an_expected_repository(self):
+        # A /help answer or map report has no head; only a pinned rerun is checked before publication.
+        args = cli.parser().parse_args(["--change", "acme/repo#3", "--post"])
+        args.forge_project = self.project
+        cli.confirm_publication(args, {})
+        args.expected_repository_id = 43
+        with patch.object(native_rerun, "pull_binding", return_value=(44, self.head)), \
+             self.assertRaisesRegex(cli.ReviewError, "repository"):
+            cli.confirm_publication(args, {"head": self.head})
+
+    def test_notifying_a_failed_rerun_never_raises(self):
+        native_rerun.enqueue(self.state, self.request())
+        with patch.object(native_rerun, "current_repository_id", side_effect=TypeError("unexpected shape")), \
+             self.assertLogs(native_rerun.log, "WARNING"):
+            self.assertFalse(native_rerun.notify_failure(self.jobs.path, self.project, self.job))
+
     def test_a_failed_rerun_posts_a_failed_check_on_its_signed_head(self):
         native_rerun.enqueue(self.state, self.request())
         report = dict(state="reviewed", publication="posted-or-already-present", forge_status="failed",

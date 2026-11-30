@@ -1263,6 +1263,13 @@ def confirm_repository(args, head):
         raise ReviewError("The change's repository is not the one the rerun was signed for")
 
 
+def confirm_publication(args, report):
+    """The repository may have been replaced under its name while the review ran. Only a rerun pinned to
+    a repository is checked; a /help answer or a map report has no head to check."""
+    if getattr(args, "expected_repository_id", None) is not None:
+        confirm_repository(args, report.get("head"))
+
+
 def settle(args, status, *, head=None, require_check=False):
     # How the review ended, on the request's row and before the lock is released, so that a poller
     # that has stopped reading finds it there. The first one stands: a report that only failed to
@@ -2019,8 +2026,7 @@ def finish_request(args, report, code, *, replacement=False, diagnostic_only=Fal
         report.update(model_invocations=report.get("cursor_invocations"), model_usage=report.get("cursor_usage"))
     preparation_error = None
     if args.post:
-        # The repository may have been replaced under its name while the review ran.
-        confirm_repository(args, report["head"])
+        confirm_publication(args, report)
     if args.request and args.post:
         # Older workers read raw provider metrics from these names when resuming a queued post.
         try:
