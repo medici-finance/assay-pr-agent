@@ -23,15 +23,19 @@ def envelope(issues):
 
 class ParseAnswerTests(unittest.TestCase):
     def test_every_reason_and_the_finding_limit(self):
-        issues = [issue(), "text", {"relevant_file": "a.py", "start_line": True, "end_line": 2}, issue("a.py", 4, 2),
-                  issue(header=" "), issue(header="xxxxx"), issue(header="Third"),
+        # A well-formed finding on a line of a.py the patch does not show (9), and one with its range reversed.
+        issues = [issue(), "text", {"relevant_file": "a.py", "start_line": True, "end_line": 2}, issue("a.py", 9),
+                  issue("a.py", 4, 2), issue(header=" "), issue(header="xxxxx"), issue(header="Third"),
                   issue(header="Fourth"), issue(header="Fifth")]
         parsed = engine.parse_answer(envelope(issues), ANCHORS, limit=3)
         self.assertEqual([f["title"] for f in parsed["findings"]], ["Possible Bug", "xxxxx", "Third"])
         self.assertEqual(sorted(d["reason"] for d in parsed["dropped"]),
-                         ["cited line outside the reviewed patch", "empty finding", "malformed finding",
-                          "malformed finding", "over the finding limit", "over the finding limit"])
-        self.assertIn({"path": "a.py", "line": 4, "reason": "cited line outside the reviewed patch"}, parsed["dropped"])
+                         ["cited line outside the reviewed patch", "cited line outside the reviewed patch",
+                          "empty finding", "malformed finding", "malformed finding", "over the finding limit",
+                          "over the finding limit"])
+        for line in (9, 4):
+            self.assertIn({"path": "a.py", "line": line, "reason": "cited line outside the reviewed patch"},
+                          parsed["dropped"])
         self.assertIsNone(parsed["model_usage"])
 
     def test_duplicate_verifier_rows_still_invalidate_the_verdict(self):

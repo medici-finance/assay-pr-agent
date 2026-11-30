@@ -32,6 +32,10 @@ class FindingsCapTests(unittest.TestCase):
             with self.subTest(cap=cap):
                 prompt = engine.pack([], [], **options)[0]
                 self.assertIn(f"A concise list (0-{cap} issues)", prompt)
+                other = 3 if cap == engine.MAX_FINDINGS else engine.MAX_FINDINGS
+                self.assertNotIn(f"(0-{other} issues)", prompt)  # No limit left from the other row.
+                self.assertEqual(prompt.count(" issues)"), 1, "the prompt states one limit")
+                self.assertIn("Only include issues you are confident about.", prompt)
                 answer = engine.parse_answer(envelope(cap + 1), self.anchors, **({"limit": cap} if options else {}))
                 self.assertEqual(len(answer["findings"]), cap)
                 self.assertEqual([row["reason"] for row in answer["dropped"]], ["over the finding limit"])
