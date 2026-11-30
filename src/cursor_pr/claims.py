@@ -9,10 +9,20 @@ The two claim checks (tests claimed and scope) read the forge description, and r
 is complete. A truncated description may qualify a claim in the part that was cut, commit messages
 describe history rather than the final patch, and no description makes no claim. The placeholder
 check reads only added lines, so it runs on every review.
+
+Nothing here lexes code or Markdown by hand where a parser exists. The description goes through a
+CommonMark parser and only paragraph, list and heading text is read; added Python goes through `ast`
+and `tokenize`, and a run of added lines that does not parse gives no advisory.
 """
+import ast
+import io
 import re
+import textwrap
+import tokenize
+import warnings
 from os.path import commonprefix
 
+from markdown_it import MarkdownIt
 from unidiff.errors import UnidiffParseError
 
 from .scanners import fence, withheld
@@ -103,28 +113,41 @@ HEDGES = re.compile(r"\b(?:ci|pipeline|no|not|none|without|never|n't|cannot|can'
                     re.IGNORECASE)
 
 
+MARKDOWN = MarkdownIt("commonmark")
+
+
+def prose(text):
+    """(kind, text) of each paragraph, list item and heading outside block quotes, with code, HTML and images
+    left out and soft line breaks read as spaces, so a hard-wrapped sentence stays whole."""
+    blocks, quoted, heading = [], 0, False
+    for token in MARKDOWN.parse(text):
+        if token.type == "blockquote_open":
+            quoted += 1
+        elif token.type == "blockquote_close":
+            quoted -= 1
+        elif token.type in ("heading_open", "heading_close"):
+            heading = token.type == "heading_open"
+        elif token.type == "inline" and not quoted:
+            parts = []
+            for child in token.children or ():
+                if child.type == "text":
+                    parts.append(child.content)
+                elif child.type in ("softbreak", "code_inline", "html_inline", "image"):
+                    parts.append(" ")
+                elif child.type == "hardbreak":
+                    parts.append("\n")
+            blocks.append(("heading" if heading else "text", "".join(parts)))
+    return blocks
+
+
 def sentences(text):
-    """The description's prose, without templates, code, quotes and unticked boxes, split into sentences."""
-    text = re.sub(r"<!--.*?(?:-->|$)", " ", text, flags=re.DOTALL)
-    # A fence opens and closes only at the start of a line; a fence mentioned inside prose is left alone.
-    text = re.sub(r"^[ \t]*(```|~~~).*?(?:^[ \t]*\1|\Z)", " ", text, flags=re.DOTALL | re.MULTILINE)
-    text = re.sub(r"`[^`\n]*`", " ", text)
-    kept = [line for line in text.splitlines()
-            if not re.match(r"\s*(?:[-*+]|\d+[.)])\s*\[\s\]", line) and not re.match(r"\s*>", line)]
-    # A hard-wrapped paragraph is one run of prose: join a line to the one before unless it starts a list item,
-    # a heading or a new paragraph, so "I haven't\nadded tests" keeps its negation.
-    joined = []
-    for line in kept:
-        if joined and joined[-1].strip() and line.strip() and not re.match(r"\s*(?:[-*+]\s|\d+[.)]\s|#)", line):
-            joined[-1] += " " + line.strip()
-        else:
-            joined.append(line)
-    kept = joined
-    # A template label about tests, answered or not ("Tests added: no", "### Tests"), makes the whole
-    # description unreadable as a claim: its answer can sit in another sentence.
-    if any(re.search(r"\btests?\b[^\n]*[:?]|^\s*#+.*\btests?\b", line, re.IGNORECASE) for line in kept):
+    """The description's prose split into sentences, without unticked boxes, or None when it holds a template
+    label about tests ("Tests added: no", "### Tests"), whose answer can sit in another sentence."""
+    kept = [(kind, block) for kind, block in prose(text) if not re.match(r"\s*\[\s\]", block)]
+    if any(re.search(r"\btests?\b", block, re.IGNORECASE) and (kind == "heading" or re.search(r"\btests?\b[^\n]*[:?]", block, re.IGNORECASE))
+           for kind, block in kept):
         return None
-    return [part.strip() for part in re.split(r"[.!?;:\n]+(?:\s|$)|\n", "\n".join(kept)) if part.strip()]
+    return [part.strip() for _, block in kept for part in re.split(r"[.!?;:]+(?:\s|$)|\n", block) if part.strip()]
 
 
 def tests_claim(title, description):
@@ -239,102 +262,127 @@ NOT_IMPLEMENTED = re.compile(r"\bpanic\(\s*[\"'`]\s*not[\s_-]?implemented\b", re
 # In capitals, as markers are written, so a "Todo" item in a to-do app is not one; "implementation" is not the work.
 TODO = re.compile(r"\b(?:TODO|FIXME)\b(?:\([^)]*\))?\s*[:-]?\s*(?i:implement(?:s|ed|ing)?|stub(?:s|bed)?|placeholder|"
                   r"fill\s+in|finish)\b")
-DEF = re.compile(r"^(\s*)(?:async\s+)?def\s+(\w+)")
 ABSTRACT_DECORATOR = re.compile(r"^\s*@.*\b(?:abstract\w*|overload|singledispatch\w*)\b")
 OVERRIDE_HINT = re.compile(r"subclass|override|abstract|implemented\s+by|must\s+(?:be\s+)?implement", re.IGNORECASE)
-RETURNS_VALUE = re.compile(r"->\s*(?!None\b|NoReturn\b|Never\b)[\w\[]")
-
-
-def python_body(rows, index):
-    """The kind of placeholder that forms the whole body of the function an added `def` starts at rows[index]."""
-    first = rows[index].value.rstrip("\n")
-    match = DEF.match(first)
-    indent, name = len(match.group(1)), match.group(2)
-    if "noop" in name.lower() or re.search(r"(?:^|_)nop(?:_|$)", name.lower()):
-        return None
-    # The decorators right above, added or not.
-    above = index - 1
-    while above >= 0 and (rows[above].is_removed or rows[above].value.strip().startswith("@")):
-        if not rows[above].is_removed and ABSTRACT_DECORATOR.match(rows[above].value):
-            return None
-        above -= 1
-    # A method is left alone: a class can declare an informal interface or refuse an operation on purpose
-    # with exactly this body, and the class around it says which.
-    if indent:
-        return None
-    # The signature, which can span lines, ends at the first added line ending in a colon.
-    signature, position = first, index
-    while not re.search(r":\s*(?:#.*)?$", rows[position].value.rstrip("\n")) and \
-            not re.search(r"\)\s*(?:->[^:]*)?:\s*\S", rows[position].value):
-        position += 1
-        if position >= len(rows) or not rows[position].is_added or position - index > 12:
-            return None
-        signature += rows[position].value.rstrip("\n")
-    # A one-line body after the colon on the signature line.
-    inline = re.search(r"\)\s*(?:->[^:]*)?:\s*(\S.*)$", split_comment(rows[position].value.rstrip("\n"))[0])
-    body, todo, notes, start = [], False, [], None
-    if inline:
-        body = [inline.group(1).strip()]
-    else:
-        in_docstring = None
-        for start, row in enumerate(rows[position + 1:], position + 1):
-            if not row.is_added:
-                return None
-            text = row.value.strip()
-            if in_docstring:
-                notes.append(text)
-                if in_docstring in text:
-                    in_docstring = None
-                continue
-            if not text:
-                continue
-            if text.startswith("#"):
-                notes.append(text)
-                todo = todo or bool(TODO.search(text))
-                continue
-            opening = re.match(r"[rRuUbBfF]{0,2}(\"\"\"|''')", text)
-            if opening:
-                notes.append(text)
-                if text.count(opening.group(1)) < 2:
-                    in_docstring = opening.group(1)
-                continue
-            body = [text]
-            break
-    if not body:
-        return None
-    statement = body[0]
-    if re.fullmatch(r"pass\s*(?:#.*)?", statement):
-        # A function promising a value, or marked unfinished, that does nothing.
-        if (RETURNS_VALUE.search(QUOTED.sub('""', split_comment(signature)[0])) or todo or TODO.search(statement)) \
-                and not continues(rows, start):
-            return "a new function whose whole body is pass"
-        return None
-    # With a message of its own, NotImplementedError usually explains an operation left unsupported on purpose.
-    if re.fullmatch(r"raise\s+NotImplementedError(?:\(\s*\))?\s*(?:#.*)?", statement) \
-            and not OVERRIDE_HINT.search(" ".join([*notes, statement])):
-        return "a new function whose whole body raises NotImplementedError"
-    return None
-
-
-def continues(rows, start):
-    """Whether the body that opens at rows[start] holds another statement, or may: a row the patch does not add
-    before the body ends leaves it unknown. A one-line body (start None) holds nothing more."""
-    if start is None:
-        return False
-    indent = indentation(rows[start].value)
-    for row in rows[start + 1:]:
-        text = row.value.strip()
-        if not text:
-            continue
-        if indentation(row.value) < indent:
-            return False
-        if not row.is_added or not text.startswith("#"):
-            return True
-    return False
+# A raised error whose message is the placeholder marker, as RAISED reads it in other languages.
+PLACEHOLDER_MESSAGE = re.compile(r"\s*(?:(?:TODO|TBD|FIXME)\s*(?:[:.!-](?:\s|$)|$)|(?i:placeholder)\s*(?:[.!](?:\s|$)|$))")
+NO_VALUE = {"None", "NoReturn", "Never", "typing.NoReturn", "typing.Never"}
 
 
 def indentation(text):
     return len(text) - len(text.lstrip(" \t"))
+
+
+def parsed(source):
+    """(tree, comments by line, module_level) of a run of added Python, or None when it does not parse.
+
+    A run indented as a whole, such as lines added inside a function, parses after dedenting; its definitions
+    are not module-level then, so only its raised errors and comments are read."""
+    for text, module_level in ((source, True), (textwrap.dedent(source), False)):
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")  # An invalid escape in the change is not the reviewer's warning.
+                tree = ast.parse(text)
+            comments = {token.start[0]: token.string
+                        for token in tokenize.generate_tokens(io.StringIO(text).readline)
+                        if token.type == tokenize.COMMENT}
+        except (SyntaxError, ValueError, tokenize.TokenError, RecursionError, MemoryError):
+            continue
+        return tree, comments, module_level
+    return None
+
+
+def body_ends(rows, end, whole_file):
+    """Whether the definition that closes a run of added rows also ends there: the next row the head keeps
+    is at the left margin, or the run reaches the end of a file the hunk shows whole."""
+    for row in rows[end:]:
+        if row.is_removed or not row.value.strip():
+            continue
+        return indentation(row.value) == 0
+    return whole_file
+
+
+def placeholder_body(node, comments, outer_abstract):
+    """The kind of placeholder that forms the whole body of a module-level function, or None."""
+    decorators = ["@" + ast.unparse(item) for item in node.decorator_list]
+    if outer_abstract or any(ABSTRACT_DECORATOR.match(item) for item in decorators):
+        return None
+    if "noop" in node.name.lower() or re.search(r"(?:^|_)nop(?:_|$)", node.name.lower()):
+        return None
+    docstring = ast.get_docstring(node)
+    body = node.body[1:] if docstring is not None else node.body
+    if len(body) != 1:
+        return None
+    statement = body[0]
+    notes = [docstring or "", *(text for line, text in comments.items() if node.lineno <= line <= node.end_lineno)]
+    if isinstance(statement, ast.Pass):
+        promises = node.returns is not None and ast.unparse(node.returns) not in NO_VALUE
+        if promises or any(TODO.search(note) for note in notes):
+            return "a new function whose whole body is pass"
+        return None
+    if isinstance(statement, ast.Raise) and statement.exc is not None and not OVERRIDE_HINT.search(" ".join(notes)):
+        exc = statement.exc
+        bare = isinstance(exc, ast.Name) or (isinstance(exc, ast.Call) and not exc.args and not exc.keywords)
+        name = exc.func if isinstance(exc, ast.Call) else exc
+        # With a message of its own, NotImplementedError usually explains an operation left unsupported on purpose.
+        if bare and isinstance(name, ast.Name) and name.id == "NotImplementedError":
+            return "a new function whose whole body raises NotImplementedError"
+    return None
+
+
+def python_run(rows, start, end, whole_file):
+    """Placeholder rows in one run of added Python rows, rows[start:end]."""
+    run = rows[start:end]
+    found = parsed("".join(row.value if row.value.endswith("\n") else row.value + "\n" for row in run))
+    if found is None:
+        return []
+    tree, comments, module_level = found
+    line_of = {number: row.target_line_no for number, row in enumerate(run, 1)}
+    above = start - 1
+    while above >= 0 and rows[above].is_removed:
+        above -= 1
+    outer_abstract = False
+    while above >= 0 and rows[above].value.strip().startswith("@"):
+        outer_abstract = outer_abstract or bool(ABSTRACT_DECORATOR.match(rows[above].value))
+        above -= 1
+    results = {}
+    if module_level:
+        for position, node in enumerate(tree.body):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if position == len(tree.body) - 1 and not body_ends(rows, end, whole_file):
+                continue  # The body may go on past the rows the patch adds.
+            # Decorators kept above the run belong to its first definition.
+            kind = placeholder_body(node, comments, outer_abstract and position == 0)
+            if kind:
+                results[node.lineno] = kind
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call) and node.exc.args:
+            message = node.exc.args[0]
+            if isinstance(message, ast.Constant) and isinstance(message.value, str) \
+                    and PLACEHOLDER_MESSAGE.match(message.value):
+                results.setdefault(node.lineno, "an error raised as a placeholder")
+    for line, text in comments.items():
+        if TODO.search(text):
+            results.setdefault(line, "a comment marking unfinished work")
+    return [(line_of[line], kind) for line, kind in sorted(results.items()) if line in line_of]
+
+
+def python_stubs(file):
+    found = []
+    for hunk in hunks(file):
+        rows = list(hunk)
+        whole_file = file.status == "added" or (hunk.source_start == 0 and hunk.source_length == 0)
+        index = 0
+        while index < len(rows):
+            if not rows[index].is_added:
+                index += 1
+                continue
+            start = index
+            while index < len(rows) and rows[index].is_added:
+                index += 1
+            found.extend(python_run(rows, start, index, whole_file))
+    return [{"check": "stub", "path": file.path, "line": line, "kind": kind} for line, kind in found]
 
 
 C_LIKE = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".vue", ".svelte", ".rs", ".c", ".h", ".cc",
@@ -342,13 +390,14 @@ C_LIKE = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".vue", 
           ".php", ".zig", ".sol")
 
 
-def raised(code):
-    """Whether a RAISED match starts outside every quoted string, so `"raise ValueError('TODO')"` is data."""
+def unquoted(pattern, code):
+    """Whether a match of pattern starts outside every quoted string, so `"raise ValueError('TODO')"` and a Go
+    raw string holding `panic("not implemented")` are data."""
     quoted = [match.span() for match in QUOTED.finditer(code)]
-    return any(not any(begin <= match.start() < end for begin, end in quoted) for match in RAISED.finditer(code))
+    return any(not any(begin <= match.start() < end for begin, end in quoted) for match in pattern.finditer(code))
 
 
-def split_comment(text, hash_comments=True, slash_comments=True):
+def split_comment(text, hash_comments=True, slash_comments=True):  # Lines of languages other than Python.
     """(code, comment) of one line: the comment starts at the first `#` (where the language uses it), `//` or
     `/*` outside a quoted string."""
     stripped = text.lstrip()
@@ -372,8 +421,9 @@ def split_comment(text, hash_comments=True, slash_comments=True):
 
 
 def file_stubs(file):
+    if file.path.endswith(".py"):
+        return python_stubs(file)
     rows_found = []
-    python = file.path.endswith(".py")
     # A Rust file whose patch touches a test module may fill a mock's unused methods with placeholders.
     if file.path.endswith(".rs") and "cfg(test)" in (file.patch or ""):
         return []
@@ -388,16 +438,14 @@ def file_stubs(file):
                 text = RUST_LIFETIME.sub("", text)  # `'a` is not a quote: drop lifetimes before reading strings.
             code, comment = split_comment(text, hash_comments=not c_like, slash_comments=c_like)
             kind = None
-            if python and DEF.match(code):
-                kind = python_body(rows, index)
-            if kind is None and code.strip():
+            if code.strip():
                 for pattern, suffixes, label in LINE_STUBS:
                     if file.path.endswith(suffixes) and pattern.search(QUOTED.sub('""', code)):
                         kind = label
                         break
-            if kind is None and raised(code):
+            if kind is None and unquoted(RAISED, code):
                 kind = "an error raised as a placeholder"
-            if kind is None and file.path.endswith(".go") and "501" not in code and NOT_IMPLEMENTED.search(code):
+            if kind is None and file.path.endswith(".go") and "501" not in code and unquoted(NOT_IMPLEMENTED, code):
                 kind = "an error saying the code is not implemented"
             if kind is None and comment and TODO.search(comment):
                 kind = "a comment marking unfinished work"

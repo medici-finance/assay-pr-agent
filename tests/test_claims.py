@@ -55,6 +55,11 @@ class TestsClaimedTests(unittest.TestCase):
                               "author")
         self.assertEqual(checks(result, "tests-claimed"), [])
 
+    def test_a_longer_fence_holds_a_shorter_one(self):
+        result = claims.check([added("src/app/cache.py", "x = 1")], "Fix cache",
+                              "Fixes the retry.\n\n````\n```\nAdds regression tests.\n```\n````\n", "author")
+        self.assertEqual(checks(result, "tests-claimed"), [])
+
     def test_tilde_fenced_blocks_are_not_read(self):
         result = claims.check([added("src/app/cache.py", "x = 1")], "Fix cache",
                               "Fixes the retry.\n~~~\nAdds regression tests.\n~~~", "author")
@@ -293,6 +298,24 @@ class StubTests(unittest.TestCase):
         result = claims.check([source.File("package-lock.json", "", "modified", absent=True)], "", "", "history")
         self.assertNotIn("stubs_unchecked", result)
         self.assertEqual(claims.summary(result), [])
+
+    def test_review_mid_findings_on_6a91225(self):
+        # Many short functions in one hunk are read in one parse, not once per function.
+        many = added("app/many.py", *[f"def f{n}(): return {n}" for n in range(5000)])
+        start = time.monotonic()
+        self.assertEqual(stub_kinds(many), [])
+        self.assertLess(time.monotonic() - start, 10)
+        # A Go raw string that holds a panic is data.
+        self.assertEqual(stub_kinds(added("app/a.go", 'msg := `panic("not implemented")`')), [])
+        self.assertEqual(stub_kinds(added("app/b.go", 'panic("not implemented")')),
+                         [("app/b.go", 1, "an error saying the code is not implemented")])
+
+    def test_python_that_does_not_parse_gives_no_advisory(self):
+        self.assertEqual(stub_kinds(added("app/a.py", "def total(items) -> int:", "    pass", "    x = (")), [])
+        # Lines added inside a function parse once dedented, for their comments and raised errors only.
+        self.assertEqual(stub_kinds(source.File("app/b.py", "@@ -1,2 +1,3 @@\n def f():\n+    # TODO: implement\n     x = 1\n",
+                                                "modified")),
+                         [("app/b.py", 2, "a comment marking unfinished work")])
 
     def test_unreadable_patches_are_disclosed(self):
         missing = source.File("app/a.py", "", "modified", absent=True)
