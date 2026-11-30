@@ -161,6 +161,37 @@ class ScreenTests(unittest.TestCase):
             self.assertEqual(history_signals.screen(self.repo.root, base, {"x.txt"})["reason"],
                              "history could not be read")
 
+    def test_checkout_log_settings_do_not_change_what_is_read(self):
+        root = self.repo.commit("a.py", "Revert the first commit", days_before=3)
+        self.repo.commit("a.py", "edit", days_before=2)
+        base = self.repo.commit("x.txt", "base", days_before=0)
+        self.repo.git("config", "log.showRoot", "false")
+        self.repo.git("config", "log.follow", "true")
+        result = history_signals.screen(self.repo.root, base, {"a.py"})
+        self.assertEqual((result["state"], result["commits_read"]), ("complete", 2))
+        self.assertIn(root[:12], result["advisories"][0]["detail"])
+
+    def test_a_window_that_starts_before_nine_digit_times_is_filtered_by_time(self):
+        early = 50_000_000
+        for n in range(3):
+            self.repo.commit("a.py", f"edit {n}", days_before=(BASE_TIME - early) // DAY + 100 - n)
+        inside = self.repo.commit("a.py", "Revert edit", days_before=(BASE_TIME - early) // DAY + 10)
+        base = self.repo.commit("x.txt", "base", days_before=(BASE_TIME - early) // DAY)
+        result = history_signals.screen(self.repo.root, base, {"a.py"})
+        self.assertEqual(result["state"], "complete")
+        self.assertEqual([a["kind"] for a in result["advisories"]], ["revert-history"])
+        self.assertIn(inside[:12], result["advisories"][0]["detail"])
+        self.assertIn("1 revert", result["advisories"][0]["detail"])
+
+    def test_a_date_this_platform_cannot_write_leaves_signals_unavailable(self):
+        self.repo.commit("a.py", "Revert it", days_before=1)
+        base = self.repo.commit("x.txt", "base", days_before=0)
+        real = history_signals.day
+        with patch.object(history_signals, "day", side_effect=lambda stamp: real(stamp) if stamp < BASE_TIME - DAY
+                          else (_ for _ in ()).throw(OSError("out of range"))):
+            self.assertEqual(history_signals.screen(self.repo.root, base, {"a.py"})["reason"],
+                             "history could not be read")
+
     def test_a_slow_read_ends_at_the_deadline(self):
         base = self.repo.commit("x.txt", "base", days_before=0)
         with patch.object(history_signals, "DEADLINE", 0):

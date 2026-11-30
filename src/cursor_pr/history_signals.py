@@ -38,7 +38,8 @@ def _git(repo, deadline, *args):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError("history signal time budget exhausted")
-    return git(repo, "--no-replace-objects", "-c", "log.showSignature=false", *args, timeout=remaining)
+    return git(repo, "--no-replace-objects", "-c", "log.showSignature=false", "-c", "log.showRoot=true",
+               "-c", "log.follow=false", *args, timeout=remaining)
 
 
 def commits(output):
@@ -92,13 +93,24 @@ def screen(repo, base, paths):
             raise ValueError("unreadable base commit")
         since = int(cutoff[1]) - WINDOW_DAYS * 86400
         start = day(since)
+        # git reads `@<seconds>` as a time only from nine digits on. A window that starts before that is
+        # filtered here instead, still within the commit limit.
+        window = [f"--since=@{since}"] if since >= 100_000_000 else []
         # One commit over the limit tells a window that was cut short from one that held exactly the limit.
-        rows = commits(_git(repo, deadline, "log", f"--max-count={MAX_COMMITS + 1}", f"--since=@{since}",
+        rows = commits(_git(repo, deadline, "log", f"--max-count={MAX_COMMITS + 1}", *window,
                             "--no-merges", "--no-renames", "--name-only", "-z",
                             "--format=%x00%H%x00%ct%x00%ae%x00%s", "--end-of-options", base, "--",
                             *screened).decode("utf-8", "replace") if screened else "")
     except (ReviewError, OSError, ValueError, TimeoutError, subprocess.SubprocessError):
         return dict(result, reason="history could not be read")
+    try:
+        return advise(result, base, paths, screened, rows, since, start)
+    except (ValueError, OverflowError, OSError):
+        # A date a commit carries can be past what this platform writes.
+        return dict(result, reason="history could not be read")
+
+
+def advise(result, base, paths, screened, rows, since, start):
     truncated = len(rows) > MAX_COMMITS
     rows = rows[:MAX_COMMITS]
     churn = {path: [0, set()] for path in screened}
