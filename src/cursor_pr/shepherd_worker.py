@@ -27,6 +27,7 @@ from .shepherd_git import Workspace
 from .shepherd_journal import journal_name, parse_journal
 from .shepherd_client import NotGranted, RECOVERY_RECEIPTS, RemoteQueue, Unavailable
 from .shepherd_repair import MAX_DIFF, eligible, propose
+from .shepherd_recheck import GuidanceMoved, check_once, missing_check, positive
 from .source import valid_sha
 from .shepherd_settings import SettingsUnavailable, ensure_current, locked_settings, read_settings
 
@@ -128,6 +129,13 @@ class Worker:
                 raise Handoff("The change has waited 24 hours for complete evidence.")
             if snap.human:
                 raise Handoff("A human reviewer has an outstanding decision.")
+            if self.settings is not None and isinstance(self.queue, RemoteQueue):
+                obligation = missing_check(snap)
+                if obligation is not None:
+                    try:
+                        self.queue.hold_check(job, obligation)
+                    except Unavailable:
+                        pass  # An older ledger or interrupted request does not change active CI waiting.
             same_base = record.get("current") == [snap.head, snap.base]
             if same_base:
                 if snap.pending:
@@ -352,6 +360,21 @@ class Worker:
         except OSError:
             log.warning("Cannot update private probe observation %s", path.name)
 
+    def recheck(self, job):
+        """Use the original adoption's one-shot check allowance without opening any repair path."""
+        self.queue.bind_settings(read_settings())
+        observation = self.queue.take_recheck(job)
+        if not observation or "result" in observation:
+            return observation
+        try:
+            result = check_once(self.forge, job[1], observation)
+        except GuidanceMoved:
+            # The allowance is spent as by an interrupted read, and the command reports unavailable.
+            return None
+        except (Handoff, httpx.HTTPError, AttributeError, KeyError, TypeError, ValueError):
+            result = "unconfirmed"
+        return self.queue.complete_recheck(job, result)
+
     def reconcile_inactive(self):
         project = self.forge.project.key
         remote = isinstance(self.queue, RemoteQueue)
@@ -507,8 +530,13 @@ class Worker:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--once", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--once", action="store_true")
+    mode.add_argument("--recheck", nargs=2, type=int, metavar=("CHANGE", "ADOPTION"),
+                      help="one evidence-only check of the original terminal GitHub adoption")
     args = parser.parse_args()
+    if args.recheck and not all(positive(n) for n in args.recheck):
+        parser.error("--recheck expects positive GitHub change and adoption comment IDs")
     directory = private_directory(os.environ["SHEPHERD_STATE_DIR"])
     state = state_dir()
     project = load_config(state)[os.environ["SHEPHERD_PROJECT"]]
@@ -532,9 +560,13 @@ def main():
     token_path = Path(os.environ["SHEPHERD_TOKEN_FILE"])
     token = validate_token(token_path.read_text().strip())
     with ExitStack() as stack:
-        lock = stack.enter_context((directory / (hashlib.sha256(project.key.encode()).hexdigest()+".worker")).open("a"))
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        queue = RemoteQueue.from_env(project.key, directory)
+        if args.recheck:
+            if project.provider != "github" or not (directory / "handoff-holder").is_file():
+                parser.error("a recheck requires the original GitHub worker's existing holder")
+        else:
+            lock = stack.enter_context((directory / (hashlib.sha256(project.key.encode()).hexdigest()+".worker")).open("a"))
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        queue = RemoteQueue.from_env(project.key, directory, existing=bool(args.recheck))
         stack.callback(queue.client.close)
         url = project.url + ".git"
         ca = None
@@ -556,6 +588,14 @@ def main():
         stack.callback(forge.client.close)
         worker = Worker(queue, forge, directory, lambda path: Workspace(path, url, token, forge.github, ca),
                         budget, total, attempts, frozenset(paths))
+        if args.recheck:
+            try:
+                report = worker.recheck((project.key, *args.recheck))
+            except (Unavailable, SettingsUnavailable):
+                report = None
+            report = report or {"result": "unavailable"}
+            print(json.dumps({"project": project.key, "change": args.recheck[0], "adoption": args.recheck[1], **report}))
+            return 0 if report["result"] == "passed" else 2
         while True:
             try:
                 queue.bind_settings(read_settings())
@@ -578,4 +618,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

@@ -3,12 +3,21 @@ from contextlib import closing, contextmanager
 from copy import copy
 from datetime import datetime, timezone
 import json
+import re
 import sqlite3
 import time
 
 from .credentials import private_directory
 from .shepherd_client import PUSH_ABSENT, PUSH_UNKNOWN, recovery_receipt
 from .source import valid_sha
+
+
+def bound(binding, base, revision, policy):
+    # The review records the effective guidance it applied. A review without one is never bound.
+    return (isinstance(binding, dict) and set(binding) == {"base", "revision", "policy", "guidance", "default_branch"}
+            and (binding["base"], binding["revision"], binding["policy"]) == (base, revision, policy)
+            and isinstance(binding["guidance"], str) and re.fullmatch("[0-9a-f]{64}", binding["guidance"]) is not None
+            and isinstance(binding["default_branch"], str) and binding["default_branch"] != "")
 
 
 class ShepherdQueue:
@@ -43,6 +52,11 @@ class ShepherdQueue:
                 CREATE TABLE IF NOT EXISTS handoff_push_receipts(project TEXT, number INTEGER, comment INTEGER,
                     candidate TEXT, kind TEXT, message TEXT, delivery TEXT DEFAULT 'pending',
                     PRIMARY KEY(project,number,comment,candidate));
+                CREATE TABLE IF NOT EXISTS handoff_review_policies(
+                    project TEXT PRIMARY KEY, revision TEXT NOT NULL, policy TEXT NOT NULL, expires REAL NOT NULL);
+                CREATE TABLE IF NOT EXISTS handoff_evidence(project TEXT, number INTEGER, comment INTEGER,
+                    obligation TEXT NOT NULL, watermark INTEGER NOT NULL, revision TEXT NOT NULL, policy TEXT NOT NULL,
+                    state TEXT NOT NULL, expires REAL NOT NULL, result TEXT, PRIMARY KEY(project,number,comment));
                 CREATE TABLE IF NOT EXISTS handoff_recovery_receipts(project TEXT, number INTEGER, comment INTEGER,
                     candidate TEXT, kind TEXT, delivery TEXT DEFAULT 'pending',
                     PRIMARY KEY(project,number,comment,candidate,kind));
@@ -90,7 +104,96 @@ class ShepherdQueue:
                 WHERE h.project=runs.project AND h.number=runs.number AND h.comment=runs.comment
                 AND h.deadline>?)""", (time.time(),)).fetchall()
         for job in rows:
-            self.finish(job, "blocked", reason="Handoff deadline expired or predates the API. A new adoption is required.")
+            if self.finish(job, "blocked", reason="Handoff deadline expired or predates the API. A new adoption is required."):
+                self.connection.execute("""UPDATE handoff_evidence SET state='available'
+                    WHERE project=? AND number=? AND comment=? AND state='observed'""", job)
+
+    def hold_check(self, job, obligation, revision, policy):
+        head = obligation["head"]
+        review = self.review_result(job, head)
+        if (self.requester(job) is None or not review or review.get("head") != head
+                or review.get("state") not in ("empty", "reviewed")
+                or review.get("findings") != [] or review.get("omitted_findings") or review.get("policy_findings")
+                or not bound(review.get("recheck_binding"), obligation["base"], revision, policy)
+                or self.latest_push(job) != (head, 1)):
+            return False
+        raw = json.dumps(obligation, sort_keys=True)
+        stored = self.connection.execute("""SELECT obligation FROM handoff_evidence
+            WHERE project=? AND number=? AND comment=? AND state='observed' AND revision=? AND policy=?""",
+                                         (*job, revision, policy)).fetchone()
+        if stored is not None:
+            old_raw, = stored
+            old_head = json.loads(old_raw)["head"]
+            if old_head == head:
+                return old_raw == raw
+            # The new head is the latest confirmed push checked above. Require the old one
+            # still to be an earlier confirmed admission, then replace only its observation.
+            earlier = self.connection.execute("""SELECT 1 FROM pushes
+                WHERE project=? AND number=? AND comment=? AND candidate=? AND confirmed=1""",
+                                              (*job, old_head)).fetchone()
+            if not earlier:
+                return False
+            return bool(self.connection.execute("""UPDATE handoff_evidence SET obligation=?
+                WHERE project=? AND number=? AND comment=? AND state='observed' AND obligation=?
+                AND EXISTS(SELECT 1 FROM handoff_runs h WHERE h.project=handoff_evidence.project
+                    AND h.number=handoff_evidence.number AND h.comment=handoff_evidence.comment AND h.deadline>?)""",
+                                                (raw, *job, old_raw, time.time())).rowcount)
+        # A policy change revokes the earlier observation. A later head that a review bound
+        # under the current policy replaces only that revoked row; a finished one stays.
+        return bool(self.connection.execute("""INSERT INTO handoff_evidence
+            SELECT project,number,comment,?,?,?,?,'observed',deadline+86400,NULL FROM handoff_runs
+            WHERE project=? AND number=? AND comment=? AND deadline>?
+            ON CONFLICT(project,number,comment) DO UPDATE SET obligation=excluded.obligation,
+                watermark=excluded.watermark, revision=excluded.revision, policy=excluded.policy,
+                state='observed', expires=excluded.expires, result=NULL
+            WHERE handoff_evidence.state='revoked'""",
+                                            (raw, self.watermark(*job[:2]), revision, policy, *job, time.time())).rowcount)
+
+    def recheck(self, job, project, settings, policy, result=None):
+        row = self.connection.execute("""SELECT r.actor,r.status,e.state,e.obligation,e.watermark,e.revision,
+                e.policy,e.expires,e.result FROM handoff_evidence e JOIN runs r USING(project,number,comment)
+            WHERE e.project=? AND e.number=? AND e.comment=?""", job).fetchone()
+        if row is None:
+            return None
+        actor, status, state, raw, watermark, revision, original_policy, expires, previous = row
+        obligation = json.loads(raw)
+        if (status != "blocked" or self.latest_push(job) != (obligation["head"], 1) or actor not in project.requesters or not settings.permits(actor)
+                or revision != settings.identity or original_policy != policy
+                or watermark != self.watermark(*job[:2]) or time.time() >= expires):
+            return None
+        if result is None and state == "done":
+            return {"result": "historical", "historical_result": previous, "obligation": obligation}
+        if result is None and state == "available":
+            self.connection.execute("""UPDATE handoff_evidence SET state='reading'
+                WHERE project=? AND number=? AND comment=?""", job)
+            review = self.review_result(job, obligation["head"]) or {}
+            return {"obligation": obligation, "watermark": watermark,
+                    "default_branch": (review.get("recheck_binding") or {}).get("default_branch")}
+        if result is not None and state == "reading":
+            review = self.review_result(job, obligation["head"])
+            if result == "passed" and (not isinstance(review, dict) or review.get("policy_findings")):
+                result = "unconfirmed"  # A governance finding on the head is never certified clean.
+            self.connection.execute("""UPDATE handoff_evidence SET state='done',result=?
+                WHERE project=? AND number=? AND comment=?""", (result, *job))
+            return {"result": result, "obligation": obligation}
+        return None
+
+    def publish_recheck_policies(self, revision, policies, *, ttl=600):
+        """The reviewer projects only versioned nonsecret digests into the shared ledger."""
+        with self._db(immediate=True) as db:
+            db.execute("DELETE FROM handoff_review_policies")
+            expires = time.time() + ttl
+            db.executemany("INSERT INTO handoff_review_policies VALUES (?,?,?,?)",
+                           [(key, revision, digest, expires) for key, digest in policies.items()])
+            db.execute("""UPDATE handoff_evidence SET state='revoked'
+                WHERE state IN ('observed','available','reading') AND EXISTS (
+                    SELECT 1 FROM handoff_review_policies p WHERE p.project=handoff_evidence.project
+                    AND (p.revision!=handoff_evidence.revision OR p.policy!=handoff_evidence.policy))""")
+
+    def recheck_policy(self, project, revision):
+        row = self.connection.execute("""SELECT policy FROM handoff_review_policies
+            WHERE project=? AND revision=? AND expires>?""", (project, revision, time.time())).fetchone()
+        return row[0] if row else None
 
     def available(self, project, holder):
         return self.connection.execute("""SELECT project,number,comment,actor FROM runs
@@ -244,9 +347,12 @@ class ShepherdQueue:
             ORDER BY rowid LIMIT 1""", job).fetchone()
         return first is None or first[0] == head
 
-    def can_finish_head(self, job, head):
-        previous = self.connection.execute("""SELECT candidate,confirmed FROM pushes
+    def latest_push(self, job):
+        return self.connection.execute("""SELECT candidate,confirmed FROM pushes
             WHERE project=? AND number=? AND comment=? ORDER BY rowid DESC LIMIT 1""", job).fetchone()
+
+    def can_finish_head(self, job, head):
+        previous = self.latest_push(job)
         return previous is None or previous == (head, 1)
 
     def activated(self, project):
@@ -292,6 +398,12 @@ class ShepherdQueue:
                     "SELECT project,number,comment,actor FROM runs WHERE status='active'").fetchall():
                 if key not in projects or actor not in projects[key].requesters:
                     queue.finish((key, number, comment), "blocked", reason="The adoption was disabled or its requester was revoked.")
+            for key, number, comment, actor in queue.connection.execute("""SELECT e.project,e.number,e.comment,r.actor
+                    FROM handoff_evidence e JOIN runs r USING(project,number,comment)
+                    WHERE e.state IN ('observed','available','reading')""").fetchall():
+                if key not in projects or actor not in projects[key].requesters:
+                    queue.connection.execute("""UPDATE handoff_evidence SET state='revoked'
+                        WHERE project=? AND number=? AND comment=?""", (key, number, comment))
 
     def active(self):
         with self._db() as db:
