@@ -104,14 +104,16 @@ def evidence(record, snapshot):
         after = unique(snapshot.behavior)
         verified = [(producer, selector) for (producer, selector), state in before.items()
                     if state == "failure" and after.get((producer, selector)) == "success"]
+        # A case that passed on the parent must still pass, not merely lack a failing result: a
+        # missing or ambiguous result can hide a case the candidate broke.
         regressed = [(producer, selector) for (producer, selector), state in before.items()
-                     if state == "success" and after.get((producer, selector)) == "failure"]
+                     if state == "success" and after.get((producer, selector)) != "success"]
         if regressed:
-            # A targeted case the candidate broke outweighs one it fixed.
+            # A targeted case the candidate broke, or left unproven, outweighs one it fixed.
             count = len(regressed)
             return (" Behavior evidence remains unproven." + summary(regressed, f"{count} targeted "
-                    f"{'check' if count == 1 else 'checks'} passed on parent `{baseline['head']}` and failed on "
-                    f"candidate `{snapshot.head}`."))
+                    f"{'check' if count == 1 else 'checks'} passed on parent `{baseline['head']}` and did not "
+                    f"pass on candidate `{snapshot.head}`."))
         if verified:
             count = len(verified)
             return " Behavior evidence:" + summary(verified, f"{count} targeted {'check' if count == 1 else 'checks'} "

@@ -220,7 +220,7 @@ A GitLab artifact contains these fields. Use the actual checked-out source and t
 }
 ```
 
-A repair receipt reports behavioral evidence only when the same check fails on the parent and passes on that candidate against the same target, and no other configured check that passed on the parent fails on the candidate. A further repair of the worker's own candidate keeps the original parent as the baseline. A general green suite, skipped test, different selector, moved target or missing result leaves behavior unproven. The worker reads existing CI results without scheduling jobs or spending model tokens on this check.
+A repair receipt reports behavioral evidence only when the same check fails on the parent and passes on that candidate against the same target, and every other configured check that passed on the parent also passes on the candidate. A missing or ambiguous result there leaves behavior unproven. A further repair of the worker's own candidate keeps the original parent as the baseline. A general green suite, skipped test, different selector, moved target or missing result leaves behavior unproven. The worker reads existing CI results without scheduling jobs or spending model tokens on this check.
 
 ### Authorize requesters by repository role
 

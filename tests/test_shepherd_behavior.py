@@ -53,7 +53,14 @@ class ShepherdBehaviorTests(unittest.TestCase):
         receipt = behavior.evidence(record, after)
         self.assertNotIn("Behavior evidence:", receipt)
         self.assertIn("passed on parent", receipt)
+        self.assertIn("did not pass on candidate", receipt)
         self.assertIn("loader/b", receipt)
+        # A passing case that has no usable result on the candidate, missing or ambiguous, cannot be cleared.
+        for unknown in (((*fixed, "success"),), ((*fixed, "success"), (*broken, "success"), (*broken, "failure"))):
+            with self.subTest(unknown=unknown):
+                receipt = behavior.evidence(record, replace(self.snap, behavior=unknown))
+                self.assertNotIn("Behavior evidence:", receipt)
+                self.assertIn("loader/b", receipt)
 
     def test_gitlab_requires_a_matching_receipt_from_one_exact_pipeline_job(self):
         selector = ["loader", "reject_missing_key"]
