@@ -277,35 +277,39 @@ def python_source(root, revision, path, deadline, limit=SYNTAX_BLOB_LIMIT):
     return content if content is not None and len(content) <= limit else None
 
 
-def governing_python_pin(root, revision, source_path, deadline):
-    # Resolve nearest first. A symlink or invalid higher-priority entry is still an
-    # override, so return the exact tree row instead of falling through to an outer pin.
-    for directory in PurePosixPath(source_path).parents:
-        pin = str(directory / ".python-version")
-        row = coverage_git(root, "ls-tree", "-z", "--full-tree", revision, "--", pin, deadline=deadline)
-        if row:
-            return row
-    return b""
+def python_pins(root, revision, source_path, deadline):
+    # Every pin from the repository root down to the file's directory, in one tree read.
+    pins = [str(directory / ".python-version") for directory in PurePosixPath(source_path).parents]
+    return coverage_git(root, "ls-tree", "-z", "--full-tree", revision, "--", *pins, deadline=deadline)
 
 
 def python_grammar_pinned(root, head, base_root, base, path, deadline):
+    """The nearest pin does not say which interpreter runs a file: CI started at the root can
+    import a module under a nested pin. Only an unambiguous chain counts: a root pin, and it and
+    every nested pin on the path select the reviewer's grammar, unchanged in both revisions."""
     try:
         try:
-            before = governing_python_pin(base_root, base, path, deadline)
+            before = python_pins(base_root, base, path, deadline)
         except (ReviewError, OSError, subprocess.SubprocessError):
             if root == base_root:
                 return False
-            before = governing_python_pin(root, base, path, deadline)
-        pin = governing_python_pin(root, head, path, deadline)
-        # Comparing the path, mode and blob ID also detects newly introduced and
+            before = python_pins(root, base, path, deadline)
+        pins = python_pins(root, head, path, deadline)
+        # Comparing the paths, modes and blob IDs also detects newly introduced and
         # removed nested overrides even when their text equals the outer pin.
-        if not pin or pin != before:
+        if not pins or pins != before or not pins.endswith(b"\0"):
             return False
-        entry = pin.partition(b"\t")[0].split()
-        if len(entry) != 3 or entry[:2] != [b"100644", b"blob"]:
+        rows = [row.partition(b"\t") for row in pins[:-1].split(b"\0")]
+        if b".python-version" not in (name for _, _, name in rows):
             return False
-        content = blob_prefix(root, entry[2].decode("ascii"), 65, deadline)
-        return content is not None and len(content) <= 64 and PYTHON_PIN.fullmatch(content) is not None
+        for meta, _, _ in rows:
+            entry = meta.split()
+            if len(entry) != 3 or entry[:2] != [b"100644", b"blob"]:
+                return False
+            content = blob_prefix(root, entry[2].decode("ascii"), 65, deadline)
+            if content is None or len(content) > 64 or PYTHON_PIN.fullmatch(content) is None:
+                return False
+        return True
     except (ReviewError, ValueError, OSError, subprocess.SubprocessError):
         return False
 

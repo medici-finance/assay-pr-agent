@@ -24,7 +24,7 @@ class WorkerTests(unittest.TestCase):
         self.root = Path(root.name)
         self.queue = ShepherdQueue(self.root)
         self.project = Project("github", "https://github.com/org/repo", "org/repo", self.root, frozenset({27}), go_analysis="go-lint")
-        self.forge = Mock(project=self.project)
+        self.forge = Mock(project=self.project, targeted={})
         self.repo = Mock()
         self.job = (self.project.key, 12, 32)
         self.queue.commands(*self.job[:2], [(32, 27, "/shepherd")])
@@ -99,6 +99,63 @@ class WorkerTests(unittest.TestCase):
         self.forge.snapshot.return_value = replace(self.snap, human=True)
         self.worker.process(self.job)
         self.assertEqual(self.record()["state"], "blocked")
+
+    @patch("cursor_pr.shepherd_worker.propose")
+    def test_ready_receipt_cites_targeted_failure_and_success_for_actual_candidate(self, propose):
+        check = ("42/targeted", "loader/reject_missing_key")
+        self.forge.targeted = {check[0]: check[1]}
+        self.snap = replace(self.snap, behavior=((*check, "failure"),))
+        self.forge.snapshot.return_value = self.snap
+        self.reviewed(self.snap.head, [self.diagnostic(self.snap.head)])
+        candidate = "c"*40
+        self.repo.repair_commit.return_value = candidate
+        propose.return_value = Mock(status="proposed", patch=b"patch")
+        self.worker.process(self.job)
+        self.forge.snapshot.return_value = replace(self.snap, head=candidate, behavior=((*check, "success"),))
+        self.reviewed(candidate)
+        self.worker.process(self.job)
+        self.assertEqual(self.record()["state"], "ready")
+        self.assertIn(f"failed on parent `{self.snap.head}` and passed on candidate `{candidate}`",
+                      self.record()["reason"])
+
+    @patch("cursor_pr.shepherd_worker.propose")
+    def test_second_repair_keeps_the_original_failing_parent_as_baseline(self, propose):
+        check = ("42/targeted", "loader/reject_missing_key")
+        self.forge.targeted = {check[0]: check[1]}
+        parent = self.snap.head
+        self.snap = replace(self.snap, behavior=((*check, "failure"),))
+        self.forge.snapshot.return_value = self.snap
+        self.reviewed(parent, [self.diagnostic(parent)])
+        first, second = "c"*40, "e"*40
+        self.repo.repair_commit.return_value = first
+        propose.return_value = Mock(status="proposed", patch=b"patch")
+        self.worker.process(self.job)
+        # The first candidate fixes the case, but a reviewer finding asks for another repair.
+        self.forge.snapshot.return_value = replace(self.snap, head=first, behavior=((*check, "success"),))
+        self.reviewed(first, [self.diagnostic(first, "unexpected indent")])
+        self.repo.repair_commit.return_value = second
+        self.worker.process(self.job)
+        self.assertEqual(self.record()["behavior_parent"]["head"], parent)
+        self.forge.snapshot.return_value = replace(self.snap, head=second, behavior=((*check, "success"),))
+        self.reviewed(second)
+        self.worker.process(self.job)
+        self.assertEqual(self.record()["state"], "ready")
+        self.assertIn(f"failed on parent `{parent}` and passed on candidate `{second}`", self.record()["reason"])
+
+    def test_receipt_ignores_baseline_cases_the_operator_no_longer_selects(self):
+        kept, dropped = ("42/kept", "loader/a"), ("42/dropped", "loader/b")
+        self.forge.targeted = {kept[0]: kept[1]}
+        record = {"behavior_parent": {"head": "d"*40, "base": self.snap.base, "candidate": self.snap.head,
+                                      "checks": [(*kept, "failure"), (*dropped, "success")]}}
+        self.worker.finish(self.job, record, "ready", "Ready.", replace(self.snap, behavior=((*kept, "success"),)))
+        self.assertIn("Behavior evidence:", self.record()["reason"])
+
+    def test_disabling_targeted_behavior_omits_old_journal_evidence(self):
+        record = {"behavior_parent": {"head": "d"*40, "base": self.snap.base,
+                                      "candidate": self.snap.head, "checks": []}}
+        self.worker.finish(self.job, record, "blocked", "Stopped.", self.snap)
+        self.assertEqual(self.record()["reason"], "Stopped.")
+        self.assertNotIn("Behavior evidence", self.forge.notice.call_args.args[1])
 
     @patch("cursor_pr.shepherd_worker.propose")
     def test_repair_records_one_push_and_requests_independent_candidate_review(self, propose):
@@ -636,6 +693,39 @@ class ForgeTests(unittest.TestCase):
         mr.update(source_project_id=99)
         with self.assertRaises(Handoff):
             forge.snapshot(1)
+
+    def test_gitlab_targeted_evidence_reads_only_the_exact_job_artifact(self):
+        project = Project("gitlab", "https://gitlab.example/g/r", "g/r", Path("/tmp"), frozenset({1}))
+        forge = Forge(project, "unused", True, "work/", set(), targeted={"test/focus": ["loader", "reject"]})
+        self.addCleanup(forge.client.close)
+        head, base = "a"*40, "b"*40
+        pipeline = dict(sha=head, id=9, project_id=3, status="success")
+        job = dict(id=21, name="focus", stage="test", pipeline={"id": 9}, commit={"id": head},
+                   status="success", allow_failure=False)
+        path = "/jobs/21/artifacts/assay-regression.json"
+        rows = {"/merge_requests/1": dict(iid=1, state="opened", source_project_id=3, target_project_id=3,
+                sha=head, target_branch="main", source_branch="work/x", head_pipeline=pipeline),
+                "/repository/branches/main": dict(commit={"id": base}),
+                "/merge_requests/1/discussions?per_page=100": [],
+                "/merge_requests/1/reviewers?per_page=100": [],
+                "/pipelines/9/jobs?per_page=100": [job],
+                path: dict(schema=1, job_id=21, pipeline_id=9, head=head, target=base,
+                           selector=["loader", "reject"], outcome="success")}
+        forge.get = Mock(side_effect=rows.__getitem__)
+        evidence = forge.gitlab_snapshot(1, {"id": 3}).behavior
+        self.assertEqual(evidence, (("test/focus", '["loader", "reject"]', "success"),))
+        self.assertIn(path, [call.args[0] for call in forge.get.call_args_list])
+        self.assertFalse(any("test_report" in call.args[0] for call in forge.get.call_args_list))
+
+        forge.get.reset_mock()
+        rows["/pipelines/9/jobs?per_page=100"].append(dict(job, id=22, status="running"))
+        self.assertEqual(forge.gitlab_snapshot(1, {"id": 3}).behavior, ())
+        self.assertNotIn(path, [call.args[0] for call in forge.get.call_args_list])
+
+        forge.get.reset_mock()
+        pipeline["project_id"] = 4
+        self.assertEqual(forge.gitlab_snapshot(1, {"id": 3}).behavior, ())
+        self.assertNotIn("/pipelines/9/jobs?per_page=100", [call.args[0] for call in forge.get.call_args_list])
 
     def test_distinct_failed_pipeline_jobs_keep_their_run_identity(self):
         project = Project("gitlab", "https://gitlab.example/g/r", "g/r", Path("/tmp"), frozenset({1}))

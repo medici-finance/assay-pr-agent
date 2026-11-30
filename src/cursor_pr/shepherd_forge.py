@@ -5,6 +5,7 @@ from urllib.parse import quote
 
 import httpx
 
+from . import shepherd_behavior
 from .shepherd_recheck import app_evidence
 from .source import valid_sha
 
@@ -26,6 +27,7 @@ class Snapshot:
     evidence: tuple
     human: bool
     ci_identities: tuple = ()
+    behavior: tuple = ()
     app_check: tuple = ()
 
 
@@ -47,11 +49,12 @@ query($owner:String!, $repo:String!, $number:Int!) {
 
 
 class Forge:
-    def __init__(self, project, token, verify, prefix, checks):
+    def __init__(self, project, token, verify, prefix, checks, *, targeted=None):
         self.project = project
         self.github = project.provider == "github"
         self.prefix = prefix
         self.checks = checks
+        self.targeted = shepherd_behavior.settings({} if targeted is None else targeted, self.github, checks)
         if self.github:
             if project.url != "https://github.com/" + project.slug or not checks:
                 raise ValueError("GitHub needs a github.com project and required app-ID/check names")
@@ -182,7 +185,8 @@ class Forge:
                 raise Handoff("An additional check failed. Inspect its result on the change.")
         pending = pending or combined not in ("SUCCESS", "FAILURE", "ERROR")
         return Snapshot(head, base, pr["head"]["ref"], pr["base"]["ref"],
-                        pending or seen != self.checks, tuple(sorted(evidence)), human, app_check=app_check)
+                        pending or seen != self.checks, tuple(sorted(evidence)), human, app_check=app_check,
+                        behavior=shepherd_behavior.github_checks(runs, head, base, self.targeted) if self.targeted else ())
 
     def gitlab_snapshot(self, number, project):
         path = f"/merge_requests/{number}"
@@ -247,8 +251,27 @@ class Forge:
                         evidence.append(json.dumps({"discussion": discussion["id"], "note": note["id"],
                                                     "path": pos.get("new_path"), "line": pos.get("new_line"),
                                                     "body": note["body"][:1200]}, sort_keys=True))
+        behavior = ()
+        pipeline_id = pipeline.get("id")
+        if (self.targeted and type(pipeline_id) is int and pipeline_id > 0
+                and pipeline.get("project_id") == project["id"] and pipeline.get("sha") == head
+                and pipeline.get("status") in ("success", "failed")):
+            try:
+                jobs = self.get(f"/pipelines/{pipeline_id}/jobs?per_page=100")
+                if not isinstance(jobs, list) or len(jobs) >= 100:
+                    raise Handoff("The complete set of CI jobs could not be read.")
+                behavior = shepherd_behavior.gitlab_checks(jobs, pipeline_id, head, target["commit"]["id"],
+                                                           self.targeted, self.targeted_artifact)
+            except (Handoff, httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+                pass  # An unavailable optional targeted result cannot become evidence.
         return Snapshot(head, target["commit"]["id"], mr["source_branch"], mr["target_branch"],
-                        pending, tuple(sorted(evidence)), human, tuple(sorted(ci_keys)))
+                        pending, tuple(sorted(evidence)), human, tuple(sorted(ci_keys)), behavior)
+
+    def targeted_artifact(self, job_id):
+        try:
+            return self.get(f"/jobs/{job_id}/artifacts/{shepherd_behavior.GITLAB_ARTIFACT}")
+        except (Handoff, httpx.HTTPError, ValueError, RecursionError):
+            return None
 
     def last_change_head(self, number):
         """Reconcile an already-admitted push even if the change has since closed."""

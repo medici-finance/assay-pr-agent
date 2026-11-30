@@ -867,20 +867,12 @@ class VisualRequestTests(unittest.TestCase):
         self.assertEqual(context.earlier_comments(notes), "## Comment 1\nPlease look at the retry path.\n\n"
                                                           "## Comment 2\n/visual-review missed the retry path")
 
-    def test_visual_writes_no_sarif(self):
-        for options in (["--sarif", "out.sarif"],):
-            args = cli.parser().parse_args(["--base", "HEAD", "--visual", "--max-input-tokens", "100", *options])
-            with self.assertRaisesRegex(source.ReviewError, "nothing to write with --sarif"):
-                cli.execute(args)
-
-    def test_visual_refuses_pre_existing_advisories_instead_of_skipping_them(self):
-        args = cli.parser().parse_args(["--base", "HEAD", "--visual", "--max-input-tokens", "100", "--pre-existing-advisories"])
-        with self.assertRaisesRegex(source.ReviewError, "shows no --pre-existing-advisories"):
-            cli.execute(args)
-
-    def test_visual_takes_no_tier_and_no_findings_cap(self):
-        for options in (["--tier", "mid"], ["--max-findings", "3"]):
+    def test_visual_refuses_options_it_has_no_use_for(self):
+        for options, refusal in ((["--sarif", "out.sarif"], "nothing to write with --sarif"),
+                                 (["--pre-existing-advisories"], "shows no --pre-existing-advisories"),
+                                 (["--tier", "mid"], "takes neither --tier nor --max-findings"),
+                                 (["--max-findings", "3"], "takes neither --tier nor --max-findings")):
             with self.subTest(options=options):
                 args = cli.parser().parse_args(["--base", "HEAD", "--visual", "--max-input-tokens", "100", *options])
-                with self.assertRaisesRegex(source.ReviewError, "takes neither --tier nor --max-findings"):
+                with self.assertRaisesRegex(source.ReviewError, refusal):
                     cli.execute(args)

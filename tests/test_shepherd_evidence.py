@@ -118,10 +118,35 @@ class PythonSyntaxEvidenceTests(unittest.TestCase):
         self.assertEqual(finding["path"], "service/service.py")
         self.assertFalse(corroborated(finding, broken, valid))
 
-        nested_pin.write_text(PYTHON_GRAMMAR + ".1\n")
-        valid = self.commit("value = True\n", "2.7\n")
-        broken = self.commit("if value\n    pass\n", "2.7\n")
+        # A nested pin that matches the root and the reviewer leaves the chain unambiguous.
+        nested_pin.write_text(PYTHON_GRAMMAR + "\n")
+        valid = self.commit("value = True\n")
+        broken = self.commit("if value\n    pass\n")
         self.assertTrue(corroborated(self.finding(valid, broken), broken, valid))
+
+    def test_nested_pin_matching_the_reviewer_under_another_root_pin_leaves_advice(self):
+        # The review's example: a 3.11 reviewer, a 3.12 root pin and a nested 3.11 pin. CI started
+        # at the root runs the nested module under 3.12. Here the reviewer's version is nested.
+        major, minor = PYTHON_GRAMMAR.split(".")
+        root_pin = f"{major}.{int(minor) + 1}\n"
+        nested = self.root / "service"
+        nested.mkdir()
+        self.source = nested / "service.py"
+        (nested / ".python-version").write_text(PYTHON_GRAMMAR + "\n")
+        valid = self.commit("value = True\n", root_pin)
+        broken = self.commit("if value\n    pass\n", root_pin)
+        finding = self.finding(valid, broken)
+        self.assertEqual(finding["provenance"]["source"], "scanner")
+        self.assertFalse(corroborated(finding, broken, valid))
+
+    def test_nested_pin_without_a_root_pin_leaves_advice(self):
+        nested = self.root / "service"
+        nested.mkdir()
+        self.source = nested / "service.py"
+        (nested / ".python-version").write_text(PYTHON_GRAMMAR + "\n")
+        valid = self.commit("value = True\n", None)
+        broken = self.commit("if value\n    pass\n", None)
+        self.assertFalse(corroborated(self.finding(valid, broken), broken, valid))
 
     def test_new_or_invalid_nested_pin_leaves_advice(self):
         nested = self.root / "service"

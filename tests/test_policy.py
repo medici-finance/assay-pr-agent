@@ -152,10 +152,6 @@ class PolicyFindingTests(unittest.TestCase):
         self.assertIn("base line 2", row["message"])
         self.assertIn("Head line 3", row["message"])
 
-    def test_an_unedited_file_brought_into_a_policy_path_names_its_source(self):
-        [row] = policy.findings([edited(WORKFLOW, "", status="renamed", previous="disabled/ci.yml")])
-        self.assertIn("disabled/ci.yml", row["message"])
-
     def test_weakening_words_inside_other_words_do_not_count(self):
         for line in ("fetch-depth: 1  # shallow clone", "# follow the docs", "uses: actions/checkout@v4",
                      '"verify": false', "notif: false"):
@@ -176,6 +172,7 @@ class PolicyFindingTests(unittest.TestCase):
         [row] = policy.findings([edited(WORKFLOW, "", status="renamed", previous="disabled/ci.yml")])
         self.assertEqual(row["severity"], "high")
         self.assertIn("without a text change", row["message"])
+        self.assertIn("disabled/ci.yml", row["message"])
         self.assertNotIn("not available", row["message"])
 
     def test_a_policy_file_without_a_patch_is_high(self):
