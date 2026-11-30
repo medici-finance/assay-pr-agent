@@ -107,38 +107,32 @@ def selected(configured):
 def evidence(record, snapshot, configured=None):
     """Evidence belongs to this candidate and target tip, never to just a green pipeline.
 
-    With configured, the current setting, baseline cases it no longer selects are left out: the
-    candidate cannot have a result for them."""
+    A verdict needs a unique result on both the parent and the candidate for every case the
+    current setting selects (configured; without it, every case either side observed). At least
+    one must fail on the parent and pass on the candidate, and none may fail on the candidate.
+    A missing result on either side gives no verdict, never a positive one."""
     baseline = record.get("behavior_parent")
     if baseline is None:
         return ""
     if snapshot is not None and snapshot.head == baseline["candidate"] and snapshot.base == baseline["base"]:
         before = unique(baseline["checks"])
-        if configured is not None:
-            keys = selected(configured)
-            before = {key: state for key, state in before.items() if key in keys}
         after = unique(snapshot.behavior)
-        verified = [(producer, selector) for (producer, selector), state in before.items()
-                    if state == "failure" and after.get((producer, selector)) == "success"]
-        # A case that passed on the parent must still pass, not merely lack a failing result: a
-        # missing or ambiguous result can hide a case the candidate broke.
-        passed = [key for key, state in before.items() if state == "success"]
-        broken = [key for key in passed if after.get(key) == "failure"]
-        unobserved = [key for key in passed if after.get(key) not in ("success", "failure")]
-        if broken or unobserved:
-            # A targeted case the candidate broke, or left without a result, outweighs one it fixed.
+        keys = sorted(selected(configured) if configured is not None else {*before, *after})
+        parent, candidate = f"parent `{baseline['head']}`", f"candidate `{snapshot.head}`"
+        unread_parent = [key for key in keys if before.get(key) not in ("success", "failure")]
+        unread_candidate = [key for key in keys if after.get(key) not in ("success", "failure")]
+        failed = [key for key in keys if after.get(key) == "failure"]
+        verified = [key for key in keys if before.get(key) == "failure" and after.get(key) == "success"]
+        if unread_parent or unread_candidate or failed:
             receipt = " Behavior evidence remains unproven."
-            if broken:
-                receipt += summary(broken, f"{plural(broken)} passed on parent `{baseline['head']}` and failed on "
-                                           f"candidate `{snapshot.head}`.")
-            if unobserved:
-                receipt += summary(unobserved, f"{plural(unobserved)} that passed on parent `{baseline['head']}` "
-                                               f"{'has' if len(unobserved) == 1 else 'have'} no unique result on "
-                                               f"candidate `{snapshot.head}`.")
+            if failed:
+                receipt += summary(failed, f"{plural(failed)} failed on {candidate}.")
+            for unread, side in ((unread_parent, parent), (unread_candidate, candidate)):
+                if unread:
+                    receipt += summary(unread, f"{plural(unread)} {'has' if len(unread) == 1 else 'have'} "
+                                               f"no unique result on {side}.")
             return receipt
         if verified:
-            count = len(verified)
-            return " Behavior evidence:" + summary(verified, f"{count} targeted {'check' if count == 1 else 'checks'} "
-                                                   f"failed on parent `{baseline['head']}` and passed on candidate "
-                                                   f"`{snapshot.head}`.")
+            return " Behavior evidence:" + summary(verified, f"{plural(verified)} failed on {parent} and passed "
+                                                             f"on {candidate}.")
     return " Behavior evidence remains unproven. No matching targeted failure and success were established."

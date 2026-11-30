@@ -52,7 +52,6 @@ class ShepherdBehaviorTests(unittest.TestCase):
         after = replace(self.snap, behavior=((*fixed, "success"), (*broken, "failure")))
         receipt = behavior.evidence(record, after)
         self.assertNotIn("Behavior evidence:", receipt)
-        self.assertIn("passed on parent", receipt)
         self.assertIn("failed on candidate", receipt)
         self.assertIn("loader/b", receipt)
         # A passing case that has no usable result on the candidate, missing or ambiguous, cannot be cleared,
@@ -69,6 +68,24 @@ class ShepherdBehaviorTests(unittest.TestCase):
                                     configured={fixed[0]: fixed[1]})
         self.assertIn("Behavior evidence:", receipt)
         self.assertNotIn("loader/b", receipt)
+
+    def test_no_verdict_unless_every_configured_case_has_a_parent_and_a_candidate_result(self):
+        fixed, unread = ("42/first", "loader/a"), ("42/second", "loader/b")
+        configured = {fixed[0]: fixed[1], unread[0]: unread[1]}
+        # B's parent result is missing, for example its artifact could not be read.
+        record = {"behavior_parent": dict(head=self.parent, base=self.base, candidate=self.candidate,
+                                          checks=[(*fixed, "failure")])}
+        for candidate in ("failure", "success"):
+            with self.subTest(candidate=candidate):
+                after = replace(self.snap, behavior=((*fixed, "success"), (*unread, candidate)))
+                receipt = behavior.evidence(record, after, configured)
+                self.assertNotIn("Behavior evidence:", receipt)
+                self.assertIn("no unique result on parent", receipt)
+                self.assertIn("loader/b", receipt)
+        # A case that fails on both sides was not fixed, so another fixed case cannot stand for it.
+        record["behavior_parent"]["checks"] = [(*fixed, "failure"), (*unread, "failure")]
+        after = replace(self.snap, behavior=((*fixed, "success"), (*unread, "failure")))
+        self.assertNotIn("Behavior evidence:", behavior.evidence(record, after, configured))
 
     def test_gitlab_requires_a_matching_receipt_from_one_exact_pipeline_job(self):
         selector = ["loader", "reject_missing_key"]
