@@ -74,6 +74,10 @@ spec:
   successfulJobsHistoryLimit: 3
   failedJobsHistoryLimit: 3
   jobTemplate:
+    metadata:
+      # calibrate.sh finds unfinished runs, scheduled or by hand, by this label.
+      labels:
+        app.kubernetes.io/name: laya-calibrate
     spec:
       # One retry. The deadline is the Job's, retries included, and a retry starts the
       # collection again: one request at a time, each asking a choice in both orders

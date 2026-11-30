@@ -48,10 +48,13 @@ helper_up() {
 # The lookups below are plain assignments: under set -e a failed one stops the script, where an
 # `if` or `[ ]` around it would read the failure as "nothing there".
 
-# Any calibration run still going, by hand or on the schedule, uses the same volume and files.
+# Any calibration run still going, by hand or on the schedule, uses the same volume and files. A
+# job is unfinished until its Complete or Failed condition is true, including between retries,
+# when it has no live pod.
 no_run_in_progress() {
-	running=$(k get pods -l app.kubernetes.io/name=laya-calibrate \
-		--field-selector=status.phase!=Succeeded,status.phase!=Failed -o name)
+	jobs=$(k get jobs -l app.kubernetes.io/name=laya-calibrate \
+		-o jsonpath='{range .items[*]}{.metadata.name}{" "}{range .status.conditions[?(@.status=="True")]}{.type}{","}{end}{"\n"}{end}')
+	running=$(printf '%s\n' "$jobs" | grep -v -e Complete -e Failed | grep -v '^ *$' || true)
 	if [ -n "$running" ]; then
 		echo "a calibration run is in progress ($running): wait for it" >&2
 		exit 1
@@ -73,6 +76,8 @@ start() {
 	TMP=""
 	# Let go of the volume before the job mounts it: a ReadWriteOnce claim attaches to one node.
 	k delete pod "$HELPER" --wait
+	# Again: a run begun while the examples were copied would share the volume with this one.
+	no_run_in_progress
 	# A new name each time: no earlier job is deleted or mistaken for this one. Finished jobs go
 	# after the template's ttlSecondsAfterFinished.
 	job="laya-calibrate-$RUN"
@@ -86,6 +91,11 @@ fetch() {
 	rm -f calibration.json calibration.json.job
 	test -s calibration-job || { echo "no ./calibration-job: run start here first" >&2; exit 1; }
 	job=$(cat calibration-job)
+	there=$(k get job "$job" --ignore-not-found -o name)
+	if [ -z "$there" ]; then
+		echo "$job is gone (finished jobs are removed after a week): run start again" >&2
+		exit 1
+	fi
 	state=$(k get job "$job" -o jsonpath='{range .status.conditions[?(@.status=="True")]}{.type}{"\n"}{end}')
 	case "$state" in
 	*Complete*) ;;
@@ -97,6 +107,16 @@ fetch() {
 	TMP=$(mktemp ./calibration.json.XXXXXX)
 	n=$(k exec "$HELPER" -- sh -c 'wc -c < /data/calibration.json')
 	n=$((n))
+	# The file must be this job's: written between its start and its completion, not by a run
+	# that came after (RFC 3339 times in UTC compare as strings).
+	times=$(k get job "$job" -o jsonpath='{.status.startTime} {.status.completionTime}')
+	written=$(k exec "$HELPER" -- date -u -r /data/calibration.json +%Y-%m-%dT%H:%M:%SZ)
+	started=${times% *}
+	completed=${times#* }
+	if expr "$written" \< "$started" >/dev/null || expr "$written" \> "$completed" >/dev/null; then
+		echo "/data/calibration.json was written at $written, outside $job ($started to $completed)" >&2
+		exit 1
+	fi
 	k exec "$HELPER" -- cat /data/calibration.json >"$TMP"
 	# A cut stream would save half a file as the result.
 	test -s "$TMP"

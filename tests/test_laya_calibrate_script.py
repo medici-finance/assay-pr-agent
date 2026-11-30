@@ -24,7 +24,12 @@ case "$*" in
   *"cursor-review-laya-examples"*) printf '%s' "$STUB_EXPORT";;
   *"cat /data/calibration.json"*) printf '%s' "${STUB_FILE%"$STUB_CUT"}";;
   *"wc -c < /data/calibration.json"*) printf '%s' "$STUB_FILE" | wc -c;;
-  *"get pods -l app.kubernetes.io/name=laya-calibrate"*) printf '%s' "$STUB_RUNNING";;
+  *"get jobs -l app.kubernetes.io/name=laya-calibrate"*)
+    # Unfinished jobs: STUB_RUNNING at once, or STUB_RUNNING_LATE from the second look on.
+    if [ -e "$CALLS.looked" ]; then printf '%s' "${STUB_RUNNING_LATE:-$STUB_RUNNING}"; else touch "$CALLS.looked"; printf '%s' "$STUB_RUNNING"; fi;;
+  *"get job "*"--ignore-not-found -o name"*) [ "$STUB_GONE" = 1 ] || echo job.batch/x;;
+  *"get job "*"startTime"*) printf '%s %s' "$STUB_STARTED" "$STUB_COMPLETED";;
+  *"date -u -r /data/calibration.json"*) printf '%s\n' "$STUB_MTIME";;
   *"get job "*) printf '%s' "$STUB_STATE";;
   *"get configmap laya-calibration --ignore-not-found -o name"*) [ "$STUB_CM" = absent ] || echo configmap/laya-calibration;;
   *"--dry-run=client -o json"*) echo '{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"laya-calibration"},"data":{}}';;
@@ -35,7 +40,8 @@ exit 0
 
 class CalibrateScriptTests(unittest.TestCase):
     def run_script(self, *args, code=0, fail="no-such-call", running="", state="Complete", export='{"text": "t"}\n',
-                   cm="present", file='{"format": "laya-service-calibration/v1"}', files=(), cut="", env=None):
+                   cm="present", file='{"format": "laya-service-calibration/v1"}', files=(), cut="", env=None,
+                   running_late=None, gone="", mtime="2026-12-01T10:30:00Z"):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             stub = tmp / "bin" / "kubectl"
@@ -48,7 +54,9 @@ class CalibrateScriptTests(unittest.TestCase):
                 ["sh", str(SCRIPT), *args], cwd=tmp, capture_output=True, text=True, timeout=30,
                 env={**os.environ, "PATH": f"{stub.parent}:{os.environ['PATH']}", "CALLS": str(tmp / "calls"),
                      "STUB_FAIL": fail, "STUB_RUNNING": running, "STUB_STATE": state, "STUB_EXPORT": export, "STUB_CM": cm,
-                     "STUB_FILE": file,
+                     "STUB_FILE": file, "STUB_GONE": gone, "STUB_MTIME": mtime,
+                     "STUB_STARTED": "2026-12-01T10:00:00Z", "STUB_COMPLETED": "2026-12-01T11:00:00Z",
+                     **({"STUB_RUNNING_LATE": running_late} if running_late is not None else {}),
                      "STUB_CUT": cut, **(env or {})})
             self.assertEqual(done.returncode, code, done.stderr)
             calls = (tmp / "calls").read_text().splitlines() if (tmp / "calls").exists() else []
@@ -99,13 +107,13 @@ class CalibrateScriptTests(unittest.TestCase):
             self.assertEqual(deleted, {self.helper(calls)})
 
     def test_a_run_in_progress_stops_start_before_anything_changes(self):
-        calls, done, left = self.run_script("start", code=1, running="pod/laya-calibrate-29012345-abcde")
+        calls, done, left = self.run_script("start", code=1, running="laya-calibrate-29012345")
         self.assertFalse([c for c in calls if "cursor-review-laya-examples" in c or "create job" in c])
         self.assertIn("wait for it", done.stderr)
         self.assertNotIn("calibration-job", left)
 
     def test_any_failed_step_starts_no_fit_and_removes_its_helper(self):
-        for step in ("apply -f", "get pods -l", "cursor-review-laya-examples", "run laya-calibration-files-",
+        for step in ("apply -f", "get jobs -l", "cursor-review-laya-examples", "run laya-calibration-files-",
                      "wait --for=condition=Ready", "exec -i laya-calibration-files-", "create job"):
             calls, _, left = self.run_script("start", code=1, fail=step, files=self.MINE)
             self.assertTrue([c for c in calls if step in c], step)  # reached, and failed
@@ -116,6 +124,20 @@ class CalibrateScriptTests(unittest.TestCase):
             if [c for c in calls if " run laya-calibration-files-" in f" {c}"]:
                 helper = self.helper(calls)
                 self.assertIn(f"delete pod {helper}", calls[-1], step)
+
+    def test_a_run_begun_during_the_copy_stops_start_before_its_job(self):
+        calls, _, _ = self.run_script("start", code=1, running_late="laya-calibrate-29012346")
+        self.assertFalse([c for c in calls if "create job" in c])
+
+    def test_a_job_still_retrying_counts_as_in_progress(self):
+        # The unfinished-job lookup is by job condition, not pod phase: a job between retries has
+        # no live pod but is still running.
+        self.assertIn("get jobs -l app.kubernetes.io/name=laya-calibrate", SCRIPT.read_text())
+        self.assertNotIn("get pods -l", SCRIPT.read_text())
+
+    def test_fetch_says_when_the_recorded_job_is_gone(self):
+        _, done, _ = self.run_script("fetch", code=1, files=self.MINE, gone="1")
+        self.assertIn("run start again", done.stderr)
 
     def test_an_empty_export_replaces_nothing(self):
         calls, _, _ = self.run_script("start", code=1, export="")
@@ -131,7 +153,8 @@ class CalibrateScriptTests(unittest.TestCase):
     def test_a_failed_fetch_leaves_no_file_for_install(self):
         # An earlier fetch's file is removed first, so none survives a fetch that fails.
         old = self.FETCHED
-        for kwargs in ({"state": ""}, {"state": "Failed"}, {"running": "pod/laya-calibrate-x"}, {"file": ""},
+        for kwargs in ({"state": ""}, {"state": "Failed"}, {"running": "laya-calibrate-x"}, {"mtime": "2026-12-01T09:59:59Z"},
+                       {"mtime": "2026-12-01T11:00:01Z"}, {"gone": "1"}, {"file": ""},
                        {"cut": "}"}, {"fail": "wc -c < /data/calibration.json"}):
             calls, _, left = self.run_script("fetch", code=1, files=old, **kwargs)
             self.assertNotIn("calibration.json", left, kwargs)
@@ -184,7 +207,8 @@ class CalibrateScriptTests(unittest.TestCase):
                            env={**os.environ, "PATH": f"{tmp / 'bin'}:{os.environ['PATH']}", "CALLS": str(tmp / "calls"),
                                 "CDPATH": str(elsewhere), "STUB_FAIL": "no-such-call", "STUB_RUNNING": "",
                                 "STUB_STATE": "Complete", "STUB_EXPORT": "x", "STUB_CM": "present",
-                                "STUB_FILE": "x", "STUB_CUT": ""})
+                                "STUB_FILE": "x", "STUB_CUT": "", "STUB_GONE": "", "STUB_MTIME": "",
+                                "STUB_STARTED": "", "STUB_COMPLETED": ""})
             (apply,) = [c for c in (tmp / "calls").read_text().splitlines() if " apply -f " in c]
         self.assertEqual(apply, f"-n pr-agent apply -f {tmp.resolve()}/k8s/laya/calibration-job.yaml")
 
