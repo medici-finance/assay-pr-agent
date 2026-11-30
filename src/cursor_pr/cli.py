@@ -32,7 +32,7 @@ from .credentials import forge_credentials
 from .artifacts import forge_go_report
 from .checks import blob, go_report, python_syntax_checks, scan_files
 from .sync import scan_checkout, target_checkout
-from . import forge_status, inline
+from . import forge_status, history_signals, inline
 from .forge_status import review_outcome
 from .discovery import COMMANDS, DROPPED_COMMANDS, context_comments, help_text, refresh_auto_preferences
 from .engine import (MAX_FINDINGS, ModelFailure, fit_verification, merge_findings, pack, prompt_advisories, rank,
@@ -874,6 +874,8 @@ def evidence(report):
         body.extend(["", *scanners.summary(report["static_checks"]), ""])
     if "qualgen" in report:
         body.extend(["", *history.summary(report["qualgen"]), ""])
+    if "history_signals" in report:
+        body.extend(["", *history_signals.summary(report["history_signals"]), ""])
     if "drift" in report:
         body.extend(["", *drift.summary(report["drift"]), ""])
     if "sibling_contracts" in report:
@@ -1074,6 +1076,8 @@ def publish(address, head, report, *, project=None, state=None, recovery=None):
         body.extend(["", *scanners.summary(report["static_checks"]), ""])
     if "qualgen" in report:
         body.extend(["", *history.summary(report["qualgen"]), ""])
+    if "history_signals" in report:
+        body.extend(["", *history_signals.summary(report["history_signals"]), ""])
     if "drift" in report:
         body.extend(["", *drift.summary(report["drift"]), ""])
     if "sibling_contracts" in report:
@@ -1457,6 +1461,9 @@ def parser():
     evidence.add_argument("--go-report", type=Path, help="Assay go-analysis/v1 JSON for this head")
     p.add_argument("--scanner-ci", type=json.loads, help="Per-tool trusted CI report settings for a forge change")
     p.add_argument("--qualgen-store", type=Path, help="Read the poller’s mined Qualgen history for this project")
+    p.add_argument("--history-signals", action="store_true",
+                   help="Add churn and revert advisories read from bounded local Git history up to the base commit "
+                        "(experimental, off by default)")
     p.add_argument("--model", help="Explicit provider model (otherwise the CLI default)")
     p.add_argument("--max-input-tokens", type=int,
                    help=f"Preflight estimate limit (default {DEFAULT_MAX_INPUT_TOKENS}, or the saved REVIEW_MAX_INPUT_TOKENS setting; "
@@ -1509,7 +1516,7 @@ def help_answer(args):
             or args.sarif or args.estimate or args.path or args.head or args.go_report or args.go_analysis_producer
             or args.qualgen_store or args.max_input_tokens is not None or getattr(args, "forge_status", False)
             or getattr(args, "expected_head", None) is not None or args.pre_existing_advisories
-            or args.proposed_guidance_pass):
+            or args.proposed_guidance_pass or args.history_signals):
         raise ReviewError("--help-comment answers a forge change with fixed text: it takes --change with --post "
                           "and no review option")
     if bool(args.queue) != bool(args.request):
@@ -1602,12 +1609,15 @@ def execute_review(args, verification_resources):
         # Its own prompt, budget and answer: none of a review's tier, cap or advisory options apply.
         if args.tier not in (None, "regular") or args.max_findings is not None:
             raise ReviewError("--security has no tiers and its own findings limit: it takes neither --tier nor --max-findings")
-        if args.sarif or args.pre_existing_advisories or args.proposed_guidance_pass or args.inline_comments:
+        if (args.sarif or args.pre_existing_advisories or args.proposed_guidance_pass or args.inline_comments
+                or args.history_signals):
             raise ReviewError("--security posts one advisory comment: it takes no --sarif, --pre-existing-advisories, "
-                              "--proposed-guidance-pass or --inline-comments")
+                              "--proposed-guidance-pass, --inline-comments or --history-signals")
         project = getattr(args, "forge_project", None)
         if args.change and not getattr(project, "security_review", False):
             raise ReviewError("Security review is not enabled for this project: set security_review in its entry")
+    if args.visual and args.history_signals:
+        raise ReviewError("--visual does not take --history-signals")
     if args.tier is None:
         project = getattr(args, "forge_project", None)
         args.tier = (project.default_tier if args.change and project and not args.visual and not args.security
@@ -1758,6 +1768,10 @@ def execute_review(args, verification_resources):
 
     qualgen = history.screen(root, args.qualgen_store, selected, change.head) if args.qualgen_store else None
     advisories = qualgen["advisories"] if qualgen else ()
+    # History signals are read from the base, so the change's own commits are not counted as its history.
+    signals = history_signals.screen(base_checkout, change.base, selected) if args.history_signals else None
+    if signals:
+        advisories = [*advisories, *signals["advisories"]]
 
     if args.visual:
         return visual_review(args, change, files, all_files, checks, static, qualgen, drifted)
@@ -1939,6 +1953,8 @@ def execute_review(args, verification_resources):
         report["cursor_team_id"] = os.environ["REVIEW_CURSOR_TEAM_ID"]
     if qualgen:
         report["qualgen"] = qualgen
+    if signals:
+        report["history_signals"] = signals
     if has_text and not passes:
         return dict(report, state="over-budget", estimated_input_tokens=full, prompt_limit=deep_limit, delivered=None), 2
     if args.estimate:

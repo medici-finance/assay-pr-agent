@@ -274,7 +274,8 @@ class SecurityReviewTests(Repository, unittest.TestCase):
                                  (["--max-findings", "3"], "neither --tier nor --max-findings"),
                                  (["--sarif", "out.sarif"], "takes no --sarif"),
                                  (["--inline-comments"], "takes no --sarif"),
-                                 (["--pre-existing-advisories"], "takes no --sarif")):
+                                 (["--pre-existing-advisories"], "takes no --sarif"),
+                                 (["--history-signals"], "takes no --sarif")):
             with self.subTest(options=options):
                 args = cli.parser().parse_args(["--base", "HEAD", "--security", "--max-input-tokens", "100", *options])
                 with self.assertRaisesRegex(source.ReviewError, refusal):
@@ -596,13 +597,13 @@ class SecurityRequestTests(unittest.TestCase):
     def test_the_child_gets_the_security_flag_budget_and_project_setting_and_nothing_of_a_tier(self):
         done = json.dumps({"state": "reviewed", "publication": "posted-or-already-present"}).encode()
         settings = {"REVIEW_MAX_INPUT_TOKENS": "4000", "REVIEW_SECURITY_MAX_INPUT_TOKENS": "9000",
-                    "REVIEW_MAX_FINDINGS": "2", "REVIEW_PRE_EXISTING_ADVISORIES": "1"}
+                    "REVIEW_MAX_FINDINGS": "2", "REVIEW_PRE_EXISTING_ADVISORIES": "1", "REVIEW_HISTORY_SIGNALS": "1"}
         with patch.dict(os.environ, settings), patch("cursor_pr.poll.supervised", return_value=done) as run, \
                 patch("cursor_pr.poll.history.interval", return_value=0):
             self.assertEqual(run_review(self.on, 3, self.state, "security"), "reviewed")
         argv = run.call_args.args[0]
         self.assertIn("--security", argv)
-        for absent in ("--tier", "--max-findings", "--pre-existing-advisories", "--visual"):
+        for absent in ("--tier", "--max-findings", "--pre-existing-advisories", "--visual", "--history-signals"):
             self.assertNotIn(absent, argv)
         self.assertEqual(argv[argv.index("--max-input-tokens") + 1], "9000")
         forwarded = json.loads(run.call_args.kwargs["env"]["REVIEW_FORGE_PROJECT"])
