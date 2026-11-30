@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import yaml
 
-from cursor_pr import cli, context, discovery, engine, guidance_target, source
+from cursor_pr import cli, context, discovery, engine, forge_status, guidance_target, sarif, source
 from cursor_pr.config import project_from
 from cursor_pr.poll import Jobs, cycle, run_review
 
@@ -155,6 +155,37 @@ class TierTests(unittest.TestCase):
             for name in ("review", "verification"):
                 self.assertEqual(rules["passes"][name]["applied"], [".assay-review.md", "src/.assay-review.md"])
             self.assertLessEqual(report["estimated_input_tokens"], report["max_input_tokens"])
+
+    def test_default_branch_comparison_gives_the_overlap_only_for_a_change_into_the_default_branch(self):
+        local = source.local_change(self.root, "main", self.head)
+        base = self.git("rev-parse", "main")
+        # The managed checkout's synced HEAD, which the head already contains.
+        drifted = {"state": "complete", "behind": 0, "both": [], "references": [], "base": base, "fork": base,
+                   "comparison": "default branch"}
+        project = project_from(dict(provider="github", url="https://github.com/acme/app",
+                                    checkout=str(self.root), requester_ids=[7]))
+        states = {}
+        for default in ("main", "release", None):
+            change = dict(url=project.change_url(3), state="open", headSha=local.head, baseSha=base,
+                          baseRef="main", changedFiles=len(local.files), diffBaseSha=local.patch_base)
+            patchset = dict(headSha=local.head, complete=True, changedFiles=len(local.files),
+                            files=[dict(filename=file.path, patch=file.patch, status=file.status,
+                                        patchAbsent=file.absent) for file in local.files])
+            args = cli.parser().parse_args(["--repo", str(self.root), "--change", "acme/app#3", "--tier", "mid",
+                                            "--max-input-tokens", "6000",
+                                            "--cache-dir", str(self.root.parent / f"overlap-{default}")])
+            args.forge_project = project
+            args.expected_change_url = change["url"]
+            with patch.object(source, "run_forge", side_effect=[change, patchset, change]), \
+                 patch.object(cli.drift, "forge", return_value=dict(drifted)), \
+                 patch.object(guidance_target, "forge_default_branch", return_value=default) as asked:
+                report, code = cli.execute(args)
+            asked.assert_called_with(project)
+            self.assertEqual((code, report["state"]), (0, "reviewed"))
+            states[default] = {row["name"]: row["state"] for row in report["context"]}["overlap with the base"]
+        # Into the default branch, whose tip the head contains: nothing to overlap. Elsewhere, or when
+        # the forge cannot say, the default branch is no evidence about the target's changes.
+        self.assertEqual(states, {"main": "empty", "release": "unavailable", None: "unavailable"})
 
     def test_guidance_of_a_pass_that_failed_is_reported_as_not_sent(self):
         self.git("switch", "-q", "main")
@@ -812,11 +843,17 @@ class TierTests(unittest.TestCase):
         self.assertIn(json.dumps([[{"line": 1, "quote": quote}]]), self.prompts()[-1][1])
         self.assertEqual(report["findings"][0]["verification_summary"], summary)
 
-    def test_a_completed_verifier_can_leave_the_review_degraded(self):
+    def test_unverified_findings_leave_a_fully_covered_review_reviewed(self):
         self.answers(verification=verified_answer(
             finding(42, "Real"), dict(finding(41, "Spurious"), verification_status="unverified")))
         code, report = self.check("--tier", "mid")
-        self.assertEqual((code, report["state"], report["delivered"]), (2, "degraded", "mid"))
+        # Degraded is for lost coverage: the whole change reached a mid review, so it is reviewed.
+        self.assertEqual((code, report["state"], report["delivered"], report["degraded"]), (0, "reviewed", "mid", []))
+        self.assertTrue(sarif.log(report)["runs"][0]["invocations"][0]["executionSuccessful"])
+        title, detail, head = forge_status.facts(report)
+        self.assertEqual(forge_status.github(report, "https://example.org", title, detail, head)["conclusion"], "success")
+        self.assertTrue(detail.startswith("The review completed. "), detail)
+        self.assertIn("Unverified Spurious", cli.finding_line(report["findings"][1]))
         self.assertEqual(report["verification"], {"state": "filtered", "before": 2, "after": 2})
         self.assertEqual([row["verification_status"] for row in report["findings"]], ["confirmed", "unverified"])
         self.assertIsNone(report["findings"][0]["verification_summary"])
@@ -829,6 +866,27 @@ class TierTests(unittest.TestCase):
         with patch.object(cli, "post_comment") as post:
             cli.publish("org/repo#1", self.head, report)
         self.assertNotIn("Verification details", post.call_args.args[3])
+
+    def test_lost_coverage_still_degrades_a_review_with_unverified_findings(self):
+        unverified = dict(finding(42, "Real"), verification_status="unverified")
+        # The verifier failed: no finding could be checked, so verification as a whole is missing.
+        self.answers(review=answer(finding(42, "Real")), verification="fail")
+        code, report = self.check("--tier", "mid")
+        self.assertEqual((code, report["state"], report["verification"]),
+                         (2, "degraded", {"state": "unavailable", "before": 1}))
+        self.assertEqual([row["verification_status"] for row in report["findings"]], ["unverified"])
+        self.assertFalse(sarif.log(report)["runs"][0]["invocations"][0]["executionSuccessful"])
+        title, detail, head = forge_status.facts(report)
+        self.assertEqual(forge_status.github(report, "https://example.org", title, detail, head)["conclusion"], "failure")
+        self.assertTrue(detail.startswith(forge_status.SENTENCES["degraded"]), detail)
+        # A completed verifier, but a reviewable file the model never saw.
+        self.write("src/data.py", "".join(f"VALUE_{n} = {n}  # generated row\n" for n in range(250)))
+        self.commit("add data rows")
+        self.answers(review=answer(finding(42, "Real")), verification=answer(unverified))
+        code, report = self.check("--tier", "mid", "--max-input-tokens", "2500")
+        self.assertEqual(report["verification"]["state"], "filtered")
+        self.assertEqual((code, report["state"], report["degraded"]), (2, "degraded", ["src/data.py"]))
+        self.assertEqual([row["verification_status"] for row in report["findings"]], ["unverified"])
 
     def test_max_estimates_each_prompt_with_the_selected_model(self):
         model = "gpt-4-turbo"
