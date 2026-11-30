@@ -93,6 +93,10 @@ def open_changes(project):
     return numbers, complete
 
 
+# The least time worth starting an eligibility read with.
+AUTOMATIC_READ_MIN_SECONDS = 1
+
+
 def automatic_head(project, number, *, timeout=5):
     """Return an eligible current head. No forge read is made in manual mode."""
     if project.auto_review.mode == "manual":
@@ -111,8 +115,8 @@ def discover_automatic(project, numbers, jobs, *, deadline=None):
     deadline = time.monotonic() + 10 if deadline is None else deadline
     for number in order[:16]:
         remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
+        if remaining < AUTOMATIC_READ_MIN_SECONDS:
+            break  # Too little time for a read: the change keeps its turn for the next cycle.
         jobs.automatic_cursor[project.key] = number
         mode = jobs.auto_mode(project, number)
         if mode == "manual":
@@ -555,7 +559,7 @@ def writer_reads(jobs, intake, acknowledge, queued=(), dispatch=None):
 
 
 def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, review_numbers=(), seen=None,
-                 automatic_numbers=None, deferred_preferences=None, writer_intake=None):
+                 writer_intake=None, automatic_numbers=None, deferred_preferences=None):
     """Read new requests; return how many open changes were read and how many were left for a later cycle.
 
     idle is (poll interval, cap). A change whose complete read found nothing new waits twice as long

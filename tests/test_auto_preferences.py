@@ -286,18 +286,20 @@ class AutomaticPreferenceTests(unittest.TestCase):
         self.assertIn("request 1", posts[0])
         self.assertEqual(9, self.jobs.requester((project.key, 3, 1)))
 
-    def test_target_moved_during_prepublication_command_refresh(self):
+    def test_retarget_during_prepublication_command_refresh(self):
+        # A later commit on the same target branch is no reason to refuse (the review stays bound to the
+        # target commit it compared), but a retarget during the command read is.
         project, base, head, args = self.child_args()
-        target, reads = base, []
+        branch, reads = "main", []
 
         def snapshot(*_, **__):
             reads.append(None)
-            return self.change(project, head), target
+            return self.change(project, head, baseRef=branch), base
 
         def comments(*_, **__):
-            nonlocal target
+            nonlocal branch
             if len(reads) == 4:  # The command read between the publication identity checks.
-                target = NEXT
+                branch = "release"
             return {3: []}, True
 
         with patch("cursor_pr.cli.automatic_snapshot", side_effect=snapshot), \

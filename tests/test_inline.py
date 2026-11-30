@@ -384,6 +384,21 @@ class InlineTests(unittest.TestCase):
         self.assertEqual([len(c["review"]["Comments"]) for c in self.calls], [2, 1])
         self.assertEqual(self.inline_keys(report), {"inline_publication": "failed", "inline_posted": 0, "inline_refused": 2})
 
+    def test_an_automatic_refusal_counts_as_in_a_manual_run(self):
+        # Automatic publication sends one comment per call. A refused comment is left out and counted, as in
+        # a manual run, and does not turn the rest being already present into a failure.
+        secret = dict(FINDINGS[0], line=5, message="Ask Codename.")
+        self.results = {"src/app.py": "already-present"}
+        for automatic in (False, True):
+            with self.subTest(automatic=automatic), \
+                 patch.object(cli, "confirm_automatic_snapshot", return_value=None), \
+                 patch.object(cli, "check_automatic_commands"), \
+                 patch.object(cli, "reserve_automatic_attempt"), self.assertLogs(LOG, level="WARNING"):
+                report, *_ = self.exercise("github", "--post", "--inline-comments", findings=[FINDINGS[0], secret],
+                                           automatic=automatic, cache=self.root / str(automatic))
+                self.assertEqual(self.inline_keys(report), {"inline_publication": "already-present",
+                                                            "inline_posted": 0, "inline_refused": 1})
+
     def test_receipts_are_kept_and_handed_back_on_the_next_run(self):
         self.results = {"src/util.py": "unplaceable"}
         with self.assertLogs(LOG, level="WARNING"):

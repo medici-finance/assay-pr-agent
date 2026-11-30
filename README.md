@@ -167,6 +167,35 @@ landed or confirmed-absent receipt for the same SHA resolves the earlier unknown
 unknown notice was never confirmed as posted, the absence receipt does not claim to resolve it.
 Reconciliation cannot restart the adoption or spend its model budget.
 
+### Evidence that can start a shepherd repair
+
+The private review records whether a finding came from a model or a scanner, whether its quote
+matched the exact head, and whether a separate verification pass confirmed it. A matching quote
+alone leaves the finding advisory. The private regular review keeps its existing token budget
+and does not start an additional verification pass.
+
+For an automatic edit, the worker requires separate verification with a matching quote, or a
+local parser showing that a modified regular Python source file has a syntax error its immutable
+preimage did not have. The parser reads bytes from Git and executes no source code. The nearest
+`.python-version` in the source file's parent directories must be an unchanged regular Git blob
+that pins the reviewer's Python major and minor version. A missing, changed or mismatched pin,
+or a shebang in either revision, leaves the syntax finding advisory. At least one corroborated
+finding must name a file in the actual bounded repair capture after path, mode and content checks.
+The proposal can edit another captured allowlisted file when the change requires a companion edit.
+
+A configured Go analysis producer and a matching head and repository establish which CI report
+was read. They do not prove the pull request was isolated from its producer or artifacts, so
+CI diagnostics and summaries remain advisory for repair admission. Standalone forge comments,
+local report files and older records without provenance also remain advisory. Unresolved advice
+goes to a maintainer before the worker spends a repair attempt or marks the change ready.
+The current model finding format carries no machine-check identifier. A finding with similar text
+or a nearby location cannot dismiss an advisory as a duplicate of a parser diagnostic.
+An allowlisted human's verified `/shepherd` command starts the adoption and is recorded separately
+in its ledger and the private worker journal. It grants permission to process the change within
+the adoption limits. The independent review still supplies corroboration for the defect that
+triggers an edit. The handoff service also checks the independent review before charging a repair
+attempt or admitting its push. Other suggestions go to the maintainer for a decision.
+
 See the [handoff deployment and migration guide](k8s/shepherd/README.md) for the Kubernetes overlay, optional Compose services and offline cutover.
 
 ### Run the shepherd worker
@@ -211,11 +240,11 @@ The default `manual` mode accepts review comments only unless an authorized requ
 }
 ```
 
-`once-when-ready` starts one automatic review when the poller first sees an eligible non-draft change, including changes already open when you enable the mode. `on-push` reviews the first eligible head and each new eligible head the poller observes. The two modes use the same history. A previously attempted head is skipped even if the branch later returns to it. The review rebuilds the patch from the exact source and allowed target commits and groups hunks by their exact file path. Both revisions and their full history must be available to the reviewer. A missing commit, ambiguous merge base, or changed eligibility defers the attempt before inference. Managed reviews can fetch the exact source and target revisions and verify their full history in temporary checkouts. Automatic patch construction limits each Git read and source blob to 1 MiB and total Git output to 8 MiB. Use an explicit request if an automatic patch exceeds those limits. Automatic patch construction treats both commit blobs as text regardless of local Git attributes. A binary or undecodable patch counts as incomplete coverage. Checks and comparisons use the verified source and target histories. The reviewer rechecks the source, target and eligibility before each model call, the summary, each status write and each individual inline comment. The reviewer records the attempt immediately before its first model call or summary, whichever comes first. If the change loses eligibility during scanning, a later eligible poll can retry the same head. Once either operation may have started, the attempt remains recorded across refusals and restarts. A refusal after the summary preserves the posted result. Explicit comment requests are independent of this history.
+`once-when-ready` starts one automatic review when the poller first sees an eligible non-draft change, including changes already open when you enable the mode. `on-push` reviews the first eligible head and each new eligible head the poller observes. The two modes use the same history. A previously attempted head is skipped even if the branch later returns to it. The review rebuilds the patch from the exact source and allowed target commits and groups hunks by their exact file path. Both revisions and their full history must be available to the reviewer. A missing commit, ambiguous merge base, or changed eligibility defers the attempt before inference. Managed reviews can fetch the exact source and target revisions and verify their full history in temporary checkouts. Automatic patch construction limits each Git read and source blob to 1 MiB and total Git output to 8 MiB. Use an explicit request if an automatic patch exceeds those limits. Automatic patch construction treats both commit blobs as text regardless of local Git attributes. A binary or undecodable patch counts as incomplete coverage. Checks and comparisons use the verified source and target histories. The reviewer rechecks the source head, target branch and eligibility before each model call, the summary, each status write and each individual inline comment. A later commit on the same target branch does not stop the review, which stays bound to the target commit it compared against. The reviewer records the attempt immediately before its first model call or summary, whichever comes first. If the change loses eligibility during scanning, a later eligible poll can retry the same head. Once either operation may have started, the attempt remains recorded across refusals and restarts. A refusal after the summary preserves the posted result. Explicit comment requests are independent of this history.
 
-Use exact target branch names and numeric author IDs. Only open, non-draft changes with a source branch in the target repository qualify. The allowlist checks the change author because polling observes the current head without reliably identifying the push actor. Each poll handles manual and shepherd requests before scanning a rotating set of open changes for up to ten seconds across projects. It dispatches at most one automatic review per cycle. Automatic requests use the configured project review depth when available. Set the project to `manual` and remove its automatic review allowlists to disable all new automatic attempts. Restart after editing environment settings or a standalone roster.
+Use exact target branch names and numeric author IDs. Only open, non-draft changes with a source branch in the target repository qualify. The allowlist checks the change author because polling observes the current head without reliably identifying the push actor. Each poll handles manual and shepherd requests before scanning a rotating set of open changes for up to ten seconds across projects. It dispatches at most one automatic review per cycle. Automatic requests use the project's default review depth (`default_tier`). Set the project to `manual` to disable new automatic attempts when the poller loads the changed roster. Restart after editing environment settings or a standalone roster.
 
-Authorized requesters can post `/review subscribe`, `/review unsubscribe`, or `/review status` as a standalone comment. A subscription opts a `manual` project with explicit contributor and target branch allowlists into `on-push` for that change. The project's eligibility rules and an existing `once-when-ready` limit still apply. Unsubscribe stops automatic reviews under any project mode. These commands cost zero model tokens and report the change’s current setting. Preferences survive a restart. After the poller confirms closure, a reopened change uses the project default until someone sets a new preference. Automatic head history survives closure. Manual review requests still work after an unsubscribe.
+Authorized requesters can post `/review subscribe`, `/review unsubscribe`, or `/review status` as a standalone comment. A subscription opts a `manual` project with explicit contributor and target branch allowlists into `on-push` for that change. The project's eligibility rules and an existing `once-when-ready` limit still apply. Unsubscribe stops automatic reviews under any project mode. These commands cost zero model tokens and report the change’s current setting. Preferences survive a restart. After the poller confirms closure, a reopened change uses the project default until someone sets a new preference. Automatic head history survives closure. Manual review requests still work after an unsubscribe. To stop every new automatic attempt, subscriptions included, also remove the project's automatic review allowlists. Under the `forge-write` requester policy these setting commands are still accepted only from the project's listed numeric requester IDs.
 
 An automatic review refreshes its commands before recording the attempt, before each review pass, and before publishing. A stop found during a pass prevents further passes and publication. A provider request already in progress may finish and use tokens.
 

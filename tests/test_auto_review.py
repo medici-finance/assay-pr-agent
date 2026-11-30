@@ -5,6 +5,7 @@ from dataclasses import replace
 from pathlib import Path
 import os
 import subprocess
+import time
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -350,7 +351,7 @@ class AutomaticReviewTests(unittest.TestCase):
                                forge_state=self.state, own_row=True, queue=self.jobs.path, request=job)
         cli.claim_head(args, HEAD)
         first, second = {"estimated_input_tokens": 100}, {"estimated_input_tokens": 200}
-        with patch.object(cli, "automatic_snapshot", side_effect=[(context, NEXT), (context, HEAD)]) as refresh, \
+        with patch.object(cli, "automatic_snapshot", side_effect=[(context, NEXT), (context | {"baseRef": "outside-policy"}, NEXT)]) as refresh, \
              patch.object(cli, "refresh_auto_preferences", return_value=True), \
              patch.object(cli.monthly_budget, "reserve_project") as reserve, \
              patch.object(engine, "invoke", return_value={"findings": [], "cursor_usage": None}) as provider:
@@ -387,6 +388,23 @@ class AutomaticReviewTests(unittest.TestCase):
         self.assertFalse(self.jobs.automatic_spent(project.key, 3))
         monthly.assert_not_called()
         provider.assert_not_called()
+
+    def test_discovery_leaves_a_read_it_has_no_time_for_to_the_next_cycle(self):
+        # A read started with a few milliseconds left only times out; the change keeps its turn.
+        with patch("cursor_pr.discovery.automatic_head", return_value=HEAD) as eligible:
+            discover_automatic(self.project, [1, 2], self.jobs, deadline=time.monotonic() + 0.5)
+            eligible.assert_not_called()
+            discover_automatic(self.project, [1, 2], self.jobs)
+            self.assertEqual([call.args[1] for call in eligible.call_args_list], [1, 2])
+
+    def test_a_new_head_keeps_its_change_place_in_the_automatic_queue(self):
+        # A change pushed again while it waits is reviewed at its new head in its old turn.
+        self.jobs.enqueue_automatic(self.project.key, 3, HEAD, once=False)
+        self.jobs.enqueue_automatic(self.project.key, 4, HEAD, once=False)
+        self.jobs.enqueue_automatic(self.project.key, 3, NEXT, once=False)
+        job = self.jobs.next(automatic=True)
+        self.assertEqual(job, (self.project.key, 3, 0))
+        self.assertEqual(self.jobs.automatic_pin(job), NEXT)
 
     def test_discovery_rotates_and_manual_jobs_have_priority(self):
         with patch("cursor_pr.discovery.automatic_head", return_value=HEAD) as eligible:
@@ -465,6 +483,30 @@ class AutomaticReviewTests(unittest.TestCase):
                 with target_checkout(self.state, self.state, project, "release/stable", NEXT):
                     self.fail("accepted a moved branch")
             self.assertEqual(fetch.call_count, 2)
+
+    def test_managed_target_fetch_accepts_a_recorded_base_behind_the_branch_tip(self):
+        # GitHub's recorded base SHA can trail the target branch after later merges to it.
+        base, _, head = self.history()
+        upstream = self.state / "upstream"
+        subprocess.run(["git", "clone", "-q", "--no-local", str(self.state), str(upstream)], check=True)
+        subprocess.run(["git", "-C", str(upstream), "checkout", "-q", "-b", "release/stable", base], check=True)
+        commit = ["git", "-C", str(upstream), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                  "commit", "--allow-empty", "-qm"]
+        subprocess.run(commit + ["recorded base"], check=True)
+        target = subprocess.check_output(["git", "-C", str(upstream), "rev-parse", "HEAD"], text=True).strip()
+        subprocess.run(commit + ["merged later"], check=True)
+        project = replace(self.project, managed=True)
+
+        def sync(provider, url, directory, ref, depth, password, cwd):
+            subprocess.run(["git", "clone", "-q", "--no-local", "--branch", "release/stable",
+                            str(upstream), str(directory / "current")], check=True)
+
+        with patch("cursor_pr.sync.reviewer_token_file", return_value="fixture-file"), \
+             patch("cursor_pr.sync.sync_ref", side_effect=sync):
+            with target_checkout(self.state, self.state, project, "release/stable", target) as repo:
+                diff = automatic_git_change(repo, self.state, self.detail(headSha=head, baseRef="release/stable"),
+                                            target)
+                self.assertEqual((diff.head, diff.base, diff.patch_base), (head, target, base))
 
     def test_managed_source_and_target_shallow_tips_fall_back_to_verified_full_history(self):
         base, _, head = self.history()
@@ -547,6 +589,16 @@ class AutomaticReviewTests(unittest.TestCase):
         self.discover(last)
         self.assertIsNotNone(self.jobs.next())
 
+    def test_target_branch_advancing_during_the_review_keeps_the_eligible_publication(self):
+        # A merge into the same target branch changes its tip, not the change's eligibility.
+        base, first, last = self.history()
+        self.discover(last)
+        detail = self.detail(headSha=last, baseSha=base, changedFiles=0)
+        output, failure = self.cli_dispatch(detail, detail, self.project, publication=detail | {"baseSha": first})
+        self.assertEqual(json.loads(output)["publication"], "posted-or-already-present", failure)
+        self.assertEqual(self.publication_calls, (1, 1, 1))
+        self.assertTrue(self.jobs.automatic_spent(self.project.key, 3))
+
     def test_draft_during_scans_leaves_once_when_ready_available_for_the_same_head(self):
         project = replace(self.project, auto_review=replace(self.project.auto_review, mode="once-when-ready"))
         base, _, _ = self.history()
@@ -626,7 +678,7 @@ class AutomaticReviewTests(unittest.TestCase):
 
     def test_project_default_selects_tier_and_automatic_request_posts_expected_head(self):
         self.discover()
-        project = replace(self.project, default_tier="mid")
+        project = SimpleNamespace(**{**self.project.__dict__, "default_tier": "mid"}, key=self.project.key)
         calls = self.dispatch(project=project)
         self.assertEqual(calls[0].args[3], "mid")
         result = json.dumps(dict(state="reviewed", publication="posted-or-already-present"))

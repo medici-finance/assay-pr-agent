@@ -71,6 +71,14 @@ def scan_checkout(root, project, number, head, *, full_history=False):
         yield root
 
 
+def on_branch_history(repo, commit):
+    try:
+        git(repo, "--no-replace-objects", "merge-base", "--is-ancestor", commit, "HEAD")
+    except (OSError, ReviewError, subprocess.SubprocessError):
+        return False
+    return True
+
+
 @contextmanager
 def target_checkout(root, checkout, project, target_ref, target_sha):
     """Use local target history or fetch the authorized ref without writing the shared checkout."""
@@ -98,7 +106,8 @@ def target_checkout(root, checkout, project, target_ref, target_sha):
             checked = git(candidate, "--no-replace-objects", "rev-parse", "--verify", "HEAD^{commit}").decode().strip()
         except (OSError, subprocess.SubprocessError, ReviewError) as err:
             raise ReviewError("Automatic review target could not be fetched") from err
-        if checked != target_sha:
+        # GitHub's recorded base can trail the branch tip: the target must be on the fetched branch's history.
+        if checked != target_sha and not on_branch_history(candidate, target_sha):
             raise ReviewError("Automatic review target moved during fetch")
         if not complete_history(candidate, time.monotonic() + 5):
             raise ReviewError("Automatic review fetched target has incomplete history")

@@ -29,7 +29,7 @@ from .config import (DEFAULT_MAX_FINDINGS, DEFAULT_MAX_INPUT_TOKENS, DEFAULT_VIS
                      MAX_FINDINGS_LIMIT, load_config, project_from)
 from .credentials import forge_credentials
 from .artifacts import forge_go_report
-from .checks import blob, go_report, scan_files
+from .checks import blob, go_report, python_syntax_checks, scan_files
 from .sync import scan_checkout, target_checkout
 from . import forge_status, inline
 from .discovery import COMMANDS, DROPPED_COMMANDS, context_comments, help_text, refresh_auto_preferences
@@ -1344,6 +1344,7 @@ def parser():
     mode.add_argument("--base", help="Local base revision to compare against")
     mode.add_argument("--ci", action="store_true", help="Use provider CI event SHAs in the checkout")
     p.add_argument("--expected-head", help="Require this exact forge change head before running checks or inference")
+    p.add_argument("--shepherd-evidence", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--expected-change-url", help="Require this exact open forge change before reviewing")
     p.add_argument("--queue", type=Path, help="The poller's request queue, with --request")
     p.add_argument("--request", nargs=3, metavar=("PROJECT", "NUMBER", "COMMENT"),
@@ -1455,11 +1456,11 @@ def check_automatic_commands(args):
 
 
 def confirm_automatic_snapshot(args, snapshot):
-    first, target = snapshot
-    current, current_target = automatic_snapshot(args.change, args.expected_change_url, automatic_project(args),
-                                                  args.expected_head)
-    if current_target != target or any(first.get(key) != current.get(key) for key in
-            ("baseRef", "authorId", "sourceRepoId", "targetRepoId")):
+    first, _ = snapshot
+    # The review stays bound to the target commit it compared against. A later commit on the same
+    # target branch changes no eligibility; a retarget, new author or other repository does.
+    current, _ = automatic_snapshot(args.change, args.expected_change_url, automatic_project(args), args.expected_head)
+    if any(first.get(key) != current.get(key) for key in ("baseRef", "authorId", "sourceRepoId", "targetRepoId")):
         raise ReviewError("Automatic review eligibility changed")
 
 
@@ -1472,6 +1473,12 @@ def confirm_automatic_publication(args, snapshot):
 
 
 def execute_review(args, verification_resources):
+    shepherd_evidence = getattr(args, "shepherd_evidence", False)
+    if shepherd_evidence and (os.getenv("CURSOR_REVIEW_POLLER_CHILD") != "1"
+                              or not args.change or not getattr(args, "expected_head", None)
+                              or args.request or args.post or args.sarif or args.visual
+                              or args.help_comment or args.forge_status or args.inline_comments):
+        raise ReviewError("--shepherd-evidence requires an unpublished, head-pinned private poller review")
     if args.help_comment:
         return help_answer(args)
     if args.max_input_tokens < 1 or (args.head and not args.base) or (args.post and (not args.change or args.estimate)):
@@ -1511,14 +1518,16 @@ def execute_review(args, verification_resources):
             base_checkout = verification_resources.enter_context(
                 target_checkout(root, automatic_checkout, project, first["baseRef"], target))
             change = automatic_git_change(base_checkout, automatic_checkout, first, target)
+            # The review takes its place in the change's history when it learns the head.
+            args.outcome_seen = time.time()
             args.automatic_review_snapshot = first, target
             confirm_automatic_snapshot(args, args.automatic_review_snapshot)
         else:
             change = forge_change(args.change, args.expected_change_url, project=project, with_description=True)
-        # The review takes its place in the change's history when it learns the head.
-        args.outcome_seen = time.time()
-        if expected_head is not None and change.head != expected_head:
-            raise ReviewError("Forge change moved from the requested head")
+            # The review takes its place in the change's history when it learns the head.
+            args.outcome_seen = time.time()
+            if expected_head is not None and change.head != expected_head:
+                raise ReviewError("Forge change moved from the requested head")
     else:
         base, head = ci_refs() if args.ci else (args.base, args.head or "HEAD")
         change = local_change(root, base, head)
@@ -1573,6 +1582,8 @@ def execute_review(args, verification_resources):
             advisory = dict(cap=cap, items=[], omitted=Counter())
             proof["advisories"] = advisory
         checks = scan_files(checkout, change.head, files, base_root=base_checkout, base=patch_base, **proof)
+        if shepherd_evidence:
+            checks.extend(python_syntax_checks(checkout, change.head, files, base_root=base_checkout, base=patch_base))
         settings = (None if args.visual or args.path else
                     setting_references.scan(checkout, change.head, files, base_root=base_checkout, base=patch_base))
         deadline = time.monotonic() + 180
@@ -1606,6 +1617,8 @@ def execute_review(args, verification_resources):
     elif args.go_analysis_producer:
         go = forge_go_report(change.identity, args.go_analysis_producer, change.head, root)
     if go is not None:
+        if shepherd_evidence and args.go_analysis_producer:
+            go["evidence_producer"] = args.go_analysis_producer
         go["findings"] = [row for row in go["findings"] if row["path"] in selected]
         checks.append(go)
 
@@ -2100,13 +2113,14 @@ def finish_request(args, report, code, *, replacement=False, diagnostic_only=Fal
     if args.request:
         # Only a review asked for by comment can point at another comment command: a poller reads it.
         report["comment_request"] = True
-    automatic = getattr(args, "automatic_review_snapshot", None)
-    before_post = partial(confirm_automatic_publication, args, automatic) if automatic is not None else None
     # Older workers recorded authoritative metrics under the Cursor names. A cached visual
     # answer from a new worker can also have leaked its model_usage into that older report.
     if "model_invocations" not in report:
         report.update(model_invocations=report.get("cursor_invocations"), model_usage=report.get("cursor_usage"))
     preparation_error = None
+    automatic = getattr(args, "automatic_review_snapshot", None)
+    before_post = partial(confirm_automatic_publication, args, automatic) if automatic is not None else None
+    # An automatic review saves no prepared publication: a restart ends it instead of replaying it.
     if args.request and args.post and automatic is None:
         # Older workers read raw provider metrics from these names when resuming a queued post.
         try:
@@ -2170,11 +2184,11 @@ def finish_request(args, report, code, *, replacement=False, diagnostic_only=Fal
     # The check says how a review for defects ended, and a visual review is none: posted under the
     # same name it would replace that review's findings, or pass for one that never ran.
     # The answer to /help is no review at all.
-    # Only an automatic review rechecks its authorization before each forge write.
-    guard = {} if before_post is None else {"before_post": before_post}
-    report["forge_status"] = ("skipped" if "map" in report or "help" in report
-                              else forge_status.outcome(args, report, **guard))
-    report.update(inline.outcome(args, report, **guard))
+    publish_status = "map" not in report and "help" not in report and not getattr(args, "shepherd_evidence", False)
+    # Only an automatic review rechecks its eligibility before each derived write.
+    automatic_writes = {"before_post": before_post} if before_post is not None else {}
+    report["forge_status"] = forge_status.outcome(args, report, **automatic_writes) if publish_status else "skipped"
+    report.update(inline.outcome(args, report, **automatic_writes))
     return report, code
 
 

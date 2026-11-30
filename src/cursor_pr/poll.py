@@ -19,6 +19,7 @@ import threading
 import time
 
 from .config import FINDINGS_SETTINGS, load_config
+from .shepherd_evidence import diagnostic_finding, model_finding
 from .shepherd_queue import ShepherdQueue
 from .shepherd_settings import SettingsUnavailable, locked_settings
 from .credentials import SETUP_INPUTS, forge_credentials
@@ -218,9 +219,16 @@ class Jobs:
                 if number in open_numbers and preference == "subscribed" and actor in project.requesters}
 
     def enqueue_automatic(self, project, number, head, *, once):
-        # Zero identifies the automatic slot. Actual comments are positive and native check IDs use
-        # negative keys. Preserve waiting rows, but give an eligible retry a new place at the tail.
+        # Zero identifies the automatic slot; comment requests are positive forge comment IDs.
+        # Preserve waiting rows, but give an eligible retry a new place at the tail. A waiting row
+        # takes a new head in place, so a change pushed again keeps its turn.
         with closing(sqlite3.connect(self.path)) as db, db:
+            moved = db.execute("""UPDATE requests SET head=?3, attempts=0, prepared=NULL, fallback_head=NULL,
+                fallback_status=NULL WHERE project=?1 AND number=?2 AND comment=0 AND status='queued' AND head!=?3
+                AND NOT EXISTS(SELECT 1 FROM automatic_review_attempts WHERE project=?1 AND number=?2
+                    AND (?4 OR head=?3))""", (project, number, head, once))
+            if moved.rowcount:
+                return
             db.execute("""INSERT OR REPLACE INTO requests(project, number, comment, status, head)
                 SELECT ?1, ?2, 0, 'queued', ?3 WHERE NOT EXISTS(
                     SELECT 1 FROM automatic_review_attempts WHERE project=?1 AND number=?2 AND (?4 OR head=?3))
@@ -253,10 +261,10 @@ class Jobs:
             return db.execute("SELECT requester FROM requests WHERE project=? AND number=? AND comment=?", job).fetchone()[0]
 
     def queued(self):
-        # The automatic slot, comment zero, is dispatched by run_automatic after every other request.
+        """Queued comment requests. The automatic slot, comment zero, is dispatched by run_automatic."""
         with closing(sqlite3.connect(self.path)) as db:
             return db.execute("""SELECT project, number, comment, requester FROM requests
-                WHERE status='queued' AND comment!=0 ORDER BY rowid""").fetchall()
+                WHERE status='queued' AND comment<>0 ORDER BY rowid""").fetchall()
 
     def next(self, job=None, *, automatic=None):
         with closing(sqlite3.connect(self.path)) as db, db:
@@ -477,10 +485,12 @@ def run_review(project, number, state, tier="regular", comment=None, *, private_
     argv = [sys.executable, "-I", "-m", "cursor_pr.cli", "--repo", str(project.checkout),
             "--change", address, "--expected-change-url", project.change_url(number),
             "--cache-dir", str(state / "cache")]
-    if private_head is None:
+    if private_head is not None:
+        argv.extend(["--expected-head", private_head, "--shepherd-evidence"])
+    else:
         argv.append("--post")
-    if expected := private_head or automatic_pin:
-        argv.extend(["--expected-head", expected])
+    if private_head is None and automatic_pin is not None:
+        argv.extend(["--expected-head", automatic_pin])
     if tier == "help":
         # Answered from the command table: no history, scanner, budget, cap or model is its concern.
         argv.append("--help-comment")
@@ -541,7 +551,7 @@ def run_review(project, number, state, tier="regular", comment=None, *, private_
 
 
 def private_result(stdout, head):
-    """Keep only actionable evidence for the worker. Incomplete evidence cannot establish readiness."""
+    """Keep bounded evidence and its provenance. Incomplete evidence cannot establish readiness."""
     failed = dict(head=head, state="failed", findings=[])
     if stdout is None:
         return dict(head=head, state="interrupted", findings=[])
@@ -550,14 +560,14 @@ def private_result(stdout, head):
         if report["head"] != head:
             return failed
         state = report["state"]
-        findings = [{key: item[key] for key in ("path", "line", "end_line", "title", "message")}
-                    for item in report["findings"]]
+        verified = (report.get("verification", {}).get("state") == "filtered"
+                    and any(row.get("name") == "verification" and row.get("state") in ("called", "cached")
+                            for row in report.get("passes", ())))
+        findings = [model_finding(item, head, verified) for item in report["findings"]]
         for check in [*report["checks"], *report.get("static_checks", [])]:
             for row in check["findings"]:
-                if row.get("baseline_match"):
-                    continue
-                findings.append(dict(path=row.get("path") or check["path"], line=row["line"], end_line=row["line"],
-                                     title=row["rule"], message=row.get("message", "")))
+                if not row.get("baseline_match"):
+                    findings.append(diagnostic_finding(check, row, head))
         # Incomplete coverage cannot establish readiness, but an outcome other than a completed
         # review (over-budget, model-unavailable, ...) is kept: it says why the review did not run.
         def incomplete(state):
