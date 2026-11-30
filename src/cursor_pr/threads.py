@@ -272,7 +272,9 @@ GRAPHQL = "https://api.github.com/graphql"
 REFUSALS = ("FORBIDDEN", "NOT_FOUND", "UNPROCESSABLE", "RATE_LIMITED")
 
 
-def graphql(client, headers, query, variables, *, refusal=ReviewError):
+def graphql(client, headers, query, variables, *, refusal=ReviewError, partial=False):
+    """The answer's data. A read (`partial`) takes data GitHub returned alongside errors, as for one
+    comment it cannot show; the thread holding it is then skipped as unreadable."""
     response = client.post(GRAPHQL, headers=headers, json={"query": query, "variables": variables})
     response.raise_for_status()
     answer = response.json()
@@ -283,6 +285,8 @@ def graphql(client, headers, query, variables, *, refusal=ReviewError):
         error = ReviewError("GitHub's GraphQL rate limit is exhausted")
         error.certain = True
         raise error
+    if partial and isinstance(answer, dict) and isinstance(answer.get("data"), dict):
+        return answer["data"]
     if not isinstance(answer, dict) or errors or not isinstance(answer.get("data"), dict):
         error = refusal("GitHub refused the review thread request")
         # Only an explicit refusal certainly applied nothing; an untyped error or an execution
@@ -345,7 +349,8 @@ def github_threads(client, headers, slug, number, me):
     owner, name = slug.split("/")
     after, found = None, []
     for _ in range(PAGES):
-        data = graphql(client, headers, THREADS_QUERY, {"owner": owner, "name": name, "number": number, "after": after})
+        data = graphql(client, headers, THREADS_QUERY, {"owner": owner, "name": name, "number": number, "after": after},
+                       partial=True)
         threads = (((data.get("repository") or {}).get("pullRequest") or {}).get("reviewThreads") or {})
         nodes = threads.get("nodes")
         if not isinstance(nodes, list):
@@ -403,7 +408,8 @@ class GitHub:
 
     def current(self, thread):
         """The thread as the forge has it now, or None when it can no longer be read as ours."""
-        node = graphql(self.client, self.headers, THREAD_QUERY, {"id": thread["id"]}, refusal=Refused).get("node")
+        node = graphql(self.client, self.headers, THREAD_QUERY, {"id": thread["id"]}, refusal=Refused,
+                       partial=True).get("node")
         return github_node(node, self.me) if isinstance(node, dict) else None
 
     def resolve(self, thread):
@@ -592,8 +598,6 @@ def reconcile(address, report, project, plan, evidence_args, state, totals, *, b
                 return True
 
             for thread in forge.threads():
-                if thread["head"] == head:
-                    continue  # Opened by this head's own review.
                 if thread["resolved"]:
                     # Whoever resolved it, the resolution stands and the thread is not read further.
                     # It is remembered as resolved, so if someone reopens it, it stays theirs.
@@ -603,6 +607,8 @@ def reconcile(address, report, project, plan, evidence_args, state, totals, *, b
                         resolved.add(seen)
                         private_file(resolutions, "\n".join(sorted(resolved)))
                     continue
+                if thread["head"] == head:
+                    continue  # Opened by this head's own review.
                 state_now = classify(thread, derived, citations, verdict)
                 totals[state_now] = totals.get(state_now, 0) + 1
                 followup, resolve = plan_action(thread, state_now, head)

@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -793,6 +794,32 @@ class RefusalTests(Harness):
         plan, evidence = self.record("github", NEW, [FINDING], OLD_PATCH, seen=2.0)
         self.assertEqual(self.reconcile("github", plan, evidence)["thread_states"], {"raised-again": 1})
         self.assertEqual([w[0] for w in forge.writes], ["reply"])
+
+    def test_partial_graphql_data_skips_only_the_unreadable_thread(self):
+        forge = self.setup_forge("github")
+        unreadable, readable = forge.thread(), forge.thread()
+        original = forge.github
+
+        def partial(request, url, method):
+            response = original(request, url, method)
+            if url.endswith("/graphql") and "reviewThreads" in json.loads(request.content)["query"]:
+                data = response.json()
+                data["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"][0]["comments"]["nodes"].append(None)
+                data["errors"] = [{"type": "FORBIDDEN", "message": "Resource not accessible"}]
+                return httpx.Response(200, json=data)
+            return response
+        forge.github = partial
+        report = self.run_twice("github")
+        self.assertEqual((report["thread_reconciliation"], report["threads_resolved"]), ("done", 1))
+        self.assertTrue(readable["resolved"])
+        self.assertFalse(unreadable["resolved"])
+
+    def test_a_current_head_thread_seen_resolved_is_remembered(self):
+        forge = self.setup_forge("github")
+        thread = forge.thread(body=inline_body(head=NEW), resolved=True)
+        self.run_twice("github")
+        [record] = (self.state / "thread-reconciliation").glob("*.resolved")
+        self.assertIn(hashlib.sha256(thread["id"].encode()).hexdigest()[:24], record.read_text())
 
     def test_the_shown_files_are_prepared_once_per_run(self):
         forge = self.setup_forge("github")
