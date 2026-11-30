@@ -63,8 +63,8 @@ metadata:
   labels:
     app.kubernetes.io/name: laya-calibrate
 spec:
-  # Suspended until there are examples to fit. Run it once by hand with
-  #   kubectl -n pr-agent create job --from=cronjob/laya-calibrate laya-calibrate-now
+  # Suspended until there are examples to fit. Run it by hand with
+  #   k8s/laya/calibrate.sh start   (then fetch, install: laya-service/README.md)
   # and set suspend: false for a weekly refit. Each run fits whatever
   # /data/examples.jsonl holds: a refit learns something new only after a fresh
   # export has been copied there (laya-service/README.md, Calibration).
