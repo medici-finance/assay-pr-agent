@@ -187,7 +187,8 @@ class ShepherdBehaviorTests(unittest.TestCase):
         self.assertTrue(behavior.protected("spec/regression/data.py",
                                            behavior.evidence_paths(["spec/regression"], {"42/c": "x"}, [])))
         for invalid in (["/etc/passwd"], ["../x.py"], ["a//b"], "src/x.py", [""], ["./tests/cases.py"],
-                        ["tests/./cases.py"], ["tests/../src/x.py"], ["tests/\nx.py"], ["tests\\x.py"]):
+                        ["tests/./cases.py"], ["tests/../src/x.py"], ["tests/\nx.py"], ["tests\\x.py"],
+                        ["tests/test_*.py"], ["spec/**"], ["tests/case?.py"]):  # Patterns match no path.
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 behavior.evidence_paths(invalid, {"42/c": "x"}, [])
         self.assertEqual(behavior.evidence_paths([], {}, ["src/service.py"]), frozenset())

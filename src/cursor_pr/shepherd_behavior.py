@@ -42,6 +42,7 @@ def evidence_paths(rows, targeted, repair_paths):
         return frozenset()
     if (not isinstance(rows, list) or not 0 < len(rows) <= 64
             or any(not isinstance(row, str) or len(row) > 240 or not row.isprintable() or "\\" in row
+                   or "*" in row or "?" in row  # A pattern would match no path git reports.
                    or any(part in ("", ".", "..") for part in row.rstrip("/").split("/")) for row in rows)):
         raise ValueError(f"{PATHS_CONFIG} must list the repository files or directories (ending in /) "
                          f"that define the {CONFIG} cases")
