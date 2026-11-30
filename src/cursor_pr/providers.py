@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -16,27 +17,74 @@ ATTRIBUTION = "Review by [Assay PR Agent](https://pr-agent.assay.guide/)."
 AGENTS = {"cursor": "Cursor Agent", "claude": "Claude Code", "codex": "Codex CLI"}
 # Bedrock's cross-region inference profiles prefix the model with a geography, as in `us.anthropic.…`.
 GEOGRAPHY = ("us.", "eu.", "apac.", "jp.", "au.", "ca.", "global.", "us-gov.")
+# Vertex AI's model resource names: `projects/<project>/locations/<region>/publishers/<publisher>/models/<id>`,
+# `publishers/<publisher>/models/<id>` and `projects/<project>/locations/<region>/models/<id>`.
+VERTEX = re.compile(r"(?:projects/[^/]+/locations/[^/]+/)?(?:publishers/[^/]+/)?models/(?P<id>[^/]+)")
+# A Bedrock ARN, also behind a gateway route as in LiteLLM's `bedrock/arn:aws:bedrock:...`: its resource's id.
+BEDROCK = re.compile(r"(?:[A-Za-z0-9_-]+/)?arn:aws[a-z-]*:bedrock:[a-z0-9-]*:[0-9]*:[a-z-]+/(?P<id>[^/]+)")
+# An AWS account ID: twelve digits on their own.
+ACCOUNT = re.compile(r"(?<![0-9])[0-9]{12}(?![0-9])")
+# The only shape a published name may have, as a grammar: a model ID (letters, digits and `._+-`), then at
+# most one of a tag (`:0` in Bedrock's `…-v1:0`, `:8b` in an Ollama-style `llama3:8b`) or a numeric version
+# (`@20250929` in Vertex AI's `claude-sonnet-4-5@20250929`, `@001`), never both, so neither `user:token@host`
+# nor `user@host` can be spelled. A tag of two or more digits alone is a port, not a tag. Optionally one
+# namespace segment before it, of letters, digits and `_+-` only (`team-a/reviewer`, `meta-llama/…`), so a
+# dotted host cannot be one, and Claude Code's bracketed long-context suffix (`claude-opus-4-6[1m]`).
+BASE = r"[A-Za-z0-9][A-Za-z0-9._+-]{0,63}"
+TAG = r"(?![0-9]{2,}(?![A-Za-z0-9._-]))[A-Za-z0-9._-]{1,32}"
+NAMESPACE = r"[A-Za-z0-9][A-Za-z0-9_+-]{0,63}"
+PUBLIC = re.compile(rf"(?:{NAMESPACE}/)?{BASE}(?::{TAG}|@[0-9]{{3,8}})?(?:\[[0-9a-z]{{1,8}}\])?")
+# What the grammar can still spell that names a place or an organization rather than a model: an IPv4
+# address, a dotted host name ending a segment or before a port, and an OpenAI fine-tune (`ft:<base>:...`
+# or the legacy `<base>:ft-<org>-...`), which names its organization.
+ADDRESS = re.compile(r"(?:^|[^0-9])[0-9]{1,3}(?:\.[0-9]{1,3}){3}(?:[^0-9]|$)|\.[A-Za-z]{2,}(?::[0-9]+)?(?:/|$)"
+                     r"|(?:^|/)ft:|:ft-"
+                     # A credential put in the model setting by mistake, by its well-known prefixes.
+                     r"|(?:^|[/:])(?:sk-|sk_|AKIA|ASIA|ghp_|gho_|ghs_|github_pat_|glpat-|xox[abpr]-|AIza)"
+                     # A key of no known prefix: twenty or more letters and digits without a separator, which
+                     # model IDs, made of short words, versions and dates, do not have.
+                     r"|[A-Za-z0-9]{20,}", re.IGNORECASE)
+# Public vendor and router namespaces (the OpenRouter and Hugging Face style) kept before a model ID. Any other
+# namespace cannot be told from a single-label private host (`ollama-gateway/llama3`), so only the model
+# segment is published: two custom routes to one model ID then show as one name, which is the accepted
+# trade-off, since disclosing a host is worse than an ambiguous attribution.
+PUBLIC_NAMESPACES = frozenset({"anthropic", "openai", "google", "meta-llama", "mistralai", "deepseek-ai", "qwen",
+                               "cohere", "x-ai", "amazon", "microsoft", "nvidia"})
+# What the line shows for a model that ran under a name it may not publish. It has a space, so it never
+# matches PUBLIC and can never be a real model's name.
+CUSTOM = "custom model"
 
 
 def public_model(name):
-    """The part of a model name that may be published: the model identifier alone. A Bedrock ARN
-    (`arn:aws:bedrock:<region>:<account>:inference-profile/<id>`) names its region and AWS account, and a
-    resource path such as Vertex AI's `projects/<project>/locations/<region>/.../models/<id>` its project and
-    region, so only the last `/` segment is kept, an ARN's without its geography prefix. None when nothing
-    is left."""
-    if not isinstance(name, str):
-        return None
-    name = name.strip()
-    arn = name.lower().startswith("arn:")
-    if arn or "/" in name:
-        _, slash, tail = name.rpartition("/")
-        name = tail if slash else ""
-    if arn:
-        for prefix in GEOGRAPHY:
-            if name.startswith(prefix):
-                name = name.removeprefix(prefix)
-                break
-    return name or None
+    """The name a model may be published under, None when there is no name, or CUSTOM.
+
+    An allowlist, not a sanitizer: a recognized cloud resource name is first reduced to its model ID (a
+    Bedrock ARN, which names a region and an AWS account, and a Vertex AI model name, which names a project
+    and region). The result is published only if it has the PUBLIC shape and shows no account ID. Anything
+    else, such as a URL, a host, a file path, more than one namespace segment, spaces or empty segments, is
+    withheld whole and shown as CUSTOM, never as a fragment. No input can make this raise."""
+    try:
+        if not isinstance(name, str) or not name.strip():
+            return None
+        name = name.strip()
+        if bedrock := BEDROCK.fullmatch(name):
+            name = bedrock["id"]
+            for prefix in GEOGRAPHY:
+                if name.startswith(prefix):
+                    name = name.removeprefix(prefix)
+                    break
+        elif vertex := VERTEX.fullmatch(name):
+            name = vertex["id"]
+        elif re.search(r"(?:^|/)arn:", name, re.IGNORECASE):
+            return CUSTOM  # An ARN of any other shape: its colon fields name a region and an account.
+        if not PUBLIC.fullmatch(name):
+            return CUSTOM
+        # The checks below run on what would be shown: a namespace that is not shown cannot leak.
+        namespace, slash, model = name.partition("/")
+        shown = name if not slash or namespace.lower() in PUBLIC_NAMESPACES else model
+        return CUSTOM if ACCOUNT.search(shown) or ADDRESS.search(shown) else shown
+    except Exception:  # Attribution never fails a review.
+        return CUSTOM
 
 
 def provider(value=None):
