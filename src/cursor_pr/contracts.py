@@ -366,7 +366,9 @@ class Forge:
             result, more = await self.get("/repository/compare", params={"from": tip, "to": snapshot.head},
                                           limit=MAX_LISTING)
             rows = result["diffs"]
-            if more or not isinstance(rows, list) or len(rows) > MAX_FILES:
+            # A comparison GitLab cut short lists only part of the change.
+            if (more or result.get("compare_timeout") is not False or not isinstance(rows, list)
+                    or len(rows) > MAX_FILES):
                 raise Capped("sibling file inventory exceeded comparison limits")
             return self.inventory(rows)
         suffix = "files" if self.github else "diffs"
@@ -680,7 +682,7 @@ def summary(result):
         lines.append(f"Sibling configuration comparison skipped {count} change(s) not current with the target.")
     if result.get("timed_out"):
         unchecked = result.get("unchecked")
-        rest = f" before checking {unchecked} sibling change(s)" if unchecked else ""
+        rest = f" with up to {unchecked} sibling change(s) unchecked" if unchecked else ""
         lines.append(f"Sibling configuration comparison reached its time limit{rest}.")
     if result["capped"]:
         lines.append("Sibling configuration comparison reached its coverage limit.")
