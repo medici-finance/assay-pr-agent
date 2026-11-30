@@ -1,5 +1,4 @@
 """Read immutable blobs and normalize local tooling into compact review evidence."""
-import ast
 from codecs import BOM_UTF8
 from collections import Counter
 import json
@@ -311,12 +310,13 @@ def python_grammar_pinned(root, head, base_root, base, path, deadline):
         return False
 
 
-def parse_python(content):
-    # The interpreter's warning filters must not decide validity: under -W error a
-    # SyntaxWarning such as an invalid escape would otherwise read as a parse error.
+def parse_python(content, path):
+    # Compile without executing: ast.parse alone accepts code the interpreter rejects,
+    # such as a top-level return. The interpreter's warning filters must not decide
+    # validity either: under -W error a SyntaxWarning would read as a parse error.
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        ast.parse(content)
+        compile(content, path, "exec", dont_inherit=True)
 
 
 def has_shebang(content):
@@ -339,7 +339,7 @@ def python_syntax_checks(root, head, files, *, base_root, base):
             if content is None:
                 continue
             try:
-                parse_python(content)
+                parse_python(content, file.path)
             except SyntaxError as error:
                 if type(error.lineno) is not int or error.lineno < 1:
                     continue
@@ -348,7 +348,7 @@ def python_syntax_checks(root, head, files, *, base_root, base):
                     old = python_source(root, base, file.path, deadline)
                 if old is None:
                     continue
-                parse_python(old)
+                parse_python(old, file.path)
                 grammar = None
                 # A script can select its own interpreter independently of the repository pin.
                 if (not has_shebang(content) and not has_shebang(old)

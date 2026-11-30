@@ -164,3 +164,15 @@ class PythonSyntaxEvidenceTests(unittest.TestCase):
         self.assertEqual(self.checks(valid, nested), [])
         broken = self.commit("if value\n    pass\n")
         self.assertEqual(self.checks(nested, broken), [])
+
+    def test_preimage_python_rejects_at_compile_time_gives_no_evidence(self):
+        invalid = self.commit("return 1\n")
+        broken = self.commit("if value\n    pass\n")
+        self.assertEqual(self.checks(invalid, broken), [])
+
+    def test_new_compile_time_error_is_corroborated(self):
+        valid = self.commit("value = True\n")
+        broken = self.commit("value = True\nreturn value\n")
+        finding = self.finding(valid, broken)
+        self.assertEqual((finding["path"], finding["line"]), ("service.py", 2))
+        self.assertTrue(corroborated(finding, broken, valid))
