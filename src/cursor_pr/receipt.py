@@ -61,7 +61,7 @@ def footer(lines=(), value=None):
 
 
 # What a call that started a provider CLI with no evidence that a model ran records in place of a name.
-INCOMPLETE = False
+INCOMPLETE = object()
 
 
 def models_record(used):

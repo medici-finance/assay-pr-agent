@@ -153,6 +153,10 @@ class ReportedModelTests(unittest.TestCase):
         self.assertEqual(providers.public_model("/home/alice/models/x.gguf"), "x.gguf")
         self.assertEqual(providers.public_model("C:\\Users\\alice\\models\\x.gguf"), "x.gguf")
         self.assertEqual(providers.public_model("file:///home/alice/models/x.gguf"), "x.gguf")
+        self.assertEqual(providers.public_model("https://gw.example/v1/models/x?key=SECRET#frag"), "x")
+        self.assertIsNone(providers.public_model("https://user:token@gateway.internal"))
+        self.assertEqual(providers.public_model(
+            "bedrock/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc"), "abc")
         self.assertEqual(providers.public_model(
             "https://us-east5-aiplatform.googleapis.com/v1/projects/acme-prod/locations/us-east5/endpoints/42"), "42")
 

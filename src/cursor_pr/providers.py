@@ -4,6 +4,7 @@ import json
 import os
 import re
 from pathlib import Path
+from urllib.parse import urlsplit
 import shutil
 import subprocess
 import tempfile
@@ -35,6 +36,9 @@ def public_model(name):
     if not isinstance(name, str):
         return None
     name = name.strip()
+    # A gateway can prefix an ARN with its own route, as in LiteLLM's `bedrock/arn:aws:bedrock:...`.
+    if arn := re.search(r"(?:^|/)(arn:.*)$", name, re.IGNORECASE):
+        name = arn.group(1)
     if name.lower().startswith("arn:"):
         _, slash, tail = name.rpartition("/")
         name = tail if slash else ""
@@ -43,9 +47,12 @@ def public_model(name):
         return name if name and not ACCOUNT.search(name) else None
     if vertex := VERTEX.fullmatch(name):
         return vertex["id"]
-    # A Google Cloud resource name or API URL, a URI, and a POSIX or Windows file path.
-    if (name.startswith(("projects/", "/", "~/", "./", "../", "\\")) or "://" in name
-            or re.match(r"[A-Za-z]:[\\/]", name)):
+    if "://" in name:
+        # A URL or URI: its path's last segment alone, never its host, credentials, query or fragment.
+        path = urlsplit(name).path.rstrip("/")
+        return path.rpartition("/")[2] or None
+    # A Google Cloud resource name and a POSIX or Windows file path.
+    if name.startswith(("projects/", "/", "~/", "./", "../", "\\")) or re.match(r"[A-Za-z]:[\\/]", name):
         name = re.split(r"[\\/]", name.rstrip("/\\"))[-1]
     return name or None
 
