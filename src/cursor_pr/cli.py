@@ -1691,12 +1691,12 @@ def automatic_delta_probe(args):
             baseline = auto_delta.load(db, key, number)
     except sqlite3.Error as err:
         raise ReviewError(f"Review queue: {err}") from err
-    return auto_delta.Probe(baseline, args.tier)
+    return auto_delta.Probe(baseline, auto_delta.reviewer(args.tier, providers.provider(), args.model))
 
 
 def settle_delta_scope(args, probe, change):
     result = probe.result
-    if set(probe.files) != {file.path for file in change.files}:
+    if probe.files is None or set(probe.files) != {file.path for file in change.files}:
         # The identities must name exactly the files the patch holds, or the selection could miss one.
         result = auto_delta.full("the changed files could not be matched with the earlier review", probe.baseline)
     args.automatic_delta, args.automatic_delta_baseline = result, probe.baseline
@@ -1870,7 +1870,9 @@ def execute_review(args, verification_resources):
     files = sorted((f for f in change.files if f.path in selected), key=lambda f: f.path)
     all_files = files + [f for f in change.files if f.path not in selected]
     project = getattr(args, "managed_project", None)
-    wanted = scanners.inputs(files) if args.change else set()
+    # The scanners cost no tokens, so they still check the files a delta review carries over.
+    scanned = files + [f for f in all_files if f.path in carried]
+    wanted = scanners.inputs(scanned) if args.change else set()
     static = scanners.ci_results(args.expected_change_url, change.head, root, wanted, args.scanner_ci or {})
     missing = sorted(wanted - static.keys())
     with ExitStack() as stack:
@@ -1895,7 +1897,7 @@ def execute_review(args, verification_resources):
             cap = SCANNER_ADVISORY_CAPS[args.tier]
             advisory = dict(cap=cap, items=[], omitted=Counter())
             proof["advisories"] = advisory
-        checks = scan_files(checkout, change.head, files, base_root=base_checkout, base=patch_base, **proof)
+        checks = scan_files(checkout, change.head, scanned, base_root=base_checkout, base=patch_base, **proof)
         if shepherd_evidence:
             checks.extend(python_syntax_checks(checkout, change.head, files, base_root=base_checkout, base=patch_base))
         settings = (None if args.visual or args.security or args.path else

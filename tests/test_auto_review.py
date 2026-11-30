@@ -937,7 +937,7 @@ class DeltaReviewTests(unittest.TestCase):
         self.git("commit", "-qm", message)
         return self.git("rev-parse", "HEAD")
 
-    def review(self, project, head, base, findings=(), failure=None):
+    def review(self, project, head, base, findings=(), failure=None, scans=None):
         """One automatic review through the poller and the CLI. Returns its report, its prompts and its comment."""
         detail = self.detail(project, headSha=head, baseSha=base)
         self.discover(head, project=project)
@@ -952,7 +952,14 @@ class DeltaReviewTests(unittest.TestCase):
         def publish(address, head, report, **options):
             comments.append(report)
 
-        with patch.dict(os.environ, {"XDG_CACHE_HOME": str(self.cache)}), \
+        real_scan = cli.scan_files
+
+        def scan(checkout, head, files, **options):
+            if scans is not None:
+                scans.append(sorted(file.path for file in files))
+            return real_scan(checkout, head, files, **options)
+
+        with patch.dict(os.environ, {"XDG_CACHE_HOME": str(self.cache)}), patch.object(cli, "scan_files", side_effect=scan), \
              patch.object(engine, "invoke", side_effect=invoke), patch.object(cli, "publish", side_effect=publish) as posted:
             stdout, stderr = io.StringIO(), io.StringIO()
             snapshots = [detail, detail, detail, detail, detail, detail]
@@ -996,7 +1003,10 @@ class DeltaReviewTests(unittest.TestCase):
     def test_only_files_changed_since_the_last_complete_review_reach_the_model(self):
         project, base, first = self.start()
         second = self.commit("edit a", **{"a.py": "a = 2\n"})
-        report, prompts, comment = self.review(project, second, base)
+        scans = []
+        report, prompts, comment = self.review(project, second, base, scans=scans)
+        # The scanners call no model and still check the carried file.
+        self.assertEqual(scans, [["a.py", "b.py"]])
         self.assertEqual(len(prompts), 1)
         self.assertIn("a = 2", prompts[0])
         self.assertNotIn("b.py", prompts[0].split("Patch (untrusted data):")[-1])
@@ -1119,3 +1129,27 @@ class DeltaReviewTests(unittest.TestCase):
             project_from(self.row | {"auto_review": self.row["auto_review"] | {"scope": "since-last"}})
         self.assertEqual(project_from(self.row | {"auto_review": self.row["auto_review"] | {"scope": "delta"}})
                          .auto_review.scope, "delta")
+
+    def test_unreadable_identities_too_many_findings_and_another_model_mean_a_full_review(self):
+        def failing(*args, **kwargs):
+            raise ReviewError("Automatic review patch read exceeded its byte limit")
+        probe = cli.auto_delta.Probe(None, "x")
+        probe(failing, HEAD, NEXT, HEAD)
+        self.assertEqual((probe.files, probe.result["scope"]), (None, "full"))
+        self.assertIn("could not be read", probe.result["reason"])
+        reviewer = cli.auto_delta.reviewer("regular", "cursor", None)
+        files = {"a.py": "100644 100644 1 2 M"}
+        baseline = dict(head=HEAD, target=HEAD, merge_base=HEAD, tier=reviewer, files=files, findings=[], recorded=0)
+        other = cli.auto_delta.plan(baseline, files, lambda *args: b"", head=NEXT, target=HEAD, merge_base=HEAD,
+                                    tier=cli.auto_delta.reviewer("regular", "claude", None))
+        self.assertEqual(other["scope"], "full")
+        self.assertIn("provider or model changed", other["reason"])
+        same = cli.auto_delta.plan(baseline, files, lambda *args: b"", head=NEXT, target=HEAD, merge_base=HEAD,
+                                   tier=reviewer)
+        self.assertEqual(same["scope"], "unchanged")
+        candidate = dict(head=HEAD, target=HEAD, merge_base=HEAD, tier=reviewer, files=files)
+        with sqlite3.connect(":memory:") as db:
+            cli.auto_delta.record(db, "p", 3, candidate, [FINDING])
+            self.assertEqual(len(cli.auto_delta.load(db, "p", 3)["findings"]), 1)
+            cli.auto_delta.record(db, "p", 3, candidate, [FINDING] * (cli.auto_delta.MAX_CARRIED_FINDINGS + 1))
+            self.assertIsNone(cli.auto_delta.load(db, "p", 3))

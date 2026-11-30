@@ -17,17 +17,15 @@ from datetime import datetime, timezone
 import json
 import time
 
-from . import severity
 from .review_rules import RULE_FILE, is_rule_file
 from .scanners import fence
 from .source import ReviewError, unnamed_path, valid_sha
 
-SCOPES = ("full", "delta")
 SCHEMA = """CREATE TABLE IF NOT EXISTS automatic_review_baselines (
     project TEXT NOT NULL, number INTEGER NOT NULL, head TEXT NOT NULL, target TEXT NOT NULL,
     merge_base TEXT NOT NULL, tier TEXT NOT NULL, files TEXT NOT NULL, findings TEXT NOT NULL,
     recorded REAL NOT NULL, PRIMARY KEY(project, number))"""
-# Earlier findings a baseline keeps, most severe first. Each review adds at most its tier's cap.
+# Findings a baseline can carry. A review with more is not recorded, so the next one is full.
 MAX_CARRIED_FINDINGS = 24
 # Unchanged files listed by name in the comment; the rest are counted.
 LISTED_FILES = 10
@@ -77,9 +75,19 @@ def load(db, project, number):
                 recorded=row[6])
 
 
+def reviewer(tier, provider, model):
+    """What produced a review's findings: carried findings must come from the same depth, provider and model."""
+    return json.dumps([tier, provider, model])
+
+
 def record(db, project, number, candidate, findings):
     db.execute(SCHEMA)
-    kept = sorted((stored_finding(finding) for finding in findings), key=severity.rank)[:MAX_CARRIED_FINDINGS]
+    if len(findings) > MAX_CARRIED_FINDINGS or candidate["files"] is None:
+        # Too many findings to carry them all: drop the record, so the next automatic review is full
+        # rather than one that silently loses findings on unchanged files.
+        db.execute("DELETE FROM automatic_review_baselines WHERE project=? AND number=?", (project, number))
+        return
+    kept = [stored_finding(finding) for finding in findings]
     db.execute("""INSERT OR REPLACE INTO automatic_review_baselines VALUES (?,?,?,?,?,?,?,?,?)""",
                (project, number, candidate["head"], candidate["target"], candidate["merge_base"], candidate["tier"],
                 json.dumps(candidate["files"]), json.dumps(kept), time.time()))
@@ -102,7 +110,12 @@ class Probe:
         self.baseline, self.tier, self.result, self.files = baseline, tier, None, None
 
     def __call__(self, read_git, merge_base, head, target):
-        self.files = fingerprints(read_git, merge_base, head)
+        try:
+            self.files = fingerprints(read_git, merge_base, head)
+        except ReviewError:
+            # The patch is already read: a review that cannot tell what changed reviews everything.
+            self.files, self.result = None, full("the change's file identities could not be read", self.baseline)
+            return
         self.result = plan(self.baseline, self.files, read_git, head=head, target=target,
                            merge_base=merge_base, tier=self.tier)
 
@@ -141,7 +154,7 @@ def plan(baseline, files, read_git, *, head, target, merge_base, tier):
         return full("no earlier complete automatic review of this change is recorded")
     since = baseline["head"]
     if baseline["tier"] != tier:
-        return full(f"the review depth changed from {baseline['tier']} to {tier}", baseline)
+        return full("the review depth, provider or model changed since the earlier review", baseline)
     rules = changed_paths(read_git, baseline["target"], target, *RULE_PATHSPECS)
     if rules is None:
         return full(f"the earlier target commit {short(baseline['target'])} could not be compared", baseline)
