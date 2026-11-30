@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from cursor_pr import cli, drift
+from cursor_pr import cli, context, drift
 from cursor_pr.source import Change, File, local_change
 
 
@@ -166,6 +166,38 @@ class DriftTests(unittest.TestCase):
         hostile = Change(self.head, self.files(), "url", base_ref="main..feature")
         self.assertEqual(drift.forge(self.root, self.root, hostile, False)["state"], "could-not-check")
         self.assertEqual(drift.forge(self.root, self.root, change, False)["behind"], 2)
+
+    def managed_drift(self):
+        """Drift as a managed checkout reports it: against its synced default-branch HEAD."""
+        self.git("update-ref", "refs/pull/7/head", self.head)
+        managed = self.top / "managed"
+        self.git("clone", "-q", "--single-branch", "--branch", "main", self.root.as_uri(), str(managed), cwd=self.top)
+        self.git("fetch", "-q", "origin", "refs/pull/7/head", cwd=managed)
+        self.git("checkout", "-q", "--detach", "origin/main", cwd=managed)
+        self.git("update-ref", "-d", "refs/remotes/origin/main", cwd=managed)
+        self.git("update-ref", "-d", "refs/heads/main", cwd=managed)
+        change = Change(self.head, self.files(), "url", base_ref="main")
+        result = drift.forge(managed, managed, change, True)
+        self.assertEqual((result["state"], result["comparison"]), ("complete", "default branch"))
+        return managed, result
+
+    def test_overlap_is_empty_when_the_head_contains_the_default_branch_tip_it_targets(self):
+        managed, result = self.managed_drift()
+        self.assertEqual((result["behind"], result["both"]), (0, []))
+        # The change targets the default branch, so its comparison is the base one: nothing to overlap.
+        self.assertEqual(context.overlap(managed, result, True), "")
+        # A change into another branch is compared with the default branch only as a stand-in.
+        self.assertIsNone(context.overlap(managed, result, False))
+        self.assertIsNone(context.overlap(managed, dict(result, state="could-not-check"), True))
+
+    def test_overlap_against_the_default_branch_it_targets_shows_the_base_changes(self):
+        self.move_main()
+        managed, result = self.managed_drift()
+        self.assertEqual((result["behind"], result["both"]), (2, ["shared.py"]))
+        shown = context.overlap(managed, result, True)
+        self.assertIn("-VALUE = 1", shown)
+        self.assertIn("+VALUE = 3", shown)
+        self.assertIsNone(context.overlap(managed, result, False))
 
     def test_gitlab_ci_checks_drift_against_a_separate_target_sha_when_available(self):
         tip = self.move_main()
