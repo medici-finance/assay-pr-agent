@@ -2423,10 +2423,9 @@ def finish_request(args, report, code, *, replacement=False, diagnostic_only=Fal
     # answer from a new worker can also have leaked its model_usage into that older report.
     if "model_invocations" not in report:
         report.update(model_invocations=report.get("cursor_invocations"), model_usage=report.get("cursor_usage"))
-    if "help" not in report and not getattr(args, "prepared_replay", False):
+    if "help" not in report and "agent_version" not in report and not getattr(args, "prepared_replay", False):
         # Saved with a prepared publication, so a restart posts the same footer.
-        report.setdefault("agent_version", buildinfo.version())
-        report.update(receipt.models_record(getattr(args, "models_used", None)))
+        report.update(agent_version=buildinfo.version(), **receipt.models_record(getattr(args, "models_used", None)))
     preparation_error = None
     if args.post:
         confirm_publication(args, report, code)

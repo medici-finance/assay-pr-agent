@@ -55,27 +55,27 @@ class LineTests(unittest.TestCase):
 
     def test_one_model(self):
         self.assertEqual(self.line(models=["claude-sonnet-5-5"]),
-                         f"{LINK} v0.11.0 · Claude Code ` claude-sonnet-5-5 `.")
+                         f"{LINK} ` v0.11.0 ` · Claude Code ` claude-sonnet-5-5 `.")
 
     def test_several_models_are_each_named_once_in_order(self):
         self.assertEqual(self.line(provider="cursor", models=["gpt-5", "claude-4.5-sonnet"]),
-                         f"{LINK} v0.11.0 · Cursor Agent ` gpt-5 `, ` claude-4.5-sonnet `.")
+                         f"{LINK} ` v0.11.0 ` · Cursor Agent ` gpt-5 `, ` claude-4.5-sonnet `.")
         many = [f"model-{n}" for n in range(6)]
         self.assertEqual(self.line(provider="codex", models=many, provider_default_model=True),
-                         f"{LINK} v0.11.0 · Codex CLI ` model-0 `, ` model-1 `, ` model-2 `, ` model-3 `, 2 more, "
+                         f"{LINK} ` v0.11.0 ` · Codex CLI ` model-0 `, ` model-1 `, ` model-2 `, ` model-3 `, 2 more, "
                          "provider default model.")
 
     def test_an_unknown_model_is_called_the_provider_default(self):
         self.assertEqual(self.line(provider="codex", provider_default_model=True),
-                         f"{LINK} v0.11.0 · Codex CLI, provider default model.")
+                         f"{LINK} ` v0.11.0 ` · Codex CLI, provider default model.")
 
     def test_no_model_call_says_so(self):
-        self.assertEqual(self.line(agent_version="main@c9c6c72"), f"{LINK} main@c9c6c72 · Claude Code, no model call.")
+        self.assertEqual(self.line(agent_version="main@c9c6c72"), f"{LINK} ` main@c9c6c72 ` · Claude Code, no model call.")
 
     def test_a_model_name_with_markdown_stays_literal(self):
         hostile = "x`` @all [click](https://evil.example) <b>" + "y" * 200
         line = self.line(models=[hostile])
-        self.assertTrue(line.startswith(f"{LINK} v0.11.0 · Claude Code ```"))
+        self.assertTrue(line.startswith(f"{LINK} ` v0.11.0 ` · Claude Code ```"))
         live = outside_code_spans(line.removeprefix(LINK))
         for marker in ("@all", "evil.example", "<b>", "``", "y" * 10):
             self.assertNotIn(marker, live)
@@ -152,32 +152,32 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual({key: report["receipt"][key] for key in ("agent_version", "models", "provider_default_model")},
                          {"agent_version": "v0.11.0", "models": ["claude-sonnet-5-5"], "provider_default_model": False})
         self.assertEqual(report["passes"][0]["models"], ["claude-sonnet-5-5"])
-        self.assertTrue(body.endswith(f"\n\n{LINK} v0.11.0 · Claude Code ` claude-sonnet-5-5 `.\n"), body)
+        self.assertTrue(body.endswith(f"\n\n{LINK} ` v0.11.0 ` · Claude Code ` claude-sonnet-5-5 `.\n"), body)
         self.assertEqual(body.count("pr-agent.assay.guide"), 1)
 
     def test_a_main_build_and_the_configured_model_when_none_is_reported(self):
         report, body = self.run_review("--model", "claude-opus-5-5", version="main@c9c6c72")
         self.assertEqual(report["models"], ["claude-opus-5-5"])
-        self.assertTrue(body.endswith(f"{LINK} main@c9c6c72 · Claude Code ` claude-opus-5-5 `.\n"), body)
+        self.assertTrue(body.endswith(f"{LINK} ` main@c9c6c72 ` · Claude Code ` claude-opus-5-5 `.\n"), body)
 
     def test_an_unknown_default_model_is_not_guessed(self):
         for options in ((), ("--model", "auto")):
             with self.subTest(options=options):
                 report, body = self.run_review(*options, version="dev")
                 self.assertEqual((report["models"], report["provider_default_model"]), ([], True))
-                self.assertTrue(body.endswith(f"{LINK} dev · Claude Code, provider default model.\n"), body)
+                self.assertTrue(body.endswith(f"{LINK} ` dev ` · Claude Code, provider default model.\n"), body)
 
     def test_a_cache_hit_names_the_model_of_the_cached_answer(self):
         self.run_review(reported=["claude-sonnet-5-5"])
         report, body = self.run_review()
         self.assertEqual((self.calls, report["cache_hit"], report["models"]), (1, True, ["claude-sonnet-5-5"]))
-        self.assertTrue(body.endswith(f"{LINK} v0.11.0 · Claude Code ` claude-sonnet-5-5 `.\n"), body)
+        self.assertTrue(body.endswith(f"{LINK} ` v0.11.0 ` · Claude Code ` claude-sonnet-5-5 `.\n"), body)
 
     def test_a_review_without_a_model_call_says_so(self):
         report, body = self.run_review("--max-input-tokens", "1", reported=["claude-sonnet-5-5"])
         self.assertEqual((report["state"], self.calls, report["models"], report["provider_default_model"]),
                          ("over-budget", 0, [], False))
-        self.assertTrue(body.endswith(f"{LINK} v0.11.0 · Claude Code, no model call.\n"), body)
+        self.assertTrue(body.endswith(f"{LINK} ` v0.11.0 ` · Claude Code, no model call.\n"), body)
 
     def test_a_configured_model_with_markdown_is_quoted(self):
         hostile = "m`` @all [x](https://evil.example)"
@@ -239,7 +239,7 @@ class CheckRunTests(unittest.TestCase):
         title, detail, head = forge_status.facts(value)
         run = forge_status.github(value, "https://github.com/o/r/pull/1", title, detail, head)
         self.assertEqual(run["output"]["title"], "reviewed: 0 model findings")
-        self.assertTrue(run["output"]["summary"].endswith(f"\n\n{LINK} v0.11.0 · Claude Code ` claude-sonnet-5-5 `."))
+        self.assertTrue(run["output"]["summary"].endswith(f"\n\n{LINK} ` v0.11.0 ` · Claude Code ` claude-sonnet-5-5 `."))
 
     def test_a_report_without_the_fields_keeps_the_summary_unchanged(self):
         value = self.value(state="reviewed")
@@ -257,7 +257,7 @@ class ShepherdTests(unittest.TestCase):
         self.assertEqual(agent, {"commit": "c" * 40, "agent_version": "v0.11.0", "provider": "claude",
                                  "models": ["claude-sonnet-5-5"], "provider_default_model": False})
         line = shepherd_worker.repair_attribution({"repair_agent": agent}, "c" * 40, "repair")
-        self.assertEqual(line, "Repair proposed by [Assay PR Agent](https://pr-agent.assay.guide/) v0.11.0 · "
+        self.assertEqual(line, "Repair proposed by [Assay PR Agent](https://pr-agent.assay.guide/) ` v0.11.0 ` · "
                                "Claude Code ` claude-sonnet-5-5 `.")
         # Only for the repair commit the proposal was recorded for, and never for a merge.
         self.assertIsNone(shepherd_worker.repair_attribution({"repair_agent": agent}, "d" * 40, "repair"))

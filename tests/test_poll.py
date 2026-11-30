@@ -273,7 +273,7 @@ print(json.dumps(dict(type='result',subtype='success',is_error=False,
         # The image's build record names the version; the stub CLI reports no model and none is configured.
         version = re.escape(buildinfo.version())
         for line in footers:
-            self.assertRegex(line, rf"^Review by \[Assay PR Agent\]\(https://pr-agent\.assay\.guide/\) {version} · Cursor Agent, "
+            self.assertRegex(line, rf"^Review by \[Assay PR Agent\]\(https://pr-agent\.assay\.guide/\) ` {version} ` · Cursor Agent, "
                                    r"(provider default model|no model call)\.$")
         self.assertEqual(sum(line.endswith(", no model call.") for line in footers), 2)
         self.assertNotIn("the-pr-agent", posts.read_text())

@@ -148,7 +148,7 @@ class ReceiptTests(unittest.TestCase):
                       "Unavailable patches: 2.", posts[0])
         self.assertIn("; the CLI reported 2,900 input and 120 output tokens.", posts[0])
         self.assertTrue(posts[0].endswith("Checks: 0 of 0 complete.\n\nReview by [Assay PR Agent](https://pr-agent.assay.guide/) "
-                                          "v0.11.0 · Cursor Agent, provider default model.\n"), posts[0])
+                                          "` v0.11.0 ` · Cursor Agent, provider default model.\n"), posts[0])
 
     def test_visual_receipt_counts_hunks_shown_and_fits_in_the_comment(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -168,7 +168,7 @@ class ReceiptTests(unittest.TestCase):
         self.assertLessEqual(len(body.encode()), cli.visual.MAX_COMMENT_BYTES)
         self.assertIn("Coverage: 1 of 2 text files reviewed (50%).", body)
         self.assertIn("Text counted only: 1.", body)
-        self.assertTrue(body.endswith("\n\nReview by [Assay PR Agent](https://pr-agent.assay.guide/) main@c9c6c72 · "
+        self.assertTrue(body.endswith("\n\nReview by [Assay PR Agent](https://pr-agent.assay.guide/) ` main@c9c6c72 ` · "
                                       "Cursor Agent, provider default model.\n"), body)
 
     def test_cache_hit_does_not_republish_the_same_review(self):

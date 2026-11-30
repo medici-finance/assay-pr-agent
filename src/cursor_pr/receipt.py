@@ -78,7 +78,8 @@ def attribution(value=None, lead="Review by"):
     from the operator's setting or the provider CLI's report, and are quoted as code all the same."""
     if not isinstance(value, dict) or not isinstance(value.get("agent_version"), str):
         return ATTRIBUTION
-    version = value["agent_version"] if VERSION.fullmatch(value["agent_version"]) else "unknown version"
+    # As code too: GitHub would link `main@<sha>` to a fork's commit and a bare short SHA to a commit.
+    version = fence(value["agent_version"]) if VERSION.fullmatch(value["agent_version"]) else "unknown version"
     agent = AGENTS.get(value.get("provider"), "an unknown provider")
     names = [name for name in value.get("models") or () if isinstance(name, str) and name]
     shown = [fence(name, MODEL_CHARS) for name in names[:FOOTER_MODELS]]
