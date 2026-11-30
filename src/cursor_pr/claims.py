@@ -34,7 +34,13 @@ SKIPPED = {
 
 # A path that may be a test: any mention of test or spec, broadly, so `contest.py` counts too. Counting
 # too much as a test only ever hides a tests-claimed or placeholder advisory, never raises one.
-TEST_PATH = re.compile(r"test|spec|fixture|mock|fake|stub|example|sample|demo|testdata", re.IGNORECASE)
+TEST_PATH = re.compile(r"test|spec|fixture|mock|fake|stub|example|sample|demo|\.cy\.|(?:^|/)(?:e2e|t|features?|cypress)/|"
+                       r"\.feature$|\.t$", re.IGNORECASE)
+# Added lines that hold tests in a source file, as Rust's `#[cfg(test)]` module or a Go `func TestX` does.
+INLINE_TEST = re.compile(r"^\+.*\btest", re.IGNORECASE | re.MULTILINE)
+# Files that hold placeholders on purpose: project templates and scaffolds.
+TEMPLATES = re.compile(r"(?:^|/)(?:templates?|scaffolds?|skeletons?|boilerplate|starters?|blueprints?)/|cookiecutter|\{\{",
+                       re.IGNORECASE)
 DOC_PATH = re.compile(r"(^|/)(docs?|documentation)/|\.(md|mdx|rst|txt|adoc|org)$|(^|/)(readme|changelog|changes|"
                       r"license|licence|notice|authors|contributing)[^/]*$", re.IGNORECASE)
 VENDORED = re.compile(r"(^|/)(vendor|vendored|third_party|third-party|node_modules|generated|gen)/|\.pb\.go$|"
@@ -65,16 +71,17 @@ def accompanies(path):
 
 # ---- Tests claimed ----
 
-VERBS = r"(?:add|adds|added|adding|write|writes|wrote|written|writing|update|updates|updated|updating|extend|extends|" \
-        r"extended|include|includes|included|including|introduce|introduces|introduced|new)"
-TESTS = (r"(?<![-/])(?:unit\s+|integration\s+|regression\s+|end-to-end\s+|e2e\s+)?tests?\b(?!\s*(?:plan|plans|run|runs|runner|suite|pass|passes|passing|command|commands|matrix|job|jobs|"
-         r"target|targets|script|scripts|workflow|workflows|harness|framework|infrastructure|config|configuration|"
-         r"environment|step|steps|stage|data|database|server|account|mode|flag|flags|to\s+the\s+ci))")
+# A claim is one of three narrow phrasings, with tests as the direct object or subject: "adds regression
+# tests", "wrote a new unit test", "tests were added", "with tests". A verb a few words away from "test", as in
+# "adds a parser for JUnit test reports", is not one: accepting less is what keeps the advisory quiet.
+VERBS = r"(?:add|adds|added|adding|write|writes|wrote|written|writing|update|updates|updated|updating)"
+KINDS = r"(?:(?:a|an|new|more|some|the|unit|integration|regression|e2e|end-to-end|failing|parser|focused)\s+){0,3}"
+END = r"(?=\s*(?:$|,|\.|for\b|to\s+cover\b|that\b|which\b|covering\b|and\b))"
 CLAIMS = (
-    re.compile(rf"\b{VERBS}\b[^.\n]{{0,40}}?\b{TESTS}", re.IGNORECASE),
-    re.compile(r"\btests?\s+(?:are\s+|were\s+|have\s+been\s+|has\s+been\s+)?(?:added|updated|included|extended|written)\b",
-               re.IGNORECASE),
-    re.compile(rf"\b(?:with|plus)\s+(?:new\s+)?{TESTS}", re.IGNORECASE),
+    re.compile(rf"\b{VERBS}\s+{KINDS}tests?\b{END}", re.IGNORECASE),
+    re.compile(r"^\s*(?:new\s+|unit\s+|regression\s+)?tests?\s+(?:are\s+|were\s+|have\s+been\s+|has\s+been\s+)"
+               r"(?:added|updated|written)(?:\s+(?:for|to\s+cover)\b.*)?$", re.IGNORECASE),
+    re.compile(rf"\b(?:with|plus)\s+{KINDS}tests\s*$", re.IGNORECASE),
 )
 # Words that turn a mention of tests into anything but a claim that this change adds them.
 # A product feature named a test, such as an A/B test, a speed test or test IDs.
@@ -93,13 +100,20 @@ def sentences(text):
     text = re.sub(r"`[^`\n]*`", " ", text)
     kept = [line for line in text.splitlines()
             if not re.match(r"\s*(?:[-*+]|\d+[.)])\s*\[\s\]", line) and not re.match(r"\s*>", line)]
+    # A template label about tests, answered or not ("Tests added: no", "### Tests"), makes the whole
+    # description unreadable as a claim: its answer can sit in another sentence.
+    if any(re.search(r"\btests?\b[^\n]*[:?]|^\s*#+.*\btests?\b", line, re.IGNORECASE) for line in kept):
+        return None
     return [part.strip() for part in re.split(r"[.!?;:\n]+(?:\s|$)|\n", "\n".join(kept)) if part.strip()]
 
 
 def tests_claim(title, description):
     """The sentence claiming tests were added or updated, or None. Any hedged mention of tests cancels it."""
     claim = None
-    for sentence in sentences(title) + sentences(description):
+    parts = [sentences(title), sentences(description)]
+    if None in parts:
+        return None
+    for sentence in parts[0] + parts[1]:
         if not re.search(r"\btests?\b", sentence, re.IGNORECASE):
             continue
         if HEDGES.search(sentence) or FEATURE_TESTS.search(sentence):
@@ -112,19 +126,19 @@ def tests_claim(title, description):
 # ---- Scope ----
 
 def words(text):
+    text = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", text)  # invalidateQueries -> invalidate queries
     return {word for word in re.split(r"[^a-z0-9]+", text.lower()) if len(word) >= 3 and word not in GENERIC}
 
 
 def named(path, mentioned):
     """Whether a word of the path is one the title or description uses, starts or ends one of four letters or
     more, or shares its first five letters with one: `cache` and `cached`, `evicts` and `eviction`."""
-    for part in words(path):
-        for word in mentioned:
-            if part == word or (min(len(part), len(word)) >= 4 and (part.startswith(word) or word.startswith(part))):
-                return True
-            if len(commonprefix((part, word))) >= 5:
-                return True
-    return False
+    return any(same_stem(part, word) for part in words(path) for word in mentioned)
+
+
+def same_stem(part, word):
+    return (part == word or (min(len(part), len(word)) >= 4 and (part.startswith(word) or word.startswith(part)))
+            or len(commonprefix((part, word))) >= 5)
 
 
 def area(path):
@@ -141,7 +155,7 @@ def touches(file, mentioned):
         return True  # Lines nobody read cannot show the file is out of scope.
     wanted = {word for word in mentioned if len(word) >= 5}
     changed = "\n".join(line[1:] for line in (file.patch or "").splitlines() if line[:1] in "+-" and line[:3] not in ("+++", "---"))
-    return bool(wanted & words(changed))
+    return any(same_stem(part, word) for part in words(changed) for word in wanted)
 
 
 def scope(files, title, description):
@@ -174,7 +188,7 @@ QUOTED = re.compile(r'"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'|`[^`]*`')
 # An error whose message starts by saying the code is a placeholder.
 # Only a message that is the placeholder word alone or followed by a colon, a dash or a stop: `TODO`,
 # `TODO: read the file`. "todo not found", "todo.json missing" or "placeholder: must be text" are domain errors.
-RAISED = re.compile(r"\b(?:raise|throw|panic)\b[^\"'`]*[\"'`]\s*(?:(?:todo|tbd|fixme)\s*(?:[:.!-](?:\s|[\"'`])|[\"'`])|"
+RAISED = re.compile(r"\b(?:raise|throw|panic)\b[^\"'`;{}:]{0,60}[\"'`]\s*(?:(?:todo|tbd|fixme)\s*(?:[:.!-](?:\s|[\"'`])|[\"'`])|"
                     r"placeholder\s*(?:[.!](?:\s|[\"'`])|[\"'`])|not\s+yet\s+implemented\b)", re.IGNORECASE)
 # Elsewhere than Python, an unfinished body says so in its error type, or in Go in a panic. A thrown
 # `Error("Not implemented")` is left alone: in JavaScript it is also how a base class declares an abstract
@@ -186,16 +200,9 @@ NOT_IMPLEMENTED = re.compile(r"\bthrow\b[^\"'`]*\bNotImplementedException\b|"
 TODO = re.compile(r"\b(?:todo|fixme)\b(?:\([^)]*\))?\s*[:-]?\s*(?:implement\w*|stub\w*|placeholder|fill\s+in|finish)\b",
                   re.IGNORECASE)
 DEF = re.compile(r"^(\s*)(?:async\s+)?def\s+(\w+)")
-CLASS = re.compile(r"^(\s*)class\s+(\w+)\s*(?:\((.*)\))?")
-ABSTRACT_CLASS = re.compile(r"^(?:Base|Abstract)|(?:Base|Mixin|Interface|Protocol|ABC)$")
-ABSTRACT_BASES = re.compile(r"\b(?:ABC|ABCMeta|Protocol|Interface)\b|Base\b")
 ABSTRACT_DECORATOR = re.compile(r"^\s*@.*\b(?:abstract\w*|overload)\b")
 OVERRIDE_HINT = re.compile(r"subclass|override|abstract|implemented\s+by|must\s+(?:be\s+)?implement", re.IGNORECASE)
 RETURNS_VALUE = re.compile(r"->\s*(?!None\b|NoReturn\b|Never\b)[\w\[]")
-
-
-def indentation(text):
-    return len(text) - len(text.lstrip(" \t"))
 
 
 def python_body(rows, index):
@@ -211,20 +218,10 @@ def python_body(rows, index):
         if ABSTRACT_DECORATOR.match(rows[above].value):
             return None
         above -= 1
-    # An enclosing class must be visible and not look abstract; otherwise a method is left alone.
+    # A method is left alone: a class can declare an informal interface or refuse an operation on purpose
+    # with exactly this body, and the class around it says which.
     if indent:
-        owner = None
-        for row in reversed(rows[:index]):
-            found = CLASS.match(row.value)
-            if found and len(found.group(1)) < indent:
-                owner = found
-                if "(" in row.value and found.group(3) is None:
-                    return None  # Bases continued on later lines are not read.
-                break
-            if row.value.strip() and indentation(row.value) < indent and not row.value.lstrip().startswith(("@", "#")):
-                break
-        if owner is None or ABSTRACT_CLASS.search(owner.group(2)) or ABSTRACT_BASES.search(owner.group(3) or ""):
-            return None
+        return None
     # The signature, which can span lines, ends at the first added line ending in a colon.
     signature, position = first, index
     while not re.search(r":\s*(?:#.*)?$", rows[position].value.rstrip("\n")) and \
@@ -337,7 +334,7 @@ def stubs(files):
     """(advisories, paths whose patch could not be read, advisories left out by the bound)."""
     found, unread = [], []
     for file in files:
-        if is_test(file.path) or DOC_PATH.search(file.path) or VENDORED.search(file.path):
+        if is_test(file.path) or DOC_PATH.search(file.path) or VENDORED.search(file.path) or TEMPLATES.search(file.path):
             continue
         if file.status in ("removed", "deleted", "D"):
             continue
@@ -368,7 +365,8 @@ def check(files, title, description, kind):
         result["description"] = kind
     else:
         claim = tests_claim(title, description)
-        if claim is not None and not any(is_test(f.path) for f in files):
+        if claim is not None and not any(is_test(f.path) or INLINE_TEST.search(f.patch or "") or f.patch_unavailable
+                                         for f in files):
             advisories.append({"check": "tests-claimed", "claim": claim[:CLAIM_CHARS],
                                "detail": "The description says tests were added or updated, "
                                          "and no changed path looks like a test."})

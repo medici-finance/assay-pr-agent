@@ -31,6 +31,13 @@ class TestsClaimedTests(unittest.TestCase):
                 [row] = checks(result, "tests-claimed")
                 self.assertEqual(row["claim"], text.rstrip("."))
 
+    def test_tests_inside_a_source_file_or_in_other_layouts_back_the_claim(self):
+        for files in ([added("src/tokenizer.rs", "#[cfg(test)]", "mod tests {}")],
+                      [added("src/app/login.ts", "x"), added("cypress/e2e/login.cy.ts", "x")]):
+            with self.subTest(paths=[f.path for f in files]):
+                result = claims.check(files, "Add unit tests for the tokenizer", "Adds unit tests.", "author")
+                self.assertEqual(checks(result, "tests-claimed"), [])
+
     def test_the_title_can_make_the_claim(self):
         result = claims.check([added("src/app/cache.py", "x = 1")], "Add tests for the cache", "Small fix.", "author")
         self.assertEqual(len(checks(result, "tests-claimed")), 1)
@@ -48,7 +55,10 @@ class TestsClaimedTests(unittest.TestCase):
                      "Adds a retry; tested manually.", "Update the test runner flags.",
                      "Update the lockfile so tests pass on CI.", "Add tests to the CI matrix.",
                      "Adds a new test command to the CLI.", "Add A/B test for the checkout button.",
-                     "Add a smoke-test endpoint.", "Add test IDs to buttons.", "Add speed test page."):
+                     "Add a smoke-test endpoint.", "Add test IDs to buttons.", "Add speed test page.",
+                     "Tests added: no", "Tests updated? N/A", "### Tests added/updated\n\nFixes the retry.",
+                     "Adds a parser for JUnit test reports.", "Show new test failures in the summary.",
+                     "Update mypy config to exclude tests.", "Include tests in the coverage report."):
             with self.subTest(text=text):
                 result = claims.check([added("src/app/cache.py", "x = 1")], "Fix cache", text, "author")
                 self.assertEqual(checks(result, "tests-claimed"), [])
@@ -105,6 +115,10 @@ class ScopeTests(unittest.TestCase):
         unread = [added("src/users/store.py", "x"), source.File("src/jobs/sync.py", "", "modified", absent=True)]
         result = claims.check(unread, "Rename fetch_user", "In the users store.", "author")
         self.assertEqual(checks(result, "scope"), [])
+        camel = [added("src/profile/EditForm.tsx", "x"),
+                 added("src/hooks/useQueryCache.ts", "client.invalidateQueries(userKey)")]
+        result = claims.check(camel, "Fix stale invalidation on profile edits", "Profile edits kept old data.", "author")
+        self.assertEqual(checks(result, "scope"), [])
         beside = [added("src/fetch/latest.py", "x"), added("src/fetch/http.py", "x"), added("src/ui/lookup_view.py", "x")]
         result = claims.check(beside, "Fix latest lookup", "The lookup view showed stale data.", "author")
         self.assertEqual(checks(result, "scope"), [])
@@ -129,7 +143,6 @@ class StubTests(unittest.TestCase):
             added("app/h.go", "func Load() int {", "\tpanic(\"not implemented\")", "}"),
             added("app/i.kt", "fun load(): Int = TODO()"),
             added("app/j.cs", "public int Load() { throw new NotImplementedException(); }"),
-            added("app/k.py", "class Store:", "    def load(self):", "        raise NotImplementedError()"),
         ), [("app/a.py", 1, "a new function whose whole body is pass"),
             ("app/b.py", 1, "a new function whose whole body raises NotImplementedError"),
             ("app/c.py", 1, "a new function whose whole body is pass"),
@@ -139,8 +152,7 @@ class StubTests(unittest.TestCase):
             ("app/g.py", 1, "a new function whose whole body is pass"),
             ("app/h.go", 2, "an error saying the code is not implemented"),
             ("app/i.kt", 1, "a Kotlin TODO() call"),
-            ("app/j.cs", 1, "an error saying the code is not implemented"),
-            ("app/k.py", 2, "a new function whose whole body raises NotImplementedError")])
+            ("app/j.cs", 1, "an error saying the code is not implemented")])
 
     def test_benign_controls_raise_nothing(self):
         self.assertEqual(stub_kinds(
@@ -184,6 +196,12 @@ class StubTests(unittest.TestCase):
                   "        raise NotImplementedError('read-only store')"),
             added("app/y.py", "class Repository(", "    ABC,", "):", "    def load(self):",
                   "        raise NotImplementedError"),
+            # Methods are left alone: an informal interface or a refused operation looks the same.
+            added("app/k.py", "class Store:", "    def load(self):", "        raise NotImplementedError()"),
+            added("app/z.py", "class Exporter:", "    def export(self, data) -> bytes:", "        pass"),
+            # Placeholders on purpose in templates, and a throw followed by a status literal.
+            added("templates/handler.py", "def handle(event) -> dict:", "    # TODO: implement", "    pass"),
+            added("app/aa.ts", 'if (!task) throw notFound(); setStatus("todo")'),
             added("app/t.py", "class Exporter:", "    def write(self):", '        """Subclasses must implement this."""',
                   "        raise NotImplementedError"),
         ), [])
