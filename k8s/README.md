@@ -137,8 +137,9 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
   publish: the runtime pulls by digest and ignores the tag, so a new tag on an
   old digest still runs the old build. To run a release, the same tag as the
   reviewer image, pin `…-laya:vX.Y.Z@sha256:<digest>` with the digest that
-  release's publish printed. Tags created before the Laya workflow published
-  tags have no Laya image under their name.
+  release's publish printed (the `vX.Y.Z: digest:` line of that tag's run).
+  Tags created before the Laya workflow published tags have no Laya image
+  under their name.
 
   ```sh
   kubectl apply -k k8s/laya
