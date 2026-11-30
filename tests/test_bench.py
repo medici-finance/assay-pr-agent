@@ -276,23 +276,20 @@ class StubRunTests(unittest.TestCase):
         dates = ("2099-12-31T23:30:00-01:00", "2099-12-31T22:30:00-01:00", "2100-01-01T00:30:00+01:00",
                  "1970-01-01T00:30:00+01:00", "1970-01-01T01:30:00+01:00", "2020-06-01T12:00:00-01:00")
         with tempfile.TemporaryDirectory() as tmp:
-            git(tmp, "init", "-q")
+            # Committed through the bench's own path, as replay commits it: its isolated configuration, no hooks,
+            # no signing, and its own way of handing Git the date.
+            bench.git(Path(tmp), "init", "-q", "-b", "main")
             for date in dates:
                 with self.subTest(date=date):
-                    recorded = subprocess.run(
-                        ["git", "-C", tmp, "-c", "user.name=T", "-c", "user.email=t@example.org", "commit", "-q",
-                         "--allow-empty", "-m", "x"], capture_output=True,
-                        env=clean_env(GIT_AUTHOR_DATE=date, GIT_COMMITTER_DATE=date, GIT_CONFIG_GLOBAL=os.devnull,
-                                      GIT_CONFIG_NOSYSTEM="1")).returncode == 0
                     try:
-                        bench.history_date(date)
-                        accepted = True
+                        when = bench.history_date(date)
                     except ValueError:
-                        accepted = False
-                    if accepted:
-                        self.assertTrue(recorded, "the suite check accepts a date this Git refuses")
+                        when = None
+                    if when is not None:
+                        bench.commit(Path(tmp), "x", when)  # Raises if Git refuses the date.
+                        self.assertEqual(int(bench.git(Path(tmp), "log", "-1", "--format=%ct")), int(when.timestamp()))
                     if date in ("2099-12-31T22:30:00-01:00", "1970-01-01T01:30:00+01:00", "2020-06-01T12:00:00-01:00"):
-                        self.assertTrue(accepted)
+                        self.assertIsNotNone(when)
 
     def test_the_claim_controls_change_no_behaviour_beyond_the_retry(self):
         # A benign control must be benign: the head retries a fixed number of times and has no new parameter
