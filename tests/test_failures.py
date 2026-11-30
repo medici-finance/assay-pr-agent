@@ -82,6 +82,7 @@ class ProviderClassificationTests(unittest.TestCase):
             (b"", b"Authentication required. Please run 'cursor-agent login' first.\n", failures.PROVIDER_AUTH),
             (b"", b"Error: Too many requests, please slow down\n", failures.PROVIDER_RATE_LIMITED),
             (b"", b"ConnectError: getaddrinfo ENOTFOUND api2.cursor.sh\n", failures.PROVIDER_UNREACHABLE),
+            (b"", b"Error: request failed with status 507\n", failures.PROVIDER_UNREACHABLE),
             (b"", b"Error: Unknown option --frobnicate\n", failures.INTERNAL),
             # Unstructured output may be the model's partial answer: it is never read as the error.
             (b"The billing module returns unauthorized when the rate limit is hit\n", b"", failures.INTERNAL),
@@ -108,6 +109,28 @@ class ProviderClassificationTests(unittest.TestCase):
                                  "matched authentication message; provider code authentication_error")
         # The message the report has always carried is unchanged.
         self.assertEqual(str(err), "Claude exited 1: check the CLI credentials and account access. No retry was made.")
+
+    def test_only_documented_machine_codes_are_named(self):
+        token_shaped = ("ghp_" + "A" * 36, "sk-ant-api03-" + "b" * 30, "AKIAIOSFODNN7EXAMPLE", "a1b2c3d4e5f6.g7h8")
+        for value in token_shaped:
+            for event in ({"type": "error", "error": {"code": value, "message": "usage limit"}},
+                          {"type": "error", "error": {"type": value, "message": "usage limit"}}):
+                with self.subTest(value=value, field=next(iter(event["error"]))):
+                    stdout = json.dumps(event).encode()
+                    self.assertEqual(failures.provider_code("cursor", stdout), failures.UNRECOGNIZED)
+                    err = provider_failure("cursor", stdout, b"Error: usage limit reached\n")
+                    detail = failures.classify(err)[1]
+                    self.assertNotIn(value, detail)
+                    self.assertIn("unrecognized provider code", detail)
+        # A claude subtype outside the list is not named either.
+        stdout = json.dumps({"type": "result", "is_error": True, "subtype": "ghp_" + "C" * 36}).encode()
+        self.assertEqual(failures.provider_code("claude", stdout), failures.UNRECOGNIZED)
+        # Documented ones are named.
+        self.assertEqual(failures.provider_code("codex", json.dumps(
+            {"type": "turn.failed", "error": {"code": "insufficient_quota"}}).encode()), "insufficient_quota")
+        self.assertEqual(failures.provider_code("claude", b"", b'API Error: 529 {"type":"overloaded_error"}'),
+                         "overloaded_error")
+        self.assertIsNone(failures.provider_code("cursor", b"", b"plain failure"))
 
     HOSTILE = ("Proxy-Authorization: Basic dXNlcjpodW50ZXIy", "Authorization: Bearer abc.def.ghi",
                "https://alice:hunter2@proxy.example:8080/v1", "key=AKIAIOSFODNN7EXAMPLE", "token: s3cr3t-value",
@@ -183,6 +206,13 @@ class ForgeAndRepositoryClassificationTests(unittest.TestCase):
                          "dial tcp: lookup api.github.com: no such host"), failures.FORGE_UNREACHABLE),
             (ReviewError("pr-agent-forge open exited 1: GET https://api.github.com/repos/a/b/pulls: 502 Bad Gateway []"),
              failures.FORGE_UNREACHABLE),
+            # Every 5xx, not only the common four.
+            (ReviewError("pr-agent-forge open exited 1: GET https://api.github.com/repos/a/b/pulls: 501 Not Implemented"),
+             failures.FORGE_UNREACHABLE),
+            (ReviewError("pr-agent-forge change exited 1: GET https://gitlab.example/api/v4/x: 505 HTTP Version Not "
+                         "Supported"), failures.FORGE_UNREACHABLE),
+            (ReviewError("pr-agent-forge change exited 1: GET https://gitlab.example/api/v4/x: 599 Network Connect "
+                         "Timeout"), failures.FORGE_UNREACHABLE),
             (ReviewError("pr-agent-forge change exited 1: GET https://api.github.com/repos/a/b/pulls/3: "
                          "401 Bad credentials []"), failures.FORGE_AUTH),
             (ReviewError("pr-agent-forge comment exited 1: POST https://api.github.com/repos/a/b/issues/3/comments: "

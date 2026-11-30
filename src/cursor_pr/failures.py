@@ -150,11 +150,13 @@ def provider_evidence(backend, stdout, stderr):
     return "\n".join(part[:4000] for part in parts if part.strip())
 
 
+# Every 5xx answer, as the direct HTTP path reads it: the service is there but cannot serve.
+SERVER_ERRORS = tuple(range(500, 600))
 PROVIDER_GROUPS = (
     (PROVIDER_QUOTA, QUOTA, (402,), "usage-limit message"),
     (PROVIDER_RATE_LIMITED, RATE, (429,), "rate-limit message"),
     (PROVIDER_AUTH, AUTH, (401, 403), "authentication message"),
-    (PROVIDER_UNREACHABLE, UNREACHABLE, (500, 502, 503, 504, 529), "network or service error message"),
+    (PROVIDER_UNREACHABLE, UNREACHABLE, SERVER_ERRORS, "network or service error message"),
 )
 
 
@@ -178,14 +180,34 @@ def provider_category(output):
     return provider_match(output)[0]
 
 
-MACHINE = re.compile(r"[\"']type[\"']\s*:\s*[\"']([a-z_]{3,64}_error)[\"']|\b(insufficient_quota|rate_limit_exceeded"
-                     r"|invalid_api_key|usage_limit_reached)\b")
+# The machine error codes the providers document. A code is named in a detail only when it is one of these:
+# anything else in a code field, which could as well be a token or a key, is "unrecognized code".
+MACHINE_CODES = frozenset({
+    # Anthropic API error types, which Claude Code passes through.
+    "invalid_request_error", "authentication_error", "permission_error", "not_found_error", "request_too_large",
+    "rate_limit_error", "api_error", "overloaded_error", "billing_error",
+    # Claude Code's own result subtypes for a run that stopped.
+    "error_max_turns", "error_during_execution",
+    # OpenAI API error codes, which Codex passes through.
+    "insufficient_quota", "rate_limit_exceeded", "invalid_api_key", "model_not_found", "context_length_exceeded",
+    "server_error",
+})
+UNRECOGNIZED = "unrecognized code"
+MACHINE = re.compile(r"\b(" + "|".join(sorted(MACHINE_CODES)) + r")\b")
+
+
+def known_code(value):
+    """`value` when it is a documented machine code; a fixed phrase for any other present value."""
+    if not isinstance(value, str) or not value or value in ("error", "success"):
+        return None
+    return value if value in MACHINE_CODES else UNRECOGNIZED
 
 
 def provider_code(backend, stdout, stderr=b""):
-    """The provider's own machine error code, when its output names one as a short plain token."""
+    """The provider's own machine error code, when it is one the providers document."""
     text = "\n".join(part.decode("utf-8", "replace") if isinstance(part, bytes) else str(part or "")
                      for part in (stderr, stdout))
+    unrecognized = None
     for raw in text.splitlines():
         try:
             event = json.loads(raw)
@@ -193,15 +215,18 @@ def provider_code(backend, stdout, stderr=b""):
             event = None
         if isinstance(event, dict):
             error = event.get("error")
-            for value in ((error.get("code"), error.get("type")) if isinstance(error, dict) else ()):
-                if (code := token(value)) and code != "error":
+            values = [error.get("code"), error.get("type")] if isinstance(error, dict) else []
+            if backend == "claude" and event.get("is_error") is True:
+                values.append(event.get("subtype"))
+            for value in values:
+                code = known_code(value)
+                if code == UNRECOGNIZED:
+                    unrecognized = code
+                elif code:
                     return code
-            if backend == "claude" and event.get("is_error") is True and (code := token(event.get("subtype"))) \
-                    and code != "success":
-                return code
-    # Then a code named inside the error text, such as Claude's `{"type":"authentication_error"}`.
+    # Then a documented code named inside the error text, such as Claude's `{"type":"authentication_error"}`.
     found = MACHINE.search(provider_evidence(backend, stdout, stderr))
-    return token(found.group(1) or found.group(2)) if found else None
+    return found.group(1) if found else unrecognized
 
 
 FORGE_AUTH_MARKERS = ("bad credentials", "unauthorized", "forbidden", "resource not accessible",
@@ -213,7 +238,7 @@ GIT_FETCH = re.compile(r"^git(?:-sync)?\s+(?:fetch|clone|ls-remote|pull|remote)\
 FORGE_GROUPS = (
     # A rate limit first: GitHub's secondary limit answers 403, which would otherwise read as a refusal.
     (FORGE_RATE_LIMITED, RATE + ("secondary rate limit", "abuse detection"), (429,), "rate-limit message"),
-    (FORGE_UNREACHABLE, UNREACHABLE, (500, 502, 503, 504), "network or service error message"),
+    (FORGE_UNREACHABLE, UNREACHABLE, SERVER_ERRORS, "network or service error message"),
     (FORGE_AUTH, FORGE_AUTH_MARKERS, (401, 403), "authentication message"),
 )
 

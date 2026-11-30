@@ -1540,7 +1540,8 @@ def invoke(prompt, model, anchors, limit=MAX_FINDINGS, timeout=120, *, verificat
         # A CLI that stops after the model ran (an error result, a turn or budget stop) can still report it.
         raise ModelFailure(message, models=reported_models(response.stdout, backend), category=category,
                            detail=failures.joined(message, phrase and "matched " + phrase,
-                                                  code and "provider code " + code))
+                                                  code and ("unrecognized provider code" if code == failures.UNRECOGNIZED
+                                                            else "provider code " + code)))
     try:
         if parse is not None:
             result = parse(response.stdout, anchors)
