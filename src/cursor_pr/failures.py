@@ -250,8 +250,12 @@ FORGE_GROUPS = (
 )
 
 
+URLS = re.compile(r"\b[a-z][a-z0-9+.-]*://\S+", re.I)
+
+
 def forge_match(text):
-    return matched(text, FORGE_GROUPS, after_colon=True)
+    # The request URL names the project, whose path may hold any word: only the rest is evidence.
+    return matched(URLS.sub("<url>", str(text)), FORGE_GROUPS, after_colon=True)
 
 
 def forge_category(text):

@@ -233,6 +233,11 @@ class ForgeAndRepositoryClassificationTests(unittest.TestCase):
             (ReviewError("pr-agent-forge open exited 1: GET https://api.github.com/repos/a/b/pulls: "
                          "429 Too Many Requests"), failures.FORGE_RATE_LIMITED),
             (ReviewError("pr-agent-forge comment exited 1: change is no longer open"), failures.INTERNAL),
+            # A project path is not evidence: these are an outage and a plain not-found.
+            (ReviewError("pr-agent-forge change exited 1: GET https://api.github.com/repos/acme/rate_limit/pulls/3: "
+                         "502 Bad Gateway []"), failures.FORGE_UNREACHABLE),
+            (ReviewError("pr-agent-forge change exited 1: GET https://api.github.com/repos/acme/forbidden-fruit/pulls/3: "
+                         "404 Not Found []"), failures.INTERNAL),
             (subprocess.TimeoutExpired(["pr-agent-forge", "change"], 45), failures.FORGE_UNREACHABLE),
             (httpx.HTTPStatusError("x", request=request, response=self.response(401)), failures.FORGE_AUTH),
             (httpx.HTTPStatusError("x", request=request, response=self.response(403, **{"x-ratelimit-remaining": "0"})),
