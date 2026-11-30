@@ -32,10 +32,11 @@ URI_ESCAPE = re.compile(r"%[0-9a-fA-F]{2}")
 URI_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 ALTERNATE_REFS = ("$dynamicRef", "$recursiveRef")
 REFERENCE_KEYWORDS = ("$ref", *ALTERNATE_REFS)
-# Keywords whose values are instance data, never subschemas, at any depth.
-DATA_KEYWORDS = frozenset({"default", "examples", "const", "enum", "example", "$comment", "title", "description",
-                           "required", "type", "format", "pattern", "contentMediaType", "contentEncoding",
-                           "$anchor", "$dynamicAnchor", "$vocabulary"})
+# The supported dialects' keywords that hold subschemas. Every other keyword, including unknown and
+# extension keywords such as x-*, holds data that is never evaluated as a schema.
+SCHEMA_KEYWORDS = frozenset({"items", "prefixItems", "additionalItems", "contains", "additionalProperties",
+                             "propertyNames", "unevaluatedItems", "unevaluatedProperties", "allOf", "anyOf",
+                             "oneOf", "not", "if", "then", "else", "contentSchema"})
 DEFINITIONS = frozenset({"$defs", "definitions"})
 # Keywords whose value maps names to subschemas: the names are not keywords.
 SCHEMA_MAPS = frozenset({"properties", "patternProperties", "dependentSchemas", "dependencies", *DEFINITIONS})
@@ -169,13 +170,15 @@ def ignores_properties(document):
 def subschemas(node, skip):
     """The schemas directly under one schema node, leaving out data and the keywords in skip."""
     for name, value in node.items():
-        if name in DATA_KEYWORDS or name in skip:
+        if name in skip:
             continue
         if name in SCHEMA_MAPS and isinstance(value, dict):
+            # Draft 7 dependencies may also map a name to a list of property names, which is data.
             values = value.values()
-        else:
-            # An unknown keyword may hold a subschema, so it is searched like one.
+        elif name in SCHEMA_KEYWORDS:
             values = value if isinstance(value, list) else (value,)
+        else:
+            continue
         yield from (item for item in values if isinstance(item, dict))
 
 
@@ -554,7 +557,6 @@ async def compare(forge, number, head, selected, result):
     result["capped"] |= capped
     negatives = []
     kept = []
-    shown = 0
     for index, number in enumerate(siblings):
         # Siblings the deadline could still leave unchecked: this one, those after it, and the
         # negative results that have not been confirmed yet.
@@ -603,38 +605,37 @@ async def compare(forge, number, head, selected, result):
             if await forge.snapshot(current.number) != current or await forge.target_tip(current) != tip:
                 drop_results(result)
                 return
-            result["capped"] |= len(rows) + overlap > MAX_REFS
             if overlap:
                 result["overlap"] = result.get("overlap", 0) + overlap
+            # Every confirmed row is kept until the final recheck: the row limit applies to what survives.
             added, held = [], 0
             for row in rows[:MAX_REFS]:
                 if withheld(advisory(row, label)):
                     held += 1
-                elif shown < MAX_REFS:
+                else:
                     added.append(row)
                     result["advisories"].append(row)
                     result["target_head"] = tip
-                    shown += 1
-                else:
-                    result["capped"] = True
             if held:
                 result["withheld"] = result.get("withheld", 0) + held
-            kept.append((sibling, added, overlap, held))
+            over = len(rows) + overlap > MAX_REFS
+            result["_over"] = result.get("_over", 0) + over
+            kept.append((sibling, added, overlap, held, over))
         except Capped:
             result["capped"] = True
         except FAILURES:
             result["unavailable"] += 1
-    for sibling, added, overlap, held in kept:
+    for sibling, *contribution in kept:
         # A sibling can move after its advisory was confirmed, while later siblings are compared.
         try:
             if await forge.snapshot(sibling.number) != sibling:
-                withdraw(result, added, overlap, held)
+                withdraw(result, *contribution)
         except Capped:
             result["capped"] = True
-            withdraw(result, added, overlap, held, stale=False)
+            withdraw(result, *contribution, stale=False)
         except FAILURES:
             result["unavailable"] += 1
-            withdraw(result, added, overlap, held, stale=False)
+            withdraw(result, *contribution, stale=False)
     for index, sibling in enumerate(negatives):
         # A negative result rests on the snapshot it read, so a change that moved since is disclosed.
         result["unchecked"] = len(negatives) - index
@@ -648,13 +649,14 @@ async def compare(forge, number, head, selected, result):
     result.pop("unchecked", None)
     if await forge.snapshot(current.number) != current or await forge.target_tip(current) != tip:
         drop_results(result)
+    limit_rows(result)
 
 
-def withdraw(result, added, overlap, held, *, stale=True):
+def withdraw(result, added, overlap, held, over, *, stale=True):
     """Remove what one sibling contributed, once its snapshot no longer holds or cannot be read."""
     result["stale"] += stale
     result["advisories"] = [row for row in result["advisories"] if not any(row is item for item in added)]
-    for name, amount in (("overlap", overlap), ("withheld", held)):
+    for name, amount in (("overlap", overlap), ("withheld", held), ("_over", over)):
         if amount and (left := result.get(name, 0) - amount) > 0:
             result[name] = left
         elif amount:
@@ -666,8 +668,15 @@ def withdraw(result, added, overlap, held, *, stale=True):
 def drop_results(result):
     result["stale"] += 1
     result["advisories"] = []
-    for name in ("overlap", "withheld", "target_head", "unchecked"):
+    for name in ("overlap", "withheld", "target_head", "unchecked", "_over"):
         result.pop(name, None)
+
+
+def limit_rows(result):
+    """Apply the row limit to the advisories that survived, once, however the run ended."""
+    over = result.pop("_over", 0)
+    result["capped"] |= bool(over) or len(result["advisories"]) > MAX_REFS
+    del result["advisories"][MAX_REFS:]
 
 
 async def within_deadline(work, result, deadline=None):
@@ -677,6 +686,9 @@ async def within_deadline(work, result, deadline=None):
     except TimeoutError:
         # Advisories already confirmed stay; the summary says what the deadline left unchecked.
         result["timed_out"] = True
+    finally:
+        # Also when a read error ends the run: the rows already kept must still fit the limit.
+        limit_rows(result)
 
 
 async def checked_compare(project, number, head, paths, result, headers, options):

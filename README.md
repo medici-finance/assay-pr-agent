@@ -676,8 +676,9 @@ the reference, the comparison discloses that it omitted the possible interaction
 The check validates explicitly declared Draft 7, 2019-09 and 2020-12 documents against bundled
 meta-schemas within bounded document size and depth. Alternate base URIs, schema renames, local
 indirection through other subschemas, and nested reference sites are outside its scope. A site with
-prior unresolved or nested references does not establish a new dependency. Example, default, constant
-and enumerated values are data and are not searched for references. A file with an embedded `$id` that
+prior unresolved or nested references does not establish a new dependency. Only keywords that hold subschemas
+are searched for references and embedded identifiers; examples, defaults, constants and unknown or
+extension keywords such as `x-*` are data. A file with an embedded `$id` that
 could name the configuration schema or the file itself is not compared; unrelated embedded identifiers
 are ignored. An advisory is withdrawn if its sibling moves before the final check; when the deadline
 ends the run first, an advisory rests on the confirmation made when it was found. The reviewer refetches both

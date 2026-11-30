@@ -14,6 +14,7 @@ BASE, PRODUCER, CONSUMER, MOVED = (letter * 40 for letter in "abcd")
 DIALECT = "https://json-schema.org/draft/2020-12/schema"
 CONFIG = contracts.CONFIG
 USE = "service.schema.json"
+SECOND, OTHER_USE = "e" * 40, "worker.schema.json"
 TARGET = "main"
 
 
@@ -27,7 +28,7 @@ class TestSiblingContracts(unittest.TestCase):
                 inventory_count=None, consumer_path=USE, producer_paths=None, selected=(),
                 preimages=None, tip=BASE, listing_body="", bulky=False, environment=None,
                 recorded_base=BASE, hanging=False, deadline=None, lagging_inventory=None,
-                compare_timeout=False, rewound=None):
+                compare_timeout=False, rewound=None, third_use=None):
         provider = "gitlab" if gitlab else "github"
         origin = "https://gitlab.example/prefix" if gitlab else "https://github.com"
         project = Project(provider, origin + "/org/repo", "org/repo", Path("."), frozenset({1}))
@@ -43,6 +44,11 @@ class TestSiblingContracts(unittest.TestCase):
             documents.update(extra)
         changes = {1: PRODUCER, 2: CONSUMER}
         paths = {1: producer_paths or {CONFIG: "modified"}, 2: {consumer_path: "added" if consumer_path == USE else "modified"}}
+        if third_use is not None:
+            # A second consumer, listed after the first.
+            changes[3] = SECOND
+            paths[3] = {OTHER_USE: "added"}
+            documents.update({(SECOND, CONFIG): config, (SECOND, OTHER_USE): third_use})
         for number, status in (statuses or {}).items():
             for path in paths[number]:
                 paths[number][path] = status
@@ -61,12 +67,12 @@ class TestSiblingContracts(unittest.TestCase):
                 result = {"id": 7}
             elif path == collection:
                 result = [{"iid" if gitlab else "number": n, "description" if gitlab else "body": listing_body}
-                          for n in ((1, 2, 3) if hanging else (1, 2))]
+                          for n in ((1, 2, 3) if hanging or third_use is not None else (1, 2))]
                 if many:
                     headers = {"X-Next-Page": "2"}
             elif path == collection + "/3" and hanging:
                 await asyncio.sleep(30)
-            elif path in (collection + "/1", collection + "/2"):
+            elif path in (collection + "/1", collection + "/2", collection + "/3"):
                 number = int(path[-1])
                 reads[number] = reads.get(number, 0) + 1
                 head = (head_reads or {}).get((number, reads[number]), changes[number])
@@ -120,7 +126,7 @@ class TestSiblingContracts(unittest.TestCase):
                 elif refs[0] == tip:
                     result = {"id": (preimages or {}).get(refs[1], BASE)}
                 else:
-                    self.assertEqual(set(refs), {PRODUCER, CONSUMER})
+                    self.assertTrue(set(refs) <= set(changes.values()))
                     result = {"id": common}
             elif path.startswith("/compare/"):
                 left, right = path.removeprefix("/compare/").split("...")
@@ -128,7 +134,7 @@ class TestSiblingContracts(unittest.TestCase):
                 if left in (BASE, tip):
                     result = {"merge_base_commit": {"sha": (preimages or {}).get(right, BASE)}}
                 else:
-                    self.assertEqual({left, right}, {PRODUCER, CONSUMER})
+                    self.assertTrue({left, right} <= set(changes.values()))
                     result = {"merge_base_commit": {"sha": common}}
                 if request.url.params.get("page") in (None, "1"):
                     # The first page lists every changed file with its patch.
@@ -267,6 +273,31 @@ class TestSiblingContracts(unittest.TestCase):
                 report, _ = self.compare(use=use)
                 self.assertEqual(report["advisories"], [])
                 self.assertTrue(report["unsupported_reference_scope"])
+
+    def test_rows_limit_applies_after_a_sibling_that_filled_it_moves(self):
+        many = schema(properties={f"site{n}": {"$ref": "config.schema.json#/properties/region"}
+                                  for n in range(contracts.MAX_REFS)})
+        one = schema(properties={"select": {"$ref": "config.schema.json#/properties/region"}})
+        # Sibling 2 fills the limit, then moves before the final recheck.
+        report, _ = self.compare(use=many, third_use=one, head_reads={(2, 4): MOVED})
+        self.assertEqual([row["consumer"] for row in report["advisories"]], [3], report)
+        self.assertFalse(report["capped"])
+        self.assertNotIn("_over", report)
+        # When nothing moves, the limit still holds and is disclosed.
+        report, _ = self.compare(use=many, third_use=one)
+        self.assertEqual(len(report["advisories"]), contracts.MAX_REFS)
+        self.assertTrue(report["capped"])
+
+    def test_extension_keyword_data_is_neither_a_reference_nor_an_embedded_resource(self):
+        use = schema(**{"x-metadata": {"$id": "config.schema.json", "owner": {"$ref": "#/elsewhere"}}},
+                     properties={"select": {"$ref": "config.schema.json#/properties/region"},
+                                 "other": {"type": "string", "x-origin": {"$ref": "#/a"}}})
+        previously = schema(**{"x-metadata": {"$id": "config.schema.json", "$ref": "#/b"}},
+                            properties={"other": {"type": "string", "x-origin": {"$ref": "#/a"}}})
+        report, _ = self.compare(use=use, extra={(BASE, USE): previously}, statuses={2: "modified"})
+        self.assertEqual(len(report["advisories"]), 1, report)
+        self.assertNotIn("unsupported_reference_scope", report)
+        self.assertNotIn("indirection", report)
 
     def test_sibling_that_moves_after_its_advisory_is_confirmed_is_withdrawn(self):
         # Reads of sibling 2: listing snapshot, after its inventory, at confirmation, and the final recheck.
