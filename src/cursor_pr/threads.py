@@ -481,9 +481,9 @@ class GitLab:
         author = (first.get("author") or {}).get("id")
         thread = own_thread(dict(body=body, path=position.get("new_path"), line=position.get("new_line"),
                                  author=author), self.me)
-        if thread is None or first.get("resolvable") is not True:
-            return None
-        thread.update(id=row["id"], reply_to=row["id"], resolved=first.get("resolved") is not False)
+        if thread is None or first.get("resolvable") is not True or not isinstance(first.get("resolved"), bool):
+            return None  # Not ours, or not known whether it is resolved: left alone.
+        thread.update(id=row["id"], reply_to=row["id"], resolved=first["resolved"])
         replies = [dict(author=(note.get("author") or {}).get("id"), body=str(note.get("body") or ""),
                         hidden=note.get("system") is True) for note in notes[1:]]
         return summarize(thread, replies, self.me, len(notes))

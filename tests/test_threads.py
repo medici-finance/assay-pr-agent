@@ -873,6 +873,24 @@ class RefusalTests(Harness):
             self.assertEqual(self.reconcile("github", plan, evidence)["thread_reconciliation"], "failed")
         self.assertFalse(thread["resolved"])
 
+    def test_a_gitlab_discussion_of_unknown_resolution_is_left_alone(self):
+        forge = self.setup_forge("gitlab")
+        forge.thread()
+        original = forge.gitlab
+
+        def unknown(request, url, method):
+            response = original(request, url, method)
+            if method == "GET" and "/discussions?" in url:
+                rows = response.json()
+                for row in rows:
+                    row["notes"][0].pop("resolved")
+                return httpx.Response(200, json=rows)
+            return response
+        forge.gitlab = unknown
+        report = self.run_twice("gitlab")
+        self.assertEqual((report["thread_states"], forge.writes), ({}, []))
+        self.assertEqual(list((self.state / "thread-reconciliation").glob("*.resolved")), [])
+
     def test_the_shown_files_are_prepared_once_per_run(self):
         forge = self.setup_forge("github")
         for _ in range(3):
