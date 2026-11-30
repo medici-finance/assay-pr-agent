@@ -1759,7 +1759,11 @@ def execute_review(args, verification_resources):
     # rule report is changed only for rules the target holds, as without the option.
     proposed_rules = (args.proposed_guidance_pass and not args.explain_dropped and unguided is not None
                       and review_rules.changed_rules(change.files, {path for path, lines in unguided[2].items() if lines}))
-    target_withheld = guidance_target.withheld(args, change, root) if found_rules or proposed_rules else None
+    # A private review reads the default branch once: the same value decides the guidance and the seal.
+    sealed_default = (guidance_target.forge_default_branch(getattr(args, "forge_project", None))
+                      if expected_head is not None and args.change else guidance_target.READ)
+    target_withheld = (guidance_target.withheld(args, change, root, sealed_default)
+                       if found_rules or proposed_rules else None)
     if found_rules and target_withheld:
         guidance, rule_report = [], review_rules.withheld(rule_report, target_withheld)
     if guidance:
@@ -1920,11 +1924,10 @@ def execute_review(args, verification_resources):
     # Recorded once every pass has settled what guidance it sent, so the digest names only rules
     # each completed pass actually carried.
     if "review_revisions" in report and review_rules.settled(rule_report):
-        # The default branch decides whether guidance applies at all, so it is part of the record.
-        default_branch = guidance_target.forge_default_branch(getattr(args, "forge_project", None))
-        if default_branch is not None:
-            report["review_revisions"].update(default_branch=default_branch, guidance=review_rules.digest(
-                guidance, rule_report, default_branch))
+        # The default branch decided whether guidance applies at all, so it is part of the record.
+        if isinstance(sealed_default, str):
+            report["review_revisions"].update(default_branch=sealed_default, guidance=review_rules.digest(
+                guidance, rule_report, sealed_default))
     if completed and not all_findings_dropped:
         report["severity_counts"] = severity.counts(findings)
     findings.sort(key=severity.rank)
@@ -2124,6 +2127,14 @@ def review_and_publish(args, *, replacement=False, keep_original=False):
     report.pop("outcomes", None)
     if not os.getenv("REVIEW_STATE_DIR"):
         report.pop("_outcome_plan", None)
+    elif not os.path.isdir(state_dir()):  # False, never an error, when the path cannot even be looked up.
+        # Findings are tracked only in an existing directory: say so once, rather than fail after the post.
+        report.pop("_outcome_plan", None)
+        # Only where a defect review would have tracked its findings, and once for the original and its replacement.
+        if args.post and args.outcome_evidence and not getattr(args, "untracked_said", False):
+            args.untracked_said = True
+            print(f"cursor-review: findings are not tracked: REVIEW_STATE_DIR {str(state_dir())!r} is not a directory "
+                  "this review can reach", file=sys.stderr)
     elif args.post and args.outcome_evidence:
         try:
             # The plan reads no ledger. The ledger is touched only after the post.

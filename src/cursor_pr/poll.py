@@ -667,8 +667,10 @@ def private_result(stdout, head):
             context["setting_groups"] = groups
         # A review-policy change is a governance finding the model never sees: it keeps the
         # review from being clean evidence even when the model and scanners report nothing.
-        if policy_rows := report.get("policy_findings"):
-            context["policy_findings"] = len(policy_rows) if isinstance(policy_rows, list) else 1
+        # Always recorded, zero included: the ledger reads a review without the count as one
+        # stored by an earlier version that did not keep it.
+        policy_rows = report.get("policy_findings") or []
+        context["policy_findings"] = len(policy_rows) if isinstance(policy_rows, list) else 1
         if omitted:
             return dict(head=head, state=incomplete(state), findings=bounded, omitted_findings=omitted, **context)
         result = dict(head=head, state=state, findings=findings, **context)

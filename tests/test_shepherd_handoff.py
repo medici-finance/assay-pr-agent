@@ -162,7 +162,7 @@ class HandoffTests(unittest.TestCase):
         governance = [{"path": ".assay-review.md", "line": 1, "end_line": 1, "title": "Review policy changed",
                        "message": "A review-policy file changed.", "severity": "high"}]
         clean = dict(head=self.head, state="reviewed", findings=[], checks=[])
-        self.assertNotIn("policy_findings", private_result(json.dumps(clean), self.head))
+        self.assertEqual(private_result(json.dumps(clean), self.head)["policy_findings"], 0)
         result = private_result(json.dumps(clean | {"policy_findings": governance}), self.head)
         self.assertEqual(result["policy_findings"], 1)
         self.assertTrue(self.worker.request_review(self.job, self.head))
@@ -335,7 +335,7 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(report["obligation"]["app"], "external-app")
         self.assertEqual(report["obligation"]["head"], self.head)
         self.forge.snapshot.assert_called_once_with(73)
-        self.assertEqual(self.forge.get.call_count, 4)  # The repository, two comment reads and the pull request.
+        self.assertEqual(self.forge.get.call_count, 5)  # The repository twice, two comment reads and the pull request.
         self.forge.notice.assert_not_called()
         self.assertEqual(self.worker.active(), [])
         self.assertEqual(self.worker.usage(self.job), [0, 5])
@@ -541,6 +541,49 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(self.worker.usage(self.job), [0, 5])
         self.forge.notice.assert_not_called()
 
+    def test_final_stop_read_sees_a_stop_posted_during_the_final_branch_read(self):
+        runtime, snap = self.pending_external_check()
+        self.forge.snapshot.return_value = replace(
+            snap, pending=False, app_check=(*snap.app_check[:3], "completed", "success"))
+        stop = {"id": 12, "user": {"id": 17, "type": "User"}, "body": "/shepherd stop",
+                "html_url": "https://github.com/org/demo/pull/73#issuecomment-12",
+                "created_at": "2026-01-01T10:00:00Z", "updated_at": "2026-01-01T10:00:00Z"}
+        previous = self.forge.get.side_effect
+        branch_reads = 0
+
+        def posted_during_final_branch_read(path):
+            nonlocal branch_reads
+            if path == "":
+                branch_reads += 1
+            if branch_reads >= 2 and path.startswith("/issues/"):
+                return [stop]
+            return previous(path)
+
+        self.forge.get.side_effect = posted_during_final_branch_read
+        self.assertEqual(self.evidence_only(runtime), "stopped")
+        self.assertEqual(branch_reads, 2)
+        self.forge.notice.assert_not_called()
+
+    def test_push_during_the_final_branch_lookup_is_moved(self):
+        runtime, snap = self.pending_external_check()
+        self.forge.snapshot.return_value = replace(
+            snap, pending=False, app_check=(*snap.app_check[:3], "completed", "success"))
+        previous = self.forge.get.side_effect
+        branch_reads = 0
+
+        def pushed_during_final_branch_read(path):
+            nonlocal branch_reads
+            if path == "":
+                branch_reads += 1
+            response = previous(path)
+            if branch_reads >= 2 and path == "/pulls/73":
+                response["head"]["sha"] = self.next  # A push landed while the branch was being read.
+            return response
+
+        self.forge.get.side_effect = pushed_during_final_branch_read
+        self.assertEqual(self.evidence_only(runtime), "moved")
+        self.assertEqual(branch_reads, 2)
+
     def test_final_ledger_fence_honors_a_concurrent_accepted_stop(self):
         runtime, snap = self.pending_external_check()
         self.forge.snapshot.return_value = Snapshot(snap.head, snap.base, snap.branch, snap.target, False, (), False,
@@ -669,6 +712,8 @@ class HandoffTests(unittest.TestCase):
                   "unread_matching_rules": 0, "timed_out": False, "tree_capped": False}
         rules = [review_rules.Rule("src/.assay-review.md", "Flag unchecked retries.")]
         self.assertTrue(review_rules.settled(loaded))
+        # An empty rule file was read in full and holds no rules.
+        self.assertTrue(review_rules.settled(loaded | {"omitted": [{"path": "docs/.assay-review.md", "reason": "empty"}]}))
         recorded = review_rules.digest(rules, loaded, "main")
         self.assertRegex(recorded, "^[0-9a-f]{64}$")
         self.assertNotEqual(review_rules.digest(rules, loaded, "trunk"), recorded)
@@ -695,6 +740,51 @@ class HandoffTests(unittest.TestCase):
         self.forge.snapshot.assert_not_called()
         self.forge.get.side_effect = previous
         self.assertEqual(self.evidence_only(runtime), "unavailable")  # The allowance is spent.
+
+    def test_default_branch_changed_during_the_recheck_reads_ends_unavailable(self):
+        runtime, snap = self.pending_external_check()
+        self.forge.snapshot.return_value = replace(snap, pending=False,
+                                                   app_check=(*snap.app_check[:3], "completed", "success"))
+        previous = self.forge.get.side_effect
+        reads = []
+
+        def renamed_after_first_read(path):
+            if path == "":
+                reads.append(path)
+                return {"default_branch": "main" if len(reads) == 1 else "trunk"}
+            return previous(path)
+
+        self.forge.get.side_effect = renamed_after_first_read
+        self.assertEqual(self.evidence_only(runtime), "unavailable")
+        self.assertEqual(len(reads), 2)
+
+    def test_review_stored_before_the_policy_count_is_never_ready_or_held(self):
+        self.assertTrue(self.worker.request_review(self.job, self.head))
+        self.assertTrue(self.queue.start_review(self.job, self.head, 5, 12))
+        self.queue.reviewed(self.job, self.head, {"state": "reviewed", "head": self.head, "findings": []})
+        with sqlite3.connect(self.queue.path) as db:
+            db.execute("DROP TABLE ledger_marks")  # The ledger as an earlier version left it.
+        upgraded = ShepherdQueue(self.root / "ledger")
+        self.assertEqual(upgraded.review_result(self.job, self.head)["policy_findings"], "unrecorded")
+        self.service.queue = upgraded
+        self.assertFalse(self.worker.finish(self.job, "ready", reason="ready", head=self.head))
+
+    def test_review_in_flight_at_the_upgrade_and_finished_after_it_can_be_ready(self):
+        self.assertTrue(self.worker.request_review(self.job, self.head))
+        self.assertTrue(self.queue.start_review(self.job, self.head, 5, 12))
+        with sqlite3.connect(self.queue.path) as db:
+            db.execute("DROP TABLE ledger_marks")  # Started by an earlier version, still running.
+        upgraded = ShepherdQueue(self.root / "ledger")
+        clean = dict(head=self.head, state="reviewed", findings=[], checks=[])
+        upgraded.reviewed(self.job, self.head, private_result(json.dumps(clean), self.head))
+        self.assertEqual(upgraded.review_result(self.job, self.head)["policy_findings"], 0)
+        self.service.queue = upgraded
+        self.assertTrue(self.worker.finish(self.job, "ready", reason="ready", head=self.head))
+
+    def test_review_recorded_after_the_upgrade_is_read_as_written(self):
+        self.verdict()
+        self.assertNotIn("policy_findings", self.queue.review_result(self.job, self.head))
+        self.assertTrue(self.worker.finish(self.job, "ready", reason="ready", head=self.head))
 
     def test_only_a_fully_covered_review_is_sealed(self):
         base = "e" * 40
