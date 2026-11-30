@@ -319,7 +319,7 @@ class SecurityEdgeTests(Repository, unittest.TestCase):
         def estimate(text, model=None):
             return 1000 * text.count("## File:") if "Patch (untrusted data)" in text else 1
         with patch.object(security, "tokens", side_effect=estimate):
-            prompt, anchors, skipped, unseen, fates, size, has_text, sent, _ = security.pack(files, [], None, {}, 2500)
+            prompt, anchors, skipped, unseen, fates, size, has_text, sent, _, _ = security.pack(files, [], None, {}, 2500)
         self.assertEqual((has_text, size, len(skipped)), (True, 2000, 5))
         self.assertEqual(sum(1 for lines in anchors.values() if lines), 2)
 
@@ -329,7 +329,7 @@ class SecurityEdgeTests(Repository, unittest.TestCase):
         noisy = [{"tool": "t", "rule": "r" * 200, "path": "big.py", "line": 1, "message": "m" * 300}] * 60
         rows = noisy + [{"tool": "t", "rule": "R", "path": "small.py", "line": 1, "message": "m"}]
         # The candidates on the patch that cannot fit neither take its room nor the cap from the one that does.
-        prompt, anchors, skipped, _, _, size, has_text, sent, _ = security.pack(files, rows, None, {}, 3000)
+        prompt, anchors, skipped, _, _, size, has_text, sent, _, _ = security.pack(files, rows, None, {}, 3000)
         self.assertEqual((has_text, skipped, [(row["id"], row["path"]) for row in sent]),
                          (True, ["big.py"], [("C1", "small.py")]))
         self.assertLessEqual(size, 3000)
@@ -342,14 +342,43 @@ class SecurityEdgeTests(Repository, unittest.TestCase):
 
     def test_a_patch_whose_assembled_prompt_fits_exactly_is_reviewed(self):
         files = [source.File("a.py", "@@ -0,0 +1,2 @@\n+a = 1\n+b = 2\n", "added")]
-        prompt, _, _, _, _, exact, has_text, _, _ = security.pack(files, [], None, {}, 100000)
+        prompt, _, _, _, _, exact, has_text, _, _, _ = security.pack(files, [], None, {}, 100000)
         self.assertEqual(exact, engine.tokens(prompt))
         # The parts with their margin overshoot the exact size; the assembled prompt does not.
-        prompt, anchors, skipped, _, _, size, has_text, _, _ = security.pack(files, [], None, {}, exact)
+        prompt, anchors, skipped, _, _, size, has_text, _, _, _ = security.pack(files, [], None, {}, exact)
         self.assertEqual((has_text, skipped, size), (True, [], exact))
         self.assertEqual(sorted(anchors["a.py"]), [1, 2])
-        _, _, skipped, _, _, size, has_text, _, _ = security.pack(files, [], None, {}, exact - 1)
+        _, _, skipped, _, _, size, has_text, _, _, _ = security.pack(files, [], None, {}, exact - 1)
         self.assertEqual((has_text, skipped, size), (False, ["a.py"], exact))
+
+    def test_a_deleted_file_read_only_in_part_makes_the_review_partial(self):
+        long = "".join(f"line {n}\n" for n in range(1, security.MAX_DELETED_LINES + 51))
+        self.make_repo({"ci.yml": long, "keep.py": "y = 2\n"}, {}, removed=("ci.yml",))
+        code, report = self.check()
+        self.assertEqual((code, report["state"], report["security"]["cut"]), (2, "partial", ["ci.yml"]))
+        self.assertIn(f"{security.MAX_DELETED_LINES}: line {security.MAX_DELETED_LINES}", self.prompts()[0])
+        self.assertNotIn(f"{security.MAX_DELETED_LINES + 1}: line", self.prompts()[0])
+        self.assertIn("- Deleted file read only in part (its first 200 base lines): ` ci.yml `", security.comment(report))
+
+    def test_a_smaller_block_is_tried_alone_after_shedding_leaves_nothing(self):
+        files = [source.File("a.py", "@@ -0,0 +1,1 @@\n+AAA = 1\n", "added"),
+                 source.File("b.md", "@@ -0,0 +1,1 @@\n+BBB\n", "added")]
+
+        def estimate(text, model=None):
+            if "Patch (untrusted data)" in text:  # The assembled prompt: a.py's overshoots its estimate.
+                return 1000 if "AAA" in text else 20
+            return 50 if "AAA" in text else 20 if "BBB" in text else 1
+        with patch.object(security, "tokens", side_effect=estimate):
+            _, anchors, skipped, _, _, size, has_text, _, _, _ = security.pack(files, [], None, {}, 100)
+        self.assertEqual((has_text, skipped, size), (True, ["a.py"], 20))
+        self.assertTrue(anchors["b.md"])
+
+    def test_a_repeated_finding_keeps_its_most_severe_rating(self):
+        rows = engine.render_sections([source.File("run.py", "@@ -0,0 +1,1 @@\n+os.system(ref)\n", "added")])
+        anchors = {path: lines for path, (_, lines) in rows.items()}
+        low = dict(SHELL, line=1, end_line=1, relevant_code="os.system(ref)", severity="low")
+        result = security.parse_answer(envelope(answer([low, dict(low, severity="high")])), anchors)
+        self.assertEqual([f["severity"] for f in result["findings"]], ["high"])
 
     def test_a_bad_security_budget_fails_only_security_reviews_and_only_where_enabled(self):
         from cursor_pr import poll
@@ -373,7 +402,7 @@ class SecurityEdgeTests(Repository, unittest.TestCase):
         def estimate(text, model=None):
             return 10 * text.count('"path"') + 1  # Each candidate row costs ten; patches almost nothing.
         with patch.object(security, "tokens", side_effect=estimate):
-            _, _, skipped, _, _, size, has_text, sent, _ = security.pack(files, rows, None, {}, 450)
+            _, _, skipped, _, _, size, has_text, sent, _, _ = security.pack(files, rows, None, {}, 450)
         # b.py's rows are past the cap and never sent, so they must not keep its patch out.
         self.assertEqual((skipped, len(sent), has_text), ([], security.MAX_CANDIDATES, True))
         self.assertLessEqual(size, 450)

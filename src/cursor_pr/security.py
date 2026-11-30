@@ -179,7 +179,7 @@ def deleted_excerpts(files):
             text = (f"## Deleted file {json.dumps(f.path, ensure_ascii=False)} at the base"
                     + (f", first {MAX_DELETED_LINES} of {len(lines)} lines" if len(kept) < len(lines) else "") + "\n"
                     + "\n".join(f"{number}: {engine.without_line_ending(value)}" for number, value in kept.items()))
-            excerpts[f.path] = (text, kept)
+            excerpts[f.path] = (text, kept, len(kept) < len(lines))
     return excerpts
 
 
@@ -196,7 +196,7 @@ def pack(files, candidate_rows, policy_text, raw_context, limit, model=None):
     deleted = deleted_excerpts(files)
     # One block per file: a head patch, or a deleted file's base lines.
     blocks = {path: text for path, (text, _) in rendered.items() if text is not None}
-    blocks.update({path: text for path, (text, _) in deleted.items()})
+    blocks.update({path: text for path, (text, _, _) in deleted.items()})
     trusted = INSTRUCTIONS + (POLICY_HEADER + policy_text.strip() + "\n" if policy_text else "")
 
     def numbered(paths):
@@ -240,16 +240,6 @@ def pack(files, candidate_rows, policy_text, raw_context, limit, model=None):
             charged += min(len(by_path.get(path, ())), MAX_CANDIDATES - charged)
         else:
             skipped.append(path)
-    smallest_prompt = None
-    if not shown and skipped:
-        # The parts were estimated apart, with a margin. The smallest block may still fit when the whole
-        # prompt is measured: then it is reviewed, not reported over the limit.
-        smallest = min(skipped, key=costs.__getitem__)
-        smallest_prompt = assemble([smallest])
-        if tokens(smallest_prompt, model) <= limit:
-            skipped.remove(smallest)
-            shown.append(smallest)
-            used = limit  # No room is left for context.
     dropped = [{"name": name, "state": "dropped"} for name in CONTEXT]
     with_context = True
     while shown:  # Each pass that does not fit sheds the context once, then one block, so this ends.
@@ -266,16 +256,25 @@ def pack(files, candidate_rows, policy_text, raw_context, limit, model=None):
             continue
         skipped.append(shown.pop())
         used -= costs[skipped[-1]]
+    if not shown and skipped:
+        # Nothing fits by the estimates of its parts, or shedding left nothing. The parts were estimated
+        # apart, with a margin, so the smallest block alone may still fit when the whole prompt is
+        # measured: then it is reviewed, without context, not reported over the limit.
+        smallest = min(skipped, key=costs.__getitem__)
+        prompt = assemble([smallest])
+        estimate, fates = tokens(prompt, model), dropped
+        if estimate <= limit:
+            skipped.remove(smallest)
+            shown.append(smallest)
     if not shown:
-        # Not one block fits: report what the smallest whole prompt would cost, not the empty one.
-        if smallest_prompt is None and skipped:
-            smallest_prompt = assemble([min(skipped, key=costs.__getitem__)])
-        prompt = smallest_prompt if smallest_prompt is not None else assemble([])
-        return (prompt, {path: {} for path in rendered}, sorted(skipped), unseen, dropped,
-                tokens(prompt, model) if skipped else 0, False, [], {})
+        # Not one block fits: the estimate is what the smallest whole prompt would cost, not the empty one.
+        return (prompt if skipped else assemble([]), {path: {} for path in rendered}, sorted(skipped), unseen,
+                dropped, estimate if skipped else 0, False, [], {}, [])
     anchors = {path: (rendered[path][1] if path in shown and path not in deleted else {}) for path in rendered}
     base_anchors = {path: deleted[path][1] for path in shown if path in deleted}
-    return prompt, anchors, sorted(skipped), unseen, fates, estimate, True, numbered(shown), base_anchors
+    # A deleted file shown only in part is coverage lost: the caller names it and the review is partial.
+    cut = sorted(path for path in base_anchors if deleted[path][2])
+    return prompt, anchors, sorted(skipped), unseen, fates, estimate, True, numbered(shown), base_anchors, cut
 
 
 def context_text(raw, allowance, model):
@@ -374,13 +373,19 @@ def parse_answer(raw, anchors, *, candidate_ids=(), base_anchors=None):
                 valid.update(rule=rule, uncertain=uncertain, title=valid["title"][:LIMITS["title"]],
                              message=valid["message"][:LIMITS["introduced"]])
                 # The same lines and rule reported twice are one finding: a repeat must not take a slot.
-                key = (valid["path"], valid.get("side", "head"), valid["line"], valid["end_line"], rule.casefold())
-                if key not in seen_findings:
-                    seen_findings.add(key)
-                    findings.append(valid)
+                findings.append(valid)
                 continue
         dropped.append(why)
     findings.sort(key=severity.rank)
+    # The same lines and rule reported twice are one finding, kept at its most severe rating, and a
+    # repeat takes no slot. The sort is stable, so the model's order stands among equals.
+    distinct = []
+    for valid in findings:
+        key = (valid["path"], valid.get("side", "head"), valid["line"], valid["end_line"], valid["rule"].casefold())
+        if key not in seen_findings:
+            seen_findings.add(key)
+            distinct.append(valid)
+    findings = distinct
     for extra in findings[MAX_FINDINGS:]:
         dropped.append({"path": extra["path"], "line": extra["line"], "reason": engine.OVER_LIMIT})
     findings = findings[:MAX_FINDINGS]
@@ -512,6 +517,8 @@ def comment(report, *, receipt_lines=()):
         sections.append((["", "**Scanner coverage**", "", f"Changed files no per-file scanner covers: {len(unsupported)}."], lines))
     unseen = details.get("unseen", [])
     outside = ([safe(f"- Not reviewed (token limit): {fence(path, 200)}") for path in details.get("skipped", [])]
+               + [safe(f"- Deleted file read only in part (its first {MAX_DELETED_LINES} base lines): {fence(path, 200)}")
+                  for path in details.get("cut", [])]
                + [safe(f"- Not reviewed, no text patch: {fence(path, 200)}") for path in unseen]
                + [safe(f"- Outside review coverage: {fence(path, 200)}") for path in report.get("omitted", [])
                   if path not in unseen])

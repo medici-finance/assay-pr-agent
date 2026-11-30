@@ -2175,7 +2175,7 @@ def security_review(args, change, files, all_files, checks, static, qualgen, dri
     candidate_rows = security.candidates(checks, static, anchors_all)
     scans, unsupported = security.coverage(files, checks, static)
     limit = args.max_input_tokens
-    prompt, anchors, skipped, unseen, fates, estimated, has_text, sent, base_anchors = security.pack(
+    prompt, anchors, skipped, unseen, fates, estimated, has_text, sent, base_anchors, cut = security.pack(
         files, candidate_rows, policy_text, raw, limit, args.model)
     # Candidates on patches left out for the budget, or past the cap, were not sent and are not assessed.
     candidates_omitted = len(candidate_rows) - len(sent)
@@ -2190,7 +2190,7 @@ def security_review(args, change, files, all_files, checks, static, qualgen, dri
     details = {"policy": policy_report, "policy_edited": security.edits_policy(change.files),
                "candidates": candidate_rows, "candidates_omitted": candidates_omitted, "assessments": [],
                "scanners": scans, "unsupported": unsupported, "skipped": skipped, "unseen": unseen,
-               "context": fates, "answered": False}
+               "context": fates, "answered": False, "cut": cut}
     report = {"provider": backend, "source": change.identity, "head": change.head, "model": args.model or f"{backend}-default",
               "estimated_input_tokens": estimated, "max_input_tokens": limit, "prompt_limit": limit,
               "model_invocations": 0, "cache_hit": False, "omitted": omitted, "checks": checks,
@@ -2229,7 +2229,7 @@ def security_review(args, change, files, all_files, checks, static, qualgen, dri
         details.update(answered=True, assessments=answer["assessments"])
         report.update(findings=answer["findings"], dropped=answer["dropped"], cache_hit=row["state"] == "cached",
                       severity_counts=severity.counts(answer["findings"]))
-    incomplete = bool(omitted or skipped or lost
+    incomplete = bool(omitted or skipped or lost or cut
                       or any(c["state"] != "complete" for c in [*checks, *static.values()]))
     report["state"] = "partial" if incomplete else ("reviewed" if has_text else "empty")
     return report, 2 if incomplete else 0
