@@ -2324,8 +2324,8 @@ def security_review(args, change, files, all_files, checks, static, qualgen, dri
     limit = args.max_input_tokens
     prompt, anchors, skipped, unseen, fates, estimated, has_text, sent, base_anchors, cut = security.pack(
         files, candidate_rows, policy_text, raw, limit, args.model)
-    # Candidates on patches left out for the budget, or past the cap, were not sent and are not assessed.
-    # Every qualifying diagnostic the prompt left out, for the budget or the cap, is kept for publication.
+    # A qualifying diagnostic the prompt left out (its patch was not sent, the cap was reached, or the
+    # candidates were shed to fit) is not assessed, and is kept for publication as such.
     left = Counter(json.dumps({key: value for key, value in row.items() if key != "id"}, sort_keys=True)
                    for row in sent)
     unsent = []
