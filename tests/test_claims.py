@@ -103,11 +103,15 @@ class TestsClaimedTests(unittest.TestCase):
                       "     x = " + "'" * 3 + "\n+    # TODO: implement more\n     \n")
         self.assertEqual(stub_kinds(source.File("app/doc.py", patch_text, "modified")), [])
 
-    def test_follow_ups_from_164_a_named_test_file_anchors_the_scope_check(self):
-        files = [added("tests/test_cache.py", "x = 1"), added("ops/deploy.yaml", "replicas: 3")]
-        result = claims.check(files, "Fix cache tests", "Updates test_cache.", "author")
-        self.assertEqual(result["scope"], "checked")
-        self.assertEqual(checks(result, "scope")[0]["paths"], ["ops/deploy.yaml"])
+    def test_follow_ups_from_164_a_named_test_file_alone_does_not_anchor_the_scope_check(self):
+        # Declined finding: a test file anchor gives no source area, so a flaky-test fix would list its helper.
+        for files, title in (([added("tests/test_cache.py", "x = 1"), added("ops/deploy.yaml", "replicas: 3")],
+                              "Fix cache tests"),
+                             ([added("tests/test_scheduler.py", "x"), added("src/app/clock.py", "x")],
+                              "Fix flaky test_scheduler")):
+            with self.subTest(title=title):
+                result = claims.check(files, title, "Updates test_cache.", "author")
+                self.assertEqual((result["scope"], checks(result, "scope")), ("skipped", []))
 
     def test_the_title_can_make_the_claim(self):
         result = claims.check([added("src/app/cache.py", "x = 1")], "Add tests for the cache", "Small fix.", "author")
