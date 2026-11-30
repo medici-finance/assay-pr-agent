@@ -341,8 +341,8 @@ class GuidanceTargetTests(unittest.TestCase):
         gitlab = {"CI_PIPELINE_SOURCE": "merge_request_event", "PATH": os.environ["PATH"]}
         # A mirror or another project behind origin: its branch tip is never trusted.
         for project in ("file:///elsewhere/mirror", "", "not a url"):
-            with self.subTest(project=project), patch.dict(os.environ, dict(gitlab, CI_PROJECT_URL=project),
-                                                           clear=True):
+            with self.subTest(project=project), patch.dict(os.environ,
+                                                           with_path(dict(gitlab, CI_PROJECT_URL=project)), clear=True):
                 self.assertIsNone(guidance_target.ci_target_tip(clone, "main"))
         with patch.dict(os.environ, with_path(dict(gitlab, CI_REPOSITORY_URL=f"file://{source}.git/")), clear=True):
             self.assertEqual(guidance_target.ci_target_tip(clone, "main"), git(source, "rev-parse", "HEAD"))
