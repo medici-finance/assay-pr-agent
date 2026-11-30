@@ -149,6 +149,11 @@ class CalibrateScriptTests(unittest.TestCase):
         calls, _, _ = self.run_script("start", code=1, job="complete", active="laya-calibrate-29012345")
         self.assertFalse([c for c in calls if "delete job" in c])
 
+    def test_fetch_refuses_while_a_scheduled_run_may_be_writing_the_result(self):
+        calls, _, left = self.run_script("fetch", code=1, job="complete", active="laya-calibrate-29012345")
+        self.assertNotIn("calibration.json", left)
+        self.assertFalse([c for c in calls if " run " in f" {c}"])
+
     def test_a_cut_fetch_is_not_saved(self):
         _, done, left = self.run_script("fetch", code=1, job="complete", cut="}")
         self.assertNotIn("calibration.json", left)

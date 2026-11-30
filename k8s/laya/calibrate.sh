@@ -45,15 +45,20 @@ helper_up() {
 # The lookups below are plain assignments: under set -e a failed one stops the script, where an
 # `if` or `[ ]` around it would read the failure as "nothing there".
 
-start() {
-	k apply -f "$HERE/calibration-job.yaml"
-	# A scheduled run uses the same volume and files. Keep the CronJob suspended while running by
-	# hand. Checked first, so a refusal here deletes nothing.
+# A scheduled run uses the same volume and files, and may be writing /data/calibration.json. Keep
+# the CronJob suspended while running by hand.
+no_scheduled_run() {
 	active=$(k get cronjob laya-calibrate -o jsonpath='{.status.active[*].name}')
 	if [ -n "$active" ]; then
 		echo "a laya-calibrate run is active ($active): wait for it" >&2
 		exit 1
 	fi
+}
+
+start() {
+	k apply -f "$HERE/calibration-job.yaml"
+	# Checked first, so a refusal here deletes nothing.
+	no_scheduled_run
 	# An earlier job's report would read as this run's, and its pod may still hold the volume:
 	# remove a finished one; stop, cancelling nothing, while one runs.
 	earlier=$(k get job "$JOB" --ignore-not-found -o name)
@@ -89,6 +94,7 @@ fetch() {
 	*Complete*) ;;
 	*) echo "$JOB has not completed: no calibration to fetch (see its log)" >&2; exit 1 ;;
 	esac
+	no_scheduled_run
 	helper_up
 	TMP=$(mktemp ./calibration.json.XXXXXX)
 	n=$(k exec "$HELPER" -- sh -c 'wc -c < /data/calibration.json' | tr -d ' ')

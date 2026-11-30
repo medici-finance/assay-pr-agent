@@ -366,7 +366,8 @@ Each action stops at its first failed step and changes nothing after it:
   count before it replaces the file there, deletes the helper so the job can mount the
   ReadWriteOnce claim, and creates the job.
 - `fetch` copies `/data/calibration.json` through such a helper, only when the job's `Complete`
-  condition is true, and keeps it only when its byte count matches the file on the volume.
+  condition is true and no scheduled run is active, and keeps it only when its byte count
+  matches the file on the volume.
 - `install` patches the `calibration.json` key of the `laya-calibration` ConfigMap in place
   (creating the ConfigMap on a first install), so its labels and annotations stay and no
   last-applied copy of the file is stored, then restarts laya, which reads the file only at start.
