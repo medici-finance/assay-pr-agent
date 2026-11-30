@@ -11,6 +11,7 @@ import subprocess
 import threading
 
 from .discovery import COMMANDS, help_text
+from .auto_preferences import is_receipt
 from .drift import git
 from .engine import estimate_models, rank, token_counts
 from .providers import LABELS
@@ -305,7 +306,7 @@ def existing_tests(repo, head, files):
 
 def is_review_summary(body):
     first, _, remainder = body.partition("\n")
-    if body.strip() == help_text().strip():
+    if body.strip() == help_text().strip() or is_receipt(body):
         # The answer to /help is the reviewer's own comment as well, and it is fixed text. Only the
         # whole of it matches: a pasted copy with a question added is discussion and is kept.
         return True
