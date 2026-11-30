@@ -122,8 +122,9 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
 
 - Image: `ghcr.io/medici-finance/assay-pr-agent-laya` (public; linux/amd64 only;
   the Deployment sets `nodeSelector: kubernetes.io/arch: amd64`), published by
-  `.github/workflows/laya-container.yml` from `main` (`main`, `latest`,
-  `sha-<commit>`) and from `vX.Y.Z` release tags (`vX.Y.Z` and `sha-<commit>`). The weights, ONNX Runtime and the
+  `.github/workflows/laya-container.yml` the same way as the reviewer image:
+  every push to `main` (`main`, `latest`, `sha-<commit>`) and every tag (the
+  tag name and `sha-<commit>`). The weights, ONNX Runtime and the
   exported graph are in the image; the pod downloads nothing.
 - The image is pinned once, on the `image:` line in `k8s/laya/deployment.yaml`,
   as a published build's `sha-<commit>` tag plus its digest
@@ -136,9 +137,8 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
   publish: the runtime pulls by digest and ignores the tag, so a new tag on an
   old digest still runs the old build. To run a release, the same tag as the
   reviewer image, pin `…-laya:vX.Y.Z@sha256:<digest>` with the digest that
-  release's publish printed. Only releases tagged after the workflow learned
-  to publish tags have a Laya image under their tag; a manual run on an older
-  tag uses that tag's own workflow, which skips publishing.
+  release's publish printed. Tags created before the Laya workflow published
+  tags have no Laya image under their name.
 
   ```sh
   kubectl apply -k k8s/laya

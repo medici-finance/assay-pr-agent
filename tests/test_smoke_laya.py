@@ -6,6 +6,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 import threading
 import unittest
 from pathlib import Path
@@ -110,56 +111,43 @@ class PublishOrderTests(unittest.TestCase):
         self.assertLess(smoke, script.index("docker push"))
         self.assertLess(smoke, script.index("docker tag"))
 
-    def publish_condition(self, event, ref):
-        """Evaluates the publish job's `if:` for one event and ref, with GitHub's semantics: ==
-        and startsWith compare case-insensitively. The expression may use only
-        github.event_name, github.ref, ==, &&, ||, parentheses and startsWith."""
-        workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "laya-container.yml").read_text())
-        expression = re.sub(r"\s+", " ", workflow["jobs"]["publish"]["if"]).strip().lower()
-        event, ref = event.lower(), ref.lower()
-        python = expression.replace("&&", " and ").replace("||", " or ")
-        python = re.sub(r"startswith\(", "_starts(", python)
-        self.assertRegex(python, r"^[\sA-Za-z_.()'=,/*-]+$", "unexpected syntax in the publish condition")
-        names = {"github": type("G", (), {"event_name": event, "ref": ref}),
-                 "_starts": lambda text, prefix: text.startswith(prefix)}
-        return eval(python, {"__builtins__": {}}, names)
+    def workflows(self):
+        load = lambda name: yaml.safe_load((ROOT / ".github" / "workflows" / name).read_text())
+        return load("laya-container.yml"), load("container.yml")
 
-    def test_only_main_and_release_tags_reach_the_publishing_job(self):
-        allowed = [("push", "refs/heads/main"), ("workflow_dispatch", "refs/heads/main"),
-                   ("push", "refs/tags/v0.10.0"), ("workflow_dispatch", "refs/tags/v0.10.0")]
-        refused = [("pull_request", "refs/heads/main"), ("pull_request", "refs/pull/1/merge"),
-                   ("push", "refs/heads/feature"), ("workflow_dispatch", "refs/heads/feature"),
-                   ("push", "refs/tags/release-1"), ("workflow_dispatch", "refs/tags/x0.1")]
-        for event, ref in allowed:
-            with self.subTest(event=event, ref=ref):
-                self.assertTrue(self.publish_condition(event, ref))
-        for event, ref in refused:
-            with self.subTest(event=event, ref=ref):
-                self.assertFalse(self.publish_condition(event, ref))
-        workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "laya-container.yml").read_text())
-        self.assertEqual(workflow["jobs"]["publish"]["permissions"], {"contents": "read", "packages": "write"})
+    def test_laya_publishes_on_the_same_pushes_as_the_reviewer_image(self):
+        # Every main commit and every tag, with no paths filter: :main, :sha-<commit> and the
+        # release tag exist for Laya exactly as for the reviewer (PyYAML reads `on` as True).
+        laya, reviewer = self.workflows()
+        self.assertEqual(laya[True]["push"], reviewer[True]["push"])
+        self.assertEqual(laya[True]["push"], {"branches": ["main"], "tags": ["**"]})
+        self.assertNotIn("workflow_dispatch", laya[True])
 
-    def test_the_publish_job_refuses_tags_that_are_not_releases(self):
-        # The if: admits any refs/tags/v... (and GitHub compares it case-insensitively), so the
-        # first step, which holds no secret, refuses every tag but vX.Y.Z before the token is used.
-        workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "laya-container.yml").read_text())
-        first = workflow["jobs"]["publish"]["steps"][1]
-        self.assertNotIn("secrets.", yaml.safe_dump(first))
-        for name, kind, ok in [("v0.10.0", "tag", True), ("v12.3.45", "tag", True), ("main", "branch", True),
-                               ("vtest", "tag", False), ("V1.0.0", "tag", False), ("v1.0", "tag", False),
-                               ("v1.0.0-rc1", "tag", False), ("very-temp", "tag", False)]:
-            with self.subTest(name):
-                run = subprocess.run(["bash", "-c", first["run"]], capture_output=True, text=True,
-                                     env={"PATH": "/usr/bin:/bin", "REF_NAME": name, "REF_KIND": kind})
-                self.assertEqual(run.returncode == 0, ok, run.stderr)
+    def test_only_pushes_to_main_or_a_tag_reach_the_publishing_job(self):
+        # The workflow's push trigger is main and tags only, so gating the job on the push
+        # event keeps every pull request (and, with no dispatch trigger, every other branch)
+        # away from packages: write and the publishing runner.
+        laya, _ = self.workflows()
+        publish = laya["jobs"]["publish"]
+        self.assertEqual(publish["if"], "github.event_name == 'push'")
+        self.assertEqual(publish["permissions"], {"contents": "read", "packages": "write"})
+        self.assertEqual(laya["permissions"], {"contents": "read"})
+        self.assertEqual(set(laya[True]), {"push", "pull_request"})
 
-    def test_release_tags_trigger_a_publish(self):
-        # GitHub does not apply path filters to tag pushes, so a v* tag always publishes.
-        workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "laya-container.yml").read_text())
-        push = workflow[True]["push"]  # PyYAML reads the key `on` as True
-        self.assertEqual(push["branches"], ["main"])
-        self.assertEqual(push["tags"], ["v[0-9]+.[0-9]+.[0-9]+"])
-        self.assertIn("laya-service/**", push["paths"])
+    def test_laya_goes_through_publish_image_sh_like_the_reviewer(self):
+        laya, reviewer = self.workflows()
+        step = lambda wf: next(s for s in wf["jobs"]["publish"]["steps"] if "ci/publish-image.sh" in s.get("run", ""))
+        laya_step, reviewer_step = step(laya), step(reviewer)
+        extra = {"BUILD_CONTEXT": "laya-service", "RUN_SUITE": "0", "SMOKE_TEST": "ci/smoke-laya.sh"}
+        self.assertEqual(laya_step["env"], {**reviewer_step["env"], **extra})
+        self.assertEqual(laya_step["run"].replace('${GITHUB_REPOSITORY,,}-laya"', '${GITHUB_REPOSITORY,,}"'),
+                         reviewer_step["run"])
+
+    def test_publish_runs_queue_rather_than_cancel(self):
+        # A run cancelled inside publish-image.sh's tag/push loop would leave the aliases
+        # pointing at different images; Laya's builds are long enough for that to matter.
+        laya, _ = self.workflows()
+        self.assertFalse(laya["concurrency"]["cancel-in-progress"])
 
     def test_the_pull_request_job_has_no_write_token_or_secret(self):
         text = (ROOT / ".github" / "workflows" / "laya-container.yml").read_text()
