@@ -772,16 +772,16 @@ class CheckScriptTests(TestCase):
             server.bind(("127.0.0.1", 0))
             server.listen()
             port = server.getsockname()[1]
-            env = {"KUBERNETES_SERVICE_HOST": "192.0.2.1", "KUBERNETES_SERVICE_PORT": str(port),
+            # The primary address is ::1, where nothing listens on the IPv4-only port: it is refused at once,
+            # where an address that never answers would wait out the script's whole connect timeout.
+            env = {"KUBERNETES_SERVICE_HOST": "::1", "KUBERNETES_SERVICE_PORT": str(port),
                    "PROBE_DNS_NAME": "127.0.0.1", "PATH": os.environ.get("PATH", "")}
-            # 192.0.2.1 never answers, so its connect waits out the whole per-target timeout: shorten it.
-            script = installer.CHECK_SCRIPT.replace("create_connection(target, timeout=3)",
-                                                    "create_connection(target, timeout=0.2)")
-            self.assertNotEqual(script, installer.CHECK_SCRIPT)
-            result = run([sys.executable, "-I", "-c", script], env=env, capture_output=True, text=True, timeout=30)
+            result = run([sys.executable, "-I", "-c", installer.CHECK_SCRIPT], env=env, capture_output=True,
+                         text=True, timeout=30)
         result = json.loads(result.stdout)
         self.assertTrue(result["reach"])
         self.assertEqual(result["target"], f"127.0.0.1:{port}")
+        self.assertTrue(result["error"].startswith(f"[::1]:{port}: "), result)  # The primary was tried, and failed.
 
     def run_check(self, mode, endpoints, host="192.0.2.1", port=9):
         env = {"KUBERNETES_SERVICE_HOST": host, "KUBERNETES_SERVICE_PORT": str(port),

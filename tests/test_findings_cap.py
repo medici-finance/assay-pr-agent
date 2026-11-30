@@ -26,6 +26,16 @@ class FindingsCapTests(unittest.TestCase):
                 self.assertEqual(answer["dropped"],
                                  [{"path": "app.py", "line": 7, "reason": "over the finding limit"}] if count == 7 else [])
 
+    def test_the_prompt_advertises_the_cap_the_parser_enforces(self):
+        # The default, and a configured cap: the model is asked for at most as many findings as are kept.
+        for options, cap in (({}, engine.MAX_FINDINGS), ({"max_findings": 3}, 3)):
+            with self.subTest(cap=cap):
+                prompt = engine.pack([], [], **options)[0]
+                self.assertIn(f"A concise list (0-{cap} issues)", prompt)
+                answer = engine.parse_answer(envelope(cap + 1), self.anchors, **({"limit": cap} if options else {}))
+                self.assertEqual(len(answer["findings"]), cap)
+                self.assertEqual([row["reason"] for row in answer["dropped"]], ["over the finding limit"])
+
 
 class CacheKeyTests(unittest.TestCase):
     def test_deep_cache_depends_on_the_set_of_first_pass_findings(self):

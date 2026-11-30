@@ -6,7 +6,7 @@ import json
 import os
 import re
 import threading
-import time
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -100,14 +100,21 @@ class SmokeTests(unittest.TestCase):
                 self.run_smoke(body)
 
     def test_never_ready_fails(self):
-        # The readiness loop retries every 2s; shorten the wait and the deadline, not the loop.
-        real_sleep = time.sleep
+        # A fake clock that each 2s retry advances: no real waiting, and no dependence on the wall clock.
+        now, pauses = [0.0], []
+
+        def sleep(seconds):
+            pauses.append(seconds)
+            now[0] += seconds
+
+        clock = types.SimpleNamespace(monotonic=lambda: now[0], sleep=sleep)
         with service(GOOD, 503) as url:
             smoke = load_smoke(url)
-            with mock.patch.object(smoke.time, "sleep", side_effect=lambda _: real_sleep(0.05)) as pause, \
+            with mock.patch.object(smoke, "time", clock), \
                  self.assertRaisesRegex(SystemExit, "/readyz did not return 200 in time"):
-                smoke.main(ready_seconds=0.3)
-        self.assertGreater(pause.call_count, 1)
+                smoke.main(ready_seconds=5)
+        # Tried at 0, 2 and 4s; the third pause passes the 5s deadline.
+        self.assertEqual(pauses, [2, 2, 2])
 
 
 class PublishOrderTests(unittest.TestCase):
