@@ -56,8 +56,23 @@ class Pending(Exception):
     """The targeted results could not all be read within the snapshot's time budget."""
 
 
-# Causes that describe the project's settings, not one merge request: only these reset the trust record.
-SETTINGS_CAUSES = ("untrusted-config", "untrusted-variables")
+def observed_settings(project):
+    """The project settings a trust observation depends on."""
+    return [project.get("ci_config_path"), project.get("ci_pipeline_variables_minimum_override_role"),
+            project.get("restrict_user_defined_variables")]
+
+
+def settings_trusted(project):
+    """The project-wide part of the trust: its own branch's CI definition and no pipeline variables."""
+    return pinned_ref(project) is not None and variables_restricted(project)
+
+
+def variables_restricted(project):
+    # git push -o ci.variable=... still gives a push pipeline. Some GitLab releases apply the
+    # role only while user-defined variables are restricted, so both settings must say so.
+    return (project.get("ci_pipeline_variables_minimum_override_role") == "no_one_allowed"
+            and project.get("restrict_user_defined_variables") is True)
+
 TRUST_MARGIN = timedelta(seconds=60)  # Allows for skew between the worker's clock and GitLab's.
 
 
@@ -68,10 +83,7 @@ def untrusted(project, target_branch, source):
         return "untrusted-config"
     if ref != target_branch:
         return "untrusted-target"  # This merge request targets a branch the configuration does not name.
-    # git push -o ci.variable=... still gives a push pipeline. Some GitLab releases apply the
-    # role only while user-defined variables are restricted, so both settings must say so.
-    if (project.get("ci_pipeline_variables_minimum_override_role") != "no_one_allowed"
-            or project.get("restrict_user_defined_variables") is not True):
+    if not variables_restricted(project):
         return "untrusted-variables"
     return "" if source in TRUSTED_SOURCES else "untrusted-source"
 
@@ -315,13 +327,15 @@ class Forge:
                         pending or seen != self.checks, tuple(sorted(evidence)), human, app_check=app_check,
                         behavior=shepherd_behavior.github_checks(runs, head, base, self.targeted) if self.targeted else ())
 
-    def trusted_since(self):
-        """When the trusted settings were first observed, recorded on the first observation."""
+    def trusted_since(self, settings):
+        """When these trusted settings were first observed. The record keeps the settings it observed,
+        so any change in them, even to other trusted values, starts a new observation."""
         if self.trust_record is None:
             return None
         try:
-            since = datetime.fromisoformat(self.trust_record.read_text().strip())
-            if since.tzinfo is not None:
+            moment, recorded = self.trust_record.read_text().splitlines()[:2]
+            since = datetime.fromisoformat(moment)
+            if since.tzinfo is not None and json.loads(recorded) == settings:
                 return since
         except FileNotFoundError:
             pass
@@ -329,7 +343,7 @@ class Forge:
             pass  # A damaged record is replaced by a new observation below.
         try:
             now = datetime.now(timezone.utc)
-            durable_private_file(self.trust_record, now.isoformat())
+            durable_private_file(self.trust_record, now.isoformat() + "\n" + json.dumps(settings))
             return now
         except OSError:
             return None  # Unrecorded trust counts no pipeline.
@@ -408,12 +422,17 @@ class Forge:
         pipeline_id = pipeline.get("id")
         completed = (type(pipeline_id) is int and pipeline_id > 0 and pipeline.get("project_id") == project["id"]
                      and pipeline.get("sha") == head and pipeline.get("status") in ("success", "failed"))
+        since = None
+        if self.targeted:
+            # Seen on every snapshot, whatever its pipeline or target: a change the worker reads always counts.
+            if settings_trusted(project):
+                since = self.trusted_since(observed_settings(project))
+            else:
+                self.distrust()  # Trusting the settings again starts a new observation.
         if self.targeted and completed:
             # A source branch's CI definition, or a variable its job script reads, could write any artifact.
             status = untrusted(project, mr["target_branch"], pipeline.get("source"))
-            if status in SETTINGS_CAUSES:
-                self.distrust()  # Trusting the settings again starts a new observation.
-            elif not status and not created_after(pipeline.get("created_at"), self.trusted_since()):
+            if not status and not created_after(pipeline.get("created_at"), since):
                 # The pipeline may have run before the settings were trusted.
                 status = "untrusted-age"
         if self.targeted and completed and not status:

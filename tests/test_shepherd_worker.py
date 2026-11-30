@@ -821,8 +821,13 @@ class ForgeTests(unittest.TestCase):
         self.addCleanup(lambda: __import__("shutil").rmtree(directory, ignore_errors=True))
         record = directory / "gitlab-trust"
         if since is not None:
-            record.write_text(since + "\n")
+            self.observe(record, since)
         return record
+
+    TRUSTED = [".gitlab-ci.yml@g/r:main", "no_one_allowed", True]  # The fixture project's trusted settings.
+
+    def observe(self, record, since, settings=TRUSTED):
+        record.write_text(since + "\n" + json.dumps(settings) + "\n")
 
     def test_gitlab_targeted_evidence_counts_only_pipelines_created_after_trust_was_observed(self):
         # Review of 7647ae7 follow-up (trust check timing): a pipeline that ran before the settings were
@@ -870,10 +875,11 @@ class ForgeTests(unittest.TestCase):
         forge.get = Mock(side_effect=lambda path, **_: rows[path])
         for record in ("not a time", "2026-01-01T00:00:00"):  # Unparsable, or without a time zone.
             with self.subTest(record=record):
-                forge.trust_record.write_text(record + "\n")
+                forge.trust_record.write_text(record + "\n" + json.dumps(self.TRUSTED) + "\n")
                 self.assertEqual(forge.gitlab_snapshot(1, project).behavior_status, "untrusted-age")
                 # A damaged record is replaced by a new observation.
-                self.assertEqual(datetime.fromisoformat(forge.trust_record.read_text().strip()).tzinfo, timezone.utc)
+                self.assertEqual(datetime.fromisoformat(forge.trust_record.read_text().splitlines()[0]).tzinfo,
+                                 timezone.utc)
         forge.trust_record.unlink()
         with patch("cursor_pr.shepherd_forge.durable_private_file", side_effect=OSError("read-only")):
             self.assertEqual(forge.gitlab_snapshot(1, project).behavior_status, "untrusted-age")
@@ -884,7 +890,7 @@ class ForgeTests(unittest.TestCase):
     def test_a_pipeline_just_after_the_observation_waits_out_the_clock_margin(self):
         forge, rows, project = self.gitlab_targeted()
         forge.get = Mock(side_effect=lambda path, **_: rows[path])
-        forge.trust_record.write_text("2026-06-01T00:00:00+00:00\n")
+        self.observe(forge.trust_record, "2026-06-01T00:00:00+00:00")
         pipeline = rows["/merge_requests/1"]["head_pipeline"]
         pipeline["created_at"] = "2026-06-01T00:00:30Z"
         self.assertEqual(forge.gitlab_snapshot(1, project).behavior_status, "untrusted-age")
@@ -895,7 +901,7 @@ class ForgeTests(unittest.TestCase):
         # Review of f308111 (low, Masked status): the age check overwrote a manual-pipeline or other-target reason.
         forge, rows, project = self.gitlab_targeted()
         forge.get = Mock(side_effect=lambda path, **_: rows[path])
-        forge.trust_record.write_text("2026-07-01T00:00:00+00:00\n")  # After the pipeline was created.
+        self.observe(forge.trust_record, "2026-07-01T00:00:00+00:00")  # After the pipeline was created.
         pipeline = rows["/merge_requests/1"]["head_pipeline"]
         pipeline["source"] = "web"
         self.assertEqual(forge.gitlab_snapshot(1, project).behavior_status, "untrusted-source")
@@ -926,6 +932,33 @@ class ForgeTests(unittest.TestCase):
             # A second read of the same head spends what is left of the same budget.
             clock[0] = budget.until + 1
             self.assertEqual(forge.gitlab_snapshot(1, project, budget).behavior_status, "pending")
+
+    def test_a_change_in_the_trusted_settings_starts_a_new_observation(self):
+        # Review of f308111 revision (medium, Trust not reset): repointing the pinned ref, even to another
+        # branch of this project, and back must not let a pipeline created meanwhile count.
+        forge, rows, project = self.gitlab_targeted()
+        forge.get = Mock(side_effect=lambda path, **_: rows[path])
+        self.assertEqual(forge.gitlab_snapshot(1, project).behavior_status, "")
+        repointed = dict(project, ci_config_path=".gitlab-ci.yml@g/r:work/x")
+        self.assertEqual(forge.gitlab_snapshot(1, repointed).behavior_status, "untrusted-target")
+        # Pointed back: the record now dates from this observation, after the pipeline was created.
+        self.assertEqual(forge.gitlab_snapshot(1, project).behavior_status, "untrusted-age")
+
+    def test_settings_are_checked_whatever_the_pipeline_state(self):
+        # Review of f308111 revision (medium, Settings check gated): a running pipeline, or a merge request
+        # that targets another branch, must still let the worker see untrusted settings.
+        forge, rows, project = self.gitlab_targeted()
+        forge.get = Mock(side_effect=lambda path, **_: rows[path])
+        loose = dict(project, ci_pipeline_variables_minimum_override_role="developer")
+        rows["/merge_requests/1"]["head_pipeline"]["status"] = "running"
+        forge.gitlab_snapshot(1, loose)
+        self.assertFalse(forge.trust_record.exists())
+        self.observe(forge.trust_record, "2026-01-01T00:00:00+00:00")
+        rows["/merge_requests/1"]["head_pipeline"]["status"] = "success"
+        rows["/merge_requests/1"]["target_branch"] = "release"
+        rows["/repository/branches/release"] = rows["/repository/branches/main"]
+        forge.gitlab_snapshot(1, loose)
+        self.assertFalse(forge.trust_record.exists())
 
     def test_a_trickling_targeted_body_cannot_outlast_the_snapshot_deadline(self):
         # Review of 7647ae7 (medium, Snapshot deadline): a body sent a few bytes at a time kept each read alive.

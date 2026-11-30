@@ -141,6 +141,8 @@ def clip(name):
 
 def summary(checks, sentence):
     """Name as many cases as fit, each clipped, and say how many more were left out."""
+    if not checks:
+        return f" {sentence}"
     names, size = [], 0
     for producer, selector in checks:
         name = f"{fence(clip(producer))} / {fence(clip(selector))}"
