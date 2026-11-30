@@ -34,6 +34,12 @@ class VersionTests(unittest.TestCase):
         build = buildinfo.Build("c9c6c72c7b8ec1caa2689bcfd8543b50cff028a2", ("git-ref-" + "0" * 32,), "")
         self.assertEqual(buildinfo.version(build), "sha-c9c6c72")
 
+    def test_a_local_image_given_a_commit_but_no_published_tag_is_dev(self):
+        # Only a published tag makes a build a published one; a commit alone is a local build.
+        sha = "c9c6c72c7b8ec1caa2689bcfd8543b50cff028a2"
+        self.assertEqual(buildinfo.version(buildinfo.Build(sha, (), "2026-11-25T18:42:10Z")), "dev@c9c6c72")
+        self.assertEqual(buildinfo.version(buildinfo.Build(sha, ("my-local",), "")), "dev@c9c6c72")
+
     def test_a_local_run_or_local_image_is_dev(self):
         with patch("cursor_pr.buildinfo.load", return_value=None):
             self.assertEqual(buildinfo.version(), "dev")
@@ -103,28 +109,38 @@ class ReportedModelTests(unittest.TestCase):
             "claude-sonnet-5-5": {"inputTokens": 1}, "claude-haiku-4-5": {"inputTokens": 1}}})
         self.assertEqual(engine.reported_models(raw), ["claude-sonnet-5-5", "claude-haiku-4-5"])
 
-    def test_cursor_auto_routing_names_the_model(self):
-        raw = json.dumps({"type": "result", "result": "> Auto routed to gpt-5.1-codex\n\nreview: {}"})
-        self.assertEqual(engine.reported_models(raw), ["gpt-5.1-codex"])
-
-    def test_vertex_and_bedrock_ids_are_kept(self):
+    def test_a_vertex_id_is_kept_and_a_bedrock_arn_is_reduced_to_its_model(self):
         arn = "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-4-5-20250929-v1:0"
         raw = json.dumps({"type": "result", "result": "{}", "modelUsage": {"claude-sonnet-4-5@20250929": {}, arn: {}}})
-        self.assertEqual(engine.reported_models(raw, "claude"), ["claude-sonnet-4-5@20250929", arn])
+        names = engine.reported_models(raw, "claude")
+        self.assertEqual(names, ["claude-sonnet-4-5@20250929", "anthropic.claude-sonnet-4-5-20250929-v1:0"])
+        # Neither the account nor the region is kept, so neither the JSON nor the comment can publish them.
+        self.assertNotIn("123456789012", json.dumps(names))
+        self.assertNotIn("us-east-1", json.dumps(names))
+        self.assertIsNone(providers.public_model("arn:aws:bedrock:us-east-1:123456789012:no-slash"))
+
+    def test_an_arn_from_the_setting_or_an_older_record_is_reduced_too(self):
+        arn = "arn:aws:bedrock:eu-west-1:210987654321:application-inference-profile/abc123"
+        self.assertEqual(cli.configured_model(SimpleNamespace(model=arn)), "abc123")
+        line = receipt.attribution({"agent_version": "v0.11.0", "provider": "claude", "models": [arn]})
+        self.assertNotIn("210987654321", line)
+        self.assertNotIn("eu-west-1", line)
+        self.assertTrue(line.endswith("Claude Code ` abc123 `."), line)
 
     def test_a_long_context_variant_keeps_its_suffix(self):
         raw = json.dumps({"type": "result", "result": "{}", "modelUsage": {"claude-opus-4-6[1m]": {}, "x[evil](y)": {}}})
         self.assertEqual(engine.reported_models(raw, "claude"), ["claude-opus-4-6[1m]"])
 
-    def test_only_the_cursor_cli_routing_notice_is_read(self):
-        # Under another provider the line is the model's own text, which the patch could steer.
+    def test_nothing_is_read_from_the_answer_text(self):
+        # The Cursor CLI's JSON result has no model field; a routing line in the answer is the model's own text,
+        # which a patch can steer. No provider attributes a model from it, whatever the configured model.
         raw = json.dumps({"type": "result", "result": "> Auto routed to gpt-5\n\nreview: {}"})
-        self.assertEqual(engine.reported_models(raw, "claude"), [])
-        self.assertEqual(engine.reported_models(raw, "codex"), [])
-        self.assertEqual(engine.reported_models(raw, "cursor"), ["gpt-5"])
-        self.assertEqual(engine.reported_models(raw, "cursor", "auto"), ["gpt-5"])
-        # A named Cursor model is not routed, so the line can only be the model's own text.
-        self.assertEqual(engine.reported_models(raw, "cursor", "claude-4.5-sonnet"), [])
+        for backend in ("cursor", "claude", "codex"):
+            self.assertEqual(engine.reported_models(raw, backend), [])
+        # Only Claude Code reports models, and only in its structured `modelUsage` field.
+        usage = json.dumps({"type": "result", "result": "{}", "modelUsage": {"gpt-5": {}}})
+        self.assertEqual(engine.reported_models(usage, "cursor"), [])
+        self.assertEqual(engine.reported_models(usage, "codex"), [])
 
     def test_a_name_that_is_not_a_model_id_is_ignored(self):
         raw = json.dumps({"type": "result", "result": "> Auto routed to [x](https://evil.example) @all\n\n{}",

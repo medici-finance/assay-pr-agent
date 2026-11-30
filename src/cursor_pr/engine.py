@@ -22,7 +22,7 @@ from .source import TRUNCATED, ReviewError, hunks
 from .login import auth_mode, login_directory, login_env
 from .setup import state_dir
 from .config import DEFAULT_MAX_FINDINGS
-from .providers import KEYS, LABELS, provider
+from .providers import KEYS, LABELS, provider, public_model
 from .vendor.patch import evidence_line, numbered, one_line
 from .vendor.tokens import encoding
 
@@ -1407,30 +1407,27 @@ def failure_usage(output):
 
 # A model name as a provider CLI reports it. Anything else in that place is not taken as a name.
 # Claude Code marks a long-context variant with a bracketed suffix, as in `claude-opus-4-6[1m]`. Vertex AI names
-# a version after `@` and Bedrock can report an inference-profile ARN; the footer clips what it shows.
+# a version after `@`. A Bedrock inference-profile ARN is reduced to its model identifier (public_model) first,
+# so no account ID or region is kept; the footer clips what it shows.
 MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}(?:\[[0-9a-z]{1,8}\])?")
 # A bound on what one result is read for, far above any real call. The footer lists four and counts the rest.
 MAX_REPORTED_MODELS = 32
 
 
-def reported_models(raw, backend="cursor", model=None):
-    """The model names one successful provider result reports, if any: Claude Code's `modelUsage` keys and the
-    Cursor CLI's `Auto routed to` notice. Codex reports none. Each name must look like a model ID. The notice
-    sits in the answer text, so it is read only from the Cursor CLI in Auto mode (no model, or `auto`), the only
-    case in which the CLI writes it there."""
+def reported_models(raw, backend="claude"):
+    """The model names one successful provider result reports in a structured field: Claude Code's `modelUsage`
+    keys. The Cursor CLI's JSON result has no model field and Codex reports none, so neither names one. Nothing
+    is read from the answer text: whatever is there, the model wrote. Each name must look like a model ID."""
+    if backend != "claude":
+        return []
     try:
-        value = json.loads(raw)
-        text = value.get("result")
-        usage = value.get("modelUsage")
+        usage = json.loads(raw).get("modelUsage")
     except (ValueError, AttributeError, RecursionError):
         return []
-    names = list(usage) if isinstance(usage, dict) else []
-    auto = not model or model.strip().lower() == "auto"
-    if backend == "cursor" and auto and isinstance(text, str) and (routed := re.match(r"^> Auto routed to ([^\r\n]+)\r?\n", text.strip())):
-        names.append(routed.group(1).strip())
     found = []
-    for name in names:
-        if isinstance(name, str) and MODEL_NAME.fullmatch(name) and name not in found:
+    for name in usage if isinstance(usage, dict) else ():
+        name = public_model(name)
+        if name and MODEL_NAME.fullmatch(name) and name not in found:
             found.append(name)
     return found[:MAX_REPORTED_MODELS]
 
@@ -1536,8 +1533,8 @@ def invoke(prompt, model, anchors, limit=MAX_FINDINGS, timeout=120, *, verificat
     except (ReviewError, ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError) as err:
         raise ModelFailure(f"{label} returned an invalid review: " + type(err).__name__,
                             failure_usage(response.stdout),
-                            models=reported_models(response.stdout, backend, model)) from err
-    if isinstance(result, dict) and (reported := reported_models(response.stdout, backend, model)):
+                            models=reported_models(response.stdout, backend)) from err
+    if isinstance(result, dict) and (reported := reported_models(response.stdout, backend)):
         # Cached with the answer, so a cache hit names the model that wrote it.
         result["models"] = reported
     return result

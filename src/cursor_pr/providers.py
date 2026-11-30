@@ -14,6 +14,25 @@ LABELS = {"cursor": "Cursor", "claude": "Claude", "codex": "Codex"}
 ATTRIBUTION = "Review by [Assay PR Agent](https://pr-agent.assay.guide/)."
 # The provider CLI a review's footer names beside the model it ran.
 AGENTS = {"cursor": "Cursor Agent", "claude": "Claude Code", "codex": "Codex CLI"}
+# Bedrock's cross-region inference profiles prefix the model with a geography, as in `us.anthropic.…`.
+GEOGRAPHY = ("us.", "eu.", "apac.", "jp.", "au.", "ca.", "global.", "us-gov.")
+
+
+def public_model(name):
+    """The part of a model name that may be published: the model identifier alone. A Bedrock ARN
+    (`arn:aws:bedrock:<region>:<account>:inference-profile/<id>`) names its region and AWS account,
+    so only the identifier after its last `/` is kept, without a geography prefix. None when nothing is left."""
+    if not isinstance(name, str):
+        return None
+    name = name.strip()
+    if name.lower().startswith("arn:"):
+        _, slash, tail = name.rpartition("/")
+        name = tail if slash else ""
+        for prefix in GEOGRAPHY:
+            if name.startswith(prefix):
+                name = name.removeprefix(prefix)
+                break
+    return name or None
 
 
 def provider(value=None):

@@ -55,7 +55,8 @@ LOCAL = "dev"
 
 def version(build=None):
     """The agent version a posted review names: the release tag of a tag build, main@<short commit> of a
-    main build, sha-<short commit> of another published build, and `dev` for a local run or a local image."""
+    main build, sha-<short commit> of another published build, dev@<short commit> for an image built locally
+    with a commit but no published tag, and `dev` for a local run or a local image without one."""
     build = build or load()
     if build is None:
         return LOCAL
@@ -65,6 +66,8 @@ def version(build=None):
     commit = build.sha if SHA.fullmatch(build.sha) else ""
     if "main" in build.tags and commit:
         return "main@" + commit[:7]
-    if commit:
+    if commit and any(tag.startswith("git-ref-") for tag in build.tags):
+        # The only other tag ci/publish-image.sh publishes: a git tag the registry grammar cannot take.
         return "sha-" + commit[:7]
-    return LOCAL
+    # No published tag: a local build, even one given a commit.
+    return LOCAL + "@" + commit[:7] if commit else LOCAL

@@ -252,7 +252,7 @@ def propose(repo, *, base, head, evidence, model, max_input_tokens, reserve, all
         reported = []
 
         def reading(raw, anchors):
-            reported[:] = engine.reported_models(raw, providers.provider(), model)
+            reported[:] = engine.reported_models(raw, providers.provider())
             return parse(raw, anchors)
         with providers.cursor_account():
             edit, usage = engine.invoke(prompt, model, {}, timeout=120, parse=reading)

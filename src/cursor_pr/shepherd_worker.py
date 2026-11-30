@@ -40,7 +40,7 @@ def repair_agent(commit, result):
     """What the repair notice names: the agent version, the provider and the model(s) that proposed `commit`."""
     models = result.models if isinstance(getattr(result, "models", None), tuple) else ()
     names = [name for name in models if isinstance(name, str) and name]
-    configured = (os.getenv("REVIEW_MODEL") or "").strip()
+    configured = providers.public_model(os.getenv("REVIEW_MODEL") or "") or ""
     if not names and configured and configured.lower() != "auto":
         names = [configured]
     return {"commit": commit, "agent_version": buildinfo.version(), "provider": providers.provider(),

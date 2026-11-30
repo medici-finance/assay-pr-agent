@@ -4,7 +4,7 @@ import re
 
 from unidiff.errors import UnidiffParseError
 
-from .providers import AGENTS, ATTRIBUTION
+from .providers import AGENTS, ATTRIBUTION, public_model
 from .scanners import fence
 from .source import ReviewError, hunks
 
@@ -81,7 +81,8 @@ def attribution(value=None, lead="Review by"):
     # As code too: GitHub would link `main@<sha>` to a fork's commit and a bare short SHA to a commit.
     version = fence(value["agent_version"]) if VERSION.fullmatch(value["agent_version"]) else "unknown version"
     agent = AGENTS.get(value.get("provider"), "an unknown provider")
-    names = [name for name in value.get("models") or () if isinstance(name, str) and name]
+    # A record written before names were reduced to their public part is reduced here as well.
+    names = [name for name in map(public_model, value.get("models") or ()) if name]
     shown = [fence(name, MODEL_CHARS) for name in names[:FOOTER_MODELS]]
     if len(names) > FOOTER_MODELS:
         shown.append(f"{len(names) - FOOTER_MODELS} more")

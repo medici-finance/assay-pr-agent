@@ -60,7 +60,9 @@ class RepairTest(unittest.TestCase):
     def test_a_proposal_names_the_models_the_provider_reported(self):
         self.assertEqual(self.propose().models, ())
         self.reserve.reset_mock()
-        result = self.propose(reported={"claude-sonnet-5-5": {"inputTokens": 99}, "`bad`": {}})
+        # Claude Code reports models in `modelUsage`; the provider is Claude for that call.
+        with patch.dict("os.environ", {"REVIEW_PROVIDER": "claude"}):
+            result = self.propose(reported={"claude-sonnet-5-5": {"inputTokens": 99}, "`bad`": {}})
         self.assertEqual((result.status, result.models), ("proposed", ("claude-sonnet-5-5",)))
 
     def test_excluded_trigger_cannot_fund_edit_to_captured_companion(self):

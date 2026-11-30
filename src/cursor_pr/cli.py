@@ -331,7 +331,7 @@ def run_attempt(row, prompt, anchors, args, source, *, cap, timeout, originals=N
 
 def configured_model(args):
     """The model named in the settings, or None for the provider's default (`auto` included)."""
-    model = (getattr(args, "model", None) or "").strip()
+    model = providers.public_model(getattr(args, "model", None) or "")
     return model if model and model.lower() != "auto" else None
 
 
