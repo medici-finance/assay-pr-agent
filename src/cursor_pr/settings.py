@@ -53,9 +53,10 @@ FIELDS = (
      "help": "Deterministic advisories, at no model tokens, when a description claims tests that are missing, the "
              "change edits areas its description does not name, or added code is a placeholder. They never affect the result.",
      "kind": "choice", "default": "1", "choices": (("1", "On"), ("0", "Off"))},
-    {"name": "REVIEW_HISTORY_SIGNALS", "section": "Timing and limits", "label": "Churn and revert history signals",
+    {"name": "REVIEW_HISTORY_SIGNALS", "section": "Timing and limits", "label": "Churn, revert and broke-before history signals",
      "help": "Experimental. Adds advisories about changed files with many recent commits or authors, or with recent "
-             "revert or hot-fix commits, read from at most 90 days of local Git history up to the change's base. "
+             "revert or hot-fix commits, or with recent commits that the next commit to the file fixed, "
+             "read from at most 90 days of local Git history up to the change's base. "
              "They share the history advisories' room in the prompt.",
      "kind": "choice", "default": "0", "choices": (("0", "Off"), ("1", "Add history signals"))},
     {"name": "REVIEW_PROVIDER", "section": "Review provider", "label": "Review provider", "wizard": True,
