@@ -821,6 +821,58 @@ class RefusalTests(Harness):
         [record] = (self.state / "thread-reconciliation").glob("*.resolved")
         self.assertIn(hashlib.sha256(thread["id"].encode()).hexdigest()[:24], record.read_text())
 
+    def test_comment_ids_past_32_bits_are_read_from_the_full_id(self):
+        forge = self.setup_forge("github")
+        thread = forge.thread()
+        original = forge.github
+
+        def big(request, url, method):
+            if url.endswith("/replies"):
+                self.assertEqual(int(url.split("/comments/")[1].split("/")[0]), 2**31 + thread["notes"][0]["id"])
+                return original(request, url.replace(str(2**31 + thread["notes"][0]["id"]), str(thread["notes"][0]["id"])), method)
+            response = original(request, url, method)
+            if url.endswith("/graphql") and "comments(first" in json.loads(request.content)["query"]:
+                data = response.json()
+                nodes = (data["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"]
+                         if "repository" in data["data"] else [data["data"]["node"]])
+                for node in nodes:
+                    for row in node["comments"]["nodes"]:
+                        row["fullDatabaseId"], row["databaseId"] = str(2**31 + row["databaseId"]), None
+                return httpx.Response(200, json=data)
+            return response
+        forge.github = big
+        report = self.run_twice("github")
+        self.assertEqual((report["thread_reconciliation"], report["threads_resolved"]), ("done", 1))
+
+    def test_an_unknown_resolution_or_page_state_is_not_guessed(self):
+        forge = self.setup_forge("github")
+        thread = forge.thread()
+        original = forge.github
+
+        def nulled(field):
+            def answer(request, url, method):
+                response = original(request, url, method)
+                if url.endswith("/graphql") and "reviewThreads" in json.loads(request.content)["query"]:
+                    data = response.json()
+                    listing = data["data"]["repository"]["pullRequest"]["reviewThreads"]
+                    if field == "isResolved":
+                        listing["nodes"][0]["isResolved"] = None
+                    else:
+                        listing["pageInfo"]["hasNextPage"] = None
+                    data["errors"] = [{"message": "field error"}]
+                    return httpx.Response(200, json=data)
+                return response
+            return answer
+        forge.github = nulled("isResolved")
+        report = self.run_twice("github")
+        self.assertEqual((report["thread_states"], forge.writes), ({}, []))
+        self.assertEqual(list((self.state / "thread-reconciliation").glob("*.resolved")), [])
+        forge.github = nulled("hasNextPage")
+        plan, evidence = self.record("github", NEW, [], NEW_PATCH, seen=2.0)
+        with self.assertLogs("cursor_pr.threads", level="WARNING"):
+            self.assertEqual(self.reconcile("github", plan, evidence)["thread_reconciliation"], "failed")
+        self.assertFalse(thread["resolved"])
+
     def test_the_shown_files_are_prepared_once_per_run(self):
         forge = self.setup_forge("github")
         for _ in range(3):

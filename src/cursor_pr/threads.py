@@ -260,7 +260,7 @@ def connect(provider, client, headers, base, slug, number, me) -> Forge:
 
 # ---- GitHub ----
 
-THREAD_FIELDS = """id isResolved path comments(first:100){totalCount nodes{databaseId body isMinimized originalLine path
+THREAD_FIELDS = """id isResolved path comments(first:100){totalCount nodes{fullDatabaseId databaseId body isMinimized originalLine path
 author{__typename login ... on Bot{databaseId} ... on User{databaseId}}}}"""
 THREADS_QUERY = """query($owner:String!,$name:String!,$number:Int!,$after:String){
 repository(owner:$owner,name:$name){pullRequest(number:$number){
@@ -322,6 +322,16 @@ def summarize(thread, notes, me, total):
     return thread
 
 
+def comment_id(row):
+    """A review comment's REST id. `databaseId` is a 32-bit Int that GitHub nulls once ids pass
+    2^31; `fullDatabaseId` is the BigInt, sent as a decimal string."""
+    full = row.get("fullDatabaseId")
+    if isinstance(full, (str, int)) and not isinstance(full, bool) and re.fullmatch(r"[1-9][0-9]{0,18}", str(full)):
+        return int(full)
+    legacy = row.get("databaseId")
+    return legacy if type(legacy) is int and legacy > 0 else None
+
+
 def github_node(node, me):
     """A review thread of this reviewer's own, read from its GraphQL node, or None."""
     comments = (node or {}).get("comments") or {}
@@ -335,13 +345,15 @@ def github_node(node, me):
         author = row.get("author") or {}
         notes.append(dict(author=author.get("databaseId") if author.get("__typename") == "Bot" else None,
                           body=str(row.get("body") or ""), hidden=row.get("isMinimized") is True,
-                          path=row.get("path"), line=row.get("originalLine"), id=row.get("databaseId")))
+                          path=row.get("path"), line=row.get("originalLine"), id=comment_id(row)))
     if notes[0]["hidden"] or type(notes[0]["id"]) is not int:
         return None
     thread = own_thread(notes[0], me)
     if thread is None:
         return None
-    thread.update(id=node["id"], reply_to=notes[0]["id"], resolved=node.get("isResolved") is not False)
+    if not isinstance(node.get("isResolved"), bool):
+        return None  # Not known whether it is resolved: the thread is left alone.
+    thread.update(id=node["id"], reply_to=notes[0]["id"], resolved=node["isResolved"])
     return summarize(thread, notes[1:], me, comments.get("totalCount"))
 
 
@@ -359,7 +371,9 @@ def github_threads(client, headers, slug, number, me):
             if thread := github_node(node, me):
                 found.append(thread)
         info = threads.get("pageInfo") or {}
-        if not info.get("hasNextPage"):
+        if not isinstance(info.get("hasNextPage"), bool):
+            raise ReviewError("Invalid GitHub review thread list")  # A list that may go on is not taken as whole.
+        if not info["hasNextPage"]:
             return found
         after = info.get("endCursor")
         if not isinstance(after, str):
