@@ -1,4 +1,8 @@
 name: Publish review container
+# Every push to main and every tag, through ci/publish-image.sh. A main build publishes
+# sha-<commit>, main and latest; a tag build publishes only the tag's own alias (vX.Y.Z, or
+# git-ref-<hash> for a name the registry cannot take), so main is the only publisher of
+# sha-<commit>. Who may create tags is limited by the repository's tag ruleset (README).
 on:
   push:
     branches: [main]
@@ -6,15 +10,20 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
+# Queued per ref, not cancelled: a cancelled main build would never publish its
+# sha-<commit>, and a run cancelled inside publish-image.sh's push loop would leave the
+# aliases pointing at different images.
 concurrency:
   group: publish-container-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   publish:
     runs-on: ${{ vars.CONTAINER_RUNNER || 'ubuntu-latest' }}
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

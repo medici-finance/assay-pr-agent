@@ -122,7 +122,9 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
 
 - Image: `ghcr.io/medici-finance/assay-pr-agent-laya` (public; linux/amd64 only;
   the Deployment sets `nodeSelector: kubernetes.io/arch: amd64`), published by
-  `.github/workflows/laya-container.yml` from `main` only. The weights, ONNX Runtime and the
+  `.github/workflows/laya-container.yml` the same way as the reviewer image:
+  every push to `main` (`main`, `latest`, `sha-<commit>`) and every Git tag
+  (the tag's own name only, never `sha-<commit>`). The weights, ONNX Runtime and the
   exported graph are in the image; the pod downloads nothing.
 - The image is pinned once, on the `image:` line in `k8s/laya/deployment.yaml`,
   as a published build's `sha-<commit>` tag plus its digest
@@ -133,7 +135,16 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
   `sha-<commit>: digest: sha256:…`; the registry has them too), replace that
   line, and apply. Change the tag and the digest together, from the same
   publish: the runtime pulls by digest and ignores the tag, so a new tag on an
-  old digest still runs the old build.
+  old digest still runs the old build. To run a release, the same tag as the
+  reviewer image, pin `…-laya:vX.Y.Z@sha256:<digest>` with the digest that
+  tag's own build printed (`vX.Y.Z: digest: sha256:…`). A release tag is a
+  separate build of the tagged commit, so its digest differs from that
+  commit's `sha-<commit>`. A Git tag that is reserved (`main`, `latest`,
+  `sha-…`, `git-ref-…`) or not a valid registry tag is published as
+  `git-ref-<hash>` instead; use the name that line prints. A tag on a commit
+  from before the Laya workflow built tags (whenever the tag is created) runs
+  that commit's own workflow, which does not build Laya, so it has no Laya
+  image under its name.
 
   ```sh
   kubectl apply -k k8s/laya

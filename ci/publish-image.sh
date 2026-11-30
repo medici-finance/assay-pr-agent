@@ -22,7 +22,13 @@ esac
 
 # Baked into the image so the container can report its commit, tags and build time.
 built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+# The local name the build is made under. A tag build uses its own alias, never the sha- name:
+# on a shared Docker daemon a main build and a tag build of one commit can run side by side,
+# and a shared local name would let one push the other's image.
 image="$IMAGE_REPOSITORY:sha-$COMMIT_SHA"
+if [ "$REF_KIND" = tag ]; then
+    image="$IMAGE_REPOSITORY:$aliases"
+fi
 docker build --platform linux/amd64 \
     --label "org.opencontainers.image.source=$SOURCE_URL" \
     --label "org.opencontainers.image.revision=$COMMIT_SHA" \
@@ -37,7 +43,7 @@ if [ "$run_suite" = 1 ]; then
     test_archive=$(mktemp)
     trap 'rm -f "$test_archive"' EXIT
     tar --exclude='__pycache__' -cf "$test_archive" tests k8s ci/capture-prompt.py \
-        ci/smoke-laya.py ci/publish-image.sh .github/workflows/laya-container.yml \
+        ci/smoke-laya.py ci/publish-image.sh .github/workflows \
         laya-service/cmd/laya-calibrate/questions.json
     # Test the hardened runtime with networking disabled. Forge fixtures use loopback.
     docker run -i --rm --platform linux/amd64 --network none --read-only --cap-drop ALL \
@@ -53,7 +59,11 @@ fi
 for alias in $aliases; do
     docker tag "$image" "$IMAGE_REPOSITORY:$alias"
 done
-docker push "$image"
+# Only main publishes sha-<commit>: a tag build pushes its own alias alone, so a release can
+# never replace the image main published for the commit.
+if [ "$REF_KIND" = branch ]; then
+    docker push "$image"
+fi
 # shellcheck disable=SC2086
 for alias in $aliases; do
     docker push "$IMAGE_REPOSITORY:$alias"

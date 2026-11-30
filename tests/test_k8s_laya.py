@@ -13,7 +13,9 @@ import yaml
 
 LAYA = Path(__file__).resolve().parent.parent / "k8s" / "laya"
 IMAGE = "ghcr.io/medici-finance/assay-pr-agent-laya"
-PINNED = r"^%s:sha-[0-9a-f]{40}@sha256:[0-9a-f]{64}$" % re.escape(IMAGE)
+# A published build, always with its digest. Any name ci/publish-image.sh pushes: the same
+# registry tag grammar the script enforces before it maps other names to git-ref-<hash>.
+PINNED = r"^%s:[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}@sha256:[0-9a-f]{64}$" % re.escape(IMAGE)
 
 
 def laya_section(readme):
@@ -115,6 +117,23 @@ class LayaManifestTests(unittest.TestCase):
         kustomization = yaml.safe_load((LAYA / "kustomization.yaml").read_text())
         self.assertNotIn("images", kustomization, "a second pin would drift from deployment.yaml")
 
+    def test_the_pin_pattern_accepts_every_published_alias(self):
+        digest = "@sha256:" + "a" * 64
+        # Every name ci/publish-image.sh can push is valid (it maps anything else to git-ref-<hash>),
+        # so the check is the registry tag grammar itself, plus the digest.
+        for alias in ("sha-" + "0" * 40, "v0.10.0", "v1.2.3-rc.1", "v2.0.0-beta_2", "git-ref-" + "b" * 32,
+                      "release-2026", "1.2.3", "main", "a" * 128):
+            with self.subTest(alias):
+                self.assertRegex("%s:%s%s" % (IMAGE, alias, digest), PINNED)
+        for bad in (".hidden", "-dash", "release/2026", "a" * 129, ""):
+            with self.subTest(bad):
+                self.assertNotRegex("%s:%s%s" % (IMAGE, bad, digest), PINNED)
+        self.assertNotRegex("%s:v1.2.3" % IMAGE, PINNED, "a pin always carries the digest")
+        # The same grammar the publisher enforces, so the two cannot drift apart.
+        script = (LAYA.parent.parent / "ci" / "publish-image.sh").read_text()
+        self.assertIn("^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$", script)
+        self.assertIn("[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}@sha256:", PINNED)
+
     @unittest.skipUnless(shutil.which("kubectl"), "kubectl renders the Kustomization")
     def test_the_rendered_deployment_runs_the_pinned_build(self):
         rendered = subprocess.run(["kubectl", "kustomize", str(LAYA)], check=True,
@@ -134,10 +153,13 @@ class LayaManifestTests(unittest.TestCase):
         # The rollout applies the kustomization, and the image is pinned once
         # (test_the_image_is_pinned_once_in_deployment_yaml): no block edits it in place or adds a second pin.
         self.assertTrue(any(re.search(r"^\s*kubectl apply -k k8s/laya\s*$", block, re.M) for block in blocks))
+        # A release pins its own tag with that build's digest, the same tag as the reviewer image.
+        self.assertIn(":vX.Y.Z@sha256:<digest>", section)
         for block in blocks:
             self.assertNotRegex(block, r"\bsed\b|\.bak\b|\bkustomize edit\b", "edits of the manifests in a pasted block")
             for line in textwrap.dedent(block).splitlines():
                 self.assertNotRegex(line, r"(^|\s)#", "comment in a pasted shell block: %r" % line)
+
     def test_the_service_mounts_an_optional_calibration(self):
         pod = self.deployment["spec"]["template"]["spec"]
         (container,) = pod["containers"]

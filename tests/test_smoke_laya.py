@@ -124,15 +124,42 @@ class PublishOrderTests(unittest.TestCase):
         self.assertLess(smoke, script.index("docker push"))
         self.assertLess(smoke, script.index("docker tag"))
 
-    def test_only_main_reaches_the_publishing_job(self):
-        workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "laya-container.yml").read_text())
-        publish = workflow["jobs"]["publish"]
-        condition = re.sub(r"\s+", " ", publish["if"])
-        self.assertIn("github.ref == 'refs/heads/main'", condition)
-        self.assertIn("github.event_name == 'push'", condition)
-        self.assertIn("github.event_name == 'workflow_dispatch'", condition)
-        self.assertNotIn("pull_request", condition)
-        self.assertEqual(publish["permissions"], {"contents": "read", "packages": "write"})
+    def workflows(self):
+        load = lambda name: yaml.safe_load((ROOT / ".github" / "workflows" / name).read_text())
+        return load("laya-container.yml"), load("container.yml")
+
+    def test_laya_publishes_on_the_same_pushes_as_the_reviewer_image(self):
+        # Every main commit and every tag, with no paths filter (PyYAML reads `on` as True).
+        laya, reviewer = self.workflows()
+        self.assertEqual(laya[True]["push"], reviewer[True]["push"])
+        self.assertEqual(laya[True]["push"], {"branches": ["main"], "tags": ["**"]})
+
+    def test_only_pushes_to_main_or_a_tag_reach_the_publishing_job(self):
+        # The push trigger is main and tags only. Laya's pull-request job never gets the write
+        # token; the reviewer workflow has no pull_request trigger at all.
+        laya, reviewer = self.workflows()
+        self.assertEqual(laya["jobs"]["publish"]["if"], "github.event_name == 'push'")
+        self.assertEqual(set(laya[True]), {"push", "pull_request"})
+        self.assertEqual(set(reviewer[True]), {"push"})
+        for workflow in (laya, reviewer):
+            self.assertEqual(workflow["permissions"], {"contents": "read"})
+            self.assertEqual(workflow["jobs"]["publish"]["permissions"], {"contents": "read", "packages": "write"})
+
+    def test_laya_goes_through_publish_image_sh_like_the_reviewer(self):
+        laya, reviewer = self.workflows()
+        step = lambda wf: next(s for s in wf["jobs"]["publish"]["steps"] if "ci/publish-image.sh" in s.get("run", ""))
+        laya_step, reviewer_step = step(laya), step(reviewer)
+        extra = {"BUILD_CONTEXT": "laya-service", "RUN_SUITE": "0", "SMOKE_TEST": "ci/smoke-laya.sh"}
+        self.assertEqual(laya_step["env"], {**reviewer_step["env"], **extra})
+        self.assertEqual(laya_step["run"].replace('${GITHUB_REPOSITORY,,}-laya"', '${GITHUB_REPOSITORY,,}"'),
+                         reviewer_step["run"])
+
+    def test_publish_runs_queue_rather_than_cancel(self):
+        # A run cancelled inside publish-image.sh's tag/push loop would leave the aliases
+        # pointing at different images; Laya's builds are long enough for that to matter.
+        # Both images queue per ref: a cancelled main build would never publish its sha-<commit>.
+        for workflow in self.workflows():
+            self.assertFalse(workflow["concurrency"]["cancel-in-progress"])
 
     def test_the_pull_request_job_has_no_write_token_or_secret(self):
         text = (ROOT / ".github" / "workflows" / "laya-container.yml").read_text()

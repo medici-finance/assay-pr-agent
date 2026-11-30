@@ -1,12 +1,11 @@
 name: Publish Laya service container
+# Built the way container.yml builds the reviewer image: every push to main and every tag,
+# through ci/publish-image.sh. A main build publishes sha-<commit>, main and latest; a tag
+# build publishes only the tag's own alias, so main is the only publisher of sha-<commit>.
 on:
   push:
     branches: [main]
-    paths:
-      - 'laya-service/**'
-      - 'ci/publish-image.sh'
-      - 'ci/smoke-laya.*'
-      - '.github/workflows/laya-container.yml'
+    tags: ['**']
   # A pull request that touches the service builds it (its Go tests run in the build) and
   # smoke-tests it, without pushing, so a broken service does not first fail on main.
   pull_request:
@@ -15,13 +14,11 @@ on:
       - 'ci/publish-image.sh'
       - 'ci/smoke-laya.*'
       - '.github/workflows/laya-container.yml'
-  workflow_dispatch:
 
 permissions:
   contents: read
 
-# Queued, not cancelled: a run cancelled inside the tag/push loop would leave the
-# aliases pointing at different images.
+# Queued per ref, not cancelled, as for the reviewer image.
 concurrency:
   group: publish-laya-container-${{ github.ref }}
   cancel-in-progress: false
@@ -41,11 +38,9 @@ jobs:
           ci/smoke-laya.sh laya-service:pr
 
   publish:
-    # The package-write token and the publishing runner are for main only: a manual run from
-    # any other ref, or any pull request, never reaches this job.
-    if: >-
-      github.ref == 'refs/heads/main' &&
-      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    # Pushes reach this workflow only for main and tags (see on: above); no pull request
+    # gets packages: write or the publishing runner.
+    if: github.event_name == 'push'
     runs-on: ${{ vars.CONTAINER_RUNNER || 'ubuntu-latest' }}
     permissions:
       contents: read
