@@ -158,6 +158,35 @@ Post `/shepherd` to adopt an existing open change, or `/shepherd stop` to cancel
 
 The worker can request one independent regular review per adoption and commit. The poller binds the review to the requested SHA before inference and returns its result privately. Each review reserves the full effective regular review input-token budget before it starts, including cached and interrupted attempts. Repair prompts and reviews share one cumulative `SHEPHERD_MAX_INPUT_TOKENS` allowance per adoption (default five times the effective regular review budget). Set the same allowance on both services. Polling and waiting use zero model tokens. Partial coverage, interrupted reviews and exhausted budgets remain explicit in the receipt. The queue holds pointers, counters and review evidence and contains no forge credentials.
 
+An operator with access to the original GitHub worker can run
+`python -I -m cursor_pr.shepherd_worker --recheck CHANGE ADOPTION` with that worker's environment.
+The two numbers are the pull request and the original adoption comment ID. The command checks
+evidence once after an adoption reaches its deadline. It supports one explicitly required external
+GitHub App check run that the worker saw queued or in progress, with a complete clean private
+review of the same head and immutable target preimage. The head must be the last admitted push
+confirmed for that adoption. While the adoption remains active, observing an eligible newer
+candidate replaces the older observation and keeps the original deadline and allowance.
+The command compares the recorded run, head, target, base, review
+policy and requester authority before reporting the result. The review policy covers the review
+rubric and the governance rubric. The private review also records a digest of the trusted
+guidance it applied, which the target commit fixes. The digest includes the repository's default branch,
+and a recheck that finds a different one reports `unavailable`. Only a full review is sealed: a
+reviewed state with every check and scanner complete. A review whose guidance did not load completely,
+or that has a policy-file finding, is never certified clean. A stopped, revoked, moved or
+incompletely read change cannot get a passing result. The reviewer refreshes a nonsecret policy
+digest in the shared ledger each poll and withdraws it on normal exit. A missing digest or one
+older than ten minutes prevents a recheck, so keep the poll interval and cycle well under ten
+minutes where rechecks are wanted. The handoff service needs no reviewer configuration
+or credential mounts for this check.
+
+The command returns JSON. It leaves the original adoption and budget intact and writes no forge
+comment. A successful result reports that the named check passed for the recorded snapshot.
+A repeat within the 24-hour recheck window returns the original outcome as historical and exits
+nonzero without another forge request. Interrupted attempts consume the one-shot allowance. Older terminal records, GitLab,
+GitHub Actions' shared App, absent check runs, replacement runs and multiple required checks
+are outside this supported case. The recheck reads one page of conversation comments for stop
+commands, so a pull request with 100 or more of them always ends `unconfirmed`. Keep the configured external App under maintainer control.
+
 After an adoption ends with an unconfirmed push, the handoff ledger allows at most three
 reconciliation probes. If they end without a confirmed result, the worker posts a receipt with
 the admitted candidate SHA and asks for maintainer inspection. The ledger keeps the receipt

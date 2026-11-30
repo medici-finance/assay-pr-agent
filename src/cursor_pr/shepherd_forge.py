@@ -10,6 +10,7 @@ import httpx
 
 from . import shepherd_behavior
 from .credentials import durable_private_file
+from .shepherd_recheck import app_evidence
 from .source import valid_sha
 
 # The pipeline-wide test report is advisory: it cannot attribute a failure to a particular job.
@@ -32,6 +33,7 @@ class Snapshot:
     ci_identities: tuple = ()
     behavior: tuple = ()
     behavior_status: str = ""  # "pending" or "untrusted-<cause>" when targeted results give no verdict.
+    app_check: tuple = ()
 
 
 TRUSTED_SOURCES = ("push", "merge_request_event")  # Pipelines GitLab starts itself, without user variables.
@@ -263,6 +265,7 @@ class Forge:
         seen = set()
         pending = False
         required_failed = other_failed = False
+        app_check = ()
         for run in runs:
             key = f'{run["app"]["id"]}/{run["name"]}'
             failed = run["status"] == "completed" and run["conclusion"] not in ("success", "skipped", "neutral")
@@ -274,6 +277,7 @@ class Forge:
             if key in seen:
                 raise Handoff("The required check has ambiguous results.")
             seen.add(key)
+            app_check = app_evidence(run, key, self.checks)
             if run["status"] != "completed":
                 pending = True
             elif failed:
@@ -295,7 +299,7 @@ class Forge:
                 raise Handoff("An additional check failed. Inspect its result on the change.")
         pending = pending or combined not in ("SUCCESS", "FAILURE", "ERROR")
         return Snapshot(head, base, pr["head"]["ref"], pr["base"]["ref"],
-                        pending or seen != self.checks, tuple(sorted(evidence)), human,
+                        pending or seen != self.checks, tuple(sorted(evidence)), human, app_check=app_check,
                         behavior=shepherd_behavior.github_checks(runs, head, base, self.targeted) if self.targeted else ())
 
     def trusted_since(self):

@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 import fcntl
 import hashlib
 import json
@@ -7,19 +8,26 @@ import os
 from pathlib import Path
 import sqlite3
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 
 import httpx
 
 from cursor_pr.checks import PYTHON_GRAMMAR
-from cursor_pr.poll import private_result
+from cursor_pr import review_rules
+from cursor_pr.config import Project
+from cursor_pr.poll import private_result, publish_recheck_policies, shepherd_reviews
 from cursor_pr.shepherd_client import PUSH_ABSENT, PUSH_UNKNOWN, RemoteQueue, Unavailable
 from cursor_pr.shepherd_handoff import Rejected, Service, authenticate
 from cursor_pr.shepherd_forge import Handoff, Snapshot
 from cursor_pr.shepherd_worker import Worker
 from cursor_pr.shepherd_queue import ShepherdQueue
+from cursor_pr.shepherd_recheck import app_evidence, missing_check, policy, review_parameters
 from cursor_pr.shepherd_settings import parse
+
+
+GUIDANCE = "6" * 64
 
 
 class HandoffTests(unittest.TestCase):
@@ -249,6 +257,468 @@ class HandoffTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT attempts,disposition FROM handoff_rechecks").fetchone(),
                              (3, "needs-human"))
 
+
+    def corroborated_repair_of(self, parent, tokens):
+        # A repair needs a corroborated review of its parent before reserve and admission.
+        raw = dict(head=parent, state="reviewed", findings=[], checks=[
+            dict(tool="python-syntax", state="complete", source="local", preimage=self.base,
+                 grammar=PYTHON_GRAMMAR, findings=[dict(path="app.py", line=1, rule="python-syntax",
+                                                        message="expected ':'")])])
+        self.assertTrue(self.worker.request_review(self.job, parent))
+        self.assertTrue(self.queue.start_review(self.job, parent, 5, 12))
+        self.queue.reviewed(self.job, parent, private_result(json.dumps(raw), parent))
+        self.assertTrue(self.reserve(head=parent, tokens=tokens))
+        self.assertTrue(self.worker.admit_push(self.job, parent, self.head, kind="repair"))
+
+    def pending_external_check(self, *, review_state="reviewed", allow=True, exhaust=False, confirmed=True, expire=True,
+                               first="merge", policy_findings=0, guidance=GUIDANCE):
+        project = Project("github", "https://github.com/org/demo", "org/demo", self.root, frozenset({17}))
+        self.projects[self.project] = project
+        pinned = "3" * 64
+        self.queue.publish_recheck_policies(self.settings.identity, {self.project: pinned})
+        app = ("724/app-check", 91, "external-app", "in_progress", None)
+        snap = Snapshot(self.head, "e" * 40, "work/demo", "main", True, (), False, app_check=app)
+        if confirmed:
+            if first == "repair":
+                self.corroborated_repair_of("d" * 40, 2 if exhaust else 1)
+            else:
+                self.assertTrue(self.worker.admit_push(self.job, "d" * 40, self.head, kind="merge"))
+            self.assertTrue(self.worker.landed(self.job, self.head))
+        else:
+            self.assertTrue(self.worker.request_review(self.job, self.head))
+        self.assertTrue(self.queue.start_review(self.job, self.head, 5, 12))
+        result = {"state": review_state, "head": self.head, "findings": [],
+                  "recheck_binding": {"base": snap.base, "revision": self.settings.identity, "policy": pinned, "guidance": GUIDANCE, "default_branch": "main"}}
+        if policy_findings:
+            result["policy_findings"] = policy_findings
+        if guidance is None:
+            del result["recheck_binding"]["guidance"]
+        self.queue.reviewed(self.job, self.head, result)
+        self.forge = Mock(project=project, checks={app[0]})
+        self.forge.get.side_effect = lambda path: ([] if path.startswith("/issues/") else
+                                                   {"default_branch": "main"} if path == "" else {
+            "number": 73, "state": "open", "head": {"sha": snap.head, "ref": snap.branch, "repo": {"full_name": project.slug}},
+            "base": {"sha": snap.base, "ref": snap.target, "repo": {"full_name": project.slug}},
+        })
+        self.forge.snapshot.return_value = snap
+        workspace = Mock(side_effect=AssertionError("evidence-only check opened a write workspace"))
+        runtime = Worker(self.worker, self.forge, self.root, workspace, 10, 100, 2, {"app.py"})
+        with patch("cursor_pr.shepherd_worker.read_settings", return_value=self.settings), \
+             patch("cursor_pr.shepherd_worker.ensure_current"):
+            runtime.process(self.job)
+        with sqlite3.connect(self.queue.path) as db:
+            self.assertEqual(db.execute("SELECT state FROM handoff_evidence").fetchall(),
+                             [("observed",)] if allow else [])
+            if expire:
+                db.execute("UPDATE handoff_runs SET deadline=? WHERE project=?", (time.time()-1, self.project))
+        return runtime, snap
+
+    def evidence_only(self, runtime):
+        with patch("cursor_pr.shepherd_worker.read_settings", return_value=self.settings), \
+             patch("cursor_pr.shepherd_worker.propose") as propose:
+            result = runtime.recheck(self.job)
+        propose.assert_not_called()
+        return result["result"] if result else "unavailable"
+
+    def test_late_required_app_result_is_rechecked_once_with_original_budget(self):
+        runtime, snap = self.pending_external_check()
+        finished = Snapshot(snap.head, snap.base, snap.branch, snap.target, False, (), False,
+                            app_check=(*snap.app_check[:3], "completed", "success"))
+        self.forge.snapshot.return_value = finished
+        self.forge.snapshot.reset_mock()
+        with patch("cursor_pr.shepherd_recheck.setup.max_input_tokens", side_effect=AssertionError("sidecar has no reviewer state")):
+            self.assertEqual(self.evidence_only(runtime), "passed")
+        self.assertEqual(self.evidence_only(runtime), "historical")
+        report = self.worker.take_recheck(self.job)
+        self.assertEqual((report["result"], report["historical_result"]), ("historical", "passed"))
+        self.assertEqual(report["obligation"]["check"], "724/app-check")
+        self.assertEqual(report["obligation"]["app"], "external-app")
+        self.assertEqual(report["obligation"]["head"], self.head)
+        self.forge.snapshot.assert_called_once_with(73)
+        self.assertEqual(self.forge.get.call_count, 4)  # The repository, two comment reads and the pull request.
+        self.forge.notice.assert_not_called()
+        self.assertEqual(self.worker.active(), [])
+        self.assertEqual(self.worker.usage(self.job), [0, 5])
+        self.assertFalse(self.worker.reserve_probe(self.job, self.next))
+        with sqlite3.connect(self.queue.path) as db:
+            self.assertEqual(db.execute("SELECT status FROM runs WHERE project=?", (self.project,)).fetchone(), ("blocked",))
+
+    def test_recorded_pending_check_needs_no_local_journal_write(self):
+        runtime, snap = self.pending_external_check(expire=False)
+        record = runtime.read_journal(self.job)
+        record.pop("check_observation", None)
+        runtime.save(self.job, record)
+        with patch("cursor_pr.shepherd_worker.read_settings", return_value=self.settings), \
+             patch("cursor_pr.shepherd_worker.ensure_current"), \
+             patch.object(self.worker, "hold_check", wraps=self.worker.hold_check) as hold, \
+             patch.object(runtime, "save", side_effect=OSError("worker volume full")) as save:
+            runtime.run_job(self.job)
+        hold.assert_called_once_with(self.job, missing_check(snap))
+        save.assert_not_called()
+        self.assertTrue(self.worker.active())
+        with sqlite3.connect(self.queue.path) as db:
+            self.assertEqual(db.execute("SELECT state FROM handoff_evidence").fetchone(), ("observed",))
+            db.execute("UPDATE handoff_runs SET deadline=? WHERE project=?", (time.time()-1, self.project))
+        self.forge.snapshot.return_value = Snapshot(snap.head, snap.base, snap.branch, snap.target, False, (), False,
+                                                    app_check=(*snap.app_check[:3], "completed", "success"))
+        self.assertEqual(self.evidence_only(runtime), "passed")
+
+    def test_recheck_uses_newer_confirmed_candidate_without_extending_the_allowance(self):
+        runtime, first = self.pending_external_check(expire=False, first="repair")
+        with sqlite3.connect(self.queue.path) as db:
+            original = db.execute("SELECT watermark,revision,policy,state,expires FROM handoff_evidence").fetchone()
+        self.assertTrue(self.worker.hold_check(self.job, missing_check(first)))
+        self.assertFalse(self.worker.hold_check(self.job, missing_check(first) | {"run": 900}))
+        later = replace(first, head=self.next, app_check=("724/app-check", 92, "external-app", "in_progress", None))
+        obligation = missing_check(later)
+        self.assertTrue(self.worker.admit_push(self.job, self.head, self.next, kind="merge"))
+        self.assertFalse(self.worker.hold_check(self.job, obligation))
+        self.assertTrue(self.worker.landed(self.job, self.next))
+        self.assertTrue(self.queue.start_review(self.job, self.next, 5, 20))
+        self.queue.reviewed(self.job, self.next, {"state": "reviewed", "head": self.next, "findings": [],
+                            "recheck_binding": {"base": later.base, "revision": self.settings.identity, "policy": "3" * 64, "guidance": GUIDANCE, "default_branch": "main"}})
+        record = runtime.read_journal(self.job)
+        record["candidate"] = self.next
+        runtime.remember_push(self.job, record, self.next, "merge")
+        self.forge.snapshot.return_value = later
+        with patch("cursor_pr.shepherd_worker.read_settings", return_value=self.settings), \
+             patch("cursor_pr.shepherd_worker.ensure_current"):
+            runtime.process(self.job)
+        self.assertTrue(self.worker.hold_check(self.job, obligation))
+        self.assertFalse(self.worker.hold_check(self.job, obligation | {"run": 900}))
+        self.assertFalse(self.worker.hold_check(self.job, missing_check(first)))
+        with sqlite3.connect(self.queue.path) as db:
+            self.assertEqual(db.execute("SELECT watermark,revision,policy,state,expires FROM handoff_evidence").fetchone(),
+                             original)
+            self.assertEqual(json.loads(db.execute("SELECT obligation FROM handoff_evidence").fetchone()[0]), obligation)
+            db.execute("UPDATE handoff_runs SET deadline=? WHERE project=?", (time.time()-1, self.project))
+
+        finished = replace(later, pending=False, app_check=(*later.app_check[:3], "completed", "success"))
+        self.forge.snapshot.return_value = finished
+        previous = self.forge.get.side_effect
+        def updated_pr(path):
+            response = previous(path)
+            if path == "/pulls/73":
+                response["head"]["sha"] = self.next
+            return response
+        self.forge.get.side_effect = updated_pr
+        self.assertEqual(self.evidence_only(runtime), "passed")
+        replay = self.worker.take_recheck(self.job)
+        self.assertEqual((replay["result"], replay["historical_result"]), ("historical", "passed"))
+        self.assertEqual(replay["obligation"], obligation)
+        self.assertEqual(self.worker.usage(self.job), [1, 16])
+        self.assertEqual(self.worker.active(), [])
+
+    def test_policy_change_during_adoption_lets_a_later_bound_head_be_observed(self):
+        runtime, first = self.pending_external_check(expire=False, first="repair")
+        self.queue.publish_recheck_policies(self.settings.identity, {self.project: "4" * 64})
+        with sqlite3.connect(self.queue.path) as db:
+            self.assertEqual(db.execute("SELECT state FROM handoff_evidence").fetchone(), ("revoked",))
+        later = replace(first, head=self.next, app_check=("724/app-check", 92, "external-app", "in_progress", None))
+        self.assertTrue(self.worker.admit_push(self.job, self.head, self.next, kind="merge"))
+        self.assertTrue(self.worker.landed(self.job, self.next))
+        self.assertTrue(self.queue.start_review(self.job, self.next, 5, 20))
+        self.queue.reviewed(self.job, self.next, {"state": "reviewed", "head": self.next, "findings": [],
+                            "recheck_binding": {"base": later.base, "revision": self.settings.identity, "policy": "4" * 64, "guidance": GUIDANCE, "default_branch": "main"}})
+        self.assertTrue(self.worker.hold_check(self.job, missing_check(later)))
+        with sqlite3.connect(self.queue.path) as db:
+            state, policy, raw = db.execute("SELECT state,policy,obligation FROM handoff_evidence").fetchone()
+            db.execute("UPDATE handoff_runs SET deadline=? WHERE project=?", (time.time()-1, self.project))
+        self.assertEqual((state, policy, json.loads(raw)), ("observed", "4" * 64, missing_check(later)))
+        self.forge.snapshot.return_value = replace(later, pending=False,
+                                                   app_check=(*later.app_check[:3], "completed", "success"))
+        previous = self.forge.get.side_effect
+        def updated_pr(path):
+            response = previous(path)
+            if path == "/pulls/73":
+                response["head"]["sha"] = self.next
+            return response
+        self.forge.get.side_effect = updated_pr
+        self.assertEqual(self.evidence_only(runtime), "passed")
+
+    def test_recheck_requires_an_admitted_and_confirmed_candidate_to_capture(self):
+        runtime, _ = self.pending_external_check(allow=False, confirmed=False)
+        self.assertEqual(self.evidence_only(runtime), "unavailable")
+        self.forge.get.assert_not_called()
+
+    def test_recheck_refuses_a_later_unconfirmed_candidate_at_take_complete_and_replay(self):
+        runtime, _ = self.pending_external_check()
+        with sqlite3.connect(self.queue.path) as db:
+            db.execute("INSERT INTO pushes(project,number,comment,head,candidate) VALUES(?,?,?,?,?)",
+                       (*self.job, self.head, self.next))
+        self.assertIsNone(self.worker.take_recheck(self.job))
+        with sqlite3.connect(self.queue.path) as db:
+            db.execute("DELETE FROM pushes WHERE candidate=?", (self.next,))
+        self.assertIsNotNone(self.worker.take_recheck(self.job))
+        with sqlite3.connect(self.queue.path) as db:
+            db.execute("INSERT INTO pushes(project,number,comment,head,candidate) VALUES(?,?,?,?,?)",
+                       (*self.job, self.head, self.next))
+        self.assertIsNone(self.worker.complete_recheck(self.job, "passed"))
+        with sqlite3.connect(self.queue.path) as db:
+            db.execute("DELETE FROM pushes WHERE candidate=?", (self.next,))
+        self.assertEqual(self.worker.complete_recheck(self.job, "passed")["result"], "passed")
+        with sqlite3.connect(self.queue.path) as db:
+            db.execute("INSERT INTO pushes(project,number,comment,head,candidate) VALUES(?,?,?,?,?)",
+                       (*self.job, self.head, self.next))
+        self.assertEqual(self.evidence_only(runtime), "unavailable")
+        self.forge.get.assert_not_called()
+
+    def test_recheck_rejects_changed_base(self):
+        runtime, snap = self.pending_external_check()
+        self.forge.snapshot.return_value = Snapshot(snap.head, "f"*40, snap.branch, snap.target, False, (), False,
+                                                    app_check=(*snap.app_check[:3], "completed", "success"))
+        self.assertEqual(self.evidence_only(runtime), "moved")
+
+    def test_recheck_does_not_accept_a_different_app_or_run(self):
+        runtime, snap = self.pending_external_check()
+        self.forge.snapshot.return_value = Snapshot(snap.head, snap.base, snap.branch, snap.target, False, (), False,
+                                                    app_check=("725/app-check", 92, "other", "completed", "success"))
+        self.assertEqual(self.evidence_only(runtime), "unconfirmed")
+
+    def test_incomplete_review_is_never_pinned_for_recheck(self):
+        runtime, _ = self.pending_external_check(review_state="partial", allow=False)
+        self.assertEqual(self.evidence_only(runtime), "unavailable")
+        self.forge.get.assert_not_called()
+
+    def test_recheck_honors_a_stop_accepted_after_terminal_handoff(self):
+        runtime, _ = self.pending_external_check()
+        self.assertEqual(self.worker.active(), [])  # Accept expiry before the stop.
+        self.queue.commands(*self.job[:2], [(12, 17, "/shepherd stop")])
+        self.assertEqual(self.evidence_only(runtime), "unavailable")
+        self.forge.get.assert_not_called()
+
+    def test_recheck_honors_a_fresh_stop_the_poller_has_not_read(self):
+        runtime, _ = self.pending_external_check()
+        stop = [{"id": 12, "user": {"id": 17, "type": "User"}, "body": "/shepherd stop",
+                 "html_url": "https://github.com/org/demo/pull/73#issuecomment-12",
+                 "created_at": "2026-01-01T10:00:00Z", "updated_at": "2026-01-01T10:00:00Z"}]
+        self.forge.get.side_effect = lambda path: {"default_branch": "main"} if path == "" else stop
+        self.assertEqual(self.evidence_only(runtime), "stopped")
+        self.assertEqual(self.forge.snapshot.call_count, 1)  # Only the earlier active observation.
+
+    def test_visible_stop_requires_immutable_unedited_command_and_valid_envelope(self):
+        from cursor_pr.shepherd_recheck import stopped
+        _, _ = self.pending_external_check()
+        original = {"id": 12, "user": {"id": 17, "type": "User"}, "body": "/shepherd stop",
+                    "html_url": "https://github.com/org/demo/pull/73#issuecomment-12",
+                    "created_at": "2026-01-01T10:00:00Z", "updated_at": "2026-01-01T10:00:00Z"}
+        self.forge.get.side_effect = None
+        self.forge.get.return_value = [original | {"updated_at": "2026-01-01T10:00:01Z"}]
+        self.assertFalse(stopped(self.forge, 73, 11))
+        for altered in ({"html_url": "https://github.com/org/demo/pull/74#issuecomment-12"}, {"body": None},
+                        {"created_at": "invalid"}):
+            self.forge.get.return_value = [original | altered]
+            with self.subTest(altered=altered), self.assertRaises(ValueError):
+                stopped(self.forge, 73, 11)
+
+    def test_recheck_refuses_revocation_or_policy_change(self):
+        runtime, _ = self.pending_external_check()
+        self.settings = parse({"schema": 1, "revision": 2, "enabled": True, "requester_ids": [99]})
+        self.assertEqual(self.evidence_only(runtime), "unavailable")
+        self.forge.get.assert_not_called()
+
+    def test_final_stop_read_sees_a_stop_posted_during_the_pr_identity_read(self):
+        runtime, snap = self.pending_external_check()
+        self.forge.snapshot.return_value = replace(
+            snap, pending=False, app_check=(*snap.app_check[:3], "completed", "success"))
+        stop = {"id": 12, "user": {"id": 17, "type": "User"}, "body": "/shepherd stop",
+                "html_url": "https://github.com/org/demo/pull/73#issuecomment-12",
+                "created_at": "2026-01-01T10:00:00Z", "updated_at": "2026-01-01T10:00:00Z"}
+        previous = self.forge.get.side_effect
+        posted = False
+
+        def posted_during_read(path):
+            nonlocal posted
+            if path == "/pulls/73":
+                posted = True
+            if posted and path.startswith("/issues/"):
+                return [stop]
+            return previous(path)
+
+        self.forge.get.side_effect = posted_during_read
+        self.assertEqual(self.evidence_only(runtime), "stopped")
+        self.assertEqual(self.queue.watermark(*self.job[:2]), 11)
+        self.assertEqual(self.worker.usage(self.job), [0, 5])
+        self.forge.notice.assert_not_called()
+
+    def test_final_ledger_fence_honors_a_concurrent_accepted_stop(self):
+        runtime, snap = self.pending_external_check()
+        self.forge.snapshot.return_value = Snapshot(snap.head, snap.base, snap.branch, snap.target, False, (), False,
+                                                    app_check=(*snap.app_check[:3], "completed", "success"))
+        previous = self.forge.get.side_effect
+        def stopped_during_io(path):
+            answer = previous(path)
+            if path == "/pulls/73":
+                self.queue.commands(*self.job[:2], [(12, 17, "/shepherd stop")])
+            return answer
+        self.forge.get.side_effect = stopped_during_io
+        self.assertEqual(self.evidence_only(runtime), "unavailable")
+        self.forge.notice.assert_not_called()
+        self.assertEqual(self.worker.usage(self.job), [0, 5])
+
+    def test_recheck_refuses_effective_policy_drift_with_same_admission_revision(self):
+        runtime, _ = self.pending_external_check()
+        self.queue.publish_recheck_policies(self.settings.identity, {self.project: "4" * 64})
+        self.queue.publish_recheck_policies(self.settings.identity, {self.project: "3" * 64})
+        self.assertEqual(self.evidence_only(runtime), "unavailable")
+        self.forge.get.assert_not_called()
+
+    def test_expired_reviewer_projection_cannot_authorize_a_recheck(self):
+        runtime, _ = self.pending_external_check()
+        self.queue.publish_recheck_policies(self.settings.identity, {self.project: "3" * 64}, ttl=-1)
+        self.assertEqual(self.evidence_only(runtime), "unavailable")
+        self.forge.get.assert_not_called()
+
+    def test_recheck_leaves_an_exhausted_repair_budget_spent(self):
+        runtime, snap = self.pending_external_check(exhaust=True, first="repair")
+        self.assertEqual(self.worker.usage(self.job), [1, 12])
+        self.forge.snapshot.return_value = Snapshot(snap.head, snap.base, snap.branch, snap.target, False, (), False,
+                                                    app_check=(*snap.app_check[:3], "completed", "success"))
+        self.assertEqual(self.evidence_only(runtime), "passed")
+        self.assertEqual(self.worker.usage(self.job), [1, 12])
+        self.assertFalse(self.reserve(tokens=1))
+        self.assertEqual(self.worker.active(), [])
+
+    def test_accepted_roster_revocation_is_not_erased_by_restoring_the_roster(self):
+        runtime, _ = self.pending_external_check()
+        old = self.projects[self.project]
+        revoked = Project("github", old.url, old.slug, self.root, frozenset({99}))
+        self.queue.reconcile({self.project: revoked})
+        self.queue.reconcile({self.project: old})
+        self.assertEqual(self.evidence_only(runtime), "unavailable")
+        self.forge.get.assert_not_called()
+
+    def test_reviewer_seals_the_actual_immutable_comparison_and_policy(self):
+        project = Project("github", "https://github.com/org/demo", "org/demo", self.root, frozenset({17}))
+        self.projects[self.project] = project
+        self.settings = parse({"schema": 1, "revision": 2, "enabled": True, "max_total_tokens": 12, "max_input_tokens": 5})
+        self.worker.bind_settings(self.settings)
+        self.assertTrue(self.worker.request_review(self.job, self.head))
+        base = "e" * 40
+        raw = dict(head=self.head, state="reviewed", findings=[], checks=[],
+                   review_revisions={"base": base, "preimage": base, "guidance": GUIDANCE, "default_branch": "main"},
+                   **review_parameters(self.root, self.settings))
+        no_guidance = raw | {"review_revisions": {"base": base, "preimage": base}}
+        self.assertNotIn("review_revisions", private_result(json.dumps(no_guidance), self.head))
+        no_preimage = raw | {"review_revisions": {"base": base, "preimage": "f" * 40}}
+        self.assertNotIn("review_revisions", private_result(json.dumps(no_preimage), self.head))
+        with patch("cursor_pr.poll.locked_settings", side_effect=lambda: nullcontext(self.settings)), \
+             patch("cursor_pr.poll.refresh_shepherd_commands", return_value=True), \
+             patch("cursor_pr.poll.run_review", return_value=private_result(json.dumps(raw), self.head)):
+            shepherd_reviews(self.queue, self.projects, self.root, self.queue.pending_reviews())
+        publish_recheck_policies(self.queue, self.projects, self.root, self.settings)
+        with self.queue.transaction() as queue:
+            self.assertEqual(queue.recheck_policy(self.project, self.settings.identity),
+                             policy(project, self.settings, self.root))
+        self.assertEqual(self.queue.review_result(self.job, self.head)["recheck_binding"],
+                         {"base": base, "revision": self.settings.identity,
+                          "policy": policy(project, self.settings, self.root), "guidance": GUIDANCE, "default_branch": "main"})
+        self.assertEqual(self.worker.usage(self.job), [0, 5])
+
+    def test_review_with_a_policy_finding_is_never_sealed_held_or_certified(self):
+        project = Project("github", "https://github.com/org/demo", "org/demo", self.root, frozenset({17}))
+        self.projects[self.project] = project
+        self.settings = parse({"schema": 1, "revision": 2, "enabled": True, "max_total_tokens": 12, "max_input_tokens": 5})
+        self.worker.bind_settings(self.settings)
+        self.assertTrue(self.worker.request_review(self.job, self.head))
+        base = "e" * 40
+        governance = [{"path": ".assay-review.md", "line": 1, "end_line": 1, "title": "Review policy changed",
+                       "message": "A review-policy file changed.", "severity": "high"}]
+        raw = dict(head=self.head, state="reviewed", findings=[], checks=[], policy_findings=governance,
+                   review_revisions={"base": base, "preimage": base, "guidance": GUIDANCE, "default_branch": "main"},
+                   **review_parameters(self.root, self.settings))
+        result = private_result(json.dumps(raw), self.head)
+        self.assertEqual(result["policy_findings"], 1)
+        self.assertIn("review_revisions", private_result(json.dumps(raw | {"policy_findings": []}), self.head))
+        with patch("cursor_pr.poll.locked_settings", side_effect=lambda: nullcontext(self.settings)), \
+             patch("cursor_pr.poll.refresh_shepherd_commands", return_value=True), \
+             patch("cursor_pr.poll.run_review", return_value=result):
+            shepherd_reviews(self.queue, self.projects, self.root, self.queue.pending_reviews())
+        stored = self.queue.review_result(self.job, self.head)
+        self.assertEqual(stored["policy_findings"], 1)
+        self.assertNotIn("recheck_binding", stored)
+
+    def test_policy_finding_on_the_review_prevents_holding_the_check(self):
+        runtime, _ = self.pending_external_check(allow=False, policy_findings=1)
+        self.assertEqual(self.evidence_only(runtime), "unavailable")
+
+    def test_policy_finding_on_the_held_review_refuses_a_pass(self):
+        runtime, snap = self.pending_external_check()
+        with sqlite3.connect(self.queue.path) as db:
+            row, = db.execute("SELECT result FROM reviews WHERE head=?", (self.head,)).fetchone()
+            db.execute("UPDATE reviews SET result=? WHERE head=?",
+                       (json.dumps(json.loads(row) | {"policy_findings": 1}), self.head))
+        self.forge.snapshot.return_value = replace(snap, pending=False,
+                                                   app_check=(*snap.app_check[:3], "completed", "success"))
+        self.assertEqual(self.evidence_only(runtime), "unconfirmed")
+
+    def test_recorded_policy_covers_both_review_rubrics(self):
+        project = Project("github", "https://github.com/org/demo", "org/demo", self.root, frozenset({17}))
+        recorded = policy(project, self.settings, self.root)
+        with patch("cursor_pr.engine.RUBRIC_ID", "0" * 64):
+            self.assertNotEqual(policy(project, self.settings, self.root), recorded)
+        with patch("cursor_pr.policy.RUBRIC", "Another governance rubric."):
+            self.assertNotEqual(policy(project, self.settings, self.root), recorded)
+
+    def test_review_without_a_guidance_digest_is_never_held(self):
+        runtime, _ = self.pending_external_check(allow=False, guidance=None)
+        self.assertEqual(self.evidence_only(runtime), "unavailable")
+
+    def test_guidance_digest_follows_rule_content_and_only_a_settled_load(self):
+        loaded = {"state": "available", "files": ["src/.assay-review.md"], "omitted": [], "passes": {},
+                  "unread_matching_rules": 0, "timed_out": False, "tree_capped": False}
+        rules = [review_rules.Rule("src/.assay-review.md", "Flag unchecked retries.")]
+        self.assertTrue(review_rules.settled(loaded))
+        recorded = review_rules.digest(rules, loaded, "main")
+        self.assertRegex(recorded, "^[0-9a-f]{64}$")
+        self.assertNotEqual(review_rules.digest(rules, loaded, "trunk"), recorded)
+        self.assertNotEqual(review_rules.digest([review_rules.Rule(rules[0].path, "Flag nothing.")], loaded, "main"), recorded)
+        with patch("cursor_pr.engine.RUBRIC_ID", "0" * 64):
+            self.assertNotEqual(review_rules.digest(rules, loaded, "main"), recorded)
+        for unsettled in ({"timed_out": True}, {"tree_capped": True}, {"unread_matching_rules": 1},
+                          {"omitted": [{"path": "x/.assay-review.md", "reason": "byte limit"}]},
+                          {"state": "timed-out"}, {"state": "base-unavailable"}, {"state": "default-branch-unknown"},
+                          {"passes": {"deep": {"applied": [], "omitted": [{"path": rules[0].path,
+                                                                          "reason": "token budget"}]}}},
+                          {"passes": {"deep": {"applied": [rules[0].path], "omitted": [], "state": "not sent"}}}):
+            with self.subTest(unsettled=unsettled):
+                self.assertFalse(review_rules.settled(loaded | unsettled))
+
+    def test_changed_default_branch_ends_the_recheck_unavailable(self):
+        runtime, snap = self.pending_external_check()
+        self.forge.snapshot.return_value = replace(snap, pending=False,
+                                                   app_check=(*snap.app_check[:3], "completed", "success"))
+        self.forge.snapshot.reset_mock()
+        previous = self.forge.get.side_effect
+        self.forge.get.side_effect = lambda path: {"default_branch": "trunk"} if path == "" else previous(path)
+        self.assertEqual(self.evidence_only(runtime), "unavailable")
+        self.forge.snapshot.assert_not_called()
+        self.forge.get.side_effect = previous
+        self.assertEqual(self.evidence_only(runtime), "unavailable")  # The allowance is spent.
+
+    def test_only_a_fully_covered_review_is_sealed(self):
+        base = "e" * 40
+        sealed = dict(head=self.head, state="reviewed", findings=[], checks=[],
+                      review_revisions={"base": base, "preimage": base, "guidance": GUIDANCE, "default_branch": "main"})
+        self.assertIn("review_revisions", private_result(json.dumps(sealed), self.head))
+        timed_out = {"tool": "osv-scanner", "path": "uv.lock", "source": "local", "state": "could-not-check",
+                     "findings": [], "reason": "static check time budget exhausted"}
+        for incomplete in ({"static_checks": [timed_out]}, {"checks": [timed_out]}, {"state": "partial"},
+                           {"state": "empty"}):
+            with self.subTest(incomplete=incomplete):
+                result = private_result(json.dumps(sealed | incomplete), self.head)
+                self.assertNotIn("review_revisions", result)
+        no_branch = sealed | {"review_revisions": {"base": base, "preimage": base, "guidance": GUIDANCE}}
+        self.assertNotIn("review_revisions", private_result(json.dumps(no_branch), self.head))
+
+    def test_recheck_only_observes_one_explicit_external_app(self):
+        external = {"id": 91, "status": "in_progress", "app": {"slug": "external-app"}}
+        self.assertEqual(app_evidence(external, "724/app-check", {"724/app-check"}),
+                         ("724/app-check", 91, "external-app", "in_progress", None))
+        self.assertEqual(app_evidence(external, "15368/app-check", {"15368/app-check"}), ())
+        self.assertEqual(app_evidence(external, "724/app-check", {"724/app-check", "724/other"}), ())
+        snap = Snapshot(self.head, "e"*40, "work/demo", "main", True, (), False)
+        self.assertIsNone(missing_check(snap))
 
     def test_exhausted_forge_reads_publish_one_unknown_receipt_without_more_work(self):
         runtime = self.runtime()
