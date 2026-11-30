@@ -1,24 +1,32 @@
 """Discover review requests in the current open forge conversations."""
 import asyncio
 from bisect import bisect_right
+from contextlib import closing
 from datetime import datetime
 from itertools import batched
+import json
 import logging
+from operator import itemgetter
 import os
+from pathlib import Path
 import sqlite3
 import subprocess
+import sys
 import time
 from urllib.parse import quote
 
 import httpx
 
 from . import requester_access
+from .gitlab_note import NOTE_BYTES, NOT_FOUND
 from .gitlab_tls import client_options
+from . import auto_preferences
 from .providers import ATTRIBUTION
 from .shepherd_settings import SettingsUnavailable, locked_settings
-from .source import ReviewError, eligible_automatic_context, reviewer_token, run_forge
+from .source import ReviewError, child_env, eligible_automatic_context, reviewer_token, run_forge
 
 log = logging.getLogger(__name__)
+PREFERENCE_NOTE_HELPER = Path(__file__).with_name("gitlab_note.py")
 # Forge API requests for writer requests per cycle, for intake and queued requests together.
 REQUESTS_PER_CYCLE = 48
 # The most forge API requests each kind of check can send. A role check reads the change, the account
@@ -30,6 +38,8 @@ ROLE_REQUESTS, NOTE_REQUESTS, AUTHOR_REQUESTS = 3, 1, 2
 NOTES_PER_TURN = 4
 # Each forge call has its own time limit, so no lookup can use up the time of the next one.
 NOTE_SECONDS = 15
+# An automatic review's fresh read of one change's conversation before each reservation and write.
+COMMAND_LIST_SECONDS = 15
 # A request is a comment holding exactly one of these commands. The value is the review tier, or
 # "visual" for the comment that explains the change instead of looking for defects in it.
 # "help" is the comment that lists these commands, which no model takes part in.
@@ -39,6 +49,7 @@ DROPPED_COMMANDS = {"regular": "/review-dropped", "mid": "/review-dropped mid", 
 COMMANDS = {"/review": "default", "/review-regular": "regular", "/review-mid": "mid", "/review-max": "max",
             "/visual-review": "visual",
             **{command: "dropped-" + tier for tier, command in DROPPED_COMMANDS.items()},
+            **auto_preferences.COMMANDS,
             "/help": "help"}
 # What the /help comment says of each kind. The facts are the README's: keep the two in step.
 HELP = {
@@ -51,6 +62,9 @@ HELP = {
     "dropped-regular": "Reruns a regular review of the current head to explain rejected findings after findings-dropped.",
     "dropped-mid": "Reruns a mid review to explain rejected findings, at the cost of /review-mid.",
     "dropped-max": "Reruns a max review to explain rejected findings, at the cost of /review-max.",
+    "auto-subscribe": "Subscribes this change to automatic review within project policy. The command calls no model.",
+    "auto-unsubscribe": "Stops automatic reviews on this change. The command calls no model.",
+    "auto-status": "Shows this change's automatic review setting. The command calls no model.",
     "help": "Posts this list. It calls no model.",
 }
 HELP_HEADING = "Assay PR Agent commands"
@@ -102,17 +116,20 @@ def discover_automatic(project, numbers, jobs, *, deadline=None):
     offset = bisect_right(numbers, jobs.automatic_cursor.get(project.key, 0))
     order = numbers[offset:] + numbers[:offset]
     deadline = time.monotonic() + 10 if deadline is None else deadline
-    once = project.auto_review.mode == "once-when-ready"
     for index, number in enumerate(order[:16]):
         remaining = deadline - time.monotonic()
         if remaining < AUTOMATIC_READ_MIN_SECONDS:
             # Too little time for a read: the change keeps its turn for the next cycle.
             return index > 0
         jobs.automatic_cursor[project.key] = number
+        mode = jobs.auto_mode(project, number)
+        if mode == "manual":
+            continue
+        once = mode == "once-when-ready"
         if once and jobs.automatic_spent(project.key, number):
             continue
         try:
-            head = automatic_head(project, number, timeout=min(5, remaining))
+            head = automatic_head(auto_preferences.as_project(project, mode), number, timeout=min(5, remaining))
         except Exception:
             log.exception("Could not verify automatic review eligibility for %s #%d", project.key, number)
             continue
@@ -121,8 +138,8 @@ def discover_automatic(project, numbers, jobs, *, deadline=None):
     return True
 
 
-def comment_threads(project, numbers, *, verb="comments"):
-    result = run_forge(verb, project, numbers=numbers, timeout=120)
+def comment_threads(project, numbers, *, verb="comments", timeout=120):
+    result = run_forge(verb, project, numbers=numbers, timeout=timeout)
     threads = {}
     for row in result["items"]:
         number = row["number"]
@@ -208,23 +225,54 @@ def context_comments(project, number):
             and author["id"] in project.requesters and not author.get("bot")]
 
 
-def verified_gitlab_note(project, number, note, *, seconds=None):
+def bounded_gitlab_note(url, token, deadline):
+    request = json.dumps({"url": url, "token": token}).encode()
+    env = child_env()
+    if "REVIEW_FORGE_DIR" in os.environ:
+        env["REVIEW_FORGE_DIR"] = os.environ["REVIEW_FORGE_DIR"]
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("GitLab preference verification deadline expired")
+    # The parent owns the deadline and reaps the child even if its DNS resolver is blocked.
+    try:
+        result = subprocess.run([sys.executable, "-I", str(PREFERENCE_NOTE_HELPER)], input=request, env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=remaining)
+    except subprocess.TimeoutExpired:
+        raise TimeoutError("GitLab preference verification deadline expired") from None
+    # A child that exited within its timeout finished its read; its answer stands.
+    if result.returncode == NOT_FOUND:
+        return None
+    if result.returncode or len(result.stdout) > NOTE_BYTES:
+        raise ReviewError("Could not read the GitLab preference note")
+    latest = json.loads(result.stdout)
+    if not isinstance(latest, dict):
+        raise ReviewError("Invalid GitLab preference note response")
+    return latest
+
+
+def verified_gitlab_note(project, number, note, *, seconds=None, deadline=None):
     """GitLab's own copy of a listed command note, or None unless it is a public, unedited note by the same human."""
     # The list adapter omits note visibility and rounds GitLab timestamps to
     # seconds. Check both on this single candidate before a public response.
     # A bounded read also bounds its token wait, as a role check does.
-    notes_url, token = gitlab_notes(
-        project, number, deadline=None if seconds is None else time.monotonic() + requester_access.TOKEN_SECONDS)
+    token_deadline = None
+    if seconds is not None or deadline is not None:
+        token_deadline = time.monotonic() + requester_access.TOKEN_SECONDS
+        if deadline is not None:
+            token_deadline = min(token_deadline, deadline)  # A shared pass deadline bounds the wait too.
+    notes_url, token = gitlab_notes(project, number, deadline=token_deadline)
     url = f"{notes_url}/{note['databaseId']}"
-    if seconds is None:
+    if deadline is not None:
+        latest = bounded_gitlab_note(url, token, deadline)
+    elif seconds is not None:
+        # The time limit starts after the token is in hand, so a credential wait cannot use it up.
+        latest = asyncio.run(requester_access.gitlab_note(url, token, time.monotonic() + seconds))
+    else:
         response = httpx.get(url, headers={"PRIVATE-TOKEN": token}, follow_redirects=False, timeout=15, **client_options())
         if response.status_code == 404:
             return None
         response.raise_for_status()
         latest = response.json()
-    else:
-        # The time limit starts after the token is in hand, so a credential wait cannot use it up.
-        latest = asyncio.run(requester_access.gitlab_note(url, token, time.monotonic() + seconds))
     if not isinstance(latest, dict):
         return None
     author, body = latest.get("author"), latest.get("body")
@@ -240,9 +288,9 @@ def public_gitlab_request(project, number, note):
     return verified_gitlab_note(project, number, note) is not None
 
 
-def exact_gitlab_time(project, number, note, since):
+def exact_gitlab_time(project, number, note, since, *, deadline=None):
     """The verified note's full-precision creation time, or None if it is not public or predates since."""
-    latest = verified_gitlab_note(project, number, note)
+    latest = verified_gitlab_note(project, number, note, deadline=deadline)
     if latest is None:
         return None
     try:
@@ -250,6 +298,99 @@ def exact_gitlab_time(project, number, note, since):
     except (TypeError, ValueError):
         return None
     return created.timestamp() if created.tzinfo is not None and created >= since else None
+
+
+def auto_preference_commands(project, number, notes, db, since, *, acknowledge=False, deadline=None,
+                             note_cursors=None, settings_only=False):
+    changed = False
+    verified = True
+    reopening = auto_preferences.boundary_pending(db, project, number)
+    if reopening:
+        identifiers = [note.get("databaseId") for note in notes]
+        if any(type(comment) is not int or not 0 < comment < 2**63 for comment in identifiers):
+            return False, False
+        auto_preferences.observe_boundary(db, project, number, max(identifiers, default=0))
+    # Both forges list whole seconds, so the activation's own second counts as after it, as for
+    # shepherd commands. GitLab then re-verifies the full note timestamp against the exact cutoff.
+    listed = since.replace(microsecond=0)
+    candidates = [note for note in notes if is_request(project, number, note, listed, auto_preferences.COMMANDS)
+                  and 0 < note["databaseId"] < 2**63
+                  and not (settings_only and auto_preferences.COMMANDS[note["body"].strip()] == "auto-status")]
+    thread = project.key, number
+    if note_cursors is not None:
+        # A single slow note can use this conversation's entire allotted verification time.
+        # Resume after that note when the poller returns to the conversation.
+        by_id = itemgetter("databaseId")
+        candidates.sort(key=by_id)
+        offset = bisect_right(candidates, note_cursors.get(thread, 0), key=by_id)
+        candidates = candidates[offset:] + candidates[:offset]
+    # A status command changes no setting. It is read after the setting commands, so it never holds
+    # back the reopening boundary, and one that runs out of time waits for the next pass.
+    candidates.sort(key=lambda note: auto_preferences.COMMANDS[note["body"].strip()] == "auto-status")
+    sealed = interrupted = False
+
+    def seal():
+        nonlocal sealed
+        if not sealed and reopening and verified and (deadline is None or time.monotonic() < deadline):
+            auto_preferences.seal_boundary(db, project, number)
+        sealed = True
+
+    for note in candidates:
+        status = auto_preferences.COMMANDS[note["body"].strip()] == "auto-status"
+        if status:
+            seal()
+        if deadline is not None and time.monotonic() >= deadline:
+            if status:
+                interrupted = True  # The next pass resumes after the note read last.
+                break
+            return changed, False
+        comment = note["databaseId"]
+        if auto_preferences.recorded(db, project, number, comment):
+            continue
+        if project.provider == "gitlab":
+            if note_cursors is not None:
+                note_cursors[thread] = comment
+            try:
+                note_deadline = time.monotonic() + 15 if deadline is None else deadline
+                created = exact_gitlab_time(project, number, note, since, deadline=note_deadline)
+            except (OSError, ValueError, ReviewError, httpx.HTTPError) as error:
+                log.exception("Could not verify automatic review command for %s #%d", project.key, number)
+                # Running out of the pass's shared time is not a failed verification of the note.
+                auto_preferences.unverified(db, (project.key, number, comment),
+                                            status=auto_preferences.COMMANDS[note["body"].strip()] == "auto-status",
+                                            counted=not isinstance(error, TimeoutError))
+                # A status command changes no setting: it is retried, but never holds back a review
+                # or the reopening boundary.
+                if auto_preferences.COMMANDS[note["body"].strip()] != "auto-status":
+                    verified = False
+                continue
+            if created is None:
+                with db:
+                    auto_preferences.ignore(db, (project.key, number, comment))
+                continue
+        else:
+            created = datetime.fromisoformat(note["createdAt"]).timestamp()
+        kind = auto_preferences.COMMANDS[note["body"].strip()]
+        changed |= auto_preferences.record(db, project, number, comment, kind, note["authorId"], created,
+                                           acknowledge=acknowledge)
+    seal()
+    if verified and not interrupted and note_cursors is not None:
+        note_cursors.pop(thread, None)
+    return changed, verified
+
+
+def refresh_auto_preferences(project, number, db, since, *, acknowledge=False):
+    # The previous poll may have waited behind manual jobs. Check the change again before allowing
+    # its automatic review to proceed, even when its last scheduled thread read was complete.
+    # Listing a long conversation has its own limit; the verification budget starts after it.
+    notes = comment_threads(project, [number], timeout=COMMAND_LIST_SECONDS)[0].get(number)
+    if notes is None:
+        return False
+    deadline = time.monotonic() + 5
+    # A status command changes no setting. The poll answers it; it never holds back a review.
+    _, verified = auto_preference_commands(project, number, notes, db, since,
+                                           acknowledge=acknowledge, deadline=deadline, settings_only=True)
+    return verified and time.monotonic() < deadline
 
 
 SHEPHERD_COMMANDS = {"/shepherd", "/shepherd stop"}
@@ -449,7 +590,7 @@ def writer_reads(jobs, intake, acknowledge, queued=(), dispatch=None):
 
 
 def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, review_numbers=(), seen=None,
-                 writer_intake=None, automatic_numbers=None):
+                 writer_intake=None, automatic_numbers=None, deferred_preferences=None):
     """Read new requests; return how many open changes were read and how many were left for a later cycle.
 
     idle is (poll interval, cap). A change whose complete read found nothing new waits twice as long
@@ -463,11 +604,14 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
     """
     numbers, listing_complete = open_changes(project)
     opened = numbers
-    if automatic_numbers is not None and project.auto_review.mode != "manual":
+    if automatic_numbers is not None and auto_preferences.permitted(project):
         # Automatic discovery needs only the open changes: a failed comment read or intake does not hold it up.
         automatic_numbers[project.key] = opened
     waiting = (jobs.waiting(project.key, numbers, time.time(), idle[1], listing_complete)
                if idle is not None else set())
+    waiting.difference_update(jobs.subscribed_changes(project, numbers, listing_complete))
+    # A reopened change stays out of automatic review until a read seals its boundary: read it now.
+    waiting.difference_update(jobs.reopened_changes(project, numbers))
     review_numbers = set(review_numbers)
     waiting.difference_update(review_numbers)
     handoff_failed = False
@@ -497,6 +641,20 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
         listed.update(threads)
         active = set()
         for number, notes in threads.items():
+            with closing(sqlite3.connect(jobs.path)) as db:
+                if project.provider == "gitlab" and deferred_preferences is not None:
+                    if (auto_preferences.boundary_pending(db, project, number)
+                            or any(is_request(project, number, note, since.replace(microsecond=0),
+                                              auto_preferences.COMMANDS) and 0 < note["databaseId"] < 2**63
+                                   and not auto_preferences.recorded(db, project, number, note["databaseId"])
+                                   for note in notes)):
+                        deferred_preferences.append((project.key, number, notes))
+                        active.add(number)
+                else:
+                    changed, verified = auto_preference_commands(project, number, notes, db, since,
+                                                                  acknowledge=ack is not None)
+                    if changed or not verified:
+                        active.add(number)
             if shepherd is not None:
                 try:
                     # Completeness is per change: a returned thread was read completely even when
@@ -513,6 +671,9 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
                     handoff_failed = True
             for note in notes:
                 if not is_request(project, number, note, since):
+                    continue
+                tier = COMMANDS[note["body"].strip()]
+                if tier in auto_preferences.KINDS:
                     continue
                 comment = note["databaseId"]
                 if jobs.recorded(project.key, number, comment):

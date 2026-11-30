@@ -100,7 +100,8 @@ class AutomaticReviewTests(unittest.TestCase):
             cli.reserve_automatic_attempt(args, head)
             return "reviewed"
 
-        with patch("cursor_pr.poll.poll_project"), patch("cursor_pr.poll.run_review", side_effect=child) as review:
+        with patch("cursor_pr.poll.poll_project"), patch("cursor_pr.poll.refresh_auto_preferences", return_value=True), \
+                patch("cursor_pr.poll.run_review", side_effect=child) as review:
             cycle({project.key: project}, self.state, self.jobs, self.since, setup_changed=setup_changed)
             return review.mock_calls
 
@@ -108,12 +109,14 @@ class AutomaticReviewTests(unittest.TestCase):
         stdout, stderr = io.StringIO(), io.StringIO()
         snapshots = [first, last]
         if inference is not None:
-            snapshots.append(inference)
-        snapshots.append(publication or last)
+            # The pre-reservation check reads the identity before and after the command refresh.
+            snapshots.extend([inference] * 2)
+        snapshots.extend([publication or last] * 2)
 
         def supervised(args, *, cwd, env):
             with patch.dict(os.environ, env, clear=True), patch("sys.argv", ["cursor-review", *args[4:]]), \
                  patch("cursor_pr.source.run_forge", side_effect=snapshots), \
+                 patch("cursor_pr.cli.refresh_auto_preferences", return_value=True), \
                  patch("cursor_pr.cli.publish", side_effect=publish_error) as summary, \
                  patch("cursor_pr.cli.forge_status.outcome", return_value="skipped") as status, \
                  patch("cursor_pr.cli.inline.outcome", return_value={}) as inline, \
@@ -122,7 +125,8 @@ class AutomaticReviewTests(unittest.TestCase):
             self.publication_calls = summary.call_count, status.call_count, inline.call_count
             return stdout.getvalue()
 
-        with patch("cursor_pr.poll.poll_project"), patch("cursor_pr.poll.supervised", side_effect=supervised):
+        with patch("cursor_pr.poll.poll_project"), patch("cursor_pr.poll.refresh_auto_preferences", return_value=True), \
+                patch("cursor_pr.poll.supervised", side_effect=supervised):
             cycle({project.key: project}, self.state, self.jobs, self.since)
         return stdout.getvalue(), stderr.getvalue()
 
@@ -447,7 +451,8 @@ class AutomaticReviewTests(unittest.TestCase):
                                forge_state=self.state, own_row=True, queue=self.jobs.path, request=job)
         cli.claim_head(args, HEAD)
         first, second = {"estimated_input_tokens": 100}, {"estimated_input_tokens": 200}
-        with patch.object(cli, "automatic_snapshot", side_effect=[(context, NEXT), (context | {"baseRef": "outside-policy"}, NEXT)]) as refresh, \
+        with patch.object(cli, "automatic_snapshot", side_effect=[(context, NEXT), (context, NEXT), (context | {"baseRef": "outside-policy"}, NEXT)]) as refresh, \
+             patch.object(cli, "refresh_auto_preferences", return_value=True), \
              patch.object(cli.monthly_budget, "reserve_project") as reserve, \
              patch.object(engine, "invoke", return_value={"findings": [], "cursor_usage": None}) as provider:
             result, error = cli.run_pass(first, "first prompt", {}, args, context["url"], cap=3, timeout=120)
@@ -456,7 +461,7 @@ class AutomaticReviewTests(unittest.TestCase):
             self.assertIsNone(result)
             self.assertIn("eligibility changed", error)
             self.assertEqual((second["state"], second["model_invocations"]), ("failed", 0))
-            self.assertEqual(refresh.call_count, 2)
+            self.assertEqual(refresh.call_count, 3)
             reserve.assert_called_once_with(self.state, project, 100)
             provider.assert_called_once()
             self.assertTrue(self.jobs.automatic_spent(project.key, 3))
@@ -474,6 +479,7 @@ class AutomaticReviewTests(unittest.TestCase):
         self.jobs.finish(job, "failed")
         row = {"estimated_input_tokens": 100}
         with patch.object(cli, "automatic_snapshot", return_value=(context, NEXT)), \
+             patch.object(cli, "refresh_auto_preferences", return_value=True), \
              patch.object(cli.monthly_budget, "reserve_project") as monthly, \
              patch.object(engine, "invoke") as provider:
             result, error = cli.run_pass(row, "review", {}, args, context["url"], cap=3, timeout=120)
@@ -540,7 +546,8 @@ class AutomaticReviewTests(unittest.TestCase):
     def test_a_head_that_keeps_failing_before_its_attempt_is_retried_a_bounded_number_of_times(self):
         # An oversized patch fails the same way every time and records no attempt.
         projects = {self.project.key: self.project}
-        with patch("cursor_pr.poll.run_review", return_value="failed") as child, \
+        with patch("cursor_pr.poll.refresh_auto_preferences", return_value=True), \
+             patch("cursor_pr.poll.run_review", return_value="failed") as child, \
              self.assertLogs("cursor_pr.poll", level="WARNING") as logs:
             for _ in range(5):
                 self.jobs.enqueue_automatic(self.project.key, 3, HEAD, once=False)
@@ -557,6 +564,9 @@ class AutomaticReviewTests(unittest.TestCase):
         args = SimpleNamespace(change="acme/api#3", expected_change_url=context["url"], forge_project=self.project,
                                expected_head=HEAD)
         snapshot = (context, NEXT)
+        mode = patch.object(cli, "automatic_project", return_value=self.project)
+        mode.start()
+        self.addCleanup(mode.stop)
         with patch.object(cli, "automatic_snapshot", side_effect=[ReviewError("forge helper timed out"), snapshot]) as read:
             cli.confirm_automatic_snapshot(args, snapshot)
             self.assertEqual(read.call_count, 2)
@@ -572,7 +582,8 @@ class AutomaticReviewTests(unittest.TestCase):
 
     def test_a_failed_pin_read_still_settles_the_automatic_job(self):
         self.jobs.enqueue_automatic(self.project.key, 3, HEAD, once=False)
-        with patch.object(self.jobs, "automatic_pin", side_effect=sqlite3.OperationalError("database is locked")), \
+        with patch("cursor_pr.poll.refresh_auto_preferences", return_value=True), \
+             patch.object(self.jobs, "automatic_pin", side_effect=sqlite3.OperationalError("database is locked")), \
              patch("cursor_pr.poll.run_review") as child, self.assertLogs("cursor_pr.poll", level="ERROR"):
             run_automatic({self.project.key: self.project}, {}, self.state, self.jobs, lambda: False)
         child.assert_not_called()
@@ -585,7 +596,7 @@ class AutomaticReviewTests(unittest.TestCase):
         projects = {self.project.key: self.project}
         clock = [1_000_000.0]
         outcomes = ["failed", "failed", "failed", "failed", "reviewed"]
-        with patch("time.time", side_effect=lambda: clock[0]), \
+        with patch("cursor_pr.poll.refresh_auto_preferences", return_value=True), patch("time.time", side_effect=lambda: clock[0]), \
              patch("cursor_pr.poll.run_review", side_effect=outcomes) as child, \
              self.assertLogs("cursor_pr.poll", level="WARNING"):
             for _ in range(3):
@@ -608,10 +619,13 @@ class AutomaticReviewTests(unittest.TestCase):
 
     def test_a_failure_count_that_cannot_be_written_does_not_stop_the_cycle(self):
         self.jobs.enqueue_automatic(self.project.key, 3, HEAD, once=False)
-        with patch("cursor_pr.poll.run_review", return_value="failed"), \
-             patch.object(self.jobs, "automatic_failed", side_effect=sqlite3.OperationalError("database is locked")), \
-             self.assertLogs("cursor_pr.poll", level="ERROR"):
+        with patch("cursor_pr.poll.refresh_auto_preferences", return_value=True), \
+             patch("cursor_pr.poll.run_review", return_value="failed"), \
+             patch.object(self.jobs, "automatic_failed", side_effect=sqlite3.OperationalError("database is locked")) as count, \
+             self.assertLogs("cursor_pr.poll", level="ERROR") as logs:
             run_automatic({self.project.key: self.project}, {}, self.state, self.jobs, lambda: False)
+        count.assert_called_once()
+        self.assertIn("Could not count the automatic review failure", logs.output[-1])
 
     def test_discovery_rotates_and_manual_jobs_have_priority(self):
         with patch("cursor_pr.discovery.automatic_head", return_value=HEAD) as eligible:
@@ -646,6 +660,7 @@ class AutomaticReviewTests(unittest.TestCase):
 
         with patch("cursor_pr.poll.poll_project", side_effect=intake), \
              patch("cursor_pr.poll.discover_automatic", side_effect=discovery), \
+             patch("cursor_pr.poll.refresh_auto_preferences", return_value=True), \
              patch("cursor_pr.poll.run_review", side_effect=child):
             cycle({self.project.key: self.project}, self.state, self.jobs, self.since, runner=manual)
             self.assertEqual(events, ["manual", "discovery", 3])

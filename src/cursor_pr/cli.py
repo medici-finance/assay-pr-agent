@@ -19,7 +19,7 @@ import httpx
 from unidiff.errors import UnidiffParseError
 import yaml
 
-from . import (context, contracts, drift, engine, history, monthly_budget, outcomes, policy, providers, receipt,
+from . import (auto_preferences, context, contracts, drift, engine, history, monthly_budget, outcomes, policy, providers, receipt,
                requester_access, review_rules, sarif, scanners, setting_references, severity, usage)
 from .scanners import fence
 from .login import auth_mode, login_directory
@@ -33,12 +33,12 @@ from .checks import blob, go_report, python_syntax_checks, scan_files
 from .sync import scan_checkout, target_checkout
 from . import forge_status, inline
 from .forge_status import review_outcome
-from .discovery import COMMANDS, DROPPED_COMMANDS, context_comments, help_text
+from .discovery import COMMANDS, DROPPED_COMMANDS, context_comments, help_text, refresh_auto_preferences
 from .engine import (MAX_FINDINGS, ModelFailure, fit_verification, merge_findings, pack, prompt_advisories, rank,
                      render_sections, review, token_counts, tokens, visible_advisories)
 from .source import (AutomaticIneligible, ForgeCommentError, ReviewError, automatic_git_change, automatic_snapshot,
-                     ci_refs, classify_absent, commit, forge_change, local_change, open_change, post_comment, receipt_state, replacement_receipt,
-                     valid_sha, withheld_identifiers)
+                     ci_refs, classify_absent, commit, forge_change, local_change, open_change, post_comment,
+                     receipt_state, replacement_receipt, valid_sha, withheld_identifiers)
 from . import guidance_target, visual
 
 
@@ -283,9 +283,11 @@ def run_attempt(row, prompt, anchors, args, source, *, cap, timeout, originals=N
                 if getattr(args, "automatic_review_denied", False):
                     raise ReviewError("Automatic review eligibility changed")
                 args.automatic_review_denied = True
-                confirm_automatic_snapshot(args, automatic)
-                args.automatic_review_denied = False
+                # Identity, commands, then identity again: a stop posted during the first identity read
+                # and a retarget during the command read are both seen before any token is spent.
+                confirm_automatic_publication(args, automatic)
                 reserved = reserve_automatic_attempt(args, args.expected_head)
+                args.automatic_review_denied = False
             if monthly:
                 state = getattr(args, "forge_state", None) or state_dir().resolve()
                 try:
@@ -1169,14 +1171,16 @@ def reserve_automatic_attempt(args, head):
     """Commit the automatic review's exact head just before its first model call or summary."""
     project, number, comment = request_row(args)
     attempt = project, number, head
-    if getattr(args, "automatic_attempt_reserved", None) == attempt:
-        return False
-    mode = args.forge_project.auto_review.mode
-    if comment != 0 or not getattr(args, "own_row", False) or mode == "manual":
+    if comment != 0 or not getattr(args, "own_row", False):
         raise ReviewError("Automatic review was disabled or did not own its queued request")
     try:
         with open_queue(args) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            mode = auto_preferences.mode(db, args.forge_project, number)
+            if mode == "manual":
+                raise ReviewError("Automatic review was disabled before reservation")
+            if getattr(args, "automatic_attempt_reserved", None) == attempt:
+                return False
             inserted = db.execute("""INSERT OR IGNORE INTO automatic_review_attempts
                 SELECT ?1, ?2, ?3 WHERE EXISTS (
                     SELECT 1 FROM requests WHERE project=?1 AND number=?2 AND comment=0
@@ -1427,19 +1431,56 @@ def help_answer(args):
             "help": sorted(COMMANDS), "findings": [], "model_invocations": 0, "model_usage": None}, 0
 
 
+def automatic_project(args):
+    project = args.forge_project
+    _, number, _ = request_row(args)
+    try:
+        with open_queue(args) as db:
+            mode = auto_preferences.mode(db, project, number)
+    except sqlite3.Error as err:
+        raise ReviewError(f"Review queue: {err}") from err
+    if mode == "manual":
+        raise ReviewError("Automatic review has been disabled for this change")
+    return auto_preferences.as_project(project, mode)
+
+
+def check_automatic_commands(args):
+    project = args.forge_project
+    _, number, _ = request_row(args)
+    try:
+        with open_queue(args) as db:
+            since = auto_preferences.activation(db, project)
+            # A command this read records first is acknowledged like one the poller records.
+            if since is None or not refresh_auto_preferences(project, number, db, since, acknowledge=True):
+                raise ReviewError("Could not verify automatic review commands for this change")
+    except sqlite3.Error as err:
+        raise ReviewError(f"Review queue: {err}") from err
+    automatic_project(args)
+
+
 def confirm_automatic_snapshot(args, snapshot):
     first, _ = snapshot
     # The review stays bound to the target commit it compared against. A later commit on the same
     # target branch changes no eligibility; a retarget, new author or other repository does.
+    # The mode is read once: a change set to manual is a verdict, not a failed read.
+    project = automatic_project(args)
     try:
-        current, _ = automatic_snapshot(args.change, args.expected_change_url, args.forge_project, args.expected_head)
+        current, _ = automatic_snapshot(args.change, args.expected_change_url, project, args.expected_head)
     except AutomaticIneligible:
         raise
     except (ReviewError, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired, httpx.HTTPError):
         # A failed read says nothing about eligibility: read once more before treating it as lost.
-        current, _ = automatic_snapshot(args.change, args.expected_change_url, args.forge_project, args.expected_head)
+        current, _ = automatic_snapshot(args.change, args.expected_change_url, project, args.expected_head)
     if any(first.get(key) != current.get(key) for key in ("baseRef", "authorId", "sourceRepoId", "targetRepoId")):
         raise ReviewError("Automatic review eligibility changed")
+
+
+def confirm_automatic_publication(args, snapshot):
+    confirm_automatic_snapshot(args, snapshot)
+    check_automatic_commands(args)
+    # Verifying GitLab command notes can take several requests. Recheck the source and
+    # target after that read and before writing the evidence for the original comparison.
+    confirm_automatic_snapshot(args, snapshot)
 
 
 def execute_review(args, verification_resources):
@@ -1480,8 +1521,9 @@ def execute_review(args, verification_resources):
         if args.request and request_row(args)[2] == 0:
             if not getattr(args, "own_row", False) or not args.post or expected_head is None:
                 raise ReviewError("Automatic review requires a verified queue row and exact head")
-            first, target = automatic_snapshot(args.change, args.expected_change_url, project, expected_head)
             number = args.change.rsplit("#", 1)[1]
+            first, target = automatic_snapshot(args.change, args.expected_change_url, automatic_project(args),
+                                               expected_head)
             automatic_checkout = verification_resources.enter_context(scan_checkout(
                 root, project, number, expected_head, full_history=True))
             base_checkout = verification_resources.enter_context(
@@ -1511,6 +1553,8 @@ def execute_review(args, verification_resources):
     if args.request:
         if not getattr(args, "own_row", False):
             raise ReviewError("The request's row was not checked against the change")
+        if automatic_checkout is not None:
+            check_automatic_commands(args)
         prepared = claim_head(args, change.head, provider=providers.provider)
         if prepared is not None:
             report, code = json.loads(prepared)
@@ -2106,7 +2150,7 @@ def finish_request(args, report, code, *, replacement=False, diagnostic_only=Fal
         report.update(model_invocations=report.get("cursor_invocations"), model_usage=report.get("cursor_usage"))
     preparation_error = None
     automatic = getattr(args, "automatic_review_snapshot", None)
-    before_post = partial(confirm_automatic_snapshot, args, automatic) if automatic is not None else None
+    before_post = partial(confirm_automatic_publication, args, automatic) if automatic is not None else None
     # An automatic review saves no prepared publication: a restart ends it instead of replaying it.
     if args.request and args.post and automatic is None:
         # Older workers read raw provider metrics from these names when resuming a queued post.
