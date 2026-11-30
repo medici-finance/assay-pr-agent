@@ -250,7 +250,8 @@ FORGE_GROUPS = (
 )
 
 
-URLS = re.compile(r"\b[a-z][a-z0-9+.-]*://\S+", re.I)
+# A URL up to the space or quote after it, leaving a trailing `:` (`GET <url>: 401`) in place.
+URLS = re.compile(r"\b[a-z][a-z0-9+.-]*://[^\s\"']+?(?=:?(?:[\s\"']|$))", re.I)
 
 
 def forge_match(text):
