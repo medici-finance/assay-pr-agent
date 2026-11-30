@@ -1164,6 +1164,15 @@ class DeltaReviewTests(unittest.TestCase):
             # A record whose time cannot be shown is no record: the review is full, not a failed comment.
             db.execute("UPDATE automatic_review_baselines SET recorded='yesterday'")
             self.assertIsNone(cli.auto_delta.load(db, "p", 3))
+            # A stored finding the comment could not show makes the record unusable too.
+            db.execute("UPDATE automatic_review_baselines SET recorded=0, findings=?",
+                       (json.dumps([{key: value for key, value in FINDING.items() if key != "line"}]),))
+            self.assertIsNone(cli.auto_delta.load(db, "p", 3))
+            db.execute("UPDATE automatic_review_baselines SET findings=?",
+                       (json.dumps([dict(FINDING, carried_from="not a sha")]),))
+            self.assertIsNone(cli.auto_delta.load(db, "p", 3))
+            db.execute("UPDATE automatic_review_baselines SET findings=?", (json.dumps([FINDING]),))
+            self.assertIsNotNone(cli.auto_delta.load(db, "p", 3))
             for damaged in (1e300, -1e300):
                 with self.subTest(recorded=damaged):
                     db.execute("UPDATE automatic_review_baselines SET recorded=?", (damaged,))
@@ -1182,3 +1191,11 @@ class DeltaReviewTests(unittest.TestCase):
         self.assertIn("1 changed file selected for review", line)
         self.assertNotIn("reviewed", line.split(". The other")[0])
         self.assertEqual(self.baseline(project)["head"], first)
+
+    def test_the_scope_line_agrees_in_number(self):
+        delta = dict(scope="delta", since=HEAD, recorded=0, reviewed=["a.py"], carried=["b.py"])
+        line = cli.auto_delta.summary(delta)[0]
+        self.assertIn("The other 1 file is unchanged", line)
+        self.assertIn("was not sent to the model, and keeps that review's findings:", line)
+        many = cli.auto_delta.summary(dict(delta, carried=[f"f{n}.py" for n in range(cli.auto_delta.LISTED_FILES + 1)]))
+        self.assertIn("- Unchanged: 1 more file", many)

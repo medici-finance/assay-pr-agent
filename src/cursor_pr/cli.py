@@ -1690,7 +1690,7 @@ def automatic_delta_probe(args):
     try:
         with open_queue(args) as db, db:
             baseline = auto_delta.load(db, key, number)
-    except (sqlite3.Error, OSError):
+    except (sqlite3.Error, OSError, TypeError, ValueError):
         # A record that cannot be read means a full review, never a failed one.
         return auto_delta.Probe(None, reviewer, unreadable=True)
     return auto_delta.Probe(baseline, reviewer)

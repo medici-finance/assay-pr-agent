@@ -63,6 +63,13 @@ def listed_name(raw_path):
         return unnamed_path(raw_path)
 
 
+def renderable(finding):
+    """A stored finding the comment can show: the fields it reads, of the types it reads them as."""
+    return (isinstance(finding, dict) and all(isinstance(finding.get(key), str) for key in ("path", "title", "message"))
+            and all(type(finding.get(key)) is int for key in ("line", "end_line"))
+            and ("carried_from" not in finding or valid_sha(finding["carried_from"])))
+
+
 def load(db, project, number):
     db.execute(SCHEMA)
     row = db.execute("""SELECT head, target, merge_base, tier, files, findings, recorded
@@ -75,7 +82,8 @@ def load(db, project, number):
         return None
     if not (isinstance(files, dict) and isinstance(findings, list) and all(map(valid_sha, row[:3]))
             and isinstance(row[3], str) and type(row[6]) in (int, float)
-            and all(isinstance(value, str) for value in files.values())):
+            and all(isinstance(value, str) for value in files.values())
+            and all(map(renderable, findings))):
         return None
     try:
         when(row[6])  # A time the comment cannot show makes the record unusable, not the publication.
@@ -237,9 +245,10 @@ def summary(delta):
                  f"file{'s' if reviewed != 1 else ''} selected for review. The other {len(carried)} "
                  f"file{'s' if len(carried) != 1 else ''} {'are' if len(carried) != 1 else 'is'} unchanged since {earlier}, "
                  f"{'were' if len(carried) != 1 else 'was'} not sent "
-                 "to the model, and keep that review's findings:"]
+                 f"to the model, and keep{'s' if len(carried) == 1 else ''} that review's findings:"]
         lines.extend(f"- Unchanged since `{short(delta['since'])}`: {fence(path, 120)}" for path in carried[:LISTED_FILES])
         if len(carried) > LISTED_FILES:
-            lines.append(f"- Unchanged: {len(carried) - LISTED_FILES} more files")
+            more = len(carried) - LISTED_FILES
+            lines.append(f"- Unchanged: {more} more file{'s' if more != 1 else ''}")
     lines.append("Post `/review` for a full review of the change.")
     return lines
