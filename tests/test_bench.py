@@ -357,6 +357,49 @@ class IsolationTests(unittest.TestCase):
             row = case("deleting", source={"git": {"repository": "mine", "base": base, "head": head}})
             with self.assertRaisesRegex(bench.Unavailable, "holds the suite's own directory"):
                 bench.materialize(row, Path(tmp) / "r", {"mine": source}, {"mine": ["bench/dev"]})
+            # A side branch that added and dropped the answers before its merge is in the fetched history too.
+            git(source, "checkout", "-qb", "side", base + "~1")
+            (source / "bench" / "dev" / "labels").mkdir(parents=True)
+            (source / "bench" / "dev" / "labels" / "y.json").write_text(CANARY)
+            git(source, "add", "bench")
+            git(source, "commit", "-qm", "Answers on a side branch")
+            git(source, "rm", "-rq", "bench")
+            git(source, "commit", "-qm", "Drop them")
+            git(source, "checkout", "-q", "main")
+            git(source, "reset", "-q", "--hard", base + "~1")
+            git(source, "merge", "-q", "--no-ff", "-m", "Merge side", "side")
+            (source / "a.py").write_text("changed\n")
+            git(source, "commit", "-qam", "change")
+            merged = git(source, "rev-parse", "HEAD")
+            row = case("merged", source={"git": {"repository": "mine", "base": git(source, "rev-parse", "HEAD~1"),
+                                                 "head": merged}})
+            with self.assertRaisesRegex(bench.Unavailable, "holds the suite's own directory"):
+                bench.materialize(row, Path(tmp) / "m", {"mine": source}, {"mine": ["bench/dev"]})
+
+    def test_the_suite_is_hidden_in_every_mapped_repository(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source, base, head, _ = self.source_repository(tmp)
+            suite = write_suite(source / "bench" / "dev", [case("a")], [label("a")])
+            seen = []
+            with patch.object(bench, "run_case", side_effect=lambda *a: seen.append(a[4].hidden) or
+                              {"case": "a", "command": "regular", "outcome": "reviewed"}):
+                run("run", "--suite", str(suite), "--repository", f"clone={Path(tmp) / 'elsewhere'}")
+        self.assertEqual(seen, [{"self": ["bench/dev"], "clone": ["bench/dev"]}])
+
+    def test_a_replay_that_cannot_get_a_directory_fails_alone(self):
+        calls = []
+
+        def replay(case, *args):
+            calls.append(case["id"])
+            if len(calls) == 1:
+                raise OSError("no space")
+            return {"case": case["id"], "command": args[2], "outcome": "reviewed"}
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(bench, "run_case", side_effect=replay):
+            code, _, _ = run("run", "--suite", str(DEVELOPMENT), "--case", "regular-off-by-one", "--out", tmp)
+            results = json.loads((Path(tmp) / "results.json").read_text())
+        self.assertEqual(code, 0)
+        self.assertEqual([r["outcome"] for r in results["runs"]], ["failed", "reviewed", "reviewed"])
 
     def test_a_hook_environment_cannot_point_the_build_at_another_repository(self):
         with tempfile.TemporaryDirectory() as tmp:

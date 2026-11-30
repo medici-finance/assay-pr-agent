@@ -307,7 +307,8 @@ def materialize(case, directory, repositories, hidden=None):
         for path in (hidden or {}).get(spec["repository"], ()):
             # No commit the replay holds may have touched the suite: not the head, not the base (a change
             # that deletes the suite shows its labels in the diff), not any ancestor the history can read.
-            if git(repo, "log", "-1", "--format=%H", base, head, "--", path, check=False):
+            # Full history: a side branch that added and removed the suite before a merge is still read.
+            if git(repo, "log", "-1", "--full-history", "--format=%H", base, head, "--", path, check=False):
                 raise Unavailable(f"its head holds the suite's own directory {path!r}, labels included: "
                                   "replay it from a repository that does not")
         # The head checked out, as a frozen file case has it.
@@ -937,10 +938,9 @@ def run_suite(args):
     hidden = {}
     if (own := self_repository(suite)) is not None:
         repositories.setdefault("self", own[0])
-        # Under whatever name it is mapped, the suite's own repository never shows a head that holds the suite.
-        for name, path in repositories.items():
-            if Path(path).resolve() == own[0]:
-                hidden[name] = [own[1]]
+        # Checked in every mapped repository, by the commits fetched and not by where it lives on disk: a
+        # clone, a worktree or the .git directory of the suite's repository carries the same history.
+        hidden = {name: [own[1]] for name in repositories}
     operator_state = state_dir().resolve()
     monthly = None
     if mode == "real" and monthly_budget.ENV in os.environ:
@@ -971,8 +971,15 @@ def run_suite(args):
     with tempfile.TemporaryDirectory(prefix="review-bench-") as workdir:
         try:
             for ident, command in planned:
-                runs.append(run_case(suite.cases[ident], suite.labels[ident], suite.stubs.get(ident), command, options,
-                                     workdir, allowance))
+                try:
+                    runs.append(run_case(suite.cases[ident], suite.labels[ident], suite.stubs.get(ident), command,
+                                         options, workdir, allowance))
+                except OSError as error:
+                    # Its scratch directory could not even be made: this run fails, the others are kept.
+                    runs.append(score({"case": ident, "split": suite.split, "family": suite.cases[ident].get("family"),
+                                       "command": command, "outcome": "failed",
+                                       "reason": f"could not prepare the replay: {error}"[:500]},
+                                      None, suite.labels[ident]))
         except KeyboardInterrupt:
             # The runs already made, and paid for, are kept; the results say the run was cut short.
             interrupted = True
