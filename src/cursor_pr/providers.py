@@ -43,8 +43,10 @@ def public_model(name):
         return name if name and not ACCOUNT.search(name) else None
     if vertex := VERTEX.fullmatch(name):
         return vertex["id"]
-    if name.startswith(("projects/", "/", "~/", "./", "../")):
-        name = name.rstrip("/").rpartition("/")[2]
+    # A Google Cloud resource name or API URL, a URI, and a POSIX or Windows file path.
+    if (name.startswith(("projects/", "/", "~/", "./", "../", "\\")) or "://" in name
+            or re.match(r"[A-Za-z]:[\\/]", name)):
+        name = re.split(r"[\\/]", name.rstrip("/\\"))[-1]
     return name or None
 
 

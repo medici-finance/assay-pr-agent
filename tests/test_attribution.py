@@ -151,6 +151,10 @@ class ReportedModelTests(unittest.TestCase):
         self.assertEqual(providers.public_model("projects/acme-prod/locations/us-east5/endpoints/1234567890"),
                          "1234567890")
         self.assertEqual(providers.public_model("/home/alice/models/x.gguf"), "x.gguf")
+        self.assertEqual(providers.public_model("C:\\Users\\alice\\models\\x.gguf"), "x.gguf")
+        self.assertEqual(providers.public_model("file:///home/alice/models/x.gguf"), "x.gguf")
+        self.assertEqual(providers.public_model(
+            "https://us-east5-aiplatform.googleapis.com/v1/projects/acme-prod/locations/us-east5/endpoints/42"), "42")
 
     def test_an_arn_from_the_setting_or_an_older_record_is_reduced_too(self):
         arn = "arn:aws:bedrock:eu-west-1:210987654321:application-inference-profile/abc123"
@@ -217,7 +221,9 @@ class InvokeTests(unittest.TestCase):
         self.assertTrue(engine.completed_answer(json.dumps({"type": "result", "subtype": "success", "is_error": False,
                                                             "result": "review: [unclosed"})))
         for raw in ("", "not json", json.dumps({"type": "result", "subtype": "error", "is_error": True, "result": "Invalid API key"}),
-                    json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": " "})):
+                    json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": " "}),
+                    json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "API Error: 401",
+                                "usage": {"input_tokens": 0, "output_tokens": 0}})):
             self.assertFalse(engine.completed_answer(raw), raw)
 
     def test_a_refused_answer_still_names_the_model_that_wrote_it(self):

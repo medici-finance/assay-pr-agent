@@ -1418,13 +1418,22 @@ MAX_REPORTED_MODELS = 32
 
 def completed_answer(raw):
     """Whether the CLI printed a successful terminal result holding an answer: a model wrote it, even if the
-    answer is then refused. An error envelope, empty or non-JSON output is no such evidence."""
+    answer is then refused. An error envelope, empty or non-JSON output is no such evidence, nor is a success
+    envelope whose reported usage spent no tokens (an error passed off as result text). Codex's output is turned
+    into the same envelope before it is read."""
     try:
         value = json.loads(raw)
     except (ValueError, RecursionError):
         return False
-    return (isinstance(value, dict) and value.get("type") == "result" and value.get("subtype") == "success"
-            and value.get("is_error") is False and isinstance(value.get("result"), str) and bool(value["result"].strip()))
+    if not (isinstance(value, dict) and value.get("type") == "result" and value.get("subtype") == "success"
+            and value.get("is_error") is False and isinstance(value.get("result"), str) and value["result"].strip()):
+        return False
+    usage = value.get("usage")
+    if isinstance(usage, dict):
+        counts = [count for count in usage.values() if type(count) is int]
+        if counts and not any(counts):
+            return False
+    return True
 
 
 def reported_models(raw, backend="claude"):
