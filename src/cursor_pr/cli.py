@@ -1335,6 +1335,17 @@ def confirm_repository(args, head):
         raise ReviewError("The change's repository is not the one the rerun was signed for")
 
 
+def settle_failure(args):
+    """Record a failed review. A native rerun whose replacement check already posted keeps a published
+    summary, as a comment request does; one that posted no check shows the failed rerun on its head."""
+    native = request_row(args)[2] < 0
+    posted = getattr(args, "check_posted", False)
+    settle(args, "failed", require_check=native and not posted)
+    if native and getattr(args, "own_row", False) and not posted:
+        # Only this process knows it posted no check.
+        native_rerun.notify_failure(args.queue, getattr(args, "forge_project", None), request_row(args))
+
+
 def confirm_publication(args, report, code):
     """The repository may have been replaced under its name while the review ran. Only a rerun pinned to
     a repository is checked; a /help answer or a map report has no head to check."""
@@ -1347,7 +1358,7 @@ def confirm_publication(args, report, code):
         if args.request and getattr(args, "usage_attempt", None):
             try:
                 prepare_publication(args, report, code, publication=False)
-            except (ReviewError, OSError, RuntimeError) as err:  # RuntimeError: a symlink loop before 3.13.
+            except (ReviewError, OSError, RuntimeError, sqlite3.Error) as err:  # RuntimeError: a symlink loop.
                 print(f"cursor-review: could not record review usage: {err}", file=sys.stderr)
         raise
 
@@ -2364,11 +2375,7 @@ def main():
             raise Stopped(f"cursor-review: stopped by its supervisor ({err})") from err
         if args.request:
             # Before the diagnostic, which fails when nobody reads it any more.
-            native = request_row(args)[2] < 0
-            settle(args, "failed", require_check=native)
-            if native and getattr(args, "own_row", False) and not getattr(args, "check_posted", False):
-                # Only this process knows it posted no check: show the failed rerun on the signed head.
-                native_rerun.notify_failure(args.queue, getattr(args, "forge_project", None), request_row(args))
+            settle_failure(args)
         print(f"cursor-review: {err}", file=sys.stderr)
         return 2
     finally:

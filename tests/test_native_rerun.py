@@ -293,7 +293,8 @@ class NativeRerunTests(unittest.TestCase):
             if url.endswith("/repositories/43"):
                 return httpx.Response(200, json={"id": 43, "full_name": self.project.slug}, request=request)
             if url.endswith("/pulls/3"):
-                return httpx.Response(200, json={"base": {"repo": {"id": 43}}, "head": {"sha": self.head}},
+                return httpx.Response(200, json={"base": {"repo": {"id": 43, "full_name": self.project.slug}},
+                                                 "head": {"sha": self.head}},
                                       request=request)
             if "/check-runs" in url and "commits" in url:
                 return httpx.Response(200, json={"check_runs": [{"id": 82}]}, request=request)
@@ -350,6 +351,39 @@ class NativeRerunTests(unittest.TestCase):
              patch.object(cli, "prepare_publication") as prepare:
             cli.confirm_publication(args, report, 0)
         prepare.assert_not_called()  # The ordinary publication records it once.
+
+    def test_the_pull_request_read_by_id_also_requires_the_configured_name(self):
+        # A repository renamed during the review keeps its ID; the name-addressed reads then reach another.
+        request = httpx.Request("GET", "https://api.github.com/repositories/43/pulls/3")
+        for name, expected in ((self.project.slug, 43), ("acme/renamed", None)):
+            pull = {"base": {"repo": {"id": 43, "full_name": name}}, "head": {"sha": self.head}}
+            with self.subTest(name=name), patch.object(native_rerun, "reviewer_token", return_value="fixture"), \
+                 patch.object(native_rerun.httpx, "get", return_value=httpx.Response(200, json=pull, request=request)):
+                self.assertEqual(native_rerun.pull_binding(self.project, 3, 43), (expected, self.head))
+
+    def test_a_usage_queue_fault_does_not_hide_the_refusal(self):
+        import sqlite3
+        args = cli.parser().parse_args(["--change", "acme/repo#3", "--post", "--queue", str(self.jobs.path),
+                                        "--request", self.project.key, "3", "-82", "--expected-repository-id", "43"])
+        args.forge_project, args.usage_attempt = self.project, object()
+        with patch.object(native_rerun, "pull_binding", return_value=(44, self.head)), \
+             patch.object(cli, "prepare_publication", side_effect=sqlite3.OperationalError("database is locked")), \
+             patch("sys.stderr", new_callable=io.StringIO), self.assertRaisesRegex(cli.ReviewError, "repository"):
+            cli.confirm_publication(args, {"head": self.head}, 0)
+
+    def test_a_failure_after_the_check_posted_keeps_the_published_summary(self):
+        import sqlite3
+        item = self.request()
+        native_rerun.enqueue(self.state, item)
+        self.assertEqual(self.jobs.next(), self.job)
+        with sqlite3.connect(self.jobs.path) as db:
+            db.execute("UPDATE requests SET head=?, fallback_head=?, fallback_status='reviewed'", (self.head, self.head))
+        args = cli.parser().parse_args(["--change", "acme/repo#3", "--queue", str(self.jobs.path),
+                                        "--request", self.project.key, "3", "-82"])
+        args.own_row, args.check_posted = True, True
+        cli.settle_failure(args)
+        with sqlite3.connect(self.jobs.path) as db:
+            self.assertEqual(db.execute("SELECT status, fallback_status FROM requests").fetchone(), ("started", "reviewed"))
 
     def test_a_failed_rerun_posts_a_failed_check_on_its_signed_head(self):
         from cursor_pr import poll

@@ -162,7 +162,10 @@ def pull_binding(project, number, repository_id):
                          follow_redirects=False, timeout=10)
     response.raise_for_status()
     pull = response.json()
-    return pull["base"]["repo"]["id"], pull["head"]["sha"]
+    base = pull["base"]["repo"]
+    # The ID alone survives a rename: the name-addressed reads of the review must still reach this repository.
+    named = isinstance(base.get("full_name"), str) and base["full_name"].casefold() == project.slug.casefold()
+    return (base["id"] if named else None), pull["head"]["sha"]
 
 
 def failure_check(project, number, head):
