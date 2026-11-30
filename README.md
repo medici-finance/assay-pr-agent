@@ -167,7 +167,10 @@ review of the same head and immutable target preimage. The head must be the last
 confirmed for that adoption. While the adoption remains active, observing an eligible newer
 candidate replaces the older observation and keeps the original deadline and allowance.
 The command compares the recorded run, head, target, base, review
-policy and requester authority before reporting the result. A stopped, revoked, moved or
+policy and requester authority before reporting the result. The review policy covers the review
+rubric and the governance rubric. The private review also records a digest of the trusted
+guidance it applied, which the target commit fixes. A review whose guidance did not load completely,
+or that has a policy-file finding, is never certified clean. A stopped, revoked, moved or
 incompletely read change cannot get a passing result. The reviewer refreshes a nonsecret policy
 digest in the shared ledger each poll and withdraws it on normal exit. A missing digest or one
 older than ten minutes prevents a recheck, so keep the poll interval and cycle well under ten

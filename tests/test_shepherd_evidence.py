@@ -80,6 +80,7 @@ class PythonSyntaxEvidenceTests(unittest.TestCase):
                 self.assertEqual([entry["tool"] for entry in private["checks"]], ["python-syntax", "go-analysis"])
                 self.assertEqual(private["checks"][-1]["evidence_producer"], "check.yml")
                 self.assertEqual(private["forge_status"], "skipped")
+                self.assertRegex(private["review_revisions"]["guidance"], "^[0-9a-f]{64}$")
                 status.assert_not_called()
                 with self.assertRaisesRegex(ReviewError, "unpublished"):
                     run("--post", "--shepherd-evidence")

@@ -1,5 +1,6 @@
 """Review guidance read only from the immutable target commit."""
 from dataclasses import dataclass
+import hashlib
 import json
 import re
 import subprocess
@@ -270,6 +271,27 @@ def load(root, checkout, base, paths):
     # Only regular blobs can be rule files; a symlink or directory past the cap would never be read.
     report["unread_matching_rules"] = sum(1 for _, mode, _ in entries[searched:] if mode in REGULAR_MODES)
     return found, report
+
+
+# A load whose outcome is fixed by the target commit and the code, not by time or a failed read.
+SETTLED_STATES = ("available", "no-review-scope", "not-default-branch")
+
+
+def settled(report):
+    return (isinstance(report, dict) and report.get("state") in SETTLED_STATES and not report.get("timed_out")
+            and not report.get("tree_capped") and not report.get("unread_matching_rules")
+            and not report.get("omitted"))
+
+
+def digest(rules, report):
+    """The effective guidance of one review: both rubrics and each applied rule file's content."""
+    from . import engine, policy
+    return hashlib.sha256(json.dumps({
+        "rubric": engine.RUBRIC_ID, "policy_rubric": hashlib.sha256(policy.RUBRIC.encode()).hexdigest(),
+        "rules": [[rule.path, hashlib.sha256(rule.text.encode()).hexdigest()] for rule in rules],
+        "state": report["state"], "omitted": report["omitted"], "passes": report["passes"],
+        "unread": report["unread_matching_rules"], "timed_out": report["timed_out"],
+        "tree_capped": report["tree_capped"]}, sort_keys=True).encode()).hexdigest()
 
 
 def withheld(report, reason):

@@ -1650,6 +1650,8 @@ def execute_review(args, verification_resources):
     # Every changed file is checked, including those outside --path: a narrower scope cannot hide one.
     report["policy_findings"] = policy.findings(all_files)
     report["review_rules"] = rule_report
+    if "review_revisions" in report and review_rules.settled(rule_report):
+        report["review_revisions"]["guidance"] = review_rules.digest(guidance, rule_report)
     proposed_prompt = None
     if args.proposed_guidance_pass and not args.explain_dropped:
         # Sized after the decisive prompts, from what they leave of the tier budget and its reserve.

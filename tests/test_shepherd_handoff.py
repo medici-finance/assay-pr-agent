@@ -15,6 +15,7 @@ from unittest.mock import Mock, patch
 import httpx
 
 from cursor_pr.checks import PYTHON_GRAMMAR
+from cursor_pr import review_rules
 from cursor_pr.config import Project
 from cursor_pr.poll import private_result, publish_recheck_policies, shepherd_reviews
 from cursor_pr.shepherd_client import PUSH_ABSENT, PUSH_UNKNOWN, RemoteQueue, Unavailable
@@ -24,6 +25,9 @@ from cursor_pr.shepherd_worker import Worker
 from cursor_pr.shepherd_queue import ShepherdQueue
 from cursor_pr.shepherd_recheck import app_evidence, missing_check, policy, review_parameters
 from cursor_pr.shepherd_settings import parse
+
+
+GUIDANCE = "6" * 64
 
 
 class HandoffTests(unittest.TestCase):
@@ -242,7 +246,7 @@ class HandoffTests(unittest.TestCase):
         self.assertTrue(self.worker.admit_push(self.job, parent, self.head, kind="repair"))
 
     def pending_external_check(self, *, review_state="reviewed", allow=True, exhaust=False, confirmed=True, expire=True,
-                               first="merge", policy_findings=0):
+                               first="merge", policy_findings=0, guidance=GUIDANCE):
         project = Project("github", "https://github.com/org/demo", "org/demo", self.root, frozenset({17}))
         self.projects[self.project] = project
         pinned = "3" * 64
@@ -259,9 +263,11 @@ class HandoffTests(unittest.TestCase):
             self.assertTrue(self.worker.request_review(self.job, self.head))
         self.assertTrue(self.queue.start_review(self.job, self.head, 5, 12))
         result = {"state": review_state, "head": self.head, "findings": [],
-                  "recheck_binding": {"base": snap.base, "revision": self.settings.identity, "policy": pinned}}
+                  "recheck_binding": {"base": snap.base, "revision": self.settings.identity, "policy": pinned, "guidance": GUIDANCE}}
         if policy_findings:
             result["policy_findings"] = policy_findings
+        if guidance is None:
+            del result["recheck_binding"]["guidance"]
         self.queue.reviewed(self.job, self.head, result)
         self.forge = Mock(project=project, checks={app[0]})
         self.forge.get.side_effect = lambda path: ([] if path.startswith("/issues/") else {
@@ -344,7 +350,7 @@ class HandoffTests(unittest.TestCase):
         self.assertTrue(self.worker.landed(self.job, self.next))
         self.assertTrue(self.queue.start_review(self.job, self.next, 5, 20))
         self.queue.reviewed(self.job, self.next, {"state": "reviewed", "head": self.next, "findings": [],
-                            "recheck_binding": {"base": later.base, "revision": self.settings.identity, "policy": "3" * 64}})
+                            "recheck_binding": {"base": later.base, "revision": self.settings.identity, "policy": "3" * 64, "guidance": GUIDANCE}})
         record = runtime.read_journal(self.job)
         record["candidate"] = self.next
         runtime.remember_push(self.job, record, self.next, "merge")
@@ -387,7 +393,7 @@ class HandoffTests(unittest.TestCase):
         self.assertTrue(self.worker.landed(self.job, self.next))
         self.assertTrue(self.queue.start_review(self.job, self.next, 5, 20))
         self.queue.reviewed(self.job, self.next, {"state": "reviewed", "head": self.next, "findings": [],
-                            "recheck_binding": {"base": later.base, "revision": self.settings.identity, "policy": "4" * 64}})
+                            "recheck_binding": {"base": later.base, "revision": self.settings.identity, "policy": "4" * 64, "guidance": GUIDANCE}})
         self.assertTrue(self.worker.hold_check(self.job, missing_check(later)))
         with sqlite3.connect(self.queue.path) as db:
             state, policy, raw = db.execute("SELECT state,policy,obligation FROM handoff_evidence").fetchone()
@@ -564,7 +570,10 @@ class HandoffTests(unittest.TestCase):
         self.assertTrue(self.worker.request_review(self.job, self.head))
         base = "e" * 40
         raw = dict(head=self.head, state="reviewed", findings=[], checks=[],
-                   review_revisions={"base": base, "preimage": base}, **review_parameters(self.root, self.settings))
+                   review_revisions={"base": base, "preimage": base, "guidance": GUIDANCE},
+                   **review_parameters(self.root, self.settings))
+        no_guidance = raw | {"review_revisions": {"base": base, "preimage": base}}
+        self.assertNotIn("review_revisions", private_result(json.dumps(no_guidance), self.head))
         no_preimage = raw | {"review_revisions": {"base": base, "preimage": "f" * 40}}
         self.assertNotIn("review_revisions", private_result(json.dumps(no_preimage), self.head))
         with patch("cursor_pr.poll.locked_settings", side_effect=lambda: nullcontext(self.settings)), \
@@ -577,7 +586,7 @@ class HandoffTests(unittest.TestCase):
                              policy(project, self.settings, self.root))
         self.assertEqual(self.queue.review_result(self.job, self.head)["recheck_binding"],
                          {"base": base, "revision": self.settings.identity,
-                          "policy": policy(project, self.settings, self.root)})
+                          "policy": policy(project, self.settings, self.root), "guidance": GUIDANCE})
         self.assertEqual(self.worker.usage(self.job), [0, 5])
 
     def test_review_with_a_policy_finding_is_never_sealed_held_or_certified(self):
@@ -590,9 +599,11 @@ class HandoffTests(unittest.TestCase):
         governance = [{"path": ".assay-review.md", "line": 1, "end_line": 1, "title": "Review policy changed",
                        "message": "A review-policy file changed.", "severity": "high"}]
         raw = dict(head=self.head, state="reviewed", findings=[], checks=[], policy_findings=governance,
-                   review_revisions={"base": base, "preimage": base}, **review_parameters(self.root, self.settings))
+                   review_revisions={"base": base, "preimage": base, "guidance": GUIDANCE},
+                   **review_parameters(self.root, self.settings))
         result = private_result(json.dumps(raw), self.head)
         self.assertEqual(result["policy_findings"], 1)
+        self.assertIn("review_revisions", private_result(json.dumps(raw | {"policy_findings": []}), self.head))
         with patch("cursor_pr.poll.locked_settings", side_effect=lambda: nullcontext(self.settings)), \
              patch("cursor_pr.poll.refresh_shepherd_commands", return_value=True), \
              patch("cursor_pr.poll.run_review", return_value=result):
@@ -614,6 +625,34 @@ class HandoffTests(unittest.TestCase):
         self.forge.snapshot.return_value = replace(snap, pending=False,
                                                    app_check=(*snap.app_check[:3], "completed", "success"))
         self.assertEqual(self.evidence_only(runtime), "unconfirmed")
+
+    def test_recorded_policy_covers_both_review_rubrics(self):
+        project = Project("github", "https://github.com/org/demo", "org/demo", self.root, frozenset({17}))
+        recorded = policy(project, self.settings, self.root)
+        with patch("cursor_pr.engine.RUBRIC_ID", "0" * 64):
+            self.assertNotEqual(policy(project, self.settings, self.root), recorded)
+        with patch("cursor_pr.policy.RUBRIC", "Another governance rubric."):
+            self.assertNotEqual(policy(project, self.settings, self.root), recorded)
+
+    def test_review_without_a_guidance_digest_is_never_held(self):
+        runtime, _ = self.pending_external_check(allow=False, guidance=None)
+        self.assertEqual(self.evidence_only(runtime), "unavailable")
+
+    def test_guidance_digest_follows_rule_content_and_only_a_settled_load(self):
+        loaded = {"state": "available", "files": ["src/.assay-review.md"], "omitted": [], "passes": {},
+                  "unread_matching_rules": 0, "timed_out": False, "tree_capped": False}
+        rules = [review_rules.Rule("src/.assay-review.md", "Flag unchecked retries.")]
+        self.assertTrue(review_rules.settled(loaded))
+        recorded = review_rules.digest(rules, loaded)
+        self.assertRegex(recorded, "^[0-9a-f]{64}$")
+        self.assertNotEqual(review_rules.digest([review_rules.Rule(rules[0].path, "Flag nothing.")], loaded), recorded)
+        with patch("cursor_pr.engine.RUBRIC_ID", "0" * 64):
+            self.assertNotEqual(review_rules.digest(rules, loaded), recorded)
+        for unsettled in ({"timed_out": True}, {"tree_capped": True}, {"unread_matching_rules": 1},
+                          {"omitted": [{"path": "x/.assay-review.md", "reason": "byte limit"}]},
+                          {"state": "timed-out"}, {"state": "base-unavailable"}, {"state": "default-branch-unknown"}):
+            with self.subTest(unsettled=unsettled):
+                self.assertFalse(review_rules.settled(loaded | unsettled))
 
     def test_recheck_only_observes_one_explicit_external_app(self):
         external = {"id": 91, "status": "in_progress", "app": {"slug": "external-app"}}

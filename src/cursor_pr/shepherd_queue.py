@@ -3,12 +3,20 @@ from contextlib import closing, contextmanager
 from copy import copy
 from datetime import datetime, timezone
 import json
+import re
 import sqlite3
 import time
 
 from .credentials import private_directory
 from .shepherd_client import PUSH_ABSENT, PUSH_UNKNOWN, recovery_receipt
 from .source import valid_sha
+
+
+def bound(binding, base, revision, policy):
+    # The review records the effective guidance it applied. A review without one is never bound.
+    return (isinstance(binding, dict) and set(binding) == {"base", "revision", "policy", "guidance"}
+            and (binding["base"], binding["revision"], binding["policy"]) == (base, revision, policy)
+            and isinstance(binding["guidance"], str) and re.fullmatch("[0-9a-f]{64}", binding["guidance"]) is not None)
 
 
 class ShepherdQueue:
@@ -105,7 +113,7 @@ class ShepherdQueue:
         if (self.requester(job) is None or not review or review.get("head") != head
                 or review.get("state") not in ("empty", "reviewed")
                 or review.get("findings") != [] or review.get("omitted_findings") or review.get("policy_findings")
-                or review.get("recheck_binding") != {"base": obligation["base"], "revision": revision, "policy": policy}
+                or not bound(review.get("recheck_binding"), obligation["base"], revision, policy)
                 or self.latest_push(job) != (head, 1)):
             return False
         raw = json.dumps(obligation, sort_keys=True)

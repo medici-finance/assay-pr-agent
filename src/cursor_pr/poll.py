@@ -13,6 +13,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import re
 import threading
 import time
 
@@ -522,9 +523,11 @@ def private_result(stdout, head):
             return dict(head=head, state=incomplete(state), findings=bounded, omitted_findings=omitted, **context)
         result = dict(head=head, state=state, findings=findings, **context)
         revisions = report.get("review_revisions")
+        guidance = revisions.get("guidance") if isinstance(revisions, dict) else None
         if (isinstance(revisions, dict) and valid_sha(revisions.get("base"))
-                and revisions.get("preimage") == revisions["base"]):
-            result["review_revisions"] = {"base": revisions["base"], "inputs": {
+                and revisions.get("preimage") == revisions["base"]
+                and isinstance(guidance, str) and re.fullmatch("[0-9a-f]{64}", guidance)):
+            result["review_revisions"] = {"base": revisions["base"], "guidance": guidance, "inputs": {
                 key: report.get(key) for key in ("max_input_tokens", "max_findings", "provider", "model")
             }}
         return result
@@ -577,7 +580,8 @@ def shepherd_reviews(queue, projects, state, pending):
                 with locked_settings() as live:
                     if (live == settings and revisions["inputs"] == review_parameters(state, live)
                             and recheck_policy(project, live, state) == pinned):
-                        result["recheck_binding"] = {"base": revisions["base"], "revision": live.identity, "policy": pinned}
+                        result["recheck_binding"] = {"base": revisions["base"], "revision": live.identity, "policy": pinned,
+                                                     "guidance": revisions["guidance"]}
             except (SettingsUnavailable, OSError, ValueError, TypeError, KeyError):
                 log.warning("Could not finish binding private review policy for an evidence-only recheck")
         queue.reviewed(job, head, result)

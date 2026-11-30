@@ -32,10 +32,12 @@ def review_parameters(state, settings):
 
 def policy(project, settings, state=None):
     """Fingerprint the effective nonsecret inputs to the private regular review."""
+    from . import engine, policy as governance  # Reviewer-only: the worker and handoff never compute this.
     state = state if state is not None else setup.state_dir()
     return hashlib.sha256(json.dumps([
-        "shepherd-recheck/v1", project.key, project.visibility, sorted(project.requesters),
+        "shepherd-recheck/v2", project.key, project.visibility, sorted(project.requesters),
         project.go_analysis, project.scanner_ci, bool(history.interval()), review_parameters(state, settings),
+        engine.RUBRIC_ID, hashlib.sha256(governance.RUBRIC.encode()).hexdigest(),
     ], sort_keys=True).encode()).hexdigest()
 
 
