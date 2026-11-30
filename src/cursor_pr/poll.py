@@ -453,7 +453,10 @@ def run_review(project, number, state, tier="regular", comment=None, *, private_
         # request is held to, and how it ended, for a poller that stops before it can read the report.
         argv.extend(["--queue", str(state / "requests.sqlite3"), "--request", project.key, str(number), str(comment)])
         if native:
-            argv.append("--forge-status")
+            # A signed rerun reviews the head it was signed for and no other: pinning it also turns off
+            # the moved-head retry, so a head that moved ends the rerun as failed, and /review is the fallback.
+            argv.extend(["--forge-status", "--expected-head",
+                         native_rerun.signed_head(state / "requests.sqlite3", (project.key, number, comment))])
     env = dict(os.environ)
     if private_head is not None:
         env["REVIEW_FORGE_STATUS"] = "0"

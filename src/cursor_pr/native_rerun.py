@@ -94,8 +94,17 @@ def enqueue(state, item):
         row = db.execute("SELECT status FROM requests WHERE project=? AND number=? AND comment=?",
                          (project, number, comment)).fetchone()
         if row and row[0] == "failed":
-            return "the previous rerun failed; use /review to request a fresh review"
+            return "the previous rerun failed or its head moved; use /review to request a fresh review"
         return "this check already has a recorded rerun; use /review to request a fresh review"
+
+
+def signed_head(database, job):
+    """The source head the signed delivery named, kept on the rerun's request row."""
+    with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        row = db.execute("SELECT head FROM requests WHERE project=? AND number=? AND comment=?", job).fetchone()
+    if row is None or not valid_sha(row[0]):
+        raise ValueError("A native rerun has no signed head")
+    return row[0]
 
 
 def still_authorized(database, project, job):

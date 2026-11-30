@@ -158,6 +158,25 @@ class NativeRerunTests(unittest.TestCase):
         ack.finished.assert_not_called()
         self.assertIn("recorded rerun", native_rerun.enqueue(self.state, item))
 
+    def test_native_rerun_is_pinned_to_its_signed_head_without_a_new_head_retry(self):
+        # Review of 61f53cb (medium, Head drift): with inline comments on, a moved head could get a second
+        # review of the new SHA and a check for it. The rerun reviews only the signed head or ends failed.
+        native_rerun.enqueue(self.state, self.request())
+        self.jobs.enqueue(self.project.key, 3, 91)
+        report = dict(state="reviewed", publication="posted-or-already-present", forge_status="posted",
+                      head=self.head)
+        since = {self.project.key: datetime(2026, 1, 1, tzinfo=timezone.utc)}
+        with patch("cursor_pr.poll.poll_project"), patch.object(native_rerun, "still_authorized", return_value=True), \
+             patch("cursor_pr.poll.supervised", return_value=json.dumps(report).encode()) as child:
+            cycle(self.projects, self.state, self.jobs, since)
+        calls = {call.args[0][call.args[0].index("--request") + 3]: call.args[0] for call in child.call_args_list}
+        native, comment = calls["-82"], calls["91"]
+        self.assertEqual(native[native.index("--expected-head") + 1], self.head)
+        self.assertNotIn("--expected-head", comment)
+        with patch.dict(os.environ, {"REVIEW_INLINE_COMMENTS": "1"}):
+            self.assertFalse(cli.replacement_allowed(cli.parser().parse_args(native[4:])))
+            self.assertTrue(cli.replacement_allowed(cli.parser().parse_args(comment[4:])))
+
     def test_parent_requires_the_replacement_check_even_if_the_summary_posted(self):
         item = self.request()
         native_rerun.enqueue(self.state, item)
