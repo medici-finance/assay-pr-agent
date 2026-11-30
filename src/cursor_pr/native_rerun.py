@@ -257,14 +257,14 @@ def notify_failure(database, project, job):
 
 
 def reconcile(project, head, repository_id, ours, seen, job):
-    """A backstop for reviews outside this instance's lock, such as an operator's direct --post run: if a
-    passing check of this head was created after the lookup, ours yields to it as neutral."""
+    """A backstop for reviews outside this instance's lock, such as an operator's direct --post run: if any
+    other check of this head was created after the lookup, passing, with findings or still running, it is
+    a real review of the head, and ours yields to it as neutral."""
     _, number, comment = job
     if ours is None:
         return
     try:
-        if any(check > seen and check != ours and conclusion == "success"
-               for check, conclusion in check_runs(project, head, repository_id)):
+        if any(check > seen and check != ours for check, _ in check_runs(project, head, repository_id)):
             update_check(project, ours, superseded_check(head), repository_id)
     except Exception:  # Best effort, like the notice it corrects.
         log.warning("Native check rerun %d for %s #%d: its failed check could not be reconciled with later "

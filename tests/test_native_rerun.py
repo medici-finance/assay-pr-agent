@@ -400,7 +400,17 @@ class NativeRerunTests(unittest.TestCase):
         project, check, body, repository = update.call_args.args
         self.assertEqual((check, body["conclusion"], repository), (96, "neutral", 43))
         self.assertIn("superseded by a later review", body["output"]["summary"])
-        # Without a later passing check, the failed check stands.
+        # A later review with findings, or one still running, is a real result too: ours yields to it.
+        for later in ("failure", None):
+            listings = [[(82, "failure")], [(82, "failure"), (95, later), (96, "failure")]]
+            with self.subTest(later=later), poll.instance_lock(self.state), \
+                 patch.object(native_rerun, "current_repository_id", return_value=43), \
+                 patch.object(native_rerun, "check_runs", side_effect=lambda *args: listings.pop(0)), \
+                 patch.object(native_rerun, "post_check", return_value=96), \
+                 patch.object(native_rerun, "update_check") as update:
+                self.assertTrue(native_rerun.notify_failure(self.jobs.path, self.project, self.job))
+            update.assert_called_once()
+        # Without a later check, the failed check stands.
         listings = [[(82, "failure")], [(82, "failure"), (96, "failure")]]
         with poll.instance_lock(self.state), patch.object(native_rerun, "current_repository_id", return_value=43), \
              patch.object(native_rerun, "check_runs", side_effect=lambda *args: listings.pop(0)), \
