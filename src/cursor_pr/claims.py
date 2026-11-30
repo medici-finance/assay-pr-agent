@@ -97,7 +97,8 @@ HEDGES = re.compile(r"\b(?:ci|pipeline|no|not|none|without|never|n't|cannot|can'
 def sentences(text):
     """The description's prose, without templates, code, quotes and unticked boxes, split into sentences."""
     text = re.sub(r"<!--.*?(?:-->|$)", " ", text, flags=re.DOTALL)
-    text = re.sub(r"```.*?(?:```|$)|~~~.*?(?:~~~|$)", " ", text, flags=re.DOTALL)
+    # A fence opens and closes only at the start of a line; a fence mentioned inside prose is left alone.
+    text = re.sub(r"^[ \t]*(```|~~~).*?(?:^[ \t]*\1|\Z)", " ", text, flags=re.DOTALL | re.MULTILINE)
     text = re.sub(r"`[^`\n]*`", " ", text)
     kept = [line for line in text.splitlines()
             if not re.match(r"\s*(?:[-*+]|\d+[.)])\s*\[\s\]", line) and not re.match(r"\s*>", line)]
@@ -191,7 +192,7 @@ QUOTED = re.compile(r'"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'|`[^`]*`')
 # `TODO: read the file`. "todo not found", "todo.json missing" or "placeholder: must be text" are domain errors.
 # The markers are matched in capitals only, as they are written: "todo: title is required" is a domain error.
 RAISED = re.compile(r"\b(?:raise|throw|panic)\b[^\"'`;{}:]{0,60}[\"'`]\s*(?:(?:TODO|TBD|FIXME)\s*(?:[:.!-](?:\s|[\"'`])|[\"'`])|"
-                    r"(?i:placeholder)\s*(?:[.!](?:\s|[\"'`])|[\"'`])|(?i:not\s+yet\s+implemented)\b)")
+                    r"(?i:placeholder)\s*(?:[.!](?:\s|[\"'`])|[\"'`]))")
 # Elsewhere than Python, an unfinished body says so in its error type, or in Go in a panic. A thrown
 # `Error("Not implemented")` is left alone: in JavaScript it is also how a base class declares an abstract
 # method, and a 501 response says "Not Implemented" on purpose. Python's NotImplementedError is also the
@@ -325,7 +326,8 @@ def split_comment(text, hash_comments=True, slash_comments=True):
                 quote = None
         elif char in "\"'`":
             quote = char
-        elif (char == "#" and hash_comments) or (slash_comments and text.startswith(("//", "/*"), index)):
+        elif (char == "#" and hash_comments and (index == 0 or text[index - 1] in " \t")) \
+                or (slash_comments and text.startswith(("//", "/*"), index)):
             return text[:index], text[index:]
         index += 1
     return text, ""
@@ -342,7 +344,8 @@ def file_stubs(file):
             if not row.is_added or row.target_line_no is None:
                 continue
             text = row.value.rstrip("\n")
-            code, comment = split_comment(text, hash_comments=not file.path.endswith(C_LIKE), slash_comments=not python)
+            c_like = file.path.endswith(C_LIKE)
+            code, comment = split_comment(text, hash_comments=not c_like, slash_comments=c_like)
             kind = None
             if python and DEF.match(code):
                 kind = python_body(rows, index)

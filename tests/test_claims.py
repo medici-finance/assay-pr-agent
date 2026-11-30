@@ -46,6 +46,12 @@ class TestsClaimedTests(unittest.TestCase):
         result = claims.check(files, "Fix cache", "Adds regression tests.", "author")
         self.assertEqual(len(checks(result, "tests-claimed")), 1)
 
+    def test_a_fence_mentioned_in_prose_does_not_hide_the_rest(self):
+        result = claims.check([added("src/app/cache.py", "x = 1")], "Fix cache",
+                              "Adds parser tests. The renderer now escapes ``` in titles. No tests cover the renderer yet.",
+                              "author")
+        self.assertEqual(checks(result, "tests-claimed"), [])
+
     def test_tilde_fenced_blocks_are_not_read(self):
         result = claims.check([added("src/app/cache.py", "x = 1")], "Fix cache",
                               "Fixes the retry.\n~~~\nAdds regression tests.\n~~~", "author")
@@ -230,6 +236,11 @@ class StubTests(unittest.TestCase):
         self.assertEqual(stub_kinds(
             added("app/a.py", "def total(items) -> int:", "    pass", "    return sum(items)"),
             added("app/b.py", "snippet = \"raise ValueError('TODO')\""),
+            # Revision 1 local review: a deliberate "not yet implemented", and a URL holding todo-implementation.
+            added("app/d.py", "raise NotImplementedError('Not yet implemented for read-only stores')"),
+            added("app/e.ts", "throw new Error('Not yet implemented');"),
+            added("app/f.yaml", "docs: https://example.com/guides/todo-implementation"),
+            added("app/g.sh", "curl https://example.com/page#todo-implementation"),
         ), [])
         # The body still counts when nothing follows the pass in it.
         self.assertEqual(stub_kinds(added("app/c.py", "def total(items) -> int:", "    pass", "", "x = 1")),
