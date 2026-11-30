@@ -562,8 +562,18 @@ class Jobs:
         state = confirmed_state if confirmed_head == head else receipt_state(receipt)
         if state is None:
             return None
-        db.execute("""UPDATE requests SET status='queued', fallback_head=head, fallback_status=?
-            WHERE project=? AND number=? AND comment=? AND status='started'""", (state, *job))
+        # The replay is optional. A queue that refuses its checkpoint must not stop recovery: settle as before.
+        db.execute("SAVEPOINT resume_replacement")
+        try:
+            db.execute("""UPDATE requests SET status='queued', fallback_head=head, fallback_status=?
+                WHERE project=? AND number=? AND comment=? AND status='started'""", (state, *job))
+        except sqlite3.Error as err:
+            db.execute("ROLLBACK TO resume_replacement")
+            db.execute("RELEASE resume_replacement")
+            log.warning("Review of %s #%d comment %d could not be queued to finish its replacement's writes (%s)",
+                        *job, type(err).__name__)
+            return None
+        db.execute("RELEASE resume_replacement")
         return receipt
 
     @staticmethod

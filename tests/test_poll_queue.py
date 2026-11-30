@@ -711,6 +711,28 @@ class QueueRestartTests(unittest.TestCase):
         self.assertEqual(self.sql("SELECT status, attempts, head, prepared, fallback_head FROM requests"),
                          [("partial", 3, replacement, None, None)])
 
+    def test_a_queue_that_keeps_refusing_the_replay_checkpoint_settles_the_replacement_from_its_receipt(self):
+        replacement = "b" * 40
+        for comment, ending in ((81, "restart"), (82, "timeout")):
+            with self.subTest(ending=ending):
+                jobs, job, args, calls, run = self.replace_with_failed_confirmation(
+                    comment, receipt_fails=False, queue_fails=True, stop_writes=1)
+                with self.assertRaises(cli.Stopped):
+                    run("a" * 40)
+                # The trigger stays: the queue still refuses the replacement SHA as a checkpoint.
+                if ending == "restart":
+                    jobs, logged = self.restart()
+                else:
+                    with self.assertLogs("cursor_pr.poll", level="WARNING") as recorded:
+                        self.assertEqual(jobs.finish(job, "interrupted"), "partial")
+                    logged = recorded.output
+                self.assertIn("could not be queued to finish its replacement's writes", logged[0])
+                self.assertIn(f"kept its published summary at {replacement}", logged[1])
+                self.assertEqual(self.sql("""SELECT status, attempts, head, prepared, fallback_head FROM requests
+                    WHERE comment=?""", comment), [("partial", 2, replacement, None, None)])
+                self.assertFalse(source.replacement_receipt(self.state, job, replacement).is_symlink())
+                self.assertIsNone(jobs.next())
+
     def test_an_interrupted_replacement_replay_keeps_the_confirmed_result_and_leaves_a_new_head_alone(self):
         original, replacement, newest = "a" * 40, "b" * 40, "c" * 40
         for comment, ending in ((81, "restart"), (82, "timeout"), (83, "moved")):
