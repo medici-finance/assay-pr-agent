@@ -166,7 +166,7 @@ class StubRunTests(unittest.TestCase):
             on = json.loads((Path(tmp) / "results.json").read_text())["scorecard"]
         for kind in ("advisory:history-signals", "advisory:pre-existing-model"):
             with self.subTest(kind=kind):
-                self.assertEqual((off[kind]["ran"], off[kind]["tp"], off[kind]["fn"]), (0, 0, 1))
+                self.assertNotIn(kind, off)  # Not asked for, so not scored as missed.
                 self.assertEqual((on[kind]["ran"], on[kind]["tp"], on[kind]["fn"]), (1, 1, 0))
         # The regression beside the pre-existing defect is still the review's finding.
         self.assertEqual((on["regular"]["tp"], on["regular"]["fp"]), (1, 0))
@@ -311,12 +311,23 @@ class IsolationTests(unittest.TestCase):
             git(source, "commit", "-qm", "Add the suite")
             row["source"]["git"]["head"] = git(source, "rev-parse", "HEAD")
             (suite / "cases" / "late.json").write_text(json.dumps(row))
-            with patch.dict(os.environ, {"GIT_DIR": str(Path(tmp) / "elsewhere")}):
-                code, _, _ = run("run", "--suite", str(suite), "--out", str(Path(tmp) / "out"))
-            results = json.loads((Path(tmp) / "out" / "results.json").read_text())
-        self.assertEqual(code, 0)
-        self.assertEqual(results["runs"][0]["outcome"], "skipped")
-        self.assertIn("holds the suite's own directory 'bench/dev'", results["runs"][0]["reason"])
+            row["source"]["git"]["repository"] = "mine"
+            (suite / "cases" / "late.json").write_text(json.dumps(row))
+            outcomes = []
+            for n, mapping in enumerate(([], ["--repository", f"mine={source}"])):
+                if not mapping:
+                    row["source"]["git"]["repository"] = "self"
+                    (suite / "cases" / "late.json").write_text(json.dumps(row))
+                with patch.dict(os.environ, {"GIT_DIR": str(Path(tmp) / "elsewhere")}):
+                    code, _, _ = run("run", "--suite", str(suite), "--out", str(Path(tmp) / f"out{n}"), *mapping)
+                self.assertEqual(code, 0)
+                outcomes.append(json.loads((Path(tmp) / f"out{n}" / "results.json").read_text())["runs"][0])
+                row["source"]["git"]["repository"] = "mine"
+                (suite / "cases" / "late.json").write_text(json.dumps(row))
+        # Found by itself as self, or mapped explicitly under any name: the head that holds the suite is skipped.
+        for result in outcomes:
+            self.assertEqual(result["outcome"], "skipped")
+            self.assertIn("holds the suite's own directory 'bench/dev'", result["reason"])
 
     def test_a_hook_environment_cannot_point_the_build_at_another_repository(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -445,6 +456,11 @@ class ScoringTests(unittest.TestCase):
         card = bench.scorecard(runs)
         self.assertEqual((card["regular"]["benign_runs"], card["regular"]["benign_runs_with_findings"]), (1, 1))
         self.assertEqual(card["advisory:claim-checks"]["benign_controls"], 0)
+
+    def test_advisory_matching_pairs_as_many_rows_as_it_can(self):
+        actual = [{"kind": "churn", "path": "a.py"}, {"kind": "churn", "path": "b.py"}]
+        expected = [{"kind": "churn"}, {"kind": "churn", "path": "a.py"}]
+        self.assertEqual(bench.advisory_match(expected, actual), (2, 0, 0))
 
     def test_assertions_read_dotted_fields(self):
         report = {"state": "reviewed", "map": {"files": [{"path": "a"}, {"path": "b"}]}, "coverage": {"reviewed": 2}}

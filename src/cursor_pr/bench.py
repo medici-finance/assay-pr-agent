@@ -551,10 +551,10 @@ def overlaps(finding, defect, slack=SLACK):
             and line <= end + slack and last >= start - slack)
 
 
-def match(findings, defects):
-    """Pairs as many defects as possible each with a different finding on it, whatever order the findings
-    came in. Returns the matched pairs, the other findings and the missed defects."""
-    near = [[i for i, f in enumerate(findings) if overlaps(f, d)] for d in defects]
+def match(findings, defects, fits=overlaps):
+    """Pairs as many defects as possible each with a different finding that fits it, whatever order the
+    findings came in. Returns the matched pairs, the other findings and the missed defects."""
+    near = [[i for i, f in enumerate(findings) if fits(f, d)] for d in defects]
     owner = {}  # finding index -> defect index
 
     def claim(d, seen):
@@ -640,14 +640,9 @@ def field_value(item, key):
 
 
 def advisory_match(expected, actual):
-    left = list(actual)
-    hits = 0
-    for row in expected:
-        found = next((item for item in left if all(field_value(item, k) == v for k, v in row.items())), None)
-        if found is not None:
-            left.remove(found)
-            hits += 1
-    return hits, len(left), len(expected) - hits
+    pairs, left, missed = match(actual, expected,
+                                lambda item, row: all(field_value(item, k) == v for k, v in row.items()))
+    return len(pairs), len(left), len(missed)
 
 
 def score(record, report, label):
@@ -677,9 +672,14 @@ def score(record, report, label):
     advisories = {}
     # The advisories belong to a defect review: a security or visual run never holds them, so it is not
     # counted as one that missed them.
+    requested = record.get("requested", {})
     for kind in ADVISORIES if command in TIERS else ():
         expected = label.get("advisories", {}).get(kind)
         if expected is None:
+            continue
+        # An opt-in lane the run did not ask for is not scored: only a requested lane that did not run is a miss.
+        if (kind == "history-signals" and not requested.get("history_signals")) or \
+                (kind.startswith("pre-existing") and not requested.get("pre_existing_advisories")):
             continue
         actual = advisory_rows(report, kind)
         if actual is None:
@@ -925,8 +925,12 @@ def run_suite(args):
             raise BenchError(f"no case {name!r} in {suite.directory}")
     repositories = dict(args.repository)
     hidden = {}
-    if "self" not in repositories and (own := self_repository(suite)) is not None:
-        repositories["self"], hidden["self"] = own[0], [own[1]]
+    if (own := self_repository(suite)) is not None:
+        repositories.setdefault("self", own[0])
+        # Under whatever name it is mapped, the suite's own repository never shows a head that holds the suite.
+        for name, path in repositories.items():
+            if Path(path).resolve() == own[0]:
+                hidden[name] = [own[1]]
     operator_state = state_dir().resolve()
     monthly = None
     if mode == "real" and monthly_budget.ENV in os.environ:
@@ -973,7 +977,9 @@ def run_suite(args):
                         "monthly_allowance": monthly, "cache": "reused" if args.cache_dir else "fresh",
                         "max_input_tokens": args.max_input_tokens,
                         # The settings a real review took from the operator, which change what it checks and sends.
-                        "settings": ({name: os.environ[name] for name in PROVIDER_SETTINGS
+                        # The withheld identifiers are said to be set, never written out.
+                        "settings": ({name: ("(set)" if name == "REVIEW_WITHHELD_IDENTIFIERS" else os.environ[name])
+                                      for name in PROVIDER_SETTINGS
                                       if name in os.environ and name not in ("REVIEW_LOGIN_DIR", "CURSOR_CONFIG_DIR")}
                                      if mode == "real" else {})},
             "estimated_input_tokens_sent": allowance.spent,
