@@ -697,8 +697,8 @@ change whose head does not contain it is skipped as not current with the target.
 base that lags the target is checked against the live tip the same way, and its files are then read
 from a comparison of that tip with the head. Forks and existing commit stacks are
 excluded. Each forge request is time-limited, and the sibling API check has a 15-second deadline after the
-existing reviewer credential is available. A run the deadline ends before its final read of the change and the
-target publishes no advisory. Its summary says the check did not finish, how many advisories it left out,
+existing reviewer credential is available. A run the deadline or a read error ends before its final read of the
+change and the target publishes no advisory. Its summary says the check did not finish, how many advisories it left out,
 and an upper bound of the sibling changes left unchecked. The JSON `sibling_contracts` field and the advisory give both head
 SHAs and exact JSON pointers. Diverged or moved snapshots, unavailable reads and reached limits
 are disclosed. This advisory uses no model tokens and does not affect the review verdict.

@@ -42,11 +42,15 @@ SUBSCHEMA_KEYWORDS = {
                       frozenset({"properties", "patternProperties", "dependencies", "definitions"})),
     Draft201909Validator: (APPLICATORS | {"items", "additionalItems", "unevaluatedItems", "unevaluatedProperties",
                                           "contentSchema"},
-                           frozenset({"properties", "patternProperties", "dependentSchemas", "$defs"})),
+                           frozenset({"properties", "patternProperties", "dependentSchemas", "$defs",
+                                      "definitions"})),
     Draft202012Validator: (APPLICATORS | {"prefixItems", "items", "unevaluatedItems", "unevaluatedProperties",
                                           "contentSchema"},
-                           frozenset({"properties", "patternProperties", "dependentSchemas", "$defs"})),
+                           frozenset({"properties", "patternProperties", "dependentSchemas", "$defs",
+                                      "definitions"})),
 }
+# The python-jsonschema resolver (referencing) still finds embedded resources under definitions in
+# 2019-09 and 2020-12, so those maps follow it.
 DEFINITIONS = frozenset({"$defs", "definitions"})
 MAX_SIBLINGS = 6
 MAX_FILES = 24
@@ -536,6 +540,7 @@ def behind(result):
 async def compare(forge, number, head, selected, result):
     label = "#" if forge.github else "!"
     result["change_prefix"] = label
+    result["siblings_unread"] = True  # Until the listing is read, every sibling is unchecked.
     await forge.identify()
     current = await forge.snapshot(number)
     if current is None:
@@ -571,6 +576,7 @@ async def compare(forge, number, head, selected, result):
             result["stale"] += 1
         return
     siblings, capped = await forge.siblings(current)
+    result.pop("siblings_unread", None)
     result["capped"] |= capped
     negatives = []
     kept = []
@@ -631,8 +637,10 @@ async def compare(forge, number, head, selected, result):
                     held += 1
                 else:
                     added.append(row)
-                    result["advisories"].append(row)
-                    result["target_head"] = tip
+            # Kept together with its record below, so a failure while rendering rows keeps none.
+            result["advisories"].extend(added)
+            if added:
+                result["target_head"] = tip
             if held:
                 result["withheld"] = result.get("withheld", 0) + held
             over = len(rows) + overlap > MAX_REFS
@@ -687,7 +695,7 @@ def withdraw(result, added, overlap, held, over, *, stale=True):
 def drop_results(result):
     result["stale"] += 1
     result["advisories"] = []
-    for name in ("overlap", "withheld", "target_head", "unchecked", "_over"):
+    for name in ("overlap", "withheld", "target_head", "unchecked", "_over", "siblings_unread"):
         result.pop(name, None)
 
 
@@ -699,20 +707,23 @@ def limit_rows(result):
 
 
 async def within_deadline(work, result, deadline=None):
+    finished = False
     try:
         async with asyncio.timeout(DEADLINE if deadline is None else deadline):
             await work
+        finished = True
+        result.pop("siblings_unread", None)
     except TimeoutError:
-        # The deadline ended the run before its final read of the change and the target, so no
-        # advisory is confirmed against the final target: report that the check did not finish.
         result["timed_out"] = True
-        if count := len(result["advisories"]):
-            result["unconfirmed"] = count
-        result["advisories"] = []
-        for name in ("target_head", "_over", "overlap", "withheld"):
-            result.pop(name, None)
     finally:
-        # Also when a read error ends the run: the rows already kept must still fit the limit.
+        if not finished:
+            # The deadline or a read error ended the run before its final read of the change and the
+            # target, so no advisory is confirmed against the final target.
+            if count := len(result["advisories"]):
+                result["unconfirmed"] = count
+            result["advisories"] = []
+            for name in ("target_head", "_over", "overlap", "withheld"):
+                result.pop(name, None)
         limit_rows(result)
 
 
@@ -765,6 +776,8 @@ def summary(result):
     if result.get("timed_out"):
         unchecked = result.get("unchecked")
         rest = f" with up to {unchecked} sibling change(s) unchecked" if unchecked else ""
+        if result.get("siblings_unread"):
+            rest = " before it read the sibling changes"
         lines.append(f"Sibling configuration comparison did not finish: it reached its time limit{rest}.")
         if count := result.get("unconfirmed"):
             lines.append(f"Sibling configuration comparison left out {count} advisory(ies) not confirmed against "

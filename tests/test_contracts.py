@@ -28,7 +28,7 @@ class TestSiblingContracts(unittest.TestCase):
                 inventory_count=None, consumer_path=USE, producer_paths=None, selected=(),
                 preimages=None, tip=BASE, listing_body="", bulky=False, environment=None,
                 recorded_base=BASE, hanging=False, deadline=None, lagging_inventory=None,
-                compare_timeout=False, rewound=None, third_use=None, hang_read=None):
+                compare_timeout=False, rewound=None, third_use=None, hang_read=None, fail_read=None):
         provider = "gitlab" if gitlab else "github"
         origin = "https://gitlab.example/prefix" if gitlab else "https://github.com"
         project = Project(provider, origin + "/org/repo", "org/repo", Path("."), frozenset({1}))
@@ -77,6 +77,8 @@ class TestSiblingContracts(unittest.TestCase):
                 reads[number] = reads.get(number, 0) + 1
                 if (number, reads[number]) == hang_read:
                     await asyncio.sleep(30)
+                if (number, reads[number]) == fail_read:
+                    return httpx.Response(502)
                 head = (head_reads or {}).get((number, reads[number]), changes[number])
                 branch = (sibling_branches or {}).get(number, TARGET)
                 if gitlab:
@@ -151,16 +153,13 @@ class TestSiblingContracts(unittest.TestCase):
         async def run():
             async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
                 work = contracts.compare(contracts.Forge(project, client), producer, changes[producer], selected, report)
-                if deadline is None:
-                    await work
-                else:
-                    await contracts.within_deadline(work, report, deadline)
+                await contracts.within_deadline(work, report, 30 if deadline is None else deadline)
         with patch.dict(os.environ, env, clear=True):
             try:
                 asyncio.run(run())
             except contracts.Capped:
                 report["capped"] = True
-            except contracts.Unavailable:
+            except (contracts.Unavailable, httpx.HTTPError):
                 report["unavailable"] += 1
         self.pages = pages
         return report, calls
@@ -316,6 +315,13 @@ class TestSiblingContracts(unittest.TestCase):
         self.assertEqual(report["advisories"], [])
         self.assertTrue(report["indirection"])
 
+    def test_definitions_hold_embedded_resources_in_newer_dialects_too(self):
+        use = schema(definitions={"cfg": {"$id": "config.schema.json"}},
+                     properties={"select": {"$ref": "config.schema.json#/properties/region"}})
+        report, _ = self.compare(use=use)
+        self.assertEqual(report["advisories"], [])
+        self.assertTrue(report["unsupported_reference_scope"])
+
     def test_nested_schema_with_its_own_dialect_fails_closed(self):
         use = schema(allOf=[{"$schema": contracts.DRAFT7, "type": "object"}],
                      properties={"select": {"$ref": "config.schema.json#/properties/region"}})
@@ -357,6 +363,27 @@ class TestSiblingContracts(unittest.TestCase):
         self.assertNotIn("Change #2", text)
         self.assertIn("did not finish: it reached its time limit with up to 1 sibling change(s) unchecked", text)
         self.assertIn("left out 1 advisory(ies) not confirmed against the final target", text)
+
+    def test_read_error_on_the_final_check_publishes_nothing(self):
+        report, _ = self.compare(fail_read=(1, 4))
+        self.assertEqual(report["advisories"], [])
+        self.assertNotIn("target_head", report)
+        self.assertEqual(report["unconfirmed"], 1)
+
+    def test_failure_while_rendering_a_siblings_rows_keeps_none_of_them(self):
+        two = schema(properties={"one": {"$ref": "config.schema.json#/properties/region"},
+                                 "two": {"$ref": "config.schema.json#/properties/region"}})
+        with patch.object(contracts, "withheld", side_effect=[False, ValueError("render")]):
+            report, _ = self.compare(use=two)
+        self.assertEqual(report["advisories"], [])
+        self.assertEqual(report["unavailable"], 1)
+
+    def test_timeout_before_the_sibling_listing_says_so(self):
+        report, _ = self.compare(hang_read=(1, 1), deadline=0.5)
+        self.assertTrue(report["timed_out"])
+        self.assertIn("time limit before it read the sibling changes", "\n".join(contracts.summary(report)))
+        report, _ = self.compare()
+        self.assertNotIn("siblings_unread", report)
 
     def test_deadline_on_the_final_target_read_publishes_nothing(self):
         # Reads of change 1: start, after its inventory, at sibling 2's confirmation, and the final check.
