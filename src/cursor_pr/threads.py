@@ -563,7 +563,10 @@ def reconcile(address, report, project, plan, evidence_args, state, totals, *, b
                     except Exception as error:
                         # The forge cannot even be read: every later write would fail the same way.
                         raise ReviewError("the forge could not confirm the head") from error
-                    if valid_sha(current) and current != head:
+                    if not valid_sha(current):
+                        # Without the head, a refusal cannot be told from a moved change.
+                        raise ReviewError("the forge could not confirm the head")
+                    if current != head:
                         raise Stale("the change moved on since the review") from None
                     raise Refused("the publication policy refused it") from None
 
@@ -603,7 +606,8 @@ def reconcile(address, report, project, plan, evidence_args, state, totals, *, b
                 state_now = classify(thread, derived, citations, verdict)
                 totals[state_now] = totals.get(state_now, 0) + 1
                 followup, resolve = plan_action(thread, state_now, head)
-                receipt = f"{hashlib.sha256(thread['id'].encode()).hexdigest()[:24]}:{state_now}"
+                # One follow-up per thread and head, whatever this run's verdict.
+                receipt = hashlib.sha256(thread["id"].encode()).hexdigest()[:24]
 
                 name = hashlib.sha256(thread["id"].encode()).hexdigest()[:24]
                 if resolve and name in resolved:
@@ -626,6 +630,10 @@ def reconcile(address, report, project, plan, evidence_args, state, totals, *, b
                         # Read again just before: a reply or a resolution since the list was read wins,
                         # and the reviewer's last word on the thread must be the fixed follow-up.
                         now = forge.current(thread)
+                        if now is not None and now["resolved"] and name not in resolved:
+                            # Resolved since the list was read: remembered, so a reopen stays theirs.
+                            resolved.add(name)
+                            private_file(resolutions, "\n".join(sorted(resolved)))
                         if (now is None or now["resolved"] or now["replied"] or not now["complete"]
                                 or not now["followups"] or now["followups"][-1][1] != "fixed" or now["hidden_word"]):
                             return False

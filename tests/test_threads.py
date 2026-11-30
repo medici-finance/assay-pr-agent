@@ -758,6 +758,42 @@ class RefusalTests(Harness):
         [(kind, _, body)] = forge.writes
         self.assertIn("left open for its participants", body)
 
+    def test_a_resolution_seen_on_the_re_read_is_remembered(self):
+        forge = self.setup_forge("github")
+        thread = forge.thread()
+
+        def resolved_meanwhile(t):
+            t["resolved"] = True  # A maintainer resolves it between the list and the re-read.
+        forge.before_resolve = resolved_meanwhile
+        report = self.run_twice("github")
+        self.assertEqual((report["threads_resolved"], [w[0] for w in forge.writes]), (0, ["reply"]))
+        thread["resolved"] = False  # Then reopens it.
+        forge.before_resolve = lambda t: None
+        forge.head = NEWER
+        plan, evidence = self.record("github", NEWER, [], NEW_PATCH, seen=3.0)
+        self.assertEqual(self.reconcile("github", plan, evidence)["threads_resolved"], 0)
+        self.assertFalse(thread["resolved"])
+
+    def test_a_head_that_cannot_be_confirmed_after_a_refused_check_stops_the_run(self):
+        forge = self.setup_forge("github")
+        forge.thread(), forge.thread()
+        with patch.object(threads, "check_publication", side_effect=source.ReviewError("refused")), \
+             patch.object(threads, "run_forge", return_value={}) as head, \
+             self.assertLogs("cursor_pr.threads", level="WARNING"):
+            report = self.run_twice("github")
+        self.assertEqual((report["thread_reconciliation"], head.call_count, forge.writes), ("failed", 1, []))
+
+    def test_one_follow_up_per_thread_and_head_whatever_the_verdict(self):
+        forge = self.setup_forge("github")
+        thread = forge.thread(replies=[(HUMAN, "Are you sure?")])
+        self.run_twice("github")
+        self.assertEqual([w[0] for w in forge.writes], ["reply"])
+        thread["notes"].pop()  # Someone deletes the follow-up.
+        # A fresh review of the same commit now raises the finding again.
+        plan, evidence = self.record("github", NEW, [FINDING], OLD_PATCH, seen=2.0)
+        self.assertEqual(self.reconcile("github", plan, evidence)["thread_states"], {"raised-again": 1})
+        self.assertEqual([w[0] for w in forge.writes], ["reply"])
+
     def test_the_shown_files_are_prepared_once_per_run(self):
         forge = self.setup_forge("github")
         for _ in range(3):
