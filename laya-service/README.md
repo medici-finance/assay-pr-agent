@@ -345,27 +345,28 @@ A calibration fitted on one checkpoint would make another's numbers worse, not b
 takes effect on the next restart.
 
 In Kubernetes, `k8s/laya/calibration-job.yaml` is the job, suspended until there are examples.
-[`k8s/laya/calibrate.sh`](../k8s/laya/calibrate.sh) does each step; run it from a directory of
-your own (it reads and writes `examples.jsonl` and `calibration.json` there, mode 0600), with the
-CronJob suspended:
+[`k8s/laya/calibrate.sh`](../k8s/laya/calibrate.sh) does each step. Run it from a directory of
+your own, outside the working tree (it reads and writes `examples.jsonl`, the exported findings,
+and `calibration.json` there, mode 0600), with the CronJob suspended:
 
 ```sh
-k8s/laya/calibrate.sh start                                              # export, copy, start the fit
-kubectl -n pr-agent logs -f --pod-running-timeout=5m job/laya-calibrate-now  # read the report
-k8s/laya/calibrate.sh fetch                                              # once the job completed
-k8s/laya/calibrate.sh install                                            # into the ConfigMap; restarts laya
+REPO=/path/to/assay-pr-agent; mkdir -p ~/laya-calibration && cd ~/laya-calibration
+"$REPO"/k8s/laya/calibrate.sh start      # export, copy, start the fit
+kubectl -n pr-agent logs -f --pod-running-timeout=5m job/laya-calibrate-now   # read the report
+"$REPO"/k8s/laya/calibrate.sh fetch      # once the job completed
+"$REPO"/k8s/laya/calibrate.sh install    # into the ConfigMap; restarts laya
 ```
 
 Each action stops at its first failed step and changes nothing after it:
 
-- `start` applies the manifest. It removes an earlier `laya-calibrate-now` that has finished, and
-  stops, cancelling nothing, while one runs or while the CronJob has an active run. It refuses an
-  empty export, copies the examples to the job's volume through a helper pod of its own (a name
+- `start` applies the manifest. It stops, cancelling nothing, while the CronJob has an active run
+  or an earlier `laya-calibrate-now` runs. It refuses an empty export; only then does it remove a
+  finished earlier `laya-calibrate-now`, whose report would read as this run's. It copies the examples to the job's volume through a helper pod of its own (a name
   unique to the invocation, which is the only pod its cleanup deletes), checks the copied byte
   count before it replaces the file there, deletes the helper so the job can mount the
   ReadWriteOnce claim, and creates the job.
 - `fetch` copies `/data/calibration.json` through such a helper, only when the job's `Complete`
-  condition is true.
+  condition is true, and keeps it only when its byte count matches the file on the volume.
 - `install` patches the `calibration.json` key of the `laya-calibration` ConfigMap in place
   (creating the ConfigMap on a first install), so its labels and annotations stay and no
   last-applied copy of the file is stored, then restarts laya, which reads the file only at start.

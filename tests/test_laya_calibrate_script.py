@@ -20,7 +20,8 @@ echo "$*" >> "$CALLS"
 case "$*" in *"$STUB_FAIL"*) exit 1;; esac
 case "$*" in
   *"cursor-review-laya-examples"*) printf '%s' "$STUB_EXPORT";;
-  *"cat /data/calibration.json"*) printf '%s' "$STUB_FILE";;
+  *"cat /data/calibration.json"*) printf '%s' "${STUB_FILE%"$STUB_CUT"}";;
+  *"wc -c < /data/calibration.json"*) printf '%s' "$STUB_FILE" | wc -c;;
   *"get cronjob laya-calibrate"*) echo "$STUB_ACTIVE";;
   *"get job laya-calibrate-now --ignore-not-found -o name"*) [ "$STUB_JOB" = absent ] || echo job.batch/laya-calibrate-now;;
   *"get job laya-calibrate-now"*)
@@ -34,7 +35,7 @@ exit 0
 
 class CalibrateScriptTests(unittest.TestCase):
     def run_script(self, *args, code=0, fail="no-such-call", job="absent", active="", export='{"text": "t"}\n',
-                   cm="present", file='{"format": "laya-service-calibration/v1"}', files=()):
+                   cm="present", file='{"format": "laya-service-calibration/v1"}', files=(), cut="", env=None):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             stub = tmp / "bin" / "kubectl"
@@ -46,7 +47,8 @@ class CalibrateScriptTests(unittest.TestCase):
             done = subprocess.run(
                 ["sh", str(SCRIPT), *args], cwd=tmp, capture_output=True, text=True, timeout=30,
                 env={**os.environ, "PATH": f"{stub.parent}:{os.environ['PATH']}", "CALLS": str(tmp / "calls"),
-                     "STUB_FAIL": fail, "STUB_JOB": job, "STUB_ACTIVE": active, "STUB_EXPORT": export, "STUB_CM": cm, "STUB_FILE": file})
+                     "STUB_FAIL": fail, "STUB_JOB": job, "STUB_ACTIVE": active, "STUB_EXPORT": export, "STUB_CM": cm, "STUB_FILE": file,
+                     "STUB_CUT": cut, **(env or {})})
             self.assertEqual(done.returncode, code, done.stderr)
             calls = (tmp / "calls").read_text().splitlines() if (tmp / "calls").exists() else []
             left = {p.name: (p.read_text(), stat.S_IMODE(p.stat().st_mode)) for p in tmp.iterdir() if p.is_file()
@@ -142,6 +144,37 @@ class CalibrateScriptTests(unittest.TestCase):
             calls, _, _ = self.run_script("install", code=1, fail=step, files=[("calibration.json", "{}")])
             self.assertFalse([c for c in calls if "rollout restart" in c], step)
 
+    def test_a_scheduled_run_is_checked_before_an_earlier_job_is_deleted(self):
+        # An unread earlier report is not lost to a start that then refuses.
+        calls, _, _ = self.run_script("start", code=1, job="complete", active="laya-calibrate-29012345")
+        self.assertFalse([c for c in calls if "delete job" in c])
+
+    def test_a_cut_fetch_is_not_saved(self):
+        _, done, left = self.run_script("fetch", code=1, job="complete", cut="}")
+        self.assertNotIn("calibration.json", left)
+
+    def test_a_hangup_also_removes_the_helper(self):
+        self.assertRegex(SCRIPT.read_text(), r"trap 'exit 1[0-9]{2}' (HUP INT TERM|INT TERM HUP)")
+
+    def test_cdpath_does_not_break_finding_the_manifest(self):
+        # Called by a relative path while CDPATH names another directory holding k8s/laya, cd
+        # would go there, and print it into the captured path.
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as elsewhere:
+            tmp, elsewhere = Path(tmp), Path(elsewhere)
+            (tmp / "k8s" / "laya").mkdir(parents=True)
+            (elsewhere / "k8s" / "laya").mkdir(parents=True)
+            (tmp / "k8s" / "laya" / "calibrate.sh").write_text(SCRIPT.read_text())
+            (tmp / "bin").mkdir()
+            (tmp / "bin" / "kubectl").write_text(STUB)
+            (tmp / "bin" / "kubectl").chmod(0o755)
+            subprocess.run(["sh", "k8s/laya/calibrate.sh", "start"], cwd=tmp, capture_output=True, timeout=30,
+                           env={**os.environ, "PATH": f"{tmp / 'bin'}:{os.environ['PATH']}", "CALLS": str(tmp / "calls"),
+                                "CDPATH": str(elsewhere), "STUB_FAIL": "no-such-call", "STUB_JOB": "absent",
+                                "STUB_ACTIVE": "", "STUB_EXPORT": "x", "STUB_CM": "present", "STUB_FILE": "x",
+                                "STUB_CUT": ""})
+            (apply,) = [c for c in (tmp / "calls").read_text().splitlines() if " apply -f " in c]
+        self.assertEqual(apply, f"-n pr-agent apply -f {tmp.resolve()}/k8s/laya/calibration-job.yaml")
+
     def test_unknown_or_missing_action_is_refused(self):
         for args in ((), ("explode",)):
             calls, done, _ = self.run_script(*args, code=2)
@@ -154,7 +187,8 @@ class CalibrateScriptTests(unittest.TestCase):
             self.skipTest("laya-service/ is not next to the tests")
         text = readme.read_text()
         for action in ("start", "fetch", "install"):
-            self.assertIn(f"k8s/laya/calibrate.sh {action}", text)
+            # Run from a directory of the operator's own, not the working tree it would write into.
+            self.assertIn(f'"$REPO"/k8s/laya/calibrate.sh {action}', text)
         self.assertNotIn("laya-calibration-files --restart", text)
 
 

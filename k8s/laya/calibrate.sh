@@ -11,7 +11,8 @@ set -eu
 
 NS=${LAYA_NAMESPACE:-pr-agent}
 JOB=laya-calibrate-now
-HERE=$(cd "$(dirname "$0")" && pwd)
+# CDPATH off, so a relative path cannot resolve elsewhere or print the directory into HERE.
+HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
 # The helper pod that mounts the job's volume is this invocation's own: another operator's run
 # has another name, and the cleanup deletes only this one.
 HELPER="laya-calibration-files-$(date +%s)-$$"
@@ -46,26 +47,29 @@ helper_up() {
 
 start() {
 	k apply -f "$HERE/calibration-job.yaml"
+	# A scheduled run uses the same volume and files. Keep the CronJob suspended while running by
+	# hand. Checked first, so a refusal here deletes nothing.
+	active=$(k get cronjob laya-calibrate -o jsonpath='{.status.active[*].name}')
+	if [ -n "$active" ]; then
+		echo "a laya-calibrate run is active ($active): wait for it" >&2
+		exit 1
+	fi
 	# An earlier job's report would read as this run's, and its pod may still hold the volume:
 	# remove a finished one; stop, cancelling nothing, while one runs.
 	earlier=$(k get job "$JOB" --ignore-not-found -o name)
 	if [ -n "$earlier" ]; then
 		state=$(job_state)
 		case "$state" in
-		*Complete* | *Failed*) k delete job "$JOB" --cascade=foreground --wait ;;
+		*Complete* | *Failed*) ;;
 		*) echo "$JOB is still running: wait for it, or delete it yourself" >&2; exit 1 ;;
 		esac
-	fi
-	# A scheduled run uses the same volume and files. Keep the CronJob suspended while running by hand.
-	active=$(k get cronjob laya-calibrate -o jsonpath='{.status.active[*].name}')
-	if [ -n "$active" ]; then
-		echo "a laya-calibrate run is active ($active): wait for it" >&2
-		exit 1
 	fi
 	TMP=$(mktemp ./examples.jsonl.XXXXXX)
 	k exec deploy/pr-agent -c reviewer -- cursor-review-laya-examples >"$TMP"
 	# An empty export would replace the examples on the volume with none.
 	test -s "$TMP"
+	# Only now, with new examples in hand, does the earlier finished job (and its report) go.
+	[ -z "$earlier" ] || k delete job "$JOB" --cascade=foreground --wait
 	helper_up
 	n=$(wc -c <"$TMP" | tr -d ' ')
 	k exec -i "$HELPER" -- sh -c "umask 077 && cat > /data/examples.jsonl.tmp && test \$(wc -c < /data/examples.jsonl.tmp) -eq $n && mv -f /data/examples.jsonl.tmp /data/examples.jsonl" <"$TMP"
@@ -87,8 +91,11 @@ fetch() {
 	esac
 	helper_up
 	TMP=$(mktemp ./calibration.json.XXXXXX)
+	n=$(k exec "$HELPER" -- sh -c 'wc -c < /data/calibration.json' | tr -d ' ')
 	k exec "$HELPER" -- cat /data/calibration.json >"$TMP"
+	# A cut stream would save half a file as the result.
 	test -s "$TMP"
+	test "$(wc -c <"$TMP" | tr -d ' ')" -eq "$n"
 	mv -f "$TMP" calibration.json
 	TMP=""
 	k delete pod "$HELPER" --wait
@@ -113,7 +120,7 @@ install() {
 [ $# -eq 1 ] || usage
 umask 077
 trap cleanup EXIT
-trap 'exit 130' INT TERM
+trap 'exit 130' HUP INT TERM
 case "$1" in
 start) start ;;
 fetch) fetch ;;
