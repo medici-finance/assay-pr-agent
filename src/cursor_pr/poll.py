@@ -745,6 +745,8 @@ def review_options(project, state, tier, private_budget=None):
         argv.append("--pre-existing-advisories")
     if not visual and os.getenv("REVIEW_PROPOSED_GUIDANCE_PASS") == "1":
         argv.append("--proposed-guidance-pass")
+    if not visual and os.getenv("REVIEW_HISTORY_SIGNALS") == "1":
+        argv.append("--history-signals")
     if visual:
         argv.append("--visual")
     else:
