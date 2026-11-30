@@ -414,6 +414,30 @@ class BrokeBeforeTests(unittest.TestCase):
         self.assertTrue(detail.endswith(" and 1197 more."))
         self.assertLessEqual(len(detail), 300)
 
+    def test_a_cut_read_pairs_only_commits_no_unread_commit_can_sit_between(self):
+        fix, edit, unread = "1" * 40, "2" * 40, "3" * 40
+        # git lists the fix, then the edit, then a commit the limit leaves unread, whose skewed time puts it
+        # between the two: they are not known to be adjacent, so they are not paired.
+        rows = [(fix, BASE_TIME - 5 * DAY, "a@example.org", "fix: it", ["a.py"]),
+                (edit, BASE_TIME - 7 * DAY, "a@example.org", "edit", ["a.py"]),
+                (unread, BASE_TIME - 6 * DAY, "a@example.org", "edit", ["a.py"])]
+        with patch.object(history_signals, "MAX_COMMITS", 2):
+            advise = history_signals.advise({}, self.BASE, ["a.py"], ["a.py"], rows, BASE_TIME - 90 * DAY,
+                                            BASE_TIME, "2025-03-17")
+            self.assertTrue(advise["truncated"])
+            self.assertEqual(advise["advisories"], [])
+            # A pair newer than every unread commit and than the oldest one read is still named.
+            newer = [(fix, BASE_TIME - 2 * DAY, "a@example.org", "fix: it", ["a.py"]),
+                     (edit, BASE_TIME - 3 * DAY, "a@example.org", "edit", ["a.py"]),
+                     ("4" * 40, BASE_TIME - 4 * DAY, "a@example.org", "edit", ["a.py"]),
+                     (unread, BASE_TIME - 6 * DAY, "a@example.org", "edit", ["a.py"])]
+            with patch.object(history_signals, "MAX_COMMITS", 3):
+                kept = history_signals.advise({}, self.BASE, ["a.py"], ["a.py"], newer, BASE_TIME - 90 * DAY,
+                                              BASE_TIME, "2025-03-17")
+            detail = next(a["detail"] for a in kept["advisories"] if a["kind"] == "broke-before")
+            self.assertTrue(detail.startswith("at least 1 commit(s)"))
+            self.assertIn(f"{edit[:12]} (", detail)
+
     def test_fix_subjects(self):
         for subject in ("Fix the parser", "fix: x", "fix(api): y", "Fixes #12", "Fixed.", "fixing; later", "bugfix: z",
                         "Bug-fix the login", "BUGFIXES"):

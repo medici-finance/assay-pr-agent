@@ -147,6 +147,9 @@ def screen(repo, base, paths):
 
 def advise(result, base, paths, screened, rows, since, until, start):
     truncated = len(rows) > MAX_COMMITS
+    # A cut read leaves commits unread, and a skewed clock can date one between two commits that were read.
+    # Only a commit no older than every commit read, and than the first one left unread, is paired then.
+    floor = max(min(row[1] for row in rows[:MAX_COMMITS]), rows[MAX_COMMITS][1]) if truncated else None
     rows = rows[:MAX_COMMITS]
     churn = {path: [0, set()] for path in screened}
     reverts = {path: [] for path in screened}
@@ -178,7 +181,7 @@ def advise(result, base, paths, screened, rows, since, until, start):
             more = f" and {len(found) - MAX_NAMED} more" if len(found) > MAX_NAMED else ""
             revert_rows.append({"path": path, "kind": REVERT, "detail":
                                 f"{least}{len(found)} revert or hot-fix commit(s) touched this file {span}: {named}{more}."})
-        if broke := followed(touches[path]):
+        if broke := [pair for pair in followed(touches[path]) if floor is None or pair[0][0] >= floor]:
             named = ", ".join(f"{sha[:12]} ({day(stamp)}) then {fix[:12]} ({day(fixed)})"
                               for (stamp, _, sha, _), (fixed, _, fix, _) in broke[:MAX_PAIRS])
             more = f" and {len(broke) - MAX_PAIRS} more" if len(broke) > MAX_PAIRS else ""
