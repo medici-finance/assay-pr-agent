@@ -695,18 +695,20 @@ def read_all(descriptor, seconds):
 
 def run_automatic(projects, automatic_numbers, state, jobs, setup_changed):
     # The scan has one time budget across projects, then the next cycle starts after the last
-    # visited project. A large roster cannot delay queued manual reviews or shepherd commands.
+    # project that got a read. A project left without time starts the next scan. A large roster
+    # cannot delay queued manual reviews or shepherd commands.
     keys = sorted(automatic_numbers)
     offset = bisect_right(keys, jobs.automatic_project_cursor)
     deadline = time.monotonic() + 10
     for key in keys[offset:] + keys[:offset]:
-        if setup_changed() or time.monotonic() >= deadline:
+        if setup_changed():
             break
-        jobs.automatic_project_cursor = key
         try:
-            discover_automatic(projects[key], automatic_numbers[key], jobs, deadline=deadline)
+            if not discover_automatic(projects[key], automatic_numbers[key], jobs, deadline=deadline):
+                break
         except (OSError, sqlite3.Error):
             log.exception("Automatic review discovery failed for %s", key)
+        jobs.automatic_project_cursor = key
     if setup_changed() or not (job := jobs.next(automatic=True)):
         return
     key, number, comment = job

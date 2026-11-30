@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 from cursor_pr import cli, engine, source
 from cursor_pr.config import AutoReview, load_config, project_from
 from cursor_pr.discovery import automatic_head, discover_automatic, poll_project
-from cursor_pr.poll import Jobs, cycle, run_review
+from cursor_pr.poll import Jobs, cycle, run_automatic, run_review
 from cursor_pr.source import ReviewError, automatic_git_change, automatic_snapshot
 from cursor_pr.sync import scan_checkout, target_checkout
 
@@ -301,6 +301,23 @@ class AutomaticReviewTests(unittest.TestCase):
         self.assertTrue(files[binary.name].patch_unavailable)
         self.assertFalse(files[binary.name].known_no_text)
 
+    def test_a_binary_blob_is_binary_even_where_its_changed_hunk_has_no_nul(self):
+        # Git calls a file binary for a NUL anywhere in its first 8000 bytes, not only in the changed lines.
+        self.history()
+        blob = self.state / "data.bin"
+        blob.write_bytes(b"\0header\n" + b"line\n" * 200 + b"old\n")
+        self.git("add", blob.name)
+        self.git("commit", "-qm", "before")
+        base = self.git("rev-parse", "HEAD")
+        blob.write_bytes(b"\0header\n" + b"line\n" * 200 + b"new\n")
+        self.git("add", blob.name)
+        self.git("commit", "-qm", "after")
+        head = self.git("rev-parse", "HEAD")
+        self.assertNotIn("\0", self.git("diff", "--text", base, head, "--", blob.name))
+        change = automatic_git_change(self.state, self.state, self.detail(headSha=head), base)
+        [changed] = change.files
+        self.assertEqual((changed.patch, changed.patch_unavailable, changed.known_no_text), ("", True, False))
+
     def test_gitlab_resolves_the_allowed_target_by_exact_branch_api(self):
         row = self.row | dict(provider="gitlab", url="https://gitlab.com/acme/api")
         row["auto_review"] = row["auto_review"] | {"target_branches": ["release/stable"]}
@@ -400,6 +417,26 @@ class AutomaticReviewTests(unittest.TestCase):
         job = self.jobs.next(automatic=True)
         self.assertEqual(job, (self.project.key, 3, 0))
         self.assertEqual(self.jobs.automatic_pin(job), NEXT)
+
+    def test_a_project_left_without_read_time_starts_the_next_scan(self):
+        # The first project uses all but half a second of the scan, so the second gets no read. The second
+        # must start the next cycle's scan, or it would never be read.
+        other = project_from(self.row | dict(url="https://github.com/acme/web"))
+        projects = {self.project.key: self.project, other.key: other}
+        clock, read = [1000.0], []
+
+        def eligible(project, number, *, timeout):
+            read.append(project.key)
+            if project.key == self.project.key:
+                clock[0] += 9.5
+            return None
+
+        with patch("time.monotonic", side_effect=lambda: clock[0]), \
+             patch("cursor_pr.discovery.automatic_head", side_effect=eligible):
+            for _ in range(2):
+                run_automatic(projects, {key: [3] for key in projects}, self.state, self.jobs, lambda: False)
+        # The first scan reads only the first project; the second scan starts at the other one.
+        self.assertEqual(read[:2], [self.project.key, other.key])
 
     def test_discovery_rotates_and_manual_jobs_have_priority(self):
         with patch("cursor_pr.discovery.automatic_head", return_value=HEAD) as eligible:
