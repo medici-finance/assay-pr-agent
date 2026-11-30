@@ -316,7 +316,13 @@ def parse_python(content, path):
     # validity either: under -W error a SyntaxWarning would read as a parse error.
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        compile(content, path, "exec", dont_inherit=True)
+        try:
+            compile(content, path, "exec", dont_inherit=True)
+        except SyntaxError as error:
+            # The integer digit limit is process state (PYTHONINTMAXSTRDIGITS), not grammar.
+            if "integer string conversion" in str(error.msg):
+                raise ValueError("decimal literal over this process's digit limit") from error
+            raise
 
 
 def has_shebang(content):

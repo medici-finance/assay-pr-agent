@@ -176,3 +176,8 @@ class PythonSyntaxEvidenceTests(unittest.TestCase):
         finding = self.finding(valid, broken)
         self.assertEqual((finding["path"], finding["line"]), ("service.py", 2))
         self.assertTrue(corroborated(finding, broken, valid))
+
+    def test_integer_digit_limit_of_the_reviewer_process_gives_no_evidence(self):
+        valid = self.commit("value = 1\n")
+        huge = self.commit("value = " + "9" * 5000 + "\n")
+        self.assertEqual(self.checks(valid, huge), [])
