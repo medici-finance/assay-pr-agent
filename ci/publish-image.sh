@@ -41,19 +41,34 @@ if [ "$mode" = promote ]; then
     # checkout (actions/checkout's default) cannot show that an older commit is on main.
     unshallow=
     [ "$(git rev-parse --is-shallow-repository)" = true ] && unshallow=--unshallow
-    # Checked now and again just before the alias is written: the tag may move during the wait.
+    deadline=$(( $(date +%s) + ${PROMOTE_WAIT_SECONDS:-7200} ))
+    # Fetch main and the one tag (three tries: a passing network error is not a verdict).
+    fetch_refs() {
+        for attempt in 1 2 3; do
+            git fetch --quiet --no-tags $unshallow origin "+refs/heads/main:refs/remotes/origin/main" \
+                "+refs/tags/$REF_NAME:refs/promote/tag" && { unshallow=; return 0; }
+            [ "$attempt" = 3 ] || sleep "${PROMOTE_POLL_SECONDS:-30}"
+        done
+        echo "cannot fetch main and tag $REF_NAME; nothing promoted" >&2
+        exit 1
+    }
+    # Checked before the wait and again just before the alias is written: the tag may move.
+    # The tag must name COMMIT_SHA, and COMMIT_SHA must be on main; a tag pushed just before
+    # main waits for main, up to the deadline.
     check_tag() {
-        git fetch --quiet --no-tags $unshallow origin "+refs/heads/main:refs/remotes/origin/main" \
-            "+refs/tags/$REF_NAME:refs/promote/tag"
-        unshallow=
-        if [ "$(git rev-parse --verify --quiet 'refs/promote/tag^{commit}')" != "$COMMIT_SHA" ]; then
-            echo "tag $REF_NAME does not name $COMMIT_SHA; nothing promoted" >&2
-            exit 1
-        fi
-        if ! git merge-base --is-ancestor "$COMMIT_SHA" refs/remotes/origin/main; then
-            echo "tag $REF_NAME ($COMMIT_SHA) is not on main; nothing promoted" >&2
-            exit 1
-        fi
+        while :; do
+            fetch_refs
+            if [ "$(git rev-parse --verify --quiet 'refs/promote/tag^{commit}')" != "$COMMIT_SHA" ]; then
+                echo "tag $REF_NAME does not name $COMMIT_SHA; nothing promoted" >&2
+                exit 1
+            fi
+            git merge-base --is-ancestor "$COMMIT_SHA" refs/remotes/origin/main && return 0
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+                echo "tag $REF_NAME ($COMMIT_SHA) is not on main; nothing promoted" >&2
+                exit 1
+            fi
+            sleep "${PROMOTE_POLL_SECONDS:-30}"
+        done
     }
     check_tag
 
@@ -73,9 +88,8 @@ if [ "$mode" = promote ]; then
     accept="$accept,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.docker.distribution.manifest.v2+json"
 
     # main's run may still be building the commit: wait while the registry says "not found".
-    # A refusal (4xx) ends the run at once; a passing error (5xx, no connection, no token) is
-    # retried up to five times in a row.
-    deadline=$(( $(date +%s) + ${PROMOTE_WAIT_SECONDS:-7200} ))
+    # A refusal (4xx) ends the run at once; a passing error (408, 429, 5xx, no connection,
+    # no token) is retried up to five times in a row.
     transient=0
     while :; do
         fresh_token
@@ -88,14 +102,15 @@ if [ "$mode" = promote ]; then
         [ "$status" = 200 ] && break
         case $status in
             404) transient=0 ;;
+            408|429) transient=$((transient + 1)) ;;
             4??) echo "registry answered $status for $IMAGE_REPOSITORY:sha-$COMMIT_SHA; nothing promoted" >&2
                  exit 1 ;;
-            *) transient=$((transient + 1))
-               if [ "$transient" -gt 5 ]; then
-                   echo "registry answered $status for $IMAGE_REPOSITORY:sha-$COMMIT_SHA six times in a row; nothing promoted" >&2
-                   exit 1
-               fi ;;
+            *) transient=$((transient + 1)) ;;
         esac
+        if [ "$transient" -gt 5 ]; then
+            echo "registry answered $status for $IMAGE_REPOSITORY:sha-$COMMIT_SHA six times in a row; nothing promoted" >&2
+            exit 1
+        fi
         if [ "$(date +%s)" -ge "$deadline" ]; then
             echo "$IMAGE_REPOSITORY:sha-$COMMIT_SHA was not published by main in time (main builds only" >&2
             echo "the newest of several quick pushes); nothing promoted" >&2

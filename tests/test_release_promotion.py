@@ -47,6 +47,7 @@ class FakeRegistry:
         self.deny_manifests = False
         self.drop_content_type = False
         self.transient_failures = 0
+        self.transient_status = 503
         self.on_missing = None
         registry = self
 
@@ -85,7 +86,7 @@ class FakeRegistry:
                     return self.reply(403)
                 if registry.transient_failures > 0:
                     registry.transient_failures -= 1
-                    return self.reply(503)
+                    return self.reply(registry.transient_status)
                 if ref.startswith("sha-") and registry.missing_polls > 0:
                     registry.missing_polls -= 1
                     if registry.on_missing:
@@ -183,7 +184,7 @@ class PromotionTests(unittest.TestCase):
         self.assertGreaterEqual(self.registry.token_requests, 3)
 
     def test_a_registry_refusal_fails_at_once(self):
-        # Only "not found" means main has not published yet; 401/403/5xx end the run.
+        # "Not found" means main has not published yet; a refusal such as 403 ends the run.
         self.publish_sha(self.on_main)
         self.registry.deny_manifests = True
         run = self.promote("v1.2.3", self.on_main, PROMOTE_WAIT_SECONDS="60")
@@ -198,6 +199,25 @@ class PromotionTests(unittest.TestCase):
         run = self.promote("v1.2.3", self.on_main, PROMOTE_WAIT_SECONDS="10")
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertIn("v1.2.3", self.registry.manifests)
+
+    def test_a_rate_limit_is_retried(self):
+        self.publish_sha(self.on_main)
+        self.registry.transient_failures = 2
+        self.registry.transient_status = 429
+        run = self.promote("v1.2.3", self.on_main, PROMOTE_WAIT_SECONDS="10")
+        self.assertEqual(run.returncode, 0, run.stderr)
+
+    def test_a_tag_pushed_before_main_waits_for_main(self):
+        # git push origin vX.Y.Z before main: the commit reaches main a moment later.
+        self.publish_sha(self.off_main)
+        land = threading.Timer(1.5, lambda: subprocess.run(
+            ["git", "--git-dir", self.origin, "update-ref", "refs/heads/main", self.off_main],
+            check=True, capture_output=True))
+        land.start()
+        self.addCleanup(land.cancel)
+        run = self.promote("v9.9.9", self.off_main, PROMOTE_WAIT_SECONDS="10")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("v9.9.9", self.registry.manifests)
 
     def test_a_tag_moved_during_the_wait_is_not_promoted(self):
         # The tag is checked again just before the alias is written.
