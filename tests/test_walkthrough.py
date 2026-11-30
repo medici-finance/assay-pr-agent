@@ -143,6 +143,17 @@ class PlanTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 10)
         self.assertEqual(len(plan["steps"]), 300)
 
+    def test_prose_in_a_changed_docstring_defines_nothing(self):
+        prose = File("src/doc.py", "@@ -0,0 +1,3 @@\n+    type annotations are read here\n+    let the caller decide\n"
+                                    "+    class names follow\n", "added")
+        user = File("src/use.py", "@@ -0,0 +1 @@\n+# annotations, caller and names\n", "added")
+        self.assertEqual([row["after"] for row in walkthrough.plan([prose, user], HEAD)["steps"]], [[], []])
+        for line, name in (("type Config struct {", "Config"), ("export interface Props extends Base {", "Props"),
+                           ("class Store(Base):", "Store"), ("const handler = () => 1", "handler"),
+                           ("func (s *Server) ServeAll(w http.ResponseWriter) {", "ServeAll"), ("type Alias = int", "Alias")):
+            with self.subTest(line=line):
+                self.assertEqual(walkthrough.symbols([line]), {name})
+
     def test_a_cycle_that_waits_on_another_cycle_is_broken_after_it(self):
         def logic(name, defines, uses):
             body = f"+def {defines}():\n" + "".join(f"+    {use}()\n" for use in uses)
@@ -175,10 +186,13 @@ class PlanTests(unittest.TestCase):
         # Without context the header names the line before; several removals keep one label.
         bare = File("src/b.py", "@@ -50,2 +49,0 @@\n-x\n-y\n@@ -80,1 +77,0 @@\n-z\n", "modified")
         text = walkthrough.section(walkthrough.plan([bare], HEAD), 10_000)
-        self.assertIn("` src/b.py ` (Logic) +0 −3 · removed after head line 49, removed after 77\n", text)
+        self.assertIn("` src/b.py ` (Logic) +0 −3 · removed after head line 49, removed after head line 77\n", text)
         mixed = File("src/m.py", "@@ -5,2 +5,1 @@\n a\n-b\n@@ -20,1 +19,2 @@\n c\n+d\n", "modified")
         text = walkthrough.section(walkthrough.plan([mixed], HEAD), 10_000)
-        self.assertIn("· head lines removed after 5, 20\n", text)
+        self.assertIn("` src/m.py ` (Logic) +1 −1 · removed after head line 5, head line 20\n", text)
+        added_first = File("src/n.py", "@@ -1,1 +1,3 @@\n a\n+b\n+c\n@@ -20,2 +22,1 @@\n d\n-e\n", "modified")
+        text = walkthrough.section(walkthrough.plan([added_first], HEAD), 10_000)
+        self.assertIn("· head lines 2–3, removed after head line 22\n", text)
 
     def test_a_logic_cycle_still_comes_before_docs_and_config(self):
         left = File("b.py", "@@ -0,0 +1,2 @@\n+def alpha_one():\n+    beta_two()\n", "added")
@@ -313,6 +327,13 @@ class SectionTests(unittest.TestCase):
             for index, line in enumerate(lines):
                 if line.startswith(("Folded", "No patch", "Each of", "1 more", "2 more", "3 more")):
                     self.assertEqual(lines[index - 1], "", line)
+
+    def test_the_accounting_line_counts_folded_lines_apart(self):
+        text = walkthrough.section(walkthrough.plan(CHANGE, HEAD), 10_000)
+        self.assertIn("Each of the 14 lines changed in the patches is in exactly one step or the folded line "
+                      "(12 lines in steps).", text)
+        alone = walkthrough.section(walkthrough.plan([STORE], HEAD), 10_000)
+        self.assertIn("Each of the 3 lines changed in the patches is in exactly one step. ", alone)
 
     def test_a_step_says_when_the_model_did_not_review_its_file(self):
         text = walkthrough.section(walkthrough.plan(CHANGE, HEAD), 10_000, {"src/app/api.py"})

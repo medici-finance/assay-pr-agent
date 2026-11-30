@@ -40,11 +40,14 @@ PATH = 160
 
 # A definition on a changed line, in the common languages: def, class, func (with a Go receiver), fn,
 # function, interface, struct, enum, trait, type, and a constant or variable at the start of a line.
+# What follows a defined name in code and not in prose ("type annotations are", "let the caller"), so a
+# changed docstring or comment line defines nothing.
+CODE = r"(?=\s*(?:[(:={<\[;,]|$|struct\b|interface\b|extends\b|implements\b|where\b))"
 DEFINITION = re.compile(
     r"^\s*(?:(?:export|public|private|protected|internal|static|pub(?:\([^)]*\))?|async|abstract|final|default)\s+)*"
-    r"(?:def|class|func|fn|function|interface|struct|enum|trait|type|module|object|record)\s+"
-    r"(?:\([^)]*\)\s*)?([A-Za-z_$][\w$]*)"
-    r"|^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)"
+    r"(?:def|class|func|fn|function|interface|struct|enum|trait|type)\s+"
+    r"(?:\([^)]*\)\s*)?([A-Za-z_$][\w$]*)" + CODE +
+    r"|^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)" + CODE +
     r"|^([A-Z][A-Z0-9_]{2,})\s*(?::[^=]*)?=")
 IDENTIFIER = re.compile(r"[A-Za-z_$][\w$]*")
 # Names too common to say that one file uses another.
@@ -323,17 +326,21 @@ def lines_of(count):
     return f"{count:,} line" + ("" if count == 1 else "s")
 
 
+def labelled(row):
+    return all(hunk["head"] is not None for hunk in row["hunks"])
+
+
 def ranges(row):
+    """The hunks' places. With a removal among them each span names its kind; otherwise the row's label does."""
+    plain = labelled(row)
     spans = []
     for hunk in row["hunks"]:
         if hunk["head"] is None:
-            # Only a row of removals alone has no "head lines" label, so its first span names the line.
-            lead = "head line " if not spans and all(other["head"] is None for other in row["hunks"]) else ""
-            spans.append(f"removed after {lead}{hunk['near']}"
-                         if hunk["near"] else "removed at the top")
+            spans.append(f"removed after head line {hunk['near']}" if hunk["near"] else "removed at the top")
         else:
             start, end = hunk["head"]
-            spans.append(str(start) if start == end else f"{start}–{end}")
+            where = str(start) if start == end else f"{start}–{end}"
+            spans.append(where if plain else f"head line{'' if start == end else 's'} {where}")
     text = ", ".join(spans[:RANGES])
     extra = len(spans) - RANGES
     return text + (f" +{extra} more hunk{'' if extra == 1 else 's'}" if extra > 0 else "")
@@ -342,8 +349,7 @@ def ranges(row):
 def step_row(position, row, unreviewed):
     text = f"{position}. {shown_path(row['path'])} ({row['kind']}) +{row['added']} −{row['removed']}"
     single = len(row["hunks"]) == 1 and row["hunks"][0]["head"] is not None and len(set(row["hunks"][0]["head"])) == 1
-    removal = all(hunk["head"] is None for hunk in row["hunks"])
-    label = "" if removal else f"head line{'' if single else 's'} "
+    label = f"head line{'' if single else 's'} " if labelled(row) else ""
     text += " · deleted" if row["deleted"] else f" · {label}{ranges(row)}"
     if row["after"]:
         verb = "exercises" if row["kind"] == "Tests" else "uses"
@@ -375,8 +381,11 @@ def rows(walkthrough, unreviewed=frozenset()):
                     + ", ".join(shown_path(row["path"]) for row in walkthrough["unchanged"][:5])
                     + (f" +{len(walkthrough['unchanged']) - 5} more" if len(walkthrough["unchanged"]) > 5 else "")
                     + ".")
-    tail.append(f"Each of the {lines_of(walkthrough['lines'])} changed in the patches is in exactly one step. "
-                "Ordered from the diff alone, without a model: by kind, and within a kind a file follows the "
+    placed = walkthrough["lines"] - sum(row["added"] + row["removed"] for row in walkthrough["folded"])
+    where = "in exactly one step" + (" or the folded line" if walkthrough["folded"] else "")
+    tail.append(f"Each of the {lines_of(walkthrough['lines'])} changed in the patches is {where}"
+                + (f" ({lines_of(placed)} in steps). " if walkthrough["folded"] else ". ")
+                + "Ordered from the diff alone, without a model: by kind, and within a kind a file follows the "
                 "changed files it uses unless they use each other.")
     return steps, ["", *"\n\n".join(tail).split("\n")]
 
