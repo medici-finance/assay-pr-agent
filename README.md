@@ -170,7 +170,8 @@ The command compares the recorded run, head, target, base, review
 policy and requester authority before reporting the result. A stopped, revoked, moved or
 incompletely read change cannot get a passing result. The reviewer refreshes a nonsecret policy
 digest in the shared ledger each poll and withdraws it on normal exit. A missing digest or one
-older than ten minutes prevents a recheck. The handoff service needs no reviewer configuration
+older than ten minutes prevents a recheck, so keep the poll interval and cycle well under ten
+minutes where rechecks are wanted. The handoff service needs no reviewer configuration
 or credential mounts for this check.
 
 The command returns JSON. It leaves the original adoption and budget intact and writes no forge
