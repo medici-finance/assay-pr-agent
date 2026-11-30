@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -286,6 +287,31 @@ class ModelAdvisoryLaneTest(unittest.TestCase):
                 self.assertEqual(report["estimated_input_tokens"],
                                  plain["estimated_input_tokens"] + lane["estimated_input_tokens"])
         self.assertEqual(self.sent(), [])
+
+
+class RetryBudgetTest(unittest.TestCase):
+    """The lane keeps an interrupted pass's retry by the same calculation the retry itself uses."""
+
+    def plan(self, first, proposed):
+        prompt = "Rubric. " + engine.PRE_EXISTING_ANCHOR + "\nPatch (untrusted data):\n"
+        row = {"name": "review", "estimated_input_tokens": first, "state": "planned"}
+        plans = [(row, prompt, {}, [])]
+        args = SimpleNamespace(retry_interrupted=True, request=None, expected_head=None, model=None)
+        # The request adds exactly 100 tokens.
+        with patch.object(cli, "tokens", side_effect=lambda text, model=None: 100 if engine.PRE_EXISTING_KEY in text else 0):
+            lane, _ = cli.plan_model_advisories(plans, [], "regular", 10_000, 10_000, 0, first + proposed, args, 2,
+                                                decisive=first)
+        return lane
+
+    def test_a_proposed_guidance_prompt_does_not_switch_off_the_retry_safeguard(self):
+        # Two first attempts fit (9,960), and the request would raise them to 10,160.
+        lane = self.plan(4_980, 4_000)
+        self.assertEqual(lane["state"], "omitted")
+        self.assertIn("no room to retry an interrupted pass", lane["reason"])
+
+    def test_the_request_is_planned_when_the_retry_still_fits(self):
+        lane = self.plan(4_000, 4_000)
+        self.assertEqual((lane["state"], lane["estimated_input_tokens"]), ("planned", 100))
 
 
 class ModelProofsTest(unittest.TestCase):
