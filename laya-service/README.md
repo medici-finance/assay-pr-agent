@@ -375,11 +375,14 @@ name while one exists, and that refusal is the lock between operators. Each Job 
 result under a directory named by its own UID (`/data/<uid>/calibration.json`, from the pod's
 `batch.kubernetes.io/controller-uid` label, so Kubernetes 1.27 or later), so `fetch` reads exactly
 the result of the Job it names, whatever ran since. A scheduled run's result stays under its own UID too; the script
-fetches only `laya-calibrate-now`'s. Each action stops at its first failed step
+fetches only `laya-calibrate-now`'s. Each run keeps its own and the two newest other result
+directories and removes older ones (`--keep-results=3`): the job cannot ask the API which Jobs
+still exist, so age stands in. Each action stops at its first failed step
 and changes nothing after it:
 
 - `start` applies the manifest and refuses while the CronJob is not suspended. It stops,
-  cancelling nothing, while a scheduled run or any calibration pod is in progress, or while `laya-calibrate-now` exists and is neither complete
+  cancelling nothing, while the CronJob lists an active run (one between retries included), a
+  scheduled run or any calibration pod is in progress, or while `laya-calibrate-now` exists and is neither complete
   nor failed (an older one, from before this procedure, is found by its name too). It refuses an
   empty export. Only then does it delete a finished `laya-calibrate-now`, with that object's UID
   as the delete's precondition, so a Job created meanwhile is never the one deleted. It creates the
@@ -387,7 +390,11 @@ and changes nothing after it:
   there. It copies the examples through a helper pod of its own (a name unique to the
   invocation, the only pod its cleanup deletes), checking the byte count before replacing the
   file on the volume, deletes the helper so the Job can mount the ReadWriteOnce claim, and lets
-  the Job run. If a step after taking the name fails, it deletes its suspended Job, again by UID. A
+  the Job run. It writes
+  `calibration-job` before it lets the Job run, and lets nothing run if it cannot. If a step after
+  taking the name fails, it deletes its suspended Job, again by UID; but if the request that lets
+  the Job run fails or times out, it deletes nothing (the Job may be running), and prints what the
+  Job looks like and the command to delete it if it is still suspended. A
   `laya-calibrate-now` left Suspended by a start that died (or that could not give it back) never
   runs on its own; `start` says so and prints the `kubectl delete job` to run once no start is
   in progress.

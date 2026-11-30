@@ -98,6 +98,15 @@ job_now() {
 # volume; keep the CronJob suspended while running by hand. A Job is unfinished until its
 # Complete or Failed condition is true, including between retries, when it has no pod.
 no_other_run() {
+	# A Job the CronJob still counts as active, even between retries with no pod and with no
+	# label (from before the manifest set one). laya-calibrate-now is judged by its own state.
+	active=$(k get cronjob laya-calibrate -o jsonpath='{.status.active[*].name}')
+	for name in $active; do
+		if [ "$name" != "$JOB" ]; then
+			echo "a scheduled calibration run is active ($name): wait for it" >&2
+			exit 1
+		fi
+	done
 	jobs=$(k get jobs -l app.kubernetes.io/name=laya-calibrate \
 		-o jsonpath='{range .items[*]}{.metadata.name}{" "}{range .status.conditions[?(@.status=="True")]}{.type}{","}{end}{"\n"}{end}')
 	running=$(printf '%s\n' "$jobs" | grep -v -e Complete -e Failed | grep -v -e '^ *$' -e "^$JOB " || true)
@@ -170,27 +179,27 @@ start() {
 	k delete pod "$HELPER" --wait
 	# Released before the patch, so a signal after it cannot have the cleanup delete a running
 	# fit; a patch that fails gives the name back here instead.
+	# The record first: a fit that runs must be fetchable. If it cannot be written, nothing is
+	# released, and the cleanup gives the name back.
+	if ! printf '%s %s\n' "$NS" "$uid" >calibration-job; then
+		echo "could not write ./calibration-job: $JOB ($uid) not started" >&2
+		exit 1
+	fi
 	HELD=""
 	RELEASING=$uid
 	# The UID in the patch is a precondition: it releases this start's Job and no other.
 	if ! k patch job "$JOB" --type merge -p "{\"metadata\":{\"uid\":\"$uid\"},\"spec\":{\"suspend\":false}}"; then
-		# A failed answer does not mean a failed patch: delete only a Job still suspended.
+		# A failed or timed-out answer does not say whether the patch was applied: delete
+		# nothing, show what the Job looks like now, and leave the decision to the operator.
 		state=$(k get job "$JOB" -o jsonpath='{.metadata.uid} {.spec.suspend}') || state=""
 		RELEASING=""
-		if [ "$state" = "$uid true" ]; then
-			delete_job "$uid" || echo "could not delete the suspended $JOB ($uid): $HINT" >&2
-		elif [ -z "$state" ]; then
-			echo "could not tell whether $JOB ($uid) was released: if it is still Suspended, $HINT" >&2
-		else
-			echo "$JOB ($uid) may be running ($state); see its log, and fetch when it completes" >&2
-			printf '%s %s\n' "$NS" "$uid" >calibration-job
-		fi
+		echo "could not confirm $JOB ($uid) was released; it now is: ${state:-unknown} (uid suspended)" >&2
+		echo "if it runs, follow its log and fetch when it completes; if it is still suspended, $HINT" >&2
 		exit 1
 	fi
 	RELEASING=""
 	mv -f "$TMP" examples.jsonl
 	TMP=""
-	printf '%s %s\n' "$NS" "$uid" >calibration-job
 	echo "started $JOB ($uid); follow it with: kubectl -n $NS logs -f --pod-running-timeout=5m job/$JOB" >&2
 }
 

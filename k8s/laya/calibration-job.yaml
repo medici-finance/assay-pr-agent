@@ -132,6 +132,8 @@ spec:
                 # the pod with it). A scheduled run's result stays at /data/<its UID>/;
                 # calibrate.sh fetches only laya-calibrate-now's.
                 - --out=/data/$(JOB_UID)/calibration.json
+                # This run's and the two newest other runs' result directories stay.
+                - --keep-results=3
                 # One request at a time: the service runs one forward pass at once
                 # (LAYA_MAX_CONCURRENT=1) and the reviewer may be using it too.
                 - --concurrency=1

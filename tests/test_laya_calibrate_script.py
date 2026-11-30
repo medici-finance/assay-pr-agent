@@ -31,6 +31,7 @@ case "$*" in
   *"get job laya-calibrate-now --ignore-not-found"*)
     # Gone once deleted; before that, STUB_OLD (or STUB_AFTER_CREATE once a create was tried).
     if [ -e "$CALLS.body" ]; then [ "$STUB_LOOKUP_FAILS_AFTER_DELETE" = 1 ] && exit 1; :; elif [ -e "$CALLS.created" ]; then printf '%s' "$STUB_AFTER_CREATE"; else printf '%s' "$STUB_OLD"; fi;;
+  *"get cronjob laya-calibrate -o jsonpath={.status.active[*].name}"*) printf '%s' "$STUB_CRON_ACTIVE";;
   *"get cronjob laya-calibrate -o jsonpath={.spec.suspend}"*) printf '%s' "${STUB_CRON_SUSPENDED-true}";;
   *"get jobs -l app.kubernetes.io/name=laya-calibrate"*) printf '%s' "$STUB_UNFINISHED";;
   *"get pods -l app.kubernetes.io/name=laya-calibrate"*) printf '%s' "$STUB_PODS";;
@@ -51,7 +52,7 @@ FETCHED = MINE + [("calibration.json", "{}"), ("calibration.json.job", "pr-agent
 class CalibrateScriptTests(unittest.TestCase):
     def run_script(self, *args, code=0, fail="no-such-call", old="", taken="", new="uid-new", unfinished="",
                    pods="", export='{"text": "t"}\n', cm="present", file='{"format": "laya-service-calibration/v1"}',
-                   cut="", files=(), env=None, after_create="", after_patch="uid-new true"):
+                   cut="", files=(), env=None, after_create="", after_patch="uid-new true", record_blocked=False):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             stub = tmp / "bin" / "kubectl"
@@ -60,6 +61,8 @@ class CalibrateScriptTests(unittest.TestCase):
             stub.chmod(0o755)
             for name, text in files:
                 (tmp / name).write_text(text)
+            if record_blocked:
+                (tmp / "calibration-job").mkdir()  # a directory where the record would go
             base = {k: v for k, v in os.environ.items() if k != "LAYA_NAMESPACE"}
             done = subprocess.run(
                 ["sh", str(SCRIPT), *args], cwd=tmp, capture_output=True, text=True, timeout=30,
@@ -67,7 +70,7 @@ class CalibrateScriptTests(unittest.TestCase):
                      "STUB_FAIL": fail, "STUB_OLD": old, "STUB_TAKEN": taken, "STUB_NEW": new,
                      "STUB_UNFINISHED": unfinished, "STUB_PODS": pods, "STUB_EXPORT": export, "STUB_CM": cm,
                      "STUB_FILE": file, "STUB_CUT": cut, "STUB_AFTER_CREATE": after_create,
-                     "STUB_AFTER_PATCH": after_patch, **(env or {})})
+                     "STUB_AFTER_PATCH": after_patch, "STUB_CRON_ACTIVE": "", **(env or {})})
             self.assertEqual(done.returncode, code, done.stderr)
             calls = (tmp / "calls").read_text().splitlines() if (tmp / "calls").exists() else []
             left = {p.name: (p.read_text(), stat.S_IMODE(p.stat().st_mode)) for p in tmp.iterdir() if p.is_file()
@@ -173,10 +176,30 @@ class CalibrateScriptTests(unittest.TestCase):
         self.assertFalse(self.has(calls, "wait --for=delete"))
         self.assertTrue(self.has(calls, "rm -rf /data/uid-old"))
 
-    def test_an_unsuspend_that_reports_failure_but_was_applied_keeps_the_fit(self):
-        calls, done, _ = self.run_script("start", code=1, fail='"suspend":false', after_patch="uid-new false")
-        self.assertFalse([c for c in calls if c.startswith("-n pr-agent delete --raw")])
-        self.assertIn("running", done.stderr)
+    def test_a_failed_unsuspend_never_deletes_and_says_what_to_do(self):
+        # Whatever the Job's state looks like afterwards, a failed or timed-out answer does not
+        # say whether the patch was applied: nothing is deleted, the state and the command are shown.
+        for after in ("uid-new true", "uid-new false", ""):
+            calls, done, left = self.run_script("start", code=1, fail='"suspend":false', after_patch=after)
+            self.assertFalse([c for c in calls if c.startswith("-n pr-agent delete --raw")], after)
+            self.assertIn("kubectl -n pr-agent delete job laya-calibrate-now", done.stderr, after)
+            self.assertIn(after or "unknown", done.stderr, after)
+            # The record was written before the release, so a fit that did start can be fetched.
+            self.assertEqual(left["calibration-job"][0], "pr-agent uid-new\n", after)
+
+    def test_a_record_that_cannot_be_written_releases_nothing(self):
+        calls, done, _ = self.run_script("start", code=1, record_blocked=True)
+        self.assertFalse(self.has(calls, '"suspend":false'))
+        # The held Job is given back by its UID.
+        self.assertTrue([c for c in calls if c.startswith("-n pr-agent delete --raw")])
+
+    def test_an_active_cronjob_run_stops_start(self):
+        # A Job between retries has no live pod and may predate the label; the CronJob lists it.
+        calls, _, _ = self.run_script("start", code=1, env={"STUB_CRON_ACTIVE": "laya-calibrate-29012345"})
+        self.assertFalse(self.has(calls, "cursor-review-laya-examples"))
+        # laya-calibrate-now itself is judged by its own conditions, not by this list.
+        calls, _, _ = self.run_script("start", env={"STUB_CRON_ACTIVE": "laya-calibrate-now"})
+        self.assertTrue(self.has(calls, "create -f ./job.json"))
 
     def test_a_failed_lookup_does_not_end_the_wait_for_a_deletion(self):
         # The wait's lookup is a statement: a failure stops the script, rather than reading as gone.
@@ -193,11 +216,6 @@ class CalibrateScriptTests(unittest.TestCase):
         calls, done, _ = self.run_script("start", code=1, env={"STUB_CRON_SUSPENDED": "false"})
         self.assertFalse(self.has(calls, "cursor-review-laya-examples"))
         self.assertIn("suspend", done.stderr)
-
-    def test_an_unknown_state_after_a_failed_unsuspend_is_reported_as_unknown(self):
-        _, done, left = self.run_script("start", code=1, fail='"suspend":false', after_patch="")
-        self.assertIn("delete job laya-calibrate-now", done.stderr)
-        self.assertNotIn("calibration-job", left)
 
     def test_a_cleanup_that_cannot_give_the_name_back_says_so(self):
         _, done, _ = self.run_script("start", code=1, fail="exec -i laya-calibration-files-",

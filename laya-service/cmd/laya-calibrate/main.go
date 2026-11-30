@@ -18,6 +18,8 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"syscall"
 	"time"
 )
@@ -72,6 +74,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, e env) in
 	if err := os.MkdirAll(filepath.Dir(opts.out), 0o700); err != nil {
 		fmt.Fprintf(stderr, "laya-calibrate: --out %s cannot be written: %v\n", opts.out, err)
 		return exitInvalid
+	}
+	if opts.keepResults > 0 {
+		if err := pruneResults(filepath.Dir(opts.out), opts.keepResults, stderr); err != nil {
+			fmt.Fprintf(stderr, "laya-calibrate: pruning older results: %v\n", err)
+			return exitInvalid
+		}
 	}
 	if info, err := os.Stat(opts.out); err == nil && info.IsDir() {
 		fmt.Fprintf(stderr, "laya-calibrate: --out %s is a directory\n", opts.out)
@@ -143,6 +151,47 @@ func checkInputSize(o options) error {
 	}
 	if total > o.maxInputBytes {
 		return fmt.Errorf("the examples and questions files hold %d bytes, more than --max-input-bytes %d", total, o.maxInputBytes)
+	}
+	return nil
+}
+
+// uidDir matches a Job UID, the name of one run's result directory.
+var uidDir = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// pruneResults keeps own and the newest keep-1 other result directories beside it, by
+// modification time, and removes the rest. The job has no API access to ask which Jobs still
+// exist, so age stands in: fetch reads only the newest run's result. Only UID-named directories
+// are touched.
+func pruneResults(own string, keep int, stderr io.Writer) error {
+	root, self := filepath.Dir(own), filepath.Base(own)
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return err
+	}
+	type dir struct {
+		name string
+		at   time.Time
+	}
+	var others []dir
+	for _, e := range entries {
+		if !e.IsDir() || e.Name() == self || !uidDir.MatchString(e.Name()) {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			return err
+		}
+		others = append(others, dir{e.Name(), info.ModTime()})
+	}
+	sort.Slice(others, func(i, j int) bool { return others[i].at.After(others[j].at) })
+	for i, d := range others {
+		if i < keep-1 {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(root, d.name)); err != nil {
+			return err
+		}
+		fmt.Fprintf(stderr, "laya-calibrate: removed the older result %s\n", d.name)
 	}
 	return nil
 }

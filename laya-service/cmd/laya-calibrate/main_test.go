@@ -1187,3 +1187,34 @@ func TestTheCoverageGateCoversBothSides(t *testing.T) {
 		t.Errorf("a covered split: problem %q", p)
 	}
 }
+
+func TestOlderResultDirectoriesArePrunedToTheNewestN(t *testing.T) {
+	// /data/<uid>/calibration.json per Job: with --keep-results 3, the run's own directory and
+	// the two newest others stay; older UID directories go, and nothing that is not one is touched.
+	h := newHarness(t, 400)
+	root := filepath.Join(h.dir, "data")
+	uid := func(i int) string { return fmt.Sprintf("00000000-0000-0000-0000-%012d", i) }
+	now := time.Now()
+	for i := 1; i <= 5; i++ {
+		dir := filepath.Join(root, uid(i))
+		_ = os.MkdirAll(dir, 0o700)
+		_ = os.WriteFile(filepath.Join(dir, "calibration.json"), []byte("{}"), 0o600)
+		at := now.Add(time.Duration(i-10) * time.Hour)
+		_ = os.Chtimes(dir, at, at)
+	}
+	_ = os.WriteFile(filepath.Join(root, "examples.jsonl"), []byte("x"), 0o600)
+	_ = os.MkdirAll(filepath.Join(root, "not-a-uid"), 0o700)
+	h.out = filepath.Join(root, uid(99), "calibration.json")
+	if code, _, stderr := h.run(t, "--min-per-label", "10", "--keep-results", "3"); code != exitOK {
+		t.Fatalf("exit %d: %s", code, stderr)
+	}
+	var left []string
+	entries, _ := os.ReadDir(root)
+	for _, e := range entries {
+		left = append(left, e.Name())
+	}
+	want := []string{uid(4), uid(5), uid(99), "examples.jsonl", "not-a-uid"}
+	if fmt.Sprint(left) != fmt.Sprint(want) {
+		t.Errorf("left %v, want %v", left, want)
+	}
+}

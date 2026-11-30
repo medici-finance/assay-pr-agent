@@ -36,6 +36,7 @@ type options struct {
 	maxInputBytes            int64
 	allowPartial             bool
 	allowUncovered           bool
+	keepResults              int
 }
 
 // Defaults, stated in the README. 25 per option is the least that leaves a few of each in the
@@ -85,6 +86,7 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 	fs.IntVar(&o.maxExamples, "max-examples", defaultMaxExamples, "refuse an examples file with more lines than this")
 	fs.Int64Var(&o.maxInputBytes, "max-input-bytes", defaultMaxInputBytes, "refuse examples and questions files larger than this together")
 	fs.BoolVar(&o.allowPartial, "allow-partial", false, "write the questions that pass even when others are refused")
+	fs.IntVar(&o.keepResults, "keep-results", 0, "keep the newest N result directories (UID-named siblings of --out's directory, this run's counted), removing older ones; 0 keeps all")
 	fs.BoolVar(&o.allowUncovered, "allow-uncovered", false, "accept a fit whose split leaves an option without held-out or training examples")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -112,6 +114,8 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 		return o, errors.New("--min-nll-gain must be a finite number, 0 or more")
 	case o.maxExamples < 1:
 		return o, errors.New("--max-examples must be positive")
+	case o.keepResults < 0:
+		return o, errors.New("--keep-results must not be negative")
 	case o.maxInputBytes < 1:
 		return o, errors.New("--max-input-bytes must be positive")
 	}
