@@ -177,6 +177,27 @@ class NativeRerunTests(unittest.TestCase):
             self.assertFalse(cli.replacement_allowed(cli.parser().parse_args(native[4:])))
             self.assertTrue(cli.replacement_allowed(cli.parser().parse_args(comment[4:])))
 
+    def test_signed_head_read_of_a_busy_queue_is_retried_not_failed(self):
+        import sqlite3
+        native_rerun.enqueue(self.state, self.request())
+        with patch.object(native_rerun.sqlite3, "connect", side_effect=sqlite3.OperationalError("database is locked")), \
+             self.assertRaises(native_rerun.RevalidationUnavailable):
+            native_rerun.signed_head(self.jobs.path, self.job)
+
+    def test_a_pending_rerun_is_not_answered_as_consumed(self):
+        item = self.request()
+        native_rerun.enqueue(self.state, item)
+        message = native_rerun.enqueue(self.state, item)
+        self.assertIn("pending", message)
+        self.assertNotIn("/review", message)
+
+    def test_a_comment_request_keeps_the_published_head_whatever_its_state(self):
+        from cursor_pr import poll
+        report = dict(state="failed", publication="posted-or-already-present", head=self.head)
+        with patch("cursor_pr.poll.supervised", return_value=json.dumps(report).encode()):
+            self.assertEqual(poll.run_review(self.project, 3, self.state, "regular", 91, with_head=True),
+                             ("failed", self.head))
+
     def test_parent_requires_the_replacement_check_even_if_the_summary_posted(self):
         item = self.request()
         native_rerun.enqueue(self.state, item)

@@ -497,7 +497,8 @@ def run_review(project, number, state, tier="regular", comment=None, *, private_
             log.warning("Review %s replacement at %s failed: %r", address, failure["head"], failure["reason"])
     # A native rerun also needs its replacement check on the change, not only the summary.
     status = review_outcome(report, require_check=native)
-    head = report.get("head") if status != "failed" else None
+    # A published summary names its head, as before; a native rerun without its check settles nothing.
+    head = report.get("head") if (status != "failed" if native else published) else None
     return (status, head if valid_sha(head) else None) if with_head else status
 
 

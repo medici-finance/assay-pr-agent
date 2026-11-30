@@ -95,13 +95,18 @@ def enqueue(state, item):
                          (project, number, comment)).fetchone()
         if row and row[0] == "failed":
             return "the previous rerun failed or its head moved; use /review to request a fresh review"
+        if row and row[0] in ("queued", "started"):
+            return "this check already has a recorded rerun, still pending"
         return "this check already has a recorded rerun; use /review to request a fresh review"
 
 
 def signed_head(database, job):
     """The source head the signed delivery named, kept on the rerun's request row."""
-    with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
-        row = db.execute("SELECT head FROM requests WHERE project=? AND number=? AND comment=?", job).fetchone()
+    try:
+        with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            row = db.execute("SELECT head FROM requests WHERE project=? AND number=? AND comment=?", job).fetchone()
+    except sqlite3.Error as error:
+        raise RevalidationUnavailable from error  # A busy queue is retried like the identity recheck.
     if row is None or not valid_sha(row[0]):
         raise ValueError("A native rerun has no signed head")
     return row[0]
