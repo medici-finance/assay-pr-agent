@@ -266,6 +266,9 @@ class ParseTests(unittest.TestCase):
             (a, BASE_TIME, "x@example.org", "", ["lib/one.py", "two.py"]),
             (b, BASE_TIME, "y@example.org", "subject", ["three.py"])])
         self.assertEqual(history_signals.commits(""), [])
+        # A commit git lists without paths is followed straight by the next record.
+        self.assertEqual(history_signals.commits(f"\0{a}\0{BASE_TIME}\0x\0empty\0\0{b}\0{BASE_TIME}\0y\0s\0\nf\0"),
+                         [(a, BASE_TIME, "x", "empty", []), (b, BASE_TIME, "y", "s", ["f"])])
         for broken in ("junk\0", f"\0{a}\0soon\0x\0s\0\nf\0", f"\0{a}\0{BASE_TIME}\0",
                        f"\0{a}\0{history_signals.LAST_SECOND + 1}\0x\0Revert\0\nf\0"):
             with self.subTest(output=broken), self.assertRaises(ValueError):
