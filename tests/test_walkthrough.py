@@ -94,6 +94,17 @@ class DecideTests(unittest.TestCase):
             walkthrough.remember(tmp, project, 3, OTHER)
             self.assertEqual(walkthrough.first_head(tmp, project, "3"), HEAD)
             self.assertIsNone(walkthrough.first_head(tmp, project, 4))
+            # Only the record itself is left behind, never a partial or pending file.
+            self.assertEqual(len(list((Path(tmp) / "walkthroughs").iterdir())), 1)
+
+    def test_a_failed_write_leaves_no_record(self):
+        project = project_from(dict(provider="github", url="https://github.com/acme/app", requester_ids=[7],
+                                    checkout=tempfile.gettempdir()))
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(walkthrough.os, "link", side_effect=OSError("disk full")):
+                walkthrough.remember(tmp, project, 3, HEAD)
+            self.assertIsNone(walkthrough.first_head(tmp, project, 3))
+            self.assertEqual(list((Path(tmp) / "walkthroughs").iterdir()), [])
 
 
 class SectionTests(unittest.TestCase):
@@ -161,6 +172,16 @@ class PublishTests(unittest.TestCase):
         self.assertTrue(without.startswith(text.split("<details><summary>Suggested reading order")[0]))
         self.assertLessEqual(len(text.encode()), cli.FORGE_COMMENT_BYTES)
         self.assertEqual(text.count("x" * 2400), without.count("x" * 2400))
+
+    def test_one_step_is_singular(self):
+        text = walkthrough.section(walkthrough.plan([STORE], HEAD), 10_000)
+        self.assertIn("Suggested reading order · 1 step</summary>", text)
+
+    def test_a_failure_while_rendering_posts_the_comment_without_it(self):
+        plan = dict(walkthrough.plan(CHANGE, HEAD), mode="always")
+        without = self.post(report([finding(11)]))
+        with patch.object(walkthrough, "section", side_effect=RuntimeError("boom")):
+            self.assertEqual(self.post(report([finding(11)], walkthrough=plan)), without)
 
     def test_a_failed_review_has_no_section(self):
         plan = dict(walkthrough.plan(CHANGE, HEAD), mode="always")
@@ -248,6 +269,14 @@ class RequestTests(unittest.TestCase):
         self.assertNotIn("walkthrough", result)
         later, _, _, _ = self.review("always", OTHER)
         self.assertNotIn("walkthrough", later)
+
+    def test_a_failure_recording_the_first_review_keeps_the_posted_result(self):
+        expected, code, _, _ = self.review("off")
+        with patch.object(walkthrough, "remember", side_effect=RuntimeError("boom")):
+            result, failed_code, posts, _ = self.review("always")
+        self.assertEqual((result["publication"], result["findings"], failed_code),
+                         ("posted-or-already-present", expected["findings"], code))
+        self.assertIn("Suggested reading order", posts[0])
 
     def test_mid_and_dropped_reviews_have_none(self):
         for extra in (("--tier", "mid"), ("--explain-dropped",)):

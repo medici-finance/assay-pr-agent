@@ -2344,9 +2344,13 @@ def walkthrough_section(report, spare):
     plan = report.get("walkthrough")
     if not plan or report.get("state") not in WALKTHROUGH_STATES:
         return ""
-    unreviewed = {*report.get("omitted", ()), *report.get("degraded", ()), *report.get("not_reviewable", ()),
-                  *report.get("failed_coverage", ())}
-    return walkthrough.section(plan, spare, unreviewed)
+    try:
+        unreviewed = {*report.get("omitted", ()), *report.get("degraded", ()), *report.get("not_reviewable", ()),
+                      *report.get("failed_coverage", ())}
+        return walkthrough.section(plan, spare, unreviewed)
+    except Exception as err:  # Optional: the comment posts without it rather than not at all.
+        print(f"cursor-review: suggested reading order not rendered: {type(err).__name__}", file=sys.stderr)
+        return ""
 
 
 def claim_checks_off(args):
@@ -2692,8 +2696,11 @@ def finish_request(args, report, code, *, replacement=False, diagnostic_only=Fal
         if (("walkthrough" in report or getattr(args, "walkthrough_first", False)) and has_review_result(report)
                 and report.get("tier") == "regular"):
             # Later heads of this change are no longer its first review; this head keeps its walkthrough.
-            walkthrough.remember(walkthrough_state(args), getattr(args, "forge_project", None),
-                                 args.change.rsplit("#", 1)[1], report["head"])
+            try:
+                walkthrough.remember(walkthrough_state(args), getattr(args, "forge_project", None),
+                                     args.change.rsplit("#", 1)[1], report["head"])
+            except Exception as err:  # The comment is posted: a lost record only offers the walkthrough again.
+                print(f"cursor-review: could not record the walkthrough: {type(err).__name__}", file=sys.stderr)
         if args.request and not diagnostic_only:
             # A prepared report can replay optional work without reposting its confirmed summary.
             # For a replacement, try this checkpoint even when the receipt is readable.

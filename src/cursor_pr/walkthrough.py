@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 
 from . import visual
 from .scanners import fence, withheld
@@ -181,16 +182,25 @@ def first_head(state, project, number):
 def remember(state, project, number, head):
     """Record the change's first posted regular review. An existing record is never replaced."""
     path = marker(state, project, number)
+    temporary = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        # Written whole under another name, then linked: a reader never sees a partial record, and a
+        # link fails rather than replace a record another review made first.
+        with tempfile.NamedTemporaryFile("w", dir=path.parent, prefix=".pending-", delete=False) as out:
+            temporary = out.name
+            out.write(head + "\n")
+        os.link(temporary, path)
     except FileExistsError:
-        return
+        pass
     except OSError as err:
         print(f"cursor-review: could not record the walkthrough: {type(err).__name__}", file=sys.stderr)
-        return
-    with os.fdopen(descriptor, "w") as out:
-        out.write(head + "\n")
+    finally:
+        if temporary is not None:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
 
 
 def shown_path(path):
@@ -250,7 +260,8 @@ def rows(walkthrough, unreviewed=frozenset()):
 def section(walkthrough, spare, unreviewed=frozenset()):
     """The collapsed section in at most `spare` bytes, with as many leading steps as fit, or nothing."""
     steps, tail = rows(walkthrough, unreviewed)
-    opening = ["", f"<details><summary>{TITLE} · {len(walkthrough['steps'])} steps</summary>", ""]
+    count = len(walkthrough["steps"])
+    opening = ["", f"<details><summary>{TITLE} · {count} step{'' if count == 1 else 's'}</summary>", ""]
     closing = ["", "</details>"]
 
     def text(lines):
