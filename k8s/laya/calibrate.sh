@@ -55,6 +55,10 @@ no_run_in_progress() {
 	jobs=$(k get jobs -l app.kubernetes.io/name=laya-calibrate \
 		-o jsonpath='{range .items[*]}{.metadata.name}{" "}{range .status.conditions[?(@.status=="True")]}{.type}{","}{end}{"\n"}{end}')
 	running=$(printf '%s\n' "$jobs" | grep -v -e Complete -e Failed | grep -v '^ *$' || true)
+	# A job made before the manifest labelled its jobs is found by its pods, which always were.
+	pods=$(k get pods -l app.kubernetes.io/name=laya-calibrate \
+		--field-selector=status.phase!=Succeeded,status.phase!=Failed -o name)
+	running="$running$pods"
 	if [ -n "$running" ]; then
 		echo "a calibration run is in progress ($running): wait for it" >&2
 		exit 1
@@ -93,7 +97,7 @@ fetch() {
 	job=$(cat calibration-job)
 	there=$(k get job "$job" --ignore-not-found -o name)
 	if [ -z "$there" ]; then
-		echo "$job is gone (finished jobs are removed after a week): run start again" >&2
+		echo "$job is gone (finished jobs are removed after a week, or past the CronJob's history limit): run start again" >&2
 		exit 1
 	fi
 	state=$(k get job "$job" -o jsonpath='{range .status.conditions[?(@.status=="True")]}{.type}{"\n"}{end}')
@@ -108,13 +112,20 @@ fetch() {
 	n=$(k exec "$HELPER" -- sh -c 'wc -c < /data/calibration.json')
 	n=$((n))
 	# The file must be this job's: written between its start and its completion, not by a run
-	# that came after (RFC 3339 times in UTC compare as strings).
+	# that came after. The helper compares the times (the node's clock against the control
+	# plane's, so with a minute's tolerance each side).
 	times=$(k get job "$job" -o jsonpath='{.status.startTime} {.status.completionTime}')
-	written=$(k exec "$HELPER" -- date -u -r /data/calibration.json +%Y-%m-%dT%H:%M:%SZ)
 	started=${times% *}
 	completed=${times#* }
-	if expr "$written" \< "$started" >/dev/null || expr "$written" \> "$completed" >/dev/null; then
-		echo "/data/calibration.json was written at $written, outside $job ($started to $completed)" >&2
+	if [ -z "$started" ] || [ -z "$completed" ] || [ "$started" = "$times" ]; then
+		echo "$job reports no start or completion time" >&2
+		exit 1
+	fi
+	# shellcheck disable=SC2016 # expanded by the helper's shell, not this one
+	if ! k exec "$HELPER" -- sh -c 'w=$(date -u -r /data/calibration.json +%s) &&
+		s=$(date -u -D %Y-%m-%dT%H:%M:%SZ -d "$1" +%s) && c=$(date -u -D %Y-%m-%dT%H:%M:%SZ -d "$2" +%s) &&
+		[ "$w" -ge $((s - 60)) ] && [ "$w" -le $((c + 60)) ]' sh "$started" "$completed"; then
+		echo "/data/calibration.json was not written during $job ($started to $completed)" >&2
 		exit 1
 	fi
 	k exec "$HELPER" -- cat /data/calibration.json >"$TMP"

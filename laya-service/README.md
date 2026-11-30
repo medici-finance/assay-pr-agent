@@ -373,8 +373,8 @@ suspended, and one step at a time: each needs the one before to have finished we
 Each action stops at its first failed step and changes nothing after it:
 
 - `start` applies the manifest and stops, cancelling nothing, while any calibration job (by hand
-  or on the schedule) has neither completed nor failed, including one waiting to retry; it looks
-  again just before it creates its own. It refuses an empty export, copies the examples through a
+  or on the schedule) has neither completed nor failed, including one waiting to retry, or while
+  a calibration pod is live; it looks again just before it creates its own. It refuses an empty export, copies the examples through a
   helper pod of its own (a name unique to the invocation, which is the only pod its cleanup
   deletes), checks the copied byte count before it replaces the file on the volume, and deletes
   the helper so the job can mount the ReadWriteOnce claim. It never deletes a job: each start's
@@ -382,9 +382,9 @@ Each action stops at its first failed step and changes nothing after it:
 - `fetch` first removes any `calibration.json` left from an earlier fetch, so a failed fetch
   leaves none to install. It copies `/data/calibration.json` only when the job named in
   `calibration-job` has completed, no run is in progress, and the file was written between that
-  job's start and completion (so not by a later run). It keeps it only when its byte count matches
+  job's start and completion, within a minute's clock tolerance (so not by a later run). It keeps it only when its byte count matches
   the file on the volume, and records the job it came from in `calibration.json.job`. A job
-  removed after its week (`ttlSecondsAfterFinished`) means starting again.
+  already removed (after its week, or past the CronJob's history limit) means starting again.
 - `install` refuses a `calibration.json` that is not from the job named in `calibration-job`,
   the last fit started from the directory. It patches the `calibration.json` key of the
   `laya-calibration` ConfigMap in place (creating the ConfigMap on a first install), so its
