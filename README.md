@@ -170,7 +170,10 @@ The command compares the recorded run, head, target, base, review
 policy and requester authority before reporting the result. The review policy covers the review
 rubric and the governance rubric. The private review also records a digest of the trusted
 guidance it applied, which the target commit fixes. The digest includes the repository's default branch,
-and a recheck that finds a different one reports `unavailable`. Only a full review is sealed: a
+and a recheck that finds a different one reports `unavailable`. The review reads the default
+branch once and uses that value both to decide whether guidance applies and in the digest. The
+recheck reads it at the start and again just before it reports `passed`. An empty rule file counts
+as read, with no rules. Only a full review is sealed: a
 reviewed state with every check and scanner complete. A review whose guidance did not load completely,
 or that has a policy-file finding, is never certified clean. A stopped, revoked, moved or
 incompletely read change cannot get a passing result. The reviewer refreshes a nonsecret policy
@@ -221,7 +224,8 @@ local report files and older records without provenance also remain advisory. Un
 goes to a maintainer before the worker spends a repair attempt or marks the change ready.
 So does a policy-file finding, such as a change to review, CI, ownership or scanner policy:
 while one is open, the worker hands off and the handoff service refuses both readiness and a
-repair reservation.
+repair reservation. A review stored by an earlier version, which did not record policy
+findings, counts as having one.
 The current model finding format carries no machine-check identifier. A finding with similar text
 or a nearby location cannot dismiss an advisory as a duplicate of a parser diagnostic.
 An allowlisted human's verified `/shepherd` command starts the adoption and is recorded separately

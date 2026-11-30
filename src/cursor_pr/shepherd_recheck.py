@@ -131,4 +131,7 @@ def check_once(forge, number, observation):
             return "moved"
     if stopped(forge, number, watermark):
         return "stopped"
+    # The last read before a pass: a default branch changed during the reads above ends it unavailable.
+    if forge.get("").get("default_branch") != recorded:
+        raise GuidanceMoved()
     return "passed"
