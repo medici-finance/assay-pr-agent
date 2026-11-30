@@ -309,20 +309,20 @@ def run_attempt(row, prompt, anchors, args, source, *, cap, timeout, originals=N
                                 limit=cap, timeout=timeout, originals=originals, **options)
     except monthly_budget.Denied as err:
         row.update(state="monthly-budget-skipped", model_invocations=0, budget_reason=str(err))
-        args.failure = failures.first(args.failure, failures.classify(err))
+        args.failure = failures.first(getattr(args, "failure", None), failures.classify(err))
         return None, str(err), False
     except ModelFailure as err:
         row.update(state="failed", model_invocations=engine.started - before)
         if row["model_invocations"] and err.usage is not None:
             row["model_usage"] = err.usage
         note_models(args, row, {"models": getattr(err, "models", ())})
-        args.failure = failures.first(args.failure, failures.classify(err))
+        args.failure = failures.first(getattr(args, "failure", None), failures.classify(err))
         return None, str(err), err.interrupted
     except (ReviewError, OSError, ValueError, KeyError, TypeError, AttributeError,
             subprocess.TimeoutExpired, yaml.YAMLError) as err:
         row.update(state="failed", model_invocations=engine.started - before)
         note_models(args, row, None)
-        args.failure = failures.first(args.failure, failures.classify(err))
+        args.failure = failures.first(getattr(args, "failure", None), failures.classify(err))
         return None, str(err) if isinstance(err, ReviewError) else type(err).__name__, False
     row.update(state="cached" if cached else "called", model_invocations=engine.started - before)
     note_models(args, row, answer)

@@ -134,7 +134,8 @@ def provider_evidence(backend, stdout, stderr):
             message = None
         if isinstance(message, str) and message:
             parts.append(message)
-    return "\n".join(part[:4000] for part in parts if part.strip())
+    # Redacted before it is cut, so no cut leaves a credential too short to be recognised.
+    return "\n".join(redact(part, 4000) for part in parts if part.strip())
 
 
 def provider_category(output):
@@ -218,8 +219,13 @@ def classify(err):
 
 def first(current, new):
     """The failure that stands for a review whose passes failed one after another: the first named one.
-    A later pass, refused for another reason once the review had already failed, does not replace it."""
-    return new if current is None or current[0] == INTERNAL else current
+    A later pass, refused for another reason once the review had already failed, does not replace it.
+    A pass the monthly allowance only skipped gives way to a provider failure that came after it."""
+    if current is None or current[0] == INTERNAL:
+        return new
+    if current[0] == MONTHLY_ALLOWANCE and new[0] not in (INTERNAL, MONTHLY_ALLOWANCE):
+        return new
+    return current
 
 
 def record(category, detail):

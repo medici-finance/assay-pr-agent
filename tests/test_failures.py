@@ -352,6 +352,13 @@ class LogLineTests(unittest.TestCase):
         allowance = (failures.MONTHLY_ALLOWANCE, "y")
         self.assertEqual(failures.first(failures.first(None, timeout), allowance), timeout)
         self.assertEqual(failures.first((failures.INTERNAL, "z"), allowance), allowance)
+        auth = (failures.PROVIDER_AUTH, "a")
+        self.assertEqual(failures.first(allowance, auth), auth)  # A skipped pass does not hide the provider's refusal.
+        self.assertEqual(failures.first(allowance, (failures.INTERNAL, "z")), allowance)
+
+    def test_a_key_cut_by_the_bound_is_still_redacted(self):
+        stderr = ("x" * 3990 + " sk-" + "b" * 30).encode()
+        self.assertNotIn("bbbbbbbb", failures.provider_evidence("cursor", b"", stderr))
 
     def test_a_log_line_that_cannot_be_written_changes_nothing(self):
         with patch("sys.stderr", new=io.StringIO()) as stderr:
