@@ -30,7 +30,7 @@ from .credentials import private_file
 from .inline import reviewer
 from .scanners import fence, safe_path
 from .setup import state_dir
-from .source import ReviewError, check_publication
+from .source import ReviewError, check_publication, run_forge, valid_sha
 
 log = logging.getLogger(__name__)
 SHA = r"(?:[0-9a-f]{40}|[0-9a-f]{64})"
@@ -40,6 +40,8 @@ FOLLOWUP = re.compile(r"<!-- assay:thread-followup head=(" + SHA + r") state=(fi
 # Caps the library uses for the two code spans of an inline comment (inline.CAPS).
 CAPS = (255, 2000)
 PAGES = 10
+# GitLab lists every discussion of a merge request, system notes included.
+GITLAB_PAGES = 50
 FILE_LIMIT = 1 << 20
 COMPLETE_STATES = ("reviewed", "partial")
 KEPT = ("raised-again", "moved", "out-of-scope", "unchanged", "ambiguous")
@@ -199,12 +201,11 @@ def summarize(thread, notes, me, total):
     """Replies and follow-ups of a thread: notes after the first, visible ones only."""
     thread.update(replied=False, followups=[], complete=total == len(notes) + 1)
     for note in notes:
-        if note["hidden"]:
-            continue
         if note["author"] == me:
+            # Its own follow-ups count even when someone minimized them, so none is posted again.
             if found := FOLLOWUP.search(note["body"]):
                 thread["followups"].append((found[1], found[2]))
-        else:
+        elif not note["hidden"]:
             thread["replied"] = True
     return thread
 
@@ -224,8 +225,10 @@ def github_threads(client, headers, slug, number, me):
             if not isinstance(rows, list) or not rows or not isinstance(node.get("id"), str):
                 continue
             notes = []
+            if not all(isinstance(row, dict) for row in rows):
+                continue  # A comment GitHub could not return: the thread cannot be read whole.
             for row in rows:
-                author = (row or {}).get("author") or {}
+                author = row.get("author") or {}
                 notes.append(dict(author=author.get("databaseId") if author.get("__typename") == "Bot" else None,
                                   body=str(row.get("body") or ""), hidden=row.get("isMinimized") is True,
                                   path=row.get("path"), line=row.get("originalLine"), id=row.get("databaseId")))
@@ -303,7 +306,7 @@ class GitLab:
 
     def discussions(self):
         url = f"{self.project}/merge_requests/{self.number}/discussions"
-        for page in range(1, PAGES + 1):
+        for page in range(1, GITLAB_PAGES + 1):
             response = self.client.get(url, headers=self.headers, params={"page": page, "per_page": 100})
             response.raise_for_status()
             rows = response.json()
@@ -380,7 +383,12 @@ def reconcile(address, report, project, plan, evidence_args, state, totals, *, b
 
             def read(path):
                 if path not in files:
-                    files[path] = forge.read(path, head)
+                    try:
+                        files[path] = forge.read(path, head)
+                    except (ReviewError, httpx.HTTPError, httpx.StreamError) as error:
+                        files[path] = error  # Read once: every thread on this file is then ambiguous.
+                if isinstance(files[path], Exception):
+                    raise ReviewError("The file at the head could not be compared") from files[path]
                 return files[path]
 
             def verdict(sighting):
@@ -397,7 +405,16 @@ def reconcile(address, report, project, plan, evidence_args, state, totals, *, b
                     except ReviewError as error:
                         raise Stale(str(error)) from error
                 # The library's head, visibility and outbound-text checks, as for the summary.
-                check_publication(project, number, head, body)
+                try:
+                    check_publication(project, number, head, body)
+                except ReviewError:
+                    try:
+                        current = run_forge("change", project, numbers=[number]).get("headSha")
+                    except Exception:
+                        current = None
+                    if valid_sha(current) and current != head:
+                        raise Stale("the change moved on since the review") from None
+                    raise
 
             def refused(write, what, count):
                 """True when the forge turned down this one write (any 4xx, or a GraphQL refusal).
@@ -409,9 +426,12 @@ def reconcile(address, report, project, plan, evidence_args, state, totals, *, b
                 try:
                     write()
                 except httpx.HTTPStatusError as error:
-                    if not 400 <= error.response.status_code < 500:
+                    answer = error.response
+                    # An expired credential or a rate limit would refuse every later write as well.
+                    limited = answer.headers.get("retry-after") or answer.headers.get("x-ratelimit-remaining") == "0"
+                    if not 400 <= answer.status_code < 500 or answer.status_code in (401, 429) or limited:
                         raise
-                    reason = f"HTTP {error.response.status_code}"
+                    reason = f"HTTP {answer.status_code}"
                 except Refused as error:
                     reason = str(error)
                 else:
