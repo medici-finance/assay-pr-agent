@@ -1266,8 +1266,8 @@ def confirm_repository(args, head):
 def confirm_publication(args, report):
     """The repository may have been replaced under its name while the review ran. Only a rerun pinned to
     a repository is checked; a /help answer or a map report has no head to check."""
-    if getattr(args, "expected_repository_id", None) is not None:
-        confirm_repository(args, report.get("head"))
+    if getattr(args, "expected_repository_id", None) is not None and report.get("head") is not None:
+        confirm_repository(args, report["head"])  # A report without a head publishes nothing to check.
 
 
 def settle(args, status, *, head=None, require_check=False):

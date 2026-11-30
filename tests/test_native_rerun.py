@@ -253,6 +253,25 @@ class NativeRerunTests(unittest.TestCase):
         with patch.object(native_rerun, "pull_binding", return_value=(44, self.head)), \
              self.assertRaisesRegex(cli.ReviewError, "repository"):
             cli.confirm_publication(args, {"head": self.head})
+        # A report without a head publishes nothing, so its own failure is not replaced by a mismatch.
+        with patch.object(native_rerun, "pull_binding", return_value=(43, self.head)) as binding:
+            cli.confirm_publication(args, {})
+        binding.assert_not_called()
+
+    def test_a_failed_rerun_check_never_replaces_a_newer_check(self):
+        # A /review on the same head may have posted a newer, passing check while the rerun waited.
+        native_rerun.enqueue(self.state, self.request())
+        for latest, posted in ((82, True), (81, True), (90, False), (None, True)):
+            with self.subTest(latest=latest), patch.object(native_rerun, "current_repository_id", return_value=43), \
+                 patch.object(native_rerun, "latest_check_id", return_value=latest), \
+                 patch.object(native_rerun, "post_check") as post:
+                self.assertEqual(native_rerun.notify_failure(self.jobs.path, self.project, self.job), posted)
+                self.assertEqual(post.called, posted)
+        with patch.object(native_rerun, "current_repository_id", return_value=43), \
+             patch.object(native_rerun, "latest_check_id", side_effect=httpx.ReadTimeout("slow")), \
+             patch.object(native_rerun, "post_check") as post, self.assertLogs(native_rerun.log, "WARNING"):
+            self.assertFalse(native_rerun.notify_failure(self.jobs.path, self.project, self.job))
+        post.assert_not_called()
 
     def test_notifying_a_failed_rerun_never_raises(self):
         native_rerun.enqueue(self.state, self.request())
@@ -267,6 +286,7 @@ class NativeRerunTests(unittest.TestCase):
         since = {self.project.key: datetime(2026, 1, 1, tzinfo=timezone.utc)}
         with patch("cursor_pr.poll.poll_project"), patch.object(native_rerun, "still_authorized", return_value=True), \
              patch.object(native_rerun, "current_repository_id", return_value=43), \
+             patch.object(native_rerun, "latest_check_id", return_value=82), \
              patch("cursor_pr.poll.supervised", return_value=json.dumps(report).encode()), \
              patch.object(native_rerun, "post_check") as post:
             cycle(self.projects, self.state, self.jobs, since)

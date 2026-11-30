@@ -148,6 +148,18 @@ def failure_check(project, number, head):
                                   "Comment /review on the pull request to request a fresh review."}}
 
 
+def latest_check_id(project, head):
+    """The newest check run of this reviewer's check on the head, or None when there is none."""
+    token = reviewer_token("github", project.slug, project.checkout)
+    response = httpx.get(f"https://api.github.com/repos/{project.slug}/commits/{head}/check-runs",
+                         params={"check_name": CHECK_NAME, "filter": "latest", "per_page": 100},
+                         headers={"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json"},
+                         follow_redirects=False, timeout=10)
+    response.raise_for_status()
+    ids = [run["id"] for run in response.json()["check_runs"] if positive(run.get("id"))]
+    return max(ids) if ids else None
+
+
 def post_check(project, number, head, body):
     token = reviewer_token("github", project.slug, project.checkout)
     response = httpx.post(f"https://api.github.com/repos/{project.slug}/check-runs", json=body,
@@ -169,6 +181,12 @@ def notify_failure(database, project, job):
                         "failed check was posted", -comment, project.key, number)
             return False
         head = signed_head(database, job)
+        latest = latest_check_id(project, head)
+        if latest is not None and latest > -comment:
+            # A newer review of this head, such as a /review, already set the check. Leave it.
+            log.warning("Native check rerun %d for %s #%d failed after a newer check of its head; none was posted",
+                        -comment, project.key, number)
+            return False
         post_check(project, number, head, failure_check(project, number, head))
         return True
     except Exception:  # A notice is best effort: it must never end the child's report or the poller's cycle.
