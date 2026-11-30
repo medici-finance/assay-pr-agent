@@ -604,9 +604,16 @@ def plan_model_advisories(plans, files, tier, budget, limit, reserve, spent, arg
     retry = (tier == "regular" and args.retry_interrupted and not args.request
              and getattr(args, "expected_head", None) is None and 2 * spent <= budget)
     room = budget - reserve - spent
-    if size > limit or added > room or (retry and 2 * (spent + added) > budget):
-        return dict(lane, state="omitted", reason=f"token budget: the request needs {added} input tokens and "
-                                                  f"the tier leaves {max(0, room)}"), None
+    if size > limit:
+        reason = f"token budget: the first prompt would be {size} input tokens, over its limit of {limit}"
+    elif added > room:
+        reason = f"token budget: the request needs {added} input tokens and the tier leaves {max(0, room)}"
+    elif retry and 2 * (spent + added) > budget:
+        reason = f"token budget: the request's {added} input tokens would leave no room to retry an interrupted pass"
+    else:
+        reason = None
+    if reason:
+        return dict(lane, state="omitted", reason=reason), None
     row["estimated_input_tokens"] = size
     plans[index] = row, candidate, locations, blocks
     lane["estimated_input_tokens"] = added
@@ -2003,13 +2010,23 @@ def execute_review(args, verification_resources):
     all_findings_dropped = bool(dropped_findings and not findings)
     if lane_row is not None:
         lane = report["pre_existing_model_advisories"]
+        # Findings the tier cap left out still belong to the change: an advisory on their lines is not shown.
+        capped = [dict(path=row["path"], line=row["line"], end_line=row.get("end_line", row["line"]))
+                  for row in dropped_findings if row.get("reason") == engine.OVER_LIMIT and row.get("line")]
         if lane_answer is None:
             lane.update(state="omitted", reason="the first review pass did not complete")
+        elif "pre_existing" not in lane_answer:
+            lane.update(state="omitted", reason="the answer holds no advisory list")
         else:
             # Read beside the findings, never into them: the conclusion and readiness see none of it.
-            model_proofs(lane, lane_answer.get("pre_existing"), files, findings, checkout, change.head,
-                         base_root=base_checkout, base=patch_base)
-            lane["state"] = "complete"
+            try:
+                model_proofs(lane, lane_answer["pre_existing"], files, [*findings, *capped], checkout, change.head,
+                             base_root=base_checkout, base=patch_base)
+            except (ReviewError, OSError, ValueError, KeyError, TypeError, AttributeError,
+                    subprocess.SubprocessError, UnidiffParseError):
+                lane.update(state="omitted", reason="the base and head evidence could not be read", items=[])
+            else:
+                lane["state"] = "complete"
     for check in checks:
         for item in check["findings"]:
             if item.get("baseline_match") and item["line"] in coverage.get(item["path"], ()):

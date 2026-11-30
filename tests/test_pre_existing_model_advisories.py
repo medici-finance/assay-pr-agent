@@ -54,8 +54,8 @@ class ModelAdvisoryLaneTest(unittest.TestCase):
         for name in ("REVIEW_MAX_INPUT_TOKENS", *cli.FINDINGS_SETTINGS.values()):
             os.environ.pop(name, None)
 
-    def answer(self, *, pre_existing):
-        review = {"key_issues_to_review": [REGRESSION]}
+    def answer(self, *, pre_existing, issues=(REGRESSION,)):
+        review = {"key_issues_to_review": list(issues)}
         if pre_existing is not None:
             review["pre_existing_defects"] = pre_existing
         envelope = {"type": "result", "subtype": "success", "is_error": False, "result": json.dumps({"review": review})}
@@ -146,9 +146,37 @@ class ModelAdvisoryLaneTest(unittest.TestCase):
         self.assertEqual(report["estimated_input_tokens"], estimate["estimated_input_tokens"])
         lane = report["pre_existing_model_advisories"]
         self.assertEqual(lane["state"], "omitted")
-        self.assertTrue(lane["reason"].startswith("token budget: the request needs "))
+        self.assertTrue(lane["reason"].startswith("token budget: the first prompt would be "), lane["reason"])
         self.assertIn("Pre-existing model advisories omitted: token budget", self.body(report))
         self.assertEqual([(item["path"], item["line"]) for item in report["findings"]], [("stats.py", 8)])
+
+    def test_a_finding_the_cap_left_out_still_blocks_an_advisory_on_its_lines(self):
+        low = dict(PRE_EXISTING, severity="low", issue_header="Regression on an unchanged line")
+        self.answer(pre_existing=[PRE_EXISTING], issues=(REGRESSION, low))
+        _, report = self.check("--pre-existing-advisories", "--max-findings", "1")
+        self.assertEqual([item["line"] for item in report["findings"]], [8])
+        lane = report["pre_existing_model_advisories"]
+        self.assertEqual((lane["items"], lane["omitted"]), ([], {"overlaps a patch finding": 1}))
+
+    def test_lane_failures_are_disclosed_and_leave_the_findings_alone(self):
+        _, plain = self.check(cache="plain")
+        with patch.object(cli, "model_proofs", side_effect=OSError("unreadable")):
+            _, failed = self.check("--pre-existing-advisories", cache="failed")
+        real = engine.parse_answer
+
+        def without_list(*args, **kwargs):
+            result = real(*args, **kwargs)
+            result.pop("pre_existing", None)
+            return result
+
+        with patch.object(engine, "parse_answer", side_effect=without_list):
+            _, missing = self.check("--pre-existing-advisories", cache="missing")
+        for report, reason in ((failed, "the base and head evidence could not be read"),
+                               (missing, "the answer holds no advisory list")):
+            lane = report["pre_existing_model_advisories"]
+            self.assertEqual((lane["state"], lane["reason"], lane["items"]), ("omitted", reason, []))
+            self.assertEqual(plain["findings"], report["findings"])
+            self.assertEqual(plain["state"], report["state"])
 
     def test_estimate_plans_the_lane_with_the_tier_cap(self):
         for tier, cap in (("regular", 2), ("mid", 3), ("max", 4)):
