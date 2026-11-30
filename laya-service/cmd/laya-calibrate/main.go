@@ -1,0 +1,143 @@
+// Command laya-calibrate fits one temperature per question for laya-service from labelled
+// examples. It asks the running service for each example's probabilities, uncalibrated, fits a
+// temperature on a training split by minimising the negative log-likelihood, checks the fit on a
+// held-out split, and writes a calibration file the service loads with LAYA_CALIBRATION.
+//
+// It refuses (exit 2, nothing written) when a question has too few examples of an option or
+// when the temperature makes the held-out NLL worse. Exit 3 is an error a retry would meet again
+// (bad input, a 4xx, a wrong answer); exit 1 is any other, such as a service still busy after the
+// retries.
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
+)
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	os.Exit(run(ctx, os.Args[1:], os.Stdout, os.Stderr, env{now: time.Now, sleep: sleepCtx}))
+}
+
+// env is what run takes from the outside world, so the tests can stand in for it.
+type env struct {
+	now   func() time.Time
+	sleep func(context.Context, time.Duration) error
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Exit codes.
+const (
+	exitOK      = 0
+	exitError   = 1 // worth retrying: the service was unreachable or busy past the retries
+	exitRefused = 2
+	// exitInvalid is an error a retry would meet again: bad flags or input, a 4xx, an answer that
+	// is not what was asked, a model change. The CronJob does not retry it.
+	exitInvalid = 3
+)
+
+func run(ctx context.Context, args []string, stdout, stderr io.Writer, e env) int {
+	opts, err := parseFlags(args, stderr)
+	if err != nil {
+		if err == errHelp {
+			return exitOK
+		}
+		fmt.Fprintf(stderr, "laya-calibrate: %v\n", err)
+		return exitInvalid
+	}
+	// First the output: fail now, not after hours of requests, when the result could not be
+	// written, and remove an earlier run's file before anything else can fail. That file was never
+	// installed (the service reads a ConfigMap), and after this run a file at --out must be this
+	// run's result or nothing.
+	if info, err := os.Stat(opts.out); err == nil && info.IsDir() {
+		fmt.Fprintf(stderr, "laya-calibrate: --out %s is a directory\n", opts.out)
+		return exitInvalid
+	}
+	if probe, err := os.CreateTemp(filepath.Dir(opts.out), ".laya-calibration-probe-*"); err != nil {
+		fmt.Fprintf(stderr, "laya-calibrate: --out %s cannot be written: %v\n", opts.out, err)
+		return exitInvalid
+	} else {
+		probe.Close()
+		os.Remove(probe.Name())
+	}
+	if err := os.Remove(opts.out); err == nil {
+		fmt.Fprintf(stderr, "laya-calibrate: removed the earlier %s\n", opts.out)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		fmt.Fprintf(stderr, "laya-calibrate: cannot remove the earlier %s: %v\n", opts.out, err)
+		return exitInvalid
+	}
+	// The texts stay in memory for the whole run: bound them before reading any.
+	if err := checkInputSize(opts); err != nil {
+		fmt.Fprintf(stderr, "laya-calibrate: %v\n", err)
+		return exitInvalid
+	}
+	questions, questionsHash, err := readQuestions(opts.questions)
+	if err != nil {
+		fmt.Fprintf(stderr, "laya-calibrate: questions: %v\n", err)
+		return exitInvalid
+	}
+	examples, dataHash, err := readExamples(opts.examples, questions, opts.maxExamples, opts.maxInputBytes)
+	if err != nil {
+		fmt.Fprintf(stderr, "laya-calibrate: examples: %v\n", err)
+		return exitInvalid
+	}
+	fmt.Fprintf(stderr, "laya-calibrate: %d examples for %d questions; asking %s\n",
+		len(examples), len(questions), opts.endpoint)
+	client := newClient(opts, e.sleep)
+	model, err := client.collect(ctx, examples, questions, stderr)
+	if err != nil {
+		fmt.Fprintf(stderr, "laya-calibrate: %v\n", err)
+		var fe fatalError
+		if errors.As(err, &fe) {
+			return exitInvalid
+		}
+		return exitError
+	}
+	cal, problems := fit(examples, questions, opts, model, dataHash, questionsHash, e.now().UTC())
+	writeReport(stdout, cal, problems)
+	if cal == nil || (len(problems) > 0 && !opts.allowPartial) {
+		fmt.Fprintf(stderr, "laya-calibrate: refused; no calibration written\n")
+		return exitRefused
+	}
+	if err := writeFile(opts.out, cal); err != nil {
+		fmt.Fprintf(stderr, "laya-calibrate: writing %s: %v\n", opts.out, err)
+		return exitInvalid // a retry would collect everything again to fail the same way
+	}
+	fmt.Fprintf(stderr, "laya-calibrate: wrote %s (version %s)\n", opts.out, cal.Version)
+	return exitOK
+}
+
+// checkInputSize refuses examples and questions files larger together than --max-input-bytes.
+func checkInputSize(o options) error {
+	var total int64
+	for _, path := range []string{o.examples, o.questions} {
+		info, err := os.Stat(path)
+		if err != nil {
+			return err
+		}
+		total += info.Size()
+	}
+	if total > o.maxInputBytes {
+		return fmt.Errorf("the examples and questions files hold %d bytes, more than --max-input-bytes %d", total, o.maxInputBytes)
+	}
+	return nil
+}

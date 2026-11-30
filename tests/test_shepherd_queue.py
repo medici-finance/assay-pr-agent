@@ -72,7 +72,7 @@ class ShepherdIntakeTests(unittest.TestCase):
         path = self.path / "settings.json"
         value = {"schema": 1, "revision": 1, "enabled": False}
         path.write_text(json.dumps(value))
-        with patch.dict(os.environ, SHEPHERD_STATE_DIR=str(self.path), SHEPHERD_SETTINGS_FILE=str(path)), patch("cursor_pr.poll.run_review", return_value="reviewed") as runner:
+        with patch.dict(os.environ, SHEPHERD_STATE_DIR=str(self.path), SHEPHERD_SETTINGS_FILE=str(path)), patch("cursor_pr.poll.run_review", return_value=("reviewed", self.head)) as runner:
             self.poll([self.note(90, "/review"), self.note(91, "/shepherd")])
             runner.assert_called_once()
             self.assertEqual(self.queue.active(), [])
@@ -94,7 +94,7 @@ class ShepherdIntakeTests(unittest.TestCase):
         self.poll([self.note(91, "/shepherd")])
         self.queue.request_review(self.job, self.head)
         with patch.dict(os.environ, SHEPHERD_STATE_DIR=str(self.path), SHEPHERD_SETTINGS_FILE=str(self.path / "missing.json")), \
-             patch("cursor_pr.poll.run_review", return_value="reviewed") as runner:
+             patch("cursor_pr.poll.run_review", return_value=("reviewed", self.head)) as runner:
             self.poll([self.note(92, "/review"), self.note(93, "/shepherd stop")])
         runner.assert_called_once()
         self.assertNotIn("private_head", runner.call_args.kwargs)
@@ -305,7 +305,7 @@ class ShepherdIntakeTests(unittest.TestCase):
         self.queue.request_review(self.job, self.head)
         self.queue.request_review(self.job, "c" * 40)
         self.jobs.enqueue(*self.job)
-        with patch("cursor_pr.poll.run_review", side_effect=["reviewed", dict(head=self.head,state="reviewed",findings=[])]) as run:
+        with patch("cursor_pr.poll.run_review", side_effect=[("reviewed", self.head), dict(head=self.head,state="reviewed",findings=[])]) as run:
             self.poll([])
         calls = run.call_args_list
         self.assertEqual(len(calls), 2)
@@ -537,7 +537,7 @@ class ShepherdIntakeTests(unittest.TestCase):
         reads = [({7: [start, self.note(90, "/review")]}, True), ({7: [start, self.note(92, "/shepherd stop")]}, True)]
         with patch("cursor_pr.discovery.open_changes", return_value=([7], True)), \
              patch("cursor_pr.discovery.comment_threads", side_effect=reads), \
-             patch("cursor_pr.poll.run_review", return_value="reviewed") as run:
+             patch("cursor_pr.poll.run_review", return_value=("reviewed", self.head)) as run:
             cycle({self.project.key: self.project}, self.path, self.jobs, {self.project.key: self.now-timedelta(days=1)})
         run.assert_called_once()
         self.assertNotIn("private_head", run.call_args.kwargs)
