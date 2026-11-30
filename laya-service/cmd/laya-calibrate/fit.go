@@ -27,7 +27,8 @@ import (
 // examples. Then each label is given both sides where its texts allow: a label with no held-out
 // text gets one moved from training, and one with no training text gets one moved back, as long
 // as the move leaves no other label without that side. An option left without a side is
-// reported in the file; fit refuses only a split with no held-out or no training examples.
+// named in the job's report, never in the calibration file (whose field set a rolled-back service
+// must still read); fit refuses only a split with no held-out or no training examples.
 func split(examples []*example, nOptions int, fraction float64, seed uint64) (train, holdout []*example) {
 	groups := map[string][]*example{}
 	counts := make([]int, nOptions)
