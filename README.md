@@ -228,6 +228,29 @@ The worker adopts same-repository source branches under the configured prefix. I
 
 Progress and terminal reasons survive in JSON files beside the private queue. A forge notice contains the reviewed SHA or repair commit and reserved input-token count. When the forge is unreachable, inspect the journal for the local receipt. A stop takes effect once the poller records it; a push already accepted by the forge remains in branch history. To disable the feature, stop the worker first, then remove the poller's handoff-directory setting and rotate or revoke the worker credential. Preserve the private volume to retain accounting history.
 
+### Verify a repair with a targeted CI result
+
+An operator can set `SHEPHERD_TARGETED_CHECKS` on the project worker to a JSON object of trusted CI producers and exact regression selectors. Use a producer whose CI definition and result metadata the changed branch cannot control. Keep the selected case, its fixtures and the CI definition outside `SHEPHERD_REPAIR_PATHS`: the worker cannot tell which files a selector depends on, so a repair that may edit them could make the case pass without changing the behavior.
+
+- On GitHub, map a required `app-ID/check name` to a selector. The check run carries `assay-regression/v1/<tested-target-sha>/<selector>` in its external ID. After the selected case executes, the App completes the run with `assay-regression-result/v1/<tested-source-sha>/<tested-target-sha>/<check-run-id>/<selector>/<outcome>` as the entire `output.text` value. Use `success` or `failure` to match the check conclusion. Leave this result marker absent for setup failures, cancellation, or skipped cases. [GitHub Checks API](https://docs.github.com/en/rest/checks/runs#update-a-check-run)
+- On GitLab, map an exact `stage/job name` to a JSON pair `[classname, test name]`. Use a stage name without a slash. The trusted job publishes `assay-regression.json` through `artifacts:paths` on both failure and success. The worker reads the artifact by exact job ID from the configured GitLab origin. An unavailable, redirected, ambiguous or truncated result leaves behavior unproven. [GitLab job artifact API](https://docs.gitlab.com/api/job_artifacts/#download-a-single-artifact-file-by-job-id)
+
+A GitLab artifact contains these fields. Use the actual checked-out source and tested target SHAs, and set the outcome only after the selected check executes. A skipped check should leave the file absent. The outcome must agree with the job result.
+
+```json
+{
+  "schema": 1,
+  "job_id": 123,
+  "pipeline_id": 456,
+  "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "target": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "selector": ["loader", "reject_missing_key"],
+  "outcome": "failure"
+}
+```
+
+A repair receipt reports behavioral evidence only when every configured check has a unique result on both the parent and that candidate against the same target, at least one fails on the parent and passes on the candidate, and none fails on the candidate. A missing or ambiguous result on either side leaves behavior unproven. A further repair of the worker's own candidate keeps the original parent as the baseline. A general green suite, skipped test, different selector, moved target or missing result leaves behavior unproven. The worker reads existing CI results without scheduling jobs or spending model tokens on this check.
+
 ### Authorize requesters by repository role
 
 The default requester policy uses the configured numeric account IDs. Choose **Current forge write access** in the repository settings or set `"requester_policy": "forge-write"` in that project's configuration. In this mode the service checks current write-equivalent access to the target repository before a request is queued or dispatched, and again before each potential model call. GitHub uses the collaborator permission for the comment's immutable user ID and requires the forge's User account type. A machine account registered as an ordinary GitHub user has the same type. GitLab uses the effective membership of an active, unlocked non-bot account and accepts Developer, Maintainer or Owner.
