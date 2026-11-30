@@ -53,6 +53,11 @@ FIELDS = (
      "help": "Deterministic advisories, at no model tokens, when a description claims tests that are missing, the "
              "change edits areas its description does not name, or added code is a placeholder. They never affect the result.",
      "kind": "choice", "default": "1", "choices": (("1", "On"), ("0", "Off"))},
+    {"name": "REVIEW_HISTORY_SIGNALS", "section": "Timing and limits", "label": "Churn and revert history signals",
+     "help": "Experimental. Adds advisories about changed files with many recent commits or authors, or with recent "
+             "revert or hot-fix commits, read from at most 90 days of local Git history up to the change's base. "
+             "They share the history advisories' room in the prompt.",
+     "kind": "choice", "default": "0", "choices": (("0", "Off"), ("1", "Add history signals"))},
     {"name": "REVIEW_PROVIDER", "section": "Review provider", "label": "Review provider", "wizard": True,
      "help": "Switching provider needs a sign-in or an API key, so change it in the setup wizard."},
     {"name": "REVIEW_MODEL", "section": "Review provider", "label": "Model", "kind": "text", "default": "auto",
@@ -218,7 +223,8 @@ VALIDATORS = {
     "REVIEW_VISUAL_MAX_INPUT_TOKENS": plain(setup.number), "REVIEW_POLL_IDLE_MAX_SECONDS": plain(setup.number),
     **dict.fromkeys(FINDINGS_SETTINGS.values(), plain(setup.findings_cap)),
     "REVIEW_SYNC_SECONDS": plain(setup.number), "REVIEW_QUALGEN_INTERVAL_SECONDS": plain(setup.nonnegative),
-    "REVIEW_OSV_DOWNLOAD_DATABASES": plain(choice(("1", "0"))), "REVIEW_PROPOSED_GUIDANCE_PASS": plain(choice(("0", "1"))), "REVIEW_MODEL": model,
+    "REVIEW_OSV_DOWNLOAD_DATABASES": plain(choice(("1", "0"))), "REVIEW_PROPOSED_GUIDANCE_PASS": plain(choice(("0", "1"))),
+    "REVIEW_HISTORY_SIGNALS": plain(choice(("0", "1"))), "REVIEW_MODEL": model,
     "REVIEW_CLAIM_CHECKS": plain(choice(("1", "0"))),
     "REVIEW_CURSOR_TEAM_ID": cursor_team, "REVIEW_OPERATOR": operator,
     APP_ID: plain(lambda value: setup.number(value).lstrip("0")),
