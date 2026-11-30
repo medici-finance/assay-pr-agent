@@ -20,6 +20,9 @@ from .source import TRUNCATED, ReviewError, hunks
 
 SETTING = "REVIEW_CLAIM_CHECKS"
 TOUCH_CHARS = 20000
+# Past these, the scope check does not run: comparing every word of every file would cost too much.
+SCOPE_FILES = 100
+SCOPE_WORDS = 300
 # Bounds on what one review reports, so a large change cannot flood the JSON or the comment.
 STUB_ROWS = 20
 SCOPE_PATHS = 10
@@ -37,7 +40,7 @@ SKIPPED = {
 # A path that may be a test: any mention of test or spec, broadly, so `contest.py` counts too. Counting
 # too much as a test only ever hides a tests-claimed or placeholder advisory, never raises one.
 TEST_PATH = re.compile(r"test|spec|fixture|mock|fake|stub|example|sample|demo|\.cy\.|(?:^|/)(?:e2e|t|features?|cypress)/|"
-                       r"\.feature$|\.t$", re.IGNORECASE)
+                       r"\.feature$|\.t$|(?:^|/)it/|IT\.(?:java|kt)$|\.robot$", re.IGNORECASE)
 # Added lines that hold tests in a source file, as Rust's `#[cfg(test)]` module or a Go `func TestX` does.
 INLINE_TEST = re.compile(r"^\+.*\btest", re.IGNORECASE | re.MULTILINE)
 # Files that hold placeholders on purpose: project templates and scaffolds.
@@ -171,8 +174,9 @@ def touches(file, mentioned):
         return True  # Lines nobody read cannot show the file is out of scope.
     wanted = {singular(word) for word in mentioned if len(word) >= 5}
     changed = "\n".join(line[1:] for line in (file.patch or "").splitlines() if line[:1] in "+-" and line[:3] not in ("+++", "---"))
-    # Bounded: the first 20,000 characters of changed lines, and an exact match is tried before any stem.
-    found = {singular(part) for part in words(changed[:TOUCH_CHARS])}
+    if len(changed) > TOUCH_CHARS:
+        return True  # Only part of it would be read, and the unread part could use the word.
+    found = {singular(part) for part in words(changed)}
     if found & wanted:
         return True
     return any(same_stem(part, word) for part in found for word in wanted)
@@ -182,6 +186,9 @@ def scope(files, title, description):
     """(advisory or None, reason the check did not apply or None)."""
     mentioned = words(title) | words(description)
     candidates = sorted({f.path for f in files if not accompanies(f.path)})
+    if len(candidates) > SCOPE_FILES or len(mentioned) > SCOPE_WORDS:
+        return None, (f"the change has more than {SCOPE_FILES} source files or the description more than "
+                      f"{SCOPE_WORDS} distinct words, past the check's bound")
     named_paths = [path for path in candidates if named(path, mentioned)]
     if not named_paths:
         return None, "the title and description name none of the changed source files"
@@ -204,6 +211,7 @@ LINE_STUBS = (
     (re.compile(r"\b(?:unimplemented|todo)!\s*\("), (".rs",), "a Rust unimplemented or todo macro"),
     (re.compile(r"(?<![\w.])TODO\(\s*(?:\"|\))"), (".kt", ".kts"), "a Kotlin TODO() call"),
 )
+RUST_LIFETIME = re.compile(r"'(?:[A-Za-z_]\w*|_)\b(?!')")
 QUOTED = re.compile(r'"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'|`[^`]*`')
 # An error whose message starts by saying the code is a placeholder.
 # Only a message that is the placeholder word alone or followed by a colon, a dash or a stop: `TODO`,
@@ -287,7 +295,7 @@ def python_body(rows, index):
     statement = body[0]
     if re.fullmatch(r"pass\s*(?:#.*)?", statement):
         # A function promising a value, or marked unfinished, that does nothing.
-        if (RETURNS_VALUE.search(split_comment(signature)[0]) or todo or TODO.search(statement)) \
+        if (RETURNS_VALUE.search(QUOTED.sub('""', split_comment(signature)[0])) or todo or TODO.search(statement)) \
                 and not continues(rows, start):
             return "a new function whose whole body is pass"
         return None
@@ -319,8 +327,9 @@ def indentation(text):
     return len(text) - len(text.lstrip(" \t"))
 
 
-C_LIKE = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".rs", ".c", ".h", ".cc", ".cpp", ".hpp", ".cs", ".java",
-          ".kt", ".kts", ".go", ".swift", ".scala", ".dart", ".php")
+C_LIKE = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".vue", ".svelte", ".rs", ".c", ".h", ".cc",
+          ".cpp", ".hpp", ".m", ".mm", ".cs", ".java", ".kt", ".kts", ".go", ".swift", ".scala", ".groovy", ".dart",
+          ".php", ".zig", ".sol")
 
 
 def raised(code):
@@ -365,6 +374,8 @@ def file_stubs(file):
                 continue
             text = row.value.rstrip("\n")
             c_like = file.path.endswith(C_LIKE)
+            if file.path.endswith(".rs"):
+                text = RUST_LIFETIME.sub("", text)  # `'a` is not a quote: drop lifetimes before reading strings.
             code, comment = split_comment(text, hash_comments=not c_like, slash_comments=c_like)
             kind = None
             if python and DEF.match(code):

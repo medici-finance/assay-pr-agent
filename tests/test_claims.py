@@ -36,6 +36,8 @@ class TestsClaimedTests(unittest.TestCase):
 
     def test_tests_inside_a_source_file_or_in_other_layouts_back_the_claim(self):
         for files in ([added("src/tokenizer.rs", "#[cfg(test)]", "mod tests {}")],
+                      [added("src/app/order.java", "x"), added("src/it/java/com/acme/OrderIT.java", "x")],
+                      [added("src/app/login.py", "x"), added("acceptance/login.robot", "x")],
                       [added("src/app/login.ts", "x"), added("cypress/e2e/login.cy.ts", "x")]):
             with self.subTest(paths=[f.path for f in files]):
                 result = claims.check(files, "Add unit tests for the tokenizer", "Adds unit tests.", "author")
@@ -249,6 +251,9 @@ class StubTests(unittest.TestCase):
             added("app/f.yaml", "docs: https://example.com/guides/todo-implementation"),
             added("app/h.tsx", "// Todo placeholder shown when the list is empty",
                   "# TODO: implementation detail, do not rely on ordering"),
+            added("app/j.vue", '// throw new Error("TODO: wire up")'),
+            added("app/k.py", 'def render(sep: str = "->x"):', "    pass"),
+            added("app/l.rs", "fn name<'a>(&'a self) -> &'a str { self.name } // replaced the old todo!() stub"),
             added("app/i.rs", "#[cfg(test)]", "mod tests {", '    fn save(&self) { panic!("TODO") }',
                   "    // TODO: implement", "}"),
             added("app/g.sh", "curl https://example.com/page#todo-implementation"),
@@ -261,6 +266,18 @@ class StubTests(unittest.TestCase):
         patch = ("@@ -1,3 +1,3 @@\n @singledispatch\n-def to_json(value):\n-    raise TypeError(value)\n"
                  "+def to_json(value) -> str:\n+    raise NotImplementedError\n")
         self.assertEqual(stub_kinds(source.File("app/a.py", patch, "modified")), [])
+
+    def test_a_long_patch_beyond_the_bound_counts_as_in_scope(self):
+        lines = [f"value_{n} = compute_{n}()" for n in range(3000)] + ["x = load_user()"]
+        files = [added("src/users/store.py", "x"), added("src/jobs/sync.py", *lines)]
+        result = claims.check(files, "Rename fetch_user to load_user", "In the users store.", "author")
+        self.assertEqual(checks(result, "scope"), [])
+
+    def test_a_change_past_the_scope_bound_skips_the_check(self):
+        files = [added(f"src/area{n}/mod.py", "x") for n in range(claims.SCOPE_FILES + 1)]
+        result = claims.check(files, "Fix area0", "Fixes area0.", "author")
+        self.assertEqual((result["scope"], checks(result, "scope")), ("skipped", []))
+        self.assertIn("bound", result["scope_reason"])
 
     def test_a_large_patch_is_compared_in_bounded_time(self):
         lines = [f"value_{n} = compute_{n}()" for n in range(4000)]
