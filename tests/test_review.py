@@ -147,7 +147,11 @@ class ReviewTest(unittest.TestCase):
 
         original = estimate()
         result = estimate("--pre-existing-advisories")
-        self.assertEqual(original["estimated_input_tokens"], result["estimated_input_tokens"])
+        # The scanner advisories add no model tokens: the only addition is the model lane's own request.
+        model_lane = result["pre_existing_model_advisories"]
+        self.assertEqual(model_lane["state"], "planned")
+        self.assertEqual(original["estimated_input_tokens"] + model_lane["estimated_input_tokens"],
+                         result["estimated_input_tokens"])
         self.assertEqual(original["checks"], result["checks"])
         lane = result["pre_existing_advisories"]
         self.assertEqual(lane["omitted"], {})
