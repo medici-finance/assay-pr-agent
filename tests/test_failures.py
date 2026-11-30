@@ -79,6 +79,10 @@ class ProviderClassificationTests(unittest.TestCase):
             (b"", b"Error: Too many requests, please slow down\n", failures.PROVIDER_RATE_LIMITED),
             (b"", b"ConnectError: getaddrinfo ENOTFOUND api2.cursor.sh\n", failures.PROVIDER_UNREACHABLE),
             (b"", b"Error: Unknown option --frobnicate\n", failures.INTERNAL),
+            # Unstructured output may be the model's partial answer: it is never read as the error.
+            (b"The billing module returns unauthorized when the rate limit is hit\n", b"", failures.INTERNAL),
+            # A number after a colon in provider text is not a status.
+            (b"", b"Error: request too large, max_tokens: 500 exceeded\n", failures.INTERNAL),
         ],
     }
 
@@ -148,6 +152,9 @@ class ForgeAndRepositoryClassificationTests(unittest.TestCase):
             (httpx.HTTPStatusError("x", request=request, response=self.response(401)), failures.FORGE_AUTH),
             (httpx.HTTPStatusError("x", request=request, response=self.response(403, **{"x-ratelimit-remaining": "0"})),
              failures.INTERNAL),
+            # GitHub's secondary rate limit: 403 with quota left and a retry-after.
+            (httpx.HTTPStatusError("x", request=request, response=self.response(
+                403, **{"x-ratelimit-remaining": "4800", "retry-after": "60"})), failures.INTERNAL),
             (httpx.HTTPStatusError("x", request=request, response=self.response(503)), failures.FORGE_UNREACHABLE),
             (httpx.HTTPStatusError("x", request=request, response=self.response(404)), failures.INTERNAL),
             (httpx.ConnectError("[Errno -2] Name or service not known"), failures.FORGE_UNREACHABLE),
@@ -307,6 +314,12 @@ class NoticeTests(unittest.TestCase):
         jobs.next((self.gh.key, 3, 81))
         self.assertIsNone(jobs.failure((self.gh.key, 3, 81)))
 
+    def test_an_unreadable_category_gives_the_generic_notice(self):
+        jobs = Jobs(self.state)
+        with patch.object(poll.sqlite3, "connect", side_effect=sqlite3.OperationalError("database is locked")), \
+             self.assertLogs("cursor_pr.poll", "WARNING"):
+            self.assertIsNone(jobs.failure((self.gh.key, 3, 81)))
+
     def test_the_notice_is_posted_once_per_head_whatever_its_category(self):
         # The helper's receipt is keyed by the dedupe body, which no category changes.
         jobs = Jobs(self.state)
@@ -459,7 +472,8 @@ class PollerLogTests(unittest.TestCase):
              self.assertLogs("cursor_pr.sync", "WARNING") as said:
             sync.main()
         self.assertEqual(said.output, [f"WARNING:cursor_pr.sync:Repository sync failed for {project.key}: "
-                                       "repository-unavailable (git-sync exited 1); retrying"])
+                                       "repository-unavailable (CalledProcessError: Command '['git-sync']' returned non-zero "
+                                       "exit status 1.); retrying"])
 
 
 if __name__ == "__main__":

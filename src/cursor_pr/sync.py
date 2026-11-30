@@ -135,9 +135,10 @@ def main():
                 except (OSError, subprocess.SubprocessError, ReviewError) as err:
                     # The detail names the cause: a ReviewError carries the forge helper's reason. An outage
                     # fails every cycle, so it is said once, and again when its cause changes or it lasts.
-                    category, detail = failures.classify(err)
+                    category, _ = failures.classify(err)
                     if SYNC(project.key, category):
-                        log.warning("Repository sync failed for %s: %s (%s); retrying", project.key, category, detail)
+                        log.warning("Repository sync failed for %s: %s (%s: %s); retrying", project.key, category,
+                                    type(err).__name__, failures.redact(err))
             if all(p.checkout.is_dir() for p in projects.values()):
                 marker.touch(mode=0o600)
             watch.wait(seconds)

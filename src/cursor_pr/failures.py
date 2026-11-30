@@ -72,10 +72,15 @@ def redact(text, limit=DETAIL_CHARS):
     return " | ".join(kept)[:limit]
 
 
-def status(text, codes):
-    """Whether `text` reports one of the HTTP status `codes` as a status, not as some other number."""
+def status(text, codes, *, after_colon=False):
+    """Whether `text` reports one of the HTTP status `codes` as a status, not as some other number.
+
+    A number is a status when a word says so (`status 429`, `HTTP 503`, `Error: 401`) or a reason phrase
+    follows it. `after_colon` also takes one right after `: `, the form of the forge helper's API errors
+    (`GET <url>: 401 Bad credentials`); provider text is not read that way (`max_tokens: 500`)."""
     alternatives = "|".join(map(str, codes))
-    return re.search(rf"(?:\b(?:status|code|http|error)[\"'\s:=_-]{{0,12}}|:\s|^)(?:{alternatives})\b"
+    colon = r"|:\s" if after_colon else ""
+    return re.search(rf"(?:\b(?:status|code|http|error)[\"'\s:=_-]{{0,12}}{colon})(?:{alternatives})\b"
                      rf"|\b(?:{alternatives})\s+(?:unauthorized|forbidden|too many requests|internal server error"
                      rf"|bad gateway|service unavailable|gateway timeout)", text) is not None
 
@@ -104,8 +109,8 @@ UNREACHABLE = ("could not resolve host", "name resolution", "getaddrinfo", "enot
 def provider_evidence(backend, stdout, stderr):
     """The error text of a provider CLI that exited non-zero: its stderr and the error its output reports.
 
-    Only error fields are read from structured output, so a partial answer about, say, billing code
-    is never taken for a billing error.
+    Only error fields are read from structured output, and unstructured output is not read at all, so
+    a partial answer about, say, billing code is never taken for a billing error.
     """
     parts = [stderr.decode("utf-8", "replace") if isinstance(stderr, bytes) else str(stderr or "")]
     text = stdout.decode("utf-8", "replace") if isinstance(stdout, bytes) else str(stdout or "")
@@ -115,7 +120,7 @@ def provider_evidence(backend, stdout, stderr):
         try:
             event = json.loads(raw)
         except (ValueError, RecursionError):
-            parts.append(raw)  # Not the structured answer: a plain error message.
+            # Not a structured event: it may be part of the model's answer, which is never read as an error.
             continue
         if not isinstance(event, dict):
             continue
@@ -157,9 +162,9 @@ def forge_category(text):
     text = text.lower()
     if any_of(text, RATE):
         return INTERNAL  # A forge rate limit is neither unreachable nor a refusal of the credential.
-    if any_of(text, UNREACHABLE) or status(text, (500, 502, 503, 504)):
+    if any_of(text, UNREACHABLE) or status(text, (500, 502, 503, 504), after_colon=True):
         return FORGE_UNREACHABLE
-    if any_of(text, FORGE_AUTH_MARKERS) or status(text, (401, 403)):
+    if any_of(text, FORGE_AUTH_MARKERS) or status(text, (401, 403), after_colon=True):
         return FORGE_AUTH
     return INTERNAL
 
@@ -179,7 +184,10 @@ def classify(err):
     if isinstance(err, httpx.HTTPStatusError):
         code = err.response.status_code
         detail = f"HTTP {code}"  # httpx's text quotes the request URL.
-        if code in (401, 403) and err.response.headers.get("x-ratelimit-remaining") != "0":
+        headers = err.response.headers
+        # GitHub's secondary rate limit is a 403 with a retry-after and quota left: a limit, not a refusal.
+        limited = "retry-after" in headers or headers.get("x-ratelimit-remaining") == "0"
+        if code in (401, 403) and not limited:
             return FORGE_AUTH, detail
         return (FORGE_UNREACHABLE if code >= 500 else INTERNAL), detail
     if isinstance(err, httpx.TransportError):

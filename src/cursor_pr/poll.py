@@ -480,10 +480,15 @@ class Jobs:
             return started
 
     def failure(self, job):
-        """The category the request's review failed with, or None when none was recorded."""
-        with closing(sqlite3.connect(self.path)) as db:
-            row = db.execute("SELECT category FROM request_failures WHERE project=? AND number=? AND comment=?",
-                             job).fetchone()
+        """The category the request's review failed with, or None when none was recorded or it cannot be
+        read: a notice then has its generic text, and is never held back for it."""
+        try:
+            with closing(sqlite3.connect(self.path)) as db:
+                row = db.execute("SELECT category FROM request_failures WHERE project=? AND number=? AND comment=?",
+                                 job).fetchone()
+        except sqlite3.Error:
+            log.warning("Could not read why %s #%d comment %d failed; its notice has the generic text", *job)
+            return None
         return row[0] if row and row[0] in failures.PLAIN else None
 
     def retry_native_validation(self, jobs):
