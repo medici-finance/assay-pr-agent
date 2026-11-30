@@ -117,6 +117,8 @@ def plan(files, head="", base=""):
     # nothing about which comes first, so only a name one file defines can order another after it.
     defined = {row["path"]: symbols(texts[row["path"]]) for row in steps if row["kind"] in visual.READ}
     owners = Counter(name for names in defined.values() for name in names)
+    # Likewise a module name: with two changed models.py files, an import of models names neither.
+    stems = Counter(stem(path) for path in defined)
     defined = {path: {name for name in names if owners[name] == 1} for path, names in defined.items()}
     words = {row["path"]: set(IDENTIFIER.findall("\n".join(texts[row["path"]]))) for row in steps}
     imports = {row["path"]: set(IDENTIFIER.findall("\n".join(text for text in texts[row["path"]] if IMPORT.search(text))))
@@ -126,7 +128,8 @@ def plan(files, head="", base=""):
         if row["kind"] not in visual.READ | {"Tests"}:
             continue
         for other, names in defined.items():
-            if other != row["path"] and (names & words[row["path"]] or stem(other) in imports[row["path"]] - {""}):
+            module = stem(other) if stems[stem(other)] == 1 else ""
+            if other != row["path"] and (names & words[row["path"]] or module in imports[row["path"]] - {""}):
                 after[row["path"]].append(other)
     for row in steps:
         row["after"] = sorted(after[row["path"]])
@@ -151,8 +154,9 @@ def plan(files, head="", base=""):
 def order(steps):
     """Kahn's order over `after`, the earliest kind and path first.
 
-    The earliest kind still waiting goes first: a cycle among its files is broken at its first path,
-    rather than letting configuration or documentation that waits on nothing come before it.
+    The earliest kind still waiting goes first, rather than letting configuration or documentation
+    that waits on nothing come before it. A cycle among its files is broken at the first path that is
+    on the cycle, so a file that only uses a member of the cycle still follows it.
     """
     def priority(row):
         return RANK.get(row["kind"], len(RANK)), row["path"]
@@ -163,12 +167,29 @@ def order(steps):
     while remaining:
         rank = priority(remaining[0])[0]
         ready = [row for row in remaining if not waiting[row["path"]] and priority(row)[0] <= rank]
-        chosen = (ready or remaining)[0]
+        if ready:
+            chosen = ready[0]
+        else:
+            same = [row for row in remaining if priority(row)[0] == rank]
+            chosen = next((row for row in same if cyclic(row["path"], waiting)), same[0])
         out.append(chosen)
         remaining.remove(chosen)
         for path in waiting:
             waiting[path].discard(chosen["path"])
     return out
+
+
+def cyclic(path, waiting):
+    """Whether `path` waits, directly or through others, on itself."""
+    seen, stack = set(), list(waiting[path])
+    while stack:
+        current = stack.pop()
+        if current == path:
+            return True
+        if current not in seen:
+            seen.add(current)
+            stack.extend(waiting.get(current, ()))
+    return False
 
 
 def decide(mode, walkthrough, marker_head, head):
@@ -222,8 +243,13 @@ def remember(state, project, number, head):
         except OSError:
             # A file system without hard links: create the record exclusively and write it at once.
             descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(descriptor, "w") as out:
-                out.write(head + "\n")
+            try:
+                with os.fdopen(descriptor, "w") as out:
+                    out.write(head + "\n")
+            except OSError:
+                # An empty record would end the offer for good: leave none rather than that.
+                os.unlink(path)
+                raise
     except FileExistsError:
         pass
     except OSError as err:
@@ -292,7 +318,8 @@ def rows(walkthrough, unreviewed=frozenset()):
                     + (f" +{len(walkthrough['unchanged']) - 5} more" if len(walkthrough["unchanged"]) > 5 else "")
                     + ".")
     tail.append(f"Each of the {lines_of(walkthrough['lines'])} changed in the patches is in exactly one step. "
-                "Ordered from the diff alone, without a model: a file follows the changed files it uses.")
+                "Ordered from the diff alone, without a model: by kind, and within a kind a file follows the "
+                "changed files it uses unless they use each other.")
     return steps, ["", *"\n\n".join(tail).split("\n")]
 
 

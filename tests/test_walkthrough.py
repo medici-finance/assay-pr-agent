@@ -95,6 +95,22 @@ class PlanTests(unittest.TestCase):
         self.assertEqual([row["after"] for row in plan["steps"]], [[], []])
         self.assertFalse(plan["meaningful"])
 
+    def test_a_cycle_is_broken_on_the_cycle_not_before_a_file_that_uses_it(self):
+        user = File("a.py", "@@ -0,0 +1 @@\n+zed_func()\n", "added")
+        y = File("y.py", "@@ -0,0 +1,2 @@\n+def why_func():\n+    zed_func()\n", "added")
+        z = File("z.py", "@@ -0,0 +1,2 @@\n+def zed_func():\n+    why_func()\n", "added")
+        plan = walkthrough.plan([user, y, z], HEAD)
+        self.assertEqual([row["path"] for row in plan["steps"]], ["y.py", "z.py", "a.py"])
+
+    def test_a_module_name_two_changed_files_share_orders_nothing(self):
+        one = File("app1/models.py", "@@ -0,0 +1 @@\n+x = 1\n", "added")
+        two = File("app2/models.py", "@@ -0,0 +1 @@\n+y = 2\n", "added")
+        view = File("app1/views.py", "@@ -0,0 +1 @@\n+from .models import thing\n", "added")
+        plan = walkthrough.plan([one, two, view], HEAD)
+        self.assertEqual([row["after"] for row in plan["steps"]], [[], [], []])
+        lone = walkthrough.plan([one, view], HEAD)
+        self.assertEqual(lone["steps"][-1]["after"], ["app1/models.py"])
+
     def test_a_logic_cycle_still_comes_before_docs_and_config(self):
         left = File("b.py", "@@ -0,0 +1,2 @@\n+def alpha_one():\n+    beta_two()\n", "added")
         right = File("a.py", "@@ -0,0 +1,2 @@\n+def beta_two():\n+    alpha_one()\n", "added")
@@ -145,6 +161,21 @@ class DecideTests(unittest.TestCase):
                 walkthrough.remember(tmp, project, 3, OTHER)
             self.assertEqual(walkthrough.first_head(tmp, project, 3), HEAD)
             self.assertEqual(len(list((Path(tmp) / "walkthroughs").iterdir())), 1)
+
+    def test_a_failed_write_without_hard_links_leaves_no_empty_record(self):
+        project = project_from(dict(provider="github", url="https://github.com/acme/app", requester_ids=[7],
+                                    checkout=tempfile.gettempdir()))
+        real_fdopen = os.fdopen
+
+        def failing(descriptor, *args, **kwargs):
+            handle = real_fdopen(descriptor, *args, **kwargs)
+            handle.write = lambda text: (_ for _ in ()).throw(OSError("disk full"))
+            return handle
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(walkthrough.os, "link", side_effect=PermissionError("no links")), \
+                    patch.object(walkthrough.os, "fdopen", side_effect=failing):
+                walkthrough.remember(tmp, project, 3, HEAD)
+            self.assertIsNone(walkthrough.first_head(tmp, project, 3))
 
     def test_a_failed_write_leaves_no_record(self):
         project = project_from(dict(provider="github", url="https://github.com/acme/app", requester_ids=[7],
