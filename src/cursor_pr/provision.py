@@ -50,7 +50,7 @@ def manifest(owner, personal, callback=CALLBACK):
                      # GitHub rejects the manifest without a webhook URL, even inactive.
                      "hook_attributes": {"url": "https://github.com/medici-finance/assay-pr-agent", "active": False},
                      "default_events": [], "default_permissions": {
-                         "contents": "read", "pull_requests": "write", "actions": "read"}},
+                         "contents": "read", "pull_requests": "write", "actions": "read", "issues": "read"}},
     }
 
 
