@@ -1,5 +1,6 @@
 import argparse
 import contextlib
+import ast
 import io
 import json
 import os
@@ -18,9 +19,14 @@ SYNTHETIC = ["regular-off-by-one", "regular-benign-rename", "claims-tests-claime
 CANARY = "LABEL-CANARY-7f3c"
 
 
+def clean_env(**extra):
+    """The test's environment without a GIT_DIR, GIT_INDEX_FILE or the like from a hook that runs the tests."""
+    return {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")}, **extra}
+
+
 def git(repo, *args):
     return subprocess.check_output(["git", "-C", str(repo), "-c", "user.name=T", "-c", "user.email=t@example.org",
-                                    "-c", "commit.gpgsign=false", *args], text=True).strip()
+                                    "-c", "commit.gpgsign=false", *args], text=True, env=clean_env()).strip()
 
 
 def run(*argv):
@@ -250,6 +256,54 @@ class StubRunTests(unittest.TestCase):
             write_suite(tmp, [case("a", source={"files": {"base": {"Foo.py": "x"}, "head": {"foo.py": "y"}}})], [label("a")])
             with self.assertRaisesRegex(bench.BenchError, "only in case"):
                 bench.load_suite(tmp)
+
+    def test_an_impossible_history_date_is_a_suite_error(self):
+        for date in ("2026-02-30T00:00:00Z", "yesterday", "", "1900-01-01T00:00:00", "0001-01-01T00:00:00+01:00",
+                     "2100-01-01T01:00:00+05:00", "1969-12-31T22:00:00-05:00",
+                     "2020-01-01T00:00:00+05:30:15", "2020-01-01T00:00:00.5Z", "2100-01-01T00:30:00+01:00",
+                     "2099-12-31T23:30:00-01:00"):
+            files = {"history": [{"message": "m", "files": {"a.py": "x"}, "date": date}], "base": {}, "head": {"b.py": "y"}}
+            with self.subTest(date=date), tempfile.TemporaryDirectory() as tmp:
+                write_suite(tmp, [case("a", source={"files": files})], [label("a")])
+                with self.assertRaisesRegex(bench.BenchError, "date") as raised:
+                    bench.load_suite(tmp)
+                if date.startswith(("19", "21", "00")):
+                    self.assertIn("1970 to 2099", str(raised.exception))
+
+    def test_a_history_date_the_bench_accepts_is_one_git_records(self):
+        # Git bounds the year both as written and in UTC: 2099-12-31T23:30-01:00 is 2100 in UTC and Git 2.56 refuses
+        # it. Whatever the Git, a date the suite check accepts must be one replay can commit.
+        dates = ("2099-12-31T23:30:00-01:00", "2099-12-31T22:30:00-01:00", "2100-01-01T00:30:00+01:00",
+                 "1970-01-01T00:30:00+01:00", "1970-01-01T01:30:00+01:00", "2020-06-01T12:00:00-01:00")
+        with tempfile.TemporaryDirectory() as tmp:
+            # Committed through the bench's own path, as replay commits it: its isolated configuration, no hooks,
+            # no signing, and its own way of handing Git the date.
+            bench.git(Path(tmp), "init", "-q", "-b", "main")
+            for date in dates:
+                with self.subTest(date=date):
+                    try:
+                        when = bench.history_date(date)
+                    except ValueError:
+                        when = None
+                    if when is not None:
+                        bench.commit(Path(tmp), "x", when)  # Raises if Git refuses the date.
+                        self.assertEqual(int(bench.git(Path(tmp), "log", "-1", "--format=%ct")), int(when.timestamp()))
+                    if date in ("2099-12-31T22:30:00-01:00", "1970-01-01T01:30:00+01:00", "2020-06-01T12:00:00-01:00"):
+                        self.assertIsNotNone(when)
+
+    def test_the_claim_controls_change_no_behaviour_beyond_the_retry(self):
+        # A benign control must be benign: the head retries a fixed number of times and has no new parameter
+        # through which a caller could make it return None.
+        # The fixture text is data: it is parsed, never run.
+        suite = bench.load_suite(DEVELOPMENT)
+        for ident in ("claims-tests-claimed-no-tests", "claims-tests-present"):
+            with self.subTest(case=ident):
+                # The whole module, compared as a syntax tree: no extra handler, finally, default or parameter.
+                expected = ("ATTEMPTS = 3\n\n\ndef fetch(client, url):\n    for attempt in range(ATTEMPTS):\n"
+                            "        try:\n            return client.get(url)\n        except TimeoutError:\n"
+                            "            if attempt == ATTEMPTS - 1:\n                raise\n")
+                self.assertEqual(ast.dump(ast.parse(suite.cases[ident]["source"]["files"]["head"]["fetch.py"])),
+                                 ast.dump(ast.parse(expected)))
 
     def test_a_path_that_is_a_file_and_a_directory_is_a_suite_error(self):
         for files in ({"history": [{"message": "m", "files": {"a": "x"}}], "base": {"a/b.py": "y"}, "head": {}},
@@ -755,6 +809,10 @@ class ScoringTests(unittest.TestCase):
         self.assertTrue(bench.assertion(report, {"field": "coverage.reviewed", "at_least": 2}))
         self.assertFalse(bench.assertion(report, {"field": "missing", "equals": None}))
         self.assertFalse(bench.assertion(None, {"field": "state", "at_most": 1}))
+        # Every value a bound reads must be a number within it.
+        self.assertFalse(bench.assertion({"v": [2, "unavailable"]}, {"field": "v[*]", "at_least": 1}))
+        self.assertFalse(bench.assertion({"v": [2, True]}, {"field": "v[*]", "at_most": 5}))
+        self.assertTrue(bench.assertion({"v": [2, 3]}, {"field": "v[*]", "at_least": 1}))
         # A number never takes part in a substring check: the assertion fails, the run goes on.
         self.assertFalse(bench.assertion({"state": "reviewed"}, {"field": "state", "contains": 5}))
         self.assertFalse(bench.assertion({"n": 5}, {"field": "n", "contains": "5"}))
@@ -845,6 +903,21 @@ class ScoringTests(unittest.TestCase):
             suite = bench.load_suite(Path(tmp) / "suite")
             runs = bench.external_runs(suite, "other", external, ["security"])
         self.assertEqual((runs[0]["score"]["tp"], runs[0]["score"]["fp"]), (1, 0))
+
+    def test_an_external_reviewer_answers_only_for_the_commands_a_case_runs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write_suite(Path(tmp) / "suite", [case("a", commands=["regular"])],
+                        [label("a", defects=[{"id": "D1", "path": "a.py", "lines": [1, 1], "commands": ["security"]}])])
+            external = Path(tmp) / "ext"
+            external.mkdir()
+            (external / "a.json").write_text(json.dumps({"findings": []}))
+            runs = bench.external_runs(bench.load_suite(Path(tmp) / "suite"), "other", external, ["regular", "security"])
+        # The case is never reviewed for security, so its security-only defect is not the external reviewer's miss.
+        self.assertEqual((runs[0]["score"]["defects"], runs[0]["score"]["fn"]), (0, 0))
+        # Nor is a finding on it noise: it is out of scope.
+        found = bench.score(dict(runs[0], outcome="reviewed"), {"findings": [{"path": "a.py", "line": 1}]},
+                            label("a", defects=[{"id": "D1", "path": "a.py", "lines": [1, 1], "commands": ["security"]}]))
+        self.assertEqual((found["score"]["fp"], found["score"]["out_of_scope"]), (0, 1))
 
     def test_external_results_of_unselected_cases_are_not_read(self):
         with tempfile.TemporaryDirectory() as tmp:

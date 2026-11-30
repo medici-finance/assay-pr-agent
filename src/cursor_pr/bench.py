@@ -138,10 +138,36 @@ def safe_path(path):
             and not any(ord(c) < 32 for c in path))
 
 
+def history_date(text):
+    """A history entry's commit time, read the same way when a suite is checked and when it is replayed. A date
+    without a zone is UTC, never the host's zone, so the commit IDs are the same everywhere."""
+    when = datetime.fromisoformat(text)
+    when = when if when.tzinfo is not None else when.replace(tzinfo=timezone.utc)
+    # Git keeps whole seconds and whole-minute offsets: anything finer would be shifted or refused.
+    if when.microsecond or when.utcoffset().seconds % 60 or when.utcoffset().microseconds:
+        raise ValueError("Git records whole seconds and offsets in whole minutes")
+    # Git records commit times from 1970 and reads written dates only up to the end of 2099. It checks the year
+    # as written, and the time it stores is UTC: both must fall in that range.
+    try:
+        utc = when.astimezone(timezone.utc).year
+    except OverflowError:
+        utc = 0  # Before year 1 in UTC: as far outside the range as it gets.
+    if not (1970 <= when.year <= 2099 and 1970 <= utc <= 2099):
+        raise ValueError("outside the years 1970 to 2099, written and in UTC, that Git can record")
+    return when
+
+
 def check_case(case, where):
     validate(case, "case", where)
     files = case["source"].get("files")
     if files:
+        for entry in files.get("history", []):
+            if "date" in entry:
+                try:
+                    history_date(entry["date"])
+                except ValueError as err:
+                    raise BenchError(f"{where}: history date {entry['date']!r} is not a usable date and time: "
+                                     f"{err}") from None
         groups = [files["base"], files["head"], *[entry["files"] for entry in files.get("history", [])]]
         names = [*(name for group in groups for name in group), *files.get("removed", []),
                  *(name for entry in files.get("history", []) for name in entry.get("removed", []))]
@@ -295,10 +321,8 @@ def materialize(case, directory, repositories, hidden=None, secrets=()):
         files = source["files"]
         history = files.get("history", [])
         for n, entry in enumerate(history):
-            when = (datetime.fromisoformat(entry["date"]) if entry.get("date")
-                    else FROZEN - timedelta(days=len(history) + 1 - n))
-            if when.tzinfo is None:
-                when = when.replace(tzinfo=timezone.utc)  # Never the host's zone: the commit IDs stay the same everywhere.
+            # A date given is read, whatever it is; the suite check has refused one that does not parse.
+            when = history_date(entry["date"]) if "date" in entry else FROZEN - timedelta(days=len(history) + 1 - n)
             write_files(repo, entry["files"], entry.get("removed", ()))
             commit(repo, entry["message"], when, entry.get("author", AUTHOR))
         write_files(repo, files["base"])
@@ -723,10 +747,12 @@ def assertion(report, row):
         # A substring only of a string, an item only of a list: any other pairing is a failed assertion.
         return any(same(value, wanted) or (isinstance(value, list) and any(same(item, wanted) for item in value))
                    or (isinstance(value, str) and isinstance(wanted, str) and wanted in value) for value in values)
-    numbers = [value for value in values if isinstance(value, (int, float)) and not isinstance(value, bool)]
+    # A bound holds only when every value it reads is a number within it: a text such as "unavailable" fails it.
+    if not values or any(not isinstance(value, (int, float)) or isinstance(value, bool) for value in values):
+        return False
     if "at_least" in row:
-        return bool(numbers) and all(value >= row["at_least"] for value in numbers)
-    return bool(numbers) and all(value <= row["at_most"] for value in numbers)
+        return all(value >= row["at_least"] for value in values)
+    return all(value <= row["at_most"] for value in values)
 
 
 def advisory_rows(report, kind):
@@ -893,10 +919,12 @@ def external_runs(suite, name, directory, commands, cases=()):
     runs = []
     selected = [c for c in FINDING_COMMANDS if c in commands]
     for ident, case in sorted(suite.cases.items()):
-        if (cases and ident not in cases) or not set(case["commands"]) & set(selected):
+        # The external reviewer stands beside the commands this case is actually replayed through.
+        runs_through = [command for command in selected if command in case["commands"]]
+        if (cases and ident not in cases) or not runs_through:
             continue
         record = {"case": ident, "split": case["split"], "family": case.get("family"), "command": f"external:{name}",
-                  "selected": selected}
+                  "selected": runs_through}
         path = Path(directory) / f"{ident}.json"
         report = None
         if path.is_file():
