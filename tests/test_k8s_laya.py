@@ -2,13 +2,11 @@
 
 CI streams `k8s/` next to the tests.
 """
-import ipaddress
 import re
 import textwrap
 from pathlib import Path
 import shutil
 import subprocess
-import tempfile
 import unittest
 
 import yaml

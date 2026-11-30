@@ -131,7 +131,9 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
   a changed pod template, so applying it rolls the pod. To move to a newer
   build, take its full commit sha and digest (every publish's run log prints
   `sha-<commit>: digest: sha256:…`; the registry has them too), replace that
-  line, and apply:
+  line, and apply. Change the tag and the digest together, from the same
+  publish: the runtime pulls by digest and ignores the tag, so a new tag on an
+  old digest still runs the old build.
 
   ```sh
   kubectl apply -k k8s/laya
