@@ -628,7 +628,8 @@ base that lags the target is checked against the live tip the same way, and its 
 from a comparison of that tip with the head. Forks and existing commit stacks are
 excluded. Each forge request is time-limited, and the sibling API check has a 15-second deadline after the
 existing reviewer credential is available. Advisories confirmed before the deadline are kept, and the summary
-says how many sibling changes it left unchecked. The JSON `sibling_contracts` field and the advisory give both head
+says it reached the time limit, with an upper bound of the sibling changes left unchecked when it stopped
+while checking them. The JSON `sibling_contracts` field and the advisory give both head
 SHAs and exact JSON pointers. Diverged or moved snapshots, unavailable reads and reached limits
 are disclosed. This advisory uses no model tokens and does not affect the review verdict.
 

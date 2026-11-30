@@ -27,7 +27,7 @@ class TestSiblingContracts(unittest.TestCase):
                 inventory_count=None, consumer_path=USE, producer_paths=None, selected=(),
                 preimages=None, tip=BASE, listing_body="", bulky=False, environment=None,
                 recorded_base=BASE, hanging=False, deadline=None, lagging_inventory=None,
-                compare_timeout=False):
+                compare_timeout=False, rewound=None):
         provider = "gitlab" if gitlab else "github"
         origin = "https://gitlab.example/prefix" if gitlab else "https://github.com"
         project = Project(provider, origin + "/org/repo", "org/repo", Path("."), frozenset({1}))
@@ -115,7 +115,9 @@ class TestSiblingContracts(unittest.TestCase):
                 result = {"name": TARGET, "commit": {"id": BASE}}
             elif path == "/repository/merge_base":
                 refs = request.url.params.get_list("refs[]")
-                if refs[0] == tip:
+                if refs == [recorded_base, tip]:
+                    result = {"id": recorded_base if rewound is None else rewound}
+                elif refs[0] == tip:
                     result = {"id": (preimages or {}).get(refs[1], BASE)}
                 else:
                     self.assertEqual(set(refs), {PRODUCER, CONSUMER})
@@ -141,11 +143,10 @@ class TestSiblingContracts(unittest.TestCase):
         async def run():
             async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
                 work = contracts.compare(contracts.Forge(project, client), producer, changes[producer], selected, report)
-                try:
-                    async with asyncio.timeout(deadline):
-                        await work
-                except TimeoutError:
-                    report["timed_out"] = True
+                if deadline is None:
+                    await work
+                else:
+                    await contracts.within_deadline(work, report, deadline)
         with patch.dict(os.environ, env, clear=True):
             try:
                 asyncio.run(run())
@@ -198,6 +199,13 @@ class TestSiblingContracts(unittest.TestCase):
                 report, _ = self.compare(gitlab=True, recorded_base=MOVED, compare_timeout=timeout)
                 self.assertEqual(report["advisories"], [])
                 self.assertTrue(report["capped"])
+
+    def test_gitlab_recorded_base_the_target_no_longer_contains_is_not_current(self):
+        # The target was reset behind the recorded base: their merge base is the tip, not the recorded base.
+        report, calls = self.compare(gitlab=True, recorded_base=MOVED, rewound=BASE)
+        self.assertEqual(report["advisories"], [])
+        self.assertTrue(report["current_behind"])
+        self.assertNotIn("/repository/compare", calls)
 
     def test_deadline_counts_negative_results_not_yet_confirmed(self):
         report, _ = self.compare(hanging=True, deadline=0.5, use=schema(description="unrelated"))

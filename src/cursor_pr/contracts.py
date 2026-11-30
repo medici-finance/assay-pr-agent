@@ -487,8 +487,13 @@ FAILURES = (httpx.HTTPError, ReviewError, OSError, ValueError, TypeError, KeyErr
 
 
 async def current_with(forge, snapshot, tip):
-    if not forge.github and snapshot.base == tip:
-        return True
+    if not forge.github:
+        if snapshot.base == tip:
+            return True
+        if await forge.common_base(snapshot.base, tip) != snapshot.base:
+            # A recorded base the target no longer contains (a rewound target) makes the tip-to-head
+            # comparison list rewound target commits as the change's own.
+            return False
     # A recorded base can lag the target, so ask whether the head already contains the live tip.
     return await forge.common_base(tip, snapshot.head) == tip
 
