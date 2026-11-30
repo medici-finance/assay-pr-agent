@@ -64,6 +64,28 @@ class PlanTests(unittest.TestCase):
         note = File("docs/guide.md", "@@ -0,0 +1 @@\n+Call save_record to store.\n", "added")
         self.assertFalse(walkthrough.plan([STORE, note], HEAD)["meaningful"])
 
+    def test_a_rename_without_changed_lines_is_not_a_missing_patch(self):
+        moved = File("src/app/new_name.py", "", "renamed", previous="src/app/old_name.py")
+        plan = walkthrough.plan([STORE, moved, IMAGE], HEAD)
+        self.assertEqual([row["path"] for row in plan["unavailable"]], ["img.png"])
+        self.assertEqual(plan["unchanged"], [{"path": "src/app/new_name.py", "previous": "src/app/old_name.py",
+                                              "status": "renamed"}])
+        text = walkthrough.section(plan, 10_000)
+        self.assertIn("No changed lines (a rename, a mode change or an empty file): ` src/app/new_name.py `.", text)
+        self.assertIn("No patch from the forge, so no lines placed: ` img.png `.", text)
+
+    def test_a_large_uniform_change_is_planned_quickly_with_a_bounded_report(self):
+        import time
+        files = [File(f"src/m{n:04}.py", "@@ -0,0 +1,2 @@\n+def handler_common():\n+    handler_common()\n", "added")
+                 for n in range(600)]
+        started = time.monotonic()
+        plan = walkthrough.plan(files, HEAD)
+        self.assertLess(time.monotonic() - started, 20)
+        self.assertEqual(len(plan["steps"]), 600)
+        self.assertTrue(all(len(row["after"]) <= walkthrough.KEPT_AFTER for row in plan["steps"]))
+        self.assertEqual(plan["steps"][-1]["after_count"], 599)
+        self.assertIn("+596 more", walkthrough.section(plan, 100_000))
+
     def test_a_walkthrough_that_misplaces_a_line_is_refused(self):
         with patch.object(walkthrough, "atoms", side_effect=lambda f: ATOMS(f) * 2), \
                 self.assertRaisesRegex(ValueError, "exactly once"):
@@ -129,6 +151,16 @@ class SectionTests(unittest.TestCase):
                 self.assertIn("1. ", text)
         self.assertEqual(walkthrough.section(plan, 50), "")
         self.assertEqual(walkthrough.section(plan, len(full.encode())), full)
+
+    def test_the_lines_after_the_steps_are_their_own_paragraphs(self):
+        plan = walkthrough.plan(CHANGE, HEAD)
+        for spare in (10_000, 700):
+            lines = walkthrough.section(plan, spare).splitlines()
+            last = max(index for index, line in enumerate(lines) if line[:1].isdigit() and ". " in line[:5])
+            self.assertEqual(lines[last + 1], "")
+            for index, line in enumerate(lines):
+                if line.startswith(("Folded", "No patch", "Each of", "1 more", "2 more", "3 more")):
+                    self.assertEqual(lines[index - 1], "", line)
 
     def test_a_step_says_when_the_model_did_not_review_its_file(self):
         text = walkthrough.section(walkthrough.plan(CHANGE, HEAD), 10_000, {"src/app/api.py"})

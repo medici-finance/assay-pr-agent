@@ -30,6 +30,8 @@ RANK = {"Schema": 0, "Logic": 1, "Tests": 2, "Config & CI": 3, "Docs": 4}
 FOLDED = visual.COUNTED_ONLY
 # A step's comment row names this many hunk ranges and this many files it follows; the JSON report has all.
 RANGES, AFTER = 4, 3
+# The JSON report keeps this many of the files a step follows, and their count.
+KEPT_AFTER = 20
 PATH = 160
 
 # A definition on a changed line, in the common languages: def, class, func (with a Go receiver), fn,
@@ -83,12 +85,16 @@ def stem(path):
 
 def plan(files, head="", base=""):
     """The deterministic walkthrough of a change: steps in reading order, and its line accounting."""
-    steps, folded, unavailable, texts = [], [], [], {}
+    steps, folded, unavailable, unchanged, texts = [], [], [], [], {}
     for f in files:
         kind = visual.category(f.path, f.patch, f.status)
-        if f.absent or not f.patch:
+        if f.absent:
             # No patch from the forge: nothing to place, so it is named rather than counted.
             unavailable.append({"path": f.path, "deleted": visual.gone(f.status), "no_text": f.known_no_text})
+            continue
+        if not f.patch:
+            # Sent with no changed line: a rename, a mode change or an empty file.
+            unchanged.append({"path": f.path, "previous": f.previous or "", "status": f.status})
             continue
         pieces = atoms(f)
         row = {"path": f.path, "kind": kind, "deleted": visual.gone(f.status), "previous": f.previous or "",
@@ -115,17 +121,21 @@ def plan(files, head="", base=""):
     for row in steps:
         row["after"] = sorted(after[row["path"]])
     ordered = order(steps)
+    read_paths = {row["path"] for row in ordered if row["kind"] in visual.READ | {"Tests"}}
+    edges = sum(1 for row in ordered if row["path"] in read_paths for other in row["after"] if other in read_paths)
+    for row in ordered:
+        # Ordered by every edge; the report keeps a bounded list and the count.
+        row["after_count"] = len(row["after"])
+        row["after"] = row["after"][:KEPT_AFTER]
     accounted = sum(row["added"] + row["removed"] for row in [*ordered, *folded])
     expected = sum(added + removed for added, removed, _ in (visual.counts(f) for f in files))
     ids = [hunk["id"] for row in [*ordered, *folded] for hunk in row["hunks"]]
     if accounted != expected or len(ids) != len(set(ids)):
         raise ValueError("The walkthrough did not place every changed line exactly once")
-    read = [row for row in ordered if row["kind"] in visual.READ | {"Tests"}]
-    edges = sum(1 for row in read for other in row["after"] if any(step["path"] == other for step in read))
     return {"version": VERSION, "head": head, "base": base, "steps": ordered, "folded": folded,
-            "unavailable": unavailable, "lines": accounted, "files": len(files),
+            "unavailable": unavailable, "unchanged": unchanged, "lines": accounted, "files": len(files),
             # Worth showing unasked: at least two files to read, and one of them builds on another.
-            "meaningful": len(read) >= 2 and edges > 0}
+            "meaningful": len(read_paths) >= 2 and edges > 0}
 
 
 def order(steps):
@@ -231,7 +241,8 @@ def step_row(position, row, unreviewed):
     if row["after"]:
         verb = "exercises" if row["kind"] == "Tests" else "uses"
         names = ", ".join(shown_path(path) for path in row["after"][:AFTER])
-        text += f" · {verb} {names}" + (f" +{len(row['after']) - AFTER} more" if len(row["after"]) > AFTER else "")
+        total = row.get("after_count", len(row["after"]))
+        text += f" · {verb} {names}" + (f" +{total - AFTER} more" if total > AFTER else "")
     if row["path"] in unreviewed:
         text += " · not reviewed by the model"
     return text
@@ -252,9 +263,14 @@ def rows(walkthrough, unreviewed=frozenset()):
                     + ", ".join(shown_path(row["path"]) for row in walkthrough["unavailable"][:5])
                     + (f" +{len(walkthrough['unavailable']) - 5} more" if len(walkthrough["unavailable"]) > 5 else "")
                     + ".")
+    if walkthrough.get("unchanged"):
+        tail.append("No changed lines (a rename, a mode change or an empty file): "
+                    + ", ".join(shown_path(row["path"]) for row in walkthrough["unchanged"][:5])
+                    + (f" +{len(walkthrough['unchanged']) - 5} more" if len(walkthrough["unchanged"]) > 5 else "")
+                    + ".")
     tail.append(f"Each of the {lines_of(walkthrough['lines'])} changed in the patches is in exactly one step. "
                 "Ordered from the diff alone, without a model: a file follows the changed files it uses.")
-    return steps, tail
+    return steps, ["", *"\n\n".join(tail).split("\n")]
 
 
 def section(walkthrough, spare, unreviewed=frozenset()):
@@ -277,7 +293,7 @@ def section(walkthrough, spare, unreviewed=frozenset()):
     used = fixed
     for keep, step_size in enumerate(sizes):
         left = len(steps) - keep
-        notice = [f"{left} more step{'s' if left != 1 else ''} omitted to fit the comment; the JSON report lists them."]
+        notice = ["", f"{left} more step{'s' if left != 1 else ''} omitted to fit the comment; the JSON report lists them."]
         if used + step_size + size(text(notice)) > spare:
             return text(opening + steps[:keep] + notice + tail + closing) if keep else ""
         used += step_size
