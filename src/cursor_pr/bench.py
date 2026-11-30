@@ -311,7 +311,7 @@ def materialize(case, directory, repositories, hidden=None, secrets=()):
             # No commit the replay holds may have touched the suite: not the head, not the base (a change
             # that deletes the suite shows its labels in the diff), not any ancestor the history can read.
             # Full history: a side branch that added and removed the suite before a merge is still read.
-            if git(repo, "log", "-1", "--full-history", "--format=%H", base, head, "--", path):
+            if git(repo, "log", "-1", "--full-history", "--format=%H", base, head, "--", path, timeout=FETCH_SECONDS):
                 raise Unavailable(f"its head holds the suite's own directory {path!r}, labels included: "
                                   "replay it from a repository that does not")
         # Wherever the suite lives or once lived, a label or stub file the fetched objects hold is refused.
@@ -644,16 +644,20 @@ def resolve(value, path):
     return values
 
 
+def same(value, wanted):
+    """Equal, and a boolean only to a boolean: True is not 1, nor False 0."""
+    return value == wanted and isinstance(value, bool) == isinstance(wanted, bool)
+
+
 def assertion(report, row):
     values = resolve(report or {}, row["field"])
     if "equals" in row:
         # True is not 1, nor False 0: a boolean equals only a boolean.
-        return bool(values) and all(value == row["equals"] and isinstance(value, bool) == isinstance(row["equals"], bool)
-                                    for value in values)
+        return bool(values) and all(same(value, row["equals"]) for value in values)
     if "contains" in row:
         wanted = row["contains"]
         # A substring only of a string, an item only of a list: any other pairing is a failed assertion.
-        return any(value == wanted or (isinstance(value, list) and wanted in value)
+        return any(same(value, wanted) or (isinstance(value, list) and any(same(item, wanted) for item in value))
                    or (isinstance(value, str) and isinstance(wanted, str) and wanted in value) for value in values)
     numbers = [value for value in values if isinstance(value, (int, float)) and not isinstance(value, bool)]
     if "at_least" in row:
@@ -986,7 +990,12 @@ def run_suite(args):
         # Checked in every mapped repository, by the commits fetched and not by where it lives on disk: a
         # clone, a worktree or the .git directory of the suite's repository carries the same history.
         # The answers are labels/ and stubs/: a suite at the root of its own repository hides only those.
-        answers = [part if own[1] == "." else f"{own[1]}/{part}" for part in ("labels", "stubs")]
+        # So are those of every sibling suite, such as a holdout kept beside development.
+        parent = suite.directory.parent
+        suites = [own[1]] + ([] if own[1] == "." else sorted(
+            (Path(own[1]).parent / sibling.name).as_posix() for sibling in parent.iterdir()
+            if sibling != suite.directory and (sibling / "suite.json").is_file()))
+        answers = [part if root == "." else f"{root}/{part}" for root in suites for part in ("labels", "stubs")]
         hidden = {name: answers for name in repositories}
     operator_state = state_dir().resolve()
     monthly = None
@@ -1012,6 +1021,9 @@ def run_suite(args):
     # Read before any replay: a malformed external file must not cost a real run's spend.
     external = [(name, external_runs(suite, name, directory, wanted, args.cases)) for name, directory in args.external]
     runs = []
+    if args.cache_dir and mode == "stub":
+        raise BenchError("--cache-dir is for --real runs: a stub run is free, and a reused cache would answer an "
+                         "edited stub with its old answer")
     if args.cache_dir:
         # A reused cache answers only runs of the mode and provider that filled it: a stub answer must never
         # come back as a cache hit in a real run.

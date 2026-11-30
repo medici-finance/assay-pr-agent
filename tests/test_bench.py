@@ -403,10 +403,29 @@ class IsolationTests(unittest.TestCase):
         self.assertEqual(result["outcome"], "skipped")
         self.assertIn("labels or stubs", result["reason"])
 
+    def test_a_stub_run_takes_no_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code, _, err = run("run", "--suite", str(DEVELOPMENT), "--cache-dir", tmp)
+        self.assertEqual(code, 2)
+        self.assertIn("--cache-dir is for --real runs", err)
+
+    def test_a_sibling_suites_answers_are_hidden_too(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            git(root, "init", "-q")
+            suite = write_suite(root / "bench" / "development", [case("a")], [label("a")])
+            write_suite(root / "bench" / "holdout", [case("b", split="holdout")], [label("b")], split="holdout")
+            seen = []
+            with patch.object(bench, "run_case", side_effect=lambda *a: seen.append(a[4].hidden) or
+                              {"case": "a", "command": "regular", "outcome": "reviewed"}):
+                run("run", "--suite", str(suite))
+        self.assertEqual(seen[0]["self"], ["bench/development/labels", "bench/development/stubs",
+                                           "bench/holdout/labels", "bench/holdout/stubs"])
+
     def test_a_cache_with_unmarked_answers_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "abc.json").write_text("{}")
-            code, _, err = run("run", "--suite", str(DEVELOPMENT), "--cache-dir", tmp)
+            code, _, err = run("run", "--suite", str(DEVELOPMENT), "--real", "--token-cap", "10", "--cache-dir", tmp)
         self.assertEqual(code, 2)
         self.assertIn("no bench run marked", err)
 
@@ -636,6 +655,8 @@ class ScoringTests(unittest.TestCase):
         self.assertFalse(bench.assertion({"cache_hit": True}, {"field": "cache_hit", "equals": 1}))
         self.assertFalse(bench.assertion({"n": 0}, {"field": "n", "equals": False}))
         self.assertTrue(bench.assertion({"cache_hit": False}, {"field": "cache_hit", "equals": False}))
+        self.assertFalse(bench.assertion({"flags": [True]}, {"field": "flags", "contains": 1}))
+        self.assertFalse(bench.assertion({"n": 0}, {"field": "n", "contains": False}))
 
     def test_external_results_are_scored_and_a_missing_case_counts(self):
         with tempfile.TemporaryDirectory() as tmp:
