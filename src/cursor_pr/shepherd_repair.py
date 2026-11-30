@@ -6,7 +6,7 @@ import re
 import subprocess
 import time
 
-from . import engine, providers
+from . import engine, failures, providers
 from .source import ReviewError, blob_entry, blob_prefix, child_env, command_prefix, coverage_git, valid_sha
 
 
@@ -39,6 +39,8 @@ class Proposal:
     path: str = ""
     content: bytes = b""
     patch: bytes = b""
+    # Why an unavailable provider gave no proposal: (category, redacted detail), as failures.classify says.
+    failure: tuple = (failures.INTERNAL, "")
 
 
 def eligible(path):
@@ -250,5 +252,5 @@ def propose(repo, *, base, head, evidence, model, max_input_tokens, reserve, all
         with providers.cursor_account():
             edit, usage = engine.invoke(prompt, model, {}, timeout=120, parse=parse)
     except (ReviewError, ValueError, OSError, subprocess.SubprocessError) as error:
-        return Proposal("unavailable", cost, getattr(error, "usage", None))
+        return Proposal("unavailable", cost, getattr(error, "usage", None), failure=failures.classify(error))
     return render(edit, sources, cost, usage)

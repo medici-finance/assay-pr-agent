@@ -17,7 +17,7 @@ from markdown_it import MarkdownIt
 import yaml
 from tiktoken import encoding_name_for_model
 
-from . import policy, severity
+from . import failures, policy, severity
 from .source import TRUNCATED, ReviewError, hunks
 from .login import auth_mode, login_directory, login_env
 from .setup import state_dir
@@ -161,10 +161,15 @@ started = 0
 
 
 class ModelFailure(ReviewError):
-    def __init__(self, message, usage=None, *, interrupted=False):
+    """A provider call that gave no usable answer. `category` is one of failures.CATEGORIES, and
+    `detail` the redacted provider diagnostic behind it, for the operator's log only."""
+
+    def __init__(self, message, usage=None, *, interrupted=False, category=failures.INTERNAL, detail=None):
         super().__init__(message)
         self.usage = usage
         self.interrupted = interrupted
+        self.category = category
+        self.detail = message if detail is None else detail
 
 
 class DiffAnchors(dict):
@@ -1435,7 +1440,7 @@ def invoke(prompt, model, anchors, limit=MAX_FINDINGS, timeout=120, *, verificat
             if use_login:
                 env = login_env(backend, login_directory(state_dir()))
             elif not env.get(KEYS[backend]):
-                raise ModelFailure(f"Set {KEYS[backend]} for {label}")
+                raise ModelFailure(f"Set {KEYS[backend]} for {label}", category=failures.PROVIDER_AUTH)
             if backend == "claude":
                 argv = [executable, "-p", "--safe-mode" if use_login else "--bare", "--output-format", "json", "--tools", "",
                         "--strict-mcp-config", "--no-session-persistence", "--max-turns", "1"]
@@ -1477,7 +1482,7 @@ def invoke(prompt, model, anchors, limit=MAX_FINDINGS, timeout=120, *, verificat
                     raise ModelFailure("Codex did not return one completed review turn") from None
         except subprocess.TimeoutExpired as err:
             raise ModelFailure(f"{label} exceeded the {timeout}-second limit", failure_usage(err.output),
-                                interrupted=True) from err
+                                interrupted=True, category=failures.PROVIDER_TIMEOUT) from err
     if response.returncode:
         diagnostic = (response.stderr + response.stdout).lower()
         reason = "check the CLI credentials and account access"
@@ -1492,7 +1497,10 @@ def invoke(prompt, model, anchors, limit=MAX_FINDINGS, timeout=120, *, verificat
             if any(marker in diagnostic for marker in markers):
                 reason = explanation
                 break
-        raise ModelFailure(f"{label} exited {response.returncode}: {reason}. No retry was made.")
+        message = f"{label} exited {response.returncode}: {reason}. No retry was made."
+        evidence = failures.provider_evidence(backend, response.stdout, response.stderr)
+        raise ModelFailure(message, category=failures.provider_category(evidence),
+                           detail=message + (" Provider said: " + failures.redact(evidence) if evidence else ""))
     try:
         if parse is not None:
             return parse(response.stdout, anchors)

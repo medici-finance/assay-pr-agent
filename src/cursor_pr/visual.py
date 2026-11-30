@@ -8,7 +8,7 @@ import json
 import re
 import unicodedata
 
-from . import receipt
+from . import failures, receipt
 from .engine import model_text
 from .providers import LABELS
 from .scanners import fence
@@ -505,7 +505,7 @@ def comment(report, evidence=(), *, receipt_lines=()):
     elif report.get("monthly_budget"):
         body.append("Monthly input-token allowance skipped the provider call.")
     elif report["state"] == "model-unavailable":
-        body += ["", f"{label} could not complete the review."]
+        body += ["", f"{label} could not complete the review." + failures.cause(report)]
     else:
         body += ["", "No changed file has text the model can read."]
     footer = receipt.footer(receipt_lines)

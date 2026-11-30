@@ -16,7 +16,7 @@ import time
 
 import httpx
 
-from . import gitlab_tls, shepherd_behavior
+from . import failures, gitlab_tls, shepherd_behavior
 from .setting_references import repeated_notice, resolved_groups
 from .config import load_config
 from .credentials import private_directory, durable_private_file, validate_token
@@ -233,6 +233,14 @@ class Worker:
                         reason = {"over-budget": "The attempt or token budget is exhausted.",
                                   "needs-human": "The findings require a maintainer's edit.",
                                   "unavailable": "The configured repair provider is unavailable."}
+                        if result.status == "unavailable":
+                            # The cause in fixed words on the change; its detail only in this log.
+                            category, detail = result.failure
+                            failures.report(category, log, provider=os.getenv("REVIEW_PROVIDER", "cursor"),
+                                            forge=self.forge.project.provider,
+                                            change=f"{self.forge.project.slug}#{job[1]}", detail=detail)
+                            if cause := failures.sentence(category):
+                                raise Handoff(reason["unavailable"] + " " + cause)
                         raise Handoff(reason[result.status])
                     if isinstance(self.queue, RemoteQueue):
                         if not isinstance(result.patch, bytes) or not 0 < len(result.patch) <= MAX_DIFF:

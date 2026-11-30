@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import time
 
+from . import failures
 from .manager import ConfigurationWatch
 from .gitlab_tls import local_url
 from .config import load_config
@@ -15,6 +16,7 @@ from .setup import apply_saved_setup, state_dir
 from .source import complete_history, git, reviewer_token_file, ReviewError
 
 log = logging.getLogger(__name__)
+SYNC = failures.Throttle()
 # History fetched with a change head, so its merge base with the synced branch can be found.
 CHANGE_DEPTH = 50
 
@@ -129,9 +131,13 @@ def main():
             for project in projects.values():
                 try:
                     sync_project(project, state)
+                    SYNC.recovered(project.key)
                 except (OSError, subprocess.SubprocessError, ReviewError) as err:
-                    # str() names the cause: a ReviewError carries the forge helper's reason.
-                    log.warning("Repository sync failed for %s (%s: %s); retrying", project.key, type(err).__name__, err)
+                    # The detail names the cause: a ReviewError carries the forge helper's reason. An outage
+                    # fails every cycle, so it is said once, and again when its cause changes or it lasts.
+                    category, detail = failures.classify(err)
+                    if SYNC(project.key, category):
+                        log.warning("Repository sync failed for %s: %s (%s); retrying", project.key, category, detail)
             if all(p.checkout.is_dir() for p in projects.values()):
                 marker.touch(mode=0o600)
             watch.wait(seconds)
