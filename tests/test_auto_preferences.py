@@ -242,6 +242,50 @@ class AutomaticPreferenceTests(unittest.TestCase):
     def test_stop_created_during_prepublication_identity_read(self):
         self.check_stop_during_snapshot(4, inferred=True)
 
+    def test_stop_created_during_inference_identity_read_prevents_the_model_call(self):
+        project, base, head, args = self.child_args()
+        notes, reads = [], []
+
+        def snapshot(*_, **__):
+            reads.append(None)
+            if len(reads) == 3:  # The identity read just before the attempt is reserved.
+                notes.append(self.note("/review unsubscribe", 2))
+            return self.change(project, head), base
+
+        with patch("cursor_pr.cli.automatic_snapshot", side_effect=snapshot), \
+                patch("cursor_pr.discovery.comment_threads", return_value=({3: notes}, True)), \
+                patch("cursor_pr.engine.invoke") as model, patch("cursor_pr.cli.publish") as publish:
+            report, code = cli.run_request(args)
+        self.assertEqual(("failed", 2), (report["publication"], code))
+        model.assert_not_called()
+        publish.assert_not_called()
+        self.assertFalse(self.jobs.automatic_spent(project.key, 3))
+        self.assertEqual(("stopped", 9), self.jobs.auto_preference(project, 3))
+
+    def test_unverifiable_gitlab_status_note_does_not_hold_back_automatic_review(self):
+        project = project_from(dict(provider="gitlab", url="https://gitlab.com/acme/api", checkout=str(self.state),
+            requester_ids=[9], auto_review=dict(mode="on-push", contributors=[7], target_branches=["main"])))
+        since = self.since[project.key] = self.jobs.activated(project.key)
+        status = self.note("/review status", 1, project=project)
+        with patch("cursor_pr.discovery.comment_threads", return_value=({3: [status]}, True)), \
+                patch("cursor_pr.discovery.exact_gitlab_time",
+                      side_effect=ReviewError("Could not read the GitLab preference note")) as verify, \
+                closing(sqlite3.connect(self.jobs.path)) as db:
+            self.assertTrue(refresh_auto_preferences(project, 3, db, since))
+            self.assertTrue(refresh_auto_preferences(project, 3, db, since))
+        verify.assert_not_called()
+
+    def test_setting_commands_under_forge_write_use_requester_ids_and_skip_the_writer_queue(self):
+        project = replace(self.project, requester_policy="forge-write")
+        with patch("cursor_pr.requester_access.allowed") as writer:
+            reviews, posts = self.tick([self.note("/review subscribe", 1), self.note("/review status", 2, actor=8)],
+                                       project=project)
+        writer.assert_not_called()
+        self.assertEqual(("subscribed", 9), self.jobs.auto_preference(project, 3))
+        self.assertEqual(1, len(posts))
+        self.assertIn("request 1", posts[0])
+        self.assertEqual(9, self.jobs.requester((project.key, 3, 1)))
+
     def test_target_moved_during_prepublication_command_refresh(self):
         project, base, head, args = self.child_args()
         target, reads = base, []

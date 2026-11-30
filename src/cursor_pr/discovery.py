@@ -290,7 +290,7 @@ def exact_gitlab_time(project, number, note, since, *, deadline=None):
 
 
 def auto_preference_commands(project, number, notes, db, since, *, acknowledge=False, deadline=None,
-                             note_cursors=None):
+                             note_cursors=None, settings_only=False):
     changed = False
     verified = True
     reopening = auto_preferences.boundary_pending(db, project, number)
@@ -302,7 +302,8 @@ def auto_preference_commands(project, number, notes, db, since, *, acknowledge=F
     # Only GitLab re-verifies the full note timestamp after accepting a rounded listing.
     listed = since.replace(microsecond=0) if project.provider == "gitlab" else since
     candidates = [note for note in notes if is_request(project, number, note, listed, auto_preferences.COMMANDS)
-                  and 0 < note["databaseId"] < 2**63]
+                  and 0 < note["databaseId"] < 2**63
+                  and not (settings_only and auto_preferences.COMMANDS[note["body"].strip()] == "auto-status")]
     thread = project.key, number
     if note_cursors is not None:
         # A single slow note can use this conversation's entire allotted verification time.
@@ -351,8 +352,9 @@ def refresh_auto_preferences(project, number, db, since, *, acknowledge=False):
     notes = comment_threads(project, [number], timeout=5)[0].get(number)
     if notes is None:
         return False
+    # A status command changes no setting. The poll answers it; it never holds back a review.
     _, verified = auto_preference_commands(project, number, notes, db, since,
-                                           acknowledge=acknowledge, deadline=deadline)
+                                           acknowledge=acknowledge, deadline=deadline, settings_only=True)
     return verified and time.monotonic() < deadline
 
 
