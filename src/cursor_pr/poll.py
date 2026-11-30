@@ -568,6 +568,8 @@ class Jobs:
             db.execute("""UPDATE requests SET status='queued', fallback_head=head, fallback_status=?
                 WHERE project=? AND number=? AND comment=? AND status='started'""", (state, *job))
         except sqlite3.Error as err:
+            if not db.in_transaction:
+                raise  # SQLite ended the whole transaction: no earlier write in it stands to settle from.
             db.execute("ROLLBACK TO resume_replacement")
             db.execute("RELEASE resume_replacement")
             log.warning("Review of %s #%d comment %d could not be queued to finish its replacement's writes (%s)",

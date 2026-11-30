@@ -733,6 +733,17 @@ class QueueRestartTests(unittest.TestCase):
                 self.assertFalse(source.replacement_receipt(self.state, job, replacement).is_symlink())
                 self.assertIsNone(jobs.next())
 
+    def test_a_replay_checkpoint_that_ends_the_transaction_reports_the_queue_error_itself(self):
+        jobs, job, args, calls, run = self.replace_with_failed_confirmation(
+            81, receipt_fails=False, queue_fails=False, stop_writes=1)
+        with self.assertRaises(cli.Stopped):
+            run("a" * 40)
+        self.sql("""CREATE TRIGGER end_transaction BEFORE UPDATE OF status ON requests WHEN NEW.status='queued'
+            BEGIN SELECT RAISE(ROLLBACK, 'queue fault'); END""")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "queue fault"):
+            jobs.finish(job, "interrupted")
+        self.assertEqual(self.sql("SELECT status FROM requests"), [("started",)])
+
     def test_an_interrupted_replacement_replay_keeps_the_confirmed_result_and_leaves_a_new_head_alone(self):
         original, replacement, newest = "a" * 40, "b" * 40, "c" * 40
         for comment, ending in ((81, "restart"), (82, "timeout"), (83, "moved")):
