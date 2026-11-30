@@ -351,6 +351,7 @@ kubectl apply -n pr-agent -f k8s/laya/calibration-job.yaml
   set -e
   trap 'kubectl -n pr-agent delete pod laya-calibration-files --ignore-not-found' EXIT
   kubectl -n pr-agent delete pod laya-calibration-files --ignore-not-found
+  kubectl -n pr-agent delete job laya-calibrate-now --ignore-not-found  # its report would read as this run's
   umask 077
   kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- cursor-review-laya-examples > examples.jsonl
   kubectl -n pr-agent run laya-calibration-files --restart=Never --image=busybox:1.37 \
@@ -358,8 +359,8 @@ kubectl apply -n pr-agent -f k8s/laya/calibration-job.yaml
   kubectl -n pr-agent wait --for=condition=Ready pod/laya-calibration-files --timeout=120s
   n=$(wc -c < examples.jsonl); kubectl -n pr-agent exec -i laya-calibration-files -- sh -c "umask 077 && cat > /data/examples.jsonl.tmp && test \$(wc -c < /data/examples.jsonl.tmp) -eq $n && mv -f /data/examples.jsonl.tmp /data/examples.jsonl" < examples.jsonl
   kubectl -n pr-agent create job --from=cronjob/laya-calibrate laya-calibrate-now
+  kubectl -n pr-agent logs -f --pod-running-timeout=5m job/laya-calibrate-now
 )
-kubectl -n pr-agent logs -f job/laya-calibrate-now
 ```
 
 Read the report. If the fit is good, fetch `/data/calibration.json` through the same kind of pod,

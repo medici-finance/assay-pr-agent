@@ -403,19 +403,30 @@ class ReadmeTests(unittest.TestCase):
             stub = Path(tmp) / "kubectl"
             stub.write_text(f"""#!/bin/sh
 echo "$*" >> {tmp}/calls
-case "$*" in *{failing}*) exit 1;; esac
+case "$*" in *"$FAIL"*) exit 1;; esac
 exit 0
 """)
             stub.chmod(0o755)
-            subprocess.run(["sh", "-c", block], cwd=tmp, env={**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}"},
-                           capture_output=True, timeout=30)
+            subprocess.run(["sh", "-c", block], cwd=tmp, capture_output=True, timeout=30,
+                           env={**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}", "FAIL": failing})
             return (Path(tmp) / "calls").read_text()
 
     def test_the_job_starts_only_after_every_copy_step_succeeded(self):
-        self.assertIn("create job --from=cronjob/laya-calibrate", self.run_block(failing="no-such-step"))
-        for step in ("cursor-review-laya-examples", "wait --for=condition=Ready", "exec -i laya-calibration-files"):
+        calls = self.run_block(failing="no-such-step")
+        self.assertIn("create job --from=cronjob/laya-calibrate", calls)
+        # An earlier job of the same name is gone before the copy, so its report cannot be read as new.
+        self.assertLess(calls.index("delete job laya-calibrate-now --ignore-not-found"),
+                        calls.index("exec -i laya-calibration-files"))
+        self.assertLess(calls.index("create job"), calls.index("logs -f"))
+        for step in ("cursor-review-laya-examples", "wait --for=condition=Ready", "exec -i laya-calibration-files",
+                     "create job"):
             calls = self.run_block(failing=step)
-            self.assertNotIn("create job", calls, step)
+            self.assertIn(step, calls)  # the step was reached, and failed
+            self.assertNotIn("logs -f", calls, step)
+            if step != "create job":
+                self.assertNotIn("create job", calls, step)
+            if step in ("wait --for=condition=Ready", "exec -i laya-calibration-files"):
+                self.assertIn("run laya-calibration-files", calls, step)
             self.assertNotIn("rollout restart", calls, step)
             if "run laya-calibration-files" in calls:
                 # The trap removes the helper pod after the step that failed.
