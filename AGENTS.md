@@ -104,6 +104,28 @@ If none blocks, the pull request is ready, and the remaining findings are handle
 
 Whenever a finding of any severity is left unfixed at merge, open the follow-up pull request, even if every finding left is low. Every remaining finding is fixed there or named there as not real, with the reason. None is dropped. A follow-up pull request is a new change: count its revisions from zero.
 
+## When you tag a release
+
+The release notes on GitHub open with one paragraph in plain language, then a `## Details` heading and the technical notes: Added, Fixed and Changed, each item with its pull request numbers, then the container image with its digest and the install line.
+
+Write the paragraph for someone who uses the reviewer or runs it, not for someone who read the pull requests. If your harness has the `article-craft` skill, use it.
+
+- Cover only the major changes: what a developer or an operator will notice, and what they would otherwise miss. Leave out internal work, test changes and small fixes.
+- Say what changes for the reader, with a concrete example where one helps. Do not list features by name alone.
+- Say plainly when something is opt-in, off by default, or shipped but not yet used.
+- Every claim must be one the Details section supports. Give no pull request numbers in the paragraph.
+- Keep it to one paragraph. A release with one small change gets one or two sentences.
+
+Write the paragraph when you create the release, not afterwards. When the image digest is known, add it to the Details section without changing the paragraph.
+
+Then update the product website, in the same release, through a pull request on the repository that holds it:
+
+- Add the release to the site's release history page, newest first, with its date, the paragraph above and a link to the GitHub release.
+- Bring every page that describes features, commands, settings or deployment into line with the tagged version. Remove or correct anything the release changed or retired, and add what it introduced that a reader would look for. Describe only what the tag ships: say when a feature is opt-in or not yet used, and do not describe unmerged work.
+- Follow that repository's own instructions for design, build and checks. If your harness has its design and diagram skills, use them for new pages and diagrams.
+
+A release is not finished until the website pull request is open. Link it in your report of the release.
+
 ## Do not
 
 - Call a model CLI or API to answer the prompt (`codex`, `cursor-agent`, `claude -p` and the like) unless the owner asks.
