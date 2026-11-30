@@ -188,8 +188,9 @@ QUOTED = re.compile(r'"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'|`[^`]*`')
 # An error whose message starts by saying the code is a placeholder.
 # Only a message that is the placeholder word alone or followed by a colon, a dash or a stop: `TODO`,
 # `TODO: read the file`. "todo not found", "todo.json missing" or "placeholder: must be text" are domain errors.
-RAISED = re.compile(r"\b(?:raise|throw|panic)\b[^\"'`;{}:]{0,60}[\"'`]\s*(?:(?:todo|tbd|fixme)\s*(?:[:.!-](?:\s|[\"'`])|[\"'`])|"
-                    r"placeholder\s*(?:[.!](?:\s|[\"'`])|[\"'`])|not\s+yet\s+implemented\b)", re.IGNORECASE)
+# The markers are matched in capitals only, as they are written: "todo: title is required" is a domain error.
+RAISED = re.compile(r"\b(?:raise|throw|panic)\b[^\"'`;{}:]{0,60}[\"'`]\s*(?:(?:TODO|TBD|FIXME)\s*(?:[:.!-](?:\s|[\"'`])|[\"'`])|"
+                    r"(?i:placeholder)\s*(?:[.!](?:\s|[\"'`])|[\"'`])|(?i:not\s+yet\s+implemented)\b)")
 # Elsewhere than Python, an unfinished body says so in its error type, or in Go in a panic. A thrown
 # `Error("Not implemented")` is left alone: in JavaScript it is also how a base class declares an abstract
 # method, and a 501 response says "Not Implemented" on purpose. Python's NotImplementedError is also the
@@ -200,7 +201,7 @@ NOT_IMPLEMENTED = re.compile(r"\bthrow\b[^\"'`]*\bNotImplementedException\b|"
 TODO = re.compile(r"\b(?:todo|fixme)\b(?:\([^)]*\))?\s*[:-]?\s*(?:implement\w*|stub\w*|placeholder|fill\s+in|finish)\b",
                   re.IGNORECASE)
 DEF = re.compile(r"^(\s*)(?:async\s+)?def\s+(\w+)")
-ABSTRACT_DECORATOR = re.compile(r"^\s*@.*\b(?:abstract\w*|overload)\b")
+ABSTRACT_DECORATOR = re.compile(r"^\s*@.*\b(?:abstract\w*|overload|singledispatch\w*)\b")
 OVERRIDE_HINT = re.compile(r"subclass|override|abstract|implemented\s+by|must\s+(?:be\s+)?implement", re.IGNORECASE)
 RETURNS_VALUE = re.compile(r"->\s*(?!None\b|NoReturn\b|Never\b)[\w\[]")
 
@@ -250,7 +251,7 @@ def python_body(rows, index):
                 continue
             if text.startswith("#"):
                 notes.append(text)
-                todo = todo or bool(re.search(r"\b(?:todo|fixme)\b", text, re.IGNORECASE))
+                todo = todo or bool(TODO.search(text))
                 continue
             opening = re.match(r"[rRuUbBfF]{0,2}(\"\"\"|''')", text)
             if opening:
@@ -265,7 +266,7 @@ def python_body(rows, index):
     statement = body[0]
     if re.fullmatch(r"pass\s*(?:#.*)?", statement):
         # A function promising a value, or marked unfinished, that does nothing.
-        if RETURNS_VALUE.search(signature) or todo or re.search(r"#\s*(?:todo|fixme)\b", statement, re.IGNORECASE):
+        if RETURNS_VALUE.search(split_comment(signature)[0]) or todo or TODO.search(statement):
             return "a new function whose whole body is pass"
         return None
     # With a message of its own, NotImplementedError usually explains an operation left unsupported on purpose.
@@ -304,6 +305,8 @@ def split_comment(text, hash_comments=True, slash_comments=True):
 def file_stubs(file):
     rows_found = []
     python = file.path.endswith(".py")
+    # A Rust file that adds a test module may fill a mock's unused methods with unimplemented!().
+    inline_tests = file.path.endswith(".rs") and "cfg(test)" in (file.patch or "")
     for hunk in hunks(file):
         rows = list(hunk)
         for index, row in enumerate(rows):
@@ -314,7 +317,7 @@ def file_stubs(file):
             kind = None
             if python and DEF.match(code):
                 kind = python_body(rows, index)
-            if kind is None and code.strip():
+            if kind is None and code.strip() and not inline_tests:
                 for pattern, suffixes, label in LINE_STUBS:
                     if file.path.endswith(suffixes) and pattern.search(QUOTED.sub('""', code)):
                         kind = label

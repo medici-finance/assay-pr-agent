@@ -135,7 +135,7 @@ class StubTests(unittest.TestCase):
         self.assertEqual(stub_kinds(
             added("app/a.py", "def total(items) -> int:", "    pass"),
             added("app/b.py", "def total(items):", '    """Sum them."""', "    raise NotImplementedError"),
-            added("app/c.py", "def total(items):", "    # TODO", "    pass"),
+            added("app/c.py", "def total(items):", "    # TODO: implement", "    pass"),
             added("app/d.py", "def load():", "    raise ValueError('TODO: read the file')"),
             added("app/e.py", "x = compute()  # TODO: implement caching"),
             added("app/f.rs", "fn load() -> u8 {", "    unimplemented!()", "}"),
@@ -196,6 +196,11 @@ class StubTests(unittest.TestCase):
                   "        raise NotImplementedError('read-only store')"),
             added("app/y.py", "class Repository(", "    ABC,", "):", "    def load(self):",
                   "        raise NotImplementedError"),
+            added("app/ab.rs", "#[cfg(test)]", "mod tests {", "    fn unused(&self) { unimplemented!() }", "}"),
+            added("app/ac.py", "@singledispatch", "def render(obj):", "    raise NotImplementedError"),
+            added("app/ad.py", "def setup_legacy_hooks():", "    # TODO: remove after 2.0", "    pass"),
+            added("app/ae.py", "def on_event(evt):  # callback -> bool expected by caller", "    pass"),
+            added("app/af.py", 'raise ValidationError("todo: title is required")'),
             # Methods are left alone: an informal interface or a refused operation looks the same.
             added("app/k.py", "class Store:", "    def load(self):", "        raise NotImplementedError()"),
             added("app/z.py", "class Exporter:", "    def export(self, data) -> bytes:", "        pass"),
