@@ -124,27 +124,18 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
   the Deployment sets `nodeSelector: kubernetes.io/arch: amd64`), published by
   `.github/workflows/laya-container.yml` from `main` only. The weights, ONNX Runtime and the
   exported graph are in the image; the pod downloads nothing.
-- The Kustomization pins the image to an immutable `sha-<commit>` tag, so a
-  newer build is a changed pod template and applying it rolls the pod. To move
-  to a newer build, take the full sha of its commit (every publish pushes
-  `sha-<full commit>` next to `main` and `latest`) and set it in the
-  `images:` entry with kustomize, then apply. kustomize edits that one
-  structured field, so there is nothing to keep in step by hand. Run it from
-  the repository root, like the other commands here, and replace the sha with
-  the build you want:
+- The image is pinned once, on the `image:` line in `k8s/laya/deployment.yaml`,
+  as a published build's `sha-<commit>` tag plus its digest
+  (`…-laya:sha-<commit>@sha256:<digest>`). `kubectl apply -k` and a plain
+  `kubectl apply -f` therefore run the same immutable image. A newer build is
+  a changed pod template, so applying it rolls the pod. To move to a newer
+  build, take its full commit sha and digest (every publish's run log prints
+  `sha-<commit>: digest: sha256:…`; the registry has them too), replace that
+  line, and apply:
 
   ```sh
-  (cd k8s/laya && kustomize edit set image ghcr.io/medici-finance/assay-pr-agent-laya:sha-8b707b896fc7076b7a67dab6454f27906b0d386d@sha256:48420725b11e2511e28b29ace9488630326a3e60e01145464aa1902e015a6176)
   kubectl apply -k k8s/laya
   ```
-
-  `kustomize edit` needs the standalone `kustomize` binary. Without it, change
-  `newTag` in `kustomization.yaml` by hand. Apply this directory with
-  `kubectl apply -k`. The pin carries the build's tag and its digest. Every
-  publish's run log prints `sha-<commit>: digest: sha256:…`, or read it from
-  the registry. Put the same digest in the `image:` of `deployment.yaml`, so
-  that a plain `kubectl apply -f` pulls the same immutable build and never
-  rolls back past an `apply -k`. The tests fail when the two differ.
 - No authentication. The `laya` NetworkPolicy admits only pods of the
   `pr-agent` namespace, on port 8080, and denies all egress, DNS included.
   NetworkPolicy does not filter the kubelet's probes from the node.
