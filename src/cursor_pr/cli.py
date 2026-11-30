@@ -1583,15 +1583,19 @@ def settle(args, status, *, head=None, require_check=False, failure=None):
                 WHERE project=? AND number=? AND comment=? AND status='started'
                 AND (? != 'failed' OR fallback_status IS NULL OR ?)""",
                                  (status, head, *request_row(args), status, require_check))
-            settled_head = db.execute("SELECT head FROM requests WHERE project=? AND number=? AND comment=?",
-                                      request_row(args)).fetchone() if updated.rowcount == 1 else None
+            settled = db.execute("SELECT head, attempts FROM requests WHERE project=? AND number=? AND comment=?",
+                                 request_row(args)).fetchone() if updated.rowcount == 1 else None
+            settled_head = settled and settled[:1]
         if updated.rowcount == 1 and status == "failed" and failure in failures.PLAIN:
             # Read by the poller for the failure notice: the category only, never the detail. A transaction
             # of its own, so that no failure to keep it can undo how the review ended.
             try:
                 with open_queue(args) as db, db:
-                    db.execute(failures.SCHEMA)
-                    db.execute("INSERT OR REPLACE INTO request_failures VALUES (?,?,?,?)", (*request_row(args), failure))
+                    failures.ensure_schema(db)
+                    # Under the attempt this process settled, read in the settling transaction: a start the poller
+                    # makes in between has its own count, under which this category is never read.
+                    db.execute("""INSERT OR REPLACE INTO request_failures (project, number, comment, category, attempt)
+                        VALUES (?,?,?,?,?)""", (*request_row(args), failure, settled[1]))
             except (sqlite3.Error, ValueError, OSError) as err:
                 print(f"cursor-review: could not record why the review failed: {err}", file=sys.stderr)
         if updated.rowcount == 1 and (attempt_receipt := getattr(args, "replacement_receipt", None)):
