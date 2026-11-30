@@ -237,9 +237,11 @@ class SmokeScriptTests(unittest.TestCase):
         [service] = [c for c in calls if c.startswith("run -d ")]
         return service
 
-    def test_by_hand_it_tests_the_daemons_own_platform_and_may_pull(self):
+    def test_by_hand_it_keeps_the_amd64_default_and_may_pull(self):
+        # A standalone call on an arm64 daemon (the stub reports arm64) still tests an existing
+        # amd64-only image under emulation, as before arm64 images existed. CI passes its platform.
         service = self.run_smoke({})
-        self.assertEqual((option(service, "--platform"), option(service, "--pull")), ("linux/arm64", "missing"))
+        self.assertEqual((option(service, "--platform"), option(service, "--pull")), ("linux/amd64", "missing"))
 
     def test_the_publish_script_settings_win(self):
         service = self.run_smoke({"SMOKE_PLATFORM": "linux/amd64", "SMOKE_PULL": "never"})
