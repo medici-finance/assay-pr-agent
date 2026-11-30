@@ -73,7 +73,9 @@ def load(db, project, number):
         files, findings = json.loads(row[4]), json.loads(row[5])
     except ValueError:
         return None
-    if not (isinstance(files, dict) and isinstance(findings, list) and all(map(valid_sha, row[:3]))):
+    if not (isinstance(files, dict) and isinstance(findings, list) and all(map(valid_sha, row[:3]))
+            and isinstance(row[3], str) and type(row[6]) in (int, float)
+            and all(isinstance(value, str) for value in files.values())):
         return None
     return dict(head=row[0], target=row[1], merge_base=row[2], tier=row[3], files=files, findings=findings,
                 recorded=row[6])

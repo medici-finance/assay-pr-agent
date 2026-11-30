@@ -1683,7 +1683,7 @@ def automatic_delta_probe(args):
     """The scope decision of an automatic review in a project that opted into delta reviews, else None."""
     args.automatic_delta = args.automatic_delta_baseline = args.automatic_delta_candidate = None
     project = args.forge_project
-    if project.auto_review.scope != "delta":
+    if project.auto_review.scope != "delta" or args.visual or args.security:
         return None
     key, number, _ = request_row(args)
     reviewer = auto_delta.reviewer(args.tier, providers.provider(), args.model, buildinfo.version())
@@ -1714,7 +1714,7 @@ def record_delta_baseline(args, report):
     try:
         with open_queue(args) as db, db:
             auto_delta.record(db, key, number, candidate, report["findings"])
-    except (sqlite3.Error, OSError) as err:
+    except (sqlite3.Error, OSError, TypeError, ValueError) as err:
         # The review is posted. The next automatic review is then compared with an older one, or is full.
         print(f"cursor-review: could not record the automatic review baseline: {err}", file=sys.stderr)
 

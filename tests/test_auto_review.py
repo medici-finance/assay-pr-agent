@@ -1161,5 +1161,9 @@ class DeltaReviewTests(unittest.TestCase):
         with sqlite3.connect(":memory:") as db:
             cli.auto_delta.record(db, "p", 3, candidate, [FINDING])
             self.assertEqual(len(cli.auto_delta.load(db, "p", 3)["findings"]), 1)
+            # A record whose time cannot be shown is no record: the review is full, not a failed comment.
+            db.execute("UPDATE automatic_review_baselines SET recorded='yesterday'")
+            self.assertIsNone(cli.auto_delta.load(db, "p", 3))
+            cli.auto_delta.record(db, "p", 3, candidate, [FINDING])
             cli.auto_delta.record(db, "p", 3, candidate, [FINDING] * (cli.auto_delta.MAX_CARRIED_FINDINGS + 1))
             self.assertIsNone(cli.auto_delta.load(db, "p", 3))
