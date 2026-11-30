@@ -951,8 +951,12 @@ def render_publication(format_summary, report, max_bytes):
     fitted_footer = comment_text(receipt.footer([fitted_cost, coverage], report["receipt"]))
     content = text.removesuffix(fitted_footer)
     text = content + comment_text(receipt.footer([cost, coverage], report["receipt"]))
-    legacy_body = receipt.dedupe_body(format_summary([]), report)
-    visible = content + comment_text(receipt.footer([coverage], report["receipt"]))
+    # The retry keys keep the plain attribution line, so a repeat of the same review at the same head after
+    # an upgrade, whose line names another version, is still recognized as already posted.
+    plain = format_summary([])
+    plain = plain.removesuffix(comment_text(receipt.footer([], report["receipt"]))) + comment_text(receipt.footer([]))
+    legacy_body = receipt.dedupe_body(plain, report)
+    visible = content + comment_text(receipt.footer([coverage]))
     return text, {"dedupe_body": visible, "legacy_dedupe_body": legacy_body}
 
 

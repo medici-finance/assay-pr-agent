@@ -142,6 +142,7 @@ class ReviewTests(unittest.TestCase):
              patch.object(cli, "post_comment", side_effect=lambda *args, **kwargs: self.posts.append(args[3])):
             report, _ = cli.run_request(args)
             cli.publish("org/repo#1", report["head"], report)
+        self.report = report
         return report, self.posts[-1]
 
     def test_a_reported_model_is_named_in_the_report_receipt_and_comment(self):
@@ -200,6 +201,25 @@ class ReviewTests(unittest.TestCase):
                          [["claude-sonnet-5-5"], ["claude-haiku-4-5"], ["claude-sonnet-5-5"], [], None])
         self.assertEqual(receipt.models_record(args.models_used),
                          {"models": ["claude-sonnet-5-5", "claude-haiku-4-5"], "provider_default_model": True})
+
+    def test_an_upgrade_does_not_repost_the_same_review(self):
+        # The retry keys a summary is posted under do not change with the version or the models it names.
+        _, before = self.run_review(reported=["claude-sonnet-5-5"])
+        keys = []
+        with patch.object(cli, "post_comment", side_effect=lambda *args, **kwargs: keys.append(kwargs)):
+            for version, models in (("v0.11.0", ["claude-sonnet-5-5"]), ("main@c9c6c72", ["claude-opus-5-5"])):
+                report = dict(self.report, agent_version=version, models=models)
+                report["receipt"] = receipt.build(report)
+                cli.publish("org/repo#1", HEAD, report)
+            plain = {key: value for key, value in self.report.items()
+                     if key not in ("agent_version", "models", "provider_default_model")}
+            plain["receipt"] = receipt.build(plain)
+            cli.publish("org/repo#1", HEAD, plain)
+        self.assertEqual(keys[0], keys[1])
+        self.assertEqual(keys[0], keys[2])
+        self.assertIn(providers.ATTRIBUTION, keys[0]["dedupe_body"])
+        self.assertIn(providers.ATTRIBUTION, keys[0]["legacy_dedupe_body"])
+        self.assertNotIn("claude-sonnet", keys[0]["dedupe_body"] + keys[0]["legacy_dedupe_body"])
 
     def test_a_replacement_review_reports_the_models_of_both_attempts(self):
         first = {"agent_version": "v0.11.0", "model_invocations": 1, "model_usage": None, "provider": "claude",
