@@ -45,7 +45,7 @@ def _git(repo, deadline, *args):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError("history signal time budget exhausted")
-    # A partial clone would fetch the trees it lacks: the reads stay local and fail instead.
+    # A partial clone would fetch the trees it lacks: from Git 2.44 the reads stay local and fail instead.
     return run(["git", "--literal-pathspecs", "-C", str(repo), "--no-replace-objects", "-c", "log.showSignature=false",
                 "-c", "log.showRoot=true", "-c", "log.follow=false", *args], timeout=remaining,
                env=dict(os.environ, GIT_NO_LAZY_FETCH="1"))
