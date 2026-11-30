@@ -1,0 +1,43 @@
+name: Promote release tag
+# workflow_run always runs this file from the default branch, never the tag's copy, so the
+# code holding the package-write token is main's. It builds nothing: for each image it checks
+# that the tag names the run's commit and that the commit is on main, waits for the
+# sha-<commit> build main published, and copies that manifest unchanged to the tag
+# (ci/publish-image.sh, PUBLISH_MODE=promote).
+on:
+  workflow_run:
+    workflows: ["Release tag pushed"]
+    types: [completed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: promote-release-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    if: >-
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      # The default branch: no ref from the payload is ever checked out or executed.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Promote sha-<commit> to the tag for both images
+        env:
+          PUBLISH_MODE: promote
+          REF_KIND: tag
+          REF_NAME: ${{ github.event.workflow_run.head_branch }}
+          COMMIT_SHA: ${{ github.event.workflow_run.head_sha }}
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          IMAGE_REPOSITORY="ghcr.io/${GITHUB_REPOSITORY,,}" ci/publish-image.sh
+          IMAGE_REPOSITORY="ghcr.io/${GITHUB_REPOSITORY,,}-laya" ci/publish-image.sh

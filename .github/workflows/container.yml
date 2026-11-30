@@ -1,8 +1,10 @@
 name: Publish review container
+# Builds from main only. A tag push runs the workflow file at the tagged commit, which may
+# never have been reviewed, so tags never build: release-tag.yml and promote-release.yml
+# give a tag the digest main already published for its commit.
 on:
   push:
     branches: [main]
-    tags: ['**']
 
 permissions:
   contents: read

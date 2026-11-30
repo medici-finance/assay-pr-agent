@@ -1,11 +1,11 @@
 name: Publish Laya service container
-# Built the way container.yml builds the reviewer image: every push to main and every tag,
-# through ci/publish-image.sh, so :main, :latest, :sha-<commit> and the release tag exist
-# for Laya exactly as for the reviewer.
+# Built the way container.yml builds the reviewer image: every push to main, through
+# ci/publish-image.sh, so :main, :latest and :sha-<commit> exist for Laya exactly as for the
+# reviewer. Release tags are promoted from sha-<commit> by promote-release.yml, as for the
+# reviewer; no tag builds.
 on:
   push:
     branches: [main]
-    tags: ['**']
   # A pull request that touches the service builds it (its Go tests run in the build) and
   # smoke-tests it, without pushing, so a broken service does not first fail on main.
   pull_request:
@@ -43,8 +43,8 @@ jobs:
           ci/smoke-laya.sh laya-service:pr
 
   publish:
-    # Pushes only reach this workflow for main and tags (see on: above); no pull request
-    # gets packages: write or the publishing runner.
+    # Pushes only reach this workflow for main (see on: above); no pull request gets
+    # packages: write or the publishing runner.
     if: github.event_name == 'push'
     runs-on: ${{ vars.CONTAINER_RUNNER || 'ubuntu-latest' }}
     permissions:

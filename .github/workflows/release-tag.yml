@@ -1,0 +1,19 @@
+name: Release tag pushed
+# Runs from the tagged commit's own copy of this file, which may never have been reviewed:
+# so it holds no permission, reads no secret and checks nothing out. It only exists so that
+# promote-release.yml, a workflow_run workflow that always runs from the default branch,
+# starts for the tag.
+on:
+  push:
+    tags: ['**']
+
+permissions: {}
+
+jobs:
+  observe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Hand the tag to promote-release.yml
+        env:
+          TAG: ${{ github.ref_name }}
+        run: printf 'tag %s pushed; promote-release.yml promotes it from main\n' "$TAG"

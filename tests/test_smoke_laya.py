@@ -116,15 +116,16 @@ class PublishOrderTests(unittest.TestCase):
         return load("laya-container.yml"), load("container.yml")
 
     def test_laya_publishes_on_the_same_pushes_as_the_reviewer_image(self):
-        # Every main commit and every tag, with no paths filter: :main, :sha-<commit> and the
-        # release tag exist for Laya exactly as for the reviewer (PyYAML reads `on` as True).
+        # Every main commit, with no paths filter: :main and :sha-<commit> exist for Laya
+        # exactly as for the reviewer; release tags are promoted for both by
+        # promote-release.yml (PyYAML reads `on` as True).
         laya, reviewer = self.workflows()
         self.assertEqual(laya[True]["push"], reviewer[True]["push"])
-        self.assertEqual(laya[True]["push"], {"branches": ["main"], "tags": ["**"]})
+        self.assertEqual(laya[True]["push"], {"branches": ["main"]})
         self.assertNotIn("workflow_dispatch", laya[True])
 
-    def test_only_pushes_to_main_or_a_tag_reach_the_publishing_job(self):
-        # The workflow's push trigger is main and tags only, so gating the job on the push
+    def test_only_pushes_to_main_reach_the_publishing_job(self):
+        # The workflow's push trigger is main only, so gating the job on the push
         # event keeps every pull request (and, with no dispatch trigger, every other branch)
         # away from packages: write and the publishing runner.
         laya, _ = self.workflows()

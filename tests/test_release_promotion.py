@@ -1,0 +1,246 @@
+"""Release tags promote the build main already published; they never build.
+
+A tag push runs the workflow file at the tagged commit, so a tag on an unmerged commit could
+run any code with the package-write token. Instead the tag's own workflow does nothing and
+holds no permission, and a workflow_run workflow, which always runs from the default branch,
+checks that the tag's commit is on main and copies the existing sha-<commit> manifest, byte for
+byte, to the release tag. CI streams `.github/workflows` and `ci/` next to the tests.
+"""
+import hashlib
+import http.server
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+WORKFLOWS = ROOT / ".github" / "workflows"
+SCRIPT = ROOT / "ci" / "publish-image.sh"
+COMMIT = "0123456789abcdef0123456789abcdef01234567"
+
+
+def load(name):
+    return yaml.safe_load((WORKFLOWS / name).read_text())
+
+
+class FakeRegistry:
+    """Just enough of the OCI distribution API (and GHCR's token endpoint) for promotion."""
+
+    MANIFEST = json.dumps({"schemaVersion": 2, "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+                           "config": {"digest": "sha256:" + "c" * 64, "size": 1}, "layers": []},
+                          indent=3).encode()
+    TYPE = "application/vnd.docker.distribution.manifest.v2+json"
+
+    def __init__(self, path="medici-finance/assay-pr-agent", missing_polls=0):
+        self.path = path
+        self.manifests = {}
+        self.missing_polls = missing_polls
+        self.puts = []
+        registry = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def reply(self, status, body=b"", headers=()):
+                self.send_response(status)
+                for key, value in headers:
+                    self.send_header(key, value)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(body)
+
+            def authorized(self):
+                return self.headers.get("Authorization") == "Bearer push-token"
+
+            def manifest_ref(self):
+                match = re.fullmatch(r"/v2/(.+)/manifests/([^/]+)", self.path)
+                if not match or match.group(1) != registry.path:
+                    return None
+                return match.group(2)
+
+            def do_GET(self):
+                if self.path.startswith("/token?"):
+                    if self.headers.get("Authorization", "").startswith("Basic "):
+                        return self.reply(200, json.dumps({"token": "push-token"}).encode())
+                    return self.reply(401)
+                ref = self.manifest_ref()
+                if ref is None or not self.authorized():
+                    return self.reply(401 if ref else 404)
+                if ref.startswith("sha-") and registry.missing_polls > 0:
+                    registry.missing_polls -= 1
+                    return self.reply(404)
+                stored = registry.manifests.get(ref)
+                if stored is None:
+                    return self.reply(404)
+                body, kind = stored
+                digest = "sha256:" + hashlib.sha256(body).hexdigest()
+                return self.reply(200, body, [("Content-Type", kind), ("Docker-Content-Digest", digest)])
+
+            do_HEAD = do_GET
+
+            def do_PUT(self):
+                ref = self.manifest_ref()
+                if ref is None or not self.authorized():
+                    return self.reply(401)
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                registry.manifests[ref] = (body, self.headers["Content-Type"])
+                registry.puts.append(ref)
+                digest = "sha256:" + hashlib.sha256(body).hexdigest()
+                return self.reply(201, b"", [("Docker-Content-Digest", digest)])
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = "http://127.0.0.1:%d" % self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def git(repo, *args):
+    env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+           "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+    return subprocess.run(["git", "-C", repo, *args], check=True, capture_output=True, text=True,
+                          env=env).stdout.strip()
+
+
+@unittest.skipUnless(shutil.which("curl") and shutil.which("git"), "promotion uses curl and git")
+class PromotionTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        # "origin" is a bare repository; the checkout below plays the workflow's checkout of main.
+        self.origin = os.path.join(self.tmp.name, "origin.git")
+        self.work = os.path.join(self.tmp.name, "work")
+        subprocess.run(["git", "init", "-q", "--bare", self.origin], check=True)
+        subprocess.run(["git", "init", "-q", "-b", "main", self.work], check=True)
+        git(self.work, "commit", "-q", "--allow-empty", "-m", "on main")
+        self.on_main = git(self.work, "rev-parse", "HEAD")
+        git(self.work, "remote", "add", "origin", self.origin)
+        git(self.work, "push", "-q", "origin", "main")
+        git(self.work, "checkout", "-q", "-b", "side")
+        git(self.work, "commit", "-q", "--allow-empty", "-m", "never merged")
+        self.off_main = git(self.work, "rev-parse", "HEAD")
+        git(self.work, "tag", "v1.2.3", self.on_main)
+        git(self.work, "tag", "v9.9.9", self.off_main)
+        git(self.work, "push", "-q", "origin", "side", "v1.2.3", "v9.9.9")
+        git(self.work, "checkout", "-q", "main")
+        git(self.work, "tag", "-d", "v1.2.3", "v9.9.9")  # the promote step fetches them itself
+        self.registry = FakeRegistry()
+        self.addCleanup(self.registry.close)
+
+    def promote(self, tag, commit, **extra):
+        env = {"PATH": os.environ["PATH"], "PUBLISH_MODE": "promote", "REF_KIND": "tag", "REF_NAME": tag,
+               "COMMIT_SHA": commit, "IMAGE_REPOSITORY": "ghcr.io/medici-finance/assay-pr-agent",
+               "REGISTRY_URL": self.registry.url, "REGISTRY_USER": "bot", "REGISTRY_TOKEN": "secret",
+               "PROMOTE_WAIT_SECONDS": "3", "PROMOTE_POLL_SECONDS": "1", **extra}
+        return subprocess.run(["sh", str(SCRIPT)], cwd=self.work, capture_output=True, text=True, env=env)
+
+    def publish_sha(self, commit):
+        self.registry.manifests["sha-" + commit] = (FakeRegistry.MANIFEST, FakeRegistry.TYPE)
+
+    def test_a_tag_on_main_gets_the_exact_manifest_of_its_commit(self):
+        self.publish_sha(self.on_main)
+        run = self.promote("v1.2.3", self.on_main)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(self.registry.manifests["v1.2.3"], (FakeRegistry.MANIFEST, FakeRegistry.TYPE))
+        digest = "sha256:" + hashlib.sha256(FakeRegistry.MANIFEST).hexdigest()
+        self.assertIn("v1.2.3: digest: " + digest, run.stdout)
+        self.assertEqual(self.registry.puts, ["v1.2.3"], "a tag run publishes nothing else")
+
+    def test_it_waits_for_main_to_publish_the_commit(self):
+        self.publish_sha(self.on_main)
+        self.registry.missing_polls = 2
+        run = self.promote("v1.2.3", self.on_main, PROMOTE_WAIT_SECONDS="10")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("v1.2.3", self.registry.manifests)
+
+    def test_it_gives_up_when_main_never_published_the_commit(self):
+        run = self.promote("v1.2.3", self.on_main)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertEqual(self.registry.puts, [])
+
+    def test_a_tag_off_main_is_refused(self):
+        self.publish_sha(self.off_main)
+        run = self.promote("v9.9.9", self.off_main)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("not on main", run.stderr)
+        self.assertEqual(self.registry.puts, [])
+
+    def test_a_commit_that_is_not_the_tag_is_refused(self):
+        # The workflow_run payload names a tag and a commit; both must agree with the repository.
+        self.publish_sha(self.on_main)
+        run = self.promote("v9.9.9", self.on_main)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertEqual(self.registry.puts, [])
+
+    def test_a_tag_outside_the_registry_grammar_maps_to_git_ref(self):
+        git(self.work, "tag", "release/2026", self.on_main)
+        git(self.work, "push", "-q", "origin", "release/2026")
+        git(self.work, "tag", "-d", "release/2026")
+        self.publish_sha(self.on_main)
+        run = self.promote("release/2026", self.on_main)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        alias = "git-ref-" + hashlib.sha256(b"release/2026").hexdigest()[:32]
+        self.assertEqual(self.registry.puts, [alias])
+        self.assertIn(alias + ": digest:", run.stdout)
+
+
+class WorkflowTests(unittest.TestCase):
+    def test_build_workflows_publish_from_main_only(self):
+        # Tags no longer build: neither image workflow runs on a tag push.
+        for name in ("container.yml", "laya-container.yml"):
+            with self.subTest(name):
+                self.assertEqual(load(name)[True]["push"], {"branches": ["main"]})
+
+    def test_the_tag_workflow_holds_nothing(self):
+        # It runs from the tagged commit, so it gets no permission, no secret and no checkout;
+        # it only exists to trigger the promotion.
+        tag = load("release-tag.yml")
+        self.assertEqual(tag["name"], "Release tag pushed")
+        self.assertEqual(tag[True], {"push": {"tags": ["**"]}})
+        self.assertEqual(tag["permissions"], {})
+        text = (WORKFLOWS / "release-tag.yml").read_text()
+        self.assertNotIn("secrets.", text)
+        self.assertNotIn("actions/checkout", text)
+
+    def test_promotion_runs_from_main_and_only_promotes(self):
+        promote = load("promote-release.yml")
+        # workflow_run always runs the default branch's copy of this file.
+        self.assertEqual(promote[True], {"workflow_run": {"workflows": ["Release tag pushed"],
+                                                          "types": ["completed"]}})
+        self.assertEqual(promote["permissions"], {"contents": "read"})
+        [job] = promote["jobs"].values()
+        condition = re.sub(r"\s+", " ", job["if"])
+        self.assertIn("github.event.workflow_run.event == 'push'", condition)
+        self.assertIn("github.event.workflow_run.conclusion == 'success'", condition)
+        self.assertEqual(job["permissions"], {"contents": "read", "packages": "write"})
+        checkout = job["steps"][0]
+        self.assertTrue(checkout["uses"].startswith("actions/checkout@"))
+        self.assertNotIn("ref", checkout.get("with", {}), "check out the default branch, never the tag")
+        self.assertFalse(checkout["with"]["persist-credentials"])
+        [step] = [s for s in job["steps"] if "ci/publish-image.sh" in s.get("run", "")]
+        self.assertEqual(step["env"]["PUBLISH_MODE"], "promote")
+        self.assertEqual(step["env"]["REF_NAME"], "${{ github.event.workflow_run.head_branch }}")
+        self.assertEqual(step["env"]["COMMIT_SHA"], "${{ github.event.workflow_run.head_sha }}")
+        # Payload values reach the shell only through env, never interpolated into the script.
+        self.assertNotIn("${{", step["run"])
+        for repository in ('"ghcr.io/${GITHUB_REPOSITORY,,}"', '"ghcr.io/${GITHUB_REPOSITORY,,}-laya"'):
+            self.assertIn("IMAGE_REPOSITORY=%s ci/publish-image.sh" % repository, step["run"])
+
+    def test_ci_streams_the_workflow_files_these_tests_read(self):
+        script = SCRIPT.read_text()
+        self.assertIn(".github/workflows", script[script.index("tar "):script.index("docker run -i")])
+
+
+if __name__ == "__main__":
+    unittest.main()
