@@ -250,17 +250,27 @@ def touches(file, mentioned):
     return stems_meet(words(changed), wanted)
 
 
+TEST_TOKEN = re.compile(r"(?:^|[._-])(?:tests?|specs?)(?:$|[._-])")
+TEST_DIRECTORY = re.compile(r"(?:^|/)(?:tests?|__tests__|specs?|testing|fixtures?|examples?|samples?|demos?|mocks?|"
+                            r"e2e|cypress|it|t|features?)/", re.IGNORECASE)
+
+
 def anchors(path, mentioned, text):
     """Whether a named file can anchor the scope check. A file that may be a test anchors only when the title or
     description names it whole, as `test_cache` or `test_cache.py`: a shared word such as "tests" or "expiry"
-    would otherwise make every change that adds tests look scoped to its test directory."""
+    would otherwise make every change that adds tests look scoped to its test directory. A file under a test
+    directory without a test token in its name never anchors it."""
     if "/" not in path or DOC_PATH.search(path) or MANIFEST.search(path) or VENDORED.search(path) \
             or any(part.startswith(".") for part in path.split("/")):
         return False
-    if is_test(path):
-        stem = path.rsplit("/", 1)[-1].split(".", 1)[0].lower()
-        return len(stem) >= 4 and re.search(rf"(?<![\w]){re.escape(stem)}(?![\w])", text.lower()) is not None
-    return named(path, mentioned)
+    directory, _, base = path.rpartition("/")
+    stem = base.rsplit(".", 1)[0].lower()
+    if TEST_TOKEN.search(stem):
+        # A test file by its own name, such as test_cache or login.test: only the whole name anchors it.
+        return re.search(rf"(?<![\w.]){re.escape(stem)}(?![\w])", text.lower()) is not None
+    if TEST_DIRECTORY.search(directory + "/"):
+        return False  # A test, fixture or example named after the code it covers, such as test/expiry.js.
+    return named(path, mentioned)  # A source file the broad test match also caught, such as latest.py.
 
 
 def scope(files, title, description):
@@ -271,9 +281,9 @@ def scope(files, title, description):
         return None, (f"the change has more than {SCOPE_FILES} source files or {SCOPE_ALL_FILES} files in all, or the "
                       f"description more than {SCOPE_WORDS} distinct words, past the check's bound")
     named_paths = [path for path in candidates if named(path, mentioned)]
-    # A named source or test file below the root marks its area and lets the check apply. A test file counts
-    # only when named by a word other than test or spec, which "adds tests" would otherwise match everywhere;
-    # documentation, dot-directories, manifests and vendored code never anchor the check.
+    # A named source file below the root marks its area and lets the check apply; a test file does only when
+    # the description names it whole (see anchors). Documentation, dot-directories, manifests and vendored
+    # code never anchor the check.
     areas = {area(f.path) for f in files if anchors(f.path, mentioned, title + "\n" + description)}
     if not areas:
         return None, "the title and description name none of the changed files below the repository root"

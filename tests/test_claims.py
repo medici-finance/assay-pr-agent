@@ -80,6 +80,10 @@ class TestsClaimedTests(unittest.TestCase):
         for title, description, files in (
                 ("Fix flaky expiry", "Includes tests.",
                  [added("tests/test_expiry.py", "x"), added("src/auth/session.py", "x")]),
+                ("Fix flaky expiry", "Includes tests.",
+                 [added("test/expiry.js", "x"), added("src/auth/session.js", "x")]),
+                ("Fix flaky expiry", "Includes tests.",
+                 [added("__tests__/expiry.js", "x"), added("src/auth/session.js", "x")]),
                 ("Update CI workflow", "Small runner fix.",
                  [added(".github/workflows/ci.yml", "x"), added("src/app/run.py", "x")]),
                 ("Regenerate protobuf", "Regenerated.",
@@ -90,7 +94,7 @@ class TestsClaimedTests(unittest.TestCase):
                 self.assertEqual(checks(result, "scope"), [])
 
     def test_follow_ups_from_164_mixed_triple_quotes_leave_the_hunk_unread(self):
-        patch_text = ('@@ -10,3 +10,6 @@\n     Example:\n+    # TODO: implement parsing\n     """\n'
+        patch_text = ('@@ -10,4 +10,6 @@\n     Example:\n+    # TODO: implement parsing\n     """\n'
                       "     x = " + "'" * 3 + "\n+    # TODO: implement more\n     \n")
         self.assertEqual(stub_kinds(source.File("app/doc.py", patch_text, "modified")), [])
 
