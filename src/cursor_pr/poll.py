@@ -128,7 +128,7 @@ class Jobs:
                 last_failed REAL NOT NULL DEFAULT 0, PRIMARY KEY(project, number, head))""")
             if "last_failed" not in {row[1] for row in db.execute("PRAGMA table_info(automatic_review_failures)")}:
                 db.execute("ALTER TABLE automatic_review_failures ADD COLUMN last_failed REAL NOT NULL DEFAULT 0")
-            db.execute(failures.SCHEMA)
+            failures.ensure_schema(db)
             db.execute(auto_preferences.SCHEMA)
             db.execute(auto_preferences.CLOSURES)
             db.execute(auto_preferences.UNVERIFIED)
@@ -474,9 +474,8 @@ class Jobs:
                     SELECT rowid FROM requests WHERE status='queued' AND (?1 IS NULL OR (comment=0)=?1)
                     ORDER BY comment=0, rowid LIMIT 1)
                     RETURNING project, number, comment""", (automatic,)).fetchone()
-            if started is not None:
-                # A start of its own: an earlier attempt's failure is not why this one ends.
-                db.execute("DELETE FROM request_failures WHERE project=? AND number=? AND comment=?", started)
+            # An earlier attempt's failure is not why this one ends, and nothing needs clearing for that:
+            # a category is read only under the attempt that wrote it.
             return started
 
     def failure(self, job):
@@ -484,8 +483,10 @@ class Jobs:
         read: a notice then has its generic text, and is never held back for it."""
         try:
             with closing(sqlite3.connect(self.path)) as db:
-                row = db.execute("SELECT category FROM request_failures WHERE project=? AND number=? AND comment=?",
-                                 job).fetchone()
+                row = db.execute("""SELECT request_failures.category FROM request_failures
+                    JOIN requests USING (project, number, comment)
+                    WHERE project=? AND number=? AND comment=?
+                    AND request_failures.attempt=requests.attempts""", job).fetchone()
         except sqlite3.Error:
             log.warning("Could not read why %s #%d comment %d failed; its notice has the generic text", *job)
             return None
