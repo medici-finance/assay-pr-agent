@@ -75,12 +75,14 @@ def public_model(name):
                     break
         elif vertex := VERTEX.fullmatch(name):
             name = vertex["id"]
-        elif "arn:" in name.lower():
+        elif re.search(r"(?:^|/)arn:", name, re.IGNORECASE):
             return CUSTOM  # An ARN of any other shape: its colon fields name a region and an account.
-        if not PUBLIC.fullmatch(name) or ACCOUNT.search(name) or ADDRESS.search(name):
+        if not PUBLIC.fullmatch(name):
             return CUSTOM
+        # The checks below run on what would be shown: a namespace that is not shown cannot leak.
         namespace, slash, model = name.partition("/")
-        return name if not slash or namespace.lower() in PUBLIC_NAMESPACES else model
+        shown = name if not slash or namespace.lower() in PUBLIC_NAMESPACES else model
+        return CUSTOM if ACCOUNT.search(shown) or ADDRESS.search(shown) else shown
     except Exception:  # Attribution never fails a review.
         return CUSTOM
 

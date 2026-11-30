@@ -157,6 +157,10 @@ class ReportedModelTests(unittest.TestCase):
             "claude-opus-4-6[1m]": "claude-opus-4-6[1m]",
             "gemini-1.5-pro@001": "gemini-1.5-pro@001", "meta-llama/Llama-3.1-8B": "meta-llama/Llama-3.1-8B",
             "ollama/llama3:8b": "llama3:8b",
+            # A namespace that is not shown is not checked: only the model segment is.
+            "cognitivecomputations/dolphin-mixtral-8x22b": "dolphin-mixtral-8x22b",
+            # `arn:` inside a model ID is not an ARN.
+            "deep-learn:7b": "deep-learn:7b", "yarn:7b": "yarn:7b",
             "claude-sonnet-4-5@20250929": "claude-sonnet-4-5@20250929",
             "gpt-5.1-codex": "gpt-5.1-codex",
             "llama3.2": "llama3.2", "qwen2.5-coder": "qwen2.5-coder", "llama3:8b": "llama3:8b",
