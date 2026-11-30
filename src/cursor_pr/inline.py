@@ -237,7 +237,7 @@ def post(address, value, project, state, rows, progress, *, before_post=None):
                 batch = batch[:int(refused[1]) - 1] + batch[int(refused[1]):]
                 progress.refused += 1
             if not batch:
-                return False
+                return None  # Every row was refused and counted; nothing of it was sent.
             outcomes = settled(answer, batch)
             keep(outcomes, held, receipts, progress)
             if error := answer.get("error"):
@@ -254,9 +254,12 @@ def post(address, value, project, state, rows, progress, *, before_post=None):
         # additionally recheck authorization before every individual helper write.
         batches = ([row] for row in rows) if before_post is not None else (rows,)
         deadline = time.monotonic() + TIMEOUT
-        all_present = True
+        # A run is already present only when something was sent and all of it was there.
+        results = []
         for batch in batches:
-            all_present = publish_batch(batch, deadline) and all_present
+            if (result := publish_batch(batch, deadline)) is not None:
+                results.append(result)
+        all_present = bool(results) and all(results)
     if progress.posted:
         return "posted"
     return "already-present" if all_present else "failed"

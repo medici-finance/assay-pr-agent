@@ -460,6 +460,30 @@ class AutomaticReviewTests(unittest.TestCase):
                     self.fail("accepted a moved branch")
             self.assertEqual(fetch.call_count, 2)
 
+    def test_managed_target_fetch_accepts_a_recorded_base_behind_the_branch_tip(self):
+        # GitHub's recorded base SHA can trail the target branch after later merges to it.
+        base, _, head = self.history()
+        upstream = self.state / "upstream"
+        subprocess.run(["git", "clone", "-q", "--no-local", str(self.state), str(upstream)], check=True)
+        subprocess.run(["git", "-C", str(upstream), "checkout", "-q", "-b", "release/stable", base], check=True)
+        commit = ["git", "-C", str(upstream), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                  "commit", "--allow-empty", "-qm"]
+        subprocess.run(commit + ["recorded base"], check=True)
+        target = subprocess.check_output(["git", "-C", str(upstream), "rev-parse", "HEAD"], text=True).strip()
+        subprocess.run(commit + ["merged later"], check=True)
+        project = replace(self.project, managed=True)
+
+        def sync(provider, url, directory, ref, depth, password, cwd):
+            subprocess.run(["git", "clone", "-q", "--no-local", "--branch", "release/stable",
+                            str(upstream), str(directory / "current")], check=True)
+
+        with patch("cursor_pr.sync.reviewer_token_file", return_value="fixture-file"), \
+             patch("cursor_pr.sync.sync_ref", side_effect=sync):
+            with target_checkout(self.state, self.state, project, "release/stable", target) as repo:
+                diff = automatic_git_change(repo, self.state, self.detail(headSha=head, baseRef="release/stable"),
+                                            target)
+                self.assertEqual((diff.head, diff.base, diff.patch_base), (head, target, base))
+
     def test_managed_source_and_target_shallow_tips_fall_back_to_verified_full_history(self):
         base, _, head = self.history()
         topic = self.git("branch", "--show-current")

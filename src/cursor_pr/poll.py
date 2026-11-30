@@ -186,8 +186,8 @@ class Jobs:
                               (project, number)).fetchone() is not None
 
     def enqueue_automatic(self, project, number, head, *, once):
-        # Zero identifies the automatic slot. Actual comments are positive and native check IDs use
-        # negative keys. Preserve waiting rows, but give an eligible retry a new place at the tail.
+        # Zero identifies the automatic slot; comment requests are positive forge comment IDs.
+        # Preserve waiting rows, but give an eligible retry a new place at the tail.
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("""INSERT OR REPLACE INTO requests(project, number, comment, status, head)
                 SELECT ?1, ?2, 0, 'queued', ?3 WHERE NOT EXISTS(
