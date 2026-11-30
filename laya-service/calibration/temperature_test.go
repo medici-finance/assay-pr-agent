@@ -175,3 +175,76 @@ func TestMeasureUsesTheGivenAnswerOnATie(t *testing.T) {
 		t.Errorf("without an answer the first maximum is the pick, got accuracy %v", m.Accuracy)
 	}
 }
+
+func TestMeasureScalesEachOrderThenAverages(t *testing.T) {
+	// What callers do: calibrate each order's answer, then average the two.
+	orders := [][]float64{{0.9, 0.1}, {0.3, 0.7}}
+	ex := []Example{{P: []float64{0.6, 0.4}, Orders: orders, Label: 0}}
+	a, b := Apply(orders[0], 2), Apply(orders[1], 2)
+	want := -math.Log((a[0] + b[0]) / 2)
+	if got := Measure(ex, 2).NLL; math.Abs(got-want) > 1e-12 {
+		t.Errorf("NLL %v, want %v (scale each order, then average)", got, want)
+	}
+	if got := -math.Log(Apply(ex[0].P, 2)[0]); math.Abs(got-want) < 1e-3 {
+		t.Fatalf("the test does not tell the two calculations apart: %v vs %v", got, want)
+	}
+}
+
+func TestWithOrdersTheJudgedAnswerIsTheCallersPick(t *testing.T) {
+	// One order sharply favours a, the other mildly favours b over c: the raw average picks a,
+	// but after a large temperature the calibrated average picks c, which is what a caller reads.
+	orders := [][]float64{{0.97, 0.01, 0.02}, {0.0, 0.55, 0.45}}
+	ex := Example{P: []float64{0.485, 0.28, 0.235}, Orders: orders, Label: 2, Answer: 0, Answered: true}
+	q := ex.Calibrated(10)
+	if !(q[2] > q[0] && q[2] > q[1]) {
+		t.Fatalf("the test does not reach a changed pick: %v", q)
+	}
+	if m := Measure([]Example{ex}, 10); m.Accuracy != 1 {
+		t.Errorf("accuracy %v; the caller's pick at T=10 is c, the right option", m.Accuracy)
+	}
+	if m := Measure([]Example{ex}, 1); m.Accuracy != 0 {
+		t.Errorf("accuracy %v at T=1, where the pick is the answered a", m.Accuracy)
+	}
+}
+
+func TestARawTieKeepsTheServicesPickAfterCalibratingEachOrder(t *testing.T) {
+	// Each order's rounded probabilities sum to 1.0001 and 0.9999; their raw average ties at
+	// 0.5/0.5, and laya answered a. Renormalising each order moves the tie by about 1e-6.
+	orders := [][]float64{{0.5064, 0.4937}, {0.4936, 0.5063}}
+	ex := Example{P: []float64{0.5, 0.5}, Orders: orders, Label: 0, Answer: 0, Answered: true}
+	if m := Measure([]Example{ex}, 1); m.Accuracy != 1 {
+		t.Errorf("accuracy %v; a tie of rounded probabilities is the service's pick", m.Accuracy)
+	}
+}
+
+func TestTheTieToleranceAppliesOnlyToARawTie(t *testing.T) {
+	// No raw tie: laya answered a (0.367 against 0.354). At T=2 the calibrated average puts b
+	// ahead of a by less than 1e-4; a caller reads b, so b is what is judged.
+	orders := [][]float64{{0.196, 0.2803, 0.5237}, {0.5383, 0.4268, 0.0349}}
+	ex := Example{P: []float64{0.36715, 0.35355, 0.2793}, Orders: orders, Label: 1, Answer: 0, Answered: true}
+	q := ex.Calibrated(2)
+	if !(q[1] > q[0] && q[1]-q[0] < tieTolerance) {
+		t.Fatalf("the test does not reach a near-tie: %v", q)
+	}
+	if m := Measure([]Example{ex}, 2); m.Accuracy != 1 {
+		t.Errorf("accuracy %v; without a raw tie the caller's pick b is judged", m.Accuracy)
+	}
+}
+
+func TestTheBaselineJudgesTheRawAverageAndItsPick(t *testing.T) {
+	// The reviewer's example: each order's rounded probabilities sum to 1.0001 and 0.9999. The
+	// raw average, which a caller without a calibration reads, puts a first (0.46245 vs 0.4624);
+	// renormalising each order would put b first. The uncalibrated baseline is the raw average.
+	orders := [][]float64{{0.9, 0.05, 0.0501}, {0.0249, 0.8748, 0.1002}}
+	ex := Example{P: []float64{0.46245, 0.4624, 0.07515}, Orders: orders, Label: 0, Answer: 0, Answered: true}
+	if m := Baseline([]Example{ex}); m.Accuracy != 1 {
+		t.Errorf("before accuracy %v; the raw average and the service's answer pick a, the right option", m.Accuracy)
+	}
+	if got, want := Baseline([]Example{ex}).NLL, -math.Log(Apply(ex.P, 1)[0]); math.Abs(got-want) > 1e-12 {
+		t.Errorf("before NLL %v, want the raw average's %v", got, want)
+	}
+	// A loaded calibration of exactly T = 1 is still applied to each order, as a caller does.
+	if m := Measure([]Example{ex}, 1); m.Accuracy != 0 {
+		t.Errorf("Measure at T=1 judged %v; with a calibration loaded the per-order average picks b", m.Accuracy)
+	}
+}

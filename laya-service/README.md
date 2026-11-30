@@ -189,8 +189,8 @@ JSONL, one example per line:
 
 `text` is the state the model reads, `question` an id from the questions file, `label` one of its
 options, `source` where the example came from (kept for tracing, not sent to the model),
-`evidence` how the label was reached (optional, counted per question in the calibration file, not
-fitted on). Unknown fields are refused, as is a line naming an unknown question or label or
+`evidence` how the label was reached (optional, at most 64 bytes and 100 distinct values per
+question, counted per question in the calibration file, not fitted on). Unknown fields are refused, as is a line naming an unknown question or label or
 holding more than one JSON value (and anything after the questions file's array): a fit on
 silently dropped data would not be the fit the file describes.
 
@@ -282,8 +282,9 @@ laya-calibrate --examples examples.jsonl --questions questions.json --out calibr
 ConfigMap). A `yesno` question is refused with an error pointing here: laya's yes/no head answers
 inverted or constant on review findings (below). The job asks every `choice` question in both
 option orders in one request (`<id>` and `<id>.reversed`) and averages the two answers'
-probabilities by label, which cancels laya's first-option bias; the fit, the metrics and the
-answer judged (the most probable option of the average) all use the average. A `score` question
+probabilities by label, which cancels laya's first-option bias. The answer judged is the most
+probable option of that average. The fit and the metrics compute what a caller does with a loaded
+calibration: apply the temperature to each order's answer, then average the two. A `score` question
 is asked in its own order only, since its levels are ordered. The job sends each example to `/v1/classify` with
 `"calibrate": false`, at most `--concurrency` (default 2) at once. A 503 or 429 is retried after its
 `Retry-After` (capped at 60 s), a 5xx or a connection error after 1, 2, 4, ... s, up to
@@ -291,14 +292,20 @@ is asked in its own order only, since its levels are ordered. The job sends each
 the run.
 
 Each question's examples are split per option into a training part and a held-out part
-(`--holdout`, default 0.3). Whole texts are held out, in the order of a hash of `--seed`
-(default 1) and the text, while they fit in the option's share, always leaving one text to train
-on. A finding posted in the same words on several changes, under either label, is never on both
-sides, and the same examples give the same split whatever their order. `T` is the value in [0.1, 10] that minimises the training NLL, found by golden-section
-search on `log T` (the NLL is convex in `1/T`, so there is one minimum). The report gives, for
+(`--holdout`, default 0.3). A distinct text is one unit, whatever labels it carries, so a finding
+posted in the same words on several changes, under either label, is never on both sides. Texts
+are held out, in the order of a hash of `--seed` (default 1) and the text, while every label they
+carry stays within its share and keeps a text to train on; then any label left without one side
+gets a text moved there, if no other label loses that side or goes past twice its share. The same examples give the same
+split whatever their order. `T` is the value in [0.1, 10] that minimises the training NLL, found by golden-section
+search on `log T` (for one order the NLL is convex in `1/T`, so there is one minimum; for the
+average of two orders it is not guaranteed, but the two answer alike up to the order bias). The
+job refuses (exit 3) to write a calibration larger than the 1 MiB the service reads. The report gives, for
 the training and the held-out part, before and after: NLL, ECE (15 equal-width bins), Brier
-score and accuracy. Accuracy and ECE judge the option the service answered, which on a tie of
-rounded probabilities is laya's own pick rather than the first of them.
+score and accuracy. Accuracy and ECE judge the option a caller would read: for a question asked
+in one order, the option the service answered (on a tie of rounded probabilities, laya's own pick
+rather than the first of them); for a choice asked in both orders, the most probable option of
+the calibrated average, with the service's answer kept on a tie of the raw average.
 
 Before it reads its inputs, the job checks that `--out` can be written and removes an earlier
 file there (exit 3 if it cannot), so after any run a file at `--out` is that run's result or
@@ -310,8 +317,14 @@ nothing written) when, for any question in the questions file:
 
 - it has no examples, or an option has fewer than `--min-per-label` examples (default 25: few enough to start with, and
   at the 30% split still leaves several of each option held out), or
-- the split leaves an option with no example on one side (its examples repeat too few texts), or
+- the split leaves no held-out examples at all (they repeat too few distinct texts), or
 - the held-out NLL does not fall by at least `--min-nll-gain` (default 0: refuse when it rises).
+
+An option the split cannot give both sides (its texts are all shared with other options) does not
+refuse the fit: one temperature serves the whole question, and the other options still check it.
+The job's report names such options and says the held-out figures do not cover them. The
+calibration file does not: the service refuses unknown fields, so a new key there would make a
+rolled-back service refuse the whole calibration.
 
 `--allow-partial` writes the questions that pass when others do not. Exit 3 is an error a retry would meet again (bad flags or input, an `--out` that cannot be written, checked before the first request, a 4xx, an answer that is not what was asked); exit 1 is any other, such as the service still busy after the retries, or a model revision that changed during the run (a rollout: a new run gets one revision throughout). The CronJob retries only exit 1.
 
@@ -334,20 +347,68 @@ takes effect on the next restart.
 In Kubernetes, `k8s/laya/calibration-job.yaml` is the job, suspended until there are examples:
 
 ```sh
-kubectl apply -n pr-agent -f k8s/laya/calibration-job.yaml
-# Put the examples on the job's volume, through a short-lived pod that mounts it.
-(umask 077; kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- cursor-review-laya-examples > examples.jsonl)
-kubectl -n pr-agent run laya-calibration-files --restart=Never --image=busybox:1.37 \
-  --overrides='{"spec":{"securityContext":{"runAsNonRoot":true,"runAsUser":65532,"fsGroup":65532,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"files","image":"busybox:1.37","command":["sleep","3600"],"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}},"volumeMounts":[{"name":"data","mountPath":"/data"}]}],"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"laya-calibration"}}]}}'
-kubectl -n pr-agent exec -i laya-calibration-files -- sh -c 'cat > /data/examples.jsonl' < examples.jsonl
-kubectl -n pr-agent delete pod laya-calibration-files
-# Fit, read the report, and install the result if it is good.
-kubectl -n pr-agent create job --from=cronjob/laya-calibrate laya-calibrate-now
-kubectl -n pr-agent logs -f job/laya-calibrate-now
-# (fetch /data/calibration.json through the same kind of pod, then)
-kubectl -n pr-agent create configmap laya-calibration --from-file=calibration.json \
-  --dry-run=client -o yaml | kubectl apply -f -
-kubectl -n pr-agent rollout restart deploy/laya
+# Apply the job's manifest, put the examples on its volume through a short-lived pod that mounts
+# it, then start the fit. The steps run in a subshell with set -e, so any failed step (a cut-off export, a short
+# copy) stops the rest and no job starts; the pod is deleted however they end. The subshell is
+# not tested with && or ||, which would switch set -e off inside it, and your own shell keeps
+# its options.
+(
+  set -e
+  trap 'kubectl -n pr-agent delete pod laya-calibration-files --ignore-not-found' EXIT
+  trap 'exit 130' INT TERM
+  kubectl apply -n pr-agent -f k8s/laya/calibration-job.yaml
+  kubectl -n pr-agent delete pod laya-calibration-files --ignore-not-found
+  # An earlier job's report would read as this run's, and its pod may still hold the volume:
+  # remove a finished one; stop, cancelling nothing, while one still runs. The lookups are plain
+  # assignments so that set -e stops the block when one fails, rather than read it as "none".
+  earlier="$(kubectl -n pr-agent get job laya-calibrate-now --ignore-not-found -o name)"
+  if [ -n "$earlier" ]; then
+    state="$(kubectl -n pr-agent get job laya-calibrate-now \
+      -o jsonpath='{range .status.conditions[?(@.status=="True")]}{.type}{"\n"}{end}')"
+    case "$state" in
+      *Complete*|*Failed*) kubectl -n pr-agent delete job laya-calibrate-now --cascade=foreground --wait ;;
+      *) echo "laya-calibrate-now is still running: wait for it, or delete it yourself" >&2; exit 1 ;;
+    esac
+  fi
+  # A scheduled run uses the same volume and files.
+  active="$(kubectl -n pr-agent get cronjob laya-calibrate -o jsonpath='{.status.active[*].name}')"
+  if [ -n "$active" ]; then echo "a laya-calibrate run is active ($active): wait for it" >&2; exit 1; fi
+  umask 077
+  kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- cursor-review-laya-examples > examples.jsonl
+  test -s examples.jsonl  # an empty export would replace good examples with none
+  kubectl -n pr-agent run laya-calibration-files --restart=Never --image=busybox:1.37 \
+    --overrides='{"spec":{"securityContext":{"runAsNonRoot":true,"runAsUser":65532,"fsGroup":65532,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"files","image":"busybox:1.37","command":["sleep","3600"],"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}},"volumeMounts":[{"name":"data","mountPath":"/data"}]}],"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"laya-calibration"}}]}}'
+  kubectl -n pr-agent wait --for=condition=Ready pod/laya-calibration-files --timeout=120s
+  n=$(wc -c < examples.jsonl); kubectl -n pr-agent exec -i laya-calibration-files -- sh -c "umask 077 && cat > /data/examples.jsonl.tmp && test \$(wc -c < /data/examples.jsonl.tmp) -eq $n && mv -f /data/examples.jsonl.tmp /data/examples.jsonl" < examples.jsonl
+  # Let go of the volume before the job mounts it: a ReadWriteOnce claim attaches to one node.
+  kubectl -n pr-agent delete pod laya-calibration-files --wait
+  kubectl -n pr-agent create job --from=cronjob/laya-calibrate laya-calibrate-now
+)
+```
+
+The block only starts the fit; keep the CronJob suspended while you run it by hand. Follow the
+job and read its report, and install only after the job shows `Complete`:
+
+```sh
+kubectl -n pr-agent logs -f --pod-running-timeout=5m job/laya-calibrate-now
+kubectl -n pr-agent get job laya-calibrate-now   # COMPLETIONS 1/1; a refusal or a failure is not
+```
+
+Read the report. If the fit is good, fetch `/data/calibration.json` through the same kind of pod,
+then install it:
+
+```sh
+# Replace rather than apply (no last-applied annotation, whose 256 KiB limit a large file
+# passes), create on the first install, and restart only once the ConfigMap holds the new file:
+# any failed step leaves the installed calibration and the service as they were.
+(
+  set -e
+  test -s calibration.json
+  kubectl -n pr-agent create configmap laya-calibration --from-file=calibration.json \
+    --dry-run=client -o yaml > calibration-configmap.yaml
+  kubectl -n pr-agent replace -f calibration-configmap.yaml || kubectl -n pr-agent create -f calibration-configmap.yaml
+  kubectl -n pr-agent rollout restart deploy/laya
+)
 ```
 
 The job writes a file rather than the ConfigMap itself. Writing a ConfigMap would need a
@@ -375,8 +436,7 @@ research summary is linked from PR #125):
 - **Ask every choice in both option orders and average by label.** Laya favours the first option,
   more so on longer states. Send the question as `<id>` and again as `<id>.reversed` with the
   options reversed; a loaded calibration applies to both (its digest ignores the option order),
-  and averaging the two calibrated answers is close to, though not exactly, the average the
-  temperature was fitted on.
+  and the temperature was fitted for exactly that: each order calibrated, then the two averaged.
 - **Keep the state short**, under about 300 tokens.
 - **Do not ask Laya for severity.** A five-level severity question piled real defects into the
   middle levels and could not grade them; severity stays with the review model.
