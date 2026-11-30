@@ -18,7 +18,7 @@ import httpx
 from unidiff.errors import UnidiffParseError
 import yaml
 
-from . import (context, drift, engine, history, monthly_budget, outcomes, policy, providers, receipt,
+from . import (context, contracts, drift, engine, history, monthly_budget, outcomes, policy, providers, receipt,
                requester_access, review_rules, sarif, scanners, setting_references, severity, usage)
 from .scanners import fence
 from .login import auth_mode, login_directory
@@ -850,6 +850,9 @@ def evidence(report):
         body.extend(["", *history.summary(report["qualgen"]), ""])
     if "drift" in report:
         body.extend(["", *drift.summary(report["drift"]), ""])
+    if "sibling_contracts" in report:
+        if rows := contracts.summary(report["sibling_contracts"]):
+            body.extend(["", *rows, ""])
     body.extend(guidance_rows(report.get("review_rules")))
     return body
 
@@ -1037,6 +1040,9 @@ def publish(address, head, report, *, project=None, state=None, recovery=None):
         body.extend(["", *history.summary(report["qualgen"]), ""])
     if "drift" in report:
         body.extend(["", *drift.summary(report["drift"]), ""])
+    if "sibling_contracts" in report:
+        if rows := contracts.summary(report["sibling_contracts"]):
+            body.extend(["", *rows, ""])
     body.extend(guidance_rows(report.get("review_rules")))
     if "setting_references" in report:
         body.extend(setting_references.summary(report["setting_references"]))
@@ -1392,6 +1398,8 @@ def execute_review(args, verification_resources):
         args.outcome_seen = time.time()
         if expected_head is not None and change.head != expected_head:
             raise ReviewError("Forge change moved from the requested head")
+        args.compare_contracts = any(contracts.eligible(file.path) and (not args.path or file.path in args.path)
+                                     for file in change.files)
     else:
         base, head = ci_refs() if args.ci else (args.base, args.head or "HEAD")
         change = local_change(root, base, head)
@@ -1990,6 +1998,11 @@ def finish_request(args, report, code, *, replacement=False, diagnostic_only=Fal
             prepare_publication(args, report, code, publication=False)
         except (ReviewError, OSError, RuntimeError) as err:  # RuntimeError: a symlink loop before Python 3.13.
             print(f"cursor-review: could not record review usage: {err}", file=sys.stderr)
+    # Sibling heads can move independently while a model runs or between publication retries.
+    if (preparation_error is None and getattr(args, "compare_contracts", False) and not args.estimate
+            and not args.explain_dropped and (project := getattr(args, "forge_project", None)) is not None):
+        number = int(args.change.rsplit("#", 1)[1])
+        report["sibling_contracts"] = contracts.check(project, number, report["head"], args.path)
     outcome_plan = report.pop("_outcome_plan", None)
     cursor = report["provider"] == "cursor"
     report["cursor_invocations"] = report["model_invocations"] if cursor else 0

@@ -250,6 +250,10 @@ class ProposedGuidanceTests(unittest.TestCase):
                          f"Advisory receipt: 1 call, {row['estimated_input_tokens']:,} estimated input tokens, "
                          "in addition to the receipt below; the JSON totals include both.")
         self.assertEqual((report["state"], report["severity_counts"]), (plain["state"], plain["severity_counts"]))
+        # The JSON totals include the advisory call; the receipt the decisive comment is fitted with does not.
+        self.assertEqual((report["receipt"]["model_calls"], report["receipt"]["usage"]),
+                         (plain["receipt"]["model_calls"], plain["receipt"]["usage"]))
+        self.assertEqual(cli.receipt.render(report["receipt"]), cli.receipt.render(plain["receipt"]))
 
     def test_no_trusted_guidance_on_the_target_skips_the_proposed_rules(self):
         # A change into another branch: its base is not on the default branch's history.
@@ -480,16 +484,6 @@ class ProposedGuidanceTests(unittest.TestCase):
         self.assertEqual(result["reason"], "tier budget: the advisory pass's estimated 900 input tokens do not fit in "
                                            "the 500 of the mid tier's 12000 input tokens left after the decisive "
                                            "passes and verification")
-
-    def test_the_decisive_receipt_counts_only_decisive_spend(self):
-        self.propose()
-        _, plain = self.check(cache="plain")
-        _, report = self.check("--proposed-guidance-pass")
-        # The JSON totals include the advisory call; the receipt the decisive comment is fitted with does not.
-        self.assertEqual(report["model_invocations"], plain["model_invocations"] + 1)
-        self.assertEqual((report["receipt"]["model_calls"], report["receipt"]["usage"]),
-                         (plain["receipt"]["model_calls"], plain["receipt"]["usage"]))
-        self.assertEqual(cli.receipt.render(report["receipt"]), cli.receipt.render(plain["receipt"]))
 
     def test_one_assignment_over_both_passes_maximises_pairs_before_first_pass_priority(self):
         def item(line, end, title):

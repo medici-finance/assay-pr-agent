@@ -656,24 +656,12 @@ class OutcomeTests(unittest.TestCase):
             failed, _ = cli.run_request(args)
             self.assertNotIn("outcomes", failed)
             self.assertFalse((self.tmp / outcomes.NAME).exists())
-            posted, _ = cli.run_request(args)
+            posted, code = cli.run_request(args)
             rerun, _ = cli.run_request(args)
+        self.assertEqual(code, 0)
         self.assertEqual(posted["outcomes"], {"open": 1, "repeated": 0})
         self.assertEqual(rerun["outcomes"], posted["outcomes"])
         self.assertNotIn("_outcome_plan", posted)
-
-    def test_a_prepared_plan_is_committed_after_the_post(self):
-        head = "a" * 40
-        plan = outcomes.publication_plan(CHANGE_URL, head, [finding("a.py", 1)],
-                                         anchors({"a.py": ["suspect()"]}), {"a.py"})
-        report = {"provider": "cursor", "source": CHANGE_URL, "state": "reviewed", "head": head,
-                  "cursor_invocations": 1, "cursor_usage": None, "_outcome_plan": plan}
-        args = cli.parser().parse_args(["--change", "org/repo#7", "--post"])
-        with patch.object(cli, "execute", return_value=(report, 0)), \
-             patch.object(cli.receipt, "build", return_value={}), patch.object(cli, "publish"):
-            posted, code = cli.run_request(args)
-        self.assertEqual(code, 0)
-        self.assertEqual(posted["outcomes"], {"open": 1, "repeated": 0})
 
     def test_a_review_is_placed_by_when_it_learned_its_head_not_when_it_finished(self):
         import time
@@ -741,31 +729,21 @@ class OutcomeTests(unittest.TestCase):
         self.assertNotIn("outcomes", posted)
         self.assertFalse((self.tmp / outcomes.NAME).exists())
 
-    def test_a_malformed_prepared_plan_does_not_block_posting(self):
+    def test_a_malformed_or_out_of_range_prepared_plan_does_not_block_posting(self):
         head = "a" * 40
-        report = {"provider": "cursor", "source": CHANGE_URL, "state": "reviewed", "head": head,
-                  "cursor_invocations": 1, "cursor_usage": None,
-                  "_outcome_plan": dict(project="https://github.com/org/repo/pull", number=7, head=head, rows=None)}
-        args = cli.parser().parse_args(["--change", "org/repo#7", "--post"])
-        with patch.object(cli, "execute", return_value=(report, 0)), \
-             patch.object(cli.receipt, "build", return_value={}), patch.object(cli, "publish") as publish:
-            posted, code = cli.run_request(args)
-        publish.assert_called_once()
-        self.assertEqual((posted["publication"], code), ("posted-or-already-present", 0))
-        self.assertNotIn("outcomes", posted)
-
-    def test_an_out_of_range_prepared_plan_does_not_block_posting(self):
-        head = "a" * 40
-        report = {"provider": "cursor", "source": CHANGE_URL, "state": "reviewed", "head": head,
-                  "cursor_invocations": 1, "cursor_usage": None,
-                  "_outcome_plan": dict(project="https://github.com/org/repo/pull", number=2 ** 64, head=head, rows=[])}
-        args = cli.parser().parse_args(["--change", "org/repo#7", "--post"])
-        with patch.object(cli, "execute", return_value=(report, 0)), \
-             patch.object(cli.receipt, "build", return_value={}), patch.object(cli, "publish") as publish:
-            posted, code = cli.run_request(args)
-        publish.assert_called_once()
-        self.assertEqual((posted["publication"], code), ("posted-or-already-present", 0))
-        self.assertNotIn("outcomes", posted)
+        for number, rows in ((7, None), (2 ** 64, [])):
+            with self.subTest(number=number, rows=rows):
+                report = {"provider": "cursor", "source": CHANGE_URL, "state": "reviewed", "head": head,
+                          "cursor_invocations": 1, "cursor_usage": None,
+                          "_outcome_plan": dict(project="https://github.com/org/repo/pull", number=number, head=head,
+                                                rows=rows)}
+                args = cli.parser().parse_args(["--change", "org/repo#7", "--post"])
+                with patch.object(cli, "execute", return_value=(report, 0)), \
+                     patch.object(cli.receipt, "build", return_value={}), patch.object(cli, "publish") as publish:
+                    posted, code = cli.run_request(args)
+                publish.assert_called_once()
+                self.assertEqual((posted["publication"], code), ("posted-or-already-present", 0))
+                self.assertNotIn("outcomes", posted)
 
     def test_stale_counts_without_a_plan_are_not_published(self):
         head = "a" * 40
@@ -823,15 +801,6 @@ class OutcomeTests(unittest.TestCase):
         self.assertNotIn("Tracked findings", body)
         self.assertNotIn("repeat sightings", body)
 
-    def test_a_failed_ledger_commit_leaves_no_counts_in_the_posted_comment(self):
-        lines = ["before()", "suspect()", "after()"]
-        with patch.object(outcomes, "commit", side_effect=sqlite3.OperationalError("database or disk is full")):
-            report, body = self.review("a" * 40, lines, [finding("app.py", 2)], "--post")
-        self.assertEqual(report["publication"], "posted-or-already-present")
-        self.assertIn("Possible Bug", body)
-        self.assertNotIn("Tracked findings", body)
-        self.assertNotIn("outcomes", report)
-
     def test_previewed_counts_never_reach_a_report_before_the_commit(self):
         seen = []
 
@@ -877,9 +846,15 @@ class OutcomeTests(unittest.TestCase):
         report, _ = self.review("c" * 40, ["x = 2"], [finding("app.py", 1)])
         self.assertNotIn("outcomes", report)
         self.assertFalse((self.tmp / outcomes.NAME).exists())
-        with patch.object(outcomes, "ledger", side_effect=OSError("read-only")):
-            report, _ = self.review("b" * 40, ["x = 1"], [finding("app.py", 1)], "--post")
-        self.assertEqual((report["state"], "outcomes" in report), ("reviewed", False))
+        # The ledger cannot be opened, or its commit after the post fails: the post stands without counts.
+        for head, name, error in (("b" * 40, "ledger", OSError("read-only")),
+                                  ("d" * 40, "commit", sqlite3.OperationalError("disk is full"))):
+            with self.subTest(failing=name), patch.object(outcomes, name, side_effect=error):
+                report, body = self.review(head, ["before()", "suspect()", "after()"], [finding("app.py", 2)], "--post")
+                self.assertEqual((report["state"], report["publication"]), ("reviewed", "posted-or-already-present"))
+                self.assertIn("Possible Bug", body)
+                self.assertNotIn("Tracked findings", body)  # No preview counts in the posted comment.
+                self.assertNotIn("outcomes", report)
 
     def test_failed_publication_does_not_record_or_link_findings(self):
         issue = finding("app.py", 1)

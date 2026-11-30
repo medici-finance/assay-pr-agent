@@ -1,4 +1,6 @@
 """Exercise manual isolated-profile reconciliation without a Kubernetes cluster."""
+import contextlib
+import errno
 from importlib.util import module_from_spec, spec_from_file_location
 import json
 import os
@@ -765,20 +767,49 @@ class CheckScriptTests(TestCase):
         result = self.check(self.closed_port(), name="probe.invalid")
         self.assertFalse(result["dns"])
 
+    @staticmethod
+    def listener_with_a_refused_ipv6_twin():
+        """A listener on 127.0.0.1 whose port this test held on ::1 until now, and closed so it is refused."""
+        for _ in range(20):
+            try:
+                held = socket.socket(socket.AF_INET6)
+            except OSError:  # No IPv6: a connect to ::1 fails at once, and nothing can listen there.
+                held = None
+            with contextlib.closing(held) if held else contextlib.nullcontext():
+                if held:
+                    try:
+                        held.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                        held.bind(("::1", 0))
+                    except OSError:  # No IPv6 loopback address, the same.
+                        held.close()
+                        held = None
+                server = socket.socket()
+                try:
+                    server.bind(("127.0.0.1", held.getsockname()[1] if held else 0))
+                except OSError as err:
+                    server.close()
+                    if err.errno == errno.EADDRINUSE:
+                        continue
+                    raise
+                server.listen()
+                return server
+        raise AssertionError("no port free on both 127.0.0.1 and ::1")
+
     def test_every_resolved_api_address_must_be_blocked(self):
         # The primary address is blocked, but another address the name resolves to is reachable,
         # as with a dual-stack cluster's second API Service IP.
-        with socket.socket() as server:
-            server.bind(("127.0.0.1", 0))
-            server.listen()
+        # The primary is ::1 on the listener's port, which this test held there and closed, so it is refused at
+        # once: an address that never answers would wait out the script's whole connect timeout.
+        with self.listener_with_a_refused_ipv6_twin() as server:
             port = server.getsockname()[1]
-            env = {"KUBERNETES_SERVICE_HOST": "192.0.2.1", "KUBERNETES_SERVICE_PORT": str(port),
+            env = {"KUBERNETES_SERVICE_HOST": "::1", "KUBERNETES_SERVICE_PORT": str(port),
                    "PROBE_DNS_NAME": "127.0.0.1", "PATH": os.environ.get("PATH", "")}
             result = run([sys.executable, "-I", "-c", installer.CHECK_SCRIPT], env=env, capture_output=True,
                          text=True, timeout=30)
         result = json.loads(result.stdout)
         self.assertTrue(result["reach"])
         self.assertEqual(result["target"], f"127.0.0.1:{port}")
+        self.assertTrue(result["error"].startswith(f"[::1]:{port}: "), result)  # The primary was tried, and failed.
 
     def run_check(self, mode, endpoints, host="192.0.2.1", port=9):
         env = {"KUBERNETES_SERVICE_HOST": host, "KUBERNETES_SERVICE_PORT": str(port),
