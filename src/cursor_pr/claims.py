@@ -265,6 +265,8 @@ def anchors(path, mentioned, text):
         return False
     directory, _, base = path.rpartition("/")
     stem = base.rsplit(".", 1)[0].lower()
+    if stem in ("test", "tests", "spec", "specs", "testing"):
+        return False  # Django's tests.py or a bare spec.js: "adds tests" would name it.
     if TEST_TOKEN.search(stem):
         # A test file by its own name, such as test_cache or login.test: only the whole name anchors it.
         return re.search(rf"(?<![\w.]){re.escape(stem)}(?![\w])", text.lower()) is not None
@@ -281,12 +283,12 @@ def scope(files, title, description):
         return None, (f"the change has more than {SCOPE_FILES} source files or {SCOPE_ALL_FILES} files in all, or the "
                       f"description more than {SCOPE_WORDS} distinct words, past the check's bound")
     named_paths = [path for path in candidates if named(path, mentioned)]
-    # A named source file below the root marks its area and lets the check apply; a test file does only when
-    # the description names it whole (see anchors). Documentation, dot-directories, manifests and vendored
-    # code never anchor the check.
-    areas = {area(f.path) for f in files if anchors(f.path, mentioned, title + "\n" + description)}
-    if not areas:
+    # The check applies only when a named source file below the root, or a test file the description names
+    # whole, anchors it (see anchors). Once it applies, any named file below the root, a test or document
+    # included, puts its area in scope.
+    if not any(anchors(f.path, mentioned, title + "\n" + description) for f in files):
         return None, "the title and description name none of the changed files below the repository root"
+    areas = {area(f.path) for f in files if "/" in f.path and named(f.path, mentioned)}
     patches = {f.path: f for f in files}
     outside = [path for path in candidates if path not in named_paths and area(path) not in areas
                and not touches(patches[path], mentioned)]
