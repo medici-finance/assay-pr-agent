@@ -155,7 +155,9 @@ SERVER_ERRORS = tuple(range(500, 600))
 PROVIDER_GROUPS = (
     (PROVIDER_QUOTA, QUOTA, (402,), "usage-limit message"),
     (PROVIDER_RATE_LIMITED, RATE, (429,), "rate-limit message"),
-    (PROVIDER_AUTH, AUTH, (401, 403), "authentication message"),
+    # A 401 only: a provider's 403 is a refused permission with a valid key (a model the key may not use),
+    # which signing in again does not fix.
+    (PROVIDER_AUTH, AUTH, (401,), "authentication message"),
     (PROVIDER_UNREACHABLE, UNREACHABLE, SERVER_ERRORS, "network or service error message"),
 )
 
@@ -208,7 +210,12 @@ def provider_code(backend, stdout, stderr=b""):
     text = "\n".join(part.decode("utf-8", "replace") if isinstance(part, bytes) else str(part or "")
                      for part in (stderr, stdout))
     unrecognized = None
-    for raw in text.splitlines():
+    lines = text.splitlines()
+    if backend == "codex":
+        # As with the category: the fatal `turn.failed` event names the failure, not a retry before it.
+        fatal = [raw for raw in lines if '"turn.failed"' in raw]
+        lines = fatal or lines
+    for raw in lines:
         try:
             event = json.loads(raw)
         except (ValueError, RecursionError):

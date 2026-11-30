@@ -131,6 +131,15 @@ class ProviderClassificationTests(unittest.TestCase):
         self.assertEqual(failures.provider_code("claude", b"", b'API Error: 529 {"type":"overloaded_error"}'),
                          "overloaded_error")
         self.assertIsNone(failures.provider_code("cursor", b"", b"plain failure"))
+        # Codex: the fatal turn's code, not a retried one before it.
+        stdout = (b'{"type":"error","error":{"code":"server_error"}}\n'
+                  b'{"type":"turn.failed","error":{"code":"invalid_api_key","message":"Incorrect API key"}}\n')
+        self.assertEqual(failures.provider_code("codex", stdout), "invalid_api_key")
+
+    def test_a_refused_permission_is_not_a_sign_in_problem(self):
+        self.assertEqual(failures.provider_category(
+            'API Error: 403 {"type":"error","error":{"type":"permission_error","message":"not allowed for this model"}}'),
+            failures.INTERNAL)
 
     HOSTILE = ("Proxy-Authorization: Basic dXNlcjpodW50ZXIy", "Authorization: Bearer abc.def.ghi",
                "https://alice:hunter2@proxy.example:8080/v1", "key=AKIAIOSFODNN7EXAMPLE", "token: s3cr3t-value",
@@ -539,6 +548,13 @@ class CommandLineTests(unittest.TestCase):
         stdout, stderr = self.run_child(later)
         self.assertEqual(self.jobs.failure((self.key, 3, 81)), failures.PROVIDER_AUTH)
         self.assertNotIn("review failed: internal", stderr)  # The review's line was said when it failed.
+
+    def test_the_monthly_allowance_outlives_a_later_error(self):
+        def later(args):
+            args.review_failure = (failures.MONTHLY_ALLOWANCE, "the monthly allowance refused the call")
+            raise ReviewError("pr-agent-forge comment exited 1: GET https://api.github.com/x: 503 Service Unavailable")
+        self.run_child(later)
+        self.assertEqual(self.jobs.failure((self.key, 3, 81)), failures.MONTHLY_ALLOWANCE)
 
     def test_a_pass_the_review_survived_does_not_name_a_later_error(self):
         def later(args):

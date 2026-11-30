@@ -2900,7 +2900,8 @@ def main():
         # A review left without an answer for a named reason keeps it: that is why it was not completed. A pass
         # that failed in a review that went on is not: what ended the request is this error.
         reviewed = getattr(args, "review_failure", None)
-        cause = failures.first(reviewed, failures.classify(err))
+        # Any named cause of the review stands, the monthly allowance included; an unnamed one gives way.
+        cause = reviewed if reviewed and reviewed[0] != failures.INTERNAL else failures.classify(err)
         failure = failures.record(*cause)
         if args.request:
             # Before the diagnostic, which fails when nobody reads it any more.
