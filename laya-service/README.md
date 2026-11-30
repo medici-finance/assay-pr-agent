@@ -318,13 +318,13 @@ nothing written) when, for any question in the questions file:
 - it has no examples, or an option has fewer than `--min-per-label` examples (default 25: few enough to start with, and
   at the 30% split still leaves several of each option held out), or
 - the split leaves no held-out examples at all (they repeat too few distinct texts), or
-- the held-out NLL does not fall by at least `--min-nll-gain` (default 0: refuse when it rises).
-
-An option the split cannot give both sides (its texts are all shared with other options) does not
-refuse the fit: one temperature serves the whole question, and the other options still check it.
-The job's report names such options and says the held-out figures do not cover them. The
-calibration file does not: the service refuses unknown fields, so a new key there would make a
-rolled-back service refuse the whole calibration.
+- the held-out NLL does not fall by at least `--min-nll-gain` (default 0: refuse when it rises), or
+- the split leaves an option without held-out or training examples (its texts are all shared
+  with other options), unless `--allow-uncovered` is given. With the flag the fit is accepted: one
+  temperature serves the whole question and the other options still check it, and the report
+  names the uncovered options and says the fit was accepted with the flag. The calibration file
+  does not name them: the service refuses unknown fields, so a new key there would make a
+  rolled-back service refuse the whole calibration.
 
 `--allow-partial` writes the questions that pass when others do not. Exit 3 is an error a retry would meet again (bad flags or input, an `--out` that cannot be written, checked before the first request, a 4xx, an answer that is not what was asked); exit 1 is any other, such as the service still busy after the retries, or a model revision that changed during the run (a rollout: a new run gets one revision throughout). The CronJob retries only exit 1.
 
@@ -344,72 +344,65 @@ logs why and answers uncalibrated when the file is missing or invalid, a tempera
 A calibration fitted on one checkpoint would make another's numbers worse, not better. A new file
 takes effect on the next restart.
 
-In Kubernetes, `k8s/laya/calibration-job.yaml` is the job, suspended until there are examples:
+In Kubernetes, `k8s/laya/calibration-job.yaml` is the job, suspended until there are examples.
+[`k8s/laya/calibrate.sh`](../k8s/laya/calibrate.sh) does each step. Run it from a directory of
+your own, outside the working tree (it keeps its files there, mode 0600), with the CronJob
+suspended, and one step at a time: each needs the one before to have finished well.
 
-```sh
-# Apply the job's manifest, put the examples on its volume through a short-lived pod that mounts
-# it, then start the fit. The steps run in a subshell with set -e, so any failed step (a cut-off export, a short
-# copy) stops the rest and no job starts; the pod is deleted however they end. The subshell is
-# not tested with && or ||, which would switch set -e off inside it, and your own shell keeps
-# its options.
-(
-  set -e
-  trap 'kubectl -n pr-agent delete pod laya-calibration-files --ignore-not-found' EXIT
-  trap 'exit 130' INT TERM
-  kubectl apply -n pr-agent -f k8s/laya/calibration-job.yaml
-  kubectl -n pr-agent delete pod laya-calibration-files --ignore-not-found
-  # An earlier job's report would read as this run's, and its pod may still hold the volume:
-  # remove a finished one; stop, cancelling nothing, while one still runs. The lookups are plain
-  # assignments so that set -e stops the block when one fails, rather than read it as "none".
-  earlier="$(kubectl -n pr-agent get job laya-calibrate-now --ignore-not-found -o name)"
-  if [ -n "$earlier" ]; then
-    state="$(kubectl -n pr-agent get job laya-calibrate-now \
-      -o jsonpath='{range .status.conditions[?(@.status=="True")]}{.type}{"\n"}{end}')"
-    case "$state" in
-      *Complete*|*Failed*) kubectl -n pr-agent delete job laya-calibrate-now --cascade=foreground --wait ;;
-      *) echo "laya-calibrate-now is still running: wait for it, or delete it yourself" >&2; exit 1 ;;
-    esac
-  fi
-  # A scheduled run uses the same volume and files.
-  active="$(kubectl -n pr-agent get cronjob laya-calibrate -o jsonpath='{.status.active[*].name}')"
-  if [ -n "$active" ]; then echo "a laya-calibrate run is active ($active): wait for it" >&2; exit 1; fi
-  umask 077
-  kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- cursor-review-laya-examples > examples.jsonl
-  test -s examples.jsonl  # an empty export would replace good examples with none
-  kubectl -n pr-agent run laya-calibration-files --restart=Never --image=busybox:1.37 \
-    --overrides='{"spec":{"securityContext":{"runAsNonRoot":true,"runAsUser":65532,"fsGroup":65532,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"files","image":"busybox:1.37","command":["sleep","3600"],"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}},"volumeMounts":[{"name":"data","mountPath":"/data"}]}],"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"laya-calibration"}}]}}'
-  kubectl -n pr-agent wait --for=condition=Ready pod/laya-calibration-files --timeout=120s
-  n=$(wc -c < examples.jsonl); kubectl -n pr-agent exec -i laya-calibration-files -- sh -c "umask 077 && cat > /data/examples.jsonl.tmp && test \$(wc -c < /data/examples.jsonl.tmp) -eq $n && mv -f /data/examples.jsonl.tmp /data/examples.jsonl" < examples.jsonl
-  # Let go of the volume before the job mounts it: a ReadWriteOnce claim attaches to one node.
-  kubectl -n pr-agent delete pod laya-calibration-files --wait
-  kubectl -n pr-agent create job --from=cronjob/laya-calibrate laya-calibrate-now
-)
-```
+1. Start a fit. This exports the findings to `examples.jsonl`, copies them to the job's volume and
+   starts the Job `laya-calibrate-now`, recording its namespace and UID in `calibration-job`:
 
-The block only starts the fit; keep the CronJob suspended while you run it by hand. Follow the
-job and read its report, and install only after the job shows `Complete`:
+   ```sh
+   REPO=/path/to/assay-pr-agent; mkdir -p ~/laya-calibration && cd ~/laya-calibration
+   "$REPO"/k8s/laya/calibrate.sh start
+   ```
 
-```sh
-kubectl -n pr-agent logs -f --pod-running-timeout=5m job/laya-calibrate-now
-kubectl -n pr-agent get job laya-calibrate-now   # COMPLETIONS 1/1; a refusal or a failure is not
-```
+2. Read the report, and wait for the job to complete:
 
-Read the report. If the fit is good, fetch `/data/calibration.json` through the same kind of pod,
-then install it:
+   ```sh
+   kubectl -n "${LAYA_NAMESPACE:-pr-agent}" logs -f --pod-running-timeout=5m job/laya-calibrate-now
+   ```
 
-```sh
-# Replace rather than apply (no last-applied annotation, whose 256 KiB limit a large file
-# passes), create on the first install, and restart only once the ConfigMap holds the new file:
-# any failed step leaves the installed calibration and the service as they were.
-(
-  set -e
-  test -s calibration.json
-  kubectl -n pr-agent create configmap laya-calibration --from-file=calibration.json \
-    --dry-run=client -o yaml > calibration-configmap.yaml
-  kubectl -n pr-agent replace -f calibration-configmap.yaml || kubectl -n pr-agent create -f calibration-configmap.yaml
-  kubectl -n pr-agent rollout restart deploy/laya
-)
-```
+3. Only if the report is good, fetch the result, then install it:
+
+   ```sh
+   "$REPO"/k8s/laya/calibrate.sh fetch
+   "$REPO"/k8s/laya/calibrate.sh install
+   ```
+
+The fit is always the Job `laya-calibrate-now`. Kubernetes refuses to create a second Job of a
+name while one exists, and that refusal is the lock between operators. Each Job writes its
+result under a directory named by its own UID (`/data/<uid>/calibration.json`, from the pod's
+`batch.kubernetes.io/controller-uid` label, so Kubernetes 1.27 or later), so `fetch` reads exactly
+the result of the Job it names, whatever ran since. A scheduled run's result stays under its own UID too; the script
+fetches only `laya-calibrate-now`'s. Each action stops at its first failed step
+and changes nothing after it:
+
+- `start` applies the manifest and refuses while the CronJob is not suspended. It stops,
+  cancelling nothing, while a scheduled run or any calibration pod is in progress, or while `laya-calibrate-now` exists and is neither complete
+  nor failed (an older one, from before this procedure, is found by its name too). It refuses an
+  empty export. Only then does it delete a finished `laya-calibrate-now`, with that object's UID
+  as the delete's precondition, so a Job created meanwhile is never the one deleted. It creates the
+  new Job suspended, which takes the name before the volume changes, so a second start fails
+  there. It copies the examples through a helper pod of its own (a name unique to the
+  invocation, the only pod its cleanup deletes), checking the byte count before replacing the
+  file on the volume, deletes the helper so the Job can mount the ReadWriteOnce claim, and lets
+  the Job run. If a step after taking the name fails, it deletes its suspended Job, again by UID. A
+  `laya-calibrate-now` left Suspended by a start that died (or that could not give it back) never
+  runs on its own; `start` says so and prints the `kubectl delete job` to run once no start is
+  in progress.
+- `fetch` first removes any `calibration.json` left from an earlier fetch, so a failed fetch
+  leaves none to install. It copies `/data/<uid>/calibration.json` only when `laya-calibrate-now`
+  is still the Job `calibration-job` names, and has completed. It keeps the copy only when its
+  byte count matches the file on the volume, and records the namespace and UID it came from in
+  `calibration.json.job`.
+- `install` refuses a `calibration.json` that is not from the Job `calibration-job` names, a
+  record from another namespace than the one it would install into, or one whose Job is not in
+  the current cluster (a namespace of the same name under another kube context, or a Job already
+  removed: install within the week). It patches the
+  `calibration.json` key of the `laya-calibration` ConfigMap in place (creating the ConfigMap on a
+  first install), so its labels and annotations stay and no last-applied copy of the file is
+  stored, then restarts laya, which reads the file only at start.
 
 The job writes a file rather than the ConfigMap itself. Writing a ConfigMap would need a
 ServiceAccount token, a Role and a route to the API server; without them the job can change
