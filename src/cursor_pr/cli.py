@@ -2175,7 +2175,7 @@ def security_review(args, change, files, all_files, checks, static, qualgen, dri
     candidate_rows = security.candidates(checks, static, anchors_all)
     scans, unsupported = security.coverage(files, checks, static)
     limit = args.max_input_tokens
-    prompt, anchors, skipped, unseen, fates, estimated, has_text, sent = security.pack(
+    prompt, anchors, skipped, unseen, fates, estimated, has_text, sent, base_anchors = security.pack(
         files, candidate_rows, policy_text, raw, limit, args.model)
     # Candidates on patches left out for the budget, or past the cap, were not sent and are not assessed.
     candidates_omitted = len(candidate_rows) - len(sent)
@@ -2184,7 +2184,7 @@ def security_review(args, change, files, all_files, checks, static, qualgen, dri
     omitted = sorted(f.path for f in all_files if f.path not in selected)
     # A deletion or a binary has no text to review; only a patch the forge did not send is coverage lost.
     lost = sorted(f.path for f in files if f.patch_unavailable)
-    reviewable = {path for path, lines in anchors.items() if lines}
+    reviewable = {path for path, lines in anchors.items() if lines} | set(base_anchors)
     counts = receipt.count_files(all_files, selected, reviewable, validated=rendered)
     backend = providers.provider()
     details = {"policy": policy_report, "policy_edited": security.edits_policy(change.files),
@@ -2217,7 +2217,7 @@ def security_review(args, change, files, all_files, checks, static, qualgen, dri
         ids = frozenset(row["id"] for row in candidate_rows)
         # Its own parser and cache version, so neither a review's nor a visual answer is read as this one.
         answer, error = run_pass(row, prompt, anchors, args, change.identity, cap=security.MAX_FINDINGS,
-                                 timeout=TIMEOUTS["regular"], parse=partial(security.parse_answer, candidate_ids=ids),
+                                 timeout=TIMEOUTS["regular"], parse=partial(security.parse_answer, candidate_ids=ids, base_anchors=base_anchors),
                                  version=security.VERSION)
         report.update(model_invocations=row["model_invocations"], model_usage=row.get("model_usage"))
         if row["state"] == "monthly-budget-skipped":

@@ -699,6 +699,19 @@ class Jobs:
             return row[0] if row else "regular"
 
 
+def check_security_budget(state, projects):
+    """Whether the security review budget is usable. It is read only when a project enables the review,
+    and a bad value fails only that review, with this log line, never the poller's other reviews."""
+    if not any(project.security_review for project in projects.values()):
+        return True
+    try:
+        setup.security_max_input_tokens(state)
+    except ValueError as err:
+        log.error("Security reviews will fail until the setting is fixed: %s", err)
+        return False
+    return True
+
+
 def review_options(project, state, tier, private_budget=None):
     argv = []
     if history.interval():
@@ -1390,7 +1403,6 @@ def main():
                     raise ValueError("SHEPHERD_MAX_INPUT_TOKENS must be a positive SQLite integer")
                 shepherd_directory = ShepherdQueue.directory(directory)
             setup.visual_max_input_tokens(state)
-            setup.security_max_input_tokens(state)
             setup.max_findings(state)
             mine_seconds = history.interval()
             projects = load_config(state)
@@ -1399,6 +1411,7 @@ def main():
         except (ValueError, KeyError, TypeError, EOFError, OSError, subprocess.TimeoutExpired) as err:
             parser.exit(2, f"Polling configuration: {err}\n")
         logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+        check_security_budget(state, projects)
         jobs = Jobs(state)
         jobs.shepherd_directory = shepherd_directory
         ack = acknowledge.Acknowledgement(jobs, state)

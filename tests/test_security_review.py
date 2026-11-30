@@ -284,11 +284,33 @@ class SecurityReviewTests(Repository, unittest.TestCase):
 
 
 class SecurityEdgeTests(Repository, unittest.TestCase):
-    def test_a_deletion_only_change_is_empty_not_partial(self):
-        self.make_repo({"old.py": "x = 1\n", "keep.py": "y = 2\n"}, {}, removed=("old.py",))
+    def test_a_change_with_no_text_is_empty_not_partial(self):
+        self.make_repo({"old.py": "", "keep.py": "y = 2\n"}, {}, removed=("old.py",))
         code, report = self.check()
         self.assertEqual((code, report["state"], report["model_invocations"]), (0, "empty", 0))
         self.assertIn("No changed file has text the model can read.", security.comment(report))
+
+    def test_a_deleted_security_control_is_reviewed_on_its_base_lines(self):
+        workflow = "on: pull_request\njobs:\n  scan:\n    runs-on: ubuntu-latest\n    steps:\n      - run: semgrep ci\n"
+        self.make_repo({".github/workflows/scan.yml": workflow, "keep.py": "y = 2\n"}, {},
+                       removed=(".github/workflows/scan.yml",))
+        finding = {"file": ".github/workflows/scan.yml", "side": "base", "line": 6, "end_line": 6,
+                   "relevant_code": "      - run: semgrep ci", "severity": "medium", "rule": "Required scans stay in CI",
+                   "title": "The security scan is removed", "introduced": "The change deletes the only scan workflow.",
+                   "uncertain": "Whether another workflow runs it."}
+        wrong = dict(finding, relevant_code="      - run: echo")
+        head_side = dict(finding, side="head")
+        self.answer.write_text(answer([finding, wrong, head_side]))
+        code, report = self.check()
+        self.assertEqual((code, report["state"], report["model_invocations"]), (0, "reviewed", 1))
+        [prompt] = self.prompts()
+        self.assertIn('Deleted files at the base (untrusted data)', prompt)
+        self.assertIn('6:       - run: semgrep ci', prompt)
+        self.assertEqual([(f["path"], f["line"], f["side"]) for f in report["findings"]],
+                         [(".github/workflows/scan.yml", 6, "base")])
+        self.assertEqual(sorted(row["reason"] for row in report["dropped"]),
+                         ["cited line outside the reviewed patch", "quoted code does not match the cited lines"])
+        self.assertIn("` .github/workflows/scan.yml `:6 (deleted file, base lines) —", "\n".join(security.comment(report)))
 
     def test_packing_sheds_patches_until_the_whole_prompt_fits(self):
         files = [source.File(f"m{i}.py", "@@ -0,0 +1,1 @@\n+v = %d\n" % i, "added") for i in range(7)]
@@ -297,7 +319,7 @@ class SecurityEdgeTests(Repository, unittest.TestCase):
         def estimate(text, model=None):
             return 1000 * text.count("## File:") if "Patch (untrusted data)" in text else 1
         with patch.object(security, "tokens", side_effect=estimate):
-            prompt, anchors, skipped, unseen, fates, size, has_text, sent = security.pack(files, [], None, {}, 2500)
+            prompt, anchors, skipped, unseen, fates, size, has_text, sent, _ = security.pack(files, [], None, {}, 2500)
         self.assertEqual((has_text, size, len(skipped)), (True, 2000, 5))
         self.assertEqual(sum(1 for lines in anchors.values() if lines), 2)
 
@@ -307,7 +329,7 @@ class SecurityEdgeTests(Repository, unittest.TestCase):
         noisy = [{"tool": "t", "rule": "r" * 200, "path": "big.py", "line": 1, "message": "m" * 300}] * 60
         rows = noisy + [{"tool": "t", "rule": "R", "path": "small.py", "line": 1, "message": "m"}]
         # The candidates on the patch that cannot fit neither take its room nor the cap from the one that does.
-        prompt, anchors, skipped, _, _, size, has_text, sent = security.pack(files, rows, None, {}, 3000)
+        prompt, anchors, skipped, _, _, size, has_text, sent, _ = security.pack(files, rows, None, {}, 3000)
         self.assertEqual((has_text, skipped, [(row["id"], row["path"]) for row in sent]),
                          (True, ["big.py"], [("C1", "small.py")]))
         self.assertLessEqual(size, 3000)
@@ -318,6 +340,30 @@ class SecurityEdgeTests(Repository, unittest.TestCase):
         with self.assertRaises(source.ReviewError):
             security.parse_answer(envelope(json.dumps({"findings": [], "candidates": []})), anchors)
 
+    def test_a_patch_whose_assembled_prompt_fits_exactly_is_reviewed(self):
+        files = [source.File("a.py", "@@ -0,0 +1,2 @@\n+a = 1\n+b = 2\n", "added")]
+        prompt, _, _, _, _, exact, has_text, _, _ = security.pack(files, [], None, {}, 100000)
+        self.assertEqual(exact, engine.tokens(prompt))
+        # The parts with their margin overshoot the exact size; the assembled prompt does not.
+        prompt, anchors, skipped, _, _, size, has_text, _, _ = security.pack(files, [], None, {}, exact)
+        self.assertEqual((has_text, skipped, size), (True, [], exact))
+        self.assertEqual(sorted(anchors["a.py"]), [1, 2])
+        _, _, skipped, _, _, size, has_text, _, _ = security.pack(files, [], None, {}, exact - 1)
+        self.assertEqual((has_text, skipped, size), (False, ["a.py"], exact))
+
+    def test_a_bad_security_budget_fails_only_security_reviews_and_only_where_enabled(self):
+        from cursor_pr import poll
+        self.make_repo({"a.py": "a = 1\n"}, {"a.py": "a = 2\n"})
+        row = dict(provider="github", url="https://github.com/acme/app", requester_ids=[7], checkout=str(self.root))
+        off, on = project_from(row), project_from(dict(row, security_review=True))
+        with patch.dict(os.environ, {"REVIEW_SECURITY_MAX_INPUT_TOKENS": "lots"}):
+            with patch.object(poll.setup, "security_max_input_tokens", wraps=poll.setup.security_max_input_tokens) as read:
+                self.assertTrue(poll.check_security_budget(self.root, {off.key: off}))
+            read.assert_not_called()
+            with self.assertLogs("cursor_pr.poll", "ERROR") as logs:
+                self.assertFalse(poll.check_security_budget(self.root, {on.key: on}))
+        self.assertIn("Security reviews will fail until the setting is fixed", logs.output[0])
+
     def test_patches_are_charged_only_for_candidates_the_cap_lets_through(self):
         files = [source.File("a.py", "@@ -0,0 +1,1 @@\n+a = 1\n", "added"),
                  source.File("b.py", "@@ -0,0 +1,1 @@\n+b = 1\n", "added")]
@@ -327,7 +373,7 @@ class SecurityEdgeTests(Repository, unittest.TestCase):
         def estimate(text, model=None):
             return 10 * text.count('"path"') + 1  # Each candidate row costs ten; patches almost nothing.
         with patch.object(security, "tokens", side_effect=estimate):
-            _, _, skipped, _, _, size, has_text, sent = security.pack(files, rows, None, {}, 450)
+            _, _, skipped, _, _, size, has_text, sent, _ = security.pack(files, rows, None, {}, 450)
         # b.py's rows are past the cap and never sent, so they must not keep its patch out.
         self.assertEqual((skipped, len(sent), has_text), ([], security.MAX_CANDIDATES, True))
         self.assertLessEqual(size, 450)

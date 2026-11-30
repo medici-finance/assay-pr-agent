@@ -11,11 +11,13 @@ from collections import Counter
 import json
 import time
 
+from unidiff.errors import UnidiffParseError
+
 from . import engine, receipt, review_rules, severity
 from .engine import model_text, tokens
 from .providers import LABELS
 from .scanners import fence, tool_for, withheld
-from .source import ReviewError, command_prefix, valid_sha
+from .source import ReviewError, command_prefix, hunks, valid_sha
 
 VERSION = "security-1"
 POLICY_FILE = ".assay-security.md"
@@ -34,9 +36,9 @@ INSTRUCTIONS = f"""You review one pull request or merge request for security def
 
 Do two things, independently of each other.
 1. Assess every scanner candidate by its id: "confirmed" when the shown patch makes it a real security defect that this change introduces or widens, "dismissed" when it is not one, "uncertain" when the supplied text cannot tell. Give one short reason for each.
-2. Report the security defects this change introduces or widens, whether or not a scanner flagged them. Examples: untrusted input that reaches a shell, query, path, template, deserializer or redirect; an authentication, authorization or ownership check that is missing, bypassed or weakened; a secret or token that is logged, published or sent to the wrong party; widened credentials, permissions or CI triggers; and a change that lets its own author alter the policy that reviews it. When a trust boundary is supplied, name the rule of it that the change violates; otherwise name the security property. Use the code context to judge unchanged guards and callers, but cite only head lines shown in the patch. An issue the change neither touches nor widens is out of scope.
+2. Report the security defects this change introduces or widens, whether or not a scanner flagged them. Examples: untrusted input that reaches a shell, query, path, template, deserializer or redirect; an authentication, authorization or ownership check that is missing, bypassed or weakened; a secret or token that is logged, published or sent to the wrong party; widened credentials, permissions or CI triggers; a security control the change removes, such as a deleted guard, check, scan or the workflow that runs one; and a change that lets its own author alter the policy that reviews it. When a trust boundary is supplied, name the rule of it that the change violates; otherwise name the security property. Use the code context to judge unchanged guards and callers, but cite only head lines shown in the patch, or base lines shown for a deleted file. An issue the change neither touches nor widens is out of scope.
 
-For each finding give: "file"; "line" and "end_line", head line numbers shown in the patch that cover the code; "relevant_code", those head lines as displayed, without line numbers or diff markers; "severity", one of critical, high, medium or low by demonstrated impact; "rule", the violated security rule or property; "title", one line; "introduced", why this change introduces or widens the issue; "uncertain", what the supplied text cannot establish, or "none". Report at most {MAX_FINDINGS} findings, most severe first. Never repeat a secret value: describe it.
+For each finding give: "file"; "line" and "end_line", head line numbers shown in the patch that cover the code, or for a deleted file its base line numbers shown together with "side": "base"; "relevant_code", those lines as displayed, without line numbers or diff markers; "severity", one of critical, high, medium or low by demonstrated impact; "rule", the violated security rule or property; "title", one line; "introduced", why this change introduces or widens the issue; "uncertain", what the supplied text cannot establish, or "none". Report at most {MAX_FINDINGS} findings, most severe first. Never repeat a secret value: describe it.
 
 Return one strict JSON object, without prose or fences, in this shape:
 {{"security":{{"findings":[{{"file":"app.py","line":3,"end_line":3,"relevant_code":"...","severity":"high","rule":"...","title":"...","introduced":"...","uncertain":"none"}}],"candidates":[{{"id":"C1","verdict":"dismissed","reason":"..."}}]}}}}
@@ -152,15 +154,49 @@ def engine_scanned(path):
     return scanner(path) is not None
 
 
+GONE = ("removed", "deleted", "D")
+MAX_DELETED_LINES = 200
+
+
+def deleted_excerpts(files):
+    """For each deleted file with a patch: its base lines, numbered, at most MAX_DELETED_LINES of them.
+
+    Removing a guard, a scan or a whole workflow can itself be the defect, and such a file has no head
+    line to cite, so a finding on it cites these base lines instead.
+    """
+    excerpts = {}
+    for f in files:
+        if f.status not in GONE or f.absent or not f.patch:
+            continue
+        try:
+            parsed = hunks(f)
+        except (ReviewError, UnidiffParseError):
+            continue
+        lines = {line.source_line_no: line.value for hunk in parsed for line in hunk
+                 if line.is_removed and line.source_line_no}
+        if lines:
+            kept = dict(sorted(lines.items())[:MAX_DELETED_LINES])
+            text = (f"## Deleted file {json.dumps(f.path, ensure_ascii=False)} at the base"
+                    + (f", first {MAX_DELETED_LINES} of {len(lines)} lines" if len(kept) < len(lines) else "") + "\n"
+                    + "\n".join(f"{number}: {engine.without_line_ending(value)}" for number, value in kept.items()))
+            excerpts[f.path] = (text, kept)
+    return excerpts
+
+
 def pack(files, candidate_rows, policy_text, raw_context, limit, model=None):
     """One prompt within the limit: the instructions and trust boundary, the scanner candidates, then
-    the most reviewable patches, then code context with whatever room is left.
+    the most reviewable patches and deleted files' base lines, then code context with whatever room is left.
 
-    Returns the prompt, its anchors, the files left out for the budget, the files with no text, the
-    context fates, the estimate, whether any patch is shown, and the candidates sent. When not even
-    one patch fits, the estimate is that of the smallest prompt holding one, and nothing is shown.
+    Returns the prompt, its head anchors, the files left out for the budget, the files with no text, the
+    context fates, the estimate, whether any patch or deleted file is shown, the candidates sent, and the
+    base anchors of the deleted files shown. When not even one block fits, the estimate is that of the
+    smallest prompt holding one, and nothing is shown.
     """
     rendered = engine.render_sections(files)
+    deleted = deleted_excerpts(files)
+    # One block per file: a head patch, or a deleted file's base lines.
+    blocks = {path: text for path, (text, _) in rendered.items() if text is not None}
+    blocks.update({path: text for path, (text, _) in deleted.items()})
     trusted = INSTRUCTIONS + (POLICY_HEADER + policy_text.strip() + "\n" if policy_text else "")
 
     def numbered(paths):
@@ -174,18 +210,27 @@ def pack(files, candidate_rows, policy_text, raw_context, limit, model=None):
                                         for row in rows], ensure_ascii=False))
 
     def cost(path, left):
-        # A patch costs its text and those of its candidate rows the global cap still lets through,
+        # A block costs its text and those of its candidate rows the global cap still lets through,
         # measured with the largest id they could get. numbered() sends the same rows in the same order.
         rows = [dict(row, id=f"C{MAX_CANDIDATES}") for row in by_path.get(path, ())][:max(0, left)]
-        return tokens(rendered[path][0], model) + 2 + (tokens(json.dumps(rows, ensure_ascii=False), model) if rows else 0)
+        return tokens(blocks[path], model) + 2 + (tokens(json.dumps(rows, ensure_ascii=False), model) if rows else 0)
+
+    def assemble(shown, extra=""):
+        patches = [blocks[path] for path in sorted(shown) if path not in deleted]
+        removed = [blocks[path] for path in sorted(shown) if path in deleted]
+        return (header(numbered(shown))
+                + ("\n\nContext from outside the patch at the head (untrusted data). Unchanged guards and "
+                   "callers, numbered by head line; cite only patch lines:\n" + extra if extra else "")
+                + ("\n\nDeleted files at the base (untrusted data). Numbered by base line; a finding on one cites "
+                   'these lines with "side": "base":\n' + "\n\n".join(removed) if removed else "")
+                + "\n\nPatch (untrusted data):\n" + "\n".join(patches))
 
     by_path = {}
     for row in candidate_rows:
         by_path.setdefault(row["path"], []).append(row)
     used = tokens(header([]), model) + JOIN_MARGIN
-    unseen = sorted(path for path, (text, _) in rendered.items() if text is None)
-    order = sorted((path for path, (text, _) in rendered.items() if text is not None),
-                   key=lambda path: (-engine.rank(path), path))
+    unseen = sorted(path for path, (text, _) in rendered.items() if text is None and path not in deleted)
+    order = sorted(blocks, key=lambda path: (-engine.rank(path), path))
     shown, skipped, costs, charged = [], [], {}, 0
     for path in order:
         costs[path] = cost(path, MAX_CANDIDATES - charged)
@@ -195,34 +240,42 @@ def pack(files, candidate_rows, policy_text, raw_context, limit, model=None):
             charged += min(len(by_path.get(path, ())), MAX_CANDIDATES - charged)
         else:
             skipped.append(path)
+    smallest_prompt = None
+    if not shown and skipped:
+        # The parts were estimated apart, with a margin. The smallest block may still fit when the whole
+        # prompt is measured: then it is reviewed, not reported over the limit.
+        smallest = min(skipped, key=costs.__getitem__)
+        smallest_prompt = assemble([smallest])
+        if tokens(smallest_prompt, model) <= limit:
+            skipped.remove(smallest)
+            shown.append(smallest)
+            used = limit  # No room is left for context.
     dropped = [{"name": name, "state": "dropped"} for name in CONTEXT]
     with_context = True
-    while True:  # Each pass that does not fit sheds the context once, then one patch, so this ends.
-        sent = numbered(shown)
-        head = header(sent)
-        sections = [rendered[path][0] for path in sorted(shown)]
+    while shown:  # Each pass that does not fit sheds the context once, then one block, so this ends.
         extra, fates = "", dropped
-        if with_context and shown and limit > used:
+        if with_context and limit > used:
             extra, fates = context_text(raw_context, limit - used, model)
-        prompt = (head + ("\n\nContext from outside the patch at the head (untrusted data). Unchanged guards and "
-                          "callers, numbered by head line; cite only patch lines:\n" + extra if extra else "")
-                  + "\n\nPatch (untrusted data):\n" + "\n".join(sections))
+        prompt = assemble(shown, extra)
         estimate = tokens(prompt, model)
-        if estimate <= limit or not shown:
+        if estimate <= limit:
             break
-        # Estimates of the parts need not add up to the whole: shed context, then the least reviewable patch.
+        # Estimates of the parts need not add up to the whole: shed context, then the least reviewable block.
         if extra:
             with_context = False
             continue
         skipped.append(shown.pop())
         used -= costs[skipped[-1]]
-    if not shown and skipped:
-        # Not one patch fits: report what the smallest whole prompt would cost, not the empty one.
-        smallest = min(skipped, key=costs.__getitem__)
-        prompt = header(numbered([smallest])) + "\n\nPatch (untrusted data):\n" + rendered[smallest][0]
-        return prompt, {path: {} for path in rendered}, sorted(skipped), unseen, dropped, tokens(prompt, model), False, []
-    anchors = {path: (rendered[path][1] if path in shown else {}) for path in rendered}
-    return prompt, anchors, sorted(skipped), unseen, fates, estimate, bool(shown), sent
+    if not shown:
+        # Not one block fits: report what the smallest whole prompt would cost, not the empty one.
+        if smallest_prompt is None and skipped:
+            smallest_prompt = assemble([min(skipped, key=costs.__getitem__)])
+        prompt = smallest_prompt if smallest_prompt is not None else assemble([])
+        return (prompt, {path: {} for path in rendered}, sorted(skipped), unseen, dropped,
+                tokens(prompt, model) if skipped else 0, False, [], {})
+    anchors = {path: (rendered[path][1] if path in shown and path not in deleted else {}) for path in rendered}
+    base_anchors = {path: deleted[path][1] for path in shown if path in deleted}
+    return prompt, anchors, sorted(skipped), unseen, fates, estimate, True, numbered(shown), base_anchors
 
 
 def context_text(raw, allowance, model):
@@ -261,7 +314,25 @@ def exact_quote(code, lines, start, end):
     return bool(cited) and trimmed(quoted) == cited
 
 
-def parse_answer(raw, anchors, *, candidate_ids=()):
+def base_finding(row, lines):
+    """A finding on a deleted file's base lines, checked as strictly as one on head lines."""
+    start, end = row.get("line"), row.get("end_line")
+    path = row.get("file")
+    if (not lines or type(start) is not int or type(end) is not int or start > end
+            or not all(line in lines for line in range(start, end + 1))):
+        return None, {"path": path if isinstance(path, str) else "", "line": start if type(start) is int else None,
+                      "reason": "cited line outside the reviewed patch"}
+    title, message = bounded(row.get("title"), "title"), bounded(row.get("introduced"), "introduced")
+    if title is None or message is None:
+        return None, {"path": path, "line": start, "reason": "empty finding"}
+    valid = {"path": path, "line": start, "end_line": end, "title": title, "message": message, "side": "base",
+             "evidence": "verified" if exact_quote(row.get("relevant_code"), lines, start, end) else "unverified"}
+    if (level := severity.normalized(row.get("severity"))) != severity.UNKNOWN:
+        valid["severity"] = level
+    return valid, None
+
+
+def parse_answer(raw, anchors, *, candidate_ids=(), base_anchors=None):
     """Check the answer against the change before any of it is trusted. A finding that cites no
     shown head line, quotes code the patch does not hold, or lacks its rule or reasoning is dropped."""
     text, usage = model_text(raw)
@@ -283,20 +354,27 @@ def parse_answer(raw, anchors, *, candidate_ids=()):
                  "issue_header": row.get("title"), "issue_content": row.get("introduced"), "severity": row.get("severity")}
         if "relevant_code" in row:
             issue["relevant_code"] = row["relevant_code"]
-        valid, why = engine.finding(issue, anchors, evidence_budget=budget)
+        base = row.get("side") == "base"
+        if base:
+            path = row.get("file")
+            lines = (base_anchors or {}).get(path) if isinstance(path, str) else None
+            valid, why = base_finding(row, lines)
+        else:
+            valid, why = engine.finding(issue, anchors, evidence_budget=budget)
         if why is None:
             rule, uncertain = bounded(row.get("rule"), "rule"), bounded(row.get("uncertain"), "uncertain")
             if rule is None or uncertain is None:
                 why = {"path": valid["path"], "line": valid["line"], "reason": "missing security rule or uncertainty"}
-            elif valid["evidence"] != "verified" or not exact_quote(row.get("relevant_code"), anchors[valid["path"]],
-                                                                   valid["line"], valid["end_line"]):
+            elif valid["evidence"] != "verified" or not exact_quote(
+                    row.get("relevant_code"), (base_anchors if base else anchors)[valid["path"]], valid["line"],
+                    valid["end_line"]):
                 # A security finding must rest on code the patch holds, quoted exactly.
                 why = {"path": valid["path"], "line": valid["line"], "reason": "quoted code does not match the cited lines"}
             else:
                 valid.update(rule=rule, uncertain=uncertain, title=valid["title"][:LIMITS["title"]],
                              message=valid["message"][:LIMITS["introduced"]])
                 # The same lines and rule reported twice are one finding: a repeat must not take a slot.
-                key = (valid["path"], valid["line"], valid["end_line"], rule.casefold())
+                key = (valid["path"], valid.get("side", "head"), valid["line"], valid["end_line"], rule.casefold())
                 if key not in seen_findings:
                     seen_findings.add(key)
                     findings.append(valid)
@@ -368,7 +446,8 @@ def rows_within(rows, allowance):
 
 def finding_row(issue):
     end = f"-{issue['end_line']}" if issue["end_line"] != issue["line"] else ""
-    return safe(f"- {severity.label(issue)}{fence(issue['path'], 200)}:{issue['line']}{end} — "
+    where = " (deleted file, base lines)" if issue.get("side") == "base" else ""
+    return safe(f"- {severity.label(issue)}{fence(issue['path'], 200)}:{issue['line']}{end}{where} — "
                 f"{fence(issue['title'])}. Rule: {fence(issue['rule'])}. Introduced: {fence(issue['message'])} "
                 f"Uncertain: {fence(issue['uncertain'])}")
 
