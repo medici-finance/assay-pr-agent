@@ -185,6 +185,8 @@ class Jobs:
                     deferred.append(job)
                     continue
                 self.restart_row(db, job, attempts, attempted_head, prepared, settled, receipts)
+            db.executemany("INSERT OR IGNORE INTO acknowledgements (project, number, comment) VALUES (?,?,?)",
+                           [job for job, status, _ in settled if status == "failed" and job[2] > 0])
         for job in deferred:
             self.restart_replacement(job, settled, receipts)
         for receipt in receipts:
@@ -214,8 +216,6 @@ class Jobs:
             receipts.append(replacement_receipt(self.path.parent, job, attempted_head))
         db.execute("""UPDATE requests SET status=?, prepared=CASE WHEN ?='failed' THEN NULL ELSE prepared END
             WHERE project=? AND number=? AND comment=?""", (settled[-1][1], settled[-1][1], *job))
-        if settled[-1][1] == "failed" and job[2] > 0:
-            db.execute("INSERT OR IGNORE INTO acknowledgements (project, number, comment) VALUES (?,?,?)", job)
 
     def restart_replacement(self, job, settled, receipts):
         """Recover a confirmed replacement after the restart's own transaction: replay it once, else settle
@@ -231,6 +231,9 @@ class Jobs:
                     if row is not None:
                         # A refused replay settles in the same call, as a restart did without one.
                         self.restart_row(db, job, *row, done, cleared, replay=replay)
+                        if any(status == "failed" for _, status, _ in done):
+                            db.execute("INSERT OR IGNORE INTO acknowledgements (project, number, comment) "
+                                       "VALUES (?,?,?)", job)
             except sqlite3.Error as err:
                 log.warning("Review of %s #%d comment %d could not be recovered %s (%s)", *job,
                             "with its replay" if replay else "from its confirmed summary", type(err).__name__)
