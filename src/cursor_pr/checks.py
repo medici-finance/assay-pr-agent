@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import warnings
 
 from unidiff.errors import UnidiffParseError
 
@@ -310,6 +311,14 @@ def python_grammar_pinned(root, head, base_root, base, path, deadline):
         return False
 
 
+def parse_python(content):
+    # The interpreter's warning filters must not decide validity: under -W error a
+    # SyntaxWarning such as an invalid escape would otherwise read as a parse error.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        ast.parse(content)
+
+
 def has_shebang(content):
     return content.partition(b"\n")[0].removeprefix(BOM_UTF8).lstrip().startswith(b"#!")
 
@@ -330,7 +339,7 @@ def python_syntax_checks(root, head, files, *, base_root, base):
             if content is None:
                 continue
             try:
-                ast.parse(content)
+                parse_python(content)
             except SyntaxError as error:
                 if type(error.lineno) is not int or error.lineno < 1:
                     continue
@@ -339,7 +348,7 @@ def python_syntax_checks(root, head, files, *, base_root, base):
                     old = python_source(root, base, file.path, deadline)
                 if old is None:
                     continue
-                ast.parse(old)
+                parse_python(old)
                 grammar = None
                 # A script can select its own interpreter independently of the repository pin.
                 if (not has_shebang(content) and not has_shebang(old)
@@ -348,7 +357,8 @@ def python_syntax_checks(root, head, files, *, base_root, base):
                 finding = dict(path=file.path, line=error.lineno, rule=PYTHON_SYNTAX, message=error.msg)
                 results.append(dict(tool=PYTHON_SYNTAX, state="complete", source="local", preimage=base,
                                     grammar=grammar, findings=[finding]))
-        except (ReviewError, ValueError, SyntaxError, RecursionError, OSError, subprocess.TimeoutExpired):
+        except (ReviewError, ValueError, SyntaxError, RecursionError, MemoryError, OSError, subprocess.TimeoutExpired):
             # Without a readable, previously valid preimage, this check cannot corroborate a repair.
+            # Source too complex for the parser's stack raises MemoryError and proves nothing either.
             continue
     return results

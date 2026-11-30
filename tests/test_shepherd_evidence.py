@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+import warnings
 from unittest.mock import patch
 
 from cursor_pr import cli
@@ -149,3 +150,17 @@ class PythonSyntaxEvidenceTests(unittest.TestCase):
                 finding = self.finding(valid, broken)
                 self.assertEqual(finding["provenance"]["source"], "scanner")
                 self.assertFalse(corroborated(finding, broken, valid))
+
+    def test_warning_filters_do_not_turn_valid_source_into_a_parse_error(self):
+        valid = self.commit("value = True\n")
+        warned = self.commit('pattern = "\\d"\n')
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            self.assertEqual(self.checks(valid, warned), [])
+
+    def test_source_too_complex_to_parse_gives_no_evidence_and_no_crash(self):
+        valid = self.commit("value = True\n")
+        nested = self.commit("value = " + "-" * 20000 + "1\n")
+        self.assertEqual(self.checks(valid, nested), [])
+        broken = self.commit("if value\n    pass\n")
+        self.assertEqual(self.checks(nested, broken), [])
