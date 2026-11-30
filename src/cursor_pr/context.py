@@ -311,7 +311,8 @@ def is_review_summary(body):
         # whole of it matches: a pasted copy with a question added is discussion and is kept.
         return True
     label, _, head = first.partition(" review of ")
-    label = label.removesuffix(" visual")  # A visual review opens "<provider> visual review of <head>".
+    # A visual or security review opens "<provider> visual review of <head>" or "<provider> security review of <head>".
+    label = label.removesuffix(" visual").removesuffix(" security")
     state = remainder.partition("\n")[0].strip()
     return (label in LABELS.values() and valid_sha(head)
             and state in ("reviewed", "partial", "empty", "degraded", "over-budget", "model-unavailable", "findings-dropped"))

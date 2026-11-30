@@ -41,13 +41,15 @@ NOTE_SECONDS = 15
 # An automatic review's fresh read of one change's conversation before each reservation and write.
 COMMAND_LIST_SECONDS = 15
 # A request is a comment holding exactly one of these commands. The value is the review tier, or
-# "visual" for the comment that explains the change instead of looking for defects in it.
+# "visual" for the comment that explains the change instead of looking for defects in it, or
+# "security" for the advisory security review, which only projects with security_review accept.
 # "help" is the comment that lists these commands, which no model takes part in.
 # "dropped-<tier>" reruns a review at that tier and explains why its findings failed validation.
 # The queue stores the requested mode alongside the tier.
 DROPPED_COMMANDS = {"regular": "/review-dropped", "mid": "/review-dropped mid", "max": "/review-dropped max"}
 COMMANDS = {"/review": "default", "/review-regular": "regular", "/review-mid": "mid", "/review-max": "max",
             "/visual-review": "visual",
+            "/security-review": "security",
             **{command: "dropped-" + tier for tier, command in DROPPED_COMMANDS.items()},
             **auto_preferences.COMMANDS,
             "/help": "help"}
@@ -59,6 +61,8 @@ HELP = {
     "max": "Adds a deep pass over changed files, tests and earlier comments, then verifies findings. "
            "Up to 3 calls at 10 times the regular limit.",
     "visual": "Explains where the diff is, what changed and what to check in at most one call with its own limit.",
+    "security": "Advisory security review of the patch, scanner candidates and the target's trust boundary, in at most "
+                "one call with its own limit. Never a merge gate. Answered only where the project enables it.",
     "dropped-regular": "Reruns a regular review of the current head to explain rejected findings after findings-dropped.",
     "dropped-mid": "Reruns a mid review to explain rejected findings, at the cost of /review-mid.",
     "dropped-max": "Reruns a max review to explain rejected findings, at the cost of /review-max.",
@@ -187,6 +191,10 @@ def is_request(project, number, note, since, commands=COMMANDS):
             or type(comment) is not int or not 0 < comment < 2**63 or not isinstance(note.get("body"), str)
             or note["body"].strip() not in commands or not note.get("createdAt")
             or note["createdAt"] != note.get("updatedAt")):
+        return False
+    if (commands is COMMANDS and COMMANDS[note["body"].strip()] == "security"
+            and not getattr(project, "security_review", False)):
+        # Opt-in per project: elsewhere the command is an ordinary comment, never queued or answered.
         return False
     try:
         created = datetime.fromisoformat(note["createdAt"])

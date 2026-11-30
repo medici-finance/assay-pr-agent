@@ -442,6 +442,7 @@ class SettingTests(unittest.TestCase):
                     for tier in ("regular", "mid", "max"):
                         self.assertEqual("--no-claim-checks" in review_options(project, Path(root), tier, None), expected)
                     self.assertNotIn("--no-claim-checks", review_options(project, Path(root), "visual", None))
+                    self.assertNotIn("--no-claim-checks", review_options(project, Path(root), "security", None))
 
 
 if __name__ == "__main__":
