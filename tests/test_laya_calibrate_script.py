@@ -91,11 +91,16 @@ class CalibrateScriptTests(unittest.TestCase):
                               or "delete job" in c], kwargs)
             self.assertIn("wait for it", done.stderr)
 
-    def test_a_finished_earlier_job_is_removed_before_the_copy(self):
+    def test_a_finished_earlier_job_is_removed_only_once_the_new_examples_are_in_place(self):
         for job in ("complete", "failed"):
             calls, _, _ = self.run_script("start", job=job)
-            self.assertLess(self.index(calls, "delete job laya-calibrate-now --cascade=foreground --wait"),
-                            self.index(calls, "exec -i laya-calibration-files-"), job)
+            self.assertLess(self.index(calls, "exec -i laya-calibration-files-"),
+                            self.index(calls, "delete job laya-calibrate-now --cascade=foreground --wait"), job)
+            self.assertLess(self.index(calls, "delete job laya-calibrate-now"), self.index(calls, "create job"), job)
+        # A start that fails before then leaves the earlier job, and its result, fetchable.
+        for step in ("run laya-calibration-files-", "wait --for=condition=Ready", "exec -i laya-calibration-files-"):
+            calls, _, _ = self.run_script("start", code=1, job="complete", fail=step)
+            self.assertFalse([c for c in calls if "delete job" in c], step)
 
     def test_any_failed_step_starts_no_fit_and_removes_its_helper(self):
         for step in ("apply -f", "get job laya-calibrate-now --ignore-not-found", "get cronjob",
@@ -153,6 +158,11 @@ class CalibrateScriptTests(unittest.TestCase):
         calls, _, left = self.run_script("fetch", code=1, job="complete", active="laya-calibrate-29012345")
         self.assertNotIn("calibration.json", left)
         self.assertFalse([c for c in calls if " run " in f" {c}"])
+
+    def test_a_failed_size_lookup_stops_fetch_at_once(self):
+        calls, _, left = self.run_script("fetch", code=1, job="complete", fail="wc -c < /data/calibration.json")
+        self.assertNotIn("calibration.json", left)
+        self.assertFalse([c for c in calls if "cat /data/calibration.json" in c])
 
     def test_a_cut_fetch_is_not_saved(self):
         _, done, left = self.run_script("fetch", code=1, job="complete", cut="}")

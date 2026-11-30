@@ -73,8 +73,6 @@ start() {
 	k exec deploy/pr-agent -c reviewer -- cursor-review-laya-examples >"$TMP"
 	# An empty export would replace the examples on the volume with none.
 	test -s "$TMP"
-	# Only now, with new examples in hand, does the earlier finished job (and its report) go.
-	[ -z "$earlier" ] || k delete job "$JOB" --cascade=foreground --wait
 	helper_up
 	n=$(wc -c <"$TMP" | tr -d ' ')
 	k exec -i "$HELPER" -- sh -c "umask 077 && cat > /data/examples.jsonl.tmp && test \$(wc -c < /data/examples.jsonl.tmp) -eq $n && mv -f /data/examples.jsonl.tmp /data/examples.jsonl" <"$TMP"
@@ -82,6 +80,9 @@ start() {
 	TMP=""
 	# Let go of the volume before the job mounts it: a ReadWriteOnce claim attaches to one node.
 	k delete pod "$HELPER" --wait
+	# Only now, with the new examples in place, does the finished earlier job (its report, and
+	# the result fetch would take) go: a start that failed before here leaves it fetchable.
+	[ -z "$earlier" ] || k delete job "$JOB" --cascade=foreground --wait
 	k create job "$JOB" --from=cronjob/laya-calibrate
 	echo "started $JOB; follow it with: kubectl -n $NS logs -f --pod-running-timeout=5m job/$JOB" >&2
 }
@@ -97,7 +98,8 @@ fetch() {
 	no_scheduled_run
 	helper_up
 	TMP=$(mktemp ./calibration.json.XXXXXX)
-	n=$(k exec "$HELPER" -- sh -c 'wc -c < /data/calibration.json' | tr -d ' ')
+	n=$(k exec "$HELPER" -- sh -c 'wc -c < /data/calibration.json')
+	n=$(echo $n)
 	k exec "$HELPER" -- cat /data/calibration.json >"$TMP"
 	# A cut stream would save half a file as the result.
 	test -s "$TMP"

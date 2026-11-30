@@ -360,11 +360,12 @@ kubectl -n pr-agent logs -f --pod-running-timeout=5m job/laya-calibrate-now   # 
 Each action stops at its first failed step and changes nothing after it:
 
 - `start` applies the manifest. It stops, cancelling nothing, while the CronJob has an active run
-  or an earlier `laya-calibrate-now` runs. It refuses an empty export; only then does it remove a
-  finished earlier `laya-calibrate-now`, whose report would read as this run's. It copies the examples to the job's volume through a helper pod of its own (a name
-  unique to the invocation, which is the only pod its cleanup deletes), checks the copied byte
-  count before it replaces the file there, deletes the helper so the job can mount the
-  ReadWriteOnce claim, and creates the job.
+  or an earlier `laya-calibrate-now` runs. It refuses an empty export, copies the examples to the
+  job's volume through a helper pod of its own (a name unique to the invocation, which is the only
+  pod its cleanup deletes), checks the copied byte count before it replaces the file there, and
+  deletes the helper so the job can mount the ReadWriteOnce claim. Only then does it remove a
+  finished earlier `laya-calibrate-now` (whose report would read as this run's; until then its
+  result can still be fetched) and create the job.
 - `fetch` copies `/data/calibration.json` through such a helper, only when the job's `Complete`
   condition is true and no scheduled run is active, and keeps it only when its byte count
   matches the file on the volume.
