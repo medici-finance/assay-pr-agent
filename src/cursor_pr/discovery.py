@@ -138,6 +138,20 @@ def discover_automatic(project, numbers, jobs, *, deadline=None):
     return True
 
 
+def change_closed(project, number, *, timeout=5):
+    """One read of the change's own state: True when it is closed, False when open, None if unknown."""
+    try:
+        change = run_forge("change", project, numbers=[number], timeout=timeout)
+    except Exception:
+        log.warning("Could not confirm whether %s #%d closed; its automatic review setting is kept", project.key, number)
+        return None
+    if not isinstance(change, dict) or change.get("url") != project.change_url(number):
+        return None
+    # Only a state known to be final closes it: an unknown, transient or malformed one keeps the setting.
+    state = change.get("state")
+    return {"open": False, "opened": False, "closed": True, "merged": True}.get(state) if isinstance(state, str) else None
+
+
 def comment_threads(project, numbers, *, verb="comments", timeout=120):
     result = run_forge(verb, project, numbers=numbers, timeout=timeout)
     threads = {}
@@ -328,12 +342,13 @@ def auto_preference_commands(project, number, notes, db, since, *, acknowledge=F
     # back the reopening boundary, and one that runs out of time waits for the next pass.
     candidates.sort(key=lambda note: auto_preferences.COMMANDS[note["body"].strip()] == "auto-status")
     sealed = interrupted = False
+    unresolved = []  # Setting commands whose verification failed in this pass.
 
     def seal():
         nonlocal sealed
         if not sealed and reopening and verified and (deadline is None or time.monotonic() < deadline):
             auto_preferences.seal_boundary(db, project, number)
-        sealed = True
+            sealed = True
 
     for note in candidates:
         status = auto_preferences.COMMANDS[note["body"].strip()] == "auto-status"
@@ -356,13 +371,18 @@ def auto_preference_commands(project, number, notes, db, since, *, acknowledge=F
             except (OSError, ValueError, ReviewError, httpx.HTTPError) as error:
                 log.exception("Could not verify automatic review command for %s #%d", project.key, number)
                 # Running out of the pass's shared time is not a failed verification of the note.
+                try:
+                    listed = datetime.fromisoformat(note["createdAt"]).timestamp()
+                except (TypeError, ValueError, KeyError):
+                    listed = None
                 auto_preferences.unverified(db, (project.key, number, comment),
                                             status=auto_preferences.COMMANDS[note["body"].strip()] == "auto-status",
-                                            counted=not isinstance(error, TimeoutError))
+                                            counted=not isinstance(error, TimeoutError), listed=listed)
                 # A status command changes no setting: it is retried, but never holds back a review
                 # or the reopening boundary.
                 if auto_preferences.COMMANDS[note["body"].strip()] != "auto-status":
-                    verified = False
+                    unresolved.append(note)
+                    verified = False  # Until the stored setting is shown to be newer, after the loop.
                 continue
             if created is None:
                 with db:
@@ -373,6 +393,16 @@ def auto_preference_commands(project, number, notes, db, since, *, acknowledge=F
         kind = auto_preferences.COMMANDS[note["body"].strip()]
         changed |= auto_preferences.record(db, project, number, comment, kind, note["authorId"], created,
                                            acknowledge=acknowledge)
+    # An unresolved command still matters unless the stored setting is certainly newer than it.
+    def superseded(note):
+        try:
+            listed = datetime.fromisoformat(note["createdAt"]).timestamp()
+        except (TypeError, ValueError, KeyError):
+            return False
+        return auto_preferences.supersedes(db, project, number, note["databaseId"], listed)
+
+    if unresolved and all(superseded(note) for note in unresolved):
+        verified = True
     seal()
     if verified and not interrupted and note_cursors is not None:
         note_cursors.pop(thread, None)
@@ -590,7 +620,7 @@ def writer_reads(jobs, intake, acknowledge, queued=(), dispatch=None):
 
 
 def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, review_numbers=(), seen=None,
-                 writer_intake=None, automatic_numbers=None, deferred_preferences=None):
+                 writer_intake=None, automatic_numbers=None, deferred_preferences=None, defer_closures=False):
     """Read new requests; return how many open changes were read and how many were left for a later cycle.
 
     idle is (poll interval, cap). A change whose complete read found nothing new waits twice as long
@@ -609,7 +639,9 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
         automatic_numbers[project.key] = opened
     waiting = (jobs.waiting(project.key, numbers, time.time(), idle[1], listing_complete)
                if idle is not None else set())
-    waiting.difference_update(jobs.subscribed_changes(project, numbers, listing_complete))
+    # Within a cycle, closure reads wait until the requests have been handled; a lone poll makes them now.
+    confirm = None if defer_closures else (lambda number, **limit: change_closed(project, number, **limit))
+    waiting.difference_update(jobs.subscribed_changes(project, numbers, listing_complete, confirm=confirm))
     # A reopened change stays out of automatic review until a read seals its boundary: read it now.
     waiting.difference_update(jobs.reopened_changes(project, numbers))
     review_numbers = set(review_numbers)

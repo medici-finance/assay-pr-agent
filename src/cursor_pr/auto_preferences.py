@@ -20,7 +20,7 @@ CLOSURES = """CREATE TABLE IF NOT EXISTS automatic_review_conversations (
     PRIMARY KEY(project, number))"""
 UNVERIFIED = """CREATE TABLE IF NOT EXISTS automatic_review_unverified (
     project TEXT NOT NULL, number INTEGER NOT NULL, comment INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY(project, number, comment))"""
+    listed REAL, status INTEGER, PRIMARY KEY(project, number, comment))"""
 # Failed verifications after which a status command, which changes no setting, gets no reply.
 STATUS_TRIES = 3
 
@@ -99,13 +99,16 @@ def ignore(db, job):
     db.execute("DELETE FROM automatic_review_unverified WHERE project=? AND number=? AND comment=?", job)
 
 
-def unverified(db, job, *, status=False, counted=True):
+def unverified(db, job, *, status=False, counted=True, listed=None):
     """Keep a command whose verification failed for another try. A status command is given up after
-    STATUS_TRIES failures, so a note that can never be verified stops costing a forge read each poll."""
+    STATUS_TRIES failures, so a note that can never be verified stops costing a forge read each poll.
+    listed is its creation time as the conversation list gives it, kept so a closure can tell whether
+    the stored setting has already superseded it."""
     with db:
-        tries = db.execute("""INSERT INTO automatic_review_unverified (project, number, comment, tries)
-            VALUES (?, ?, ?, ?) ON CONFLICT(project, number, comment) DO UPDATE SET tries=tries+excluded.tries
-            RETURNING tries""", (*job, int(counted))).fetchone()[0]
+        tries = db.execute("""INSERT INTO automatic_review_unverified (project, number, comment, tries, listed, status)
+            VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(project, number, comment) DO UPDATE SET tries=tries+excluded.tries,
+            listed=COALESCE(excluded.listed, listed), status=excluded.status
+            RETURNING tries""", (*job, int(counted), listed, int(status))).fetchone()[0]
     if status and tries >= STATUS_TRIES:
         with db:
             ignore(db, job)
@@ -148,8 +151,24 @@ def record(db, project, number, comment, kind, actor, created, *, acknowledge=Fa
         return True
 
 
-def reconcile_open(db, project, numbers, complete):
-    """Remember closure independently of preference and command dedupe rows."""
+def closure_candidates(db, project, numbers):
+    """Changes recorded as open that a complete listing no longer shows."""
+    return {row[0] for row in db.execute("""SELECT number FROM automatic_review_conversations
+                                            WHERE project=? AND is_open=1""", (project.key,))} - set(numbers)
+
+
+def with_setting(db, project, numbers):
+    """The changes among numbers that have a stored setting or a command still to verify."""
+    held = {row[0] for row in db.execute("""SELECT number FROM automatic_review_preferences WHERE project=?
+        UNION SELECT number FROM automatic_review_unverified WHERE project=?""", (project.key, project.key))}
+    return held & set(numbers)
+
+
+def reconcile_open(db, project, numbers, complete, *, confirmed=None):
+    """Remember closure independently of preference and command dedupe rows.
+
+    confirmed, when given, is the set of missing changes whose own state read showed them closed:
+    only those are closed. A change a listing left out but that is still open keeps its setting."""
     with db:
         db.execute("BEGIN IMMEDIATE")
         previous = {row[0] for row in db.execute("""SELECT number FROM automatic_review_conversations
@@ -158,17 +177,49 @@ def reconcile_open(db, project, numbers, complete):
                           VALUES (?, ?, 1) ON CONFLICT(project, number) DO UPDATE SET is_open=1""",
                        [(project.key, number) for number in numbers - previous])
         if complete:
-            closed = [(project.key, number) for number in previous - numbers]
-            # -1: the reopened conversation has not been read yet. Its first read sets the boundary.
-            db.executemany("""UPDATE automatic_review_conversations SET is_open=0, needs_boundary=1,
-                              note_high_water=-1 WHERE project=? AND number=?""", closed)
-            db.executemany("DELETE FROM automatic_review_preferences WHERE project=? AND number=?", closed)
-            # These commands were observed during a known, now-closed conversation. Their
-            # ordering is established independently of either clock or timestamp resolution.
-            db.executemany("""INSERT OR IGNORE INTO requests (project, number, comment, status)
-                              SELECT project, number, comment, 'ignored' FROM automatic_review_unverified
-                              WHERE project=? AND number=?""", closed)
-            db.executemany("DELETE FROM automatic_review_unverified WHERE project=? AND number=?", closed)
+            missing = previous - numbers
+            close_changes(db, project, missing if confirmed is None else missing & confirmed)
+
+
+def close_changes(db, project, numbers):
+    """Record the closure of changes still recorded as open, inside the caller's transaction."""
+    still = {row[0] for row in db.execute("""SELECT number FROM automatic_review_conversations
+                                             WHERE project=? AND is_open=1""", (project.key,))}
+    closed = [(project.key, number) for number in sorted(set(numbers) & still)]
+    # A status request still to verify asked about the closed conversation: it is not answered after a
+    # reopening. A command still to verify that the stored setting already supersedes can never win:
+    # drop it, or it would come back as an undecided stop after a reopening.
+    for key, number in closed:
+        # A row from before the upgrade (NULL kind) is settled as ignored too, as it was then.
+        for (comment,) in db.execute("""SELECT comment FROM automatic_review_unverified
+                WHERE project=? AND number=? AND (status IS NULL OR status=1)""", (key, number)).fetchall():
+            ignore(db, (key, number, comment))
+        for comment, listed in db.execute("""SELECT comment, listed FROM automatic_review_unverified
+                WHERE project=? AND number=? AND listed IS NOT NULL""", (key, number)).fetchall():
+            if supersedes(db, project, number, comment, listed):
+                ignore(db, (key, number, comment))
+    # -1: the reopened conversation has not been read yet. Its first read sets the boundary.
+    db.executemany("""UPDATE automatic_review_conversations SET is_open=0, needs_boundary=1,
+                      note_high_water=-1 WHERE project=? AND number=?""", closed)
+    db.executemany("DELETE FROM automatic_review_preferences WHERE project=? AND number=?", closed)
+    # The other commands not yet verified stay pending. They predate the closure, so once verified after
+    # a reopening they fall at or below its boundary and count as undecided: a stop still pauses.
+
+
+def close_confirmed(db, project, numbers):
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        close_changes(db, project, numbers)
+
+
+def supersedes(db, project, number, comment, listed):
+    """Whether the stored setting is certainly newer than an unresolved command.
+
+    listed is the command's creation time as the conversation list gives it, in whole seconds. The
+    command is older by both orders a newer command can win by: its comment ID and its creation time."""
+    row = db.execute("""SELECT comment, created FROM automatic_review_preferences
+                        WHERE project=? AND number=?""", (project.key, number)).fetchone()
+    return bool(row) and comment < row[0] and listed + 1 <= row[1]
 
 
 def effective(project, preference):
