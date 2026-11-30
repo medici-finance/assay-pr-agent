@@ -78,16 +78,13 @@ class LineTests(unittest.TestCase):
     def test_no_model_call_says_so(self):
         self.assertEqual(self.line(agent_version="main@c9c6c72"), f"{LINK} ` main@c9c6c72 ` · Claude Code, no model call.")
 
-    def test_a_model_name_with_markdown_stays_literal(self):
-        # No `/`: a name with one is reduced to its last segment (public_model) before it is quoted.
+    def test_a_model_name_with_markdown_is_withheld_whole(self):
         hostile = "x`` @all [click](javascript:evil.example) <b> **bold** <!--" + "y" * 200
         line = self.line(models=[hostile])
-        self.assertTrue(line.startswith(f"{LINK} ` v0.11.0 ` · Claude Code ```"))
-        live = outside_code_spans(line.removeprefix(LINK))
-        for marker in ("@all", "evil.example", "<b>", "``", "y" * 10):
-            self.assertNotIn(marker, live)
-        self.assertNotIn("y" * 100, line)  # Clipped.
-        self.assertEqual(line.count("\n"), 0)
+        self.assertEqual(line, f"{LINK} ` v0.11.0 ` · Claude Code custom model.")
+        # A name of the allowed shape is still quoted as code and clipped.
+        line = self.line(models=["a" * 64])
+        self.assertTrue(line.endswith(f"Claude Code ` {'a' * 64} `."), line)
 
     def test_an_unexpected_version_is_not_posted(self):
         self.assertEqual(self.line(agent_version="v1 [x](https://evil.example)"),
@@ -121,7 +118,7 @@ class ReportedModelTests(unittest.TestCase):
         # Neither the account nor the region is kept, so neither the JSON nor the comment can publish them.
         self.assertNotIn("123456789012", json.dumps(names))
         self.assertNotIn("us-east-1", json.dumps(names))
-        self.assertIsNone(providers.public_model("arn:aws:bedrock:us-east-1:123456789012:no-slash"))
+        self.assertEqual(providers.public_model("arn:aws:bedrock:us-east-1:123456789012:no-slash"), providers.CUSTOM)
 
     def test_a_resource_path_publishes_only_its_model(self):
         path = "projects/acme-prod-4471/locations/us-east5/publishers/anthropic/models/claude-sonnet-4-5@20250929"
@@ -139,37 +136,66 @@ class ReportedModelTests(unittest.TestCase):
         self.assertEqual(providers.public_model("publishers/anthropic/models/claude-sonnet-4-5@20250929"),
                          "claude-sonnet-4-5@20250929")
 
-    def test_an_unrecognized_arn_never_shows_an_account(self):
-        self.assertEqual(providers.public_model("arn:aws:sagemaker:us-east-1:123456789012:endpoint/my-model"),
-                         "my-model")
-        self.assertIsNone(providers.public_model("arn:aws:sagemaker:us-east-1:123456789012:endpoint/123456789012"))
-        self.assertIsNone(providers.public_model("arn:aws:bedrock:us-east-1:123456789012:no-resource"))
-        # Outside an ARN a twelve-digit run is not an account ID: a timestamped fine-tune keeps its name.
-        self.assertEqual(providers.public_model("ft:gpt-4o:org:custom:202501011200"), "ft:gpt-4o:org:custom:202501011200")
+    def test_only_the_allowed_shape_is_published_and_everything_else_is_withheld_whole(self):
+        allowed = {
+            "claude-sonnet-5-5": "claude-sonnet-5-5",
+            "team-a/reviewer": "team-a/reviewer",
+            "team-b/reviewer": "team-b/reviewer",
+            "anthropic/claude-sonnet-5-5": "anthropic/claude-sonnet-5-5",
+            "claude-opus-4-6[1m]": "claude-opus-4-6[1m]",
+            "claude-sonnet-4-5@20250929": "claude-sonnet-4-5@20250929",
+            "gpt-5.1-codex": "gpt-5.1-codex",
+            "  claude-sonnet-5-5  ": "claude-sonnet-5-5",
+            # Recognized cloud formats are reduced to the model first.
+            "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-x-v1:0": "anthropic.claude-x-v1:0",
+            "bedrock/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc": "abc",
+            "arn:aws-us-gov:bedrock:us-gov-west-1:123456789012:foundation-model/anthropic.claude-y": "anthropic.claude-y",
+            "projects/acme/locations/us-east5/publishers/anthropic/models/claude-z@20250929": "claude-z@20250929",
+            "publishers/anthropic/models/claude-z": "claude-z",
+            "projects/acme/locations/us-east5/models/tuned-1": "tuned-1",
+        }
+        for name, published in allowed.items():
+            with self.subTest(name=name):
+                self.assertEqual(providers.public_model(name), published)
+        withheld = [
+            "checkpoints/private-team/model.gguf",          # more than one namespace segment: a directory
+            "https://[gateway/models/reviewer",              # does not even parse as a URL
+            "https://internal-gateway/",                     # a host
+            "https://gw.example/v1/models/x?key=SECRET",     # a URL with a credential
+            "https://user:token@gateway.internal",
+            "ollama://llama3", "file:///home/alice/x.gguf",
+            "/home/alice/models/x.gguf", "~/models/x", "./x", "../x", "C:\\Users\\alice\\x.gguf", "\\\\share\\x",
+            "projects/acme-prod/locations/us-east5/endpoints/1234567890",
+            "https://bedrock-runtime.us-east-1.amazonaws.com/model/arn%3Aaws%3Abedrock%3Aus-east-1%3A123456789012%3Aa%2Fb",
+            "arn:aws:sagemaker:us-east-1:123456789012:endpoint/my-model",
+            "arn:aws:bedrock:us-east-1:123456789012:no-resource",
+            "arn:aws:bedrock:us-east-1:123456789012:inference-profile/123456789012",
+            "team-a//reviewer", "/reviewer", "reviewer/", "a/b/c",
+            "two words", "tab\there", "new\nline", "x" * 65, "-leading-dash", ".hidden",
+            "x`` @all", "[x](javascript:alert)", "<b>bold</b>", "@everyone", "name#frag", "a?b=c", "café",
+            "zero\u200bwidth", "\u202eevil", "%2e%2e/secret", "ft:gpt-4o:org:custom:123456789012",
+        ]
+        for name in withheld:
+            with self.subTest(name=name):
+                self.assertEqual(providers.public_model(name), providers.CUSTOM)
+        for name in (None, "", "   ", 7, b"bytes", ["list"]):
+            with self.subTest(name=name):
+                self.assertIsNone(providers.public_model(name))
 
-    def test_other_cloud_resource_names_and_paths_publish_only_their_last_segment(self):
-        self.assertEqual(providers.public_model("projects/acme-prod/locations/us-east5/endpoints/1234567890"),
-                         "1234567890")
-        self.assertEqual(providers.public_model("/home/alice/models/x.gguf"), "x.gguf")
-        self.assertEqual(providers.public_model("C:\\Users\\alice\\models\\x.gguf"), "x.gguf")
-        self.assertEqual(providers.public_model("file:///home/alice/models/x.gguf"), "x.gguf")
-        self.assertEqual(providers.public_model("https://gw.example/v1/models/x?key=SECRET#frag"), "x")
-        self.assertIsNone(providers.public_model("https://user:token@gateway.internal"))
-        self.assertEqual(providers.public_model(
-            "bedrock/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc"), "abc")
-        # A Bedrock runtime URL carries the ARN percent-encoded; a literal ARN in a URL keeps no query.
-        self.assertEqual(providers.public_model(
-            "https://bedrock-runtime.us-east-1.amazonaws.com/model/"
-            "arn%3Aaws%3Abedrock%3Aus-east-1%3A123456789012%3Aapplication-inference-profile%2Fabc"), "abc")
-        self.assertEqual(providers.public_model(
-            "https://gw.example/v1/arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-x"
-            "?key=SECRET"), "anthropic.claude-x")
-        # A truncated ARN whose tail is a geography stem is withheld or kept, never a crash.
-        self.assertEqual(providers.public_model("arn:aws:bedrock:us-east-1:123456789012:inference-profile/us"), "us")
-        # A scheme-style ID names its model where a URL names its host.
-        self.assertEqual(providers.public_model("ollama://llama3"), "llama3")
-        self.assertEqual(providers.public_model(
-            "https://us-east5-aiplatform.googleapis.com/v1/projects/acme-prod/locations/us-east5/endpoints/42"), "42")
+    def test_attribution_never_fails_and_never_shows_a_withheld_fragment(self):
+        hostile = ["checkpoints/private-team/model.gguf", "https://internal-gateway/", "https://[gateway/models/reviewer"]
+        line = receipt.attribution({"agent_version": "v0.11.0", "provider": "claude", "models": hostile})
+        self.assertEqual(line, f"{LINK} ` v0.11.0 ` · Claude Code custom model.")
+        for fragment in ("checkpoints", "private-team", "model.gguf", "internal-gateway", "gateway", "reviewer"):
+            self.assertNotIn(fragment, line)
+        # Malformed records still give a line, never an exception.
+        for models in (7, [None, 3, ["x"]], {"a": 1}):
+            with self.subTest(models=models):
+                self.assertTrue(receipt.attribution({"agent_version": "v0.11.0", "provider": "claude",
+                                                     "models": models}).startswith(LINK))
+        with patch.object(receipt, "public_model", side_effect=RuntimeError("boom")):
+            self.assertEqual(receipt.attribution({"agent_version": "v0.11.0", "provider": "claude", "models": ["x"]}),
+                             f"{LINK} · custom model.")
 
     def test_an_arn_from_the_setting_or_an_older_record_is_reduced_too(self):
         arn = "arn:aws:bedrock:eu-west-1:210987654321:application-inference-profile/abc123"
@@ -181,7 +207,7 @@ class ReportedModelTests(unittest.TestCase):
 
     def test_a_long_context_variant_keeps_its_suffix(self):
         raw = json.dumps({"type": "result", "result": "{}", "modelUsage": {"claude-opus-4-6[1m]": {}, "x[evil](y)": {}}})
-        self.assertEqual(engine.reported_models(raw, "claude"), ["claude-opus-4-6[1m]"])
+        self.assertEqual(engine.reported_models(raw, "claude"), ["claude-opus-4-6[1m]", providers.CUSTOM])
 
     def test_nothing_is_read_from_the_answer_text(self):
         # The Cursor CLI's JSON result has no model field; a routing line in the answer is the model's own text,
@@ -197,7 +223,8 @@ class ReportedModelTests(unittest.TestCase):
     def test_a_name_that_is_not_a_model_id_is_ignored(self):
         raw = json.dumps({"type": "result", "result": "> Auto routed to [x](https://evil.example) @all\n\n{}",
                           "modelUsage": {"`bad`": {}, "": {}, "a" * 300: {}}})
-        self.assertEqual(engine.reported_models(raw), [])
+        # A model ran under each of these names; none may be shown, so they show as one custom model.
+        self.assertEqual(engine.reported_models(raw), [providers.CUSTOM])
         self.assertEqual(engine.reported_models("not json"), [])
         self.assertEqual(engine.reported_models(json.dumps({"type": "result", "result": "{}"})), [])
 
@@ -240,6 +267,37 @@ class InvokeTests(unittest.TestCase):
                     json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "API Error: 401",
                                 "usage": {"input_tokens": 0, "output_tokens": 0}})):
             self.assertFalse(engine.completed_answer(raw), raw)
+
+    def test_a_cli_that_exits_after_spending_tokens_counts_as_a_model_that_ran(self):
+        out = json.dumps({"type": "result", "subtype": "error_during_execution", "is_error": True,
+                          "usage": {"input_tokens": 1200, "output_tokens": 40}}).encode()
+        failed = engine.subprocess.CompletedProcess(["claude"], 1, out, b"")
+        with patch.object(engine.shutil, "which", return_value="/usr/bin/claude"), \
+             patch.object(engine.subprocess, "run", return_value=failed), \
+             patch.dict("os.environ", {"REVIEW_PROVIDER": "claude", "ANTHROPIC_API_KEY": "k", "REVIEW_AUTH_MODE": "api-key"}), \
+             self.assertRaises(engine.ModelFailure) as caught:
+            engine.invoke("prompt", None, {})
+        self.assertEqual(caught.exception.usage, {"input_tokens": 1200, "output_tokens": 40})
+        args, row = SimpleNamespace(model="claude-opus-5-5", models_used=[]), {"model_invocations": 1, "state": "failed"}
+        cli.note_models(args, row, None, failure=caught.exception)
+        self.assertEqual((row["models"], row.get("model_call_incomplete")), (["claude-opus-5-5"], None))
+
+    def test_an_answer_that_could_not_be_saved_keeps_its_attribution(self):
+        answer = {"findings": [], "dropped": [], "model_usage": {"input_tokens": 3}, "models": ["claude-sonnet-5-5"]}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(engine, "invoke", return_value=answer), \
+             patch.object(engine.tempfile, "NamedTemporaryFile", side_effect=OSError(28, "No space left on device")), \
+             self.assertRaises(OSError) as caught:
+            engine.review("prompt", None, {}, Path(tmp), "org/repo#1")
+        args, row = SimpleNamespace(model=None, models_used=[]), {"model_invocations": 1, "state": "failed"}
+        cli.note_models(args, row, None, failure=caught.exception)
+        self.assertEqual((row["models"], row.get("model_call_incomplete")), (["claude-sonnet-5-5"], None))
+        self.assertEqual(receipt.models_record(args.models_used)["models"], ["claude-sonnet-5-5"])
+
+    def test_recording_never_fails_a_review(self):
+        args, row = SimpleNamespace(model=None, models_used=[]), {"model_invocations": 1, "state": "called"}
+        with patch.object(cli.receipt, "usage_totals", side_effect=RuntimeError("boom")):
+            cli.note_models(args, row, {"models": ["x"]})
+        self.assertEqual((row["models"], args.models_used), ([providers.CUSTOM], [providers.CUSTOM]))
 
     def test_a_refused_answer_still_names_the_model_that_wrote_it(self):
         with self.assertRaises(engine.ModelFailure) as caught:
@@ -336,7 +394,11 @@ class ReviewTests(unittest.TestCase):
     def test_a_configured_model_with_markdown_is_quoted(self):
         hostile = "m`` @all [x](javascript:evil.example) <b>"
         report, body = self.run_review("--model", hostile)
-        self.assertEqual(report["models"], [hostile])
+        # Withheld whole: neither the JSON nor the comment carries any of it.
+        self.assertEqual(report["models"], [providers.CUSTOM])
+        # (The report's older `model` field, which predates attribution and is never posted, keeps the setting.)
+        self.assertNotIn("javascript", json.dumps([report["models"], report["receipt"], report["passes"]]))
+        self.assertTrue(body.endswith(f"{LINK} ` v0.11.0 ` · Claude Code custom model.\n"), body)
         last = body.rstrip("\n").rsplit("\n", 1)[1]
         live = outside_code_spans(last.removeprefix(LINK))
         for marker in ("@all", "evil.example", "``", "<b>"):

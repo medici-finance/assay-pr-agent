@@ -314,13 +314,12 @@ def run_attempt(row, prompt, anchors, args, source, *, cap, timeout, originals=N
         row.update(state="failed", model_invocations=engine.started - before)
         if row["model_invocations"] and err.usage is not None:
             row["model_usage"] = err.usage
-        reported = getattr(err, "models", ())
-        note_models(args, row, {"models": reported} if reported else None, failure=err)
+        note_models(args, row, None, failure=err)
         return None, str(err), err.interrupted
     except (ReviewError, OSError, ValueError, KeyError, TypeError, AttributeError,
             subprocess.TimeoutExpired, yaml.YAMLError) as err:
         row.update(state="failed", model_invocations=engine.started - before)
-        note_models(args, row, None)
+        note_models(args, row, None, failure=err)
         return None, str(err) if isinstance(err, ReviewError) else type(err).__name__, False
     row.update(state="cached" if cached else "called", model_invocations=engine.started - before)
     note_models(args, row, answer)
@@ -340,24 +339,29 @@ def note_models(args, row, answer, failure=None):
     """Record the models an attempt used on its row and for the request: the names the provider reported for
     the answer (kept with a cached answer), else the configured model, else the provider's unnamed default.
     An attempt that called no provider and reused no answer used no model. A failed attempt names a model only
-    on evidence that one ran: names the provider reported, usage it reported or an answer that was refused.
-    One that started the CLI without such evidence, as when the CLI refuses its credentials, is recorded as a
-    model call that did not complete."""
+    on evidence that one ran: names the provider reported, usage that spent tokens, or an answer that was
+    refused or could not be saved. One that started the CLI without such evidence, as when the CLI refuses its
+    credentials, is recorded as a model call that did not complete. Attribution never fails a review: if
+    recording raises, the attempt is recorded as a custom model."""
     if not (row.get("model_invocations") or row.get("state") in ("called", "cached")):
         return
-    names = [name for name in (answer or {}).get("models") or () if isinstance(name, str) and name]
-    # Usage counts only when it spent tokens: a CLI that refuses its credentials can still print zeroed usage.
-    spent = failure is not None and any(receipt.usage_totals(failure.usage).values())
-    inferred = answer is not None or bool(names) or spent or (failure is not None and failure.answered)
-    if not inferred:
-        row["models"] = []
-        row["model_call_incomplete"] = True
-        recorded = [receipt.INCOMPLETE]
-    else:
-        if not names and (configured := configured_model(args)):
-            names = [configured]
-        row["models"] = names
-        recorded = names or [None]
+    try:
+        reported = [*((answer or {}).get("models") or ()), *(getattr(failure, "models", None) or ())]
+        names = [name for name in reported if isinstance(name, str) and name]
+        # Usage counts only when it spent tokens: a CLI that refuses its credentials can still print zeroed usage.
+        spent = any(receipt.usage_totals(getattr(failure, "usage", None)).values())
+        inferred = answer is not None or bool(names) or spent or getattr(failure, "answered", False) is True
+        if not inferred:
+            row["models"] = []
+            row["model_call_incomplete"] = True
+            recorded = [receipt.INCOMPLETE]
+        else:
+            if not names and (configured := configured_model(args)):
+                names = [configured]
+            row["models"] = names
+            recorded = names or [None]
+    except Exception:
+        row["models"] = recorded = [providers.CUSTOM]
     used = getattr(args, "models_used", None)
     if used is None:
         used = args.models_used = []

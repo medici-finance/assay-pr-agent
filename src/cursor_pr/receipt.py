@@ -4,7 +4,7 @@ import re
 
 from unidiff.errors import UnidiffParseError
 
-from .providers import AGENTS, ATTRIBUTION, public_model
+from .providers import AGENTS, ATTRIBUTION, CUSTOM, public_model
 from .scanners import fence
 from .source import ReviewError, hunks
 
@@ -86,12 +86,23 @@ def attribution(value=None, lead="Review by"):
     from the operator's setting or the provider CLI's report, and are quoted as code all the same."""
     if not isinstance(value, dict) or not isinstance(value.get("agent_version"), str):
         return ATTRIBUTION
+    try:
+        return attribution_line(value, lead)
+    except Exception:  # Attribution never fails a review: the line then names no model at all.
+        return f"{lead}{ATTRIBUTION.removeprefix('Review by').removesuffix('.')} · {CUSTOM}."
+
+
+def attribution_line(value, lead):
     # As code too: GitHub would link `main@<sha>` to a fork's commit and a bare short SHA to a commit.
     version = fence(value["agent_version"]) if VERSION.fullmatch(value["agent_version"]) else "unknown version"
     agent = AGENTS.get(value.get("provider"), "an unknown provider")
-    # A record written before names were reduced to their public part is reduced here as well.
-    names = [name for name in map(public_model, value.get("models") or ()) if name]
-    shown = [fence(name, MODEL_CHARS) for name in names[:FOOTER_MODELS]]
+    # A record written before names were reduced to their public part is reduced here as well. A withheld
+    # name shows as plain `custom model`, once however many there were.
+    names = []
+    for name in map(public_model, value.get("models") or ()):
+        if name and name not in names:
+            names.append(name)
+    shown = [name if name == CUSTOM else fence(name, MODEL_CHARS) for name in names[:FOOTER_MODELS]]
     if len(names) > FOOTER_MODELS:
         shown.append(f"{len(names) - FOOTER_MODELS} more")
     if value.get("provider_default_model"):

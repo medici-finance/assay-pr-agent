@@ -1407,11 +1407,6 @@ def failure_usage(output):
     return usage if isinstance(usage, dict) else None
 
 
-# A model name as a provider CLI reports it. Anything else in that place is not taken as a name.
-# Claude Code marks a long-context variant with a bracketed suffix, as in `claude-opus-4-6[1m]`. Vertex AI names
-# a version after `@`. A Bedrock inference-profile ARN is reduced to its model identifier (public_model) first,
-# so no account ID or region is kept; the footer clips what it shows.
-MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}(?:\[[0-9a-z]{1,8}\])?")
 # A bound on what one result is read for, far above any real call. The footer lists four and counts the rest.
 MAX_REPORTED_MODELS = 32
 
@@ -1423,7 +1418,7 @@ def completed_answer(raw):
     into the same envelope before it is read."""
     try:
         value = json.loads(raw)
-    except (ValueError, RecursionError):
+    except Exception:
         return False
     if not (isinstance(value, dict) and value.get("type") == "result" and value.get("subtype") == "success"
             and value.get("is_error") is False and isinstance(value.get("result"), str) and value["result"].strip()):
@@ -1439,19 +1434,20 @@ def completed_answer(raw):
 def reported_models(raw, backend="claude"):
     """The model names one successful provider result reports in a structured field: Claude Code's `modelUsage`
     keys. The Cursor CLI's JSON result has no model field and Codex reports none, so neither names one. Nothing
-    is read from the answer text: whatever is there, the model wrote. Each name must look like a model ID."""
+    is read from the answer text: whatever is there, the model wrote. Each name is published only as
+    public_model allows, or as `custom model`. Attribution never fails a review, so nothing here raises."""
     if backend != "claude":
         return []
     try:
         usage = json.loads(raw).get("modelUsage")
-    except (ValueError, AttributeError, RecursionError):
+        found = []
+        for name in usage if isinstance(usage, dict) else ():
+            name = public_model(name)
+            if name and name not in found:
+                found.append(name)
+        return found[:MAX_REPORTED_MODELS]
+    except Exception:
         return []
-    found = []
-    for name in usage if isinstance(usage, dict) else ():
-        name = public_model(name)
-        if name and MODEL_NAME.fullmatch(name) and name not in found:
-            found.append(name)
-    return found[:MAX_REPORTED_MODELS]
 
 
 def invoke(prompt, model, anchors, limit=MAX_FINDINGS, timeout=120, *, verification=False, parse=None,
@@ -1546,7 +1542,7 @@ def invoke(prompt, model, anchors, limit=MAX_FINDINGS, timeout=120, *, verificat
                 break
         # A CLI that stops after the model ran (an error result, a turn or budget stop) can still report it.
         raise ModelFailure(f"{label} exited {response.returncode}: {reason}. No retry was made.",
-                           models=reported_models(response.stdout, backend))
+                           failure_usage(response.stdout), models=reported_models(response.stdout, backend))
     try:
         if parse is not None:
             result = parse(response.stdout, anchors)
@@ -1629,7 +1625,12 @@ def review(prompt, model, anchors, cache, source, *, limit=MAX_FINDINGS, timeout
                                    models=result.get("models") or (), answered=True) from err
         if parse is None and result.get("dropped") and not result["findings"]:
             return result, False  # A later request can retry a reply that yielded no usable findings.
-        with tempfile.NamedTemporaryFile(dir=cache, mode="w", delete=False) as file:
-            json.dump(result, file)
-        os.replace(file.name, path)
+        try:
+            with tempfile.NamedTemporaryFile(dir=cache, mode="w", delete=False) as file:
+                json.dump(result, file)
+            os.replace(file.name, path)
+        except OSError as err:
+            # The model answered; only saving it failed. The failure still carries who answered.
+            err.answered, err.models = True, list(result.get("models") or ())
+            raise
         return result, False

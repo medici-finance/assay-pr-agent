@@ -4,7 +4,6 @@ import json
 import os
 import re
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
 import shutil
 import subprocess
 import tempfile
@@ -21,50 +20,44 @@ GEOGRAPHY = ("us.", "eu.", "apac.", "jp.", "au.", "ca.", "global.", "us-gov.")
 # Vertex AI's model resource names: `projects/<project>/locations/<region>/publishers/<publisher>/models/<id>`,
 # `publishers/<publisher>/models/<id>` and `projects/<project>/locations/<region>/models/<id>`.
 VERTEX = re.compile(r"(?:projects/[^/]+/locations/[^/]+/)?(?:publishers/[^/]+/)?models/(?P<id>[^/]+)")
+# A Bedrock ARN, also behind a gateway route as in LiteLLM's `bedrock/arn:aws:bedrock:...`: its resource's id.
+BEDROCK = re.compile(r"(?:[A-Za-z0-9_-]+/)?arn:aws[a-z-]*:bedrock:[a-z0-9-]*:[0-9]*:[a-z-]+/(?P<id>[^/]+)")
 # An AWS account ID: twelve digits on their own.
 ACCOUNT = re.compile(r"(?<![0-9])[0-9]{12}(?![0-9])")
+# The only shape a published name may have: one model ID, optionally with one namespace segment of the same
+# shape (`team-a/reviewer`), and Claude Code's bracketed long-context suffix (`claude-opus-4-6[1m]`).
+SEGMENT = r"[A-Za-z0-9][A-Za-z0-9._:@+-]{0,63}"
+PUBLIC = re.compile(rf"(?:{SEGMENT}/)?{SEGMENT}(?:\[[0-9a-z]{{1,8}}\])?")
+# What the line shows for a model that ran under a name it may not publish. It has a space, so it never
+# matches PUBLIC and can never be a real model's name.
+CUSTOM = "custom model"
 
 
 def public_model(name):
-    """The part of a model name that may be published. A recognized cloud resource name is reduced to its
-    model identifier: a Bedrock ARN (`arn:aws:bedrock:<region>:<account>:inference-profile/<id>`) names its
-    region and AWS account, and a Vertex AI resource name its project and region. Any other name, such as a
-    gateway's `team-a/reviewer`, is kept whole, so two models never collapse into one. Any other Google Cloud
-    resource name (`projects/...`, such as an endpoint) and a file path are reduced to their last segment, so
-    neither a project, a region nor a local directory is published. Any other ARN is reduced to its resource's
-    last segment, and is withheld if that would still show an account ID. None when nothing may be published."""
-    if not isinstance(name, str):
-        return None
-    name = name.strip()
-    if "://" in name:
-        # A URL or URI: never its host, credentials, query or fragment. Its path is decoded first, so an ARN
-        # it carries percent-encoded (a Bedrock runtime URL) is reduced like any other ARN below.
-        parts = urlsplit(name)
-        if parts.path.strip("/"):
-            name = unquote(parts.path.rstrip("/"))
-        elif re.fullmatch(r"[A-Za-z0-9_-]+", parts.netloc):
-            return parts.netloc  # A scheme-style ID such as `ollama://llama3`, not a host.
-        else:
+    """The name a model may be published under, None when there is no name, or CUSTOM.
+
+    An allowlist, not a sanitizer: a recognized cloud resource name is first reduced to its model ID (a
+    Bedrock ARN, which names a region and an AWS account, and a Vertex AI model name, which names a project
+    and region). The result is published only if it has the PUBLIC shape and shows no account ID. Anything
+    else, such as a URL, a host, a file path, more than one namespace segment, spaces or empty segments, is
+    withheld whole and shown as CUSTOM, never as a fragment. No input can make this raise."""
+    try:
+        if not isinstance(name, str) or not name.strip():
             return None
-        if not re.search(r"(?:^|/)arn:", name, re.IGNORECASE):
-            return re.split(r"[\\/]", name)[-1] or None
-    # A gateway can prefix an ARN with its own route, as in LiteLLM's `bedrock/arn:aws:bedrock:...`.
-    if arn := re.search(r"(?:^|/)(arn:.*)$", name, re.IGNORECASE):
-        name = arn.group(1)
-    if name.lower().startswith("arn:"):
-        _, slash, tail = name.rpartition("/")
-        name = tail if slash else ""
-        for prefix in GEOGRAPHY:
-            if name.startswith(prefix):
-                name = name.removeprefix(prefix)
-                break
-        return name if name and not ACCOUNT.search(name) else None
-    if vertex := VERTEX.fullmatch(name):
-        return vertex["id"]
-    # A Google Cloud resource name and a POSIX or Windows file path.
-    if name.startswith(("projects/", "/", "~/", "./", "../", "\\")) or re.match(r"[A-Za-z]:[\\/]", name):
-        name = re.split(r"[\\/]", name.rstrip("/\\"))[-1]
-    return name or None
+        name = name.strip()
+        if bedrock := BEDROCK.fullmatch(name):
+            name = bedrock["id"]
+            for prefix in GEOGRAPHY:
+                if name.startswith(prefix):
+                    name = name.removeprefix(prefix)
+                    break
+        elif vertex := VERTEX.fullmatch(name):
+            name = vertex["id"]
+        elif "arn:" in name.lower():
+            return CUSTOM  # An ARN of any other shape: its colon fields name a region and an account.
+        return name if PUBLIC.fullmatch(name) and not ACCOUNT.search(name) else CUSTOM
+    except Exception:  # Attribution never fails a review.
+        return CUSTOM
 
 
 def provider(value=None):
