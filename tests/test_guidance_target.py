@@ -136,6 +136,7 @@ class GuidanceTargetTests(unittest.TestCase):
                                                        self.root))
         gitlab.pop("CI_MERGE_REQUEST_TARGET_BRANCH_SHA")
         with patch.dict(os.environ, gitlab, clear=True):
+            # Without a reported tip and without an origin remote to ask, the target tip is unknown.
             self.assertEqual(guidance_target.withheld(ci, SimpleNamespace(base=side), self.root),
                              guidance_target.UNKNOWN)
         # A tip that is not a commit ID never reaches Git, where an option such as --all would widen the check.
@@ -206,6 +207,208 @@ class GuidanceTargetTests(unittest.TestCase):
         self.assertEqual(guidance_target.withheld(args, SimpleNamespace(base=first), clone),
                          guidance_target.UNKNOWN)
 
+
+    def test_a_detached_gitlab_pipeline_asks_the_project_remote_for_the_target_tip(self):
+        source = self.root / "source"
+        source.mkdir()
+
+        def git(cwd, *args):
+            return subprocess.check_output(["git", "-c", "user.name=T", "-c", "user.email=t@example.org", *args],
+                                           cwd=cwd, text=True).strip()
+
+        git(source, "init", "-qb", "main")
+        git(source, "commit", "-q", "--allow-empty", "-m", "start")
+        git(source, "switch", "-qc", "side")
+        git(source, "commit", "-q", "--allow-empty", "-m", "side rules")
+        side = git(source, "rev-parse", "HEAD")
+        git(source, "switch", "-q", "main")
+        git(source, "commit", "-q", "--allow-empty", "-m", "main work")
+        on_main = git(source, "rev-parse", "HEAD")
+        git(source, "merge", "-q", "--no-ff", "-m", "merge side", "side")
+        clone = self.root / "clone"
+        subprocess.check_call(["git", "clone", "-q", f"file://{source}", str(clone)])
+        ci = SimpleNamespace(change=None, ci=True, base=None)
+        # A detached merge request pipeline: no target tip in the environment.
+        gitlab = {"CI_PIPELINE_SOURCE": "merge_request_event", "CI_MERGE_REQUEST_TARGET_BRANCH_NAME": "main",
+                  "CI_DEFAULT_BRANCH": "main", "CI_PROJECT_ID": "5", "CI_MERGE_REQUEST_PROJECT_ID": "5",
+                  "CI_MERGE_REQUEST_SOURCE_PROJECT_ID": "5", "PATH": os.environ["PATH"],
+                  "CI_PROJECT_URL": f"file://{source}"}
+        with patch.dict(os.environ, gitlab, clear=True):
+            self.assertIsNone(guidance_target.withheld(ci, SimpleNamespace(base=on_main), clone))
+            self.assertEqual(guidance_target.withheld(ci, SimpleNamespace(base=side), clone),
+                             guidance_target.NOT_DEFAULT)
+            # A tip the remote reports but the clone lacks is fetched before the check.
+            git(source, "commit", "-q", "--allow-empty", "-m", "after the clone")
+            self.assertIsNone(guidance_target.withheld(ci, SimpleNamespace(base=on_main), clone))
+            # A remote that cannot be asked gives no tip, even though the tracking ref holds the base. The
+            # origin still matches the CI project, so it is the failed ls-remote that decides.
+            gone = f"file://{self.root / 'gone'}"
+            git(clone, "remote", "set-url", "origin", gone)
+            self.assertEqual(git(clone, "merge-base", "--is-ancestor", on_main, "refs/remotes/origin/main"), "")
+            with patch.dict(os.environ, {"CI_PROJECT_URL": gone}):
+                self.assertIsNone(guidance_target.ci_target_tip(clone, "main"))
+                self.assertEqual(guidance_target.withheld(ci, SimpleNamespace(base=on_main), clone),
+                                 guidance_target.UNKNOWN)
+            git(clone, "remote", "set-url", "origin", f"file://{source}")
+            # Only the name check can refuse these: the clone has a working origin and a main branch.
+            self.assertIsNotNone(guidance_target.ci_target_tip(clone, "main"))
+            run, asked = guidance_target.git_output, []
+
+            def recorded(root, *args, **options):
+                asked.append(args)
+                return run(root, *args, **options)
+
+            for name in ("--upload-pack=x", "@{-1}", "a..b"):
+                with self.subTest(name=name), patch.object(guidance_target, "git_output", side_effect=recorded):
+                    asked.clear()
+                    self.assertIsNone(guidance_target.ci_target_tip(clone, name))
+                    self.assertFalse(any("ls-remote" in args for args in asked), asked)
+            # Only a GitLab merge request pipeline asks the remote, even with a working origin.
+            with patch.dict(os.environ, {"PATH": os.environ["PATH"]}, clear=True), \
+                 patch.object(guidance_target, "git_output", side_effect=recorded):
+                asked.clear()
+                self.assertIsNone(guidance_target.ci_target_tip(clone, "main"))
+                self.assertEqual(asked, [])
+            # The fetch fills in objects only: the runner's tracking ref and tags stay where the runner left them,
+            # even with tag pruning configured.
+            tracked = git(clone, "rev-parse", "refs/remotes/origin/main")
+            git(clone, "tag", "runner-tag", "HEAD")
+            git(clone, "config", "fetch.prune", "true")
+            git(clone, "config", "fetch.pruneTags", "true")
+            git(source, "commit", "-q", "--allow-empty", "-m", "moved again")
+            self.assertEqual(guidance_target.ci_target_tip(clone, "main"), git(source, "rev-parse", "HEAD"))
+            self.assertEqual(git(clone, "rev-parse", "refs/remotes/origin/main"), tracked)
+            self.assertEqual(git(clone, "tag", "--list", "runner-tag"), "runner-tag")
+            # A checkout without an origin remote never reads a path named origin from the head's tree.
+            git(clone, "remote", "remove", "origin")
+            git(clone, "update-ref", "refs/remotes/origin/main", on_main)
+            self.assertIsNone(guidance_target.ci_target_tip(clone, "main"))
+
+    def test_a_remote_tip_that_cannot_be_had_locally_never_falls_back_to_an_older_ref(self):
+        source = self.root / "source"
+        source.mkdir()
+
+        def git(cwd, *args):
+            return subprocess.check_output(["git", "-c", "user.name=T", "-c", "user.email=t@example.org", *args],
+                                           cwd=cwd, text=True).strip()
+
+        git(source, "init", "-qb", "main")
+        git(source, "commit", "-q", "--allow-empty", "-m", "start")
+        git(source, "commit", "-q", "--allow-empty", "-m", "rules later removed by a force-push")
+        dropped = git(source, "rev-parse", "HEAD")
+        clone = self.root / "clone"
+        subprocess.check_call(["git", "clone", "-q", f"file://{source}", str(clone)])
+        # The default branch is force-pushed off that commit; the clone's tracking ref still has it.
+        git(source, "reset", "-q", "--hard", "HEAD~1")
+        git(source, "commit", "-q", "--allow-empty", "-m", "rewritten main")
+        ci = SimpleNamespace(change=None, ci=True, base=None)
+        gitlab = {"CI_PIPELINE_SOURCE": "merge_request_event", "CI_MERGE_REQUEST_TARGET_BRANCH_NAME": "main",
+                  "CI_DEFAULT_BRANCH": "main", "CI_PROJECT_ID": "5", "CI_MERGE_REQUEST_PROJECT_ID": "5",
+                  "CI_MERGE_REQUEST_SOURCE_PROJECT_ID": "5", "PATH": os.environ["PATH"],
+                  "CI_PROJECT_URL": f"file://{source}"}
+        run = guidance_target.git_output
+
+        def no_fetch(root, *args, **options):
+            return None if "fetch" in args else run(root, *args, **options)
+
+        # As in a shallow checkout or a failed transfer, the new tip cannot be fetched.
+        with patch.dict(os.environ, gitlab, clear=True), patch.object(guidance_target, "git_output", side_effect=no_fetch):
+            self.assertIsNone(guidance_target.ci_target_tip(clone, "main"))
+            self.assertEqual(guidance_target.withheld(ci, SimpleNamespace(base=dropped), clone),
+                             guidance_target.UNKNOWN)
+        # A remote with no such branch is an answer too: a leftover tracking ref for it is not used.
+        git(clone, "update-ref", "refs/remotes/origin/gone", dropped)
+        with patch.dict(os.environ, gitlab, clear=True):
+            self.assertIsNone(guidance_target.ci_target_tip(clone, "gone"))
+
+    def test_an_origin_that_is_not_the_ci_project_supplies_no_tip(self):
+        source = self.root / "source"
+        source.mkdir()
+
+        def git(cwd, *args):
+            return subprocess.check_output(["git", "-c", "user.name=T", "-c", "user.email=t@example.org", *args],
+                                           cwd=cwd, text=True).strip()
+
+        git(source, "init", "-qb", "main")
+        git(source, "commit", "-q", "--allow-empty", "-m", "start")
+        clone = self.root / "clone"
+        subprocess.check_call(["git", "clone", "-q", f"file://{source}", str(clone)])
+        gitlab = {"CI_PIPELINE_SOURCE": "merge_request_event", "PATH": os.environ["PATH"]}
+        # A mirror or another project behind origin: its branch tip is never trusted.
+        for project in ("file:///elsewhere/mirror", "", "not a url"):
+            with self.subTest(project=project), patch.dict(os.environ, dict(gitlab, CI_PROJECT_URL=project),
+                                                           clear=True):
+                self.assertIsNone(guidance_target.ci_target_tip(clone, "main"))
+        with patch.dict(os.environ, dict(gitlab, CI_REPOSITORY_URL=f"file://{source}.git/"), clear=True):
+            self.assertEqual(guidance_target.ci_target_tip(clone, "main"), git(source, "rev-parse", "HEAD"))
+        # The URL Git contacts decides, not the configured text: an insteadOf rewrite to a mirror is refused.
+        mirror = self.root / "mirror"
+        subprocess.check_call(["git", "clone", "-q", "--bare", f"file://{source}", str(mirror)])
+        git(clone, "config", f"url.file://{mirror}.insteadOf", f"file://{source}")
+        with patch.dict(os.environ, dict(gitlab, CI_PROJECT_URL=f"file://{source}"), clear=True):
+            self.assertIsNone(guidance_target.ci_target_tip(clone, "main"))
+
+    def test_project_addresses_ignore_credentials_port_case_and_git_suffix(self):
+        same = guidance_target.project_address("https://gitlab.example/group/app")
+        for url in ("https://gitlab-ci-token:secret@GitLab.Example/group/app.git",
+                    "https://gitlab.example/group/app/", "https://gitlab.example:443/group/app.git"):
+            with self.subTest(url=url):
+                self.assertEqual(guidance_target.project_address(url), same)
+        for url in ("https://gitlab.example/group/other", "https://other.example/group/app",
+                    "git@gitlab.example:group/app.git", "https://gitlab.example/",
+                    "http://gitlab.example/group/app", "https://gitlab.example:8443/group/app"):
+            with self.subTest(url=url):
+                self.assertNotEqual(guidance_target.project_address(url), same)
+
+    def test_the_remote_is_asked_and_fetched_without_following_redirects(self):
+        commit = "a" * 40
+        asked = []
+
+        def stub_git(root, *args, **options):
+            # A remote that names a tip this checkout lacks, so both the listing and the fetch run.
+            asked.append(args)
+            if "check-ref-format" in args:
+                return "main\n"
+            if "get-url" in args:
+                return "https://gitlab-ci-token:secret@gitlab.example/group/app.git\n"
+            if "ls-remote" in args:
+                return f"{commit}\trefs/heads/main\n"
+            return None
+
+        gitlab = {"CI_PIPELINE_SOURCE": "merge_request_event", "CI_PROJECT_URL": "https://gitlab.example/group/app",
+                  "PATH": os.environ["PATH"]}
+        with patch.dict(os.environ, gitlab, clear=True), \
+             patch.object(guidance_target, "git_output", side_effect=stub_git), \
+             patch.object(guidance_target, "shallow", return_value=False):
+            self.assertIsNone(guidance_target.ci_target_tip(self.root, "main"))
+        remote = [args for args in asked if "ls-remote" in args or "fetch" in args]
+        self.assertEqual({next(arg for arg in args if arg in ("ls-remote", "fetch")) for args in remote},
+                         {"ls-remote", "fetch"})
+        for args in remote:
+            with self.subTest(command=args):
+                for setting in ("http.followRedirects=false",
+                                "http.https://gitlab-ci-token@gitlab.example/group/app.git.followRedirects=false",
+                                "http.https://gitlab.example/group/app.git.followRedirects=false"):
+                    self.assertIn(setting, args)
+                    self.assertEqual(args[args.index(setting) - 1], "-c")
+                self.assertFalse(any("secret" in arg for arg in args))
+
+    def test_the_redirect_options_outrank_a_setting_scoped_to_the_project_url(self):
+        subprocess.check_call(["git", "init", "-q", str(self.root)])
+        contacted = "https://gitlab-ci-token:secret@gitlab.example/group/app.git"
+        options = guidance_target.redirect_options(contacted)
+        self.assertFalse(any("secret" in option for option in options))
+        # Runner settings that would allow redirects for the host, the .git URL, or the URL with its user.
+        for key in ("http.https://gitlab.example.followRedirects", "http.https://gitlab.example/group/app.git.followRedirects",
+                    "http.https://gitlab-ci-token@gitlab.example/group/app.git.followRedirects"):
+            with self.subTest(key=key):
+                subprocess.check_call(["git", "-C", str(self.root), "config", key, "true"])
+                effective = subprocess.check_output(
+                    ["git", "-C", str(self.root), *options, "config", "--get-urlmatch", "http.followRedirects",
+                     "https://gitlab-ci-token@gitlab.example/group/app.git"], text=True).strip()
+                self.assertEqual(effective, "false")
+        ipv6 = guidance_target.redirect_options("https://[fd00::1]:8443/group/app.git")
+        self.assertIn("http.https://[fd00::1]:8443/group/app.git.followRedirects=false", ipv6)
 
 if __name__ == "__main__":
     unittest.main()

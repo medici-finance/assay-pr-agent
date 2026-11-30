@@ -7,10 +7,11 @@ import json
 import os
 from pathlib import Path
 import subprocess
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx
 
+from . import review_rules
 from .gitlab_tls import client_options
 from .source import child_env, reviewer_token, valid_sha
 
@@ -85,7 +86,7 @@ def withheld(args, change, root):
         target, default = change.base_ref, forge_default_branch(getattr(args, "forge_project", None))
     elif getattr(args, "ci", False):
         target, default = ci_branches()
-        tip = ci_target_tip()
+        tip = ci_target_tip(root, target) if target and target == default else None
         if target and default and target == default and change.base != tip:
             # GitLab compares against the merge base, which a merge's second parent can supply: it
             # must be on the target tip's first-parent history like a local base.
@@ -93,7 +94,7 @@ def withheld(args, change, root):
                 return UNKNOWN
             listed = on_history(root, change.base, tip)
             if listed is not True:
-                return UNKNOWN if listed is None else NOT_DEFAULT
+                return NOT_DEFAULT if listed is False else UNKNOWN
     else:
         # Locally the rules come from the base commit itself, so it must be on the first-parent history
         # origin/HEAD names: that commit or one before it, as after a fetch that moved origin ahead.
@@ -145,11 +146,115 @@ def shallow(root):
     return result.returncode != 0 or result.stdout.strip() != b"false"
 
 
-def ci_target_tip():
-    """The target branch's tip commit the CI system reports, or None."""
+def ci_target_tip(root, target):
+    """The target branch's tip commit, or None.
+
+    GitHub and GitLab merged-results pipelines report the tip. A detached GitLab merge request
+    pipeline does not, so the project's configured `origin` remote, which the runner cloned from
+    that same project with the job's credential, is asked, and its tip fetched when it is missing.
+    A remote that cannot be asked, or a tip that cannot be had locally, leaves the answer unknown.
+    """
     if os.getenv("GITHUB_ACTIONS") == "true" and os.getenv("GITHUB_EVENT_NAME") == "pull_request":
         try:
             return json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["pull_request"]["base"]["sha"]
         except (OSError, ValueError, KeyError, TypeError):
             return None
-    return os.getenv("CI_MERGE_REQUEST_TARGET_BRANCH_SHA") or None
+    if os.getenv("CI_PIPELINE_SOURCE") != "merge_request_event":
+        return None
+    if reported := os.getenv("CI_MERGE_REQUEST_TARGET_BRANCH_SHA"):
+        return reported
+    address = ci_project_origin(root)
+    if not target or not branch_name_valid(root, target) or not address:
+        return None
+    ref = "refs/heads/" + target
+    quiet = {"GIT_TERMINAL_PROMPT": "0"}
+    # A redirect could hand the request to another repository behind the matching project URL.
+    no_redirects = redirect_options(address)
+    listed = git_output(root, *no_redirects, "ls-remote", "--", "origin", ref, env=quiet)
+    for line in (listed or "").splitlines():
+        commit, _, name = line.partition("\t")
+        if name == ref and valid_sha(commit):
+            # A shallow checkout cannot list the whole first-parent history anyway, so nothing is fetched.
+            if not has_commit(root, commit) and not shallow(root):
+                git_output(root, *no_redirects, "-c", "maintenance.auto=false", "-c", "gc.auto=0", "fetch", "-q",
+                           "--no-tags",
+                           "--no-write-fetch-head", "--recurse-submodules=no", "--no-prune", "--no-prune-tags", "--refmap=",
+                           "origin", ref, env=quiet)
+            # Once the remote has answered, its tip is the only authority: an older local ref could
+            # still name a commit the branch was force-pushed away from.
+            return commit if has_commit(root, commit) else None
+    # The remote could not be asked, or has no such branch. A local remote-tracking ref is never used
+    # in its place: it can still name a commit the default branch was force-pushed away from.
+    return None
+
+
+DEFAULT_PORTS = {"https": 443, "http": 80}
+
+
+def project_address(url):
+    """A repository URL as scheme, host, port and path, without credentials or `.git`, or None.
+
+    Only a scheme's default port is dropped, and http stays distinct from https.
+    """
+    try:
+        parts = urlsplit(url.strip())
+        host, port = (parts.hostname or "").lower(), parts.port
+    except ValueError:
+        return None
+    if parts.scheme not in ("https", "http", "file") or not parts.path.strip("/"):
+        return None
+    if port == DEFAULT_PORTS.get(parts.scheme):
+        port = None
+    return parts.scheme, host, port, parts.path.rstrip("/").removesuffix(".git")
+
+
+def ci_project_origin(root):
+    """The URL Git will contact for `origin` when it is the project this pipeline runs in, or None.
+
+    A mirror or another project behind `origin` could otherwise supply a branch tip of its own.
+    """
+    # The URL Git will contact: the first one configured, after any insteadOf rewrite.
+    url = (git_output(root, "remote", "get-url", "origin") or "").strip()
+    origin = project_address(url) if url else None
+    expected = {project_address(os.getenv(name, "")) for name in ("CI_PROJECT_URL", "CI_REPOSITORY_URL")}
+    return url if origin is not None and origin in expected else None
+
+
+def redirect_options(url):
+    """Git options that stop HTTP redirects, generically and for the URL Git will contact.
+
+    A setting scoped to that URL in the runner's Git config would outrank the generic key, so the key
+    is also given for the URL as Git matches it: the same path, `.git` included, and the same user
+    name, with and without it. The password is never passed on the command line.
+    """
+    parts = urlsplit(url)
+    user, _, host = parts.netloc.rpartition("@")
+    name = user.partition(":")[0]
+    scopes = dict.fromkeys(f"{parts.scheme}://{prefix}{host}{parts.path}" for prefix in (f"{name}@" if name else "", ""))
+    options = ["-c", "http.followRedirects=false"]
+    for scope in scopes:
+        options += ["-c", f"http.{scope}.followRedirects=false"]
+    return tuple(options)
+
+
+def has_commit(root, commit):
+    """Whether the commit is here already. Asking never fetches it into a partial clone."""
+    local = review_rules.LOCAL_ONLY if review_rules.lazy_fetch_option_supported() else ()
+    return git_output(root, *local, "cat-file", "-e", commit + "^{commit}", env={"GIT_NO_LAZY_FETCH": "1"}) is not None
+
+
+def branch_name_valid(root, name):
+    if name.startswith("-") or "@{" in name:
+        return False
+    return git_output(root, "check-ref-format", "--branch", name) is not None
+
+
+def git_output(root, *args, env=None):
+    """A Git command's standard output, or None when it fails."""
+    try:
+        result = subprocess.run(["git", "--no-replace-objects", "-C", str(root), *args],
+                                env=child_env(dict(os.environ, **(env or {}))), stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=READ_SECONDS)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.stdout.decode("utf-8", "replace") if result.returncode == 0 else None
