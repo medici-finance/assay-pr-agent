@@ -253,7 +253,7 @@ class StubRunTests(unittest.TestCase):
                 bench.load_suite(tmp)
 
     def test_an_impossible_history_date_is_a_suite_error(self):
-        for date in ("2026-02-30T00:00:00Z", "yesterday"):
+        for date in ("2026-02-30T00:00:00Z", "yesterday", ""):
             files = {"history": [{"message": "m", "files": {"a.py": "x"}, "date": date}], "base": {}, "head": {"b.py": "y"}}
             with self.subTest(date=date), tempfile.TemporaryDirectory() as tmp:
                 write_suite(tmp, [case("a", source={"files": files})], [label("a")])

@@ -308,7 +308,8 @@ def materialize(case, directory, repositories, hidden=None, secrets=()):
         files = source["files"]
         history = files.get("history", [])
         for n, entry in enumerate(history):
-            when = history_date(entry["date"]) if entry.get("date") else FROZEN - timedelta(days=len(history) + 1 - n)
+            # A date given is read, whatever it is; the suite check has refused one that does not parse.
+            when = history_date(entry["date"]) if "date" in entry else FROZEN - timedelta(days=len(history) + 1 - n)
             write_files(repo, entry["files"], entry.get("removed", ()))
             commit(repo, entry["message"], when, entry.get("author", AUTHOR))
         write_files(repo, files["base"])
