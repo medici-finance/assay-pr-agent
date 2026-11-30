@@ -300,7 +300,9 @@ class InvokeTests(unittest.TestCase):
         for raw in ("", "not json", json.dumps({"type": "result", "subtype": "error", "is_error": True, "result": "Invalid API key"}),
                     json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": " "}),
                     json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "API Error: 401",
-                                "usage": {"input_tokens": 0, "output_tokens": 0}})):
+                                "usage": {"input_tokens": 0, "output_tokens": 0}}),
+                    json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "API Error: 401",
+                                "usage": {"input_tokens": 0.0, "output_tokens": 0.0}})):
             self.assertFalse(engine.completed_answer(raw), raw)
 
     def test_a_cli_that_exits_after_spending_tokens_counts_as_a_model_that_ran(self):
@@ -357,6 +359,17 @@ class InvokeTests(unittest.TestCase):
                 engine.review("prompt", None, {}, Path(tmp), "org/repo#1")
         self.assertEqual((caught.exception.answered, caught.exception.models), (True, ["claude-sonnet-5-5"]))
         self.assertEqual(str(caught.exception), "[Errno 13] read-only")
+
+    def test_an_error_that_takes_no_attributes_is_raised_as_it_is_and_cleaned_up(self):
+        class Slotted(OSError):
+            __slots__ = ()
+            answered = property(lambda self: False)
+        answer = {"findings": [], "dropped": [], "models": ["claude-sonnet-5-5"]}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(engine, "invoke", return_value=answer), \
+             patch.object(engine.os, "replace", side_effect=Slotted(5, "custom filesystem")):
+            with self.assertRaises(Slotted):
+                engine.review("prompt", None, {}, Path(tmp), "org/repo#1")
+            self.assertEqual([p.suffix for p in Path(tmp).iterdir()], [".lock"])
 
     def test_recording_never_fails_a_review(self):
         args, row = SimpleNamespace(model=None, models_used=[]), {"model_invocations": 1, "state": "called"}

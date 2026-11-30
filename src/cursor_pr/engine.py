@@ -1428,7 +1428,7 @@ def completed_answer(raw):
         return False
     usage = value.get("usage")
     if isinstance(usage, dict):
-        counts = [count for count in usage.values() if type(count) is int]
+        counts = [count for count in usage.values() if type(count) in (int, float)]
         if counts and not any(counts):
             return False
     return True
@@ -1643,11 +1643,14 @@ def review(prompt, model, anchors, cache, source, *, limit=MAX_FINDINGS, timeout
         except Exception as err:
             # The model answered; only saving it failed. The failure still carries who answered, and a cleanup
             # that fails too (a read-only cache directory) never replaces it.
-            err.answered, err.models = True, list(result.get("models") or ())
             if file is not None:
                 try:
                     Path(file.name).unlink(missing_ok=True)
                 except Exception:
                     pass
+            try:
+                err.answered, err.models = True, list(result.get("models") or ())
+            except Exception:
+                pass  # An exception that takes no attributes is raised as it is.
             raise
         return result, False
