@@ -8,9 +8,10 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
+from . import severity
 from .gitlab_tls import client_options
 from .scanners import fence, safe_path
-from .source import ReviewError, check_publication, reviewer_token
+from .source import ReviewError, check_publication, reviewer_token, withheld_identifiers
 
 log = logging.getLogger(__name__)
 NAME = "assay-pr-agent/review"
@@ -19,6 +20,7 @@ ANNOTATIONS = 50
 DESCRIPTION = 255
 CONFLICT_PAUSES = (1, 2)
 COMPLETE = ("reviewed", "empty")
+ANNOTATION_LEVELS = {"critical": "failure", "high": "failure", "medium": "warning", "low": "notice"}
 SENTENCES = {
     "reviewed": "The review completed.",
     "empty": "The review completed. The change has no files to review.",
@@ -54,7 +56,7 @@ def tally(count, thing):
     return f"{count} {thing}" + ("" if count == 1 else "s")
 
 
-def facts(value):
+def facts(value, *, withheld=()):
     """(title, detail, head) from fixed sentences and counts: nothing a change author or the model wrote."""
     state, head = value["state"], value["head"]
     if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head):
@@ -64,33 +66,50 @@ def facts(value):
               tally(sum(len(c["findings"]) for c in checks), "static and scanner finding"),
               tally(sum(c["state"] != "complete" for c in checks), "check that could not run"),
               tally(len(value["omitted"]), "path outside the review")]
-    return (f"{state}: {counts[0]}",
-            SENTENCES.get(state, "See the change for the result.") + " " + " · ".join(counts), head)
+    if policy := value.get("policy_findings"):
+        counts.insert(1, tally(len(policy), "review policy finding"))
+    sentence = SENTENCES.get(state, "See the change for the result.")
+    # The severity sentence comes last: a GitLab description that cannot hold it leaves it out whole.
+    detail = " ".join(filter(None, (sentence, " · ".join(counts), severity.summary(value, withheld=withheld))))
+    return f"{state}: {counts[0]}", detail, head
 
 
-def annotations(value):
+def annotation_rows(findings, withheld):
     rows = []
-    for f in value["findings"]:
+    for f in sorted(findings, key=severity.rank):
         line, end, title, message = f["line"], f.get("end_line"), f["title"], f["message"]
         if not (safe_path(f["path"]) and type(line) is int and line > 0
                 and isinstance(title, str) and title.strip() and isinstance(message, str) and message.strip()):
             continue
+        label = severity.label(f, withheld=withheld)
         rows.append({"path": f["path"], "start_line": line, "end_line": end if type(end) is int and end >= line else line,
-                     "annotation_level": "warning", "message": f"{fence(title, 255)}. {fence(message, 700)}"})
+                     "annotation_level": ANNOTATION_LEVELS.get(severity.value(f), "warning"),
+                     "message": f"{label}{fence(title, 255)}. {fence(message, 700)}"})
     # GitHub renders annotations as Markdown, so each untrusted value sits in its own code span.
-    return rows[:ANNOTATIONS]
+    return rows
 
 
-def github(value, url, title, detail, head):
+def annotations(value, *, withheld=()):
+    """Model annotations ranked and capped as they always were; policy findings take only the slots left over."""
+    rows = annotation_rows(value["findings"], withheld)[:ANNOTATIONS]
+    spare = ANNOTATIONS - len(rows)
+    return rows + annotation_rows(value.get("policy_findings", []), withheld)[:spare]
+
+
+def github(value, url, title, detail, head, *, withheld=()):
     return {"name": NAME, "head_sha": head, "status": "completed",
             "conclusion": "success" if value["state"] in COMPLETE else "failure", "details_url": url,
             "output": {"title": title, "summary": f"Assay PR Agent review of {head}\n\n{detail}",
-                       "annotations": annotations(value)}}
+                       "annotations": annotations(value, withheld=withheld)}}
 
 
-def gitlab(value, url, title, detail):
+def gitlab(value, url, title, detail, *, withheld=()):
+    description = f"{title}. {detail}"
+    extra = severity.summary(value, withheld=withheld)
+    if len(description) > DESCRIPTION and extra and description.endswith(" " + extra):
+        description = description.removesuffix(" " + extra)
     body = {"state": "success" if value["state"] in COMPLETE else "failed", "name": NAME,
-            "description": f"{title}. {detail}"[:DESCRIPTION]}
+            "description": description[:DESCRIPTION]}
     if len(url) <= DESCRIPTION:
         body["target_url"] = url
     return body
@@ -151,17 +170,18 @@ def post(address, value, project):
     provider, slug, base = change(address, url)
     if not project or project.provider != provider or project.slug != slug or project.change_url(number) != url:
         raise ReviewError("The status target is not a configured review project")
-    title, detail, head = facts(value)
+    withheld = withheld_identifiers(project.visibility)
+    title, detail, head = facts(value, withheld=withheld)
     if provider == "github":
         endpoint = f"https://api.github.com/repos/{slug}/check-runs"
-        body = github(value, url, title, detail, head)
+        body = github(value, url, title, detail, head, withheld=withheld)
         output = body["output"]
         checked = [output["title"], output["summary"]]
         for row in output["annotations"]:
             checked.extend((fence(row["path"]), row["message"]))
     else:
         endpoint = f"{base}/projects/{quote(slug, safe='')}/statuses/{head}"
-        body = gitlab(value, url, title, detail)
+        body = gitlab(value, url, title, detail, withheld=withheld)
         checked = [body["description"]]
     check_publication(project, number, head, "\n\n".join(checked))
     with connection(address, url, project.checkout) as (client, _, _, _, headers):

@@ -7,14 +7,15 @@ import struct
 from tempfile import TemporaryDirectory
 from urllib.parse import quote
 
+from . import severity
 from .scanners import safe_path
 
 TOOL = "assay-pr-agent"
 PROJECT = "https://github.com/medici-finance/assay-pr-agent"
 MESSAGE_LIMIT = 1000
-# The report keeps no scanner severity, so the level follows the source: model findings and
-# vulnerabilities are what a reader should look at first, every other scanner finding is a note.
+# Scanner severity follows the existing source mapping. Unrated model findings stay warnings.
 WARNINGS = {"model", "osv-scanner"}
+MODEL_LEVELS = {"critical": "error", "high": "error", "medium": "warning", "low": "note"}
 COMPLETE = {"reviewed", "empty", "estimate"}
 BLOCK = 100
 BASE = 37
@@ -30,16 +31,20 @@ def release():
 
 
 def findings(report):
-    """(tool, rule, path, start, end, text) for every finding, in the report's order."""
-    rows = [("model", "model-finding", f["path"], f["line"], f.get("end_line"), f"{f['title']}. {f['message']}")
-            for f in report["findings"]]
+    """(tool, rule, path, start, end, text, model severity) for every finding."""
+    rows = [("model", "model-finding", f["path"], f["line"], f.get("end_line"),
+             f"{f['title']}. {f['message']}", severity.value(f))
+            for f in sorted(report["findings"], key=severity.rank)]
+    # Review policy findings come from the patch, not the model, under a rule of their own.
+    rows += [("review-policy", f["rule"], f["path"], f["line"], f.get("end_line"), f"{f['title']}. {f['message']}",
+              severity.value(f)) for f in report.get("policy_findings", [])]
     for check in report["checks"]:
         # A go-analysis row carries an analyzer and a disposition where the others carry a message.
         rows += [(check["tool"], f["rule"], f["path"], f["line"], None,
-                  f"{f['analyzer']} reported this as {f['disposition']}." if "analyzer" in f else f["message"])
+                  f"{f['analyzer']} reported this as {f['disposition']}." if "analyzer" in f else f["message"], None)
                  for f in check["findings"]]
     for check in report.get("static_checks", []):
-        rows += [(check["tool"], f["rule"], check["path"], f["line"], None, f["message"])
+        rows += [(check["tool"], f["rule"], check["path"], f["line"], None, f["message"], None)
                  for f in check["findings"]]
     return rows
 
@@ -48,6 +53,9 @@ def describe(tool, name):
     # The rule name and description are limited to 255 and 1,024 characters on both forges.
     if tool == "model":
         return {"id": name, "name": "Model finding", "shortDescription": {"text": "A finding reported by the review model."}}
+    if tool == "review-policy":
+        return {"id": name, "name": "Review policy change",
+                "shortDescription": {"text": "A change to a file that governs how changes are checked."}}
     return {"id": name, "name": name[:255], "shortDescription": {"text": f"A finding reported by {tool}."}}
 
 
@@ -113,17 +121,20 @@ def log(report, source=None):
     rows = [row for row in findings(report) if safe_path(row[2]) and isinstance(row[1], str)
             and row[1].strip() and isinstance(row[5], str) and row[5].strip()]
     requested = {}
-    for _, _, path, line, _, _ in rows:
+    for _, _, path, line, _, _, _ in rows:
         if type(line) is int and line > 0:
             requested.setdefault(path, set()).add(line)
     results, rules, lines = [], {}, {}
-    for tool, name, path, line, end, text in rows:
+    for tool, name, path, line, end, text, rating in rows:
         # Six scanners share one driver, so the message names the tool that reported the line.
-        text = text if tool == "model" else f"{tool}: {text}"
+        text = text if tool in ("model", "review-policy") else f"{tool}: {text}"
         # A URI reference: a '#' or '%' in a path must not read as a fragment or an escape.
         location = {"artifactLocation": {"uri": quote(path, safe="/")}}
-        result = {"ruleId": name, "level": "warning" if tool in WARNINGS else "note",
+        default_level = "warning" if tool in WARNINGS else "note"
+        result = {"ruleId": name, "level": MODEL_LEVELS.get(rating, default_level),
                   "message": {"text": text[:MESSAGE_LIMIT]}, "locations": [{"physicalLocation": location}]}
+        if rating in MODEL_LEVELS:
+            result["properties"] = {"severity": rating}
         if type(line) is int and line > 0:
             extent = end if type(end) is int and end >= line else None
             location["region"] = {"startLine": line, **({"endLine": extent} if extent is not None else {})}
@@ -142,10 +153,14 @@ def log(report, source=None):
         result["partialFingerprints"] = {"primaryLocationLineHash": fingerprint}
         rules.setdefault(name, describe(tool, name))
         results.append(result)
-    return {"$schema": "https://json.schemastore.org/sarif-2.1.0.json", "version": "2.1.0", "runs": [{
+    run = {
         "tool": {"driver": {"name": TOOL, "version": release(), "informationUri": PROJECT,
                             "rules": list(rules.values())}},
-        "invocations": [{"executionSuccessful": report["state"] in COMPLETE}], "results": results}]}
+        "invocations": [{"executionSuccessful": report["state"] in COMPLETE}], "results": results,
+    }
+    if "severity_counts" in report:
+        run["properties"] = {"severity_counts": report["severity_counts"]}
+    return {"$schema": "https://json.schemastore.org/sarif-2.1.0.json", "version": "2.1.0", "runs": [run]}
 
 
 def write(path, report, source=None):

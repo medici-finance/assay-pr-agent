@@ -95,6 +95,34 @@ class ForgeStatusPayloadTests(unittest.TestCase):
         status = forge_status.gitlab(value, SITES["gitlab"], title, detail)
         self.assertLessEqual(len(status["description"]), 255)
 
+    def test_severity_is_visible_without_changing_check_conclusion(self):
+        totals = dict(critical=1, high=0, medium=1, low=1, unknown=1)
+        value = review(findings=[finding(), finding(severity="low"), finding(severity="medium"),
+                                 finding(severity="critical")]) | {"severity_counts": totals}
+        title, detail, head = forge_status.facts(value)
+        run = forge_status.github(value, "", title, detail, head)
+        self.assertEqual(run["conclusion"], "success")
+        self.assertEqual([row["annotation_level"] for row in run["output"]["annotations"]],
+                         ["failure", "warning", "notice", "warning"])
+        self.assertTrue(run["output"]["annotations"][0]["message"].startswith("[Critical] "))
+        counts = "Model severity counts: 1 critical, 0 high, 1 medium, 1 low, 1 unknown."
+        self.assertIn(counts, run["output"]["summary"])
+        self.assertIn(counts, forge_status.gitlab(value, "", title, detail)["description"])
+
+    def test_gitlab_description_keeps_every_count_and_drops_severity_whole(self):
+        totals = dict(critical=1, high=2, medium=3, low=1, unknown=0)
+        checks = [{"name": f"check {index}", "state": "failed", "findings": [{}] * 12} for index in range(2)]
+        value = review("degraded", [finding()] * 5) | {"severity_counts": totals, "checks": checks,
+                                                         "omitted": ["a.py", "b.py", "c.py"]}
+        title, detail, head = forge_status.facts(value)
+        description = forge_status.gitlab(value, "", title, detail)["description"]
+        self.assertLessEqual(len(description), 255)
+        counts = " · ".join((forge_status.tally(2, "check that could not run"), forge_status.tally(3, "path outside the review")))
+        self.assertTrue(description.endswith(counts), description)
+        self.assertNotIn("severity", description)
+        self.assertIn("Model severity counts: 1 critical, 2 high", forge_status.github(value, "", title, detail, head)
+                      ["output"]["summary"])
+
     def test_at_most_fifty_annotations(self):
         value = review("reviewed", [finding(line=n, end_line=n) for n in range(1, 61)])
         title, detail, head = forge_status.facts(value)
@@ -208,7 +236,7 @@ class ForgeStatusRequestTests(unittest.TestCase):
         self.assertEqual(self.requests, [])
 
     def test_refusal_is_recorded_and_logged_without_changing_the_exit_code(self):
-        for model in (None, engine.CursorFailure("Cursor CLI is not installed", 0)):
+        for model in (None, engine.ModelFailure("Cursor CLI is not installed", 0)):
             with self.subTest(model_failed=bool(model)):
                 self.status = 403
                 with self.assertLogs("cursor_pr.forge_status", level="WARNING") as logs:
@@ -258,6 +286,24 @@ class ForgeStatusRequestTests(unittest.TestCase):
         self.assertEqual(self.requests, [])
         self.lookup.assert_not_called()
         self.assertIn("src/app.py", self.policy.call_args.args[3])
+
+    def test_public_checks_omit_withheld_severity_text_before_publication(self):
+        value = review(findings=[finding(severity="high")])
+        value["severity_counts"] = dict(critical=0, high=1, medium=0, low=0, unknown=0)
+        with patch.dict(os.environ, {"REVIEW_WITHHELD_IDENTIFIERS": "high"}):
+            for provider, url in SITES.items():
+                with self.subTest(provider=provider):
+                    maximum = url.removesuffix("/pull/7" if provider == "github" else "/-/merge_requests/7")
+                    project = project_from(dict(provider=provider, url=maximum, checkout=str(self.root),
+                                                requester_ids=[7], visibility="public"))
+                    forge_status.post(SLUG + "#7", dict(value, source=url), project)
+                    body = self.policy.call_args.args[3]
+                    self.assertNotIn("high", body.lower())
+                    self.assertIn("1 model finding", body)
+                    if provider == "github":
+                        annotations = json.loads(self.requests[-1].content)["output"]["annotations"]
+                        self.assertEqual(annotations[0]["annotation_level"], "failure")
+                        self.assertIn("Unchecked input", annotations[0]["message"])
 
     def test_gitlab_check_uses_the_configured_installation_prefix(self):
         with patch.dict(os.environ, {"GITLAB_API_BASE": "https://git.example:8443/gitlab/api/v4"}):

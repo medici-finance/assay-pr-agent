@@ -10,7 +10,7 @@ import tempfile
 
 from . import accounts, gitlab_tls, providers, setup
 from .config import (DEFAULT_MAX_FINDINGS, DEFAULT_MAX_INPUT_TOKENS, DEFAULT_VISUAL_MAX_INPUT_TOKENS, FINDINGS_SETTINGS,
-                     MAX_FINDINGS_LIMIT, gitlab_base, parse_projects)
+                     MAX_FINDINGS_LIMIT, REQUESTER_POLICIES, gitlab_base, parse_projects)
 from .credentials import APP_ID, INSTALL_ID, KEY, TOKEN, private_file, read_secret, validate_operator, validate_pem, validate_token
 from .login import login_directory, login_env
 
@@ -44,6 +44,11 @@ FIELDS = (
     {"name": "REVIEW_OSV_DOWNLOAD_DATABASES", "section": "Timing and limits", "label": "OSV advisory database downloads",
      "help": "Whether OSV-Scanner may download public advisory databases.", "kind": "choice", "default": "1",
      "choices": (("1", "Allow downloads"), ("0", "Offline"))},
+    {"name": "REVIEW_PROPOSED_GUIDANCE_PASS", "section": "Timing and limits",
+     "label": "Advisory pass with a change's proposed review rules",
+     "help": "When a change edits an applicable .assay-review.md, one more model pass uses the change's own rules and "
+             "the comment shows how its findings differ. It never affects the result and uses tokens of its own.",
+     "kind": "choice", "default": "0", "choices": (("0", "Off"), ("1", "Run the advisory pass"))},
     {"name": "REVIEW_PROVIDER", "section": "Review provider", "label": "Review provider", "wizard": True,
      "help": "Switching provider needs a sign-in or an API key, so change it in the setup wizard."},
     {"name": "REVIEW_MODEL", "section": "Review provider", "label": "Model", "kind": "text", "default": "auto",
@@ -61,10 +66,12 @@ FIELDS = (
 )
 VISIBILITIES = (("private", "Private"), ("internal", "Internal"), ("public", "Public"))
 GITLAB_CREDENTIALS = (TOKEN, *gitlab_tls.NAMES)
-PROJECT_FIELDS = ("requester_ids", "visibility", "go_analysis", "scanner_ci")
+PROJECT_FIELDS = ("requester_ids", "visibility", "go_analysis", "scanner_ci", "requester_policy", "default_tier")
 PROJECT_ROW_FIELDS = (
     ("requester_ids", "Who can request reviews", "text", "GitHub or GitLab usernames or numeric account IDs, separated by commas."),
+    ("requester_policy", "Requester authorization", "choice", "Choose numeric account IDs or current target repository write access."),
     ("visibility", "Visibility", "choice", "Set the actual visibility to authorize posting on internal or public projects."),
+    ("default_tier", "Default review depth", "choice", "Applies to /review and command-line reviews of a change without --tier."),
     ("go_analysis", "Trusted Go analysis producer", "text", "A GitHub Actions workflow filename or ID, or a GitLab CI job name. Leave blank to skip."),
     ("scanner_ci", "Scanner CI reports", "json", "JSON overrides per scanner (hadolint, zizmor, osv-scanner) that reuse your CI reports. Leave blank for defaults."))
 LOCATION_HELP = {
@@ -207,7 +214,7 @@ VALIDATORS = {
     "REVIEW_VISUAL_MAX_INPUT_TOKENS": plain(setup.number), "REVIEW_POLL_IDLE_MAX_SECONDS": plain(setup.number),
     **dict.fromkeys(FINDINGS_SETTINGS.values(), plain(setup.findings_cap)),
     "REVIEW_SYNC_SECONDS": plain(setup.number), "REVIEW_QUALGEN_INTERVAL_SECONDS": plain(setup.nonnegative),
-    "REVIEW_OSV_DOWNLOAD_DATABASES": plain(choice(("1", "0"))), "REVIEW_MODEL": model,
+    "REVIEW_OSV_DOWNLOAD_DATABASES": plain(choice(("1", "0"))), "REVIEW_PROPOSED_GUIDANCE_PASS": plain(choice(("0", "1"))), "REVIEW_MODEL": model,
     "REVIEW_CURSOR_TEAM_ID": cursor_team, "REVIEW_OPERATOR": operator,
     APP_ID: plain(lambda value: setup.number(value).lstrip("0")),
     INSTALL_ID: plain(lambda value: setup.number(value).lstrip("0"))}
@@ -287,13 +294,19 @@ def project_rows(config):
     projects = []
     for row in setup.effective_projects(config):
         values = {"requester_ids": ", ".join(map(str, row["requester_ids"])), "visibility": row.get("visibility", "private"),
-                  "go_analysis": row.get("go_analysis", ""), "scanner_ci": json.dumps(row.get("scanner_ci", {}), indent=2)}
+                  "go_analysis": row.get("go_analysis", ""), "scanner_ci": json.dumps(row.get("scanner_ci", {}), indent=2),
+                  "requester_policy": row.get("requester_policy", "allowlist"),
+                  "default_tier": row.get("default_tier", "regular")}
         fields = []
         for name, label, kind, help in PROJECT_ROW_FIELDS:
             field = {"name": name, "label": label, "kind": kind, "locked": locked, "value": values[name],
                      "help": from_environment("REVIEW_PROJECTS", "the saved repositories") if locked else help}
-            if kind == "choice":
+            if name == "visibility":
                 field["choices"] = VISIBILITIES
+            if name == "requester_policy":
+                field["choices"] = list(zip(REQUESTER_POLICIES, ("Numeric account IDs", "Current forge write access"), strict=True))
+            if name == "default_tier":
+                field["choices"] = [(tier, tier.capitalize()) for tier in FINDINGS_SETTINGS]
             fields.append(field)
         projects.append({"url": row["url"], "provider": row["provider"], "settings": fields})
     return projects
