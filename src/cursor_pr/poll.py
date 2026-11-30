@@ -212,9 +212,15 @@ class Jobs:
         # Keep these rows outside the dispatch loop until the next cycle. A request gets one
         # retry and shares the existing native attempt limit across interruptions and lookup failures.
         with closing(sqlite3.connect(self.path)) as db, db:
+            abandoned = [job for job in jobs if db.execute(
+                "SELECT 1 FROM requests WHERE project=? AND number=? AND comment=? AND status='started' AND attempts >= 2",
+                job).fetchone()]
             db.executemany("""UPDATE requests SET status=CASE WHEN attempts < 2 THEN 'queued' ELSE 'failed' END,
                 prepared=CASE WHEN attempts < 2 THEN prepared ELSE NULL END
                 WHERE project=? AND number=? AND comment=? AND status='started'""", jobs)
+        for key, number, comment in abandoned:
+            log.warning("Native check rerun %d for %s #%d gave up after its repository lookup failed again; "
+                        "a /review comment requests a fresh review", -comment, key, number)
 
     def pending(self, project, number):
         with closing(sqlite3.connect(self.path)) as db:

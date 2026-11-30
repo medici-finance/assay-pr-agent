@@ -235,11 +235,13 @@ class NativeRerunTests(unittest.TestCase):
         with patch.dict(os.environ, scope), patch("cursor_pr.poll.poll_project"), \
              patch.object(native_rerun, "reviewer_token", return_value="fixture"), \
              patch.object(native_rerun.httpx, "get", side_effect=httpx.ReadTimeout("fixture")) as lookup, \
-             patch("cursor_pr.poll.supervised") as child:
+             patch("cursor_pr.poll.supervised") as child, self.assertLogs("cursor_pr.poll", "WARNING") as logs:
             for _ in range(3):
                 cycle(self.projects, self.state, self.jobs, {self.project.key: None})
         child.assert_not_called()
         self.assertEqual(lookup.call_count, 2)
+        # The operator can tell the rerun was abandoned, not only that a lookup failed.
+        self.assertTrue(any("gave up" in line and "/review" in line for line in logs.output), logs.output)
         self.assertIn("use /review", native_rerun.enqueue(self.state, item))
 
     def test_replacement_repository_cannot_dispatch_the_original_signed_request(self):
