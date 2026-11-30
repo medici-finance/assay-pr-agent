@@ -818,7 +818,7 @@ def run_review(project, number, state, tier="regular", comment=None, *, private_
         requester_policy=project.requester_policy, security_review=project.security_review,
         gitlab_base=project.url.removesuffix("/" + project.slug),
         auto_review=dict(mode=policy.mode, contributors=sorted(policy.contributors),
-                         target_branches=sorted(policy.target_branches))))
+                         target_branches=sorted(policy.target_branches), scope=policy.scope)))
     for key in ("REVIEW_PROJECTS", *SETUP_INPUTS):
         env.pop(key, None)
     for key in list(env):

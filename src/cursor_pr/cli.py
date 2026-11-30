@@ -40,7 +40,7 @@ from .engine import (MAX_FINDINGS, ModelFailure, fit_verification, merge_finding
 from .source import (AutomaticIneligible, ForgeCommentError, ReviewError, automatic_git_change, automatic_snapshot,
                      ci_refs, classify_absent, commit, forge_change, local_change, open_change, post_comment,
                      receipt_state, replacement_receipt, valid_sha, withheld_identifiers)
-from . import buildinfo, guidance_target, native_rerun, security, visual
+from . import auto_delta, buildinfo, guidance_target, native_rerun, security, visual
 
 
 MAX_DEGRADED_ROWS = 50
@@ -473,8 +473,10 @@ def finding_line(issue, *, compact=False, shorten_path=False, clip=None, withhel
     title_text = prefix + issue["title"]
     title = fence(title_text, 60 if compact else None)
     message = fence(issue["message"], COMPACT_FINDING_MESSAGE if compact else clip)
+    earlier = issue.get("carried_from")
     return (f"- {fence(path)}:{issue['line']} — {severity.label(issue, withheld=withheld)}{title}. {message}"
-            + (" (shortened)" if clip else ""))
+            + (" (shortened)" if clip else "")
+            + (f" (from the review of `{auto_delta.short(earlier)}`, file unchanged since)" if earlier else ""))
 
 
 POLICY_ROWS = 8
@@ -1095,7 +1097,7 @@ def publish(address, head, report, *, project=None, state=None, recovery=None):
         post_comment(project, int(number), head, text, state, **options)
         return
     label = providers.LABELS[report.get("provider", "cursor")]
-    body = [f"{label} review of {head}", report["state"]]
+    body = [f"{label} review of {head}", report["state"], *auto_delta.summary(report.get("delta"))]
     degraded = report.get("degraded") or []
     failed_coverage = set(report.get("failed_coverage", ()))
     coverage_label = "unreviewed files" if failed_coverage else "files skipped by the token limit"
@@ -1705,6 +1707,46 @@ def automatic_project(args):
     return auto_preferences.as_project(project, mode)
 
 
+def automatic_delta_probe(args):
+    """The scope decision of an automatic review in a project that opted into delta reviews, else None."""
+    args.automatic_delta = args.automatic_delta_baseline = args.automatic_delta_candidate = None
+    project = args.forge_project
+    if project.auto_review.scope != "delta" or args.visual or args.security:
+        return None
+    key, number, _ = request_row(args)
+    reviewer = auto_delta.reviewer(args.tier, providers.provider(), args.model, buildinfo.version())
+    try:
+        with open_queue(args) as db, db:
+            baseline = auto_delta.load(db, key, number)
+    except (sqlite3.Error, OSError, TypeError, ValueError):
+        # A record that cannot be read means a full review, never a failed one.
+        return auto_delta.Probe(None, reviewer, unreadable=True)
+    return auto_delta.Probe(baseline, reviewer)
+
+
+def settle_delta_scope(args, probe, change):
+    result = probe.result
+    if probe.files is None or set(probe.files) != {file.path for file in change.files}:
+        # The identities must name exactly the files the patch holds, or the selection could miss one.
+        result = auto_delta.full("the changed files could not be matched with the earlier review", probe.baseline)
+    args.automatic_delta, args.automatic_delta_baseline = result, probe.baseline
+    args.automatic_delta_candidate = probe.candidate(change.head, change.base, change.patch_base)
+
+
+def record_delta_baseline(args, report):
+    """Make a posted, complete automatic review the one the next automatic review is compared with."""
+    candidate = getattr(args, "automatic_delta_candidate", None)
+    if candidate is None or report.get("head") != candidate["head"] or not auto_delta.complete(report):
+        return
+    key, number, _ = request_row(args)
+    try:
+        with open_queue(args) as db, db:
+            auto_delta.record(db, key, number, candidate, report["findings"])
+    except (sqlite3.Error, OSError, TypeError, ValueError) as err:
+        # The review is posted. The next automatic review is then compared with an older one, or is full.
+        print(f"cursor-review: could not record the automatic review baseline: {err}", file=sys.stderr)
+
+
 def check_automatic_commands(args):
     project = args.forge_project
     _, number, _ = request_row(args)
@@ -1804,7 +1846,10 @@ def execute_review(args, verification_resources):
                 root, project, number, expected_head, full_history=True))
             base_checkout = verification_resources.enter_context(
                 target_checkout(root, automatic_checkout, project, first["baseRef"], target))
-            change = automatic_git_change(base_checkout, automatic_checkout, first, target)
+            probe = automatic_delta_probe(args)
+            change = automatic_git_change(base_checkout, automatic_checkout, first, target, delta=probe)
+            if probe is not None:
+                settle_delta_scope(args, probe, change)
             # The review takes its place in the change's history when it learns the head.
             args.outcome_seen = time.time()
             args.automatic_review_snapshot = first, target
@@ -1844,12 +1889,20 @@ def execute_review(args, verification_resources):
     caps = {} if args.visual or args.security else max_findings(state_dir().resolve(), tier=args.tier, override=args.max_findings)
     paths = {f.path for f in change.files}
     selected = set(args.path) if args.path else paths
+    delta = getattr(args, "automatic_delta", None)
+    carried = set()
+    if delta is not None and delta["scope"] != "full":
+        # Only the files changed since the last complete automatic review reach the model. The others keep
+        # that review's findings and are listed, not counted as left out.
+        selected, carried = set(delta["reviewed"]), set(delta["carried"])
     if not selected <= paths:
         raise ReviewError("--path must name a file changed in this review")
     files = sorted((f for f in change.files if f.path in selected), key=lambda f: f.path)
     all_files = files + [f for f in change.files if f.path not in selected]
     project = getattr(args, "managed_project", None)
-    wanted = scanners.inputs(files) if args.change else set()
+    # The scanners cost no tokens, so they still check the files a delta review carries over.
+    scanned = files + [f for f in all_files if f.path in carried]
+    wanted = scanners.inputs(scanned) if args.change else set()
     static = scanners.ci_results(args.expected_change_url, change.head, root, wanted, args.scanner_ci or {})
     missing = sorted(wanted - static.keys())
     with ExitStack() as stack:
@@ -1874,7 +1927,7 @@ def execute_review(args, verification_resources):
             cap = SCANNER_ADVISORY_CAPS[args.tier]
             advisory = dict(cap=cap, items=[], omitted=Counter())
             proof["advisories"] = advisory
-        checks = scan_files(checkout, change.head, files, base_root=base_checkout, base=patch_base, **proof)
+        checks = scan_files(checkout, change.head, scanned, base_root=base_checkout, base=patch_base, **proof)
         if shepherd_evidence:
             checks.extend(python_syntax_checks(checkout, change.head, files, base_root=base_checkout, base=patch_base))
         settings = (None if args.visual or args.security or args.path else
@@ -2080,7 +2133,7 @@ def execute_review(args, verification_resources):
             guidance_tokens += size - old_size
     counts["skipped"] = len(degraded) if plans else len(reviewable)
     unavailable = {f.path for f in files if f.patch_unavailable}
-    omitted = sorted(unavailable | (paths - selected))
+    omitted = sorted(unavailable | (paths - selected - carried))
     not_reviewable = sorted(set(unseen) - unavailable)
     report = {"provider": backend, "source": change.identity, "head": change.head, "model": args.model or f"{backend}-default",
               "estimated_input_tokens": sum(row["estimated_input_tokens"] for row in passes),
@@ -2094,6 +2147,8 @@ def execute_review(args, verification_resources):
               "severity_counts": None}
     if expected_head is not None and valid_sha(change.base) and valid_sha(patch_base):
         report["review_revisions"] = {"base": change.base, "preimage": patch_base}
+    if delta is not None:
+        report["delta"] = dict(delta)
     # Made from the patch alone, ahead of any model call: no model, verifier, cap or guidance can drop them.
     # Every changed file is checked, including those outside --path: a narrower scope cannot hide one.
     report["policy_findings"] = policy.findings(all_files)
@@ -2283,6 +2338,15 @@ def execute_review(args, verification_resources):
                                                      deep_order.get(engine.finding_key(issue), len(deep_order))))
         selected_keys = {engine.finding_key(issue) for issue in ranked[:cap]}
         findings = [issue for issue in findings if engine.finding_key(issue) in selected_keys]
+    model_findings = findings
+    if carried:
+        # Earlier findings on files whose change is byte for byte what that review saw. They follow the
+        # findings of this review and are not capped by it: the earlier review applied its own cap.
+        earlier = auto_delta.carried_findings(args.automatic_delta_baseline, delta)
+        findings = [*findings, *earlier]
+        report["delta"]["carried_findings"] = len(earlier)
+        if report["severity_counts"] is not None or not plans:
+            report["severity_counts"] = severity.counts(findings)
     if proposed_prompt is not None:
         # Advisory only: after every decisive pass, with its own reservation, and writing only its own field.
         # It is compared with the findings the review reports, after verification and the tier's cap.
@@ -2290,7 +2354,7 @@ def execute_review(args, verification_resources):
         run_proposed(report["proposed_guidance"], proposed_prompt, locations, args, change.identity,
                      cap=caps[first_tier], timeout=TIMEOUTS["max" if name == "deep" else first_tier],
                      left=budget - report["estimated_input_tokens"], first=first_findings,
-                     deep=deep_findings if name != "deep" else [], decisive=findings,
+                     deep=deep_findings if name != "deep" else [], decisive=model_findings,
                      tier=tier, budget=budget)
     # Totals are real spend, the advisory pass included; it is labelled apart in its field and the receipt.
     spent = [*passes, *([report["proposed_guidance"]["pass"]] if "pass" in report.get("proposed_guidance", {}) else [])]
@@ -2321,14 +2385,15 @@ def execute_review(args, verification_resources):
     if degraded or lowered:
         report["state"] = "degraded"
     else:
-        report["state"] = "partial" if incomplete else ("reviewed" if has_text else "empty")
+        report["state"] = "partial" if incomplete else ("reviewed" if has_text or carried else "empty")
     if report["state"] == "empty":
         report["severity_counts"] = severity.counts(())
     if args.post and not args.explain_dropped and os.getenv("REVIEW_STATE_DIR"):
         # Only successfully completed passes provide evidence about what was shown.
         shown = {path: {line: rendered[path][1][line] for line in lines} for path, lines in coverage.items()}
         complete = {path for path, lines in coverage.items() if set(lines) == rendered[path][1].keys() and path not in unavailable}
-        args.outcome_evidence = change.identity, change.head, findings, shown, complete
+        # Carried findings were recorded by the review that found them: only this review's own are sightings.
+        args.outcome_evidence = change.identity, change.head, model_findings, shown, complete
     return report, 2 if incomplete or degraded or lowered else 0
 
 
@@ -2577,6 +2642,7 @@ def run_request(args):
 
 def review_and_publish(args, *, replacement=False, keep_original=False):
     args.outcome_evidence = args.outcome_seen = None
+    args.automatic_delta = args.automatic_delta_baseline = args.automatic_delta_candidate = None
     args.models_used, args.prepared_replay = [], False
     report, code = execute(args)
     # Counts come only from this run's ledger commit after the post.
@@ -2683,6 +2749,8 @@ def finish_request(args, report, code, *, replacement=False, diagnostic_only=Fal
                 # stop before this process settles loses the replacement: recovery then has no local record of it.
                 print("cursor-review: the replacement summary was posted but its confirmation was not recorded; "
                       "finishing its remaining writes now", file=sys.stderr)
+        if automatic is not None:
+            record_delta_baseline(args, report)
         if outcome_plan is not None:
             # Read after the post, so the comment never shows the counts or the accept rate.
             accepted = {}
