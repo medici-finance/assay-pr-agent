@@ -597,8 +597,9 @@ def plan_model_advisories(plans, files, tier, budget, limit, reserve, spent, arg
     candidate = engine.with_pre_existing(prompt, lane["cap"])
     if candidate is None:
         return dict(lane, state="omitted", reason="the review prompt has no place for the request"), None
-    size = tokens(candidate, args.model)
-    added = size - row["estimated_input_tokens"]
+    # Only the request's own tokens are added to whatever the pass's estimate already holds.
+    added = tokens(candidate, args.model) - tokens(prompt, args.model)
+    size = row["estimated_input_tokens"] + added
     if tier != "regular":
         reserve = max(reserve, verification_floor(plans, files, cap, args.model))
     retry = (tier == "regular" and args.retry_interrupted and not args.request

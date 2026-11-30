@@ -346,7 +346,7 @@ def pre_existing_candidates(answer, anchors):
         scalars, budget, seen = {}, EvidenceBudget(), set()
         for position, node in enumerate(listed.value):
             if position >= PRE_EXISTING_CONSIDERED:
-                omitted["advisory limit"] += len(listed.value) - position
+                omitted["entries past the first 12 not read"] += len(listed.value) - position
                 break
             try:
                 reason = pre_existing_candidate(node, mappings, loader, scalars, anchors, budget, seen, candidates)

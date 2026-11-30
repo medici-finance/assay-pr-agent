@@ -128,6 +128,20 @@ class ModelAdvisoryLaneTest(unittest.TestCase):
             if "stats.py" in line and ":8" in line:
                 self.assertIn(line, body)
 
+    def test_a_cached_lane_review_keeps_its_advisories(self):
+        _, first = self.check("--pre-existing-advisories")
+        _, again = self.check("--pre-existing-advisories")
+        self.assertTrue(again["cache_hit"])
+        self.assertEqual(len(self.sent()), 1)
+        self.assertEqual(first["pre_existing_model_advisories"], again["pre_existing_model_advisories"])
+        self.assertEqual(len(again["pre_existing_model_advisories"]["items"]), 1)
+
+    def test_a_long_list_states_the_entries_it_did_not_read(self):
+        self.answer(pre_existing=[MISLABELED] * 13)
+        _, report = self.check("--pre-existing-advisories")
+        self.assertEqual(report["pre_existing_model_advisories"]["omitted"],
+                         {"cites lines this change adds": 12, "entries past the first 12 not read": 1})
+
     def test_a_malformed_advisory_list_leaves_the_findings_alone(self):
         _, plain = self.check(cache="plain")
         self.answer(pre_existing="not a list")
