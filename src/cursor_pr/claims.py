@@ -33,6 +33,7 @@ TOUCH_CHARS = 20000
 # Past these, the scope check does not run: comparing every word of every file would cost too much.
 SCOPE_FILES = 100
 SCOPE_WORDS = 300
+SCOPE_ALL_FILES = 2000
 # Bounds on what one review reports, so a large change cannot flood the JSON or the comment.
 STUB_ROWS = 20
 SCOPE_PATHS = 10
@@ -113,7 +114,10 @@ HEDGES = re.compile(r"\b(?:ci|pipeline|no|not|none|without|never|n't|cannot|can'
                     re.IGNORECASE)
 
 
-MARKDOWN = MarkdownIt("commonmark")
+# GitHub's struck-out text, `~~...~~` or `<del>`/`<s>`, is text the author withdrew, as a struck checklist line is.
+MARKDOWN = MarkdownIt("commonmark").enable("strikethrough")
+STRUCK_OPEN = re.compile(r"<(?:del|s|strike)\b[^>]*>", re.IGNORECASE)
+STRUCK_CLOSE = re.compile(r"</(?:del|s|strike)\s*>", re.IGNORECASE)
 
 
 def prose(text):
@@ -128,9 +132,15 @@ def prose(text):
         elif token.type in ("heading_open", "heading_close"):
             heading = token.type == "heading_open"
         elif token.type == "inline" and not quoted:
-            parts = []
+            parts, struck = [], 0
             for child in token.children or ():
-                if child.type == "text":
+                if child.type == "s_open" or (child.type == "html_inline" and STRUCK_OPEN.fullmatch(child.content)):
+                    struck += 1
+                elif child.type == "s_close" or (child.type == "html_inline" and STRUCK_CLOSE.fullmatch(child.content)):
+                    struck = max(0, struck - 1)
+                elif struck:
+                    continue
+                elif child.type == "text":
                     parts.append(child.content)
                 elif child.type in ("softbreak", "code_inline", "html_inline", "image"):
                     parts.append(" ")
@@ -143,7 +153,7 @@ def prose(text):
 def sentences(text):
     """The description's prose split into sentences, without unticked boxes, or None when it holds a template
     label about tests ("Tests added: no", "### Tests"), whose answer can sit in another sentence."""
-    kept = [(kind, block) for kind, block in prose(text) if not re.match(r"\s*\[\s\]", block)]
+    kept = [(kind, block) for kind, block in prose(text) if not re.match(r"\s*\[\s\]", block) and block.strip()]
     if any(re.search(r"\btests?\b", block, re.IGNORECASE) and (kind == "heading" or re.search(r"\btests?\b[^\n]*[:?]", block, re.IGNORECASE))
            for kind, block in kept):
         return None
@@ -177,7 +187,27 @@ def words(text):
 def named(path, mentioned):
     """Whether a word of the path is one the title or description uses, starts or ends one of four letters or
     more, or shares its first five letters with one: `cache` and `cached`, `evicts` and `eviction`."""
-    return any(same_stem(part, word) for part in words(path) for word in mentioned)
+    return stems_meet(words(path), stem_index(mentioned))
+
+
+def stem_index(mentioned):
+    """The mentioned words in singular, and grouped by their first four letters. Two words of the same stem
+    are equal or share their first four letters, so only that group needs comparing."""
+    exact = {singular(word) for word in mentioned}
+    groups = {}
+    for word in exact:
+        if len(word) >= 4:
+            groups.setdefault(word[:4], []).append(word)
+    return exact, groups
+
+
+def stems_meet(parts, index):
+    exact, groups = index
+    for part in parts:
+        part = singular(part)
+        if part in exact or any(same_stem(part, word) for word in groups.get(part[:4], ())):
+            return True
+    return False
 
 
 def singular(word):
@@ -204,23 +234,20 @@ def touches(file, mentioned):
     as a call site of a renamed function does."""
     if not file.patch or file.patch_unavailable:
         return True  # Lines nobody read cannot show the file is out of scope.
-    wanted = {singular(word) for word in mentioned if len(word) >= 5}
+    wanted = stem_index({word for word in mentioned if len(word) >= 5})
     changed = "\n".join(line[1:] for line in (file.patch or "").splitlines() if line[:1] in "+-" and line[:3] not in ("+++", "---"))
     if len(changed) > TOUCH_CHARS:
         return True  # Only part of it would be read, and the unread part could use the word.
-    found = {singular(part) for part in words(changed)}
-    if found & wanted:
-        return True
-    return any(same_stem(part, word) for part in found for word in wanted)
+    return stems_meet(words(changed), wanted)
 
 
 def scope(files, title, description):
     """(advisory or None, reason the check did not apply or None)."""
     mentioned = words(title) | words(description)
     candidates = sorted({f.path for f in files if not accompanies(f.path)})
-    if len(candidates) > SCOPE_FILES or len(mentioned) > SCOPE_WORDS:
-        return None, (f"the change has more than {SCOPE_FILES} source files or the description more than "
-                      f"{SCOPE_WORDS} distinct words, past the check's bound")
+    if len(candidates) > SCOPE_FILES or len(files) > SCOPE_ALL_FILES or len(mentioned) > SCOPE_WORDS:
+        return None, (f"the change has more than {SCOPE_FILES} source files or {SCOPE_ALL_FILES} files in all, or the "
+                      f"description more than {SCOPE_WORDS} distinct words, past the check's bound")
     named_paths = [path for path in candidates if named(path, mentioned)]
     if not named_paths:
         return None, "the title and description name none of the changed source files"
@@ -316,7 +343,10 @@ def placeholder_body(node, comments, outer_abstract):
     statement = body[0]
     notes = [docstring or "", *(text for line, text in comments.items() if node.lineno <= line <= node.end_lineno)]
     if isinstance(statement, ast.Pass):
-        promises = node.returns is not None and ast.unparse(node.returns) not in NO_VALUE
+        annotation = ast.unparse(node.returns) if node.returns is not None else ""
+        # An annotation that admits None, or a forward reference read as text, makes no promise to check.
+        promises = (bool(annotation) and annotation not in NO_VALUE and not isinstance(node.returns, ast.Constant)
+                    and not re.search(r"\b(?:None|Optional|Any|object)\b", annotation))
         if promises or any(TODO.search(note) for note in notes):
             return "a new function whose whole body is pass"
         return None
@@ -333,6 +363,10 @@ def placeholder_body(node, comments, outer_abstract):
 def python_run(rows, start, end, whole_file):
     """Placeholder rows in one run of added Python rows, rows[start:end]."""
     run = rows[start:end]
+    # A run the hunk shows inside an open triple-quoted string is text, such as a code template.
+    before = "".join(row.value for row in rows[:start] if not row.is_removed)
+    if (before.count('"""') + before.count("\'\'\'")) % 2:
+        return []
     found = parsed("".join(row.value if row.value.endswith("\n") else row.value + "\n" for row in run))
     if found is None:
         return []
@@ -429,8 +463,20 @@ def file_stubs(file):
         return []
     for hunk in hunks(file):
         rows = list(hunk)
+        # Rows the hunk shows inside an open block comment or backtick string (a template literal, a Go raw
+        # string) are text: counted roughly from the rows above, and any doubt skips the row.
+        in_comment, backticks = False, 0
         for index, row in enumerate(rows):
-            if not row.is_added or row.target_line_no is None:
+            if row.is_removed:
+                continue
+            value = row.value
+            inside = in_comment or backticks % 2
+            if in_comment:
+                in_comment = value.rfind("*/") < 0
+            elif value.rfind("/*") > value.rfind("*/"):
+                in_comment = True
+            backticks += value.count("`")
+            if inside or not row.is_added or row.target_line_no is None:
                 continue
             text = row.value.rstrip("\n")
             c_like = file.path.endswith(C_LIKE)

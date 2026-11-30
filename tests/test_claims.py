@@ -88,7 +88,9 @@ class TestsClaimedTests(unittest.TestCase):
                      "Update mypy config to exclude tests.", "Include tests in the coverage report.",
                      "Remaining work\n- add tests for the error paths", "Tests were added for this in #482.",
                      "Added tests for it in the previous PR.", "I haven't\nadded tests for this yet.",
-                     "Bump numpy so the build works with the new tests.", "Updated test and staging hosts."):
+                     "Bump numpy so the build works with the new tests.", "Updated test and staging hosts.",
+                     "Fixes the retry.\n\n- [x] ~~I have added tests that prove my fix~~",
+                     "Fixes the retry. <del>I have added tests that prove my fix.</del>"):
             with self.subTest(text=text):
                 result = claims.check([added("src/app/cache.py", "x = 1")], "Fix cache", text, "author")
                 self.assertEqual(checks(result, "tests-claimed"), [])
@@ -309,6 +311,28 @@ class StubTests(unittest.TestCase):
         self.assertEqual(stub_kinds(added("app/a.go", 'msg := `panic("not implemented")`')), [])
         self.assertEqual(stub_kinds(added("app/b.go", 'panic("not implemented")')),
                          [("app/b.go", 1, "an error saying the code is not implemented")])
+
+    def test_revision_2_local_review(self):
+        # Lines added inside a template string, a block comment or a template literal are text.
+        template = source.File("app/gen.py", '@@ -1,2 +1,4 @@\n TEMPLATE = """\n+def handler(event) -> Response:\n+    pass\n """\n',
+                               "modified")
+        comment = source.File("app/a.ts", "@@ -1,2 +1,3 @@\n /*\n+throw new Error('TODO');\n */\n", "modified")
+        literal = source.File("app/b.go", '@@ -1,2 +1,3 @@\n src := `\n+func F() { panic("not implemented") }\n `\n',
+                              "modified")
+        self.assertEqual(stub_kinds(template, comment, literal), [])
+        # A return annotation that admits None makes no promise.
+        self.assertEqual(stub_kinds(added("app/c.py", "def default_filter(record) -> Optional[Reply]:", "    pass"),
+                                    added("app/d.py", "def hook(x) -> str | None:", "    pass"),
+                                    added("app/e.py", "def hook(x) -> 'Reply':", "    pass")), [])
+
+    def test_stem_matching_compares_only_words_that_share_a_start(self):
+        calls = []
+        original = claims.same_stem
+        with patch.object(claims, "same_stem", side_effect=lambda *a: calls.append(a) or original(*a)):
+            lines = [f"value_{n} = compute_{n}()" for n in range(500)]
+            files = [added("src/app/cache.py", "x"), added("src/other/mod.py", *lines)]
+            claims.check(files, "Fix cache", " ".join(f"zz{n}word" for n in range(250)), "author")
+        self.assertLess(len(calls), 1000)
 
     def test_python_that_does_not_parse_gives_no_advisory(self):
         self.assertEqual(stub_kinds(added("app/a.py", "def total(items) -> int:", "    pass", "    x = (")), [])
