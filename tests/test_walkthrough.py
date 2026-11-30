@@ -242,9 +242,9 @@ class PlanTests(unittest.TestCase):
                                      "     pass\n", "modified")
         ledger = File("src/use.py", "@@ -0,0 +1 @@\n+Ledger()\n", "added")
         self.assertEqual(walkthrough.plan([inside, ledger], HEAD)["steps"][-1]["after"], ["src/late.py"])
-        # A run that cannot be read either way defines nothing rather than guess.
-        self.assertEqual(walkthrough.defining_lines("src/bad.py", ["x = \"\"\" a", "class Lost:", "y = ''' b"]),
-                         [False, False, False])
+        # A definition between two strings that each open and close is code.
+        self.assertEqual(walkthrough.defining_lines("src/ok.py", ["x = \"\"\" a \"\"\"", "class Kept:", "y = 1"]),
+                         [True, True, True])
         # A block comment in a C-like file.
         block = File("src/a.ts", "@@ -0,0 +1,3 @@\n+/*\n+class Shadow {\n+*/\n", "added")
         uses = File("src/b.ts", "@@ -0,0 +1 @@\n+new Shadow()\n", "added")
@@ -252,6 +252,25 @@ class PlanTests(unittest.TestCase):
         # Removed lines are read on the base side the same way.
         removed = File("src/gone.py", "@@ -1,4 +1,1 @@\n x = 1\n-\"\"\"\n-class Invoice:\n-\"\"\"\n", "modified")
         self.assertEqual([row["after"] for row in walkthrough.plan([removed, user], HEAD)["steps"]], [[], []])
+
+    def test_code_lines_survive_hunks_cut_inside_brackets_and_docstrings(self):
+        code = walkthrough.defining_lines
+        # A hunk that opens inside a call and ends inside another still reads its definitions.
+        self.assertEqual(code("a.py", ["    total=1,", ")", "class Ledger:", "    x = call(a,"]), [True, True, True, True])
+        # A hunk wholly inside a long docstring, with no quotes in view, is prose.
+        self.assertEqual(code("a.py", ["    Sum every line of the invoice and", "    class names are listed here",
+                                       "    for each tenant in the system."]), [False, False, False])
+        # A hunk that closes one docstring and opens the next: the code between them is code.
+        lines = ["    the end of a docstring for the first function.", '    """', "class Ledger:",
+                 "    def total(self):", '        """Sum every line.', "        and more words here", '        """']
+        self.assertEqual(code("a.py", lines), [False, False, True, True, True, False, False])
+        # Strings that open and close on one line, and comments, change nothing.
+        self.assertEqual(code("a.py", ["x = 'it''s'  # don't", "class Real:"]), [True, True])
+        # A block comment opened after code, and a hunk that opens inside a JSDoc block.
+        self.assertEqual(code("a.ts", ["let x = 0; /* note", "class Hidden {", "*/", "class Shown {"]),
+                         [True, False, False, True])
+        self.assertEqual(code("a.ts", [" * Renders the invoice for each", " * customer in the list.", " */",
+                                       "export class Shown {"]), [False, False, False, True])
 
     def test_a_cycle_that_waits_on_another_cycle_is_broken_after_it(self):
         def logic(name, defines, uses):

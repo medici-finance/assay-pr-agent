@@ -13,14 +13,12 @@ state, exit code, check or line comment depends on it.
 from collections import Counter
 import fcntl
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
 import re
 import sys
 import tempfile
-import tokenize
 
 from . import visual
 from .scanners import fence, withheld
@@ -119,53 +117,101 @@ def code_lines(path, hunk):
     return out
 
 
+# Python statements that rarely open a line of prose; `for`, `if` or `class` often do ("for each tenant").
+STATEMENTS = frozenset("""return raise import from yield assert del global nonlocal pass break continue lambda
+await async elif else try except finally""".split())
+PROSE_WORD = re.compile(r"[A-Za-z][\w',.;!?-]*$")
+
+
 def defining_lines(path, lines):
-    """For each line of one side of a hunk, whether it is code: not inside a string or a comment."""
+    """For each line of one side of a hunk, whether it starts as code: not inside a string or a comment.
+
+    A hunk can open inside a docstring or a block comment, and nothing in it says so. Each possible
+    opening is read, and the reading that puts the fewest prose lines in code and the fewest code lines
+    in a string or comment wins; a tie keeps the hunk read as it stands. The scan never fails on a hunk
+    cut inside brackets.
+    """
     name = path.rsplit("/", 1)[-1].lower()
     extension = name.rsplit(".", 1)[-1] if "." in name else name
     if extension in ("py", "pyi", "pyx"):
-        return python_code(lines)
-    pair = (visual.SYNTAX.get(extension) or ((), None))[1]
-    out, block = [], False
+        openings, scan = (None, '"""', "\'\'\'"), python_scan
+    else:
+        marks, pair = visual.SYNTAX.get(extension) or ((), None)
+        openings, scan = ((None, pair[1]) if pair else (None,)), lambda lines, state: block_scan(lines, state, marks, pair)
+    best = None
+    for opening in openings:
+        flags = scan(lines, opening)
+        cost = sum(prose(text) if code else shaped(text) for text, code in zip(lines, flags, strict=True))
+        if best is None or cost < best[0]:
+            best = cost, flags
+    return best[1]
+
+
+def prose(text):
+    """A line of words with no code in it: three or more bare words, no operator, bracket, quote or
+    closing colon, and no definition."""
+    stripped = text.strip()
+    words = stripped.lstrip("*#/ ").split()
+    return (len(words) >= 3 and words[0] not in STATEMENTS and not stripped.endswith(":")
+            and not re.search(r"[=()\[\]{}@\"'`<>]", stripped) and all(PROSE_WORD.match(word) for word in words)
+            and not DEFINITION.match(text) and not DDL.match(text))
+
+
+def shaped(text):
+    """A line that looks like code: a definition, a statement, an assignment, a call or a block opener."""
+    stripped = text.strip()
+    if not stripped or prose(text):
+        return False
+    return bool(DEFINITION.match(text) or DDL.match(text) or stripped.split()[0].rstrip(":") in STATEMENTS
+                or re.search(r"[=(){}\[\];]", stripped) or stripped.endswith(":"))
+
+
+def python_scan(lines, state):
+    """Whether each line starts outside a string, given the string (a triple quote) open before the first."""
+    flags = []
     for text in lines:
-        stripped = text.strip()
-        if block:
-            out.append(False)
-            block = pair[1] not in stripped
-        elif pair and stripped.startswith(pair[0]):
-            out.append(False)
-            block = pair[1] not in stripped[len(pair[0]):]
-        else:
-            out.append(True)
-    return out
+        flags.append(state is None)
+        i = 0
+        while i < len(text):
+            if state:
+                end = text.find(state, i)
+                if end < 0:
+                    break
+                i, state = end + 3, None
+                continue
+            char = text[i]
+            if char == "#":
+                break
+            if char in "\"'":
+                if text.startswith(char * 3, i):
+                    i, state = i + 3, char * 3
+                    continue
+                i += 1
+                while i < len(text) and text[i] != char:
+                    i += 2 if text[i] == "\\" else 1
+            i += 1
+    return flags
 
 
-def python_code(lines):
-    """Python lines outside strings, by the tokenizer. A hunk can open inside a string, so the lines are read
-    as they are, then as if a triple-quoted string were open; when neither reads, no line is taken as code."""
-    for opening in ("", '"""', "'''"):
-        try:
-            inside = string_rows(([opening] if opening else []) + list(lines))
-        except (tokenize.TokenError, SyntaxError):
-            continue
-        offset = 2 if opening else 1
-        return [row + offset not in inside for row in range(len(lines))]
-    return [False] * len(lines)
-
-
-def string_rows(lines):
-    """The rows (from 1) that a string token continues onto. Indentation is removed first: a hunk's first
-    line need not be at the left margin, and only where strings start and end matters here."""
-    source = "".join(line.lstrip() + "\n" for line in lines)
-    inside, opened = set(), []
-    for token in tokenize.generate_tokens(io.StringIO(source).readline):
-        if token.type == tokenize.FSTRING_START:
-            opened.append(token.start[0])
-        elif token.type == tokenize.FSTRING_END:
-            inside.update(range(opened.pop() + 1, token.end[0] + 1))
-        elif token.type == tokenize.STRING:
-            inside.update(range(token.start[0] + 1, token.end[0] + 1))
-    return inside
+def block_scan(lines, state, marks, pair):
+    """Whether each line starts outside a block comment, given the comment's closer if one is open."""
+    flags = []
+    for text in lines:
+        flags.append(state is None)
+        i = 0
+        while pair and i < len(text):
+            if state:
+                end = text.find(pair[1], i)
+                if end < 0:
+                    break
+                i, state = end + len(pair[1]), None
+                continue
+            line_comment = min((at for at in (text.find(mark, i) for mark in marks) if at >= 0), default=len(text))
+            start = text.find(pair[0], i)
+            if start < 0 or start > line_comment:
+                break
+            i, state = start + len(pair[0]), pair[1]
+    return flags
 
 
 def used(text):
