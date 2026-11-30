@@ -732,6 +732,32 @@ class RefusalTests(Harness):
         plan, evidence = self.record("github", NEWER, [], NEW_PATCH, seen=3.0)
         self.assertEqual(self.reconcile("github", plan, evidence)["threads_resolved"], 0)
 
+    def test_a_partial_re_review_does_not_reconcile(self):
+        forge = self.setup_forge("github")
+        forge.thread()
+        self.assertEqual(self.run_twice("github", report_state="partial"), {"thread_reconciliation": "skipped"})
+        self.assertEqual(forge.writes, [])
+
+    def test_a_forge_that_cannot_confirm_the_head_stops_the_run(self):
+        forge = self.setup_forge("github")
+        forge.thread(), forge.thread()
+        with patch.object(threads, "check_publication", side_effect=source.ReviewError("helper failed")), \
+             patch.object(threads, "run_forge", side_effect=source.ReviewError("helper failed")) as head, \
+             self.assertLogs("cursor_pr.threads", level="WARNING"):
+            report = self.run_twice("github")
+        self.assertEqual((report["thread_reconciliation"], head.call_count, forge.writes), ("failed", 1, []))
+
+    def test_a_follow_up_on_a_reopened_thread_says_it_is_left_open(self):
+        forge = self.setup_forge("github")
+        thread = forge.thread(resolved=True)
+        self.run_twice("github")
+        thread["resolved"] = False
+        forge.head = NEWER
+        plan, evidence = self.record("github", NEWER, [], NEW_PATCH, seen=3.0)
+        self.reconcile("github", plan, evidence)
+        [(kind, _, body)] = forge.writes
+        self.assertIn("left open for its participants", body)
+
     def test_the_shown_files_are_prepared_once_per_run(self):
         forge = self.setup_forge("github")
         for _ in range(3):

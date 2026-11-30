@@ -43,7 +43,8 @@ PAGES = 10
 # GitLab lists every discussion of a merge request, system notes included.
 GITLAB_PAGES = 50
 FILE_LIMIT = 1 << 20
-COMPLETE_STATES = ("reviewed", "partial")
+# A partial review left files out, and moved code could be in one of them.
+COMPLETE_STATES = ("reviewed",)
 KEPT = ("raised-again", "moved", "out-of-scope", "unchanged", "ambiguous")
 
 
@@ -172,7 +173,7 @@ def followup_body(head, path, state, replied):
         text = (f"The review of `{head}` did not raise this finding again, and the quoted code is no longer in "
                 f"{fence(path)} at that head.")
         if replied:
-            text += " This thread has replies, so it is left open for its participants to resolve."
+            text += " This thread has replies or was reopened, so it is left open for its participants to resolve."
     return f"{text}\n\n<!-- assay:thread-followup head={head} state={state} -->"
 
 
@@ -528,8 +529,9 @@ def reconcile(address, report, project, plan, evidence_args, state, totals, *, b
                 except ReviewError:
                     try:
                         current = run_forge("change", project, numbers=[number]).get("headSha")
-                    except Exception:
-                        current = None
+                    except Exception as error:
+                        # The forge cannot even be read: every later write would fail the same way.
+                        raise ReviewError("the forge could not confirm the head") from error
                     if valid_sha(current) and current != head:
                         raise Stale("the change moved on since the review") from None
                     raise Refused("the publication policy refused it") from None
@@ -576,7 +578,8 @@ def reconcile(address, report, project, plan, evidence_args, state, totals, *, b
                 if resolve and name in resolved:
                     resolve = False  # Someone reopened a thread seen resolved: theirs to close.
                 if followup and receipt not in held:
-                    body = followup_body(head, thread["path"], followup, thread["replied"])
+                    # A reopened thread is left to its participants, and the follow-up says so.
+                    body = followup_body(head, thread["path"], followup, thread["replied"] or name in resolved)
 
                     def reply():
                         guard(body)
