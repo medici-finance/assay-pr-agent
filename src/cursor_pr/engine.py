@@ -1621,36 +1621,47 @@ def review(prompt, model, anchors, cache, source, *, limit=MAX_FINDINGS, timeout
         if reserve_input is not None:
             reserve_input()
         result = invoke(prompt, model, anchors, **extra)
-        if parse is not None:
-            pass  # Not a list of findings: its own parser has checked all there is to check.
-        elif originals is None:
-            for finding in result["findings"]:
-                if finding.get("verification_status") == "confirmed":
-                    finding.pop("verification_status")
-        else:
-            try:
-                result["findings"] = kept(originals, result)
-            except ReviewError as err:
-                raise ModelFailure(str(err), result.get("model_usage", result.get("cursor_usage")),
-                                   models=result.get("models") or (), answered=True) from err
-        if parse is None and result.get("dropped") and not result["findings"]:
-            return result, False  # A later request can retry a reply that yielded no usable findings.
-        file = None
         try:
-            with tempfile.NamedTemporaryFile(dir=cache, mode="w", delete=False) as file:
-                json.dump(result, file)
-            os.replace(file.name, path)
-        except Exception as err:
-            # The model answered; only saving it failed. The failure still carries who answered, and a cleanup
-            # that fails too (a read-only cache directory) never replaces it.
-            if file is not None:
-                try:
-                    Path(file.name).unlink(missing_ok=True)
-                except Exception:
-                    pass
-            try:
-                err.answered, err.models = True, list(result.get("models") or ())
-            except Exception:
-                pass  # An exception that takes no attributes is raised as it is.
+            return kept_answer(result, path, cache, parse=parse, originals=originals)
+        except ModelFailure:
             raise
-        return result, False
+        except Exception as err:
+            # The model answered; only checking or saving its answer failed. The failure still carries who
+            # answered, unless it takes no attributes, and is raised as it is.
+            try:
+                err.answered, err.models = True, list(result.get("models") or ()) if isinstance(result, dict) else []
+            except Exception:
+                pass
+            raise
+
+
+def kept_answer(result, path, cache, *, parse, originals):
+    """Check a fresh answer and save it to the cache: (answer, False)."""
+    if parse is not None:
+        pass  # Not a list of findings: its own parser has checked all there is to check.
+    elif originals is None:
+        for finding in result["findings"]:
+            if finding.get("verification_status") == "confirmed":
+                finding.pop("verification_status")
+    else:
+        try:
+            result["findings"] = kept(originals, result)
+        except ReviewError as err:
+            raise ModelFailure(str(err), result.get("model_usage", result.get("cursor_usage")),
+                               models=result.get("models") or (), answered=True) from err
+    if parse is None and result.get("dropped") and not result["findings"]:
+        return result, False  # A later request can retry a reply that yielded no usable findings.
+    file = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=cache, mode="w", delete=False) as file:
+            json.dump(result, file)
+        os.replace(file.name, path)
+    except Exception:
+        # A cleanup that fails too (a read-only cache directory) never replaces the original error.
+        if file is not None:
+            try:
+                Path(file.name).unlink(missing_ok=True)
+            except Exception:
+                pass
+        raise
+    return result, False

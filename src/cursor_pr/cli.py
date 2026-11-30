@@ -346,7 +346,8 @@ def note_models(args, row, answer, failure=None):
     if not (row.get("model_invocations") or row.get("state") in ("called", "cached")):
         return
     try:
-        reported = [*((answer or {}).get("models") or ()), *(getattr(failure, "models", None) or ())]
+        reported = [name for source in ((answer or {}).get("models"), getattr(failure, "models", None))
+                    for name in (source if isinstance(source, (list, tuple)) else [source])]
         # Vetted again: an answer cached by an earlier build carries names its rules allowed.
         names = []
         for name in map(providers.public_model, reported):

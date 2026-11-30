@@ -40,7 +40,10 @@ PUBLIC = re.compile(rf"(?:{NAMESPACE}/)?{BASE}(?::{TAG}|@[0-9]{{3,8}})?(?:\[[0-9
 ADDRESS = re.compile(r"(?:^|[^0-9])[0-9]{1,3}(?:\.[0-9]{1,3}){3}(?:[^0-9]|$)|\.[A-Za-z]{2,}(?::[0-9]+)?(?:/|$)"
                      r"|(?:^|/)ft:|:ft-"
                      # A credential put in the model setting by mistake, by its well-known prefixes.
-                     r"|(?:^|[/:])(?:sk-|sk_|AKIA|ASIA|ghp_|gho_|ghs_|github_pat_|glpat-|xox[abpr]-|AIza)", re.IGNORECASE)
+                     r"|(?:^|[/:])(?:sk-|sk_|AKIA|ASIA|ghp_|gho_|ghs_|github_pat_|glpat-|xox[abpr]-|AIza)"
+                     # A key of no known prefix: twenty or more letters and digits without a separator, which
+                     # model IDs, made of short words, versions and dates, do not have.
+                     r"|[A-Za-z0-9]{20,}", re.IGNORECASE)
 # Public vendor and router namespaces (the OpenRouter and Hugging Face style) kept before a model ID. Any other
 # namespace cannot be told from a single-label private host (`ollama-gateway/llama3`), so only the model
 # segment is published: two custom routes to one model ID then show as one name, which is the accepted

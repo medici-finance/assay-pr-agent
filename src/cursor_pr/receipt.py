@@ -108,7 +108,8 @@ def attribution_line(value, lead):
     # A record written before names were reduced to their public part is reduced here as well. A withheld
     # name shows as plain `custom model`, once however many there were.
     names = []
-    for name in map(public_model, value.get("models") or ()):
+    models = value.get("models")
+    for name in map(public_model, models if isinstance(models, (list, tuple)) else [models]):
         if name and name not in names:
             names.append(name)
     shown = [name if name == CUSTOM else fence(name, MODEL_CHARS) for name in names[:FOOTER_MODELS]]

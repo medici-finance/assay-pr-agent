@@ -82,9 +82,10 @@ class LineTests(unittest.TestCase):
         hostile = "x`` @all [click](javascript:evil.example) <b> **bold** <!--" + "y" * 200
         line = self.line(models=[hostile])
         self.assertEqual(line, f"{LINK} ` v0.11.0 ` · Claude Code custom model.")
-        # A name of the allowed shape is still quoted as code and clipped.
-        line = self.line(models=["a" * 64])
-        self.assertTrue(line.endswith(f"Claude Code ` {'a' * 64} `."), line)
+        # A name of the allowed shape is still quoted as code.
+        name = "-".join(["model"] * 10) + "-x"
+        line = self.line(models=[name])
+        self.assertTrue(line.endswith(f"Claude Code ` {name} `."), line)
 
     def test_an_unexpected_version_is_not_posted(self):
         self.assertEqual(self.line(agent_version="v1 [x](https://evil.example)"),
@@ -196,6 +197,8 @@ class ReportedModelTests(unittest.TestCase):
             "ft:gpt-4o-mini-2024-07-18:acme-corp::9AbCdEf1", "curie:ft-acme-corp-2023-01-01-00-00-00", "ft:gpt-4o",
             "user:token@gateway/claude", "alice:s3cret@gateway", "localhost:11434/llama3", "ollama:11434",
             "gateway:4000/claude", "a:b:c", "x@y@z",
+            # Keys of no known prefix: a long unbroken run of letters and digits.
+            "a" * 64, "0f" * 32, "pplx-" + "Ab1" * 16, "Zx9Qw8Er7Ty6Ui5Op4As3Df2", "ollama/" + "K" * 24,
             "sk-abc123@gateway/claude", "alice@gateway/claude", "alice@gateway", "claude@latest",
             "ollama.k8s/llama3", "gw.corp1/claude", "llm.prod-cluster/claude", "team:x/claude",
             "sk-abc123def456ghi789jkl012mno345pqr678stu901vwx", "AKIAIOSFODNN7EXAMPLE", "ghp_abcdefghijklmnop",
@@ -370,6 +373,20 @@ class InvokeTests(unittest.TestCase):
             with self.assertRaises(Slotted):
                 engine.review("prompt", None, {}, Path(tmp), "org/repo#1")
             self.assertEqual([p.suffix for p in Path(tmp).iterdir()], [".lock"])
+
+    def test_any_failure_after_the_answer_keeps_who_answered(self):
+        answer = {"dropped": [], "models": ["claude-sonnet-5-5"]}  # No `findings`: checking it raises KeyError.
+        with tempfile.TemporaryDirectory() as tmp, patch.object(engine, "invoke", return_value=answer):
+            with self.assertRaises(KeyError) as caught:
+                engine.review("prompt", None, {}, Path(tmp), "org/repo#1")
+        self.assertEqual((caught.exception.answered, caught.exception.models), (True, ["claude-sonnet-5-5"]))
+
+    def test_a_single_string_of_models_is_one_name_never_its_characters(self):
+        line = receipt.attribution({"agent_version": "v0.11.0", "provider": "claude", "models": "user:token@gw.internal"})
+        self.assertEqual(line, f"{LINK} ` v0.11.0 ` · Claude Code custom model.")
+        args, row = SimpleNamespace(model=None, models_used=[]), {"model_invocations": 0, "state": "cached"}
+        cli.note_models(args, row, {"models": "user:token@gw.internal"})
+        self.assertEqual(row["models"], [providers.CUSTOM])
 
     def test_recording_never_fails_a_review(self):
         args, row = SimpleNamespace(model=None, models_used=[]), {"model_invocations": 1, "state": "called"}
