@@ -347,6 +347,17 @@ class LogLineTests(unittest.TestCase):
                                        detail="x"), "review failed: forge-unreachable (gitlab) project=g/r change=#7: x")
         self.assertEqual(failures.line(failures.INTERNAL, detail=""), "review failed: internal project=local: no detail")
 
+    def test_the_first_named_failure_stands(self):
+        timeout = (failures.PROVIDER_TIMEOUT, "x")
+        allowance = (failures.MONTHLY_ALLOWANCE, "y")
+        self.assertEqual(failures.first(failures.first(None, timeout), allowance), timeout)
+        self.assertEqual(failures.first((failures.INTERNAL, "z"), allowance), allowance)
+
+    def test_a_log_line_that_cannot_be_written_changes_nothing(self):
+        with patch("sys.stderr", new=io.StringIO()) as stderr:
+            stderr.close()
+            failures.report(failures.INTERNAL, change="a/b#1", detail="d")  # Does not raise.
+
     def test_throttle(self):
         now = [0.0]
         said = failures.Throttle(seconds=900, clock=lambda: now[0])

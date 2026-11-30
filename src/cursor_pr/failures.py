@@ -92,7 +92,7 @@ def any_of(text, markers):
 QUOTA = ("credit balance", "out of credits", "insufficient credits", "insufficient_quota", "exceeded your current quota",
          "quota exceeded", "usage limit", "spending limit", "spend limit", "billing", "payment required",
          "purchase more credits", "plan limit")
-RATE = ("rate limit", "rate_limit", "ratelimit", "too many requests")
+RATE = ("rate limit", "rate_limit", "rate limited", "too many requests")
 AUTH = ("not logged in", "unauthenticated", "authentication_error", "authentication required", "authentication failed",
         "invalid api key", "invalid x-api-key", "invalid_api_key", "incorrect api key", "api key is invalid",
         "unauthorized", "please log in", "please login", "log in again", "login again", "/login", "sign in again",
@@ -216,6 +216,12 @@ def classify(err):
     return INTERNAL, redact(f"{type(err).__name__}: {text}" if text else type(err).__name__)
 
 
+def first(current, new):
+    """The failure that stands for a review whose passes failed one after another: the first named one.
+    A later pass, refused for another reason once the review had already failed, does not replace it."""
+    return new if current is None or current[0] == INTERNAL else current
+
+
 def record(category, detail):
     """The JSON report's `failure` field."""
     return {"category": category if category in PLAIN else INTERNAL, "detail": redact(detail)}
@@ -245,11 +251,18 @@ def line(category, *, provider=None, forge=None, change=None, detail=""):
 
 
 def report(category, logger=None, **options):
-    """Say the line: on a logger's warning level, or on stderr, which a review child shares with its poller."""
-    if logger is not None:
-        logger.warning("%s", line(category, **options))
-    else:
-        print("cursor-review: " + line(category, **options), file=sys.stderr, flush=True)
+    """Say the line: on a logger's warning level, or on stderr, which a review child shares with its poller.
+
+    Best effort: a stderr nobody reads any more, or a value it cannot format, never changes what the
+    review does next."""
+    try:
+        text = line(category, **options)
+        if logger is not None:
+            logger.warning("%s", text)
+        else:
+            print("cursor-review: " + text, file=sys.stderr, flush=True)
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
 
 
 class Throttle:

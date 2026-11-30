@@ -309,20 +309,20 @@ def run_attempt(row, prompt, anchors, args, source, *, cap, timeout, originals=N
                                 limit=cap, timeout=timeout, originals=originals, **options)
     except monthly_budget.Denied as err:
         row.update(state="monthly-budget-skipped", model_invocations=0, budget_reason=str(err))
-        args.failure = failures.classify(err)
+        args.failure = failures.first(args.failure, failures.classify(err))
         return None, str(err), False
     except ModelFailure as err:
         row.update(state="failed", model_invocations=engine.started - before)
         if row["model_invocations"] and err.usage is not None:
             row["model_usage"] = err.usage
         note_models(args, row, {"models": getattr(err, "models", ())})
-        args.failure = failures.classify(err)
+        args.failure = failures.first(args.failure, failures.classify(err))
         return None, str(err), err.interrupted
     except (ReviewError, OSError, ValueError, KeyError, TypeError, AttributeError,
             subprocess.TimeoutExpired, yaml.YAMLError) as err:
         row.update(state="failed", model_invocations=engine.started - before)
         note_models(args, row, None)
-        args.failure = failures.classify(err)
+        args.failure = failures.first(args.failure, failures.classify(err))
         return None, str(err) if isinstance(err, ReviewError) else type(err).__name__, False
     row.update(state="cached" if cached else "called", model_invocations=engine.started - before)
     note_models(args, row, answer)
@@ -2564,17 +2564,18 @@ def say_failure(args, failure, provider=None):
         provider = provider or providers.provider()
     except ValueError:
         provider = None
-    failures.report(failure["category"], provider=provider, forge=project.provider if project else None,
-                    change=getattr(args, "change", None), detail=failure["detail"])
+    change = getattr(args, "change", None)
+    failures.report(failure["category"], provider=provider, forge=getattr(project, "provider", None),
+                    change=change if isinstance(change, str) else None, detail=failure["detail"])
 
 
 def review_and_publish(args, *, replacement=False, keep_original=False):
     args.outcome_evidence = args.outcome_seen = None
     args.models_used, args.prepared_replay = [], False
-    args.failure = None  # The last provider or budget failure of this review's passes.
+    args.failure = None  # The first named provider or budget failure of this review's passes.
     report, code = execute(args)
     if report.get("state") == "model-unavailable" and "failure" not in report:
-        # The category of the pass that failed last, which is the one that left the review without an answer.
+        # The first named failure of its passes: the one that left the review without an answer.
         report["failure"] = failures.record(*(args.failure or (failures.INTERNAL, report.get("error") or "")))
         say_failure(args, report["failure"], report.get("provider"))
     # Counts come only from this run's ledger commit after the post.
