@@ -2,7 +2,13 @@
 
 A category is chosen only on clear evidence: an exit, a status code or a provider message that says
 what happened. Anything else is `internal`. The category alone reaches a pull request, in the fixed
-words of `PLAIN`; the raw detail goes only to the operator's log and the JSON report, redacted.
+words of `PLAIN`.
+
+The detail that goes to the operator's log and the JSON report is built from an allowlist, never
+from the text a provider CLI, the forge helper or a library printed: the command or provider name,
+the exit code, the HTTP status, the error's class, a provider's machine error code when it is a short
+plain token, and a fixed phrase for what matched. Raw output can carry credentials of any shape (a
+proxy's Basic authorization, a URL with userinfo), so it is read to classify and then dropped.
 """
 import json
 import re
@@ -14,10 +20,11 @@ from pathlib import Path
 import httpx
 
 from . import monthly_budget
-from .source import OPAQUE, SECRET_SHAPES, ReviewError
+from .source import ReviewError
 
 FORGE_UNREACHABLE = "forge-unreachable"
 FORGE_AUTH = "forge-auth"
+FORGE_RATE_LIMITED = "forge-rate-limited"
 PROVIDER_UNREACHABLE = "provider-unreachable"
 PROVIDER_AUTH = "provider-auth"
 PROVIDER_QUOTA = "provider-quota"
@@ -32,6 +39,7 @@ PLAIN = {
     FORGE_UNREACHABLE: "Assay PR Agent could not contact the repository host.",
     FORGE_AUTH: "The repository host refused Assay PR Agent's credentials or permissions; "
                 "an operator needs to check its access.",
+    FORGE_RATE_LIMITED: "The repository host is rate limiting the reviewer; it will retry later.",
     PROVIDER_UNREACHABLE: "Assay PR Agent could not contact the model provider.",
     PROVIDER_AUTH: "The model provider sign-in or API key is missing, expired or invalid; "
                    "an operator needs to sign in again.",
@@ -52,27 +60,25 @@ PROVIDER = frozenset({PROVIDER_UNREACHABLE, PROVIDER_AUTH, PROVIDER_QUOTA, PROVI
 SCHEMA = ("CREATE TABLE IF NOT EXISTS request_failures (project TEXT NOT NULL, number INTEGER NOT NULL, "
           "comment INTEGER NOT NULL, category TEXT NOT NULL, PRIMARY KEY(project, number, comment))")
 
-DETAIL_CHARS = 800
-# Provider keys and generic secret assignments, beside the forge token shapes the forge helper's diagnostics are cleaned of.
-EXTRA_SHAPES = tuple(map(re.compile, (
-    r"\bsk-[A-Za-z0-9_-]{16,}", r"\bkey_[A-Za-z0-9]{16,}\b", r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}",
-    r"(?i)(?:api[_-]?key|token|password|secret|private-token)\b([\"']?\s*[:=]\s*[\"']?)[^\s\"',;]{6,}")))
+DETAIL_CHARS = 300
+# A provider's own machine error code, or a command's name, is kept only when it is a token like this.
+TOKEN = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 
 
-def redact(text, limit=DETAIL_CHARS):
-    """One bounded line of diagnostic text with credential shapes removed."""
-    kept = []
-    for line in str(text).splitlines():
-        line = line.strip()
-        if not line or OPAQUE.search(line):
-            continue
-        for shape in (*SECRET_SHAPES, *EXTRA_SHAPES):
-            line = shape.sub("<redacted>", line)
-        kept.append(line)
-    return " | ".join(kept)[:limit]
+def token(value):
+    return value if isinstance(value, str) and TOKEN.fullmatch(value) else None
+
+
+def joined(*parts):
+    """One detail from allowlisted parts."""
+    return "; ".join(part for part in parts if part)[:DETAIL_CHARS]
 
 
 def status(text, codes, *, after_colon=False):
+    return status_code(text, codes, after_colon=after_colon) is not None
+
+
+def status_code(text, codes, *, after_colon=False):
     """Whether `text` reports one of the HTTP status `codes` as a status, not as some other number.
 
     A number is a status when a word says so (`status 429`, `HTTP 503`, `Error: 401`) or a reason phrase
@@ -80,9 +86,10 @@ def status(text, codes, *, after_colon=False):
     (`GET <url>: 401 Bad credentials`); provider text is not read that way (`max_tokens: 500`)."""
     alternatives = "|".join(map(str, codes))
     colon = r"|:\s" if after_colon else ""
-    return re.search(rf"(?:\b(?:status|code|http|error)[\"'\s:=_-]{{0,12}}{colon})(?:{alternatives})\b"
-                     rf"|\b(?:{alternatives})\s+(?:unauthorized|forbidden|too many requests|internal server error"
-                     rf"|bad gateway|service unavailable|gateway timeout)", text) is not None
+    found = re.search(rf"(?:\b(?:status|code|http|error)[\"'\s:=_-]{{0,12}}{colon})({alternatives})\b"
+                      rf"|\b({alternatives})\s+(?:unauthorized|forbidden|too many requests|internal server error"
+                      rf"|bad gateway|service unavailable|gateway timeout)", text)
+    return (found.group(1) or found.group(2)) if found else None
 
 
 def any_of(text, markers):
@@ -134,22 +141,62 @@ def provider_evidence(backend, stdout, stderr):
             message = None
         if isinstance(message, str) and message:
             parts.append(message)
-    # Redacted before it is cut, so no cut leaves a credential too short to be recognised.
-    return "\n".join(redact(part, 4000) for part in parts if part.strip())
+    # Read to classify only: none of it is kept.
+    return "\n".join(part[:4000] for part in parts if part.strip())
+
+
+PROVIDER_GROUPS = (
+    (PROVIDER_QUOTA, QUOTA, (402,), "usage-limit message"),
+    (PROVIDER_RATE_LIMITED, RATE, (429,), "rate-limit message"),
+    (PROVIDER_AUTH, AUTH, (401, 403), "authentication message"),
+    (PROVIDER_UNREACHABLE, UNREACHABLE, (500, 502, 503, 504, 529), "network or service error message"),
+)
+
+
+def matched(text, groups, *, after_colon=False):
+    """(category, fixed phrase for what matched) for error text, or (INTERNAL, None)."""
+    text = (text.decode("utf-8", "replace") if isinstance(text, bytes) else str(text)).lower()
+    for category, markers, codes, phrase in groups:
+        if any_of(text, markers):
+            return category, phrase
+        if code := status_code(text, codes, after_colon=after_colon):
+            return category, f"HTTP {code}"
+    return INTERNAL, None
+
+
+def provider_match(output):
+    return matched(output, PROVIDER_GROUPS)
 
 
 def provider_category(output):
     """The category of a provider CLI that exited non-zero, from its error output (stderr and stdout)."""
-    text = (output.decode("utf-8", "replace") if isinstance(output, bytes) else str(output)).lower()
-    if any_of(text, QUOTA) or status(text, (402,)):
-        return PROVIDER_QUOTA
-    if any_of(text, RATE) or status(text, (429,)):
-        return PROVIDER_RATE_LIMITED
-    if any_of(text, AUTH) or status(text, (401, 403)):
-        return PROVIDER_AUTH
-    if any_of(text, UNREACHABLE) or status(text, (500, 502, 503, 504, 529)):
-        return PROVIDER_UNREACHABLE
-    return INTERNAL
+    return provider_match(output)[0]
+
+
+MACHINE = re.compile(r"[\"']type[\"']\s*:\s*[\"']([a-z_]{3,64}_error)[\"']|\b(insufficient_quota|rate_limit_exceeded"
+                     r"|invalid_api_key|usage_limit_reached)\b")
+
+
+def provider_code(backend, stdout, stderr=b""):
+    """The provider's own machine error code, when its output names one as a short plain token."""
+    text = "\n".join(part.decode("utf-8", "replace") if isinstance(part, bytes) else str(part or "")
+                     for part in (stderr, stdout))
+    for raw in text.splitlines():
+        try:
+            event = json.loads(raw)
+        except (ValueError, RecursionError):
+            event = None
+        if isinstance(event, dict):
+            error = event.get("error")
+            for value in ((error.get("code"), error.get("type")) if isinstance(error, dict) else ()):
+                if (code := token(value)) and code != "error":
+                    return code
+            if backend == "claude" and event.get("is_error") is True and (code := token(event.get("subtype"))) \
+                    and code != "success":
+                return code
+    # Then a code named inside the error text, such as Claude's `{"type":"authentication_error"}`.
+    found = MACHINE.search(provider_evidence(backend, stdout, stderr))
+    return token(found.group(1) or found.group(2)) if found else None
 
 
 FORGE_AUTH_MARKERS = ("bad credentials", "unauthorized", "forbidden", "resource not accessible",
@@ -158,16 +205,31 @@ FORGE_AUTH_MARKERS = ("bad credentials", "unauthorized", "forbidden", "resource 
 GIT_FETCH = re.compile(r"^git(?:-sync)?\s+(?:fetch|clone|ls-remote|pull|remote)\b|^git-sync\b")
 
 
+FORGE_GROUPS = (
+    # A rate limit first: GitHub's secondary limit answers 403, which would otherwise read as a refusal.
+    (FORGE_RATE_LIMITED, RATE + ("secondary rate limit", "abuse detection"), (429,), "rate-limit message"),
+    (FORGE_UNREACHABLE, UNREACHABLE, (500, 502, 503, 504), "network or service error message"),
+    (FORGE_AUTH, FORGE_AUTH_MARKERS, (401, 403), "authentication message"),
+)
+
+
+def forge_match(text):
+    return matched(text, FORGE_GROUPS, after_colon=True)
+
+
 def forge_category(text):
     """The category of a failed forge read or write, from the helper's or the API's error text."""
-    text = text.lower()
-    if any_of(text, RATE):
-        return INTERNAL  # A forge rate limit is neither unreachable nor a refusal of the credential.
-    if any_of(text, UNREACHABLE) or status(text, (500, 502, 503, 504), after_colon=True):
-        return FORGE_UNREACHABLE
-    if any_of(text, FORGE_AUTH_MARKERS) or status(text, (401, 403), after_colon=True):
-        return FORGE_AUTH
-    return INTERNAL
+    return forge_match(text)[0]
+
+
+HELPER = re.compile(r"(pr-agent-forge|git|git-sync) ([a-z][a-z-]{0,31}) exited (-?\d{1,4})\b")
+
+
+def response_text(response):
+    try:
+        return response.text[:4000]
+    except (httpx.HTTPError, RuntimeError, UnicodeError):
+        return ""  # A streamed body that was not read: no evidence.
 
 
 def command_name(cmd):
@@ -176,45 +238,58 @@ def command_name(cmd):
 
 
 def classify(err):
-    """(category, detail) for an exception that ended a review, a forge read or a repository sync."""
+    """(category, detail) for an exception that ended a review, a forge read or a repository sync.
+
+    The detail is built from allowlisted parts only: see the module's docstring."""
     category = getattr(err, "category", None)
-    if category in PLAIN:
-        return category, redact(getattr(err, "detail", None) or err)
+    if category in PLAIN and isinstance(getattr(err, "detail", None), str):
+        return category, err.detail[:DETAIL_CHARS]  # Built by the engine from the same allowlist.
+    kind = type(err).__name__
     if isinstance(err, monthly_budget.Denied):
-        return MONTHLY_ALLOWANCE, redact(err)
+        return MONTHLY_ALLOWANCE, "the monthly allowance refused the call"
     if isinstance(err, httpx.HTTPStatusError):
-        code = err.response.status_code
-        detail = f"HTTP {code}"  # httpx's text quotes the request URL.
-        headers = err.response.headers
-        # GitHub's secondary rate limit is a 403 with a retry-after and quota left: a limit, not a refusal.
-        limited = "retry-after" in headers or headers.get("x-ratelimit-remaining") == "0"
-        if code in (401, 403) and not limited:
+        response = err.response
+        code = response.status_code
+        headers = response.headers
+        detail = f"HTTP {code}"  # httpx's text quotes the request URL; none of it is kept.
+        if code == 429 or headers.get("x-ratelimit-remaining") == "0" or (
+                code == 403 and ("retry-after" in headers or any_of(response_text(response).lower(),
+                                                                    ("secondary rate limit", "rate limit")))):
+            return FORGE_RATE_LIMITED, joined(detail, "rate-limit answer")
+        if code in (401, 403):
             return FORGE_AUTH, detail
         return (FORGE_UNREACHABLE if code >= 500 else INTERNAL), detail
     if isinstance(err, httpx.TransportError):
-        return FORGE_UNREACHABLE, redact(f"{type(err).__name__}: {err}")
+        cause = err.__cause__ or err.__context__
+        return FORGE_UNREACHABLE, kind + (f" ({type(cause).__name__})" if cause is not None else "")
     if isinstance(err, subprocess.TimeoutExpired):
-        name = command_name(err.cmd)
-        detail = f"{name} exceeded its {err.timeout}-second limit"
+        name = token(command_name(err.cmd)) or "a command"
+        detail = (f"{name} exceeded its {err.timeout:g}-second limit" if isinstance(err.timeout, (int, float))
+                  else f"{name} exceeded its time limit")
         if name == "pr-agent-forge":
             return FORGE_UNREACHABLE, detail
         if name == "git-sync":
             return REPOSITORY_UNAVAILABLE, detail
         return INTERNAL, detail
     if isinstance(err, subprocess.CalledProcessError):
-        name = command_name(err.cmd)
+        name = token(command_name(err.cmd)) or "a command"
         detail = f"{name} exited {err.returncode}"
         return (REPOSITORY_UNAVAILABLE if name == "git-sync" else INTERNAL), detail
     text = str(err)
     if isinstance(err, ReviewError):
-        if text.startswith("pr-agent-forge "):
-            return forge_category(text), redact(text)
-        if GIT_FETCH.match(text) or text == "Automatic review target could not be fetched":
-            return REPOSITORY_UNAVAILABLE, redact(text)
-        if text.startswith("git ") and any_of(text.lower(), ("could not resolve host", "unable to access",
-                                                              "could not read from remote")):
-            return REPOSITORY_UNAVAILABLE, redact(text)
-    return INTERNAL, redact(f"{type(err).__name__}: {text}" if text else type(err).__name__)
+        if text == "Automatic review target could not be fetched":
+            return REPOSITORY_UNAVAILABLE, text
+        helper = HELPER.match(text)
+        if helper:
+            name, verb, code = helper.groups()
+            command = f"{name} {verb} exited {code}"
+            if name == "pr-agent-forge":
+                category, phrase = forge_match(text)
+                return category, joined(command, phrase and "matched " + phrase)
+            fetched = GIT_FETCH.match(text) or any_of(text.lower(), ("could not resolve host", "unable to access",
+                                                                     "could not read from remote"))
+            return (REPOSITORY_UNAVAILABLE if fetched else INTERNAL), command
+    return INTERNAL, kind
 
 
 def first(current, new):
@@ -230,7 +305,7 @@ def first(current, new):
 
 def record(category, detail):
     """The JSON report's `failure` field."""
-    return {"category": category if category in PLAIN else INTERNAL, "detail": redact(detail)}
+    return {"category": category if category in PLAIN else INTERNAL, "detail": str(detail or "")[:DETAIL_CHARS]}
 
 
 def sentence(category):
@@ -253,7 +328,7 @@ def line(category, *, provider=None, forge=None, change=None, detail=""):
     project, _, number = (change or "").rpartition("#")
     where = f"project={project} change=#{number}" if project and number else f"project={change or 'local'}"
     return (f"review failed: {category}" + (f" ({who})" if who else "") + f" {where}: "
-            + (redact(detail) or "no detail"))
+            + (str(detail or "")[:DETAIL_CHARS] or "no detail"))
 
 
 def report(category, logger=None, **options):

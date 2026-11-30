@@ -2558,7 +2558,7 @@ def run_request(args):
 
 
 def say_failure(args, failure, provider=None):
-    """The console line for a review that failed, with the category and the redacted detail."""
+    """The console line for a review that failed, with the category and its allowlisted detail."""
     project = getattr(args, "forge_project", None)
     try:
         provider = provider or providers.provider()

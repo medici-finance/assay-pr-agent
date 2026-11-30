@@ -41,7 +41,7 @@ class Proposal:
     patch: bytes = b""
     # The model names the provider reported for the call, if it reported any.
     models: tuple = ()
-    # Why an unavailable provider gave no proposal: (category, redacted detail), as failures.classify says.
+    # Why an unavailable provider gave no proposal: (category, allowlisted detail), as failures.classify says.
     failure: tuple = (failures.INTERNAL, "")
 
 

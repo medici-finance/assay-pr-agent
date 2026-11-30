@@ -1288,9 +1288,11 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None, *, set
             LISTING.recovered(project.key)
         except Exception as err:
             category, detail = failures.classify(err)
+            # Noted first, also an internal one, so that the same named cause after another is said again.
+            fresh = LISTING(project.key, category)
             if category == failures.INTERNAL:
                 log.exception("Poll failed for %s; will retry next cycle", project.key)
-            elif LISTING(project.key, category):
+            elif fresh:
                 # An outage repeats every cycle: said once, and again when its cause changes or it lasts.
                 log.warning("forge listing failed: %s (%s) project=%s: %s; will retry next cycle",
                             category, project.provider, project.slug, detail)

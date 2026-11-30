@@ -94,15 +94,55 @@ class ProviderClassificationTests(unittest.TestCase):
                     self.assertEqual(err.category, category)
                     self.assertEqual(failures.classify(err)[0], category)
 
-    def test_the_raw_provider_text_is_kept_for_the_log_redacted(self):
-        err = provider_failure("claude", b"", f"401 invalid api key {KEY} for {TOKEN}\n".encode())
+    def test_the_detail_is_allowlisted(self):
+        err = provider_failure("claude", json.dumps({"type": "result", "is_error": True, "result": (
+            f'API Error: 401 {{"type":"error","error":{{"type":"authentication_error","message":"invalid x-api-key {KEY}"}}}}')
+        }).encode(), f"401 invalid api key {KEY} for {TOKEN}\n".encode())
         category, detail = failures.classify(err)
         self.assertEqual(category, failures.PROVIDER_AUTH)
-        self.assertIn("Provider said: 401 invalid api key", detail)
-        self.assertNotIn(KEY, detail)
-        self.assertNotIn(TOKEN, detail)
+        self.assertEqual(detail, "Claude exited 1: check the CLI credentials and account access. No retry was made.; "
+                                 "matched authentication message; provider code authentication_error")
         # The message the report has always carried is unchanged.
         self.assertEqual(str(err), "Claude exited 1: check the CLI credentials and account access. No retry was made.")
+
+    HOSTILE = ("Proxy-Authorization: Basic dXNlcjpodW50ZXIy", "Authorization: Bearer abc.def.ghi",
+               "https://alice:hunter2@proxy.example:8080/v1", "key=AKIAIOSFODNN7EXAMPLE", "token: s3cr3t-value",
+               "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJlc2ln", "aws_secret_access_key=wJalrXUtnFEMI/K7MDENG",
+               KEY, TOKEN)
+
+    def assertClean(self, *texts):
+        for text in texts:
+            for secret in ("dXNlcjpodW50ZXIy", "abc.def.ghi", "alice", "hunter2", "proxy.example", "AKIAIOSFODNN7EXAMPLE",
+                           "s3cr3t-value", "eyJhbGci", "wJalrXUtnFEMI", KEY, TOKEN, "http"):
+                self.assertNotIn(secret, text)
+
+    def test_hostile_provider_output_reaches_neither_the_report_nor_the_log(self):
+        noise = "\n".join(self.HOSTILE)
+        for backend, stdout, stderr in (
+                ("claude", json.dumps({"type": "result", "is_error": True,
+                                       "result": f"Credit balance is too low\n{noise}"}).encode(), noise.encode()),
+                ("codex", json.dumps({"type": "error", "message": f"You've hit your usage limit. {noise}"}).encode(),
+                 noise.encode()),
+                ("cursor", noise.encode(), f"Error: usage limit reached\n{noise}\n{'x' * 3990} sk-{'b' * 30}".encode())):
+            with self.subTest(backend=backend):
+                err = provider_failure(backend, stdout, stderr)
+                category, detail = failures.classify(err)
+                self.assertEqual(category, failures.PROVIDER_QUOTA)
+                stderr_text = io.StringIO()
+                with patch("sys.stderr", stderr_text):
+                    failures.report(category, provider=backend, change="acme/repo#3", detail=detail)
+                self.assertClean(detail, json.dumps(failures.record(category, detail)), stderr_text.getvalue())
+                self.assertIn("matched usage-limit message", detail)
+
+    def test_hostile_forge_and_library_errors_keep_no_text(self):
+        noise = " ".join(self.HOSTILE)
+        for err in (ReviewError(f"pr-agent-forge change exited 1: GET https://alice:hunter2@{HOST}/x: 401 Bad credentials {noise}"),
+                    ReviewError(f"git fetch exited 128: fatal: unable to access 'https://alice:hunter2@{HOST}/': {noise}"),
+                    httpx.ConnectError(f"could not connect to https://alice:hunter2@proxy.example {noise}"),
+                    ValueError(noise), ReviewError(noise), OSError(noise)):
+            with self.subTest(kind=type(err).__name__):
+                category, detail = failures.classify(err)
+                self.assertClean(detail)
 
     def test_timeout_and_missing_key(self):
         env = {"REVIEW_PROVIDER": "claude", "ANTHROPIC_API_KEY": "k", "PATH": os.environ.get("PATH", "")}
@@ -146,15 +186,21 @@ class ForgeAndRepositoryClassificationTests(unittest.TestCase):
             (ReviewError("pr-agent-forge mint exited 1: POST https://api.github.com/app/installations/1/access_tokens: "
                          "401 A JSON web token could not be decoded []"), failures.FORGE_AUTH),
             (ReviewError("pr-agent-forge change exited 1: GET https://gitlab.example/api/v4/projects/1: "
-                         "403 You have exceeded a secondary rate limit"), failures.INTERNAL),
+                         "403 You have exceeded a secondary rate limit"), failures.FORGE_RATE_LIMITED),
+            (ReviewError("pr-agent-forge open exited 1: GET https://api.github.com/repos/a/b/pulls: "
+                         "429 Too Many Requests"), failures.FORGE_RATE_LIMITED),
             (ReviewError("pr-agent-forge comment exited 1: change is no longer open"), failures.INTERNAL),
             (subprocess.TimeoutExpired(["pr-agent-forge", "change"], 45), failures.FORGE_UNREACHABLE),
             (httpx.HTTPStatusError("x", request=request, response=self.response(401)), failures.FORGE_AUTH),
             (httpx.HTTPStatusError("x", request=request, response=self.response(403, **{"x-ratelimit-remaining": "0"})),
-             failures.INTERNAL),
-            # GitHub's secondary rate limit: 403 with quota left and a retry-after.
+             failures.FORGE_RATE_LIMITED),
+            # GitHub's secondary rate limit: 403 with quota left and a retry-after, or only its documented body.
             (httpx.HTTPStatusError("x", request=request, response=self.response(
-                403, **{"x-ratelimit-remaining": "4800", "retry-after": "60"})), failures.INTERNAL),
+                403, **{"x-ratelimit-remaining": "4800", "retry-after": "60"})), failures.FORGE_RATE_LIMITED),
+            (httpx.HTTPStatusError("x", request=request, response=httpx.Response(
+                403, request=request, json={"message": "You have exceeded a secondary rate limit."})),
+             failures.FORGE_RATE_LIMITED),
+            (httpx.HTTPStatusError("x", request=request, response=self.response(429)), failures.FORGE_RATE_LIMITED),
             (httpx.HTTPStatusError("x", request=request, response=self.response(503)), failures.FORGE_UNREACHABLE),
             (httpx.HTTPStatusError("x", request=request, response=self.response(404)), failures.INTERNAL),
             (httpx.ConnectError("[Errno -2] Name or service not known"), failures.FORGE_UNREACHABLE),
@@ -185,22 +231,30 @@ class ForgeAndRepositoryClassificationTests(unittest.TestCase):
             with self.subTest(err=str(err)[:80]):
                 self.assertEqual(failures.classify(err)[0], category)
 
-    def test_snake_case_secrets_are_redacted(self):
-        text = failures.redact('refresh failed: access_token=abcdef123456 "client_secret": "s3cr3tvalue" max_tokens=500')
-        self.assertNotIn("abcdef123456", text)
-        self.assertNotIn("s3cr3tvalue", text)
-        self.assertIn("max_tokens=500", text)
-
     def test_a_rate_limit_that_mentions_billing_is_a_rate_limit(self):
         self.assertEqual(failures.provider_category(
             "Rate limit reached for requests. Add a payment method at https://platform.example/account/billing"),
             failures.PROVIDER_RATE_LIMITED)
 
-    def test_detail_is_redacted(self):
-        err = ReviewError(f"pr-agent-forge change exited 1: token={TOKEN} Authorization: Bearer abcdefghijklmnop")
-        _, detail = failures.classify(err)
-        self.assertNotIn(TOKEN, detail)
-        self.assertNotIn("abcdefghijklmnop", detail)
+    def test_details_are_built_from_allowed_parts(self):
+        cases = [
+            (ReviewError(f"pr-agent-forge change exited 1: token={TOKEN} GET https://{HOST}/x: 401 Bad credentials"),
+             "pr-agent-forge change exited 1; matched authentication message"),
+            (ReviewError("pr-agent-forge open exited 1: GET https://api.github.com/x: 502 Bad Gateway"),
+             "pr-agent-forge open exited 1; matched network or service error message"),
+            (ReviewError("git fetch exited 128: fatal: Could not resolve host: github.com"), "git fetch exited 128"),
+            (subprocess.CalledProcessError(1, ["/usr/bin/git-sync", "--password-file", "/x"]), "git-sync exited 1"),
+            (subprocess.TimeoutExpired(["pr-agent-forge", "change"], 45), "pr-agent-forge exceeded its 45-second limit"),
+            (monthly_budget.Exhausted("Monthly allowance exhausted for acme"), "the monthly allowance refused the call"),
+            (ValueError("anything at all"), "ValueError"),
+        ]
+        for err, detail in cases:
+            with self.subTest(detail=detail):
+                self.assertEqual(failures.classify(err)[1], detail)
+        cause = ConnectionRefusedError("refused")
+        err = httpx.ConnectError("x")
+        err.__cause__ = cause
+        self.assertEqual(failures.classify(err)[1], "ConnectError (ConnectionRefusedError)")
 
 
 class CommentTests(unittest.TestCase):
@@ -252,25 +306,29 @@ class CommentTests(unittest.TestCase):
             args = cli.parser().parse_args(["--change", "org/repo#1", "--repo", tmp, "--cache-dir", str(Path(tmp, "cache")),
                                             "--max-input-tokens", "6000"])
             posts = []
-            refusal = engine.ModelFailure("Claude exited 1: check the CLI credentials and account access. No retry was made.",
-                                          category=failures.PROVIDER_AUTH,
-                                          detail=f"Provider said: OAuth token has expired {TOKEN} at https://{HOST}")
+            # The provider CLI itself fails, with credentials of shapes no pattern knows in its output.
+            refusal = subprocess.CompletedProcess(["claude"], 1, stdout=b"", stderr=(
+                f"OAuth token has expired for {TOKEN} via https://alice:hunter2@{HOST}\n"
+                "Proxy-Authorization: Basic dXNlcjpodW50ZXIy\n").encode())
             stderr = io.StringIO()
+            env = {"REVIEW_PROVIDER": "claude", "ANTHROPIC_API_KEY": "k", "PATH": os.environ.get("PATH", "")}
             with patch.object(cli, "forge_change", return_value=source.Change("a" * 40, [added], "org/repo#1")), \
                  patch.object(cli.drift, "forge", return_value=no_drift), patch.object(cli, "scan_files", return_value=[]), \
-                 patch.object(engine, "invoke", side_effect=refusal), patch("sys.stderr", stderr), \
+                 patch.dict(os.environ, env, clear=True), patch.object(engine.shutil, "which", return_value="/bin/claude"), \
+                 patch.object(engine.subprocess, "run", return_value=refusal), patch("sys.stderr", stderr), \
                  patch.object(cli, "post_comment", side_effect=lambda *args, **kwargs: posts.append(args[3])):
                 report, code = cli.run_request(args)
                 cli.publish("org/repo#1", report["head"], report)
         self.assertEqual((code, report["state"], report["failure"]["category"]), (2, "model-unavailable", "provider-auth"))
-        self.assertNotIn(TOKEN, report["failure"]["detail"])
-        self.assertIn("OAuth token has expired", report["failure"]["detail"])
+        self.assertEqual(report["failure"]["detail"], "Claude exited 1: check the CLI credentials and account access. "
+                                                      "No retry was made.; matched authentication message")
         text, = posts
         self.assertIn("could not complete the review. " + failures.sentence(failures.PROVIDER_AUTH), text)
-        for leak in (TOKEN, HOST, "OAuth", "Provider said", "exited 1"):
-            self.assertNotIn(leak, text)
-        self.assertIn("review failed: provider-auth (", stderr.getvalue())
-        self.assertIn("project=org/repo change=#1: Provider said: OAuth token has expired <redacted>", stderr.getvalue())
+        for where in (text, json.dumps(report), stderr.getvalue()):
+            for leak in (TOKEN, HOST, "alice", "hunter2", "dXNlcjpodW50ZXIy", "OAuth"):
+                self.assertNotIn(leak, where)
+        self.assertNotIn("exited 1", text)
+        self.assertIn("review failed: provider-auth (claude) project=org/repo change=#1: Claude exited 1", stderr.getvalue())
 
 
 class NoticeTests(unittest.TestCase):
@@ -352,8 +410,9 @@ class NoticeTests(unittest.TestCase):
 class LogLineTests(unittest.TestCase):
     def test_the_line(self):
         line = failures.line(failures.PROVIDER_QUOTA, provider="codex", forge="github", change="org/repo#42",
-                             detail=f"usage limit {TOKEN}")
-        self.assertEqual(line, "review failed: provider-quota (codex) project=org/repo change=#42: usage limit <redacted>")
+                             detail="Codex exited 1; matched usage-limit message")
+        self.assertEqual(line, "review failed: provider-quota (codex) project=org/repo change=#42: "
+                               "Codex exited 1; matched usage-limit message")
         self.assertEqual(failures.line(failures.FORGE_UNREACHABLE, provider="codex", forge="gitlab", change="g/r#7",
                                        detail="x"), "review failed: forge-unreachable (gitlab) project=g/r change=#7: x")
         self.assertEqual(failures.line(failures.INTERNAL, detail=""), "review failed: internal project=local: no detail")
@@ -366,10 +425,6 @@ class LogLineTests(unittest.TestCase):
         auth = (failures.PROVIDER_AUTH, "a")
         self.assertEqual(failures.first(allowance, auth), auth)  # A skipped pass does not hide the provider's refusal.
         self.assertEqual(failures.first(allowance, (failures.INTERNAL, "z")), allowance)
-
-    def test_a_key_cut_by_the_bound_is_still_redacted(self):
-        stderr = ("x" * 3990 + " sk-" + "b" * 30).encode()
-        self.assertNotIn("bbbbbbbb", failures.provider_evidence("cursor", b"", stderr))
 
     def test_a_log_line_that_cannot_be_written_changes_nothing(self):
         with patch("sys.stderr", new=io.StringIO()) as stderr:
@@ -443,7 +498,7 @@ class ModelUnavailableReportTests(unittest.TestCase):
 
         def execute(args):
             args.failure = failures.classify(engine.ModelFailure(
-                "Codex exited 1", category=failures.PROVIDER_QUOTA, detail=f"usage limit {TOKEN}"))
+                "Codex exited 1", category=failures.PROVIDER_QUOTA, detail="Codex exited 1; matched usage-limit message"))
             return {"state": "model-unavailable", "error": "Codex exited 1", "provider": "codex"}, 2
 
         stderr = io.StringIO()
@@ -454,8 +509,9 @@ class ModelUnavailableReportTests(unittest.TestCase):
             args.explain_dropped = False
             args.post = False
             report, _ = cli.review_and_publish(args)
-        self.assertEqual(report["failure"], {"category": failures.PROVIDER_QUOTA, "detail": "usage limit <redacted>"})
-        self.assertIn("review failed: provider-quota (codex) project=acme/repo change=#3: usage limit <redacted>",
+        self.assertEqual(report["failure"], {"category": failures.PROVIDER_QUOTA,
+                                             "detail": "Codex exited 1; matched usage-limit message"})
+        self.assertIn("review failed: provider-quota (codex) project=acme/repo change=#3: Codex exited 1; matched usage-limit message",
                       stderr.getvalue())
 
 
@@ -474,6 +530,20 @@ class PollerLogTests(unittest.TestCase):
         lines = [row for row in said.output if "forge listing failed" in row]
         self.assertEqual(len(lines), 1)
         self.assertIn("forge listing failed: forge-unreachable (github) project=acme/repo: pr-agent-forge open", lines[0])
+
+    def test_a_cause_after_an_internal_failure_is_said_again(self):
+        project = Project("github", "https://github.com/acme/repo", "acme/repo", Path("/nonexistent"), frozenset({7}))
+        down = ReviewError("pr-agent-forge open exited 1: GET https://api.github.com/x: 503 Service Unavailable")
+        poll.LISTING.said.clear()
+        with tempfile.TemporaryDirectory() as tmp:
+            jobs = Jobs(Path(tmp))
+            since = {project.key: None}
+            with patch.object(poll, "poll_project", side_effect=[down, ValueError("odd"), down]), \
+                 self.assertLogs("cursor_pr.poll", "WARNING") as said:
+                for _ in range(3):
+                    poll.cycle({project.key: project}, Path(tmp), jobs, since)
+        self.assertEqual(len([row for row in said.output if "forge listing failed: forge-unreachable" in row]), 2)
+        self.assertEqual(len([row for row in said.output if "Poll failed for" in row]), 1)
 
     def test_sync_failure_line(self):
         project = Project("github", "https://github.com/acme/repo", "acme/repo", Path("/nonexistent/x/y"),
@@ -501,8 +571,7 @@ class PollerLogTests(unittest.TestCase):
              self.assertLogs("cursor_pr.sync", "WARNING") as said:
             sync.main()
         self.assertEqual(said.output, [f"WARNING:cursor_pr.sync:Repository sync failed for {project.key}: "
-                                       "repository-unavailable (CalledProcessError: Command '['git-sync']' returned non-zero "
-                                       "exit status 1.); retrying"])
+                                       "repository-unavailable (git-sync exited 1); retrying"])
 
 
 if __name__ == "__main__":

@@ -162,7 +162,8 @@ started = 0
 
 class ModelFailure(ReviewError):
     """A provider call that gave no usable answer. `category` is one of failures.CATEGORIES, and
-    `detail` the redacted provider diagnostic behind it, for the operator's log only."""
+    `detail` an allowlisted summary of it for the operator's log and the report: the message, which
+    is built from fixed text, what matched and the provider's machine error code. Never its raw output."""
 
     def __init__(self, message, usage=None, *, interrupted=False, models=(), category=failures.INTERNAL, detail=None):
         super().__init__(message)
@@ -1528,11 +1529,13 @@ def invoke(prompt, model, anchors, limit=MAX_FINDINGS, timeout=120, *, verificat
                 reason = explanation
                 break
         message = f"{label} exited {response.returncode}: {reason}. No retry was made."
-        evidence = failures.provider_evidence(backend, response.stdout, response.stderr)
+        # The output is read to classify the failure and then dropped: it can hold credentials of any shape.
+        category, phrase = failures.provider_match(failures.provider_evidence(backend, response.stdout, response.stderr))
+        code = failures.provider_code(backend, response.stdout, response.stderr)
         # A CLI that stops after the model ran (an error result, a turn or budget stop) can still report it.
-        raise ModelFailure(message, models=reported_models(response.stdout, backend),
-                           category=failures.provider_category(evidence),
-                           detail=message + (" Provider said: " + failures.redact(evidence) if evidence else ""))
+        raise ModelFailure(message, models=reported_models(response.stdout, backend), category=category,
+                           detail=failures.joined(message, phrase and "matched " + phrase,
+                                                  code and "provider code " + code))
     try:
         if parse is not None:
             result = parse(response.stdout, anchors)
