@@ -15,7 +15,15 @@ from cursor_pr.config import project_from
 
 def with_path(values):
     """A cleared environment still needs PATH: Git may live outside os.defpath, as in the image."""
-    return dict(values, PATH=os.environ["PATH"])
+    return {**values, **({"PATH": os.environ["PATH"]} if "PATH" in os.environ else {})}
+
+
+class WithPathTests(unittest.TestCase):
+    def test_path_is_kept_only_when_it_is_set(self):
+        with patch.dict(os.environ, {"PATH": "/opt/git/bin"}):
+            self.assertEqual(with_path({"A": "1"}), {"A": "1", "PATH": "/opt/git/bin"})
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(with_path({"A": "1"}), {"A": "1"})
 
 
 class GuidanceTargetTests(unittest.TestCase):
