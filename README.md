@@ -226,7 +226,8 @@ So does a policy-file finding, such as a change to review, CI, ownership or scan
 while one is open, the worker hands off and the handoff service refuses both readiness and a
 repair reservation. A review stored by an earlier version, which did not record policy
 findings, counts as having one. The first process of this version to open the ledger marks where
-those reviews end, so stop every earlier poller, worker and handoff service before upgrading any of them.
+those reviews end, so stop every earlier poller, worker and handoff service before upgrading any of them, and do not
+run an earlier version against the ledger afterwards.
 The current model finding format carries no machine-check identifier. A finding with similar text
 or a nearby location cannot dismiss an advisory as a duplicate of a parser diagnostic.
 An allowlisted human's verified `/shepherd` command starts the adoption and is recorded separately
