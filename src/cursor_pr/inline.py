@@ -220,16 +220,18 @@ def post(address, value, project, state, rows, progress, *, before_post=None):
                     answer = run_forge("review-comments", project, review=review, receipts=sorted(held),
                                        audit_file=audit, timeout=timeout)
                 except Exception:
-                    # The helper writes the audit record as it settles each comment, even if no
-                    # answer comes back. Record what landed and keep the original failure.
+                    # A helper stopped without an answer, by the timeout or otherwise, still appended a
+                    # record of each comment it settled. Those are counted and given receipts; the
+                    # helper's own failure stays the one reported.
                     try:
                         logged = appended(audit, offset, slug, number, head)
                         keep([row for row in logged if row["result"] in RESULTS], held, receipts, progress)
                     except OSError as error:
                         log.warning("Inline comment receipts for %s were not saved (%s)", address, type(error).__name__)
                     raise
-                # The library identifies a row it refused before any writes. Leave it out and
-                # retry the remaining rows because the summary may have shortened their text.
+                # The library refuses the whole call, before any write, for one comment it will not
+                # send, and names it. That finding is left out, so it costs only itself, and the rest
+                # are sent again. The summary may have carried less of its text than the comment does.
                 refused = REFUSED.match(str(answer.get("error") or "")) if isinstance(answer, dict) else None
                 if not (refused and answer.get("outcomes") == [] and 1 <= int(refused[1]) <= len(batch)):
                     break
