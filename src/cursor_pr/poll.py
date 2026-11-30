@@ -34,7 +34,7 @@ from .manager import ConfigurationWatch
 from .source import receipt_state, replacement_receipt, valid_sha
 from .login import auth_mode, ensure_session, login_directory
 from .source import open_change, post_comment
-from . import (acknowledge, auto_preferences, buildinfo, history, native_rerun, requester_access, setting_references,
+from . import (acknowledge, auto_preferences, buildinfo, failures, history, native_rerun, requester_access, setting_references,
                setup, providers)
 
 log = logging.getLogger(__name__)
@@ -54,6 +54,9 @@ DRAIN_SECONDS = 2
 # with its review's supervisor for the few seconds that takes to end the review.
 LOCK_WAIT_SECONDS = 15
 SUPERVISOR = Path(__file__).with_name("supervise.py")
+
+# Operational failures of the poller's own forge reads, logged at most once a period per project and cause.
+LISTING = failures.Throttle()
 
 # The instance lock's descriptor while this process holds it. A review's supervisor and the review
 # inherit it, so the lock is not free again until a review that outlived its poller has been ended.
@@ -125,6 +128,7 @@ class Jobs:
                 last_failed REAL NOT NULL DEFAULT 0, PRIMARY KEY(project, number, head))""")
             if "last_failed" not in {row[1] for row in db.execute("PRAGMA table_info(automatic_review_failures)")}:
                 db.execute("ALTER TABLE automatic_review_failures ADD COLUMN last_failed REAL NOT NULL DEFAULT 0")
+            db.execute(failures.SCHEMA)
             db.execute(auto_preferences.SCHEMA)
             db.execute(auto_preferences.CLOSURES)
             db.execute(auto_preferences.UNVERIFIED)
@@ -462,13 +466,30 @@ class Jobs:
     def next(self, job=None, *, automatic=None):
         with closing(sqlite3.connect(self.path)) as db, db:
             if job is not None:
-                return db.execute("""UPDATE requests SET status='started', attempts=attempts+1
+                started = db.execute("""UPDATE requests SET status='started', attempts=attempts+1
                     WHERE project=? AND number=? AND comment=? AND status='queued'
                     RETURNING project, number, comment""", job).fetchone()
-            return db.execute("""UPDATE requests SET status='started', attempts=attempts+1 WHERE rowid=(
-                SELECT rowid FROM requests WHERE status='queued' AND (?1 IS NULL OR (comment=0)=?1)
-                ORDER BY comment=0, rowid LIMIT 1)
-                RETURNING project, number, comment""", (automatic,)).fetchone()
+            else:
+                started = db.execute("""UPDATE requests SET status='started', attempts=attempts+1 WHERE rowid=(
+                    SELECT rowid FROM requests WHERE status='queued' AND (?1 IS NULL OR (comment=0)=?1)
+                    ORDER BY comment=0, rowid LIMIT 1)
+                    RETURNING project, number, comment""", (automatic,)).fetchone()
+            if started is not None:
+                # A start of its own: an earlier attempt's failure is not why this one ends.
+                db.execute("DELETE FROM request_failures WHERE project=? AND number=? AND comment=?", started)
+            return started
+
+    def failure(self, job):
+        """The category the request's review failed with, or None when none was recorded or it cannot be
+        read: a notice then has its generic text, and is never held back for it."""
+        try:
+            with closing(sqlite3.connect(self.path)) as db:
+                row = db.execute("SELECT category FROM request_failures WHERE project=? AND number=? AND comment=?",
+                                 job).fetchone()
+        except sqlite3.Error:
+            log.warning("Could not read why %s #%d comment %d failed; its notice has the generic text", *job)
+            return None
+        return row[0] if row and row[0] in failures.PLAIN else None
 
     def retry_native_validation(self, jobs):
         # Keep these rows outside the dispatch loop until the next cycle. A request gets one
@@ -1219,7 +1240,7 @@ def dispatch_review(project, state, jobs, job, runner, ack, *, allowed):
         # report (it may have posted its check, or reported its own failure), changes nothing here.
         # A timed-out or 5xx publication may have created the check: the notice then checks first.
         native_rerun.notify_failure(jobs.path, project, job, "check" if outcome.get("check_failed") else "review",
-                                    verify=outcome.get("check_uncertain", False))
+                                    verify=outcome.get("check_uncertain", False), category=jobs.failure(job))
     return status
 
 
@@ -1264,8 +1285,17 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None, *, set
                                   writer_intake=writer_intake, defer_closures=True, **options)
             if idle is not None:
                 polled = [total + count for total, count in zip(polled, counts)]
-        except Exception:
-            log.exception("Poll failed for %s; will retry next cycle", project.key)
+            LISTING.recovered(project.key)
+        except Exception as err:
+            category, detail = failures.classify(err)
+            # Noted first, also an internal one, so that the same named cause after another is said again.
+            fresh = LISTING(project.key, category)
+            if category == failures.INTERNAL:
+                log.exception("Poll failed for %s; will retry next cycle", project.key)
+            elif fresh:
+                # An outage repeats every cycle: said once, and again when its cause changes or it lasts.
+                log.warning("forge listing failed: %s (%s) project=%s: %s; will retry next cycle",
+                            category, project.provider, project.slug, detail)
             # A stop may have been observed but not committed: no private review of this project
             # runs this cycle. Other projects keep their command intake and their reviews.
             seen = {change for change in seen if change[0] != project.key}

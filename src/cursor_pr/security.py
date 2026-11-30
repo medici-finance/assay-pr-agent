@@ -13,7 +13,7 @@ import time
 
 from unidiff.errors import UnidiffParseError
 
-from . import engine, receipt, review_rules, severity
+from . import engine, failures, receipt, review_rules, severity
 from .engine import model_text, tokens
 from .providers import LABELS
 from .scanners import fence, tool_for, withheld
@@ -495,7 +495,7 @@ def comment(report, *, receipt_lines=(), attribution=True):
     elif report.get("monthly_budget"):
         body.append("Monthly input-token allowance skipped the provider call.")
     elif state == "model-unavailable":
-        body.append(f"{label} could not complete the security review.")
+        body.append(f"{label} could not complete the security review." + failures.cause(report))
     elif state == "estimate":
         body.append("Estimate only: no model call.")
     elif state == "empty":
