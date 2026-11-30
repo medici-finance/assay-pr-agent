@@ -1120,6 +1120,8 @@ def publish(address, head, report, *, project=None, state=None, recovery=None):
     if lane := report.get("pre_existing_model_advisories"):
         if lane["state"] == "omitted":
             pre_existing.append(f"Pre-existing model advisories omitted: {lane['reason']}.")
+        elif lane["state"] != "complete":
+            pre_existing.append("Pre-existing model advisories were not evaluated.")
         else:
             pre_existing.append(f"Pre-existing model advisories: {len(lane['items'])} (limit {lane['cap']}). "
                         "The model judged these to predate the change. Their cited lines are unchanged, "
@@ -1975,7 +1977,7 @@ def execute_review(args, verification_resources):
     lane_row = None
     if args.pre_existing_advisories:
         # Planned last, from what every other planned prompt leaves: it never displaces one of them.
-        proposed = report.get("proposed_guidance", {})
+        proposed = report.get("proposed_guidance") or {}
         spent = report["estimated_input_tokens"] + (proposed.get("estimated_input_tokens", 0)
                                                     if proposed.get("state") == "planned" else 0)
         report["pre_existing_model_advisories"], lane_row = plan_model_advisories(

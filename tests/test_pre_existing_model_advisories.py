@@ -229,6 +229,9 @@ class ModelAdvisoryLaneTest(unittest.TestCase):
         self.assertEqual(lane["state"], "omitted")
         self.assertTrue(lane["reason"].startswith("token budget: the first prompt would be "), lane["reason"])
         self.assertIn("Pre-existing model advisories omitted: token budget", self.body(report))
+        planned = dict(report["pre_existing_model_advisories"], state="planned")
+        self.assertIn("Pre-existing model advisories were not evaluated.",
+                      self.body(dict(report, pre_existing_model_advisories=planned)))
         self.assertEqual([(item["path"], item["line"]) for item in report["findings"]], [("stats.py", 8)])
 
     def test_a_finding_the_cap_left_out_still_blocks_an_advisory_on_its_lines(self):
