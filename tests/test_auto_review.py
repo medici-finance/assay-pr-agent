@@ -392,6 +392,15 @@ class AutomaticReviewTests(unittest.TestCase):
             discover_automatic(self.project, [1, 2], self.jobs)
             self.assertEqual([call.args[1] for call in eligible.call_args_list], [1, 2])
 
+    def test_a_new_head_keeps_its_change_place_in_the_automatic_queue(self):
+        # A change pushed again while it waits is reviewed at its new head in its old turn.
+        self.jobs.enqueue_automatic(self.project.key, 3, HEAD, once=False)
+        self.jobs.enqueue_automatic(self.project.key, 4, HEAD, once=False)
+        self.jobs.enqueue_automatic(self.project.key, 3, NEXT, once=False)
+        job = self.jobs.next(automatic=True)
+        self.assertEqual(job, (self.project.key, 3, 0))
+        self.assertEqual(self.jobs.automatic_pin(job), NEXT)
+
     def test_discovery_rotates_and_manual_jobs_have_priority(self):
         with patch("cursor_pr.discovery.automatic_head", return_value=HEAD) as eligible:
             discover_automatic(self.project, list(range(1, 21)), self.jobs)

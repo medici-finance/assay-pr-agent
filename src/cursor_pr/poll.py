@@ -187,8 +187,15 @@ class Jobs:
 
     def enqueue_automatic(self, project, number, head, *, once):
         # Zero identifies the automatic slot; comment requests are positive forge comment IDs.
-        # Preserve waiting rows, but give an eligible retry a new place at the tail.
+        # Preserve waiting rows, but give an eligible retry a new place at the tail. A waiting row
+        # takes a new head in place, so a change pushed again keeps its turn.
         with closing(sqlite3.connect(self.path)) as db, db:
+            moved = db.execute("""UPDATE requests SET head=?3, attempts=0, prepared=NULL, fallback_head=NULL,
+                fallback_status=NULL WHERE project=?1 AND number=?2 AND comment=0 AND status='queued' AND head!=?3
+                AND NOT EXISTS(SELECT 1 FROM automatic_review_attempts WHERE project=?1 AND number=?2
+                    AND (?4 OR head=?3))""", (project, number, head, once))
+            if moved.rowcount:
+                return
             db.execute("""INSERT OR REPLACE INTO requests(project, number, comment, status, head)
                 SELECT ?1, ?2, 0, 'queued', ?3 WHERE NOT EXISTS(
                     SELECT 1 FROM automatic_review_attempts WHERE project=?1 AND number=?2 AND (?4 OR head=?3))
