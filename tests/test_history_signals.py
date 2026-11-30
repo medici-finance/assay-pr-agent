@@ -110,6 +110,24 @@ class ScreenTests(unittest.TestCase):
         self.assertTrue(all(a["detail"].startswith("at least 3 ") for a in result["advisories"]))
         self.assertIn("The commit limit was reached", "\n".join(history_signals.summary(result)))
 
+    def test_a_window_that_holds_exactly_the_limit_is_not_cut_short(self):
+        for n in range(3):
+            self.repo.commit("hot.py", f"edit {n}", days_before=n + 1)
+        base = self.repo.commit("x.txt", "base", days_before=0)
+        with patch.object(history_signals, "MAX_COMMITS", 3), patch.object(history_signals, "CHURN_COMMITS", 3):
+            result = history_signals.screen(self.repo.root, base, {"hot.py"})
+        self.assertEqual((result["commits_read"], result["truncated"]), (3, False))
+        self.assertTrue(result["advisories"][0]["detail"].startswith("3 commit(s)"))
+
+    def test_paths_are_literal_and_never_pathspec_magic(self):
+        for n in range(3):
+            self.repo.commit("hot.py", f"edit {n}", days_before=n + 1)
+        base = self.repo.commit("x.txt", "base", days_before=0)
+        with patch.object(history_signals, "CHURN_COMMITS", 3):
+            result = history_signals.screen(self.repo.root, base, {":(glob)**", ":(nope)x", "hot.py"})
+        self.assertEqual((result["state"], result["commits_read"]), ("complete", 3))
+        self.assertEqual([a["path"] for a in result["advisories"]], ["hot.py"])
+
     def test_paths_over_the_limit_or_not_diff_paths_are_not_screened(self):
         base = self.repo.commit("x.txt", "base", days_before=0)
         with patch.object(history_signals, "MAX_PATHS", 2):

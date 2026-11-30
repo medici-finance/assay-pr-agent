@@ -89,12 +89,15 @@ def screen(repo, base, paths):
         if len(cutoff) != 2 or cutoff[0] != base or not cutoff[1].isdigit():
             raise ValueError("unreadable base commit")
         since = int(cutoff[1]) - WINDOW_DAYS * 86400
-        rows = commits(_git(repo, deadline, "log", f"--max-count={MAX_COMMITS}", f"--since=@{since}",
+        # One commit over the limit tells a window that was cut short from one that held exactly the limit.
+        rows = commits(_git(repo, deadline, "log", f"--max-count={MAX_COMMITS + 1}", f"--since=@{since}",
                             "--no-merges", "--no-renames", "--name-only", "-z",
                             "--format=%x00%H%x00%ct%x00%ae%x00%s", "--end-of-options", base, "--",
                             *screened).decode("utf-8", "replace") if screened else "")
     except (ReviewError, OSError, ValueError, TimeoutError, subprocess.SubprocessError):
         return dict(result, reason="history could not be read")
+    truncated = len(rows) > MAX_COMMITS
+    rows = rows[:MAX_COMMITS]
     churn = {path: [0, set()] for path in screened}
     reverts = {path: [] for path in screened}
     for sha, stamp, author, subject, touched in rows:
@@ -105,7 +108,6 @@ def screen(repo, base, paths):
             churn[path][1].add(author.lower())
             if REVERTED.match(subject):
                 reverts[path].append((sha, stamp))
-    truncated = len(rows) >= MAX_COMMITS
     least = "at least " if truncated else ""
     span = f"in the {WINDOW_DAYS} days up to base {base[:12]}"
     revert_rows, churn_rows = [], []
