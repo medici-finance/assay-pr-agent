@@ -1034,6 +1034,13 @@ class SupervisorTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.state = Path(tmp.name)
         self.open = set()
+        # The supervisor keeps ignoring a signal it was started to ignore, as a shell's background job
+        # (and nohup) start it. Tests that expect a signal to stop it start it with the signal taken.
+        for number in (signal.SIGINT, signal.SIGHUP, signal.SIGQUIT):
+            before = signal.getsignal(number)
+            if before == signal.SIG_IGN:
+                signal.signal(number, signal.default_int_handler if number == signal.SIGINT else signal.SIG_DFL)
+                self.addCleanup(signal.signal, number, before)
 
     def supervise(self, command, seconds=60, keep=(), grace=None, number=None):
         # Returns the supervisor and the end of the lifeline that the poller holds.

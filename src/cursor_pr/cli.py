@@ -1963,6 +1963,12 @@ def review_and_publish(args, *, replacement=False, keep_original=False):
     report.pop("outcomes", None)
     if not os.getenv("REVIEW_STATE_DIR"):
         report.pop("_outcome_plan", None)
+    elif not state_dir().is_dir():
+        # Findings are tracked only in an existing directory: say so once, rather than fail after the post.
+        report.pop("_outcome_plan", None)
+        if args.post:
+            print(f"cursor-review: findings are not tracked: REVIEW_STATE_DIR {str(state_dir())!r} is not an existing "
+                  "directory", file=sys.stderr)
     elif args.post and args.outcome_evidence:
         try:
             # The plan reads no ledger. The ledger is touched only after the post.

@@ -4,11 +4,13 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import ssl
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -894,6 +896,18 @@ class SettingsSessionTests(unittest.TestCase):
         self.assertEqual(code, 400)
         self.assertNotIn("internal detail", reply["error"])
 
+    def test_the_setup_port_is_8765_unless_set(self):
+        # 8765 is the published container port and the GitHub App's callback; tests take a free one.
+        for value, port in ((None, 8765), ("0", 0), ("9000", 9000)):
+            with self.subTest(value=value), patch.dict(os.environ, {} if value is None else {"REVIEW_SETUP_PORT": value}):
+                if value is None:
+                    os.environ.pop("REVIEW_SETUP_PORT", None)
+                self.assertEqual(web_setup.setup_port(), port)
+        for value in ("", "-1", "65536", "80a", " 80"):
+            with self.subTest(value=value), patch.dict(os.environ, {"REVIEW_SETUP_PORT": value}), \
+                 self.assertRaisesRegex(ValueError, "REVIEW_SETUP_PORT"):
+                web_setup.setup_port()
+
     def test_the_settings_route_reports_a_committed_save_whose_page_cannot_be_read(self):
         key, real, calls = "fixture-setup-key", settings.view, []
 
@@ -909,13 +923,23 @@ class SettingsSessionTests(unittest.TestCase):
             except dialog.QuitSetup:
                 pass
 
+        console = io.StringIO()
+        # A free port, never the fixed 8765 another server (or another run of this suite) may hold.
         with patch.object(web_setup.secrets, "token_urlsafe", return_value=key), patch.object(settings, "view", side_effect=view), \
-             patch("sys.stdin", io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+             patch.dict(os.environ, {"REVIEW_SETUP_PORT": "0"}), \
+             patch("sys.stdin", io.StringIO()), contextlib.redirect_stdout(console):
             server = threading.Thread(target=run, daemon=True)
             server.start()
+            # The server prints its address once it is listening.
+            deadline = time.monotonic() + 10
+            while not (printed := re.search(r"Open http://127\.0\.0\.1:(\d+)/", console.getvalue())):
+                self.assertTrue(server.is_alive(), "the settings server ended before it printed its address")
+                self.assertLess(time.monotonic(), deadline, "the settings server printed no address within 10s")
+                time.sleep(0.02)
+            port = int(printed[1])
 
             def request(method="GET", path="/step", headers=None, body=None):
-                conn = http.client.HTTPConnection("127.0.0.1", 8765, timeout=5)
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
                 try:
                     conn.request(method, path, headers=headers or {}, body=body)
                     res = conn.getresponse()
@@ -923,13 +947,8 @@ class SettingsSessionTests(unittest.TestCase):
                 finally:
                     conn.close()
 
-            origin = {"Origin": "http://127.0.0.1:8765", "Content-Type": "application/json"}
-            for _ in range(100):
-                try:
-                    status, _ = request("POST", "/login", origin, json.dumps({"key": key}))
-                    break
-                except ConnectionError:
-                    threading.Event().wait(0.02)
+            origin = {"Origin": f"http://127.0.0.1:{port}", "Content-Type": "application/json"}
+            status, _ = request("POST", "/login", origin, json.dumps({"key": key}))
             self.assertEqual(status, 200)
             headers = {**origin, "Cookie": f"pr_agent_setup={key}"}
             page = json.loads(request(headers=headers)[1])

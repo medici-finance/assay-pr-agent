@@ -215,13 +215,22 @@ def change_setting(session, state, data):
     return 200, view
 
 
+def setup_port():
+    raw = os.getenv("REVIEW_SETUP_PORT", "8765")
+    if not raw.isdigit() or int(raw) > 65535:
+        raise ValueError("REVIEW_SETUP_PORT must be a port number from 0 to 65535.")
+    return int(raw)
+
+
 def serve(state, *, force_login=False):
     session = Session()
     # Random per wizard session. The installer console is the only place it is
     # printed; the page asks for it and keeps it in a session cookie.
     key = secrets.token_urlsafe(32)
-    port = 8765
-    hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+    # The GitHub App callback (provision.CALLBACK) and the published container port are 8765.
+    # REVIEW_SETUP_PORT=0 takes a free port instead, so tests never collide with another server.
+    port = setup_port()
+    hosts = set()  # Filled in once the port is bound.
     cookie = "pr_agent_setup"
     last_reprint = [float("-inf")]
     reprint_interval = 5.0  # console spam guard only
@@ -353,6 +362,8 @@ def serve(state, *, force_login=False):
 
     bind = os.getenv("REVIEW_SETUP_BIND", "127.0.0.1")
     with Server((bind, port), Handler) as server:
+        port = server.server_address[1]
+        hosts.update({f"127.0.0.1:{port}", f"localhost:{port}"})
         try:
             # A saved setup opens on its settings; the wizard stays one click away.
             page = None if force_login or not (state / "setup").is_symlink() else settings.view(state)

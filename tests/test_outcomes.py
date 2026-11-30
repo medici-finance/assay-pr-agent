@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 from collections import defaultdict
 from contextlib import closing
@@ -838,6 +840,20 @@ class OutcomeTests(unittest.TestCase):
         report, _ = result[0]
         self.assertEqual(report["publication"], "posted-or-already-present")
         self.assertNotIn("outcomes", report)
+
+    def test_a_state_directory_that_does_not_exist_turns_tracking_off_and_says_so_once(self):
+        missing = self.tmp / "missing"
+        err = io.StringIO()
+        with patch.dict(os.environ, {"REVIEW_STATE_DIR": str(missing)}), contextlib.redirect_stderr(err):
+            report, body = self.review("a" * 40, ["x = 1"], [finding("app.py", 1)], "--post")
+        self.assertEqual(report["publication"], "posted-or-already-present")
+        self.assertIn("Possible Bug", body)
+        self.assertNotIn("outcomes", report)
+        self.assertFalse(missing.exists())  # The README: findings are tracked only in an existing directory.
+        said = err.getvalue()
+        self.assertEqual(said.count("findings are not tracked"), 1, said)
+        self.assertIn(repr(str(missing)), said)
+        self.assertNotIn("ledger update failed", said)
 
     def test_missing_or_unwritable_state_does_not_prevent_publication(self):
         with patch.dict(os.environ, {"REVIEW_STATE_DIR": str(self.tmp / "missing")}):

@@ -25,7 +25,6 @@ import selectors
 import signal
 import subprocess
 import sys
-import threading
 import time
 
 # How long a review asked to stop has to remove its temporary files before it is ended outright.
@@ -77,16 +76,25 @@ def supervise(lifeline, seconds, keep, command):
 
 
 def say(message):
-    # Said before the group is ended, because this process ends with it, but never waited on:
-    # with nobody reading the diagnostics, a write can block, and ending the review must not.
-    def write():
-        try:
-            print(message, file=sys.stderr, flush=True)
-        except OSError:
-            pass
-    writer = threading.Thread(target=write, daemon=True)
-    writer.start()
-    writer.join(SAY_SECONDS)
+    # Said before the group is ended, because this process ends with it, and written here rather than
+    # in a thread a busy machine might not run before the group is ended. It is never waited on for
+    # long: with nobody reading the diagnostics, a write can block, and ending the review must not. So
+    # the line is written only once stderr has room for it, which a pipe guarantees for a write of at
+    # most 512 bytes (PIPE_BUF) and keeps whole; a stderr with no room for SAY_SECONDS goes without.
+    data = message.encode("utf-8", "replace")[:511] + b"\n"
+    try:
+        sys.stderr.flush()
+        with selectors.DefaultSelector() as waiting:
+            try:
+                waiting.register(2, selectors.EVENT_WRITE)
+            except OSError:  # A regular file cannot be waited on, and never makes a write wait.
+                ready = True
+            else:
+                ready = bool(waiting.select(SAY_SECONDS))
+        if ready:
+            os.write(2, data)
+    except (OSError, ValueError):
+        pass
 
 
 def watch(lifeline, ended, woken, seconds):
