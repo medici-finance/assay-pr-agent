@@ -22,7 +22,7 @@ COMMIT = "0123456789abcdef0123456789abcdef01234567"
 REPO = "ghcr.io/o/r"
 
 
-def publish(kind, name):
+def publish(kind, name, calls_out=None):
     """Runs the script with a docker stub and returns the references it pushed."""
     with tempfile.TemporaryDirectory() as tmp:
         log = os.path.join(tmp, "docker-calls")
@@ -36,6 +36,8 @@ def publish(kind, name):
         run = subprocess.run(["sh", str(SCRIPT)], cwd=tmp, capture_output=True, text=True, env=env)
         calls = open(log).read().splitlines() if os.path.exists(log) else []
     assert run.returncode == 0, run.stderr
+    if calls_out is not None:
+        calls_out.extend(calls)
     return [c.split()[1] for c in calls if c.startswith("push ")]
 
 
@@ -46,6 +48,14 @@ class PublishedTagsTests(unittest.TestCase):
     def test_a_release_tag_publishes_only_its_own_name(self):
         self.assertEqual(publish("tag", "v1.2.3"), [REPO + ":v1.2.3"])
         self.assertEqual(publish("tag", "v1.2.3-rc.1"), [REPO + ":v1.2.3-rc.1"])
+
+    def test_a_tag_build_never_touches_the_sha_name(self):
+        # Not even as a local handle: on a shared Docker daemon a main build and a tag build of
+        # one commit run side by side, and a shared local name would let one push the other's
+        # image.
+        calls = []
+        publish("tag", "v1.2.3", calls)
+        self.assertEqual([c for c in calls if "sha-" + COMMIT in c], [])
 
     def test_a_tag_outside_the_registry_grammar_publishes_only_git_ref(self):
         alias = "git-ref-" + hashlib.sha256(b"release/2026").hexdigest()[:32]

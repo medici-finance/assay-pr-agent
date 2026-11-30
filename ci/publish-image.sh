@@ -22,7 +22,13 @@ esac
 
 # Baked into the image so the container can report its commit, tags and build time.
 built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+# The local name the build is made under. A tag build uses its own alias, never the sha- name:
+# on a shared Docker daemon a main build and a tag build of one commit can run side by side,
+# and a shared local name would let one push the other's image.
 image="$IMAGE_REPOSITORY:sha-$COMMIT_SHA"
+if [ "$REF_KIND" = tag ]; then
+    image="$IMAGE_REPOSITORY:$aliases"
+fi
 docker build --platform linux/amd64 \
     --label "org.opencontainers.image.source=$SOURCE_URL" \
     --label "org.opencontainers.image.revision=$COMMIT_SHA" \
@@ -54,7 +60,7 @@ for alias in $aliases; do
     docker tag "$image" "$IMAGE_REPOSITORY:$alias"
 done
 # Only main publishes sha-<commit>: a tag build pushes its own alias alone, so a release can
-# never replace the image main published for the commit. (The local sha- name is just a handle.)
+# never replace the image main published for the commit.
 if [ "$REF_KIND" = branch ]; then
     docker push "$image"
 fi
