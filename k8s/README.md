@@ -141,8 +141,10 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
   separate build of the tagged commit, so its digest differs from that
   commit's `sha-<commit>`. A Git tag that is reserved (`main`, `latest`,
   `sha-…`, `git-ref-…`) or not a valid registry tag is published as
-  `git-ref-<hash>` instead; use the name that line prints. Tags created before
-  the Laya workflow built tags have no Laya image under their name.
+  `git-ref-<hash>` instead; use the name that line prints. A tag on a commit
+  from before the Laya workflow built tags (whenever the tag is created) runs
+  that commit's own workflow, which does not build Laya, so it has no Laya
+  image under its name.
 
   ```sh
   kubectl apply -k k8s/laya
