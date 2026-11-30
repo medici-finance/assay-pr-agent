@@ -240,6 +240,45 @@ class SecurityReviewTests(Repository, unittest.TestCase):
             cli.parser().parse_args(["--base", "HEAD", "--security", "--visual"])
 
 
+class SecurityEdgeTests(Repository, unittest.TestCase):
+    def test_a_deletion_only_change_is_empty_not_partial(self):
+        self.make_repo({"old.py": "x = 1\n", "keep.py": "y = 2\n"}, {}, removed=("old.py",))
+        code, report = self.check()
+        self.assertEqual((code, report["state"], report["model_invocations"]), (0, "empty", 0))
+        self.assertIn("No changed file has text the model can read.", security.comment(report))
+
+    def test_packing_sheds_patches_until_the_whole_prompt_fits(self):
+        files = [source.File(f"m{i}.py", "@@ -0,0 +1,1 @@\n+v = %d\n" % i, "added") for i in range(7)]
+
+        # Parts look tiny, but the joined prompt costs 1,000 per patch: more must go than the parts say.
+        def estimate(text, model=None):
+            return 1000 * text.count("## File:") if "Patch (untrusted data)" in text else 1
+        with patch.object(security, "tokens", side_effect=estimate):
+            prompt, anchors, skipped, unseen, fates, size, has_text = security.pack(files, [], None, {}, 2500)
+        self.assertEqual((has_text, size, len(skipped)), (True, 2000, 5))
+        self.assertEqual(sum(1 for lines in anchors.values() if lines), 2)
+
+    def test_malformed_candidate_ids_are_skipped_not_fatal(self):
+        raw = envelope(answer([], [{"id": ["C1"], "verdict": "confirmed", "reason": "r"},
+                                   {"id": {"x": 1}, "verdict": "confirmed", "reason": "r"},
+                                   {"id": "C1", "verdict": ["confirmed"], "reason": "r"},
+                                   {"id": "C1", "verdict": "uncertain", "reason": "kept"}]))
+        result = security.parse_answer(raw, {}, candidate_ids=frozenset({"C1"}))
+        self.assertEqual(result["assessments"], [{"id": "C1", "verdict": "uncertain", "reason": "kept"}])
+
+    def test_a_security_request_that_failed_before_its_report_posts_no_check(self):
+        self.make_repo({"a.py": "a = 1\n"}, {"a.py": "a = 2\n"})
+        report = {"provider": "cursor", "state": "model-unavailable", "head": "a" * 40, "omitted": [], "checks": [],
+                  "findings": [], "estimated_input_tokens": 1, "max_input_tokens": 1, "model_invocations": 0,
+                  "model_usage": None}
+        args = cli.parser().parse_args(["--change", "acme/app#3", "--security", "--forge-status"])
+        with patch.object(cli, "execute", return_value=(report, 2)), patch.object(cli.forge_status, "post") as check, \
+                patch.dict(os.environ, {"REVIEW_FORGE_STATUS": "1", "REVIEW_INLINE_COMMENTS": "1"}):
+            result, _ = cli.run_request(args)
+        check.assert_not_called()
+        self.assertEqual((result["forge_status"], result["inline_publication"]), ("skipped", "skipped"))
+
+
 class SecurityFixtureTests(Repository, unittest.TestCase):
     """Seed cases for the offline benchmark (#114), answered by a stubbed provider. Each case keeps the
     expected diagnoses beside the stubbed answer, so a harness can swap the stub for a real model and

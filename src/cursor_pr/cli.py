@@ -1739,6 +1739,8 @@ def execute_review(args, verification_resources):
             # Unchanged guards and callers at the head, read while the checkout is still open.
             raw = {"surrounding code": context.surrounding(checkout, change.head, files),
                    "call sites": context.call_sites(checkout, change.head, files)}
+            # The trust boundary is read from the target commit only, also while the checkouts are open.
+            args.security_policy = security.read_policy(base_checkout, checkout, change.base)
         else:
             raw = context.gather(args.tier, base_checkout, checkout, change, files, drifted, notes,
                                  default_target=default_target)
@@ -1759,8 +1761,7 @@ def execute_review(args, verification_resources):
     if args.visual:
         return visual_review(args, change, files, all_files, checks, static, qualgen, drifted)
     if args.security:
-        return security_review(args, change, files, all_files, checks, static, qualgen, drifted, raw,
-                               root, base_checkout, checkout)
+        return security_review(args, change, files, all_files, checks, static, qualgen, drifted, raw, root)
 
     tier, base = args.tier, args.max_input_tokens
     budget = base * TIERS[tier]
@@ -2156,12 +2157,11 @@ def visual_review(args, change, files, all_files, checks, static, qualgen, drift
     return report, 2 if incomplete else 0
 
 
-def security_review(args, change, files, all_files, checks, static, qualgen, drifted, raw, root, base_checkout,
-                    checkout):
+def security_review(args, change, files, all_files, checks, static, qualgen, drifted, raw, root):
     """One advisory security prompt of its own: the patch, scanner candidates, code context and the
     trust boundary from the trusted target commit. Its findings never reach a check, an inline comment,
     SARIF or the outcome ledger."""
-    policy_text, policy_report = security.read_policy(base_checkout, checkout, change.base)
+    policy_text, policy_report = args.security_policy
     if policy_text is not None:
         # Only the default branch may supply it, as with review guidance: anyone who can push a branch
         # could write one there and target a change at it.
@@ -2177,7 +2177,9 @@ def security_review(args, change, files, all_files, checks, static, qualgen, dri
     prompt, anchors, skipped, unseen, fates, estimated, has_text = security.pack(
         files, candidate_rows, policy_text, raw, limit, args.model)
     selected = {f.path for f in files}
-    omitted = sorted(set(unseen) | {f.path for f in all_files if f.path not in selected})
+    omitted = sorted(f.path for f in all_files if f.path not in selected)
+    # A deletion or a binary has no text to review; only a patch the forge did not send is coverage lost.
+    lost = sorted(f.path for f in files if f.patch_unavailable)
     reviewable = {path for path, lines in anchors.items() if lines}
     counts = receipt.count_files(all_files, selected, reviewable, validated=rendered)
     backend = providers.provider()
@@ -2223,7 +2225,8 @@ def security_review(args, change, files, all_files, checks, static, qualgen, dri
         details.update(answered=True, assessments=answer["assessments"])
         report.update(findings=answer["findings"], dropped=answer["dropped"], cache_hit=row["state"] == "cached",
                       severity_counts=severity.counts(answer["findings"]))
-    incomplete = bool(omitted or skipped or any(c["state"] != "complete" for c in [*checks, *static.values()]))
+    incomplete = bool(omitted or skipped or lost
+                      or any(c["state"] != "complete" for c in [*checks, *static.values()]))
     report["state"] = "partial" if incomplete else ("reviewed" if has_text else "empty")
     return report, 2 if incomplete else 0
 
@@ -2422,7 +2425,8 @@ def finish_request(args, report, code, *, replacement=False, diagnostic_only=Fal
     # same name it would replace that review's findings, or pass for one that never ran.
     # The answer to /help is no review at all.
     # A security review is advisory and never a merge gate: it posts no check either.
-    publish_status = ("map" not in report and "help" not in report and "security" not in report
+    advisory = "security" in report or getattr(args, "security", False)
+    publish_status = ("map" not in report and "help" not in report and not advisory
                       and not getattr(args, "shepherd_evidence", False))
     # Only an automatic review rechecks its eligibility before each derived write.
     automatic_writes = {"before_post": before_post} if before_post is not None else {}
@@ -2430,7 +2434,7 @@ def finish_request(args, report, code, *, replacement=False, diagnostic_only=Fal
     args.check_posted = report["forge_status"] == "posted"
     if report["forge_status"] == "failed":
         report["forge_status_certain"] = bool(getattr(args, "forge_status_certain", False))
-    if "security" in report:
+    if advisory:
         report["inline_publication"] = "skipped"  # Its findings are advisory: no line comment carries one.
     else:
         report.update(inline.outcome(args, report, **automatic_writes))

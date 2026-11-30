@@ -179,7 +179,7 @@ def pack(files, candidate_rows, policy_text, raw_context, limit, model=None):
             skipped.append(path)
     dropped = [{"name": name, "state": "dropped"} for name in CONTEXT]
     with_context = True
-    for _ in range(4):
+    while True:  # Each pass that does not fit sheds the context once, then one patch, so this ends.
         sections = [rendered[path][0] for path in sorted(shown)]
         extra, fates = "", dropped
         if with_context and shown and limit > used:
@@ -258,7 +258,8 @@ def parse_answer(raw, anchors, *, candidate_ids=()):
         if not isinstance(row, dict):
             continue
         ident, verdict, reason = row.get("id"), row.get("verdict"), bounded(row.get("reason"), "reason")
-        if ident in candidate_ids and ident not in seen and verdict in VERDICTS and reason:
+        if (isinstance(ident, str) and ident in candidate_ids and ident not in seen
+                and isinstance(verdict, str) and verdict in VERDICTS and reason):
             seen.add(ident)
             assessments.append({"id": ident, "verdict": verdict, "reason": reason})
     return {"findings": findings, "dropped": dropped, "assessments": assessments, "model_usage": usage}
