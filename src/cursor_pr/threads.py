@@ -85,11 +85,11 @@ def contains(lines, wanted, *, prepared=None):
     re-indented, or had a blank line put inside it, still counts as the same code. `prepared` is
     `lines` already passed through words(), when the caller compares one text many times.
     """
-    quote = words(wanted)
-    text = prepared if prepared is not None else words(lines[n] for n in sorted(lines))
-    if not quote:
-        return False
-    return any(text[i:i + len(quote)] == quote for i in range(len(text) - len(quote) + 1))
+    quote = "".join(words(wanted)).replace(" ", "")
+    text = prepared if prepared is not None else flat(lines)
+    # Compared without any whitespace or line break, so a formatter that rewraps or joins the
+    # quoted lines does not make them read as gone. A false match only keeps a thread open.
+    return bool(quote) and quote in text
 
 
 def file_lines(content):
@@ -97,9 +97,14 @@ def file_lines(content):
     return dict(enumerate(content.removesuffix("\n").split("\n"), 1)) if content else {}
 
 
+def flat(lines):
+    """A file's lines ({number: text}) as one string without any whitespace."""
+    return "".join(words(lines[n].removesuffix("\n") for n in sorted(lines))).replace(" ", "")
+
+
 def prepare(shown):
-    """Each shown file's lines as compared, computed once for a run."""
-    return {path: words(lines[n].removesuffix("\n") for n in sorted(lines)) for path, lines in shown.items()}
+    """Each shown file's text as compared, computed once for a run."""
+    return {path: flat(lines) for path, lines in shown.items()}
 
 
 def evidence(sighting, cited, *, head, digests, shown, complete, read, prepared=None):
@@ -196,8 +201,10 @@ def unsent(error):
     """Whether a failed resolution certainly did not take effect: never sent, or answered with a refusal."""
     if isinstance(error, httpx.HTTPStatusError):
         return 400 <= error.response.status_code < 500
-    # A GraphQL answer with errors, a rate limit included, applied nothing.
-    return isinstance(error, (ReviewError, httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
+    if isinstance(error, ReviewError):
+        # An explicit GraphQL refusal, or an answer saying the thread is not resolved.
+        return getattr(error, "certain", True)
+    return isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
 
 
 def systemic(error):
@@ -229,6 +236,7 @@ nodes{""" + THREAD_FIELDS + "}}}}}"
 THREAD_QUERY = "query($id:ID!){node(id:$id){... on PullRequestReviewThread{" + THREAD_FIELDS + "}}}"
 RESOLVE_MUTATION = "mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{id isResolved}}}"
 GRAPHQL = "https://api.github.com/graphql"
+REFUSALS = ("FORBIDDEN", "NOT_FOUND", "UNPROCESSABLE", "RATE_LIMITED")
 
 
 def graphql(client, headers, query, variables, *, refusal=ReviewError):
@@ -236,11 +244,18 @@ def graphql(client, headers, query, variables, *, refusal=ReviewError):
     response.raise_for_status()
     answer = response.json()
     errors = answer.get("errors") if isinstance(answer, dict) else None
-    if isinstance(errors, list) and any(isinstance(e, dict) and e.get("type") == "RATE_LIMITED" for e in errors):
+    kinds = [e.get("type") if isinstance(e, dict) else None for e in errors] if isinstance(errors, list) else []
+    if "RATE_LIMITED" in kinds:
         # Every later request would be refused as well.
-        raise ReviewError("GitHub's GraphQL rate limit is exhausted")
+        error = ReviewError("GitHub's GraphQL rate limit is exhausted")
+        error.certain = True
+        raise error
     if not isinstance(answer, dict) or errors or not isinstance(answer.get("data"), dict):
-        raise refusal("GitHub refused the review thread request")
+        error = refusal("GitHub refused the review thread request")
+        # Only an explicit refusal certainly applied nothing; an untyped error or an execution
+        # timeout may come after a mutation took effect.
+        error.certain = bool(kinds) and all(kind in REFUSALS for kind in kinds)
+        raise error
     return answer["data"]
 
 
@@ -545,7 +560,12 @@ def reconcile(address, report, project, plan, evidence_args, state, totals, *, b
                     continue  # Opened by this head's own review.
                 if thread["resolved"]:
                     # Whoever resolved it, the resolution stands and the thread is not read further.
+                    # It is remembered as resolved, so if someone reopens it, it stays theirs.
                     totals["already-resolved"] = totals.get("already-resolved", 0) + 1
+                    seen = hashlib.sha256(thread["id"].encode()).hexdigest()[:24]
+                    if seen not in resolved:
+                        resolved.add(seen)
+                        private_file(resolutions, "\n".join(sorted(resolved)))
                     continue
                 state_now = classify(thread, derived, citations, verdict)
                 totals[state_now] = totals.get(state_now, 0) + 1
@@ -554,7 +574,7 @@ def reconcile(address, report, project, plan, evidence_args, state, totals, *, b
 
                 name = hashlib.sha256(thread["id"].encode()).hexdigest()[:24]
                 if resolve and name in resolved:
-                    resolve = False  # Someone reopened what this reviewer resolved: theirs to close.
+                    resolve = False  # Someone reopened a thread seen resolved: theirs to close.
                 if followup and receipt not in held:
                     body = followup_body(head, thread["path"], followup, thread["replied"])
 
@@ -596,10 +616,6 @@ def reconcile(address, report, project, plan, evidence_args, state, totals, *, b
                     done = []
                     if not refused(lambda: done.append(resolution()), "resolution", "resolve_refused") and done[0]:
                         totals["resolved"] = totals.get("resolved", 0) + 1
-                    elif name in resolved:
-                        # The forge turned it down: nothing was resolved, so the next head may try again.
-                        resolved.discard(name)
-                        private_file(resolutions, "\n".join(sorted(resolved)))
 
 
 def outcome(args, report, plan, *, before_post=None):

@@ -693,6 +693,45 @@ class RefusalTests(Harness):
         self.assertEqual((report["thread_states"], forge.writes), ({"fixed": 1}, []))
         self.assertFalse(thread["resolved"])
 
+    def test_rewrapped_code_is_still_the_same_code(self):
+        forge = self.setup_forge("github")
+        forge.thread()
+        forge.files = {"demo.py": "a = 1\nb = unsafe(\n    x\n)\nc = 3\n"}
+        report = self.run_twice("github")
+        self.assertEqual((report["thread_states"], forge.writes), ({"unchanged": 1}, []))
+
+    def test_a_thread_a_human_resolved_and_reopened_is_not_resolved(self):
+        forge = self.setup_forge("github")
+        thread = forge.thread(resolved=True)
+        self.run_twice("github")
+        thread["resolved"] = False  # Reopened by its participants.
+        forge.head = NEWER
+        plan, evidence = self.record("github", NEWER, [], NEW_PATCH, seen=3.0)
+        report = self.reconcile("github", plan, evidence)
+        self.assertEqual(report["threads_resolved"], 0)
+        self.assertFalse(thread["resolved"])
+        self.assertNotIn("resolve", [w[0] for w in forge.writes])
+
+    def test_an_untyped_graphql_error_keeps_the_resolution_record(self):
+        forge = self.setup_forge("github")
+        thread = forge.thread()
+        original = forge.github
+
+        def timed_out(request, url, method):
+            response = original(request, url, method)
+            if url.endswith("/graphql") and json.loads(request.content)["query"].startswith("mutation"):
+                return httpx.Response(200, json={"errors": [{"message": "Something went wrong while executing your query."}]})
+            return response
+        forge.github = timed_out
+        with self.assertLogs("cursor_pr.threads", level="WARNING"):
+            self.run_twice("github")
+        # The mutation may have applied: it counts as the reviewer's, so a later reopen is respected.
+        self.assertTrue(thread["resolved"])
+        thread["resolved"] = False
+        forge.github, forge.head = original, NEWER
+        plan, evidence = self.record("github", NEWER, [], NEW_PATCH, seen=3.0)
+        self.assertEqual(self.reconcile("github", plan, evidence)["threads_resolved"], 0)
+
     def test_the_shown_files_are_prepared_once_per_run(self):
         forge = self.setup_forge("github")
         for _ in range(3):
