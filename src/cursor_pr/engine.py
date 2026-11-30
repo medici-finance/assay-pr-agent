@@ -1416,6 +1416,17 @@ MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}(?:\[[0-9a-z]{1,8}
 MAX_REPORTED_MODELS = 32
 
 
+def completed_answer(raw):
+    """Whether the CLI printed a successful terminal result holding an answer: a model wrote it, even if the
+    answer is then refused. An error envelope, empty or non-JSON output is no such evidence."""
+    try:
+        value = json.loads(raw)
+    except (ValueError, RecursionError):
+        return False
+    return (isinstance(value, dict) and value.get("type") == "result" and value.get("subtype") == "success"
+            and value.get("is_error") is False and isinstance(value.get("result"), str) and bool(value["result"].strip()))
+
+
 def reported_models(raw, backend="claude"):
     """The model names one successful provider result reports in a structured field: Claude Code's `modelUsage`
     keys. The Cursor CLI's JSON result has no model field and Codex reports none, so neither names one. Nothing
@@ -1536,8 +1547,8 @@ def invoke(prompt, model, anchors, limit=MAX_FINDINGS, timeout=120, *, verificat
                                   explain_dropped=explain_dropped, first_pass_keys=first_pass_keys, **extra)
     except (ReviewError, ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError) as err:
         raise ModelFailure(f"{label} returned an invalid review: " + type(err).__name__,
-                            failure_usage(response.stdout),
-                            models=reported_models(response.stdout, backend), answered=True) from err
+                            failure_usage(response.stdout), models=reported_models(response.stdout, backend),
+                            answered=completed_answer(response.stdout)) from err
     if isinstance(result, dict) and (reported := reported_models(response.stdout, backend)):
         # Cached with the answer, so a cache hit names the model that wrote it.
         result["models"] = reported

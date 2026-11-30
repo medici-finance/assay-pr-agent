@@ -28,9 +28,10 @@ def public_model(name):
     """The part of a model name that may be published. A recognized cloud resource name is reduced to its
     model identifier: a Bedrock ARN (`arn:aws:bedrock:<region>:<account>:inference-profile/<id>`) names its
     region and AWS account, and a Vertex AI resource name its project and region. Any other name, such as a
-    gateway's `team-a/reviewer`, is kept whole, so two models never collapse into one. Any other ARN is
-    reduced to its resource's last segment, and a name that would still show an account ID is withheld.
-    None when nothing may be published."""
+    gateway's `team-a/reviewer`, is kept whole, so two models never collapse into one. Any other Google Cloud
+    resource name (`projects/...`, such as an endpoint) and a file path are reduced to their last segment, so
+    neither a project, a region nor a local directory is published. Any other ARN is reduced to its resource's
+    last segment, and is withheld if that would still show an account ID. None when nothing may be published."""
     if not isinstance(name, str):
         return None
     name = name.strip()
@@ -39,9 +40,12 @@ def public_model(name):
         name = tail if slash else ""
         if name and name.split(".", 1)[0] + "." in GEOGRAPHY:
             name = name.split(".", 1)[1]
-    elif vertex := VERTEX.fullmatch(name):
-        name = vertex["id"]
-    return name if name and not ACCOUNT.search(name) else None
+        return name if name and not ACCOUNT.search(name) else None
+    if vertex := VERTEX.fullmatch(name):
+        return vertex["id"]
+    if name.startswith(("projects/", "/", "~/", "./", "../")):
+        name = name.rstrip("/").rpartition("/")[2]
+    return name or None
 
 
 def provider(value=None):

@@ -346,8 +346,9 @@ def note_models(args, row, answer, failure=None):
     if not (row.get("model_invocations") or row.get("state") in ("called", "cached")):
         return
     names = [name for name in (answer or {}).get("models") or () if isinstance(name, str) and name]
-    inferred = answer is not None or bool(names) or (failure is not None and (
-        failure.answered or failure.usage is not None))
+    # Usage counts only when it spent tokens: a CLI that refuses its credentials can still print zeroed usage.
+    spent = failure is not None and any(receipt.usage_totals(failure.usage).values())
+    inferred = answer is not None or bool(names) or spent or (failure is not None and failure.answered)
     if not inferred:
         row["models"] = []
         row["model_call_incomplete"] = True
