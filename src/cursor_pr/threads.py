@@ -73,15 +73,20 @@ def requested(args, report, plan):
                 and evidence and evidence[1] == report["head"])
 
 
-def contains(lines, wanted):
+def words(rows):
+    """Lines as compared: indentation, runs of spaces and blank lines left out."""
+    return [" ".join(row.split()) for row in rows if row.strip()]
+
+
+def contains(lines, wanted, *, prepared=None):
     """Whether the run of lines appears in `lines` ({number: text}) in order.
 
     Indentation, trailing space and blank lines are ignored on both sides, so code that was only
-    re-indented, or had a blank line put inside it, still counts as the same code.
+    re-indented, or had a blank line put inside it, still counts as the same code. `prepared` is
+    `lines` already passed through words(), when the caller compares one text many times.
     """
-    def words(rows):
-        return [" ".join(row.split()) for row in rows if row.strip()]
-    quote, text = words(wanted), words(lines[n] for n in sorted(lines))
+    quote = words(wanted)
+    text = prepared if prepared is not None else words(lines[n] for n in sorted(lines))
     if not quote:
         return False
     return any(text[i:i + len(quote)] == quote for i in range(len(text) - len(quote) + 1))
@@ -92,7 +97,12 @@ def file_lines(content):
     return dict(enumerate(content.removesuffix("\n").split("\n"), 1)) if content else {}
 
 
-def evidence(sighting, cited, *, head, digests, shown, complete, read):
+def prepare(shown):
+    """Each shown file's lines as compared, computed once for a run."""
+    return {path: words(lines[n].removesuffix("\n") for n in sorted(lines)) for path, lines in shown.items()}
+
+
+def evidence(sighting, cited, *, head, digests, shown, complete, read, prepared=None):
     """What the review of `head` shows about the open sighting of a thread."""
     seen_at, path, _, _, digest = sighting
     if seen_at == head:
@@ -109,8 +119,8 @@ def evidence(sighting, cited, *, head, digests, shown, complete, read):
     wanted = list(current["source"])
     if not any(line.strip() for line in wanted):
         return "ambiguous"  # Blank lines prove nothing either way.
-    shown_lines = {other: {n: text.removesuffix("\n") for n, text in lines.items()} for other, lines in shown.items()}
-    if any(contains(lines, wanted) for other, lines in shown_lines.items() if other != path):
+    prepared = prepare(shown) if prepared is None else prepared
+    if any(contains({}, wanted, prepared=text) for other, text in prepared.items() if other != path):
         return "moved"
     content = read(path)
     if content is None:
@@ -182,6 +192,14 @@ def plan_action(thread, state, head):
     return followup, state == "fixed" and not replied and told
 
 
+def unsent(error):
+    """Whether a failed resolution certainly did not take effect: never sent, or answered with a refusal."""
+    if isinstance(error, httpx.HTTPStatusError):
+        return 400 <= error.response.status_code < 500
+    # A GraphQL answer with errors, a rate limit included, applied nothing.
+    return isinstance(error, (ReviewError, httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
+
+
 def systemic(error):
     """Whether a forge error would refuse every later request too: stop the run rather than one thread.
 
@@ -190,6 +208,12 @@ def systemic(error):
     if isinstance(error, httpx.HTTPStatusError):
         answer = error.response
         limited = answer.headers.get("retry-after") or answer.headers.get("x-ratelimit-remaining") == "0"
+        if answer.status_code == 403 and not limited:
+            # GitHub's secondary rate limit can answer 403 with neither header, naming itself in the body.
+            try:
+                limited = "secondary rate limit" in answer.text.lower()
+            except httpx.ResponseNotRead:
+                limited = False
         return not 400 <= answer.status_code < 500 or answer.status_code in (401, 429) or bool(limited)
     return isinstance(error, (httpx.TransportError, httpx.StreamError))
 
@@ -433,6 +457,7 @@ def reconcile(address, report, project, plan, evidence_args, state, totals, *, b
         raise ReviewError("The thread target is not a configured review project")
     derived, citations = ledger_view(state, plan)
     digests = {outcomes.digest(f) for f in findings}
+    prepared = prepare(shown)
     directory = state / "thread-reconciliation"
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     change = hashlib.sha256(json.dumps([project.key, number]).encode()).hexdigest()
@@ -466,7 +491,7 @@ def reconcile(address, report, project, plan, evidence_args, state, totals, *, b
             def verdict(sighting):
                 try:
                     return evidence(sighting, citations[sighting], head=head, digests=digests, shown=shown,
-                                    complete=complete, read=read)
+                                    complete=complete, read=read, prepared=prepared)
                 except Systemic as error:
                     raise error.__cause__ from None  # The run stops as failed, not this thread as ambiguous.
                 except (ReviewError, httpx.HTTPError, httpx.StreamError):
@@ -555,10 +580,13 @@ def reconcile(address, report, project, plan, evidence_args, state, totals, *, b
                         private_file(resolutions, "\n".join(sorted(resolved)))
                         try:
                             forge.resolve(thread)
-                        except (httpx.ConnectError, httpx.ConnectTimeout):
-                            # Nothing was sent, so nothing was resolved: the next run tries again.
-                            resolved.discard(name)
-                            private_file(resolutions, "\n".join(sorted(resolved)))
+                        except Exception as error:
+                            # Certainly not applied (never sent, or refused): not this reviewer's
+                            # resolution, so the next run tries again. A read timeout or a server
+                            # error may have applied it, and the record stays.
+                            if unsent(error):
+                                resolved.discard(name)
+                                private_file(resolutions, "\n".join(sorted(resolved)))
                             raise
                         return True
                     done = []

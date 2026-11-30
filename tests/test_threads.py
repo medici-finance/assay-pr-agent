@@ -630,6 +630,56 @@ class RefusalTests(Harness):
             report = self.run_twice("github")
         self.assertEqual((report["thread_reconciliation"], report["thread_states"]), ("done", {"ambiguous": 1}))
 
+    def test_a_resolution_refused_by_a_rate_limit_is_tried_again(self):
+        answers = {"429": lambda request: httpx.Response(429, json={}),
+                   "graphql": lambda request: httpx.Response(200, json={"errors": [{"type": "RATE_LIMITED"}]})}
+        for kind, answer in answers.items():
+            with self.subTest(kind):
+                forge = self.setup_forge("github")
+                thread = forge.thread()
+                original = forge.github
+
+                def limited(request, url, method, answer=answer):
+                    if url.endswith("/graphql") and json.loads(request.content)["query"].startswith("mutation"):
+                        return answer(request)
+                    return original(request, url, method)
+                forge.github = limited
+                self.state = self.root / f"state-limit-{kind}"
+                self.state.mkdir()
+                with patch.dict(os.environ, {"REVIEW_STATE_DIR": str(self.state)}):
+                    with self.assertLogs("cursor_pr.threads", level="WARNING"):
+                        self.assertEqual(self.run_twice("github")["thread_reconciliation"], "failed")
+                    forge.github, forge.head = original, NEWER
+                    plan, evidence = self.record("github", NEWER, [], NEW_PATCH, seen=3.0)
+                    self.assertEqual(self.reconcile("github", plan, evidence)["threads_resolved"], 1)
+                self.assertTrue(thread["resolved"])
+
+    def test_a_secondary_rate_limit_without_headers_stops_the_run(self):
+        forge = self.setup_forge("github")
+        first, _ = forge.thread(), forge.thread()
+        forge.reply_refused, forge.reply_status = {first["id"]}, 403
+        original = forge.github
+
+        def secondary(request, url, method):
+            response = original(request, url, method)
+            if response.status_code == 403:
+                return httpx.Response(403, json={"message": "You have exceeded a secondary rate limit."})
+            return response
+        forge.github = secondary
+        with self.assertLogs("cursor_pr.threads", level="WARNING"):
+            report = self.run_twice("github")
+        self.assertEqual((report["thread_reconciliation"], forge.writes), ("failed", []))
+
+    def test_the_shown_files_are_prepared_once_per_run(self):
+        forge = self.setup_forge("github")
+        for _ in range(3):
+            forge.thread()
+        calls = []
+        real = threads.prepare
+        with patch.object(threads, "prepare", side_effect=lambda shown: calls.append(1) or real(shown)):
+            self.run_twice("github")
+        self.assertEqual(len(calls), 1)
+
     def test_a_graphql_refusal_to_resolve_counts_and_goes_on(self):
         forge = self.setup_forge("github")
         forge.thread(), forge.thread()
