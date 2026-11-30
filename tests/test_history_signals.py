@@ -127,7 +127,7 @@ class ScreenTests(unittest.TestCase):
         self.assertIn("2 revert or hot-fix commit(s)", result["advisories"][0]["detail"])
         self.assertIn("7 revert or hot-fix commit(s)", result["advisories"][1]["detail"])
 
-    def test_a_commit_whose_next_commit_to_the_file_fixes_or_reverts_it_soon_broke_before(self):
+    def test_a_commit_whose_next_commit_to_the_file_fixes_it_soon_broke_before(self):
         repo = self.repo
         change = repo.commit("a.py", "Add the parser", days_before=30)
         fix = repo.commit("a.py", "Fix the parser", days_before=25)
@@ -146,6 +146,11 @@ class ScreenTests(unittest.TestCase):
         repo.commit("r.py", 'Revert "edit"', days_before=19)
         undone = repo.commit("r.py", "edit again", days_before=18)
         mended = repo.commit("r.py", "Fixes the edit", days_before=17)
+        # A revert is named as revert history only: neither the commit it undid nor the revert itself, which the
+        # next fix follows, is paired here.
+        repo.commit("t.py", "edit", days_before=9)
+        repo.commit("t.py", 'Revert "edit"', days_before=8)
+        repo.commit("t.py", "fix: t", days_before=7)
         # Words that only look like a fix.
         for path, subject in (("g.py", "fixup! edit"), ("h.py", "Prefix the names"), ("i.py", "fix-ups for docs")):
             repo.commit(path, "edit", days_before=8)
@@ -154,7 +159,7 @@ class ScreenTests(unittest.TestCase):
         base = repo.commit("x.txt", "base", days_before=0)
         # A fix after the base belongs to the change under review, not its history.
         repo.commit("f.py", "fix: change", days_before=-1)
-        paths = {"a.py", "b.py", "c.py", "d.py", "e.py", "f.py", "g.py", "h.py", "i.py", "r.py"}
+        paths = {"a.py", "b.py", "c.py", "d.py", "e.py", "f.py", "g.py", "h.py", "i.py", "r.py", "t.py"}
         result = history_signals.screen(repo.root, base, paths)
         self.assertEqual((result["state"], result["follow_days"]), ("complete", history_signals.FOLLOW_DAYS))
         broke = {a["path"]: a["detail"] for a in result["advisories"] if a["kind"] == "broke-before"}

@@ -42,6 +42,7 @@ FOLLOW_DAYS = 14
 # Pairs of commit IDs named in one broke-before advisory, so its detail stays within the prompt's 300 characters.
 MAX_PAIRS = 2
 CHURN, REVERT, BROKE = "churn-hotspot", "revert-history", "broke-before"
+FIX = "fix"
 SUMMARY_ROWS = 20
 # The last second a date can be written for (9999-12-31). A later committer time is unreadable history.
 LAST_SECOND = 253402300799
@@ -149,15 +150,16 @@ def advise(result, base, paths, screened, rows, since, until, start):
     rows = rows[:MAX_COMMITS]
     churn = {path: [0, set()] for path in screened}
     reverts = {path: [] for path in screened}
-    # Every commit to a path, with whether it fixes or reverts.
+    # Every commit to a path, with whether it is a revert, a fix or neither.
     touches = {path: [] for path in screened}
     for index, (sha, stamp, author, subject, touched) in enumerate(rows):
         if not since <= stamp <= until:
             continue
         reverted = REVERTED.match(subject)
-        # A revert or hot fix is named by the revert-history signal already: only other fixes count here, so the
-        # same commit does not take two of the prompt's history entries.
-        mended = bool(FIXED.match(subject))
+        # A revert or hot fix is named by the revert-history signal already, so it is neither side of a pair
+        # here and one commit does not take two of the prompt's history entries. It still ends the run of
+        # commits before it: the fix after a revert follows the revert.
+        mended = REVERT if reverted else FIX if FIXED.match(subject) else None
         # Of two commits with the same time, the one git lists first is taken as the later: true for a child
         # and its parent, an arbitrary pick for commits on different branches.
         made = (stamp, -index, sha, mended)
@@ -197,12 +199,12 @@ def advise(result, base, paths, screened, rows, since, until, start):
 def followed(touches):
     """[(commit, the fix after it)], newest first: each commit to a file whose next commit to that file, by
     committer time, is a fix and comes within FOLLOW_DAYS. Each commit is a (time, -position in git's
-    listing, sha, whether it is a fix). Only the next commit counts, so a fix
+    listing, sha, REVERT, FIX or None). A revert is never paired: revert history names it. Only the next commit counts, so a fix
     is not laid on every commit of the days before it. The order is by time, not ancestry: on parallel
     branches the commit just before a fix can be one the fix does not descend from."""
     ordered = sorted(touches, reverse=True)
     return [(made, after) for after, made in zip(ordered, ordered[1:])
-            if after[3] and after[0] - made[0] <= FOLLOW_DAYS * 86400]
+            if after[3] == FIX and made[3] != REVERT and after[0] - made[0] <= FOLLOW_DAYS * 86400]
 
 
 def shown(path):
