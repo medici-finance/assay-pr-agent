@@ -94,12 +94,20 @@ if [ "$mode" = promote ]; then
     path=${IMAGE_REPOSITORY#*/}
     registry=${REGISTRY_URL:-https://$host}
     # Registry tokens are short-lived and the wait can be long: a fresh one for each request.
-    # An empty token (a passing token-endpoint error) is retried like a 5xx below.
+    # A refusal (401/403) from the token endpoint ends the run with its status; any other
+    # failure leaves the token empty, which is retried like a 5xx below.
     fresh_token() {
+        token=
         # shellcheck disable=SC2086  # $curl_limits is two fixed options
-        token=$(curl $curl_limits -fsS -u "$REGISTRY_USER:$REGISTRY_TOKEN" \
-            "$registry/token?service=$host&scope=repository:$path:pull,push" 2>/dev/null |
-            sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p') || token=
+        token_status=$(curl $curl_limits -sS -u "$REGISTRY_USER:$REGISTRY_TOKEN" -o "$work/token" \
+            -w '%{http_code}' "$registry/token?service=$host&scope=repository:$path:pull,push" 2>/dev/null) ||
+            token_status=000
+        case $token_status in
+            2??) token=$(sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$work/token") ;;
+            401|403) echo "the registry refused a token for $path ($token_status); check the package's" >&2
+                     echo "Actions access for this repository. Nothing promoted." >&2
+                     exit 1 ;;
+        esac
     }
     work=$(mktemp -d)
     trap 'rm -rf "$work"' EXIT
@@ -121,7 +129,11 @@ if [ "$mode" = promote ]; then
         fi
         [ "$status" = 200 ] && break
         case $status in
-            404) transient=0 ;;
+            404) if grep -q NAME_UNKNOWN "$work/manifest" 2>/dev/null; then
+                     echo "registry answered 404 NAME_UNKNOWN: $IMAGE_REPOSITORY does not exist; nothing promoted" >&2
+                     exit 1
+                 fi
+                 transient=0 ;;
             408|429) transient=$((transient + 1)) ;;
             4??) echo "registry answered $status for $IMAGE_REPOSITORY:sha-$COMMIT_SHA; nothing promoted" >&2
                  exit 1 ;;
@@ -183,10 +195,18 @@ fi
 # published: a rebuild gets a new digest, and release tags promoted from it would stop matching.
 # Only a confirmed "manifest unknown" leads to a build; any other answer stops the run.
 if [ -n "${SKIP_IF_PUBLISHED:-}" ]; then
-    if inspect=$(docker manifest inspect "$IMAGE_REPOSITORY:sha-$COMMIT_SHA" 2>&1 >/dev/null); then
-        echo "$IMAGE_REPOSITORY:sha-$COMMIT_SHA is already published; nothing to recover"
-        exit 0
+    if published=$(docker manifest inspect "$IMAGE_REPOSITORY:sha-$COMMIT_SHA" 2>/dev/null); then
+        # Published; main's alias must name the same manifest, or the run that pushed
+        # sha-<commit> died before its aliases and :main still names an older build.
+        if [ "$(docker manifest inspect "$IMAGE_REPOSITORY:main" 2>/dev/null)" = "$published" ]; then
+            echo "$IMAGE_REPOSITORY:sha-$COMMIT_SHA is already published; nothing to recover"
+            exit 0
+        fi
+        echo "$IMAGE_REPOSITORY:sha-$COMMIT_SHA is published but $IMAGE_REPOSITORY:main is not that build;" >&2
+        echo "not rebuilding (that would change sha-<commit>'s digest). Point :main and :latest at it by hand." >&2
+        exit 1
     fi
+    inspect=$(docker manifest inspect "$IMAGE_REPOSITORY:sha-$COMMIT_SHA" 2>&1 >/dev/null) || true
     case $inspect in
         *"manifest unknown"*|*"no such manifest"*) ;;
         *) echo "cannot tell whether $IMAGE_REPOSITORY:sha-$COMMIT_SHA is published: $inspect" >&2

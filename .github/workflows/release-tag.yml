@@ -11,6 +11,8 @@ permissions: {}
 
 jobs:
   observe:
+    # A deleted tag has nothing to promote.
+    if: ${{ !github.event.deleted }}
     runs-on: ubuntu-latest
     steps:
       - name: Hand the tag to promote-release.yml

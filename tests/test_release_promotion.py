@@ -49,6 +49,7 @@ class FakeRegistry:
         self.transient_failures = 0
         self.transient_status = 503
         self.failing_puts = 0
+        self.refuse_tokens = False
         self.on_missing = None
         registry = self
 
@@ -77,12 +78,16 @@ class FakeRegistry:
             def do_GET(self):
                 if self.path.startswith("/token?"):
                     registry.token_requests += 1
+                    if registry.refuse_tokens:
+                        return self.reply(403)
                     if self.headers.get("Authorization", "").startswith("Basic "):
                         return self.reply(200, json.dumps({"token": "push-token"}).encode())
                     return self.reply(401)
                 ref = self.manifest_ref()
-                if ref is None or not self.authorized():
-                    return self.reply(401 if ref else 404)
+                if ref is None:
+                    return self.reply(404, json.dumps({"errors": [{"code": "NAME_UNKNOWN"}]}).encode())
+                if not self.authorized():
+                    return self.reply(401)
                 if registry.deny_manifests:
                     return self.reply(403)
                 if registry.transient_failures > 0:
@@ -95,7 +100,7 @@ class FakeRegistry:
                     return self.reply(404)
                 stored = registry.manifests.get(ref)
                 if stored is None:
-                    return self.reply(404)
+                    return self.reply(404, json.dumps({"errors": [{"code": "MANIFEST_UNKNOWN"}]}).encode())
                 body, kind = stored
                 digest = "sha256:" + hashlib.sha256(body).hexdigest()
                 headers = [("Docker-Content-Digest", digest)]
@@ -210,6 +215,23 @@ class PromotionTests(unittest.TestCase):
         run = self.promote("v1.2.3", self.on_main)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(self.registry.manifests["v1.2.3"], (FakeRegistry.MANIFEST, FakeRegistry.TYPE))
+
+    def test_a_token_refusal_fails_at_once_with_its_status(self):
+        self.publish_sha(self.on_main)
+        self.registry.refuse_tokens = True
+        run = self.promote("v1.2.3", self.on_main, PROMOTE_WAIT_SECONDS="60")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("403", run.stderr)
+        self.assertEqual(self.registry.token_requests, 1)
+
+    def test_an_unknown_repository_fails_at_once(self):
+        # NAME_UNKNOWN is a wrong repository path, not a build that is still coming.
+        self.publish_sha(self.on_main)
+        run = self.promote("v1.2.3", self.on_main, PROMOTE_WAIT_SECONDS="60",
+                           IMAGE_REPOSITORY="ghcr.io/medici-finance/no-such-image")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("NAME_UNKNOWN", run.stderr)
+        self.assertEqual(self.registry.token_requests, 1)
 
     def test_a_rate_limit_is_retried(self):
         self.publish_sha(self.on_main)
@@ -338,11 +360,15 @@ class PromotionTests(unittest.TestCase):
 class RecoveryBuildTests(unittest.TestCase):
     """A manual build on main never replaces a sha-<commit> that main already published."""
 
-    def run_build(self, published, inspect_error="manifest unknown"):
+    def run_build(self, published, inspect_error="manifest unknown", main_manifest="same"):
         with tempfile.TemporaryDirectory() as tmp:
             log = os.path.join(tmp, "docker-calls")
             docker = os.path.join(tmp, "docker")
-            inspect = "exit 0" if published else "echo '%s' >&2; exit 1" % inspect_error
+            if published:
+                # The stub prints a manifest per reference; :main matches sha-<commit> unless told.
+                inspect = ('case "$3" in *:main) echo %s;; *) echo same;; esac; exit 0' % main_manifest)
+            else:
+                inspect = "echo '%s' >&2; exit 1" % inspect_error
             with open(docker, "w") as stub:
                 stub.write('#!/bin/sh\necho "$*" >> %s\nif [ "$1 $2" = "manifest inspect" ]; then %s; fi\nexit 0\n'
                            % (log, inspect))
@@ -359,6 +385,14 @@ class RecoveryBuildTests(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual([c for c in calls if c.split()[0] in ("build", "push")], [])
         self.assertIn("already published", run.stdout)
+
+    def test_a_published_commit_whose_main_alias_lags_is_reported(self):
+        # sha-<commit> pushed but main/latest not (the run died between): the recovery must not
+        # report success while :main still names the previous build.
+        run, calls = self.run_build(published=True, main_manifest="older")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn(":main", run.stderr)
+        self.assertEqual([c for c in calls if c.split()[0] in ("build", "push")], [])
 
     def test_a_missing_build_is_built(self):
         run, calls = self.run_build(published=False)
@@ -389,6 +423,10 @@ class WorkflowTests(unittest.TestCase):
         for name in ("container.yml", "laya-container.yml"):
             with self.subTest(name):
                 self.assertEqual(load(name)[True]["push"], {"branches": ["main"]})
+
+    def test_a_deleted_tag_starts_nothing(self):
+        [job] = load("release-tag.yml")["jobs"].values()
+        self.assertEqual(job["if"], "${{ !github.event.deleted }}")
 
     def test_the_tag_workflow_holds_nothing(self):
         # It runs from the tagged commit, so it gets no permission, no secret and no checkout;
