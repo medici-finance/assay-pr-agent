@@ -109,6 +109,30 @@ class WorkerTests(unittest.TestCase):
         self.assertIn(f"failed on parent `{self.snap.head}` and passed on candidate `{candidate}`",
                       self.record()["reason"])
 
+    @patch("cursor_pr.shepherd_worker.propose")
+    def test_second_repair_keeps_the_original_failing_parent_as_baseline(self, propose):
+        check = ("42/targeted", "loader/reject_missing_key")
+        self.forge.targeted = {check[0]: check[1]}
+        parent = self.snap.head
+        self.snap = replace(self.snap, behavior=((*check, "failure"),))
+        self.forge.snapshot.return_value = self.snap
+        self.reviewed(parent, ["wrong result"])
+        first, second = "c"*40, "e"*40
+        self.repo.repair_commit.return_value = first
+        propose.return_value = Mock(status="proposed", patch=b"patch")
+        self.worker.process(self.job)
+        # The first candidate fixes the case, but a reviewer finding asks for another repair.
+        self.forge.snapshot.return_value = replace(self.snap, head=first, behavior=((*check, "success"),))
+        self.reviewed(first, ["unrelated naming"])
+        self.repo.repair_commit.return_value = second
+        self.worker.process(self.job)
+        self.assertEqual(self.record()["behavior_parent"]["head"], parent)
+        self.forge.snapshot.return_value = replace(self.snap, head=second, behavior=((*check, "success"),))
+        self.reviewed(second)
+        self.worker.process(self.job)
+        self.assertEqual(self.record()["state"], "ready")
+        self.assertIn(f"failed on parent `{parent}` and passed on candidate `{second}`", self.record()["reason"])
+
     def test_disabling_targeted_behavior_omits_old_journal_evidence(self):
         record = {"behavior_parent": {"head": "d"*40, "base": self.snap.base,
                                       "candidate": self.snap.head, "checks": []}}

@@ -89,6 +89,11 @@ def unique(rows):
     return {key: state for key, state in states.items() if key not in duplicate}
 
 
+def summary(checks, sentence):
+    matches = ", ".join(f"{fence(producer)} / {fence(selector)}" for producer, selector in checks)
+    return f" {sentence}" + (f" Matching checks: {matches}." if len(matches.encode("utf-8")) <= 512 else "")
+
+
 def evidence(record, snapshot):
     """Evidence belongs to this candidate and target tip, never to just a green pipeline."""
     baseline = record.get("behavior_parent")
@@ -99,12 +104,17 @@ def evidence(record, snapshot):
         after = unique(snapshot.behavior)
         verified = [(producer, selector) for (producer, selector), state in before.items()
                     if state == "failure" and after.get((producer, selector)) == "success"]
+        regressed = [(producer, selector) for (producer, selector), state in before.items()
+                     if state == "success" and after.get((producer, selector)) == "failure"]
+        if regressed:
+            # A targeted case the candidate broke outweighs one it fixed.
+            count = len(regressed)
+            return (" Behavior evidence remains unproven." + summary(regressed, f"{count} targeted "
+                    f"{'check' if count == 1 else 'checks'} passed on parent `{baseline['head']}` and failed on "
+                    f"candidate `{snapshot.head}`."))
         if verified:
             count = len(verified)
-            receipt = (f" Behavior evidence: {count} targeted {'check' if count == 1 else 'checks'} failed on "
-                       f"parent `{baseline['head']}` and passed on candidate `{snapshot.head}`.")
-            matches = ", ".join(f"{fence(producer)} / {fence(selector)}" for producer, selector in verified)
-            if len(matches.encode("utf-8")) <= 512:
-                receipt += f" Matching checks: {matches}."
-            return receipt
+            return " Behavior evidence:" + summary(verified, f"{count} targeted {'check' if count == 1 else 'checks'} "
+                                                   f"failed on parent `{baseline['head']}` and passed on candidate "
+                                                   f"`{snapshot.head}`.")
     return " Behavior evidence remains unproven. No matching targeted failure and success were established."

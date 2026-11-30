@@ -220,8 +220,13 @@ class Worker:
                               "repaired_setting_groups": sorted(known_groups | resolved)}
                 verified = self.check(job, snap)
                 if kind == "repair" and self.forge.targeted:
-                    update["behavior_parent"] = {"head": verified.head, "base": verified.base, "candidate": commit,
-                                                 "checks": list(verified.behavior)}
+                    earlier = record.get("behavior_parent")
+                    if earlier and earlier["candidate"] == verified.head and earlier["base"] == verified.base:
+                        # A further repair of our own candidate keeps the original parent as the baseline.
+                        update["behavior_parent"] = dict(earlier, candidate=commit)
+                    else:
+                        update["behavior_parent"] = {"head": verified.head, "base": verified.base,
+                                                     "candidate": commit, "checks": list(verified.behavior)}
                 prepared = dict(record, candidate=commit, kind=kind, unprepared=record, **update)
                 prepared.pop("inference_head", None)
                 if isinstance(self.queue, RemoteQueue):

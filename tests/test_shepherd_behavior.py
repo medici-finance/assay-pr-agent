@@ -45,6 +45,16 @@ class ShepherdBehaviorTests(unittest.TestCase):
                 self.assertIn("unproven", behavior.evidence(record, replace(self.snap, behavior=result)))
         self.assertIn("unproven", behavior.evidence(record, replace(self.snap, base="d"*40, behavior=after)))
 
+    def test_a_targeted_case_that_newly_fails_on_the_candidate_withholds_evidence(self):
+        fixed, broken = ("42/first", "loader/a"), ("42/second", "loader/b")
+        record = {"behavior_parent": dict(head=self.parent, base=self.base, candidate=self.candidate,
+                                          checks=[(*fixed, "failure"), (*broken, "success")])}
+        after = replace(self.snap, behavior=((*fixed, "success"), (*broken, "failure")))
+        receipt = behavior.evidence(record, after)
+        self.assertNotIn("Behavior evidence:", receipt)
+        self.assertIn("passed on parent", receipt)
+        self.assertIn("loader/b", receipt)
+
     def test_gitlab_requires_a_matching_receipt_from_one_exact_pipeline_job(self):
         selector = ["loader", "reject_missing_key"]
         configured = {"test/focus": selector}
