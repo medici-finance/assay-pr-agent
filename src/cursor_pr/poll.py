@@ -76,7 +76,7 @@ class Jobs:
         self.deferred_preference_cursor = ("", 0)
         self.deferred_note_cursors = {}
         self.closure_cursor = {}
-        self.confirmed_open = {}  # (project, number): when a read last showed a missing change open.
+        self.confirmed_open = {}  # (project, number): when a missing change's read last kept it open.
         # The writer authorization queue: when each (project, change, author) was last attempted, or
         # first seen, by a counter that only grows.
         self.read_order = {}
@@ -218,7 +218,7 @@ class Jobs:
     # time those reads share. Each read can take its own five seconds.
     CLOSURE_READS = 8
     CLOSURE_SECONDS = 10
-    # A change whose read showed it open although a listing left it out is read again only after this.
+    # A change whose read showed it open, or could not be made, is read again only after this.
     CLOSURE_RECHECK_SECONDS = 600
 
     def subscribed_changes(self, project, numbers, complete=None, *, confirm=None):
@@ -234,12 +234,16 @@ class Jobs:
                 if complete and confirm is not None:
                     # A listing can leave out a change that is still open. Its own state read decides,
                     # outside the transaction; one that cannot be read stays open until a later cycle.
-                    missing = sorted(auto_preferences.closure_candidates(db, project, open_numbers))
+                    candidates = auto_preferences.closure_candidates(db, project, open_numbers)
+                    # Only a change with something to lose costs a read; the others close as listed.
+                    missing = sorted(auto_preferences.with_setting(db, project, candidates))
+                    for key in [key for key in self.confirmed_open if key[0] == project.key and key[1] not in missing]:
+                        del self.confirmed_open[key]  # Listed again, closed, or nothing left to keep.
                     # Resume after the last change read, so changes that can never be confirmed (a deleted
                     # merge request, say) cannot keep the others from their turn.
                     offset = bisect_right(missing, self.closure_cursor.get(project.key, 0))
                     deadline = time.monotonic() + self.CLOSURE_SECONDS
-                    confirmed = set()
+                    confirmed = candidates - set(missing)
                     now = time.monotonic()
                     due = [number for number in missing[offset:] + missing[:offset]
                            if self.confirmed_open.get((project.key, number), now - self.CLOSURE_RECHECK_SECONDS)
@@ -252,7 +256,8 @@ class Jobs:
                         closed = confirm(number, timeout=min(5, left))
                         if closed is True:
                             confirmed.add(number)
-                        elif closed is False:
+                        else:
+                            # Open, or unreadable (a deleted merge request, say): wait before reading again.
                             self.confirmed_open[project.key, number] = time.monotonic()
                 auto_preferences.reconcile_open(db, project, open_numbers, complete, confirmed=confirmed)
             preferences = db.execute("""SELECT number, preference, actor FROM automatic_review_preferences

@@ -636,6 +636,8 @@ class AutomaticPreferenceTests(unittest.TestCase):
         numbers = list(range(1, 13))
         with closing(sqlite3.connect(self.jobs.path)) as db:
             auto_preferences.reconcile_open(db, self.project, set(numbers), True)
+            for number in numbers:
+                auto_preferences.record(db, self.project, number, number, "auto-unsubscribe", 9, 1.0)
         read = []
 
         def unknown(number, **_):
@@ -644,12 +646,14 @@ class AutomaticPreferenceTests(unittest.TestCase):
 
         for _ in range(2):
             self.jobs.subscribed_changes(self.project, [], True, confirm=unknown)
-        self.assertEqual(read, numbers + numbers[:4])
+        self.assertEqual(read, numbers)  # The second cycle reaches 9 to 12; 1 to 8 wait out their back-off.
 
     def test_closure_reads_share_one_time_budget(self):
         numbers = list(range(1, 9))
         with closing(sqlite3.connect(self.jobs.path)) as db:
             auto_preferences.reconcile_open(db, self.project, set(numbers), True)
+            for number in numbers:
+                auto_preferences.record(db, self.project, number, number, "auto-unsubscribe", 9, 1.0)
         clock, read = [100.0], []
 
         def slow(number, **_):
@@ -680,6 +684,8 @@ class AutomaticPreferenceTests(unittest.TestCase):
     def test_a_change_confirmed_open_is_not_read_again_every_cycle(self):
         with closing(sqlite3.connect(self.jobs.path)) as db:
             auto_preferences.reconcile_open(db, self.project, {3}, True)
+            for number in [3]:
+                auto_preferences.record(db, self.project, number, number, "auto-unsubscribe", 9, 1.0)
         clock, read = [100.0], []
 
         def still_open(number, **_):
@@ -697,6 +703,8 @@ class AutomaticPreferenceTests(unittest.TestCase):
         numbers = [1, 2]
         with closing(sqlite3.connect(self.jobs.path)) as db:
             auto_preferences.reconcile_open(db, self.project, set(numbers), True)
+            for number in numbers:
+                auto_preferences.record(db, self.project, number, number, "auto-unsubscribe", 9, 1.0)
         clock, limits = [100.0], []
 
         def slow(number, *, timeout):
@@ -707,6 +715,57 @@ class AutomaticPreferenceTests(unittest.TestCase):
         with patch("cursor_pr.poll.time.monotonic", side_effect=lambda: clock[0]):
             self.jobs.subscribed_changes(self.project, [], True, confirm=slow)
         self.assertEqual(limits, [5, 2])
+
+    def test_superseded_failure_does_not_hide_a_newer_stop_left_by_the_deadline(self):
+        project = project_from(dict(provider="gitlab", url="https://gitlab.com/acme/api", checkout=str(self.state),
+            requester_ids=[9], auto_review=dict(mode="manual", contributors=[7], target_branches=["main"])))
+        since = self.since[project.key] = self.jobs.activated(project.key)
+        with closing(sqlite3.connect(self.jobs.path)) as db:
+            auto_preferences.record(db, project, 3, 5, "auto-subscribe", 9, since.timestamp() + 5.5)
+        old = self.note("/review unsubscribe", 1, project=project)
+        newer = self.note("/review unsubscribe", 8, project=project)
+        clock = [100.0]
+
+        def verify(_project, _number, note, _since, **_):
+            clock[0] += 10  # The superseded note fails and uses the rest of the pass.
+            raise ReviewError("note read failed")
+
+        with patch("cursor_pr.discovery.exact_gitlab_time", side_effect=verify), \
+                patch("cursor_pr.discovery.time.monotonic", side_effect=lambda: clock[0]), \
+                closing(sqlite3.connect(self.jobs.path)) as db, self.assertLogs("cursor_pr.discovery", level="ERROR"):
+            _, verified = auto_preference_commands(project, 3, [old, newer], db, since, deadline=105.0)
+        self.assertFalse(verified)
+
+    def test_missing_change_without_a_setting_is_closed_without_a_read(self):
+        with closing(sqlite3.connect(self.jobs.path)) as db:
+            auto_preferences.reconcile_open(db, self.project, {3, 4}, True)
+            auto_preferences.record(db, self.project, 4, 1, "auto-unsubscribe", 9, 1.0)
+        read = []
+
+        def closed(number, **_):
+            read.append(number)
+            return True
+
+        self.jobs.subscribed_changes(self.project, [], True, confirm=closed)
+        self.assertEqual(read, [4])
+        with closing(sqlite3.connect(self.jobs.path)) as db:
+            self.assertEqual(set(), auto_preferences.closure_candidates(db, self.project, []))
+
+    def test_unreadable_missing_change_is_backed_off_and_forgotten_once_listed(self):
+        with closing(sqlite3.connect(self.jobs.path)) as db:
+            auto_preferences.reconcile_open(db, self.project, {3}, True)
+            auto_preferences.record(db, self.project, 3, 1, "auto-unsubscribe", 9, 1.0)
+        read = []
+
+        def unknown(number, **_):
+            read.append(number)
+            return None
+
+        for _ in range(2):
+            self.jobs.subscribed_changes(self.project, [], True, confirm=unknown)
+        self.assertEqual(read, [3])
+        self.jobs.subscribed_changes(self.project, [3], True, confirm=unknown)
+        self.assertEqual({}, self.jobs.confirmed_open)
 
     def test_retarget_during_prepublication_command_refresh(self):
         # A later commit on the same target branch is no reason to refuse (the review stays bound to the

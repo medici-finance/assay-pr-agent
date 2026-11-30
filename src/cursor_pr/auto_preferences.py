@@ -154,6 +154,13 @@ def closure_candidates(db, project, numbers):
                                             WHERE project=? AND is_open=1""", (project.key,))} - set(numbers)
 
 
+def with_setting(db, project, numbers):
+    """The changes among numbers that have a stored setting or a command still to verify."""
+    held = {row[0] for row in db.execute("""SELECT number FROM automatic_review_preferences WHERE project=?
+        UNION SELECT number FROM automatic_review_unverified WHERE project=?""", (project.key, project.key))}
+    return held & set(numbers)
+
+
 def reconcile_open(db, project, numbers, complete, *, confirmed=None):
     """Remember closure independently of preference and command dedupe rows.
 
