@@ -552,6 +552,16 @@ class AutomaticReviewTests(unittest.TestCase):
             cli.confirm_automatic_snapshot(args, snapshot)
         self.assertEqual(read.call_count, 1)
 
+    def test_a_failed_pin_read_still_settles_the_automatic_job(self):
+        self.jobs.enqueue_automatic(self.project.key, 3, HEAD, once=False)
+        with patch.object(self.jobs, "automatic_pin", side_effect=sqlite3.OperationalError("database is locked")), \
+             patch("cursor_pr.poll.run_review") as child, self.assertLogs("cursor_pr.poll", level="ERROR"):
+            run_automatic({self.project.key: self.project}, {}, self.state, self.jobs, lambda: False)
+        child.assert_not_called()
+        # The slot is free: the same head can be queued and dispatched again.
+        self.jobs.enqueue_automatic(self.project.key, 3, HEAD, once=False)
+        self.assertEqual(self.jobs.next(automatic=True), (self.project.key, 3, 0))
+
     def test_discovery_rotates_and_manual_jobs_have_priority(self):
         with patch("cursor_pr.discovery.automatic_head", return_value=HEAD) as eligible:
             discover_automatic(self.project, list(range(1, 21)), self.jobs)

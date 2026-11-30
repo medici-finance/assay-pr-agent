@@ -768,17 +768,17 @@ def run_automatic(projects, automatic_numbers, state, jobs, setup_changed):
     if setup_changed() or not (job := jobs.next(automatic=True)):
         return
     key, number, comment = job
-    status = "ignored"
-    head = jobs.automatic_pin(job)
+    status, head = "ignored", None
     try:
         project = projects.get(key)
         if project is not None and project.auto_review.mode != "manual" and not setup_changed():
             tier = project.default_tier
+            head = jobs.automatic_pin(job)
             status = run_review(project, number, state, tier, comment, automatic_pin=head)
     except Exception:
         status = "failed"
         log.exception("Automatic review failed for %s #%d", key, number)
-    if jobs.finish(job, status) == "failed":
+    if jobs.finish(job, status) == "failed" and head is not None:
         # A failure before the attempt keeps the head retryable, but only so often: a refusal that
         # repeats, such as an oversized patch, must not take the automatic slot every cycle.
         failures = jobs.automatic_failed(key, number, head)
