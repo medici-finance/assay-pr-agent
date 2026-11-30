@@ -59,7 +59,7 @@ class AutomaticReviewTests(unittest.TestCase):
         # Every field is optional, so the message names the shape and the allowed keys, not required ones.
         for invalid in (None, [], {"contribute": [7]}):
             with self.subTest(invalid=invalid), self.assertRaisesRegex(
-                    ValueError, r"^auto_review must be an object with only mode, contributors and target_branches$"):
+                    ValueError, r"^auto_review must be an object with only mode, contributors, target_branches and scope$"):
                 project_from(self.row | {"auto_review": invalid})
 
     def test_policy_denies_forks_drafts_unknown_metadata_and_other_repositories(self):
@@ -911,3 +911,211 @@ class AutomaticReviewTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("--expected-head") + 1], HEAD)
         self.assertEqual(argv[argv.index("--tier") + 1], "mid")
         self.assertEqual(argv[-3:], [self.project.key, "3", "0"])
+
+
+FINDING = dict(path="b.py", line=1, end_line=1, title="Unchecked value", message="b is never validated.",
+               severity="high")
+
+
+class DeltaReviewTests(unittest.TestCase):
+    """`auto_review.scope: delta`: review only what changed since the last complete automatic review."""
+
+    setUp = AutomaticReviewTests.setUp
+    detail = AutomaticReviewTests.detail
+    discover = AutomaticReviewTests.discover
+    cli_dispatch = AutomaticReviewTests.cli_dispatch
+    git = AutomaticReviewTests.git
+    history = AutomaticReviewTests.history
+
+    def project_with(self, scope="delta", **changes):
+        return replace(self.project, auto_review=replace(self.project.auto_review, scope=scope), **changes)
+
+    def commit(self, message, **files):
+        for name, text in files.items():
+            (self.state / name).write_text(text)
+            self.git("add", name)
+        self.git("commit", "-qm", message)
+        return self.git("rev-parse", "HEAD")
+
+    def review(self, project, head, base, findings=(), failure=None):
+        """One automatic review through the poller and the CLI. Returns its report, its prompts and its comment."""
+        detail = self.detail(project, headSha=head, baseSha=base)
+        self.discover(head, project=project)
+        prompts, comments = [], []
+
+        def invoke(prompt, *args, **kwargs):
+            prompts.append(prompt)
+            if failure is not None:
+                raise failure
+            return {"findings": [dict(finding) for finding in findings], "cursor_usage": None}
+
+        def publish(address, head, report, **options):
+            comments.append(report)
+
+        with patch.dict(os.environ, {"XDG_CACHE_HOME": str(self.cache)}), \
+             patch.object(engine, "invoke", side_effect=invoke), patch.object(cli, "publish", side_effect=publish) as posted:
+            stdout, stderr = io.StringIO(), io.StringIO()
+            snapshots = [detail, detail, detail, detail, detail, detail]
+
+            def supervised(args, *, cwd, env):
+                with patch.dict(os.environ, env, clear=True), patch("sys.argv", ["cursor-review", *args[4:]]), \
+                     patch("cursor_pr.source.run_forge", side_effect=snapshots), \
+                     patch("cursor_pr.cli.refresh_auto_preferences", return_value=True), \
+                     patch("cursor_pr.cli.forge_status.outcome", return_value="skipped"), \
+                     patch("cursor_pr.cli.inline.outcome", return_value={}), \
+                     redirect_stdout(stdout), redirect_stderr(stderr):
+                    cli.main()
+                return stdout.getvalue()
+
+            with patch("cursor_pr.poll.poll_project"), patch("cursor_pr.poll.refresh_auto_preferences", return_value=True), \
+                    patch("cursor_pr.poll.supervised", side_effect=supervised):
+                cycle({project.key: project}, self.state, self.jobs, self.since)
+        self.assertTrue(stdout.getvalue(), stderr.getvalue())
+        report = json.loads(stdout.getvalue())
+        self.assertEqual(posted.call_count, 1, stderr.getvalue())
+        return report, prompts, comments[0]
+
+    def baseline(self, project):
+        with sqlite3.connect(self.jobs.path) as db:
+            return cli.auto_delta.load(db, project.key, 3)
+
+    def start(self):
+        """A change adding a.py and b.py on top of the target, reviewed in full with one finding on b.py."""
+        self.cache = self.state / "xdg-cache"
+        base, _, _ = self.history()
+        self.git("checkout", "-q", "-b", "topic")
+        self.git("branch", "-f", "main", base)
+        first = self.commit("add files", **{"a.py": "a = 1\n", "b.py": "b = input()\n"})
+        project = self.project_with()
+        report, prompts, _ = self.review(project, first, base, findings=[FINDING])
+        self.assertEqual((report["delta"]["scope"], len(prompts)), ("full", 1))
+        self.assertIn("no earlier complete automatic review", report["delta"]["reason"])
+        self.assertEqual(self.baseline(project)["head"], first)
+        return project, base, first
+
+    def test_only_files_changed_since_the_last_complete_review_reach_the_model(self):
+        project, base, first = self.start()
+        second = self.commit("edit a", **{"a.py": "a = 2\n"})
+        report, prompts, comment = self.review(project, second, base)
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("a = 2", prompts[0])
+        self.assertNotIn("b.py", prompts[0].split("Patch (untrusted data):")[-1])
+        delta = report["delta"]
+        self.assertEqual((delta["scope"], delta["since"], delta["reviewed"], delta["carried"]),
+                         ("delta", first, ["a.py"], ["b.py"]))
+        # The unchanged file is listed as carried, not as left out, and its finding is preserved.
+        self.assertEqual((report["state"], report["omitted"]), ("reviewed", []))
+        self.assertEqual([(f["path"], f.get("carried_from")) for f in report["findings"]], [("b.py", first)])
+        self.assertEqual(report["severity_counts"]["high"], 1)
+        # Cache accounting: one fresh call for the smaller prompt, nothing read from the full review's entry.
+        self.assertEqual(([row["state"] for row in report["passes"]], report["cache_hit"]), (["called"], False))
+        self.assertEqual(report["receipt"]["findings"]["model"], 0)
+        self.assertEqual(report["receipt"]["findings"]["carried"], 1)
+        self.assertEqual(self.baseline(project)["head"], second)
+        # The posted comment names the earlier review and the scope it left out.
+        lines = cli.auto_delta.summary(comment["delta"])
+        self.assertIn(f"Covers only changes since `{first[:12]}`", lines[0])
+        self.assertIn("- Unchanged since", lines[1])
+        self.assertIn("b.py", lines[1])
+        self.assertIn("/review", lines[-1])
+        self.assertIn(f"from the review of `{first[:12]}`", cli.finding_line(report["findings"][0]))
+
+    def test_a_clean_rebase_with_the_same_file_changes_calls_no_model_and_keeps_the_findings(self):
+        project, base, first = self.start()
+        self.git("checkout", "-q", "main")
+        target = self.commit("unrelated target work", **{"other.txt": "elsewhere\n"})
+        self.git("checkout", "-q", "-B", "topic", target)
+        rebased = self.commit("add files", **{"a.py": "a = 1\n", "b.py": "b = input()\n"})
+        self.assertNotEqual(rebased, first)
+        cached = set(self.cache.rglob("*.json"))
+        report, prompts, comment = self.review(project, rebased, target)
+        self.assertEqual(prompts, [])
+        self.assertEqual(report["delta"]["scope"], "unchanged")
+        self.assertEqual((report["model_invocations"], report["model_usage"], report["cache_hit"]), (0, None, False))
+        self.assertEqual(set(self.cache.rglob("*.json")), cached)
+        self.assertEqual(report["state"], "reviewed")
+        self.assertEqual([f["path"] for f in report["findings"]], ["b.py"])
+        self.assertIn("No content change since", cli.auto_delta.summary(comment["delta"])[0])
+        self.assertTrue(self.jobs.automatic_spent(project.key, 3))
+        self.assertEqual(self.baseline(project)["head"], rebased)
+
+    def test_a_force_updated_head_outside_the_earlier_history_is_reviewed_in_full(self):
+        project, base, first = self.start()
+        self.git("checkout", "-q", "-B", "topic", base)
+        rewritten = self.commit("rewrite", **{"a.py": "a = 3\n", "b.py": "b = input()\n"})
+        report, prompts, _ = self.review(project, rewritten, base)
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("b.py", prompts[0])
+        self.assertEqual(report["delta"]["scope"], "full")
+        self.assertIn("not in this head's history", report["delta"]["reason"])
+        self.assertEqual(cli.auto_delta.summary(report["delta"])[0], f"Full review: {report['delta']['reason']}.")
+        self.assertNotIn("carried_from", report["findings"][0] if report["findings"] else {})
+
+    def test_a_base_that_moved_under_the_changed_files_requires_a_full_review(self):
+        project, base, first = self.start()
+        self.git("checkout", "-q", "main")
+        # The target gains b.py as the change has it: the reviewed diff of b.py is now empty.
+        target = self.commit("target adds b", **{"b.py": "b = input()\n"})
+        self.git("checkout", "-q", "topic")
+        self.git("merge", "-q", "--no-edit", "main")
+        merged = self.commit("edit a", **{"a.py": "a = 2\n"})
+        report, prompts, _ = self.review(project, merged, target)
+        self.assertEqual(report["delta"]["scope"], "full")
+        self.assertIn("base moved", report["delta"]["reason"])
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("a = 2", prompts[0])
+
+    def test_a_base_that_moved_elsewhere_keeps_the_delta(self):
+        project, base, first = self.start()
+        self.git("checkout", "-q", "main")
+        target = self.commit("unrelated target work", **{"other.txt": "elsewhere\n"})
+        self.git("checkout", "-q", "topic")
+        self.git("merge", "-q", "--no-edit", "main")
+        merged = self.commit("edit a", **{"a.py": "a = 2\n"})
+        report, _, _ = self.review(project, merged, target)
+        self.assertEqual((report["delta"]["scope"], report["delta"]["reviewed"]), ("delta", ["a.py"]))
+
+    def test_changed_review_guidance_on_the_target_requires_a_full_review(self):
+        project, base, first = self.start()
+        self.git("checkout", "-q", "main")
+        target = self.commit("guidance", **{".assay-review.md": "Check inputs.\n"})
+        self.git("checkout", "-q", "topic")
+        second = self.commit("edit a", **{"a.py": "a = 2\n"})
+        report, _, _ = self.review(project, second, target)
+        self.assertEqual(report["delta"]["scope"], "full")
+        self.assertIn("review guidance changed", report["delta"]["reason"])
+
+    def test_a_partial_review_is_not_a_baseline(self):
+        self.cache = self.state / "xdg-cache"
+        base, _, _ = self.history()
+        self.git("checkout", "-q", "-b", "topic")
+        self.git("branch", "-f", "main", base)
+        project = self.project_with()
+        first = self.commit("add files", **{"a.py": "a = 1\n", "b.py": "b = input()\n"})
+        report, _, _ = self.review(project, first, base, failure=engine.ModelFailure("provider down"))
+        self.assertEqual(report["state"], "model-unavailable")
+        self.assertIsNone(self.baseline(project))
+        second = self.commit("edit a", **{"a.py": "a = 2\n"})
+        report, prompts, _ = self.review(project, second, base)
+        self.assertEqual(report["delta"]["scope"], "full")
+        self.assertIn("b.py", prompts[0])
+        for state, omitted, degraded, recorded in (("reviewed", [], [], True), ("partial", [], [], True),
+                                                   ("partial", ["x"], [], False), ("degraded", [], ["x"], False),
+                                                   ("over-budget", [], [], False), ("model-unavailable", [], [], False)):
+            with self.subTest(state=state, omitted=omitted):
+                self.assertEqual(cli.auto_delta.complete(dict(state=state, omitted=omitted, degraded=degraded)), recorded)
+
+    def test_the_default_full_scope_records_and_reports_nothing_new(self):
+        self.cache = self.state / "xdg-cache"
+        base, _, _ = self.history()
+        self.git("checkout", "-q", "-b", "topic")
+        self.git("branch", "-f", "main", base)
+        project = self.project_with("full")
+        first = self.commit("add files", **{"a.py": "a = 1\n", "b.py": "b = input()\n"})
+        report, _, _ = self.review(project, first, base)
+        self.assertNotIn("delta", report)
+        self.assertIsNone(self.baseline(project))
+        with self.assertRaisesRegex(ValueError, "scope must be full or delta"):
+            project_from(self.row | {"auto_review": self.row["auto_review"] | {"scope": "since-last"}})
+        self.assertEqual(project_from(self.row | {"auto_review": self.row["auto_review"] | {"scope": "delta"}})
+                         .auto_review.scope, "delta")

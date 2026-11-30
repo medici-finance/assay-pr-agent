@@ -280,7 +280,8 @@ The default `manual` mode accepts review comments only unless an authorized requ
 "auto_review": {
   "mode": "on-push",
   "contributors": [12345],
-  "target_branches": ["main", "release/stable"]
+  "target_branches": ["main", "release/stable"],
+  "scope": "full"
 }
 ```
 
@@ -293,6 +294,18 @@ Authorized requesters can post `/review subscribe`, `/review unsubscribe`, or `/
 An automatic review refreshes its commands before recording the attempt, before each review pass, and before publishing. A stop found during a pass prevents further passes and publication. A provider request already in progress may finish and use tokens. Each refresh lists the change's conversation within 15 seconds. If the listing or a setting command's verification does not finish, the review stops before its next model call or write, as it does for a stop, and a later eligible poll can try a head that was not yet attempted.
 
 After a confirmed close, automatic reviews wait for a complete, verified read of the reopened conversation. Any preference command already present in that read could have preceded closure. The reply names the command to repost after the conversation has been checked. An undecided unsubscribe pauses automatic reviews until a newer confirmed command. A GitLab command from before the reopening that cannot be verified is tried three times after it; an unverified subscribe never holds the reopened change back, and after the third failure the command is dropped and the project default applies. GitLab preference checks run after ordinary review and shepherd work. Each pass shares one five-second deadline, and each verified note response is limited to 128 KiB. When verification runs out of time, the next poll can continue with other threads and notes. Preference replies can arrive on a later poll.
+
+#### Review only what changed since the last automatic review
+
+Add `"scope": "delta"` to a project's `auto_review` to have each automatic review cover only what changed since the last complete automatic review of the change. The default, `"full"`, reviews the whole change every time, as before. A delta review sees less of the change at once, so it can miss a defect that only shows across files; a `/review` comment always reviews the whole change and is not affected by this setting.
+
+A review is complete when its comment was posted and no changed file was left out, skipped for the token limit or lost to a failed pass. The reviewer records, for that review, the head, the target commit, the merge base, the review depth, the exact Git identity of each changed file (both modes and object IDs) and the findings. On the next automatic review of the change it compares the new change with that record, using commit and object IDs only:
+
+- **No content change.** Every changed file has the same identity as before, for example after a clean rebase that left the change's diff identical. No model is called and no tokens are spent. The comment says that nothing changed since the earlier review's head and repeats its findings.
+- **Delta.** The earlier head is an ancestor of the new head and the merge base did not change any file the change touches. Only the files whose identity changed are sent to the model, with their whole diff against the target. The comment says that it covers only changes since the earlier head's short SHA, names that review and when it ran, and lists the unchanged files it did not send to the model. Their earlier findings are kept and marked with the review that found them. The receipt counts them apart from this review's own findings.
+- **Full review, with the reason stated.** There is no earlier complete review, the review depth changed, the target's `.assay-review.md` guidance changed, the earlier head is not in the new head's history (a force-push or rewrite), the merge base moved and changed a file the change touches, a file left the change, or any of these could not be checked.
+
+A review that is incomplete is not recorded, so the next automatic review is compared with the last complete one. Every other rule above still applies: the once-per-head history, the monthly input allowance, the tier budget and the eligibility rechecks. A no-content review records its attempt like any other.
 
 ### Verify a repair with a targeted CI result
 
