@@ -347,11 +347,11 @@ def safe(row):
 
 
 def rows_within(rows, allowance):
-    kept, left, refused = [], allowance - 120, 0
     rows = list(rows)
+    # Every refused row is counted as refused, also one past the point where room ran out.
+    kept, left, refused = [], allowance - 120, sum(row is None for row in rows)
     for row in rows:
         if row is None:
-            refused += 1
             continue
         size = len(row.encode("utf-8")) + 1
         if size > left:

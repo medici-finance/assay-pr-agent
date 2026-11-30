@@ -444,6 +444,9 @@ class SecurityPostTests(unittest.TestCase):
         self.assertNotIn("omitted to fit", text)
         # When rows must go, they go from the end: a later, shorter row never jumps a longer one.
         self.assertEqual(security.rows_within(["a" * 200, "b"], 250), ["2 additional rows omitted to fit the comment limit."])
+        self.assertEqual(security.rows_within(["a" * 200, None], 250),
+                         ["1 rows left out: they held text the forge does not publish.",
+                          "1 additional rows omitted to fit the comment limit."])
 
     def test_rows_holding_text_the_forge_refuses_are_left_out_not_the_comment(self):
         issue = {"path": "app.py", "line": 1, "end_line": 1, "severity": "low", "title": "Mail ops@example.org",
