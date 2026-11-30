@@ -11,6 +11,7 @@ import sqlite3
 import sys
 
 import httpx
+import logging
 
 from .config import load_config
 from .credentials import APP_ID, INSTALL_ID
@@ -20,6 +21,7 @@ from .setup import apply_saved_setup, state_dir
 from .source import ReviewError, reviewer_token, valid_sha
 
 MAX_DELIVERY_BYTES = 2 * 1024 * 1024
+log = logging.getLogger(__name__)
 
 
 class RevalidationUnavailable(Exception):
@@ -110,6 +112,69 @@ def signed_head(database, job):
     if row is None or not valid_sha(row[0]):
         raise ValueError("A native rerun has no signed head")
     return row[0]
+
+
+def signed_repository(database, job):
+    """The immutable repository ID the signed delivery named."""
+    try:
+        with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            row = db.execute("SELECT repository FROM native_reruns WHERE project=? AND number=? AND comment=?",
+                             job).fetchone()
+    except sqlite3.Error as error:
+        raise RevalidationUnavailable from error
+    if row is None or not positive(row[0]):
+        raise ValueError("A native rerun has no signed repository")
+    return row[0]
+
+
+def pull_binding(project, number):
+    """The base repository ID and head of one pull request, from a single read of it. A renamed
+    repository answers with a redirect, which is refused, not followed."""
+    token = reviewer_token("github", project.slug, project.checkout)
+    response = httpx.get(f"https://api.github.com/repos/{project.slug}/pulls/{number}",
+                         headers={"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json"},
+                         follow_redirects=False, timeout=10)
+    response.raise_for_status()
+    pull = response.json()
+    return pull["base"]["repo"]["id"], pull["head"]["sha"]
+
+
+def failure_check(project, number, head):
+    """A failed check on the signed head, so the pull request shows that the rerun did not complete."""
+    return {"name": CHECK_NAME, "head_sha": head, "status": "completed", "conclusion": "failure",
+            "details_url": project.change_url(number),
+            "output": {"title": "Rerun did not complete",
+                       "summary": f"The requested rerun of the review of {head} did not complete. "
+                                  "Comment /review on the pull request to request a fresh review."}}
+
+
+def post_check(project, number, head, body):
+    token = reviewer_token("github", project.slug, project.checkout)
+    response = httpx.post(f"https://api.github.com/repos/{project.slug}/check-runs", json=body,
+                          headers={"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json"},
+                          follow_redirects=False, timeout=10)
+    response.raise_for_status()
+
+
+def notify_failure(database, project, job):
+    """Post the failed check, but only to the repository the delivery was signed for. Never raises."""
+    _, number, comment = job
+    try:
+        if project is None or project.provider != "github":
+            return False
+        expected = signed_repository(database, job)
+        # A same-named replacement repository must not receive the check: confirm the immutable ID first.
+        if current_repository_id(project) != expected:
+            log.warning("Native check rerun %d for %s #%d failed; its repository could not be confirmed, so no "
+                        "failed check was posted", -comment, project.key, number)
+            return False
+        head = signed_head(database, job)
+        post_check(project, number, head, failure_check(project, number, head))
+        return True
+    except (RevalidationUnavailable, ReviewError, httpx.HTTPError, OSError, ValueError, KeyError, sqlite3.Error):
+        log.warning("Native check rerun %d for %s #%d failed and its failed check could not be posted",
+                    -comment, project.key, number)
+        return False
 
 
 def still_authorized(database, project, job):

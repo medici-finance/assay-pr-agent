@@ -365,6 +365,8 @@ class Jobs:
                 status = "failed"
             # A summary kept for recovery does not complete a native rerun that failed without its check.
             fallback = job[2] > 0 or status != "failed"
+            stale = None if fallback else db.execute(
+                "SELECT head FROM requests WHERE project=? AND number=? AND comment=? AND status='started'", job).fetchone()
             # Parent-side rejection can also end an unstarted row.
             if not queued and fallback:
                 recovered = self.recover_published(db, job, confirmed=(published_head, status))
@@ -375,6 +377,8 @@ class Jobs:
                        (fallback, status, status, fallback, *job, "queued" if queued else "started"))
             row = db.execute("SELECT status, attempts, head FROM requests WHERE project=? AND number=? AND comment=?",
                              job).fetchone()
+        if stale and stale[0]:
+            self.clear_receipt(replacement_receipt(self.path.parent, job, stale[0]))
         if recovered:
             self.clear_receipt(recovered[2])
             if recovered[1] != published_head:
@@ -456,7 +460,9 @@ def run_review(project, number, state, tier="regular", comment=None, *, private_
             # A signed rerun reviews the head it was signed for and no other: pinning it also turns off
             # the moved-head retry, so a head that moved ends the rerun as failed, and /review is the fallback.
             argv.extend(["--forge-status", "--expected-head",
-                         native_rerun.signed_head(state / "requests.sqlite3", (project.key, number, comment))])
+                         native_rerun.signed_head(state / "requests.sqlite3", (project.key, number, comment)),
+                         "--expected-repository-id",
+                         str(native_rerun.signed_repository(state / "requests.sqlite3", (project.key, number, comment)))])
     env = dict(os.environ)
     if private_head is not None:
         env["REVIEW_FORGE_STATUS"] = "0"
@@ -713,6 +719,8 @@ def dispatch_review(project, state, jobs, job, runner, ack, *, allowed):
         return
     if status != "queued" and ack is not None and project is not None and not native:
         ack.finished(project, number, comment, status)
+    if native and status == "failed":
+        native_rerun.notify_failure(jobs.path, project, job)
     return status
 
 
@@ -779,7 +787,11 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
     finally:
         # Even if a later request fails the loop, a started row must not wait for a restart.
         if revalidations:
-            jobs.retry_native_validation(revalidations)
+            try:
+                jobs.retry_native_validation(revalidations)
+            except sqlite3.Error:
+                # Keep the exception that ended the loop; a restart reclaims the started rows.
+                log.exception("Native reruns awaiting revalidation could not be queued again")
     if queue is not None:
         try:
             # No private review runs between cycles. A temporary database outage may have

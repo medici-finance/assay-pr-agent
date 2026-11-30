@@ -198,6 +198,127 @@ class NativeRerunTests(unittest.TestCase):
             self.assertEqual(poll.run_review(self.project, 3, self.state, "regular", 91, with_head=True),
                              ("failed", self.head))
 
+    def test_child_carries_the_signed_repository_id_and_refuses_another(self):
+        # Review of f37afba (medium, Repository binding): a same-named replacement repository with the same
+        # pull request number and head must not be reviewed or published to.
+        native_rerun.enqueue(self.state, self.request())
+        report = dict(state="reviewed", publication="posted-or-already-present", forge_status="posted",
+                      head=self.head)
+        since = {self.project.key: datetime(2026, 1, 1, tzinfo=timezone.utc)}
+        with patch("cursor_pr.poll.poll_project"), patch.object(native_rerun, "still_authorized", return_value=True), \
+             patch("cursor_pr.poll.supervised", return_value=json.dumps(report).encode()) as child:
+            cycle(self.projects, self.state, self.jobs, since)
+        argv = child.call_args.args[0]
+        self.assertEqual(argv[argv.index("--expected-repository-id") + 1], "43")
+        args = cli.parser().parse_args(argv[4:])
+        args.forge_project = self.project
+        with patch.object(native_rerun, "pull_binding", return_value=(43, self.head)):
+            cli.confirm_repository(args, self.head)
+        for binding in ((44, self.head), (43, "b"*40)):
+            with self.subTest(binding=binding), patch.object(native_rerun, "pull_binding", return_value=binding), \
+                 self.assertRaisesRegex(cli.ReviewError, "repository"):
+                cli.confirm_repository(args, self.head)
+
+    def test_child_checks_the_repository_again_before_publishing(self):
+        item = self.request()
+        native_rerun.enqueue(self.state, item)
+        self.assertEqual(self.jobs.next(), self.job)
+        project = dict(provider="github", url=self.project.url, requester_ids=[42], checkout=str(self.state))
+        env = dict(CURSOR_REVIEW_POLLER_CHILD="1", REVIEW_STATE_DIR=str(self.state),
+                   REVIEW_FORGE_PROJECT=json.dumps(project), REVIEW_FORGE_STATUS="0")
+        argv = ["cursor-review", "--repo", str(self.state), "--change", "acme/repo#3", "--post",
+                "--forge-status", "--expected-head", self.head, "--expected-repository-id", "43",
+                "--max-input-tokens", "6000", "--queue", str(self.jobs.path), "--request", self.project.key, "3", "-82"]
+        report = dict(state="reviewed", head=self.head, provider="cursor", cursor_invocations=1, cursor_usage=None)
+        with patch.dict(os.environ, env, clear=True), patch("sys.argv", argv), patch("sys.stdout", new_callable=io.StringIO), \
+             patch("sys.stderr", new_callable=io.StringIO), \
+             patch.object(cli, "execute", return_value=(report, 0)), patch.object(cli, "publish") as publish, \
+             patch.object(native_rerun, "pull_binding", return_value=(44, self.head)):
+            self.assertEqual(cli.main(), 2)
+        publish.assert_not_called()
+        self.assertIn("use /review", native_rerun.enqueue(self.state, item))
+
+    def test_a_failed_rerun_posts_a_failed_check_on_its_signed_head(self):
+        native_rerun.enqueue(self.state, self.request())
+        report = dict(state="reviewed", publication="posted-or-already-present", forge_status="failed",
+                      head=self.head)
+        since = {self.project.key: datetime(2026, 1, 1, tzinfo=timezone.utc)}
+        with patch("cursor_pr.poll.poll_project"), patch.object(native_rerun, "still_authorized", return_value=True), \
+             patch.object(native_rerun, "current_repository_id", return_value=43), \
+             patch("cursor_pr.poll.supervised", return_value=json.dumps(report).encode()), \
+             patch.object(native_rerun, "post_check") as post:
+            cycle(self.projects, self.state, self.jobs, since)
+        post.assert_called_once()
+        project, number, head, body = post.call_args.args
+        self.assertEqual((project, number, head), (self.project, 3, self.head))
+        self.assertEqual((body["head_sha"], body["conclusion"], body["name"]), (self.head, "failure", native_rerun.CHECK_NAME))
+        self.assertIn("/review", body["output"]["summary"])
+
+    def test_no_failed_check_goes_to_a_repository_that_is_not_the_signed_one(self):
+        native_rerun.enqueue(self.state, self.request())
+        since = {self.project.key: datetime(2026, 1, 1, tzinfo=timezone.utc)}
+        for identity in (44, None, native_rerun.RevalidationUnavailable()):
+            with self.subTest(identity=identity):
+                import sqlite3
+                with sqlite3.connect(self.jobs.path) as db:
+                    db.execute("UPDATE requests SET status='queued', attempts=0")
+                lookup = dict(side_effect=identity) if isinstance(identity, Exception) else dict(return_value=identity)
+                with patch("cursor_pr.poll.poll_project"), patch.dict(os.environ, {native_rerun.APP_ID: "16",
+                                                                                     native_rerun.INSTALL_ID: "17"}), \
+                     patch.object(native_rerun, "current_repository_id", **lookup), \
+                     patch("cursor_pr.poll.supervised") as child, patch.object(native_rerun, "post_check") as post:
+                    cycle(self.projects, self.state, self.jobs, since)
+                child.assert_not_called()
+                post.assert_not_called()
+
+    def test_the_child_failure_path_settles_a_native_row_and_clears_its_receipt(self):
+        import sqlite3
+        from cursor_pr.source import replacement_receipt
+        item = self.request()
+        native_rerun.enqueue(self.state, item)
+        self.assertEqual(self.jobs.next(), self.job)
+        with sqlite3.connect(self.jobs.path) as db:
+            db.execute("UPDATE requests SET head=?, fallback_head=?, fallback_status='reviewed'", (self.head, self.head))
+        receipt = replacement_receipt(self.state, self.job, self.head)
+        receipt.parent.mkdir(parents=True, exist_ok=True)
+        receipt.write_text("reviewed")
+        project = dict(provider="github", url=self.project.url, requester_ids=[42], checkout=str(self.state))
+        env = dict(CURSOR_REVIEW_POLLER_CHILD="1", REVIEW_STATE_DIR=str(self.state),
+                   REVIEW_FORGE_PROJECT=json.dumps(project), REVIEW_FORGE_STATUS="0")
+        argv = ["cursor-review", "--repo", str(self.state), "--change", "acme/repo#3", "--post", "--forge-status",
+                "--max-input-tokens", "6000", "--queue", str(self.jobs.path), "--request", self.project.key, "3", "-82"]
+        with patch.dict(os.environ, env, clear=True), patch("sys.argv", argv), patch("sys.stderr", new_callable=io.StringIO), \
+             patch.object(cli, "run_request", side_effect=cli.ReviewError("forge unavailable")), \
+             patch.object(cli, "claim_head", return_value=None):
+            self.assertEqual(cli.main(), 2)
+        self.assertIn("use /review", native_rerun.enqueue(self.state, item))
+        self.assertFalse(receipt.exists())
+        # The poller clears it as well when it settles a native rerun itself.
+        with sqlite3.connect(self.jobs.path) as db:
+            db.execute("UPDATE requests SET status='started', fallback_head=?, fallback_status='reviewed'",
+                       (self.head,))
+        receipt.write_text("reviewed")
+        self.assertEqual(self.jobs.finish(self.job, "failed"), "failed")
+        self.assertFalse(receipt.exists())
+
+    def test_a_failing_requeue_does_not_hide_the_dispatch_error(self):
+        import sqlite3
+        native_rerun.enqueue(self.state, self.request())
+        later = dict(self.payload(), check_run=dict(self.payload()["check_run"], id=83))
+        native_rerun.enqueue(self.state, self.request(later))
+        since = {self.project.key: datetime(2026, 1, 1, tzinfo=timezone.utc)}
+
+        def dispatch(project, state, jobs, job, *args, **kwargs):
+            if job == self.job:
+                return "revalidate"
+            raise sqlite3.OperationalError("original dispatch failure")
+
+        with patch("cursor_pr.poll.poll_project"), patch("cursor_pr.poll.dispatch_review", side_effect=dispatch), \
+             patch.object(self.jobs, "retry_native_validation", side_effect=sqlite3.OperationalError("requeue failure")), \
+             self.assertLogs("cursor_pr.poll", "ERROR"), \
+             self.assertRaisesRegex(sqlite3.OperationalError, "original dispatch failure"):
+            cycle(self.projects, self.state, self.jobs, since)
+
     def test_parent_requires_the_replacement_check_even_if_the_summary_posted(self):
         item = self.request()
         native_rerun.enqueue(self.state, item)
