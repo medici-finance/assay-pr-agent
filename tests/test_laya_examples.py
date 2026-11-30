@@ -407,6 +407,9 @@ class ReadmeTests(unittest.TestCase):
         self.assertIn("set -e", block)
         self.assertIn("trap 'kubectl -n pr-agent delete pod laya-calibration-files --ignore-not-found' EXIT", block)
         self.assertNotIn("\nset -e", block)  # in the subshell only, never the reader's own shell
+        # The job runs only after the copy succeeded, never on examples a failed copy left behind.
+        (job,) = [l for l in readme.splitlines() if "create job --from=cronjob/laya-calibrate" in l]
+        self.assertTrue(job.lstrip().startswith(") &&"), job)
 
 
 if __name__ == "__main__":

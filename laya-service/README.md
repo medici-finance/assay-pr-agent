@@ -355,9 +355,8 @@ kubectl apply -n pr-agent -f k8s/laya/calibration-job.yaml
     --overrides='{"spec":{"securityContext":{"runAsNonRoot":true,"runAsUser":65532,"fsGroup":65532,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"files","image":"busybox:1.37","command":["sleep","3600"],"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}},"volumeMounts":[{"name":"data","mountPath":"/data"}]}],"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"laya-calibration"}}]}}'
   kubectl -n pr-agent wait --for=condition=Ready pod/laya-calibration-files --timeout=120s
   n=$(wc -c < examples.jsonl); kubectl -n pr-agent exec -i laya-calibration-files -- sh -c "umask 077 && cat > /data/examples.jsonl.tmp && test \$(wc -c < /data/examples.jsonl.tmp) -eq $n && mv -f /data/examples.jsonl.tmp /data/examples.jsonl" < examples.jsonl
-)
-# Fit, read the report, and install the result if it is good.
-kubectl -n pr-agent create job --from=cronjob/laya-calibrate laya-calibrate-now
+) && kubectl -n pr-agent create job --from=cronjob/laya-calibrate laya-calibrate-now
+# The job starts only if the copy succeeded. Read its report, and install the result if it is good.
 kubectl -n pr-agent logs -f job/laya-calibrate-now
 # (fetch /data/calibration.json through the same kind of pod, then)
 kubectl -n pr-agent create configmap laya-calibration --from-file=calibration.json \

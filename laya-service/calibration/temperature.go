@@ -62,9 +62,11 @@ type Example struct {
 	Orders [][]float64
 }
 
-// Calibrated is e's probabilities at temperature t, as a caller computes them.
+// Calibrated is e's probabilities at temperature t, as a caller computes them. At t = 1, with no
+// calibration loaded, a caller averages the service's raw answers: that is P, not the average of
+// each order renormalised, which rounding can put in a different order.
 func (e Example) Calibrated(t float64) []float64 {
-	if len(e.Orders) == 0 {
+	if len(e.Orders) == 0 || t == 1 {
 		return Apply(e.P, t)
 	}
 	out := make([]float64, len(e.P))
@@ -137,7 +139,8 @@ func Measure(examples []Example, t float64) Metrics {
 			// option of the calibrated average, and the answer given only breaks a tie.
 			// A raw tie moves by up to the rounding of each order once each is renormalised,
 			// so on a tie of the raw average the answer given wins within that.
-			if len(e.Orders) == 0 || q[e.Answer] >= q[best] || (rawTie(e) && q[e.Answer] >= q[best]-tieTolerance) {
+			// At t = 1 the pick is the service's recorded answer on the raw average.
+			if len(e.Orders) == 0 || t == 1 || q[e.Answer] >= q[best] || (rawTie(e) && q[e.Answer] >= q[best]-tieTolerance) {
 				best = e.Answer
 			}
 		}

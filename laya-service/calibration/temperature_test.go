@@ -230,3 +230,17 @@ func TestTheTieToleranceAppliesOnlyToARawTie(t *testing.T) {
 		t.Errorf("accuracy %v; without a raw tie the caller's pick b is judged", m.Accuracy)
 	}
 }
+
+func TestTheBaselineJudgesTheRawAverageAndItsPick(t *testing.T) {
+	// The reviewer's example: each order's rounded probabilities sum to 1.0001 and 0.9999. The
+	// raw average, which a caller without a calibration reads, puts a first (0.46245 vs 0.4624);
+	// renormalising each order would put b first. The uncalibrated baseline is the raw average.
+	orders := [][]float64{{0.9, 0.05, 0.0501}, {0.0249, 0.8748, 0.1002}}
+	ex := Example{P: []float64{0.46245, 0.4624, 0.07515}, Orders: orders, Label: 0, Answer: 0, Answered: true}
+	if m := Measure([]Example{ex}, 1); m.Accuracy != 1 {
+		t.Errorf("before accuracy %v; the raw average and the service's answer pick a, the right option", m.Accuracy)
+	}
+	if got, want := Measure([]Example{ex}, 1).NLL, -math.Log(Apply(ex.P, 1)[0]); math.Abs(got-want) > 1e-12 {
+		t.Errorf("before NLL %v, want the raw average's %v", got, want)
+	}
+}
