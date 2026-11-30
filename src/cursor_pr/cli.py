@@ -1966,7 +1966,7 @@ def review_and_publish(args, *, replacement=False, keep_original=False):
     elif not os.path.isdir(state_dir()):  # False, never an error, when the path cannot even be looked up.
         # Findings are tracked only in an existing directory: say so once, rather than fail after the post.
         report.pop("_outcome_plan", None)
-        if args.post:
+        if args.post and args.outcome_evidence:  # Only where a defect review would have tracked its findings.
             print(f"cursor-review: findings are not tracked: REVIEW_STATE_DIR {str(state_dir())!r} is not a directory "
                   "this review can reach", file=sys.stderr)
     elif args.post and args.outcome_evidence:

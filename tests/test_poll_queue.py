@@ -1034,15 +1034,13 @@ class SupervisorTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.state = Path(tmp.name)
         self.open = set()
-        # The supervisor keeps ignoring a signal it was started to ignore, as a shell's background job
-        # (and nohup) start it. Tests that expect a signal to stop it start it with the signal taken.
-        for number in (signal.SIGINT, signal.SIGHUP, signal.SIGQUIT):
-            before = signal.getsignal(number)
-            if before == signal.SIG_IGN:
-                signal.signal(number, signal.default_int_handler if number == signal.SIGINT else signal.SIG_DFL)
-                self.addCleanup(signal.signal, number, before)
+        # The supervisor keeps ignoring a signal it was started to ignore. A test run started as a shell's
+        # background job (or under nohup) ignores these, so the supervisor is started with them taken
+        # again, in the child only; the test that is about ignored signals passes them on.
+        self.ignored = [number for number in (signal.SIGINT, signal.SIGHUP, signal.SIGQUIT)
+                        if signal.getsignal(number) == signal.SIG_IGN]
 
-    def supervise(self, command, seconds=60, keep=(), grace=None, number=None):
+    def supervise(self, command, seconds=60, keep=(), grace=None, number=None, inherit_ignored=False):
         # Returns the supervisor and the end of the lifeline that the poller holds.
         lifeline, hold = os.pipe()
         if number is not None:  # The lifeline under the number it would have in a poller with many files open.
@@ -1058,8 +1056,15 @@ class SupervisorTests(unittest.TestCase):
             start = [sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv.pop(1)); import supervise\n"
                      f"supervise.GRACE_SECONDS = {grace}; sys.exit(supervise.main(sys.argv[1:]))",
                      str(poll.SUPERVISOR.parent), *argv]
+        ignored = [] if inherit_ignored else self.ignored
+
+        def taken():
+            for number in ignored:
+                signal.signal(number, signal.SIG_DFL)
+
         process = subprocess.Popen(start, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   text=True, pass_fds=(lifeline, *keep), process_group=0)
+                                   text=True, pass_fds=(lifeline, *keep), process_group=0,
+                                   preexec_fn=taken if ignored else None)
         os.close(lifeline)
         # Its group as well: a test that fails must leave nothing of it behind.
         self.addCleanup(lambda: [self.end(process.pid, how) for how in (os.kill, os.killpg)] and process.wait())
@@ -1162,7 +1167,7 @@ class SupervisorTests(unittest.TestCase):
             with self.subTest(signal=number.name):
                 before = signal.signal(number, signal.SIG_IGN)
                 try:
-                    process, hold = self.supervise(self.busy(number.name))
+                    process, hold = self.supervise(self.busy(number.name), inherit_ignored=True)
                 finally:
                     signal.signal(number, before)
                 started(self.state / number.name)
@@ -1196,10 +1201,10 @@ class SupervisorTests(unittest.TestCase):
         read, write = os.pipe()
         self.addCleanup(os.close, read)
         with open(write, "w", closefd=True) as stderr, patch.object(supervise.sys, "stderr", stderr):
-            supervise.say("cursor-review: " + "\u00e9" * 400)  # Over 511 bytes, cut between characters.
+            supervise.say("cursor-review:" + "\u00e9" * 400)  # 14 + 2n bytes: the 511-byte cut splits a character.
         written = os.read(read, 4096)
         self.assertLessEqual(len(written), 512)
-        self.assertTrue(written.decode("utf-8").startswith("cursor-review: \u00e9"))
+        self.assertTrue(written.decode("utf-8").startswith("cursor-review:\u00e9"))  # Strict: no split character.
         self.assertTrue(written.endswith(b"\n"))
         # Started with stderr closed, sys.stderr is None and descriptor 2 may belong to something else.
         with patch.object(supervise.sys, "stderr", None), patch.object(supervise.os, "write") as wrote:
