@@ -15,6 +15,9 @@ import (
 	"time"
 )
 
+// MaxFileBytes is the largest calibration file Read accepts; the job writes none larger.
+const MaxFileBytes = 1 << 20
+
 // Format names the calibration file layout this package writes and reads.
 const Format = "laya-service-calibration/v1"
 
@@ -75,6 +78,13 @@ type Split struct {
 	Train    int            `json:"train"`
 	Holdout  int            `json:"holdout"`
 	PerLabel map[string]int `json:"per_label"`
+	// HoldoutMissing and TrainMissing name the options with no example on that side: when an
+	// option's examples share texts with others, the split cannot always give it both. Its
+	// held-out figures are then not part of the check, which the others still make. They are
+	// for the job's report only, never written: the service's reader refuses unknown fields, so
+	// a new key in the file would make a rolled-back service refuse the whole calibration.
+	HoldoutMissing []string `json:"-"`
+	TrainMissing   []string `json:"-"`
 }
 
 // Comparison is one set of examples measured before and after the temperature.
@@ -174,11 +184,11 @@ func (f *File) Validate() error {
 // Read decodes and validates a calibration file. Unknown fields are refused, as the service
 // refuses them in a request: a misspelt key is an error, not a silently missing temperature.
 func Read(r io.Reader) (*File, error) {
-	data, err := io.ReadAll(io.LimitReader(r, 1<<20+1))
+	data, err := io.ReadAll(io.LimitReader(r, MaxFileBytes+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(data) > 1<<20 {
+	if len(data) > MaxFileBytes {
 		return nil, errors.New("calibration file is larger than 1 MiB")
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))

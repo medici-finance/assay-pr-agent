@@ -100,9 +100,14 @@ def threads(db, project, number):
     "pending"); stale says a fixed or dismissed was recorded on one of its earlier sightings,
     which a later review then repeated.
     """
-    seen = dict(db.execute("SELECT head, seen FROM reviewed_heads WHERE project=? AND number=?", (project, number)))
-    cited = {row[:5]: row[5] for row in db.execute(
-        'SELECT head, path, start, "end", digest, cited FROM findings WHERE project=? AND number=?', (project, number))}
+    # Rows of one change can sit under several spellings of its address; read them all, as the
+    # ledger's own readers do: a head is placed by its first review under any spelling.
+    keys = outcomes.spellings(db, project, number)
+    seen = {}
+    for head, at in db.execute(f"SELECT head, seen FROM reviewed_heads WHERE {outcomes.matching('project', keys)} "
+                               "AND number=?", (*keys, number)):
+        seen[head] = min(at, seen.get(head, at))
+    _, _, cited = outcomes.sightings(db, project, number)
     derived = outcomes.derive(db, project, number)
     recorded = outcomes.dispositions(db, project, number)
     current = outcomes.confirmed(derived, recorded)
@@ -159,7 +164,8 @@ def state_of(raw, path, line, cited_line=True):
     """The labelled state for one sighting, and whether its message was kept; (None, False) when
     its citation cannot be read. Key facts first; the message is cut to keep the whole under
     MAX_STATE_CHARS, then the verification lines and the cited line; title and file never."""
-    cited = outcomes.loaded(raw)
+    # outcomes.sightings() gives a citation folded from two spellings as a dict, others as JSON.
+    cited = raw if isinstance(raw, dict) else outcomes.loaded(raw)
     if not isinstance(cited, dict) or not line_text(cited.get("title")):
         return None, False
     def short(text):
@@ -200,7 +206,9 @@ def export(state, *, derived=True, cited_line=True, fmt="calibrate", now=None, l
     counts, rows = Counter(), []
     with closing(open_read_only(state)) as db:
         counts["dispositions_table"] = int(has_dispositions(db))
-        changes = db.execute("SELECT DISTINCT project, number FROM findings ORDER BY project, number").fetchall()
+        # One change under several spellings of its address is one change, named canonically.
+        changes = sorted({(outcomes.canonical(project), number) for project, number in
+                          db.execute("SELECT DISTINCT project, number FROM findings")})
         for project, number in changes:
             by_thread, latest_seen = threads(db, project, number)
             for thread in sorted(by_thread):
