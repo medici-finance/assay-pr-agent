@@ -230,6 +230,22 @@ The worker adopts same-repository source branches under the configured prefix. I
 
 Progress and terminal reasons survive in JSON files beside the private queue. A forge notice contains the reviewed SHA or repair commit and reserved input-token count. When the forge is unreachable, inspect the journal for the local receipt. A stop takes effect once the poller records it; a push already accepted by the forge remains in branch history. To disable the feature, stop the worker first, then remove the poller's handoff-directory setting and rotate or revoke the worker credential. Preserve the private volume to retain accounting history.
 
+### Review changes automatically
+
+The default `manual` mode accepts review comments only. Set `auto_review` on a project entry in `REVIEW_PROJECTS` or the persisted project roster to run automatic reviews for specific PR or MR authors and target branches.
+
+```json
+"auto_review": {
+  "mode": "on-push",
+  "contributors": [12345],
+  "target_branches": ["main", "release/stable"]
+}
+```
+
+`once-when-ready` starts one automatic review when the poller first sees an eligible non-draft change, including changes already open when you enable the mode. `on-push` reviews the first eligible head and each new eligible head the poller observes. The two modes use the same history. A previously attempted head is skipped even if the branch later returns to it. The review rebuilds the patch from the exact source and allowed target commits and groups hunks by their exact file path. Both revisions and their full history must be available to the reviewer. A missing commit, ambiguous merge base, or changed eligibility defers the attempt before inference. Managed reviews can fetch the exact source and target revisions and verify their full history in temporary checkouts. Automatic patch construction limits each Git read and source blob to 1 MiB and total Git output to 8 MiB. Use an explicit request if an automatic patch exceeds those limits. Automatic patch construction treats both commit blobs as text regardless of local Git attributes. A binary or undecodable patch counts as incomplete coverage. Checks and comparisons use the verified source and target histories. The reviewer rechecks the source head, target branch and eligibility before each model call, the summary, each status write and each individual inline comment. A later commit on the same target branch does not stop the review, which stays bound to the target commit it compared against. The reviewer records the attempt immediately before its first model call or summary, whichever comes first. If the change loses eligibility during scanning, a later eligible poll can retry the same head. Once either operation may have started, the attempt remains recorded across refusals and restarts. A refusal after the summary preserves the posted result. Explicit comment requests are independent of this history.
+
+Use exact target branch names and numeric author IDs. Only open, non-draft changes with a source branch in the target repository qualify. The allowlist checks the change author because polling observes the current head without reliably identifying the push actor. Each poll handles manual and shepherd requests before scanning a rotating set of open changes for up to ten seconds across projects. It dispatches at most one automatic review per cycle. Automatic requests use the project's default review depth (`default_tier`). Set the project to `manual` to disable new automatic attempts when the poller loads the changed roster. Restart after editing environment settings or a standalone roster.
+
 ### Verify a repair with a targeted CI result
 
 An operator can set `SHEPHERD_TARGETED_CHECKS` on the project worker to a JSON object of trusted CI producers and exact regression selectors. Use a producer whose CI definition and result metadata the changed branch cannot control. Keep the selected case, its fixtures and the CI definition outside `SHEPHERD_REPAIR_PATHS`: the worker cannot tell which files a selector depends on, so a repair that may edit them could make the case pass without changing the behavior.
