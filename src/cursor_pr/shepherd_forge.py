@@ -28,7 +28,7 @@ class Snapshot:
     human: bool
     ci_identities: tuple = ()
     behavior: tuple = ()
-    behavior_status: str = ""  # "pending" or "untrusted" when targeted results give no verdict.
+    behavior_status: str = ""  # "pending" or "untrusted-<cause>" when targeted results give no verdict.
 
 
 TRUSTED_SOURCES = ("push", "merge_request_event")  # Pipelines GitLab starts itself, without user variables.
@@ -38,11 +38,20 @@ class Pending(Exception):
     """The targeted results could not all be read within the snapshot's time budget."""
 
 
+def untrusted(project, target_branch, source):
+    """Why GitLab results of this pipeline cannot count, or "" when they can."""
+    if not target_config(project, target_branch):
+        return "untrusted-config"
+    # git push -o ci.variable=... still gives a push pipeline. Some GitLab releases apply the
+    # role only while user-defined variables are restricted, so both settings must say so.
+    if (project.get("ci_pipeline_variables_minimum_override_role") != "no_one_allowed"
+            or project.get("restrict_user_defined_variables") is not True):
+        return "untrusted-variables"
+    return "" if source in TRUSTED_SOURCES else "untrusted-source"
+
+
 def target_config(project, target_branch):
-    """Whether GitLab reads this project's CI definition from its own target branch, not the source branch,
-    and nobody can add pipeline variables (git push -o ci.variable=... still gives a push pipeline)."""
-    if project.get("ci_pipeline_variables_minimum_override_role") != "no_one_allowed":
-        return False
+    """Whether GitLab reads this project's CI definition from its own target branch, not the source branch."""
     value = project.get("ci_config_path")
     if not isinstance(value, str):
         return False
@@ -297,16 +306,12 @@ class Forge:
                                                     "body": note["body"][:1200]}, sort_keys=True))
         behavior, status = (), ""
         pipeline_id = pipeline.get("id")
-        if (self.targeted and type(pipeline_id) is int and pipeline_id > 0
-                and pipeline.get("project_id") == project["id"] and pipeline.get("sha") == head
-                and pipeline.get("status") in ("success", "failed")) and (
-                not target_config(project, mr["target_branch"]) or pipeline.get("source") not in TRUSTED_SOURCES):
-            # A source branch's CI definition could write any artifact: only the target branch's counts.
-            # A pipeline started by hand or through the API can carry variables its job script reads.
-            status = "untrusted"
-        elif (self.targeted and type(pipeline_id) is int and pipeline_id > 0
-                and pipeline.get("project_id") == project["id"] and pipeline.get("sha") == head
-                and pipeline.get("status") in ("success", "failed")):
+        completed = (type(pipeline_id) is int and pipeline_id > 0 and pipeline.get("project_id") == project["id"]
+                     and pipeline.get("sha") == head and pipeline.get("status") in ("success", "failed"))
+        if self.targeted and completed:
+            # A source branch's CI definition, or a variable its job script reads, could write any artifact.
+            status = untrusted(project, mr["target_branch"], pipeline.get("source"))
+        if self.targeted and completed and not status:
             deadline = time.monotonic() + self.TARGETED_SECONDS
             try:
                 jobs = self.targeted_get(f"/pipelines/{pipeline_id}/jobs?per_page=100", deadline)

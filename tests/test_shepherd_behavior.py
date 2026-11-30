@@ -149,7 +149,8 @@ class ShepherdBehaviorTests(unittest.TestCase):
                                           checks=[(*case, "failure")])}
         after = replace(self.snap, behavior=((*case, "success"),))
         self.assertIn("Behavior evidence:", behavior.evidence(record, after))
-        for status, text in (("pending", "pending"), ("untrusted", "target branch")):
+        for status, text in (("pending", "pending"), ("untrusted-config", "target branch"),
+                             ("untrusted-variables", "pipeline variables"), ("untrusted-source", "push or a merge")):
             with self.subTest(candidate=status):
                 receipt = behavior.evidence(record, replace(after, behavior_status=status))
                 self.assertNotIn("Behavior evidence:", receipt)
@@ -176,11 +177,15 @@ class ShepherdBehaviorTests(unittest.TestCase):
             behavior.evidence_paths(["src/service.py"], {"42/c": "x"}, ["src/service.py"])
         with self.assertRaisesRegex(ValueError, "SHEPHERD_REPAIR_PATHS"):
             behavior.evidence_paths(["src/"], {"42/c": "x"}, ["src/service.py"])
+        # Route folders, scoped fixtures and other printable names can be declared.
+        for path in ("app/[id]/page.test.tsx", "tests/@fixtures/", "spec/c++/cases.cc", "tests/two words.py"):
+            with self.subTest(path=path):
+                self.assertTrue(behavior.protected(path, behavior.evidence_paths([path], {"42/c": "x"}, [])))
         # A directory named without its slash still protects what is under it.
         self.assertTrue(behavior.protected("spec/regression/data.py",
                                            behavior.evidence_paths(["spec/regression"], {"42/c": "x"}, [])))
         for invalid in (["/etc/passwd"], ["../x.py"], ["a//b"], "src/x.py", [""], ["./tests/cases.py"],
-                        ["tests/./cases.py"], ["tests/../src/x.py"]):
+                        ["tests/./cases.py"], ["tests/../src/x.py"], ["tests/\nx.py"], ["tests\\x.py"]):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 behavior.evidence_paths(invalid, {"42/c": "x"}, [])
         self.assertEqual(behavior.evidence_paths([], {}, ["src/service.py"]), frozenset())

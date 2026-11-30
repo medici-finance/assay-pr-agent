@@ -15,10 +15,13 @@ NAMES_LIMIT = 512  # Bytes of case names in one receipt sentence.
 NAME_LIMIT = 120  # Bytes of one producer or selector name.
 STATUS = {
     "pending": "Behavior evidence pending: the targeted CI results on {side} could not all be read in time.",
-    "untrusted": ("Behavior evidence unavailable: GitLab results on {side} count only from jobs that the target "
-                  "branch's CI configuration defines."),
+    "untrusted-config": ("Behavior evidence unavailable: GitLab results on {side} count only from jobs that the "
+                         "target branch's CI configuration defines."),
+    "untrusted-variables": ("Behavior evidence unavailable: GitLab results on {side} count only when the project "
+                            "lets nobody set pipeline variables."),
+    "untrusted-source": ("Behavior evidence unavailable: GitLab results on {side} count only from a pipeline that "
+                         "a push or a merge request event started."),
 }
-PATH = re.compile(r"(?:[A-Za-z0-9_.][A-Za-z0-9_.-]*/)*[A-Za-z0-9_.][A-Za-z0-9_.-]*/?")
 
 
 def protected(path, declared):
@@ -34,7 +37,7 @@ def evidence_paths(rows, targeted, repair_paths):
     if not targeted:
         return frozenset()
     if (not isinstance(rows, list) or not 0 < len(rows) <= 64
-            or any(not isinstance(row, str) or len(row) > 240 or not PATH.fullmatch(row)
+            or any(not isinstance(row, str) or len(row) > 240 or not row.isprintable() or "\\" in row
                    or any(part in ("", ".", "..") for part in row.rstrip("/").split("/")) for row in rows)):
         raise ValueError(f"{PATHS_CONFIG} must list the repository files or directories (ending in /) "
                          f"that define the {CONFIG} cases")

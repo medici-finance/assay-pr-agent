@@ -786,7 +786,8 @@ class ForgeTests(unittest.TestCase):
                            selector=["loader", "reject"], outcome="success")}
         forge.get = Mock(side_effect=lambda path, **_: rows[path])
         trusted = {"id": 3, "path_with_namespace": "g/r", "ci_config_path": ".gitlab-ci.yml@g/r:main",
-                   "ci_pipeline_variables_minimum_override_role": "no_one_allowed"}
+                   "ci_pipeline_variables_minimum_override_role": "no_one_allowed",
+                   "restrict_user_defined_variables": True}
         evidence = forge.gitlab_snapshot(1, trusted).behavior
         self.assertEqual(evidence, (("test/focus", '["loader", "reject"]', "success"),))
         self.assertIn(path, [call.args[0] for call in forge.get.call_args_list])
@@ -822,7 +823,8 @@ class ForgeTests(unittest.TestCase):
                 schema=1, job_id=job["id"], pipeline_id=9, head=head, target=base,
                 selector=["loader", job["name"]], outcome="success")
         project_row = {"id": 3, "path_with_namespace": "g/r", "ci_config_path": ".gitlab-ci.yml@g/r:main",
-                       "ci_pipeline_variables_minimum_override_role": "no_one_allowed"}
+                       "ci_pipeline_variables_minimum_override_role": "no_one_allowed",
+                       "restrict_user_defined_variables": True}
         return forge, rows, project_row
 
     def test_gitlab_targeted_evidence_requires_the_target_branch_ci_configuration(self):
@@ -835,7 +837,7 @@ class ForgeTests(unittest.TestCase):
             with self.subTest(config=config):
                 forge.get.reset_mock()
                 snapshot = forge.gitlab_snapshot(1, dict(project, ci_config_path=config))
-                self.assertEqual((snapshot.behavior, snapshot.behavior_status), ((), "untrusted"))
+                self.assertEqual((snapshot.behavior, snapshot.behavior_status), ((), "untrusted-config"))
                 self.assertFalse(any("artifacts" in call.args[0] for call in forge.get.call_args_list))
 
     def test_gitlab_targeted_evidence_ignores_manually_started_pipelines(self):
@@ -849,7 +851,7 @@ class ForgeTests(unittest.TestCase):
             with self.subTest(source=source):
                 rows["/merge_requests/1"]["head_pipeline"]["source"] = source
                 snapshot = forge.gitlab_snapshot(1, project)
-                self.assertEqual((snapshot.behavior, snapshot.behavior_status), ((), "untrusted"))
+                self.assertEqual((snapshot.behavior, snapshot.behavior_status), ((), "untrusted-source"))
 
     def test_gitlab_targeted_evidence_requires_that_nobody_may_set_pipeline_variables(self):
         # git push -o ci.variable=... starts a push pipeline that still carries a variable the job can read.
@@ -858,7 +860,12 @@ class ForgeTests(unittest.TestCase):
         for role in (None, "developer", "maintainer", "owner"):
             with self.subTest(role=role):
                 snapshot = forge.gitlab_snapshot(1, dict(project, ci_pipeline_variables_minimum_override_role=role))
-                self.assertEqual((snapshot.behavior, snapshot.behavior_status), ((), "untrusted"))
+                self.assertEqual((snapshot.behavior, snapshot.behavior_status), ((), "untrusted-variables"))
+        # On some GitLab releases the role applies only while user-defined variables are restricted.
+        for restricted in (None, False):
+            with self.subTest(restricted=restricted):
+                snapshot = forge.gitlab_snapshot(1, dict(project, restrict_user_defined_variables=restricted))
+                self.assertEqual((snapshot.behavior, snapshot.behavior_status), ((), "untrusted-variables"))
 
     def test_no_head_pipeline_is_missing_evidence_not_untrusted(self):
         forge, rows, project = self.gitlab_targeted()
