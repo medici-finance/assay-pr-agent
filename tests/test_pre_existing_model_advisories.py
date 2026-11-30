@@ -193,7 +193,7 @@ class ModelAdvisoryLaneTest(unittest.TestCase):
         lighter = self.body(dict(heavy, findings=findings[:-3]))
         self.assertNotIn("shortened", lighter)
         self.assertIn("Pre-existing scanner advisories: 3 (limit 3).", lighter)
-        self.assertIn("pre-existing model advisory rows omitted from this comment.", lighter)
+        self.assertIn("lines of the pre-existing model advisory section omitted from this comment.", lighter)
         # Rows are kept in order: the shown model rows are the heading and the items right after it.
         shown = [line for line in lighter.splitlines() if "Advisory " in line]
         if shown:

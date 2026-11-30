@@ -1171,8 +1171,9 @@ def publish(address, head, report, *, project=None, state=None, recovery=None):
             text = text.removesuffix(ending) + fit_comment_rows(verification, spare, label) + ending
         # Pre-existing advisories come next, from what is left: they never shorten a finding or verification row.
         # Each section keeps its order, so an item never shows without the heading that qualifies it.
-        for rows, label in ((scanner_advisories, "pre-existing scanner advisory rows"),
-                            (model_advisories, "pre-existing model advisory rows")):
+        # The count is of lines (heading, items and omission reasons), not of advisories.
+        for rows, label in ((scanner_advisories, "lines of the pre-existing scanner advisory section"),
+                            (model_advisories, "lines of the pre-existing model advisory section")):
             spare = FORGE_COMMENT_BYTES - size_of(text)
             if rows and spare >= size_of(omission_notice(len(rows), label)):
                 text = text.removesuffix(ending) + fit_leading_rows(rows, spare, label) + ending
