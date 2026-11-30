@@ -103,7 +103,7 @@ spec:
             app.kubernetes.io/name: laya-calibrate
         spec:
           restartPolicy: Never
-          # The image is published for linux/amd64 only.
+          # Matches deployment.yaml: the pinned build is amd64-only (k8s/README.md).
           nodeSelector:
             kubernetes.io/arch: amd64
           automountServiceAccountToken: false
