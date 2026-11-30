@@ -188,7 +188,7 @@ def plan(baseline, files, read_git, *, head, target, merge_base, tier):
         return {"scope": "unchanged", "since": since, "recorded": baseline["recorded"], "reviewed": [],
                 "carried": sorted(files)}
     if since == head:
-        return full("the earlier review was of this head", baseline)
+        return full("the diff changed at the same head, so the target or merge base moved", baseline)
     ancestor = is_ancestor(read_git, since, head)
     if ancestor is None:
         return full(f"the earlier reviewed head {short(since)} is not available", baseline)

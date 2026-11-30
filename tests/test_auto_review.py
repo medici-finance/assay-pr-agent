@@ -1157,6 +1157,9 @@ class DeltaReviewTests(unittest.TestCase):
         same = cli.auto_delta.plan(baseline, files, lambda *args: b"", head=NEXT, target=HEAD, merge_base=HEAD,
                                    tier=reviewer)
         self.assertEqual(same["scope"], "unchanged")
+        moved = cli.auto_delta.plan(baseline, {"a.py": "100644 100644 3 2 M"}, lambda *args: b"", head=HEAD,
+                                    target=HEAD, merge_base=NEXT, tier=reviewer)
+        self.assertEqual(moved["reason"], "the diff changed at the same head, so the target or merge base moved")
         candidate = dict(head=HEAD, target=HEAD, merge_base=HEAD, tier=reviewer, files=files)
         with sqlite3.connect(":memory:") as db:
             cli.auto_delta.record(db, "p", 3, candidate, [FINDING])
