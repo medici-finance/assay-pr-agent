@@ -137,12 +137,15 @@ def summary(checks, sentence):
     names, size = [], 0
     for producer, selector in checks:
         name = f"{fence(clip(producer))} / {fence(clip(selector))}"
-        size += len(name.encode("utf-8")) + 2
+        size += len(name.encode("utf-8")) + (2 if names else 0)
         if size > NAMES_LIMIT:
             break
         names.append(name)
     rest = len(checks) - len(names)
-    listed = ", ".join(names) + (f", and {rest} more (truncated)" if rest else "")
+    if not names:
+        listed = f"{rest} not shown (truncated)"
+    else:
+        listed = ", ".join(names) + (f", and {rest} more (truncated)" if rest else "")
     return f" {sentence} Matching checks: {listed}."
 
 

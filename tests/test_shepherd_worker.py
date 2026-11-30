@@ -174,6 +174,27 @@ class WorkerTests(unittest.TestCase):
         baseline = self.record()["behavior_parent"]
         self.assertEqual((baseline["checks"], baseline["status"]), ([list((*check, "failure"))], ""))
 
+    @patch("cursor_pr.shepherd_worker.propose")
+    def test_a_kept_baseline_is_not_read_again(self, propose):
+        check = ("42/targeted", "loader/reject_missing_key")
+        self.forge.targeted = {check[0]: check[1]}
+        parent = self.snap.head
+        self.snap = replace(self.snap, behavior=((*check, "failure"),))
+        self.forge.snapshot.return_value = self.snap
+        self.reviewed(parent, [self.diagnostic(parent)])
+        first, second = "c"*40, "e"*40
+        self.repo.repair_commit.return_value = first
+        propose.return_value = Mock(status="proposed", patch=b"patch")
+        self.worker.process(self.job)
+        # Repairing our own candidate keeps the original baseline, so a pending read of it is not retried.
+        self.forge.snapshot.return_value = replace(self.snap, head=first, behavior=(), behavior_status="pending")
+        self.reviewed(first, [self.diagnostic(first, "unexpected indent")])
+        self.repo.repair_commit.return_value = second
+        self.forge.snapshot.reset_mock()
+        self.worker.process(self.job)
+        self.assertEqual(self.record()["behavior_parent"]["head"], parent)
+        self.assertEqual(self.forge.snapshot.call_count, 3)  # Start, before the proposal, before the push.
+
     def repair_changing(self, propose, changed):
         check = ("42/targeted", "loader/reject_missing_key")
         self.forge.targeted = {check[0]: check[1]}
@@ -764,7 +785,8 @@ class ForgeTests(unittest.TestCase):
                 path: dict(schema=1, job_id=21, pipeline_id=9, head=head, target=base,
                            selector=["loader", "reject"], outcome="success")}
         forge.get = Mock(side_effect=lambda path, **_: rows[path])
-        trusted = {"id": 3, "path_with_namespace": "g/r", "ci_config_path": ".gitlab-ci.yml@g/r:main"}
+        trusted = {"id": 3, "path_with_namespace": "g/r", "ci_config_path": ".gitlab-ci.yml@g/r:main",
+                   "ci_pipeline_variables_minimum_override_role": "no_one_allowed"}
         evidence = forge.gitlab_snapshot(1, trusted).behavior
         self.assertEqual(evidence, (("test/focus", '["loader", "reject"]', "success"),))
         self.assertIn(path, [call.args[0] for call in forge.get.call_args_list])
@@ -799,7 +821,8 @@ class ForgeTests(unittest.TestCase):
             rows[f"/jobs/{job['id']}/artifacts/assay-regression.json"] = dict(
                 schema=1, job_id=job["id"], pipeline_id=9, head=head, target=base,
                 selector=["loader", job["name"]], outcome="success")
-        project_row = {"id": 3, "path_with_namespace": "g/r", "ci_config_path": ".gitlab-ci.yml@g/r:main"}
+        project_row = {"id": 3, "path_with_namespace": "g/r", "ci_config_path": ".gitlab-ci.yml@g/r:main",
+                       "ci_pipeline_variables_minimum_override_role": "no_one_allowed"}
         return forge, rows, project_row
 
     def test_gitlab_targeted_evidence_requires_the_target_branch_ci_configuration(self):
@@ -827,6 +850,36 @@ class ForgeTests(unittest.TestCase):
                 rows["/merge_requests/1"]["head_pipeline"]["source"] = source
                 snapshot = forge.gitlab_snapshot(1, project)
                 self.assertEqual((snapshot.behavior, snapshot.behavior_status), ((), "untrusted"))
+
+    def test_gitlab_targeted_evidence_requires_that_nobody_may_set_pipeline_variables(self):
+        # git push -o ci.variable=... starts a push pipeline that still carries a variable the job can read.
+        forge, rows, project = self.gitlab_targeted()
+        forge.get = Mock(side_effect=lambda path, **_: rows[path])
+        for role in (None, "developer", "maintainer", "owner"):
+            with self.subTest(role=role):
+                snapshot = forge.gitlab_snapshot(1, dict(project, ci_pipeline_variables_minimum_override_role=role))
+                self.assertEqual((snapshot.behavior, snapshot.behavior_status), ((), "untrusted"))
+
+    def test_no_head_pipeline_is_missing_evidence_not_untrusted(self):
+        forge, rows, project = self.gitlab_targeted()
+        rows["/merge_requests/1"]["head_pipeline"] = None
+        forge.get = Mock(side_effect=lambda path, **_: rows[path])
+        snapshot = forge.gitlab_snapshot(1, project)
+        self.assertEqual((snapshot.behavior, snapshot.behavior_status), ((), ""))
+
+    def test_a_transient_failure_that_repeats_leaves_the_evidence_pending(self):
+        forge, rows, project = self.gitlab_targeted()
+        path = "/jobs/21/artifacts/assay-regression.json"
+        request = httpx.Request("GET", "https://gitlab.example" + path)
+
+        def get(path_, **_):
+            if path_ == path:
+                raise httpx.HTTPStatusError("busy", request=request, response=httpx.Response(503, request=request))
+            return rows[path_]
+
+        forge.get = Mock(side_effect=get)
+        snapshot = forge.gitlab_snapshot(1, project)
+        self.assertEqual((snapshot.behavior, snapshot.behavior_status), ((), "pending"))
 
     def test_gitlab_targeted_reads_share_one_deadline_and_report_pending(self):
         # Follow-up from #104 (medium, Polling Delays): one stalled artifact read after another held a snapshot.

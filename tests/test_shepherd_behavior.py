@@ -140,6 +140,8 @@ class ShepherdBehaviorTests(unittest.TestCase):
         listed = receipt.split("Matching checks: ", 1)[1]
         self.assertLessEqual(len(listed.encode("utf-8")), 600)
         self.assertEqual(listed.count("`") % 2, 0)  # Every code span is closed.
+        # A single name that cannot fit is counted, without an empty list before it.
+        self.assertEqual(behavior.summary([("42/" + "`" * 200, "`" * 200)], "S."), " S. Matching checks: 1 not shown (truncated).")
 
     def test_pending_or_untrusted_targeted_results_give_no_verdict(self):
         case = ("test/focus", '["loader", "reject"]')
