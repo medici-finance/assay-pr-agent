@@ -179,6 +179,8 @@ start() {
 	k delete pod "$HELPER" --wait
 	# Released before the patch, so a signal after it cannot have the cleanup delete a running
 	# fit; a patch that fails gives the name back here instead.
+	mv -f "$TMP" examples.jsonl
+	TMP=""
 	# The record first: a fit that runs must be fetchable. If it cannot be written, nothing is
 	# released, and the cleanup gives the name back.
 	if ! printf '%s %s\n' "$NS" "$uid" >calibration-job; then
@@ -198,8 +200,6 @@ start() {
 		exit 1
 	fi
 	RELEASING=""
-	mv -f "$TMP" examples.jsonl
-	TMP=""
 	echo "started $JOB ($uid); follow it with: kubectl -n $NS logs -f --pod-running-timeout=5m job/$JOB" >&2
 }
 

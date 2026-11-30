@@ -1202,7 +1202,7 @@ func TestOlderResultDirectoriesArePrunedToTheNewestN(t *testing.T) {
 		_ = os.WriteFile(filepath.Join(dir, "calibration.json"), []byte("{}"), 0o600)
 		_ = os.WriteFile(filepath.Join(dir, "origin"), []byte("scheduled\n"), 0o600)
 		at := now.Add(time.Duration(i-10) * time.Hour)
-		_ = os.Chtimes(dir, at, at)
+		_ = os.Chtimes(filepath.Join(dir, "calibration.json"), at, at)
 	}
 	_ = os.WriteFile(filepath.Join(root, "examples.jsonl"), []byte("x"), 0o600)
 	_ = os.MkdirAll(filepath.Join(root, "not-a-uid"), 0o700)
@@ -1283,7 +1283,10 @@ func TestAFailedWritePrunesNothing(t *testing.T) {
 	}
 }
 
-func TestScheduledRunsPruneOnlyScheduledResults(t *testing.T) {
+func TestEachOriginIsPrunedOnlyAmongItsOwn(t *testing.T) {
+	// Scheduled and manual results are counted apart, the run's own in its own kind: a scheduled
+	// run never pushes out a manual result, nor a manual run a scheduled one, and neither kind
+	// grows without bound. A result's age is its calibration.json's.
 	root := t.TempDir()
 	uid := func(i int) string { return fmt.Sprintf("00000000-0000-0000-0000-%012d", i) }
 	mk := func(i int, origin string, age time.Duration) {
@@ -1294,19 +1297,39 @@ func TestScheduledRunsPruneOnlyScheduledResults(t *testing.T) {
 			_ = os.WriteFile(filepath.Join(dir, "origin"), []byte(origin+"\n"), 0o600)
 		}
 		at := time.Now().Add(-age)
-		_ = os.Chtimes(dir, at, at)
+		_ = os.Chtimes(filepath.Join(dir, "calibration.json"), at, at)
+		_ = os.Chtimes(dir, time.Now(), time.Now()) // a touched directory does not make a result newer
 	}
-	mk(1, "manual", 5*time.Hour)    // a manual run's result: never pruned by a scheduled run
-	mk(2, "", 4*time.Hour)          // from before origins were recorded: left alone
-	mk(3, "scheduled", 3*time.Hour) // older scheduled: goes
-	mk(4, "scheduled", 2*time.Hour) // newest other scheduled: stays
+	mk(1, "manual", 9*time.Hour)    // oldest manual: goes
+	mk(2, "manual", 8*time.Hour)    // stays (the two newest manual)
+	mk(3, "manual", 7*time.Hour)    // stays
+	mk(4, "", 6*time.Hour)          // from before origins were recorded: left alone
+	mk(5, "scheduled", 3*time.Hour) // older scheduled: goes
+	mk(6, "scheduled", 2*time.Hour) // newest other scheduled: stays
 	mk(9, "scheduled", 0)
 	pruneResults(filepath.Join(root, uid(9)), 2, io.Discard)
-	for i, want := range map[int]bool{1: true, 2: true, 3: false, 4: true, 9: true} {
+	for i, want := range map[int]bool{1: false, 2: true, 3: true, 4: true, 5: false, 6: true, 9: true} {
 		_, err := os.Stat(filepath.Join(root, uid(i)))
 		if (err == nil) != want {
 			t.Errorf("%s: present %v, want %v", uid(i), err == nil, want)
 		}
+	}
+}
+
+func TestTheOriginIsWrittenBeforeTheResult(t *testing.T) {
+	// A run stopped between the two leaves no result without an origin, which nothing would prune.
+	h := newHarness(t, 400)
+	h.out = filepath.Join(h.dir, "00000000-0000-0000-0000-000000000099", "calibration.json")
+	write := writeFileFn
+	writeFileFn = func(path string, cal *calibration.File) error {
+		if _, err := os.Stat(filepath.Join(filepath.Dir(path), "origin")); err != nil {
+			t.Errorf("the result was written before its origin: %v", err)
+		}
+		return write(path, cal)
+	}
+	defer func() { writeFileFn = write }()
+	if code, _, stderr := h.run(t, "--min-per-label", "10"); code != exitOK {
+		t.Fatalf("exit %d: %s", code, stderr)
 	}
 }
 

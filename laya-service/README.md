@@ -375,12 +375,13 @@ name while one exists, and that refusal is the lock between operators. Each Job 
 result under a directory named by its own UID (`/data/<uid>/calibration.json`, from the pod's
 `batch.kubernetes.io/controller-uid` label, so Kubernetes 1.27 or later), so `fetch` reads exactly
 the result of the Job it names, whatever ran since. A scheduled run's result stays under its own UID too; the script
-fetches only `laya-calibrate-now`'s. Once a run has written its result, it keeps its own and the
-two newest other scheduled results and removes older scheduled ones (`--keep-results=3`): the job
-cannot ask the API which Jobs still exist, so age stands in. Each run records its origin beside
-its result: `start` labels its Job's pods `laya-calibrate/origin=manual`, so a manual result is
-never pruned by a scheduled run (`start` removes it with its Job). A run that fails to write
-removes nothing, and directories without a result or an origin are left alone. Each action stops at its first failed step
+fetches only `laya-calibrate-now`'s. Each run records its origin beside its result (`start` labels
+its Job's pods `laya-calibrate/origin=manual`; scheduled runs are `scheduled`). Once a run has
+written its result, it keeps the three newest results of each origin, its own counted in its own,
+and removes older ones (`--keep-results=3`): a scheduled run never pushes out a manual result nor
+the reverse, and neither kind grows without bound. The job cannot ask the API which Jobs still
+exist, so a result's age stands in. A run that fails to write removes nothing, and directories
+without a result or an origin are left alone. Each action stops at its first failed step
 and changes nothing after it:
 
 - `start` applies the manifest and refuses while the CronJob is not suspended. It stops,

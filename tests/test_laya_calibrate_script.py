@@ -186,8 +186,10 @@ class CalibrateScriptTests(unittest.TestCase):
             self.assertFalse([c for c in calls if c.startswith("-n pr-agent delete --raw")], after)
             self.assertIn("kubectl -n pr-agent delete job laya-calibrate-now", done.stderr, after)
             self.assertIn(after or "unknown", done.stderr, after)
-            # The record was written before the release, so a fit that did start can be fetched.
+            # The record and the examples were kept before the release, so a fit that did start
+            # can be fetched and its examples read.
             self.assertEqual(left["calibration-job"][0], "pr-agent uid-new\n", after)
+            self.assertEqual(left["examples.jsonl"][0], '{"text": "t"}\n', after)
 
     def test_a_record_that_cannot_be_written_releases_nothing(self):
         calls, done, _ = self.run_script("start", code=1, record_blocked=True)

@@ -125,17 +125,19 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, e env) in
 		fmt.Fprintf(stderr, "laya-calibrate: refused; no calibration written\n")
 		return exitRefused
 	}
-	if err := writeFileFn(opts.out, cal); err != nil {
-		fmt.Fprintf(stderr, "laya-calibrate: writing %s: %v\n", opts.out, err)
-		return exitInvalid // a retry would collect everything again to fail the same way
-	}
-	// Which kind of run wrote this result: scheduled runs prune only scheduled results.
+	// Which kind of run wrote this result, recorded first: a run stopped after writing the
+	// result must not leave one without an origin, which nothing would prune.
 	origin := opts.origin
 	if origin == "" {
 		origin = "scheduled"
 	}
 	if err := os.WriteFile(filepath.Join(filepath.Dir(opts.out), "origin"), []byte(origin+"\n"), 0o600); err != nil {
 		fmt.Fprintf(stderr, "laya-calibrate: recording the origin: %v\n", err)
+		return exitInvalid
+	}
+	if err := writeFileFn(opts.out, cal); err != nil {
+		fmt.Fprintf(stderr, "laya-calibrate: writing %s: %v\n", opts.out, err)
+		return exitInvalid // a retry would collect everything again to fail the same way
 	}
 	// Only once this run's result is in place: a run that failed to write removes nothing.
 	if opts.keepResults > 0 {
@@ -167,13 +169,14 @@ var uidDir = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4
 // writeFileFn writes the result; the tests stand in a failing one.
 var writeFileFn = writeFile
 
-// pruneResults keeps own and the newest keep-1 other scheduled results beside it (UID-named
-// directories holding a calibration.json whose origin file says "scheduled"), by modification
-// time, and removes the rest. A manual run's result, or one from before origins were recorded,
-// is never pruned here: calibrate.sh removes a manual result with its Job. The job
-// has no API access to ask which Jobs still exist, so age stands in. It does nothing unless own
-// is itself UID-named, leaves directories without a result (failed runs) alone, and only warns
-// on an error: housekeeping must not stop a calibration.
+// pruneResults removes older results beside own (UID-named directories holding a
+// calibration.json and an origin file), keeping for each origin, scheduled and manual, the newest
+// keep results, own counted in its own origin. Each kind is pruned only among its own, so a
+// scheduled run never pushes out a manual result nor the reverse, and neither grows without
+// bound. A result's age is its calibration.json's modification time. The job has no API access to
+// ask which Jobs still exist, so age stands in. It does nothing unless own is itself UID-named,
+// leaves directories without a result or an origin alone, and only warns on an error:
+// housekeeping must not stop a calibration.
 func pruneResults(own string, keep int, stderr io.Writer) {
 	root, self := filepath.Dir(own), filepath.Base(own)
 	if !uidDir.MatchString(self) {
@@ -185,36 +188,42 @@ func pruneResults(own string, keep int, stderr io.Writer) {
 		fmt.Fprintf(stderr, "laya-calibrate: --keep-results: %v\n", err)
 		return
 	}
-	type dir struct {
+	type result struct {
 		name string
 		at   time.Time
 	}
-	var others []dir
+	byOrigin := map[string][]result{}
 	for _, e := range entries {
-		if !e.IsDir() || e.Name() == self || !uidDir.MatchString(e.Name()) {
+		if !e.IsDir() || !uidDir.MatchString(e.Name()) {
 			continue
 		}
-		if _, err := os.Stat(filepath.Join(root, e.Name(), "calibration.json")); err != nil {
-			continue
-		}
-		if origin, err := os.ReadFile(filepath.Join(root, e.Name(), "origin")); err != nil || string(origin) != "scheduled\n" {
-			continue
-		}
-		info, err := e.Info()
+		info, err := os.Stat(filepath.Join(root, e.Name(), "calibration.json"))
 		if err != nil {
 			continue
 		}
-		others = append(others, dir{e.Name(), info.ModTime()})
+		origin, err := os.ReadFile(filepath.Join(root, e.Name(), "origin"))
+		if err != nil || (string(origin) != "scheduled\n" && string(origin) != "manual\n") {
+			continue
+		}
+		byOrigin[string(origin)] = append(byOrigin[string(origin)], result{e.Name(), info.ModTime()})
 	}
-	sort.Slice(others, func(i, j int) bool { return others[i].at.After(others[j].at) })
-	for i, d := range others {
-		if i < keep-1 {
-			continue
+	for _, results := range byOrigin {
+		// Own first, then newest first: own is always among those kept.
+		sort.Slice(results, func(i, j int) bool {
+			if (results[i].name == self) != (results[j].name == self) {
+				return results[i].name == self
+			}
+			return results[i].at.After(results[j].at)
+		})
+		for i, r := range results {
+			if i < keep || r.name == self {
+				continue
+			}
+			if err := os.RemoveAll(filepath.Join(root, r.name)); err != nil {
+				fmt.Fprintf(stderr, "laya-calibrate: --keep-results: %v\n", err)
+				continue
+			}
+			fmt.Fprintf(stderr, "laya-calibrate: removed the older result %s\n", r.name)
 		}
-		if err := os.RemoveAll(filepath.Join(root, d.name)); err != nil {
-			fmt.Fprintf(stderr, "laya-calibrate: --keep-results: %v\n", err)
-			continue
-		}
-		fmt.Fprintf(stderr, "laya-calibrate: removed the older result %s\n", d.name)
 	}
 }
