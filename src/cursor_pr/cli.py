@@ -611,7 +611,7 @@ def verification_floor(plans, files, cap, model):
 VERIFICATION_FLOOR_TEXT = 600
 
 
-def plan_model_advisories(plans, files, tier, budget, limit, reserve, spent, args, cap):
+def plan_model_advisories(plans, files, tier, budget, limit, reserve, spent, args, cap, *, decisive):
     """Add the request for pre-existing defects to the first review pass when the tier's budget has room.
 
     The room is what the planned prompts leave after the verification reserve, or the smallest
@@ -631,14 +631,18 @@ def plan_model_advisories(plans, files, tier, budget, limit, reserve, spent, arg
     size = row["estimated_input_tokens"] + added
     if tier != "regular":
         reserve = max(reserve, verification_floor(plans, files, cap, args.model))
+    # The retry admits a second attempt when its cost fits what the decisive passes leave of the budget
+    # (run_pass: cost <= budget - estimated_input_tokens). The safeguard uses that same calculation:
+    # the proposed-guidance prompt is not part of it.
+    cost = row["estimated_input_tokens"]
     retry = (tier == "regular" and args.retry_interrupted and not args.request
-             and getattr(args, "expected_head", None) is None and 2 * spent <= budget)
+             and getattr(args, "expected_head", None) is None and cost <= budget - decisive)
     room = budget - reserve - spent
     if size > limit:
         reason = f"token budget: the first prompt would be {size} input tokens, over its limit of {limit}"
     elif added > room:
         reason = f"token budget: the request needs {added} input tokens and the tier leaves {max(0, room)}"
-    elif retry and 2 * (spent + added) > budget:
+    elif retry and cost + added > budget - (decisive + added):
         reason = f"token budget: the request's {added} input tokens would leave no room to retry an interrupted pass"
     else:
         reason = None
@@ -2058,7 +2062,8 @@ def execute_review(args, verification_resources):
         spent = report["estimated_input_tokens"] + (proposed.get("estimated_input_tokens", 0)
                                                     if proposed.get("state") == "planned" else 0)
         report["pre_existing_model_advisories"], lane_row = plan_model_advisories(
-            plans, files, tier, budget, limit, reserve, spent, args, caps[first_tier])
+            plans, files, tier, budget, limit, reserve, spent, args, caps[first_tier],
+            decisive=report["estimated_input_tokens"])
         if lane_row is not None:
             report["estimated_input_tokens"] += report["pre_existing_model_advisories"]["estimated_input_tokens"]
     if static:
