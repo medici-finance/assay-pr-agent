@@ -38,7 +38,9 @@ PUBLIC = re.compile(rf"(?:{NAMESPACE}/)?{BASE}(?::{TAG}|@[0-9]{{3,8}})?(?:\[[0-9
 # address, a dotted host name ending a segment or before a port, and an OpenAI fine-tune (`ft:<base>:...`
 # or the legacy `<base>:ft-<org>-...`), which names its organization.
 ADDRESS = re.compile(r"(?:^|[^0-9])[0-9]{1,3}(?:\.[0-9]{1,3}){3}(?:[^0-9]|$)|\.[A-Za-z]{2,}(?::[0-9]+)?(?:/|$)"
-                     r"|(?:^|/)ft:|:ft-", re.IGNORECASE)
+                     r"|(?:^|/)ft:|:ft-"
+                     # A credential put in the model setting by mistake, by its well-known prefixes.
+                     r"|(?:^|[/:])(?:sk-|sk_|AKIA|ASIA|ghp_|gho_|ghs_|github_pat_|glpat-|xox[abpr]-|AIza)", re.IGNORECASE)
 # What the line shows for a model that ran under a name it may not publish. It has a space, so it never
 # matches PUBLIC and can never be a real model's name.
 CUSTOM = "custom model"

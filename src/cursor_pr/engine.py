@@ -1634,12 +1634,15 @@ def review(prompt, model, anchors, cache, source, *, limit=MAX_FINDINGS, timeout
                                    models=result.get("models") or (), answered=True) from err
         if parse is None and result.get("dropped") and not result["findings"]:
             return result, False  # A later request can retry a reply that yielded no usable findings.
+        file = None
         try:
             with tempfile.NamedTemporaryFile(dir=cache, mode="w", delete=False) as file:
                 json.dump(result, file)
             os.replace(file.name, path)
-        except OSError as err:
+        except Exception as err:
             # The model answered; only saving it failed. The failure still carries who answered.
+            if file is not None:
+                Path(file.name).unlink(missing_ok=True)
             err.answered, err.models = True, list(result.get("models") or ())
             raise
         return result, False

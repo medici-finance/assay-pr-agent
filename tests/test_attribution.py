@@ -186,6 +186,8 @@ class ReportedModelTests(unittest.TestCase):
             "gateway:4000/claude", "a:b:c", "x@y@z",
             "sk-abc123@gateway/claude", "alice@gateway/claude", "alice@gateway", "claude@latest",
             "ollama.k8s/llama3", "gw.corp1/claude", "llm.prod-cluster/claude", "team:x/claude",
+            "sk-abc123def456ghi789jkl012mno345pqr678stu901vwx", "AKIAIOSFODNN7EXAMPLE", "ghp_abcdefghijklmnop",
+            "gateway/sk-abc123", "glpat-abcdefghij", "xoxb-123-456",
         ]
         for name in withheld:
             with self.subTest(name=name):
@@ -212,7 +214,8 @@ class ReportedModelTests(unittest.TestCase):
         with patch.object(receipt, "attribution_line", side_effect=RuntimeError("boom")):
             for record, what in (({"models": []}, "no model call"),
                                  ({"models": [], "model_call_incomplete": True}, "model call did not complete"),
-                                 ({"models": [], "provider_default_model": True}, "custom model")):
+                                 ({"models": [], "provider_default_model": True}, "provider default model"),
+                                 ({"models": ["x"]}, "custom model")):
                 with self.subTest(record=record):
                     self.assertEqual(receipt.attribution(dict(record, agent_version="v0.11.0", provider="claude")),
                                      f"{LINK} · {what}.")
@@ -313,6 +316,15 @@ class InvokeTests(unittest.TestCase):
         self.assertEqual((row["models"], row.get("model_call_incomplete")), (["claude-sonnet-5-5"], None))
         self.assertEqual(receipt.models_record(args.models_used)["models"], ["claude-sonnet-5-5"])
 
+    def test_an_answer_that_cannot_be_encoded_for_the_cache_keeps_its_attribution(self):
+        answer = {"findings": [], "dropped": [], "models": ["claude-sonnet-5-5"], "odd": object()}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(engine, "invoke", return_value=answer):
+            with self.assertRaises(TypeError) as caught:
+                engine.review("prompt", None, {}, Path(tmp), "org/repo#1")
+            # The half-written temporary file is removed; only the lock remains.
+            self.assertEqual([p.suffix for p in Path(tmp).iterdir()], [".lock"])
+        self.assertEqual((caught.exception.answered, caught.exception.models), (True, ["claude-sonnet-5-5"]))
+
     def test_recording_never_fails_a_review(self):
         args, row = SimpleNamespace(model=None, models_used=[]), {"model_invocations": 1, "state": "called"}
         with patch.object(cli.providers, "public_model", side_effect=RuntimeError("boom")):
@@ -341,7 +353,8 @@ class InvokeTests(unittest.TestCase):
         raw = json.dumps({"type": "result", "modelUsage": {
             "claude-sonnet-5-5": {"inputTokens": 0, "outputTokens": 0, "costUSD": 0, "contextWindow": 200000,
                                   "maxOutputTokens": 32000},
-            "claude-haiku-4-5": {"inputTokens": 9, "contextWindow": 200000}}})
+            "claude-haiku-4-5": {"inputTokens": 9, "contextWindow": 200000},
+            "claude-cost-only": {"inputTokens": 0, "costUSD": 0, "contextWindow": 200000}}})
         self.assertEqual(engine.reported_models(raw, "claude"), ["claude-haiku-4-5"])
 
     def test_a_refused_answer_still_names_the_model_that_wrote_it(self):
