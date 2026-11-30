@@ -430,19 +430,26 @@ def quote_role(text, at, previous):
     as a docstring right under a def or class header. It closes after prose ending in a word that is not a
     keyword, or a full stop, or at the start of a line when a bracket, comma or dot follows. A comment or
     another quote before it on the row, a keyword, or anything else makes it None."""
-    before = STRING_PREFIX.sub("", text[:at]).rstrip()
+    raw = text[:at]
+    before = STRING_PREFIX.sub("", raw).rstrip()
+    prefixed = before != raw.rstrip()
     rest = text[at + 3:].lstrip()
     if "#" in before or any(quote in before for quote in "\"'"):
         return None  # The quote may sit in a comment or another string, which only a scan from the start can tell.
     if before:
+        if prefixed:
+            # A lone r, b or t may end a docstring's prose ("r, g, b"): a prefix counts only after = or (.
+            return "open" if before[-1] in "=(" else None
         if OPENER_BEFORE.search(before):
             return "open"
         if KEYWORD_BEFORE.search(before):
             return None
         return "close" if re.search(r"[A-Za-z0-9.!?)\]]$", before) and not re.search(r"=\s*\w+$", before) else None
+    if HEADER.match(previous) and not (rest[:1] and rest[0] in ")]},"):
+        return "open"  # A docstring under its header, even one that starts ".. deprecated::" or "...".
     if rest[:1] and rest[0] in ")]},.":
         return "close"
-    return "open" if HEADER.match(previous) else None
+    return None
 
 
 def starts_inside(kept, mark):
@@ -486,7 +493,7 @@ def scan_line(line, state):
             while index < length and line[index] != char:
                 index += 2 if line[index] == "\\" else 1
             if index >= length:
-                return None if line.rstrip("\n").endswith("\\") else "error"
+                return "error"  # Open at the end of the line, even continued with a backslash: not followed.
         index += 1
     return state
 
@@ -514,6 +521,8 @@ def python_stubs(file):
         roles = {mark: starts_inside(kept, mark) for mark in TRIPLES}
         if None in roles.values() or all(roles.values()):
             continue
+        if any(roles.values()) and all(any(mark in value for value in kept) for mark in TRIPLES):
+            continue  # A closing quote of one kind may sit inside a string of the other kind the hunk opened.
         state = next((mark for mark, inside in roles.items() if inside), None)
         index = 0
         while index < len(rows) and state != "error":

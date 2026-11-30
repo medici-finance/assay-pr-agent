@@ -119,6 +119,7 @@ class TestsClaimedTests(unittest.TestCase):
 
     def test_follow_ups_from_176_string_context_cases(self):
         D = '"' * 3
+        S = "'" * 3
 
         def hunk(*rows):
             body = "".join(rows)
@@ -151,13 +152,25 @@ class TestsClaimedTests(unittest.TestCase):
             # Docstring prose may end in "yield" right before its closing quote.
             "yield": hunk("+        # TODO: implement your parser here\n",
                           f"     Each item is what the step should yield{D}\n", " X = 1\n"),
+            # A closer of one kind inside a string of the other kind the hunk opened.
+            "mixed-kinds": hunk(f" PROMPT = {D}\n", f" Use {S} for code blocks.\n", "+def total(items) -> int:\n",
+                                "+    pass\n", f" {D}\n", " X = 1\n"),
+            # Docstring prose ending in a lone letter that looks like a string prefix.
+            "prefix-prose": hunk("+def f() -> int:\n", "+    pass\n", f"     Returns the channels r, g, b{D}\n",
+                                 " X = 1\n"),
+            # A docstring under a header that opens with a directive.
+            "directive": hunk(" def run():\n", f"     {D}.. deprecated:: 2.0\n", "+def hook() -> int:\n",
+                              "+    pass\n", f" {D}\n", " X = 1\n"),
             # An escaped quote does not close the string.
             "escaped": hunk(f" X = {D}\n", f"     write \\{D}\n", "+def f() -> int:\n", "+    pass\n",
                             f" {D}\n", " Y = 1\n"),
         }
         for name, patch_text in cases.items():
             with self.subTest(name=name):
-                self.assertEqual(stub_kinds(source.File("app/a.py", patch_text, "modified")), [])
+                file = source.File("app/a.py", patch_text, "modified")
+                # Each case is a readable patch, so an empty result is the rule's, not a parse failure's.
+                self.assertNotIn("stubs_unchecked", claims.check([file], "", "", "history"))
+                self.assertEqual(stub_kinds(file), [])
 
     def test_follow_ups_from_164_mixed_triple_quotes_leave_the_hunk_unread(self):
         patch_text = ('@@ -10,4 +10,6 @@\n     Example:\n+    # TODO: implement parsing\n     """\n'
