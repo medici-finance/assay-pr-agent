@@ -92,8 +92,11 @@ def screen(repo, base, paths):
               "max_commits": MAX_COMMITS}
     if not valid_sha(base):
         return dict(result, reason="no base commit")
-    # Like Qualgen's screen, only what cannot be a filename in a diff is held back.
-    wanted = sorted(path for path in paths if path and path.isprintable() and not path.startswith("/")
+    # Only what cannot be a filename in a diff is held back: control characters, which the forge comment
+    # and the NUL-separated log cannot carry, an absolute path and a parent step. Any other character
+    # Git takes in a name, a non-breaking space among them, is screened.
+    wanted = sorted(path for path in paths if path and not any(ord(c) < 32 or 127 <= ord(c) < 160 for c in path)
+                    and not path.startswith("/")
                     and ".." not in path.split("/"))
     screened = wanted[:MAX_PATHS]
     deadline = time.monotonic() + DEADLINE

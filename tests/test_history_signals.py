@@ -15,6 +15,14 @@ DAY = 86400
 BASE_TIME = 1_750_000_000
 
 
+def takes_since_as_filter():
+    """Whether this Git takes --since-as-filter (2.37 and later). An older one leaves signals unavailable."""
+    with tempfile.TemporaryDirectory() as tmp:
+        subprocess.run(["git", "init", "-q", tmp], check=True)
+        return subprocess.run(["git", "-C", tmp, "rev-list", "--all", "--since-as-filter=2000-01-01 00:00:00 +0000"],
+                              capture_output=True).returncode == 0
+
+
 class Repo:
     def __init__(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -40,6 +48,7 @@ class Repo:
         return self.git("rev-parse", "HEAD")
 
 
+@unittest.skipUnless(takes_since_as_filter(), "this Git does not take --since-as-filter (Git 2.37 or later)")
 class ScreenTests(unittest.TestCase):
     def setUp(self):
         self.repo = Repo()
@@ -220,6 +229,15 @@ class ScreenTests(unittest.TestCase):
         self.assertIn(kept[:12], result["advisories"][0]["detail"])
         self.assertEqual((result["commits_read"], result["truncated"]), (1, False))
 
+    def test_a_name_with_a_non_breaking_space_is_screened_and_control_characters_are_not(self):
+        name = "notes\u00a0v2.py"
+        first = self.repo.commit(name, "Revert the notes", days_before=2)
+        base = self.repo.commit("x.txt", "base", days_before=0)
+        result = history_signals.screen(self.repo.root, base, {name, "bell\x07.py", "c1\x85.py", "del\x7f.py"})
+        self.assertEqual(result["unscreened"], ["bell\x07.py", "c1\x85.py", "del\x7f.py"])
+        self.assertEqual([(a["path"], a["kind"]) for a in result["advisories"]], [(name, "revert-history")])
+        self.assertIn(first[:12], result["advisories"][0]["detail"])
+
     def test_checkout_log_settings_do_not_change_what_is_read(self):
         root = self.repo.commit("a.py", "Revert the first commit", days_before=3)
         self.repo.commit("a.py", "edit", days_before=2)
@@ -256,6 +274,24 @@ class ScreenTests(unittest.TestCase):
         with patch.object(history_signals, "DEADLINE", 0):
             self.assertEqual(history_signals.screen(self.repo.root, base, {"x.txt"})["reason"],
                              "history could not be read")
+
+
+class OlderGitTests(unittest.TestCase):
+    def test_a_git_that_refuses_since_as_filter_leaves_signals_unavailable(self):
+        repo = Repo()
+        self.addCleanup(repo.tmp.cleanup)
+        base = repo.commit("a.py", "Revert it", days_before=0)
+        real = history_signals.run
+
+        def older(args, **kw):
+            # What Git 2.36 does with an option it does not know.
+            if any(arg.startswith("--since-as-filter") for arg in args):
+                raise source.ReviewError("git log exited 128: fatal: unrecognized argument: --since-as-filter")
+            return real(args, **kw)
+        with patch.object(history_signals, "run", side_effect=older):
+            result = history_signals.screen(repo.root, base, {"a.py"})
+        self.assertEqual((result["state"], result["reason"], result["advisories"]),
+                         ("unavailable", "history could not be read", []))
 
 
 class ParseTests(unittest.TestCase):
