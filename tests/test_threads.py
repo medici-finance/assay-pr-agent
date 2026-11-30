@@ -517,6 +517,51 @@ class RefusalTests(Harness):
         self.assertIn("raised this finding again", forge.writes[-1][2])
         self.assertFalse(thread["resolved"])
 
+    def test_a_thread_gone_before_its_resolution_leaves_only_that_thread(self):
+        forge = self.setup_forge("github")
+        gone, kept = forge.thread(), forge.thread()
+        original = forge.github
+
+        def deleted(request, url, method):
+            if url.endswith("/graphql"):
+                payload = json.loads(request.content)
+                if "node(id:" in payload["query"] and payload["variables"]["id"] == gone["id"]:
+                    return httpx.Response(200, json={"errors": [{"type": "NOT_FOUND", "message": "gone"}]})
+            return original(request, url, method)
+        forge.github = deleted
+        with self.assertLogs("cursor_pr.threads", level="WARNING"):
+            report = self.run_twice("github")
+        self.assertEqual((report["thread_reconciliation"], report["threads_resolve_refused"], report["threads_resolved"]),
+                         ("done", 1, 1))
+        self.assertTrue(kept["resolved"])
+
+    def test_a_resolution_whose_answer_was_lost_still_respects_a_reopen(self):
+        forge = self.setup_forge("github")
+        thread = forge.thread()
+        original = forge.github
+
+        def lost(request, url, method):
+            response = original(request, url, method)
+            if url.endswith("/graphql") and json.loads(request.content)["query"].startswith("mutation"):
+                raise httpx.ReadTimeout("lost", request=request)
+            return response
+        forge.github = lost
+        with self.assertLogs("cursor_pr.threads", level="WARNING"):
+            self.assertEqual(self.run_twice("github")["thread_reconciliation"], "failed")
+        self.assertTrue(thread["resolved"])
+        thread["resolved"] = False  # Someone reopens it.
+        forge.github, forge.head = original, NEWER
+        plan, evidence = self.record("github", NEWER, [], NEW_PATCH, seen=3.0)
+        self.reconcile("github", plan, evidence)
+        self.assertFalse(thread["resolved"])
+
+    def test_a_quote_of_blank_lines_is_ambiguous(self):
+        cited = json.dumps({"source": ["", "  "], "unique": True, "complete": True, "context": ["a", "b"],
+                            "anchored": True, "title": "t", "message": "m"})
+        verdict = threads.evidence((OLD, "demo.py", 2, 3, "k"), cited, head=NEW, digests=set(),
+                                   shown={"demo.py": {1: "a"}}, complete={"demo.py"}, read=lambda path: "a\n")
+        self.assertEqual(verdict, "ambiguous")
+
     def test_a_graphql_refusal_to_resolve_counts_and_goes_on(self):
         forge = self.setup_forge("github")
         forge.thread(), forge.thread()

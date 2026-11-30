@@ -103,6 +103,8 @@ def evidence(sighting, cited, *, head, digests, shown, complete, read):
     if path not in complete:
         return "ambiguous"
     wanted = list(current["source"])
+    if not any(line.strip() for line in wanted):
+        return "ambiguous"  # Blank lines prove nothing either way.
     shown_lines = {other: {n: text.removesuffix("\n") for n, text in lines.items()} for other, lines in shown.items()}
     if any(contains(lines, wanted) for other, lines in shown_lines.items() if other != path):
         return "moved"
@@ -307,7 +309,7 @@ class GitHub:
 
     def current(self, thread):
         """The thread as the forge has it now, or None when it can no longer be read as ours."""
-        node = graphql(self.client, self.headers, THREAD_QUERY, {"id": thread["id"]}).get("node")
+        node = graphql(self.client, self.headers, THREAD_QUERY, {"id": thread["id"]}, refusal=Refused).get("node")
         return github_node(node, self.me) if isinstance(node, dict) else None
 
     def resolve(self, thread):
@@ -524,12 +526,18 @@ def reconcile(address, report, project, plan, evidence_args, state, totals, *, b
                         now = forge.current(thread)
                         if now is None or now["resolved"] or now["replied"] or not now["complete"]:
                             return False
+                        # Recorded before the write: a resolution whose answer is lost still counts
+                        # as this reviewer's, so a later reopen is respected.
+                        resolved.add(name)
+                        private_file(resolutions, "\n".join(sorted(resolved)))
                         forge.resolve(thread)
                         return True
                     done = []
                     if not refused(lambda: done.append(resolution()), "resolution", "resolve_refused") and done[0]:
                         totals["resolved"] = totals.get("resolved", 0) + 1
-                        resolved.add(name)
+                    elif name in resolved:
+                        # The forge turned it down: nothing was resolved, so the next head may try again.
+                        resolved.discard(name)
                         private_file(resolutions, "\n".join(sorted(resolved)))
 
 
