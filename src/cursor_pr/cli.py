@@ -1480,7 +1480,14 @@ def execute_review(args, verification_resources):
             except (ReviewError, OSError, ValueError, KeyError, TypeError, AttributeError,
                     subprocess.TimeoutExpired, httpx.HTTPError):
                 notes = None
-        raw = context.gather(args.tier, root, checkout, change, files, drifted, notes)
+        # A managed checkout compares with the default branch in place of the change's target. That is the
+        # base comparison only when the forge reports the target as the default branch, and the synced tip
+        # is the base commit the forge reported for this change: a sync that lags the target proves nothing.
+        default_target = (args.tier != "regular" and drifted.get("state") == "complete"
+                          and drifted.get("comparison") == "default branch" and bool(change.base_ref)
+                          and bool(change.base) and drifted.get("base") == change.base
+                          and guidance_target.forge_default_branch(getattr(args, "forge_project", None)) == change.base_ref)
+        raw = context.gather(args.tier, root, checkout, change, files, drifted, notes, default_target=default_target)
     go = None
     if args.go_report:
         go = go_report(args.go_report, change.head)
@@ -1816,8 +1823,9 @@ def execute_review(args, verification_resources):
         report["prompt_limit"] = deep_limit
     if all_findings_dropped:
         return dict(report, state="findings-dropped"), 2
-    unverified = tier != "regular" and any(f.get("verification_status") == "unverified" for f in findings)
-    lowered = ((has_text and report["delivered"] != tier) or report["verification"]["state"] == "unavailable" or unverified
+    # Degraded means less of the change was reviewed than was asked for. A finding the verifier left
+    # unverified is labelled so on its own and does not lower the coverage of the review.
+    lowered = ((has_text and report["delivered"] != tier) or report["verification"]["state"] == "unavailable"
                or any(row["state"] in ("failed", "monthly-budget-skipped") for row in passes))
     incomplete = bool(omitted or any(c["state"] != "complete" for c in [*checks, *static.values()]))
     if degraded or lowered:
