@@ -4,7 +4,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from cursor_pr import claims, cli, engine, forge_status, policy, sarif, source
+from cursor_pr import claims, cli, engine, forge_status, policy, sarif, settings, setup, source
+from cursor_pr.config import project_from
+from cursor_pr.poll import review_options
 
 HEAD = "a" * 40
 
@@ -37,6 +39,17 @@ class TestsClaimedTests(unittest.TestCase):
             with self.subTest(paths=[f.path for f in files]):
                 result = claims.check(files, "Add unit tests for the tokenizer", "Adds unit tests.", "author")
                 self.assertEqual(checks(result, "tests-claimed"), [])
+
+    def test_a_deleted_test_file_does_not_back_the_claim(self):
+        files = [added("src/app/cache.py", "x = 1"),
+                 source.File("tests/test_cache.py", "@@ -1 +0,0 @@\n-def test_cache(): pass\n", "removed")]
+        result = claims.check(files, "Fix cache", "Adds regression tests.", "author")
+        self.assertEqual(len(checks(result, "tests-claimed")), 1)
+
+    def test_tilde_fenced_blocks_are_not_read(self):
+        result = claims.check([added("src/app/cache.py", "x = 1")], "Fix cache",
+                              "Fixes the retry.\n~~~\nAdds regression tests.\n~~~", "author")
+        self.assertEqual(checks(result, "tests-claimed"), [])
 
     def test_the_title_can_make_the_claim(self):
         result = claims.check([added("src/app/cache.py", "x = 1")], "Add tests for the cache", "Small fix.", "author")
@@ -212,6 +225,16 @@ class StubTests(unittest.TestCase):
                   "        raise NotImplementedError"),
         ), [])
 
+    def test_review_mid_findings_on_f65f75f(self):
+        # A pass that only opens a body which goes on to return a value, and a raise quoted in a string.
+        self.assertEqual(stub_kinds(
+            added("app/a.py", "def total(items) -> int:", "    pass", "    return sum(items)"),
+            added("app/b.py", "snippet = \"raise ValueError('TODO')\""),
+        ), [])
+        # The body still counts when nothing follows the pass in it.
+        self.assertEqual(stub_kinds(added("app/c.py", "def total(items) -> int:", "    pass", "", "x = 1")),
+                         [("app/c.py", 1, "a new function whose whole body is pass")])
+
     def test_unreadable_patches_are_disclosed(self):
         missing = source.File("app/a.py", "", "modified", absent=True)
         broken = source.File("app/b.py", "not a patch", "modified")
@@ -309,10 +332,57 @@ class ReviewIntegrationTests(unittest.TestCase):
         self.assertEqual(report["change_claims"]["claims"], "failed")
         self.assertIn("Claim checks did not finish", post.call_args.args[3])
 
+    def test_the_checks_are_on_by_default(self):
+        os.environ.pop(claims.SETTING, None)
+        report, _, _, _ = self.review(self.change())
+        self.assertEqual(report["change_claims"]["state"], "checked")
+        self.assertEqual(len(report["change_claims"]["advisories"]), 3)
+
+    def test_the_setting_or_the_flag_turns_them_off(self):
+        for env, extra, reason in (("0", [], "turned off by REVIEW_CLAIM_CHECKS=0"),
+                                   (" 0 ", [], "turned off by REVIEW_CLAIM_CHECKS=0"),
+                                   ("1", ["--no-claim-checks"], "turned off by --no-claim-checks")):
+            with self.subTest(env=env, extra=extra), patch.dict(os.environ, {claims.SETTING: env}):
+                report, code, _, post = self.review(self.change(), extra=["--post", *extra])
+                self.assertEqual(report["change_claims"], {"state": "disabled", "reason": reason, "advisories": []})
+                self.assertNotIn("Change claim advisories", post.call_args.args[3])
+                self.assertEqual(code, 0)
+
+    def test_a_value_other_than_0_leaves_them_on(self):
+        for value in ("1", "", "yes", "off", "false"):
+            with self.subTest(value=value), patch.dict(os.environ, {claims.SETTING: value}):
+                report, _, _, _ = self.review(self.change())
+                self.assertEqual(report["change_claims"]["state"], "checked")
+
     def test_an_estimate_reports_the_advisories_without_a_model_call(self):
         report, code, prompts, _ = self.review(self.change(), extra=["--estimate"])
         self.assertEqual(prompts, [])
         self.assertEqual(len(report["change_claims"]["advisories"]), 3)
+
+
+class SettingTests(unittest.TestCase):
+    def test_the_setting_is_saved_as_an_on_or_off_choice_defaulting_on(self):
+        self.assertIn(claims.SETTING, setup.SETTINGS)
+        validate = settings.VALIDATORS[claims.SETTING]
+        self.assertEqual((validate("1", {}, None, {}), validate("0", {}, None, {})), ("1", "0"))
+        for value in ("yes", "", "off", "2"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                validate(value, {}, None, {})
+        field = next(row for row in settings.FIELDS if row["name"] == claims.SETTING)
+        self.assertEqual((field["default"], field["kind"]), ("1", "choice"))
+
+    def test_the_poller_passes_the_flag_only_when_the_setting_is_0(self):
+        with tempfile.TemporaryDirectory() as root:
+            project = project_from(dict(provider="github", url="https://github.com/acme/app", checkout=root,
+                                        requester_ids=[7]))
+            with patch.dict(os.environ):
+                os.environ.pop(claims.SETTING, None)
+                self.assertNotIn("--no-claim-checks", review_options(project, Path(root), "regular", None))
+                for value, expected in (("1", False), ("yes", False), ("0", True)):
+                    os.environ[claims.SETTING] = value
+                    for tier in ("regular", "mid", "max"):
+                        self.assertEqual("--no-claim-checks" in review_options(project, Path(root), tier, None), expected)
+                    self.assertNotIn("--no-claim-checks", review_options(project, Path(root), "visual", None))
 
 
 if __name__ == "__main__":

@@ -1461,6 +1461,8 @@ def parser():
     p.add_argument("--proposed-guidance-pass", action="store_true",
                    help="When the change edits an applicable .assay-review.md, run one more, advisory pass with the "
                         "change's own rules and report how its findings differ; it never affects the result")
+    p.add_argument("--no-claim-checks", action="store_true",
+                   help="Skip the zero-token checks of a change's own claims (also REVIEW_CLAIM_CHECKS=0)")
     p.add_argument("--estimate", action="store_true", help="Prepare the inputs and report cost estimate without calling the model")
     p.add_argument("--cache-dir", type=Path, default=Path(os.getenv("XDG_CACHE_HOME", Path.home()/".cache"))/"cursor-pr-review")
     p.add_argument("--post", action="store_true", help="Publish a head-bound summary with --change")
@@ -1885,9 +1887,10 @@ def execute_review(args, verification_resources):
     report["policy_findings"] = policy.findings(all_files)
     # The change's own claims, checked the same way: from the diff and description alone, as advisories.
     try:
-        report["change_claims"] = claims.check(all_files, change.title, change.description, claim_kind(args, change))
+        report["change_claims"] = (claims.disabled(claims_off) if (claims_off := claim_checks_off(args)) else
+                                   claims.check(all_files, change.title, change.description, claim_kind(args, change)))
     except Exception as error:  # noqa: BLE001 - an advisory never decides whether the review itself runs.
-        report["change_claims"] = {"claims": "failed", "reason": f"the claim checks failed: {type(error).__name__}",
+        report["change_claims"] = {"state": "failed", "claims": "failed", "reason": f"the claim checks failed: {type(error).__name__}",
                                    "advisories": []}
     report["review_rules"] = rule_report
     proposed_prompt = None
@@ -2076,6 +2079,15 @@ def execute_review(args, verification_resources):
         complete = {path for path, lines in coverage.items() if set(lines) == rendered[path][1].keys() and path not in unavailable}
         args.outcome_evidence = change.identity, change.head, findings, shown, complete
     return report, 2 if incomplete or degraded or lowered else 0
+
+
+def claim_checks_off(args):
+    """Why the claim checks are off, or None. Only `0` turns the setting off; unset or any other value leaves them on."""
+    if getattr(args, "no_claim_checks", False):
+        return "turned off by --no-claim-checks"
+    if os.getenv(claims.SETTING, "1").strip() == "0":
+        return f"turned off by {claims.SETTING}=0"
+    return None
 
 
 def claim_kind(args, change):

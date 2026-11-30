@@ -18,6 +18,7 @@ from unidiff.errors import UnidiffParseError
 from .scanners import fence, withheld
 from .source import TRUNCATED, ReviewError, hunks
 
+SETTING = "REVIEW_CLAIM_CHECKS"
 # Bounds on what one review reports, so a large change cannot flood the JSON or the comment.
 STUB_ROWS = 20
 SCOPE_PATHS = 10
@@ -96,7 +97,7 @@ HEDGES = re.compile(r"\b(?:ci|pipeline|no|not|none|without|never|n't|cannot|can'
 def sentences(text):
     """The description's prose, without templates, code, quotes and unticked boxes, split into sentences."""
     text = re.sub(r"<!--.*?(?:-->|$)", " ", text, flags=re.DOTALL)
-    text = re.sub(r"```.*?(?:```|$)", " ", text, flags=re.DOTALL)
+    text = re.sub(r"```.*?(?:```|$)|~~~.*?(?:~~~|$)", " ", text, flags=re.DOTALL)
     text = re.sub(r"`[^`\n]*`", " ", text)
     kept = [line for line in text.splitlines()
             if not re.match(r"\s*(?:[-*+]|\d+[.)])\s*\[\s\]", line) and not re.match(r"\s*>", line)]
@@ -233,12 +234,12 @@ def python_body(rows, index):
         signature += rows[position].value.rstrip("\n")
     # A one-line body after the colon on the signature line.
     inline = re.search(r"\)\s*(?:->[^:]*)?:\s*(\S.*)$", split_comment(rows[position].value.rstrip("\n"))[0])
-    body, todo, notes = [], False, []
+    body, todo, notes, start = [], False, [], None
     if inline:
         body = [inline.group(1).strip()]
     else:
         in_docstring = None
-        for row in rows[position + 1:]:
+        for start, row in enumerate(rows[position + 1:], position + 1):
             if not row.is_added:
                 return None
             text = row.value.strip()
@@ -266,7 +267,8 @@ def python_body(rows, index):
     statement = body[0]
     if re.fullmatch(r"pass\s*(?:#.*)?", statement):
         # A function promising a value, or marked unfinished, that does nothing.
-        if RETURNS_VALUE.search(split_comment(signature)[0]) or todo or TODO.search(statement):
+        if (RETURNS_VALUE.search(split_comment(signature)[0]) or todo or TODO.search(statement)) \
+                and not continues(rows, start):
             return "a new function whose whole body is pass"
         return None
     # With a message of its own, NotImplementedError usually explains an operation left unsupported on purpose.
@@ -276,8 +278,35 @@ def python_body(rows, index):
     return None
 
 
+def continues(rows, start):
+    """Whether the body that opens at rows[start] holds another statement, or may: a row the patch does not add
+    before the body ends leaves it unknown. A one-line body (start None) holds nothing more."""
+    if start is None:
+        return False
+    indent = indentation(rows[start].value)
+    for row in rows[start + 1:]:
+        text = row.value.strip()
+        if not text:
+            continue
+        if indentation(row.value) < indent:
+            return False
+        if not row.is_added or not text.startswith("#"):
+            return True
+    return False
+
+
+def indentation(text):
+    return len(text) - len(text.lstrip(" \t"))
+
+
 C_LIKE = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".rs", ".c", ".h", ".cc", ".cpp", ".hpp", ".cs", ".java",
           ".kt", ".kts", ".go", ".swift", ".scala", ".dart", ".php")
+
+
+def raised(code):
+    """Whether a RAISED match starts outside every quoted string, so `"raise ValueError('TODO')"` is data."""
+    quoted = [match.span() for match in QUOTED.finditer(code)]
+    return any(not any(begin <= match.start() < end for begin, end in quoted) for match in RAISED.finditer(code))
 
 
 def split_comment(text, hash_comments=True, slash_comments=True):
@@ -322,7 +351,7 @@ def file_stubs(file):
                     if file.path.endswith(suffixes) and pattern.search(QUOTED.sub('""', code)):
                         kind = label
                         break
-            if kind is None and RAISED.search(code):
+            if kind is None and raised(code):
                 kind = "an error raised as a placeholder"
             if kind is None and not python and "501" not in code and NOT_IMPLEMENTED.search(code):
                 kind = "an error saying the code is not implemented"
@@ -362,14 +391,16 @@ def check(files, title, description, kind):
     if kind == "author" and not description:
         kind = "missing"
     advisories = []
-    result = {"claims": "checked" if kind == "author" else "skipped"}
+    result = {"state": "checked", "claims": "checked" if kind == "author" else "skipped"}
     if kind != "author":
         result["reason"] = SKIPPED.get(kind, SKIPPED["missing"])
         result["description"] = kind
     else:
         claim = tests_claim(title, description)
+        # A deleted test file is not evidence that tests were added or updated.
+        present = [f for f in files if f.status not in ("removed", "deleted", "D")]
         if claim is not None and not any(is_test(f.path) or INLINE_TEST.search(f.patch or "") or f.patch_unavailable
-                                         for f in files):
+                                         for f in present):
             advisories.append({"check": "tests-claimed", "claim": claim[:CLAIM_CHARS],
                                "detail": "The description says tests were added or updated, "
                                          "and no changed path looks like a test."})
@@ -389,6 +420,11 @@ def check(files, title, description, kind):
     return result
 
 
+def disabled(reason):
+    """The report when the operator turned the checks off: no check ran, and the comment shows nothing."""
+    return {"state": "disabled", "reason": reason, "advisories": []}
+
+
 def shown(path, limit=200):
     text = " ".join(path.splitlines())
     return "a withheld identifier" if withheld(text) else fence(text, limit)
@@ -396,7 +432,7 @@ def shown(path, limit=200):
 
 def summary(result):
     """Rows for the posted comment. A clean result says nothing; a truncated description always says why."""
-    if not result:
+    if not result or result.get("state") == "disabled":
         return []
     advisories = result.get("advisories", [])
     truncated = result.get("description") == "truncated"
