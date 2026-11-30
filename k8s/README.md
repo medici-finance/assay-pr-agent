@@ -122,7 +122,8 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
 
 - Image: `ghcr.io/medici-finance/assay-pr-agent-laya` (public; linux/amd64 only;
   the Deployment sets `nodeSelector: kubernetes.io/arch: amd64`), published by
-  `.github/workflows/laya-container.yml` from `main` only. The weights, ONNX Runtime and the
+  `.github/workflows/laya-container.yml` from `main` (`main`, `latest`,
+  `sha-<commit>`) and from `v*` release tags (`vX.Y.Z` and `sha-<commit>`). The weights, ONNX Runtime and the
   exported graph are in the image; the pod downloads nothing.
 - The image is pinned once, on the `image:` line in `k8s/laya/deployment.yaml`,
   as a published build's `sha-<commit>` tag plus its digest
@@ -133,7 +134,11 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
   `sha-<commit>: digest: sha256:…`; the registry has them too), replace that
   line, and apply. Change the tag and the digest together, from the same
   publish: the runtime pulls by digest and ignores the tag, so a new tag on an
-  old digest still runs the old build.
+  old digest still runs the old build. To run a release, the same tag as the
+  reviewer image, pin `…-laya:vX.Y.Z@sha256:<digest>` with the digest that
+  release's publish printed. A release tag published before this workflow
+  handled tags can be built from the Actions tab: run "Publish Laya service
+  container" with that tag as the ref.
 
   ```sh
   kubectl apply -k k8s/laya

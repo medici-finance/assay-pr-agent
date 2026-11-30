@@ -109,15 +109,40 @@ class PublishOrderTests(unittest.TestCase):
         self.assertLess(smoke, script.index("docker push"))
         self.assertLess(smoke, script.index("docker tag"))
 
-    def test_only_main_reaches_the_publishing_job(self):
+    def publish_condition(self, event, ref):
+        """Evaluates the publish job's `if:` for one event and ref. The expression may use only
+        github.event_name, github.ref, ==, &&, ||, parentheses and startsWith."""
         workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "laya-container.yml").read_text())
-        publish = workflow["jobs"]["publish"]
-        condition = re.sub(r"\s+", " ", publish["if"])
-        self.assertIn("github.ref == 'refs/heads/main'", condition)
-        self.assertIn("github.event_name == 'push'", condition)
-        self.assertIn("github.event_name == 'workflow_dispatch'", condition)
-        self.assertNotIn("pull_request", condition)
-        self.assertEqual(publish["permissions"], {"contents": "read", "packages": "write"})
+        expression = re.sub(r"\s+", " ", workflow["jobs"]["publish"]["if"]).strip()
+        python = expression.replace("&&", " and ").replace("||", " or ")
+        python = re.sub(r"startsWith\(", "_starts(", python)
+        self.assertRegex(python, r"^[\sA-Za-z_.()'=,/*-]+$", "unexpected syntax in the publish condition")
+        names = {"github": type("G", (), {"event_name": event, "ref": ref}),
+                 "_starts": lambda text, prefix: text.startswith(prefix)}
+        return eval(python, {"__builtins__": {}}, names)
+
+    def test_only_main_and_release_tags_reach_the_publishing_job(self):
+        allowed = [("push", "refs/heads/main"), ("workflow_dispatch", "refs/heads/main"),
+                   ("push", "refs/tags/v0.10.0"), ("workflow_dispatch", "refs/tags/v0.10.0")]
+        refused = [("pull_request", "refs/heads/main"), ("pull_request", "refs/pull/1/merge"),
+                   ("push", "refs/heads/feature"), ("workflow_dispatch", "refs/heads/feature"),
+                   ("push", "refs/tags/release-1"), ("workflow_dispatch", "refs/tags/x0.1")]
+        for event, ref in allowed:
+            with self.subTest(event=event, ref=ref):
+                self.assertTrue(self.publish_condition(event, ref))
+        for event, ref in refused:
+            with self.subTest(event=event, ref=ref):
+                self.assertFalse(self.publish_condition(event, ref))
+        workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "laya-container.yml").read_text())
+        self.assertEqual(workflow["jobs"]["publish"]["permissions"], {"contents": "read", "packages": "write"})
+
+    def test_release_tags_trigger_a_publish(self):
+        # GitHub does not apply path filters to tag pushes, so a v* tag always publishes.
+        workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "laya-container.yml").read_text())
+        push = workflow[True]["push"]  # PyYAML reads the key `on` as True
+        self.assertEqual(push["branches"], ["main"])
+        self.assertEqual(push["tags"], ["v*"])
+        self.assertIn("laya-service/**", push["paths"])
 
     def test_the_pull_request_job_has_no_write_token_or_secret(self):
         text = (ROOT / ".github" / "workflows" / "laya-container.yml").read_text()

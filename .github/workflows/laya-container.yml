@@ -2,6 +2,9 @@ name: Publish Laya service container
 on:
   push:
     branches: [main]
+    # Release tags publish as ghcr.io/<repo>-laya:vX.Y.Z, like the reviewer image.
+    # GitHub does not apply the paths filter below to tag pushes.
+    tags: ['v*']
     paths:
       - 'laya-service/**'
       - 'ci/publish-image.sh'
@@ -41,11 +44,12 @@ jobs:
           ci/smoke-laya.sh laya-service:pr
 
   publish:
-    # The package-write token and the publishing runner are for main only: a manual run from
-    # any other ref, or any pull request, never reaches this job.
+    # The package-write token and the publishing runner are for main and v* release tags
+    # only (a push, or a manual run to publish an existing tag): a run from any other
+    # branch or tag, or any pull request, never reaches this job.
     if: >-
-      github.ref == 'refs/heads/main' &&
-      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ${{ vars.CONTAINER_RUNNER || 'ubuntu-latest' }}
     permissions:
       contents: read

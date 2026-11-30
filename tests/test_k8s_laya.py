@@ -13,7 +13,8 @@ import yaml
 
 LAYA = Path(__file__).resolve().parent.parent / "k8s" / "laya"
 IMAGE = "ghcr.io/medici-finance/assay-pr-agent-laya"
-PINNED = r"^%s:sha-[0-9a-f]{40}@sha256:[0-9a-f]{64}$" % re.escape(IMAGE)
+# A published build: its sha-<commit> tag or a release tag, always with its digest.
+PINNED = r"^%s:(sha-[0-9a-f]{40}|v[0-9]+\.[0-9]+\.[0-9]+)@sha256:[0-9a-f]{64}$" % re.escape(IMAGE)
 
 
 def laya_section(readme):
@@ -129,6 +130,8 @@ class LayaManifestTests(unittest.TestCase):
         self.assertIn("`image:` line in `k8s/laya/deployment.yaml`", section)
         self.assertNotIn("kustomize edit", section)
         self.assertIn("```sh\n  kubectl apply -k k8s/laya\n  ```", section)
+        # A release pins the release tag with its digest, the same tag as the reviewer image.
+        self.assertIn(":vX.Y.Z@sha256:<digest>", section)
         for block in re.findall(r"```sh\n(.*?)```", section, re.S):
             self.assertNotRegex(block, r"\bsed\b|\.bak\b", "text edits of the manifests in a pasted block")
 
