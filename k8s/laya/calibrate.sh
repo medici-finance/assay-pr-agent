@@ -5,6 +5,8 @@
 #   k8s/laya/calibrate.sh start     export the examples, copy them to the job's volume, start a fit
 #   k8s/laya/calibrate.sh fetch     after that fit completed: copy its result to ./calibration.json
 #   k8s/laya/calibrate.sh install   put ./calibration.json in the laya-calibration ConfigMap, restart laya
+#   k8s/laya/calibrate.sh prune     list the result directories on the volume whose Job is gone
+#   k8s/laya/calibrate.sh prune --yes   and remove them
 #
 # The fit is the Job laya-calibrate-now: one name, so Kubernetes refuses a second while it
 # exists, and that refusal is the lock between operators. The Job writes its result under a
@@ -75,8 +77,21 @@ cleanup() {
 }
 
 usage() {
-	echo "usage: $0 start | fetch | install" >&2
+	echo "usage: $0 start | fetch | install | prune [--yes]" >&2
 	exit 2
+}
+
+# regular_or_absent PATH...: refuse a local file this script replaces that is not a regular
+# file (a directory, say): mv -f would move the new file into it and leave the old one in place.
+regular_or_absent() {
+	for f; do
+		if [ -e "$f" ] || [ -L "$f" ]; then
+			if [ ! -f "$f" ] || [ -L "$f" ]; then
+				echo "./$f is not a regular file: move it away first" >&2
+				exit 1
+			fi
+		fi
+	done
 }
 
 helper_up() {
@@ -120,6 +135,8 @@ no_other_run() {
 }
 
 start() {
+	# Before anything changes: the files start replaces at its end must be replaceable.
+	regular_or_absent calibration-job examples.jsonl
 	k apply -f "$HERE/calibration-job.yaml"
 	# Scheduled runs would share the volume and laya with this one.
 	suspended=$(k get cronjob laya-calibrate -o jsonpath='{.spec.suspend}')
@@ -152,7 +169,7 @@ start() {
 	# (Through files: a failed step in a pipeline would go unseen without pipefail.)
 	RENDERED=$(mktemp ./job.json.XXXXXX)
 	k create job "$JOB" --from=cronjob/laya-calibrate --dry-run=client -o json >"$RENDERED"
-	k patch --local -f "$RENDERED" --type merge -p '{"spec":{"suspend":true,"template":{"metadata":{"labels":{"laya-calibrate/origin":"manual"}}}}}' -o json >"$RENDERED.suspended"
+	k patch --local -f "$RENDERED" --type merge -p '{"spec":{"suspend":true}}' -o json >"$RENDERED.suspended"
 	# The UID from the create itself: no lookup can fail between taking the name and knowing
 	# what the cleanup gives back.
 	if ! HELD=$(k create -f "$RENDERED.suspended" -o jsonpath='{.metadata.uid}'); then
@@ -183,9 +200,10 @@ start() {
 	# fetchable, and a failed write leaves the earlier record and examples as they were. If it
 	# cannot be written, nothing is released, and the cleanup gives the name back. The examples
 	# follow, so they are this record's.
+	# Checked again here, just before each move: one made a directory meanwhile is refused too.
 	record=""
 	if ! record=$(mktemp ./calibration-job.XXXXXX) || ! printf '%s %s\n' "$NS" "$uid" >"$record" ||
-		! mv -f "$record" calibration-job; then
+		! (regular_or_absent calibration-job examples.jsonl) || ! mv -f "$record" calibration-job; then
 		rm -f "${record:-}"
 		echo "could not write ./calibration-job: $JOB ($uid) not started" >&2
 		exit 1
@@ -278,7 +296,58 @@ install() {
 	k rollout restart deploy/laya
 }
 
-[ $# -eq 1 ] || usage
+# kept_uid FILE: the UID a local record names in this namespace, empty when there is none.
+kept_uid() {
+	[ -f "$1" ] || return 0
+	read -r ns uid <"$1" || [ -n "${uid:-}" ] || return 0
+	[ "$ns" != "$NS" ] || printf '%s\n' "$uid"
+}
+
+# Result directories are named by their Job's UID, and a Job is removed some time after it
+# finishes (ttlSecondsAfterFinished, in the manifest). A directory goes only when no Job in the
+# namespace has its UID and no record here names it; anything not named like a UID stays.
+prune() {
+	keep=$(kept_uid calibration-job; kept_uid calibration.json.job)
+	helper_up
+	# The directories first, then the Jobs: a Job created between the two lookups is in the
+	# second, and its directory, if any, in neither.
+	dirs=$(k exec "$HELPER" -- find /data -mindepth 1 -maxdepth 1 -type d)
+	# Every Job in the namespace, not only the labelled ones: a Job that predates a label keeps
+	# its result.
+	uids=$(k get jobs -o jsonpath='{range .items[*]}{.metadata.uid}{"\n"}{end}')
+	stale=""
+	for d in $dirs; do
+		case "$d" in /data/*) ;; *) continue ;; esac
+		name=${d#/data/}
+		printf '%s\n' "$name" | grep -Eqx '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' || continue
+		printf '%s\n' "$uids" "$keep" | grep -Fqx -e "$name" && continue
+		stale="$stale $name"
+	done
+	if [ -z "$stale" ]; then
+		echo "no result directory without a Job" >&2
+	elif [ "$PRUNE" = yes ]; then
+		for name in $stale; do
+			k exec "$HELPER" -- rm -rf "/data/$name"
+			echo "removed /data/$name" >&2
+		done
+	else
+		for name in $stale; do
+			echo "would remove /data/$name" >&2
+		done
+		echo "run prune --yes to remove them" >&2
+	fi
+	k delete pod "$HELPER" --wait
+}
+
+PRUNE=""
+case "$#:${1:-}:${2:-}" in
+1:start:) ;;
+1:fetch:) ;;
+1:install:) ;;
+1:prune:) ;;
+2:prune:--yes) PRUNE=yes ;;
+*) usage ;;
+esac
 umask 077
 trap cleanup EXIT
 trap 'exit 130' HUP INT TERM
@@ -286,5 +355,5 @@ case "$1" in
 start) start ;;
 fetch) fetch ;;
 install) install ;;
-*) usage ;;
+prune) prune ;;
 esac

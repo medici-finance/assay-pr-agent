@@ -13,7 +13,6 @@ import (
 	"math"
 	"net/url"
 	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -37,8 +36,6 @@ type options struct {
 	maxInputBytes            int64
 	allowPartial             bool
 	allowUncovered           bool
-	keepResults              int
-	origin                   string
 }
 
 // Defaults, stated in the README. 25 per option is the least that leaves a few of each in the
@@ -88,8 +85,6 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 	fs.IntVar(&o.maxExamples, "max-examples", defaultMaxExamples, "refuse an examples file with more lines than this")
 	fs.Int64Var(&o.maxInputBytes, "max-input-bytes", defaultMaxInputBytes, "refuse examples and questions files larger than this together")
 	fs.BoolVar(&o.allowPartial, "allow-partial", false, "write the questions that pass even when others are refused")
-	fs.StringVar(&o.origin, "origin", "", `"manual" for a run started by hand (calibrate.sh), recorded beside the result so scheduled runs never prune it; empty is "scheduled"`)
-	fs.IntVar(&o.keepResults, "keep-results", 0, "keep the newest N result directories (UID-named siblings of --out's directory, this run's counted), removing older ones; 0 keeps all")
 	fs.BoolVar(&o.allowUncovered, "allow-uncovered", false, "accept a fit whose split leaves an option without held-out or training examples")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -117,10 +112,6 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 		return o, errors.New("--min-nll-gain must be a finite number, 0 or more")
 	case o.maxExamples < 1:
 		return o, errors.New("--max-examples must be positive")
-	case o.origin != "" && o.origin != "manual" && o.origin != "scheduled":
-		return o, errors.New(`--origin must be "manual", "scheduled" or empty`)
-	case o.keepResults < 0:
-		return o, errors.New("--keep-results must not be negative")
 	case o.maxInputBytes < 1:
 		return o, errors.New("--max-input-bytes must be positive")
 	}
@@ -132,10 +123,6 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 	for _, in := range []string{o.examples, o.questions} {
 		if sameFile(o.out, in) {
 			return o, fmt.Errorf("--out %s is the input %s; the run removes and replaces --out", o.out, in)
-		}
-		// The origin sidecar the run writes beside --out, when it writes one.
-		if o.writesOrigin() && sameFile(originPath(o.out), in) {
-			return o, fmt.Errorf("the origin file %s beside --out is the input %s; the run would overwrite it", originPath(o.out), in)
 		}
 	}
 	return o, nil
@@ -323,10 +310,3 @@ func readExamples(path string, questions map[string]calibration.QuestionSpec, ma
 	}
 	return out, hex.EncodeToString(h.Sum(nil)), nil
 }
-
-// writesOrigin reports whether the run records its origin beside the result: only when asked
-// for, or when retention, which reads it, is on.
-func (o options) writesOrigin() bool { return o.origin != "" || o.keepResults > 0 }
-
-// originPath is the origin sidecar beside out.
-func originPath(out string) string { return filepath.Join(filepath.Dir(out), "origin") }

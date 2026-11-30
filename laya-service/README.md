@@ -375,18 +375,12 @@ name while one exists, and that refusal is the lock between operators. Each Job 
 result under a directory named by its own UID (`/data/<uid>/calibration.json`, from the pod's
 `batch.kubernetes.io/controller-uid` label, so Kubernetes 1.27 or later), so `fetch` reads exactly
 the result of the Job it names, whatever ran since. A scheduled run's result stays under its own UID too; the script
-fetches only `laya-calibrate-now`'s. Each run records its origin beside its result (`start` labels
-its Job's pods `laya-calibrate/origin=manual`; scheduled runs are `scheduled`). Once a run has
-written its result, it keeps the three newest results of each origin, its own counted in its own,
-and removes older ones (`--keep-results=3`): a scheduled run never pushes out a manual result nor
-the reverse, and neither kind grows without bound. The job cannot ask the API which Jobs still
-exist, so a result's age stands in. A run that fails to write removes nothing, and directories
-without a result or an origin, or holding one of the run's inputs, are left alone. The origin
-file is written only with `--origin` or `--keep-results`, and a run refuses (exit 3) when that
-file would be its examples or questions file. Each action stops at its first failed step
+fetches only `laya-calibrate-now`'s. Each action stops at its first failed step
 and changes nothing after it:
 
-- `start` applies the manifest and refuses while the CronJob is not suspended. It stops,
+- `start` refuses, before anything else, when `calibration-job` or `examples.jsonl` here is
+  not a regular file (a directory, say), and checks again just before it replaces each. It
+  applies the manifest and refuses while the CronJob is not suspended. It stops,
   cancelling nothing, while the CronJob lists an active run (one between retries included), a
   scheduled run or any calibration pod is in progress, or while `laya-calibrate-now` exists and is neither complete
   nor failed (an older one, from before this procedure, is found by its name too). It refuses an
@@ -416,6 +410,17 @@ and changes nothing after it:
   `calibration.json` key of the `laya-calibration` ConfigMap in place (creating the ConfigMap on a
   first install), so its labels and annotations stay and no last-applied copy of the file is
   stored, then restarts laya, which reads the file only at start.
+- `prune` lists the result directories on the volume that no Job owns any more, and
+  `prune --yes` removes them. Kubernetes removes a finished Job a week after it finishes
+  (`ttlSecondsAfterFinished: 604800` in the manifest), scheduled or by hand, but the job's volume
+  keeps its `/data/<uid>/` directory. `prune` lists those directories through a helper pod, then
+  every Job in the namespace by UID, and picks only directories named like a UID that match no
+  Job and that neither `calibration-job` nor `calibration.json.job` here names. A directory not
+  named like a UID is left alone. It lists the directories before the Jobs, so a Job created
+  between the two lookups is never taken for a gone one, and a failed lookup removes nothing.
+  Run it from the directory you run `start` in, so the result you are about to fetch or install
+  stays even after its Job is removed. The job does no pruning itself: it has no API access, so
+  it cannot tell which results still belong to a Job.
 
 The job writes a file rather than the ConfigMap itself. Writing a ConfigMap would need a
 ServiceAccount token, a Role and a route to the API server; without them the job can change

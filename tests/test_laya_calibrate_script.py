@@ -19,7 +19,9 @@ SCRIPT = Path(__file__).resolve().parent.parent / "k8s" / "laya" / "calibrate.sh
 # gets; STUB_UNFINISHED and STUB_PODS what the lookups of unfinished labelled jobs and live
 # calibration pods print; STUB_EXPORT what the exporter prints; STUB_CM whether the
 # laya-calibration ConfigMap exists; STUB_FILE what /data/<uid>/calibration.json holds, STUB_CUT
-# a suffix its copy loses. (Prefixed: the script's own variables would shadow plain names.)
+# a suffix its copy loses. STUB_MKDIR_ON_CREATE names a directory the create of the job makes in
+# the working directory; STUB_DIRS is what the volume lists, STUB_JOB_UIDS the namespace's Jobs.
+# (Prefixed: the script's own variables would shadow plain names.)
 STUB = r"""#!/bin/sh
 echo "$*" >> "$CALLS"
 case "$*" in *"$STUB_FAIL"*) exit 1;; esac
@@ -37,7 +39,9 @@ case "$*" in
   *"get pods -l app.kubernetes.io/name=laya-calibrate"*) printf '%s' "$STUB_PODS";;
   *"create job laya-calibrate-now --from=cronjob/laya-calibrate --dry-run=client -o json"*) echo '{"kind":"Job"}';;
   *"patch --local"*) echo '{"kind":"Job","spec":{"suspend":true}}';;
-  *"create -f ./job.json"*) touch "$CALLS.created"; [ "$STUB_TAKEN" = 1 ] && exit 1; printf '%s' "$STUB_NEW";;
+  *"-- find /data -mindepth 1 -maxdepth 1 -type d"*) printf '%s' "$STUB_DIRS";;
+  *"get jobs -o jsonpath={range .items[*]}{.metadata.uid}"*) printf '%s' "$STUB_JOB_UIDS";;
+  *"create -f ./job.json"*) touch "$CALLS.created"; [ -z "$STUB_MKDIR_ON_CREATE" ] || mkdir "$STUB_MKDIR_ON_CREATE"; [ "$STUB_TAKEN" = 1 ] && exit 1; printf '%s' "$STUB_NEW";;
   *"delete --raw"*) [ "$STUB_FAIL_DELETE" = 1 ] && exit 1; for f; do :; done; cat "$f" > "$CALLS.body";;
   *"get configmap laya-calibration --ignore-not-found -o name"*) [ "$STUB_CM" = absent ] || echo configmap/laya-calibration;;
   *"--dry-run=client -o json"*) echo '{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"laya-calibration"},"data":{}}';;
@@ -52,7 +56,7 @@ FETCHED = MINE + [("calibration.json", "{}"), ("calibration.json.job", "pr-agent
 class CalibrateScriptTests(unittest.TestCase):
     def run_script(self, *args, code=0, fail="no-such-call", old="", taken="", new="uid-new", unfinished="",
                    pods="", export='{"text": "t"}\n', cm="present", file='{"format": "laya-service-calibration/v1"}',
-                   cut="", files=(), env=None, after_create="", after_patch="uid-new true", record_blocked=False):
+                   cut="", files=(), env=None, after_create="", after_patch="uid-new true"):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             stub = tmp / "bin" / "kubectl"
@@ -61,9 +65,6 @@ class CalibrateScriptTests(unittest.TestCase):
             stub.chmod(0o755)
             for name, text in files:
                 (tmp / name).write_text(text)
-            if record_blocked:
-                # A directory where the record would go, closed so the record cannot be moved into it.
-                (tmp / "calibration-job").mkdir(mode=0o500)
             base = {k: v for k, v in os.environ.items() if k != "LAYA_NAMESPACE"}
             done = subprocess.run(
                 ["sh", str(SCRIPT), *args], cwd=tmp, capture_output=True, text=True, timeout=30,
@@ -71,14 +72,13 @@ class CalibrateScriptTests(unittest.TestCase):
                      "STUB_FAIL": fail, "STUB_OLD": old, "STUB_TAKEN": taken, "STUB_NEW": new,
                      "STUB_UNFINISHED": unfinished, "STUB_PODS": pods, "STUB_EXPORT": export, "STUB_CM": cm,
                      "STUB_FILE": file, "STUB_CUT": cut, "STUB_AFTER_CREATE": after_create,
-                     "STUB_AFTER_PATCH": after_patch, "STUB_CRON_ACTIVE": "", **(env or {})})
+                     "STUB_AFTER_PATCH": after_patch, "STUB_CRON_ACTIVE": "", "STUB_MKDIR_ON_CREATE": "",
+                     "STUB_DIRS": "", "STUB_JOB_UIDS": "", **(env or {})})
             self.assertEqual(done.returncode, code, done.stderr)
             calls = (tmp / "calls").read_text().splitlines() if (tmp / "calls").exists() else []
             left = {p.name: (p.read_text(), stat.S_IMODE(p.stat().st_mode)) for p in tmp.iterdir() if p.is_file()
                     and p.name not in ("calls", "calls.created")}
-            if record_blocked:
-                (tmp / "calibration-job").chmod(0o700)
-                self.assertEqual([p.name for p in tmp.glob("calibration-job.*")], [], "a temporary record is left")
+            self.assertEqual([p.name for p in tmp.glob("calibration-job.*")], [], "a temporary record is left")
             return calls, done, left
 
     @staticmethod
@@ -102,8 +102,6 @@ class CalibrateScriptTests(unittest.TestCase):
         create = self.index(calls, "create -f ./job.json")
         # Created suspended: the name is held before anything on the volume changes.
         self.assertTrue(self.has(calls, '"suspend":true'))
-        # Its pods carry the manual origin, so scheduled runs never prune its result.
-        self.assertTrue(self.has(calls, '"laya-calibrate/origin":"manual"'))
         self.assertLess(self.index(calls, "cursor-review-laya-examples"), create)
         self.assertLess(create, self.index(calls, f"exec -i {helper}"))
         copy = calls[self.index(calls, f"exec -i {helper}")]
@@ -196,13 +194,33 @@ class CalibrateScriptTests(unittest.TestCase):
             self.assertEqual(left["examples.jsonl"][0], '{"text": "t"}\n', after)
 
     def test_a_record_that_cannot_be_written_releases_nothing(self):
-        calls, done, left = self.run_script("start", code=1, record_blocked=True,
-                                            files=[("examples.jsonl", "earlier\n")])
-        # The earlier export stays: it is not replaced by one no Job ran on.
-        self.assertEqual(left["examples.jsonl"][0], "earlier\n")
-        self.assertFalse(self.has(calls, '"suspend":false'))
-        # The held Job is given back by its UID.
-        self.assertTrue([c for c in calls if c.startswith("-n pr-agent delete --raw")])
+        # A directory made where a file goes while the Job is held: mv -f would move into it.
+        for name in ("calibration-job", "examples.jsonl"):
+            calls, done, left = self.run_script("start", code=1, env={"STUB_MKDIR_ON_CREATE": name},
+                                                files=[("examples.jsonl", "earlier\n")] if name != "examples.jsonl" else ())
+            self.assertIn(f"./{name} is not a regular file", done.stderr, name)
+            # The earlier export stays: it is not replaced by one no Job ran on.
+            if name != "examples.jsonl":
+                self.assertEqual(left["examples.jsonl"][0], "earlier\n")
+            self.assertNotIn("calibration-job", left, name)
+            self.assertFalse(self.has(calls, '"suspend":false'), name)
+            # The held Job is given back by its UID.
+            self.assertTrue([c for c in calls if c.startswith("-n pr-agent delete --raw")], name)
+
+    def test_start_refuses_a_directory_where_a_file_it_replaces_goes(self):
+        for name in ("calibration-job", "examples.jsonl"):
+            with tempfile.TemporaryDirectory() as tmp:
+                (Path(tmp) / name).mkdir()
+                stub = Path(tmp) / "bin" / "kubectl"  # any call to kubectl fails the run with 99
+                stub.parent.mkdir()
+                stub.write_text("#!/bin/sh\nexit 99\n")
+                stub.chmod(0o755)
+                done = subprocess.run(["sh", str(SCRIPT), "start"], cwd=tmp, capture_output=True, text=True,
+                                      timeout=30, env={**os.environ, "PATH": f"{stub.parent}:{os.environ['PATH']}"})
+                self.assertEqual(done.returncode, 1, done.stderr)
+                # Refused before kubectl is called at all.
+                self.assertIn(f"./{name} is not a regular file", done.stderr)
+                self.assertTrue((Path(tmp) / name).is_dir())
 
     def test_an_active_cronjob_run_stops_start(self):
         # A Job between retries has no live pod and may predate the label; the CronJob lists it.
@@ -336,8 +354,53 @@ class CalibrateScriptTests(unittest.TestCase):
             (apply,) = [c for c in (tmp / "calls").read_text().splitlines() if " apply -f " in c]
         self.assertEqual(apply, f"-n pr-agent apply -f {tmp.resolve()}/k8s/laya/calibration-job.yaml")
 
+    # prune
+
+    A = "11111111-1111-1111-1111-111111111111"  # a Job still exists
+    B = "22222222-2222-2222-2222-222222222222"  # named by the local record
+    C = "33333333-3333-3333-3333-333333333333"  # gone: its Job was removed
+    D = "44444444-4444-4444-4444-444444444444"  # named by the fetched record
+
+    def prune(self, *args, code=0, fail="no-such-call", records=None):
+        dirs = "\n".join(f"/data/{n}" for n in (self.A, self.B, self.C, self.D, "lost+found", "Xyz"))
+        files = records if records is not None else [("calibration-job", f"pr-agent {self.B}\n"),
+                                                    ("calibration.json.job", f"pr-agent {self.D}\n")]
+        return self.run_script("prune", *args, code=code, fail=fail, files=files,
+                               env={"STUB_DIRS": dirs + "\n", "STUB_JOB_UIDS": f"{self.A}\nuid-other\n"})
+
+    def removed(self, calls):
+        return [c.rsplit("/data/", 1)[1] for c in calls if " -- rm -rf /data/" in c]
+
+    def test_prune_by_default_only_says_what_would_go(self):
+        calls, done, _ = self.prune()
+        self.assertEqual(self.removed(calls), [])
+        self.assertIn(f"would remove /data/{self.C}", done.stderr)
+        for kept in (self.A, self.B, self.D, "lost+found", "Xyz"):
+            self.assertNotIn(f"/data/{kept}\n", done.stderr.replace(f"/data/{self.C}\n", ""))
+        self.assertIn("prune --yes", done.stderr)
+        self.assertTrue(self.has(calls, f"delete pod {self.helper(calls)}"))
+
+    def test_prune_yes_removes_only_directories_no_job_or_record_names(self):
+        calls, _, _ = self.prune("--yes")
+        self.assertEqual(self.removed(calls), [self.C])
+        # The volume is listed before the Jobs: a Job made between the two is in the second list.
+        self.assertLess(self.index(calls, "find /data"), self.index(calls, "get jobs -o jsonpath="))
+        # Every Job in the namespace counts, not only the labelled ones.
+        (jobs,) = [c for c in calls if "get jobs -o jsonpath=" in c]
+        self.assertNotIn(" -l ", jobs)
+
+    def test_a_record_of_another_namespace_keeps_nothing(self):
+        calls, _, _ = self.prune("--yes", records=[("calibration-job", f"elsewhere {self.B}\n")])
+        self.assertEqual(sorted(self.removed(calls)), sorted([self.B, self.C, self.D]))
+
+    def test_a_failed_job_listing_removes_nothing(self):
+        calls, _, _ = self.prune("--yes", code=1, fail="get jobs -o jsonpath=")
+        self.assertEqual(self.removed(calls), [])
+        # The cleanup still deletes the helper.
+        self.assertTrue(self.has(calls, f"delete pod {self.helper(calls)}"))
+
     def test_unknown_or_missing_action_is_refused(self):
-        for args in ((), ("explode",)):
+        for args in ((), ("explode",), ("prune", "--no"), ("start", "--yes"), ("prune", "--yes", "x")):
             calls, done, _ = self.run_script(*args, code=2)
             self.assertEqual(calls, [])
             self.assertIn("usage", done.stderr)
