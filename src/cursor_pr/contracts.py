@@ -24,6 +24,9 @@ DIALECTS = {
     "https://json-schema.org/draft/2019-09/schema": Draft201909Validator,
     "https://json-schema.org/draft/2020-12/schema": Draft202012Validator,
 }
+# Each dialect is also commonly declared with, or without, an empty fragment.
+DIALECTS.update({uri.removesuffix("#") if uri.endswith("#") else uri + "#": validator
+                 for uri, validator in list(DIALECTS.items())})
 URI_PATH = re.compile(r"(?:[A-Za-z0-9._!$&'()*+,;=:@~/-]|%[0-9a-fA-F]{2})+")
 URI_ESCAPE = re.compile(r"%[0-9a-fA-F]{2}")
 URI_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
@@ -34,7 +37,7 @@ MAX_SIBLINGS = 6
 MAX_FILES = 24
 MAX_REFS = 8
 MAX_RESPONSE = 256 * 1024
-# A change listing repeats each description and both repository objects; only the numbers are read.
+# Change reads carry descriptions, repository objects and file patches that the check never reads.
 MAX_LISTING = 4 * 1024 * 1024
 MAX_SCHEMA_NODES = 1024
 MAX_NAME = 80
@@ -85,7 +88,9 @@ def schema(value):
         # Meta-schemas are bundled in jsonschema. Checking the document as a schema does not
         # evaluate its instances or retrieve its references.
         DIALECTS[value["$schema"]].check_schema(value)
-    except SchemaError as error:
+    except (SchemaError, OverflowError, re.error) as error:
+        # The format checker compiles each pattern: a repetition bound past the engine's limit
+        # raises OverflowError rather than a schema error.
         raise Unavailable("invalid JSON Schema") from error
     return value
 
@@ -152,7 +157,7 @@ def refkey(path, ref, coverage):
 
 
 def ignores_properties(document):
-    return document["$schema"] == DRAFT7 and isinstance(document.get("$ref"), str)
+    return DIALECTS[document["$schema"]] is Draft7Validator and isinstance(document.get("$ref"), str)
 
 
 def nested_reference(document, omit=()):
@@ -275,7 +280,7 @@ class Forge:
         return json.loads(body, object_pairs_hook=distinct_fields, parse_constant=invalid_constant), more
 
     async def snapshot(self, number):
-        row, _ = await self.get(f"{self.changes}/{number}")
+        row, _ = await self.get(f"{self.changes}/{number}", limit=MAX_LISTING)
         if row.get("html_url" if self.github else "web_url") != self.project.change_url(number):
             raise Unavailable("forge resolved a different change")
         if self.github:
@@ -321,7 +326,8 @@ class Forge:
 
     async def paths(self, snapshot):
         suffix = "files" if self.github else "diffs"
-        rows, more = await self.get(f"{self.changes}/{snapshot.number}/{suffix}", params={"per_page": MAX_FILES + 1})
+        rows, more = await self.get(f"{self.changes}/{snapshot.number}/{suffix}", params={"per_page": MAX_FILES + 1},
+                                    limit=MAX_LISTING)
         if more or len(rows) > MAX_FILES or type(snapshot.files) is not int or len(rows) != snapshot.files:
             raise Capped("sibling file inventory exceeded comparison limits")
         paths = {}
@@ -502,13 +508,13 @@ async def compare(forge, number, head, selected, result):
                                  "producer_path": CONFIG, "producer_pointer": "/properties/" + segment(key),
                                  "consumer_path": path,
                                  "consumer_pointer": pointer})
-            if rows:
+            if rows or overlap:
                 base = await forge.common_base(current.head, sibling.head)
                 if base in (current.head, sibling.head):
-                    rows = []  # Explicit commit ancestry establishes a stack.
+                    rows, overlap = [], 0  # Explicit commit ancestry establishes a stack.
                 elif base != tip:
                     result["stale"] += 1
-                    rows = []
+                    rows, overlap = [], 0
             proposed[sibling] = rows, overlap
         except Capped:
             result["capped"] = True
@@ -523,7 +529,11 @@ async def compare(forge, number, head, selected, result):
                 result["capped"] |= len(rows) + overlap > MAX_REFS
                 if overlap:
                     result["overlap"] = result.get("overlap", 0) + overlap
-                visible.extend(row for row in rows[:MAX_REFS] if not withheld(advisory(row, label)))
+                for row in rows[:MAX_REFS]:
+                    if withheld(advisory(row, label)):
+                        result["withheld"] = result.get("withheld", 0) + 1
+                    else:
+                        visible.append(row)
         except Capped:
             result["capped"] = True
         except FAILURES:
@@ -531,6 +541,7 @@ async def compare(forge, number, head, selected, result):
     if await forge.snapshot(current.number) != current or await forge.target_tip(current) != tip:
         result["stale"] += 1
         result.pop("overlap", None)
+        result.pop("withheld", None)
         return
     if visible:
         result["target_head"] = tip
@@ -577,6 +588,8 @@ def summary(result):
     lines.extend(advisory(row, result.get("change_prefix", "#")) for row in result["advisories"])
     if result.get("overlap"):
         lines.append("Sibling configuration comparison omitted references in schema files edited by both changes.")
+    if count := result.get("withheld"):
+        lines.append(f"Sibling configuration comparison left out {count} advisory(ies) the forge would refuse to publish.")
     if result["stale"]:
         lines.append(f"Sibling configuration comparison skipped {result['stale']} stale or diverged snapshot(s).")
     if result["capped"]:

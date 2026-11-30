@@ -25,7 +25,7 @@ class TestSiblingContracts(unittest.TestCase):
     def compare(self, *, use=None, head_reads=None, common=BASE, sibling_repo=None, producer=1,
                 sibling_branches=None, many=False, gitlab=False, extra=None, statuses=None,
                 inventory_count=None, consumer_path=USE, producer_paths=None, selected=(),
-                preimages=None, tip=BASE, listing_body=""):
+                preimages=None, tip=BASE, listing_body="", bulky=False, environment=None):
         provider = "gitlab" if gitlab else "github"
         origin = "https://gitlab.example/prefix" if gitlab else "https://github.com"
         project = Project(provider, origin + "/org/repo", "org/repo", Path("."), frozenset({1}))
@@ -72,11 +72,15 @@ class TestSiblingContracts(unittest.TestCase):
                               "sha": head, "target_branch": branch, "source_project_id": 7,
                               "target_project_id": 7, "changes_count": str(len(paths[number])) if inventory_count is None else inventory_count,
                               "diff_refs": {"head_sha": head, "base_sha": BASE}}
+                    if bulky:
+                        result["description"] = "d" * contracts.MAX_RESPONSE
                 else:
                     result = {"html_url": project.change_url(number), "number": number, "state": "open",
                               "head": {"sha": head, "repo": {"full_name": repo if number == 2 else project.slug}},
                               "base": {"sha": BASE, "ref": branch, "repo": {"full_name": project.slug}},
                               "changed_files": len(paths[number])}
+                    if bulky:
+                        result["body"] = "d" * contracts.MAX_RESPONSE
             elif path.endswith(("/files", "/diffs")):
                 files = paths[int(path.split("/")[2])]
                 if gitlab:
@@ -84,6 +88,9 @@ class TestSiblingContracts(unittest.TestCase):
                                "renamed_file": False} for name, status in files.items()]
                 else:
                     result = [{"filename": name, "status": status} for name, status in files.items()]
+                key = "diff" if gitlab else "patch"
+                for row in result if bulky else ():
+                    row[key] = "+" * contracts.MAX_RESPONSE
             elif path.startswith("/contents/"):
                 self.assertEqual(request.headers["Accept"], "application/vnd.github.raw+json")
                 result = documents.get((request.url.params["ref"], path.removeprefix("/contents/")))
@@ -114,6 +121,7 @@ class TestSiblingContracts(unittest.TestCase):
 
         report = {"advisories": [], "capped": False, "stale": 0, "unavailable": 0}
         env = {"GITLAB_API_BASE": origin + "/api/v4"} if gitlab else {}
+        env.update(environment or {})
         async def run():
             async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
                 await contracts.compare(contracts.Forge(project, client), producer, changes[producer], selected, report)
@@ -140,6 +148,44 @@ class TestSiblingContracts(unittest.TestCase):
         self.assertFalse(report["capped"])
         self.assertTrue(self.pages)
         self.assertEqual(set(self.pages), {"2"})
+
+    def test_large_descriptions_and_patches_do_not_cap_change_or_inventory_reads(self):
+        for gitlab in (False, True):
+            with self.subTest(gitlab=gitlab):
+                report, _ = self.compare(gitlab=gitlab, bulky=True)
+                self.assertEqual(len(report["advisories"]), 1, report)
+                self.assertFalse(report["capped"])
+
+    def test_pattern_past_the_regex_engine_limit_is_an_unreadable_schema_not_a_crash(self):
+        use = schema(properties={"select": {"$ref": "config.schema.json#/properties/region"},
+                                 "other": {"type": "string", "pattern": "a{4294967296}"}})
+        report, _ = self.compare(use=use)
+        self.assertEqual(report["advisories"], [])
+        self.assertEqual(report["unavailable_files"], 1)
+
+    def test_dialects_are_accepted_with_or_without_an_empty_fragment(self):
+        use = {"$schema": "http://json-schema.org/draft-07/schema",
+               "properties": {"select": {"$ref": "config.schema.json#/properties/region"}}}
+        config = {"$schema": DIALECT + "#",
+                  "properties": {"region": {"type": "string"}, "other": {"type": "string"}}}
+        report, _ = self.compare(use=use, extra={(BASE, CONFIG): config, (CONSUMER, CONFIG): config})
+        self.assertEqual(len(report["advisories"]), 1, report)
+        self.assertEqual(report["unavailable"], 0)
+
+    def test_stacked_pair_does_not_disclose_an_overlap(self):
+        baseline = schema(properties={"select": {"type": "string"}})
+        consumer = schema(properties={"select": {"$ref": "config.schema.json#/properties/region"}})
+        report, _ = self.compare(extra={(BASE, USE): baseline, (PRODUCER, USE): baseline},
+                                 producer_paths={CONFIG: "modified", USE: "modified"}, use=consumer,
+                                 statuses={2: "modified"}, common=PRODUCER)
+        self.assertEqual(report["advisories"], [])
+        self.assertNotIn("overlap", report)
+
+    def test_withheld_advisory_is_disclosed_rather_than_dropped_silently(self):
+        report, _ = self.compare(environment={"REVIEW_WITHHELD_IDENTIFIERS": USE})
+        self.assertEqual(report["advisories"], [])
+        self.assertEqual(report["withheld"], 1)
+        self.assertIn("left out 1 advisory", "\n".join(contracts.summary(report)))
 
     def test_long_change_descriptions_do_not_cap_the_sibling_listing(self):
         for gitlab in (False, True):
