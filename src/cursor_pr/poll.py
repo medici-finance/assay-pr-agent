@@ -240,10 +240,13 @@ class Jobs:
             return
         try:
             with closing(sqlite3.connect(self.path)) as db, db:
-                if db.execute("""UPDATE requests SET status='failed', prepared=NULL
-                        WHERE project=? AND number=? AND comment=? AND status='started'""", job).rowcount:
+                failed = db.execute("""UPDATE requests SET status='failed', prepared=NULL
+                    WHERE project=? AND number=? AND comment=? AND status='started' RETURNING head""", job).fetchone()
+                if failed is not None:
                     db.execute("INSERT OR IGNORE INTO acknowledgements (project, number, comment) VALUES (?,?,?)", job)
-                    settled.append((job, "failed", GIVEN_UP))
+            if failed is not None:
+                settled.append((job, "failed", GIVEN_UP))
+                receipts.append(replacement_receipt(self.path.parent, job, failed[0]))
         except sqlite3.Error as err:
             log.warning("Review of %s #%d comment %d stays started until the next restart (%s)", *job,
                         type(err).__name__)
@@ -606,9 +609,12 @@ class Jobs:
             db.execute("""UPDATE requests SET status='queued', fallback_head=head, fallback_status=?
                 WHERE project=? AND number=? AND comment=? AND status='started'""", (state, *job))
         except sqlite3.Error as err:
-            if db.in_transaction:  # Otherwise SQLite already rolled the whole transaction back.
+            if db.in_transaction:
                 db.execute("ROLLBACK TO resume_replacement")
                 db.execute("RELEASE resume_replacement")
+            else:
+                # SQLite rolled the whole transaction back. The caller settles under a lock again.
+                db.execute("BEGIN IMMEDIATE")
             log.warning("Review of %s #%d comment %d could not be queued to finish its replacement's writes (%s)",
                         *job, type(err).__name__)
             return None
