@@ -13,12 +13,14 @@ state, exit code, check or line comment depends on it.
 from collections import Counter
 import fcntl
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
 import sys
 import tempfile
+import tokenize
 
 from . import visual
 from .scanners import fence, withheld
@@ -99,9 +101,71 @@ def atoms(f):
         out.append({"id": atom_id(f.path, hunk), "head": [min(head), max(head)] if head else None,
                     "near": near, "added": len(added), "removed": len(removed),
                     "text": [line.value.rstrip("\r\n") for line in (*added, *removed)],
+                    # The changed lines that are code, not inside a string or comment, on their own side.
+                    "defines": code_lines(f.path, hunk),
                     # Unchanged lines the hunk shows: a use or import there still ties the change to another file.
                     "context": [line.value.rstrip("\r\n") for line in hunk if line.is_context]})
     return out
+
+
+def code_lines(path, hunk):
+    """The added and removed lines of a hunk that are code: each side is read with the lines it shows."""
+    out = []
+    for changed, side in ((lambda line: line.is_added, lambda line: not line.is_removed),
+                          (lambda line: line.is_removed, lambda line: not line.is_added)):
+        rows = [line for line in hunk if side(line)]
+        flags = defining_lines(path, [line.value.rstrip("\r\n") for line in rows])
+        out += [line.value.rstrip("\r\n") for line, code in zip(rows, flags, strict=True) if code and changed(line)]
+    return out
+
+
+def defining_lines(path, lines):
+    """For each line of one side of a hunk, whether it is code: not inside a string or a comment."""
+    name = path.rsplit("/", 1)[-1].lower()
+    extension = name.rsplit(".", 1)[-1] if "." in name else name
+    if extension in ("py", "pyi", "pyx"):
+        return python_code(lines)
+    pair = (visual.SYNTAX.get(extension) or ((), None))[1]
+    out, block = [], False
+    for text in lines:
+        stripped = text.strip()
+        if block:
+            out.append(False)
+            block = pair[1] not in stripped
+        elif pair and stripped.startswith(pair[0]):
+            out.append(False)
+            block = pair[1] not in stripped[len(pair[0]):]
+        else:
+            out.append(True)
+    return out
+
+
+def python_code(lines):
+    """Python lines outside strings, by the tokenizer. A hunk can open inside a string, so the lines are read
+    as they are, then as if a triple-quoted string were open; when neither reads, no line is taken as code."""
+    for opening in ("", '"""', "'''"):
+        try:
+            inside = string_rows(([opening] if opening else []) + list(lines))
+        except (tokenize.TokenError, SyntaxError):
+            continue
+        offset = 2 if opening else 1
+        return [row + offset not in inside for row in range(len(lines))]
+    return [False] * len(lines)
+
+
+def string_rows(lines):
+    """The rows (from 1) that a string token continues onto. Indentation is removed first: a hunk's first
+    line need not be at the left margin, and only where strings start and end matters here."""
+    source = "".join(line.lstrip() + "\n" for line in lines)
+    inside, opened = set(), []
+    for token in tokenize.generate_tokens(io.StringIO(source).readline):
+        if token.type == tokenize.FSTRING_START:
+            opened.append(token.start[0])
+        elif token.type == tokenize.FSTRING_END:
+            inside.update(range(opened.pop() + 1, token.end[0] + 1))
+        elif token.type == tokenize.STRING:
+            inside.update(range(token.start[0] + 1, token.end[0] + 1))
+    return inside
 
 
 def used(text):
@@ -145,7 +209,7 @@ def symbols(lines):
 
 def plan(files, head="", base=""):
     """The deterministic walkthrough of a change: steps in reading order, and its line accounting."""
-    steps, folded, unavailable, unchanged, texts, shown = [], [], [], [], {}, {}
+    steps, folded, unavailable, unchanged, texts, shown, definers = [], [], [], [], {}, {}, {}
     for f in files:
         kind = visual.category(f.path, f.patch, f.status)
         if f.absent:
@@ -161,6 +225,7 @@ def plan(files, head="", base=""):
                "added": sum(atom["added"] for atom in pieces), "removed": sum(atom["removed"] for atom in pieces),
                "hunks": [{key: atom[key] for key in ("id", "head", "near", "added", "removed")} for atom in pieces]}
         texts[f.path] = [text for atom in pieces for text in atom["text"]]
+        definers[f.path] = [text for atom in pieces for text in atom["defines"]]
         shown[f.path] = texts[f.path] + [text for atom in pieces for text in atom["context"]]
         if kind in FOLDED or visual.BOILERPLATE.search(f.path):
             folded.append(row)
@@ -174,7 +239,7 @@ def plan(files, head="", base=""):
     # Only schema and logic define what others use, and only they and the tests are ordered by use. A
     # name defined in more than one changed file (each route's `router`, each class's `to_dict`) says
     # nothing about which comes first, so only a name one file defines can order another after it.
-    defined = {row["path"]: symbols(texts[row["path"]]) for row in steps if row["kind"] in visual.READ}
+    defined = {row["path"]: symbols(definers[row["path"]]) for row in steps if row["kind"] in visual.READ}
     owners = Counter(name for names in defined.values() for name in names)
     defined = {path: {name for name in names if owners[name] == 1} for path, names in defined.items()}
     # Definitions come from changed lines only; uses from every line a hunk shows.

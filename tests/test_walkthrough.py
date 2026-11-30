@@ -226,6 +226,33 @@ class PlanTests(unittest.TestCase):
             with self.subTest(line=line):
                 self.assertEqual(walkthrough.symbols([line]), set())
 
+    def test_a_definition_inside_a_string_or_comment_defines_nothing(self):
+        docstring = File("src/billing.py", "@@ -1,3 +1,8 @@\n def total():\n+    \"\"\"Sum the lines.\n+\n"
+                                          "+    class Invoice:\n+        def render(self): ...\n+    \"\"\"\n     return 1\n"
+                                          " # end\n", "modified")
+        user = File("src/api.py", "@@ -0,0 +1 @@\n+Invoice().render()\n", "added")
+        plan = walkthrough.plan([docstring, user], HEAD)
+        self.assertEqual([row["after"] for row in plan["steps"]], [[], []])
+        self.assertFalse(plan["meaningful"])
+        # The same text outside the string is a definition.
+        real = File("src/billing.py", "@@ -0,0 +1,2 @@\n+class Invoice:\n+    pass\n", "added")
+        self.assertEqual(walkthrough.plan([real, user], HEAD)["steps"][-1]["after"], ["src/billing.py"])
+        # A hunk that opens inside a docstring: the closing quotes come first, the definition after them.
+        inside = File("src/late.py", "@@ -10,3 +10,4 @@\n     words in a docstring\n     \"\"\"\n+class Ledger:\n"
+                                     "     pass\n", "modified")
+        ledger = File("src/use.py", "@@ -0,0 +1 @@\n+Ledger()\n", "added")
+        self.assertEqual(walkthrough.plan([inside, ledger], HEAD)["steps"][-1]["after"], ["src/late.py"])
+        # A run that cannot be read either way defines nothing rather than guess.
+        self.assertEqual(walkthrough.defining_lines("src/bad.py", ["x = \"\"\" a", "class Lost:", "y = ''' b"]),
+                         [False, False, False])
+        # A block comment in a C-like file.
+        block = File("src/a.ts", "@@ -0,0 +1,3 @@\n+/*\n+class Shadow {\n+*/\n", "added")
+        uses = File("src/b.ts", "@@ -0,0 +1 @@\n+new Shadow()\n", "added")
+        self.assertEqual([row["after"] for row in walkthrough.plan([block, uses], HEAD)["steps"]], [[], []])
+        # Removed lines are read on the base side the same way.
+        removed = File("src/gone.py", "@@ -1,4 +1,1 @@\n x = 1\n-\"\"\"\n-class Invoice:\n-\"\"\"\n", "modified")
+        self.assertEqual([row["after"] for row in walkthrough.plan([removed, user], HEAD)["steps"]], [[], []])
+
     def test_a_cycle_that_waits_on_another_cycle_is_broken_after_it(self):
         def logic(name, defines, uses):
             body = f"+def {defines}():\n" + "".join(f"+    {use}()\n" for use in uses)
