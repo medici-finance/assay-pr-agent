@@ -28,7 +28,9 @@ CHURN_AUTHORS = 4
 MAX_NAMED = 3
 # The subject shapes counted as a revert or a hot fix: git's own `Revert "…"`, a conventional
 # `revert:` or `hotfix:`, and the words at the start of a subject.
-REVERTED = re.compile(r"\s*(revert|hot-?fix)\b", re.IGNORECASE)
+# A word form (Reverts, Reverted, Hotfixes) counts. A name that goes on (revert-button, hotfix/1.2,
+# revert_handler) does not: the word must end the subject or be followed by a space or punctuation.
+REVERTED = re.compile(r"\s*(revert(s|ed|ing)?|hot-?fix(es|ed|ing)?)(?=$|[\s:!(\"'\[,.;])", re.IGNORECASE)
 CHURN, REVERT = "churn-hotspot", "revert-history"
 SUMMARY_ROWS = 20
 # The last second a date can be written for (9999-12-31). A later committer time is unreadable history.
@@ -164,6 +166,11 @@ def advise(result, base, paths, screened, rows, since, until, start):
     return result
 
 
+def shown(path):
+    """A path with its control characters written out, so none reaches the comment raw."""
+    return "".join(f"\\x{ord(c):02x}" if ord(c) < 32 or 127 <= ord(c) < 160 else c for c in path)
+
+
 def summary(result):
     if result["state"] == "unavailable":
         return [f"History signals unavailable for this review ({result.get('reason', 'unknown reason')})."]
@@ -172,7 +179,7 @@ def summary(result):
     if result.get("truncated"):
         lines.append("The commit limit was reached, so older commits in the window were not read.")
     rows = [f"{a['path']} — {a['kind']}: {a['detail']}" for a in result["advisories"]]
-    rows.extend(f"{path} — not screened (over the path limit or not a diff path)" for path in result["unscreened"])
+    rows.extend(f"{shown(path)} — not screened (over the path limit or not a diff path)" for path in result["unscreened"])
     if not rows:
         return lines + ["No history signals for the selected files."]
     lines.extend(f"- {fence(row, 500)}" for row in rows[:SUMMARY_ROWS])

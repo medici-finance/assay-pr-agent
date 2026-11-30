@@ -27,7 +27,9 @@ class Repo:
     def __init__(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name).resolve()
-        self.git("init", "-q", "-b", "main")
+        # `init -b` needs Git 2.28: the tests that run on any Git build their repository without it.
+        self.git("init", "-q")
+        self.git("symbolic-ref", "HEAD", "refs/heads/main")
 
     def git(self, *args, author="dev@example.org", when=BASE_TIME):
         stamp = f"@{when} +0000"
@@ -102,12 +104,18 @@ class ScreenTests(unittest.TestCase):
     def test_hot_fix_subjects_count_and_ordinary_words_do_not(self):
         self.repo.commit("a.py", "hotfix: stop the crash")
         self.repo.commit("a.py", "Hot-fix the parser")
-        self.repo.commit("a.py", "Reverting is not mentioned at the start: prerevert")
+        self.repo.commit("a.py", "Not at the start: prerevert")
         self.repo.commit("b.py", "Document how to revert a deploy")
+        for subject in ("revert-button: restyle", "hotfix/1.2 branch cleanup", "revert_handler: rename", "Revertible"):
+            self.repo.commit("c.py", subject)
+        for subject in ("Reverts #123", "Reverted the parser change", "Hotfixes for login", 'Revert "x"', "hotfix(api): y"):
+            self.repo.commit("d.py", subject)
         base = self.repo.commit("x.txt", "base", days_before=0)
-        result = history_signals.screen(self.repo.root, base, {"a.py", "b.py"})
-        self.assertEqual([(a["path"], a["kind"]) for a in result["advisories"]], [("a.py", "revert-history")])
+        result = history_signals.screen(self.repo.root, base, {"a.py", "b.py", "c.py", "d.py"})
+        self.assertEqual([(a["path"], a["kind"]) for a in result["advisories"]],
+                         [("a.py", "revert-history"), ("d.py", "revert-history")])
         self.assertIn("2 revert or hot-fix commit(s)", result["advisories"][0]["detail"])
+        self.assertIn("5 revert or hot-fix commit(s)", result["advisories"][1]["detail"])
 
     def test_the_commit_limit_is_reported_and_counts_become_lower_bounds(self):
         for n in range(6):
@@ -320,6 +328,9 @@ class SummaryTests(unittest.TestCase):
         self.assertIn("base cccccccccccc, 90 days from 2025-03-17, 4 of at most 500 commits read", lines[0])
         self.assertEqual(lines[1], "- `` `x`.py — churn-hotspot: 9 commit(s) ``")
         self.assertIn("z.py — not screened", lines[2])
+        bare = history_signals.summary(dict(result, advisories=[], unscreened=["a\x85b\x7f\x07.py"]))
+        self.assertIn("a\\x85b\\x7f\\x07.py — not screened", bare[1])
+        self.assertFalse(any(ord(c) < 32 or 127 <= ord(c) < 160 for c in "\n".join(bare).replace("\n", "")))
         self.assertEqual(history_signals.summary({"state": "unavailable", "reason": "shallow checkout"}),
                          ["History signals unavailable for this review (shallow checkout)."])
 
