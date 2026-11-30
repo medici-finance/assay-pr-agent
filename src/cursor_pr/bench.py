@@ -144,7 +144,11 @@ def history_date(text):
     when = datetime.fromisoformat(text)
     when = when if when.tzinfo is not None else when.replace(tzinfo=timezone.utc)
     # Git records commit times from 1970 and reads written dates only up to the end of 2099.
-    if not 1970 <= when.astimezone(timezone.utc).year <= 2099:
+    try:
+        year = when.astimezone(timezone.utc).year
+    except OverflowError:
+        year = 0  # Before year 1 in UTC: as far outside the range as it gets.
+    if not 1970 <= year <= 2099:
         raise ValueError("outside the years 1970 to 2099")
     return when
 
