@@ -48,6 +48,7 @@ class FakeRegistry:
         self.drop_content_type = False
         self.transient_failures = 0
         self.transient_status = 503
+        self.failing_puts = 0
         self.on_missing = None
         registry = self
 
@@ -109,6 +110,9 @@ class FakeRegistry:
                 if ref is None or not self.authorized():
                     return self.reply(401)
                 body = self.rfile.read(int(self.headers["Content-Length"]))
+                if registry.failing_puts > 0:
+                    registry.failing_puts -= 1
+                    return self.reply(502)
                 registry.manifests[ref] = (body, self.headers["Content-Type"])
                 registry.puts.append(ref)
                 digest = "sha256:" + hashlib.sha256(body).hexdigest()
@@ -199,6 +203,13 @@ class PromotionTests(unittest.TestCase):
         run = self.promote("v1.2.3", self.on_main, PROMOTE_WAIT_SECONDS="10")
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertIn("v1.2.3", self.registry.manifests)
+
+    def test_a_passing_error_on_the_write_is_retried(self):
+        self.publish_sha(self.on_main)
+        self.registry.failing_puts = 2
+        run = self.promote("v1.2.3", self.on_main)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(self.registry.manifests["v1.2.3"], (FakeRegistry.MANIFEST, FakeRegistry.TYPE))
 
     def test_a_rate_limit_is_retried(self):
         self.publish_sha(self.on_main)
@@ -327,13 +338,14 @@ class PromotionTests(unittest.TestCase):
 class RecoveryBuildTests(unittest.TestCase):
     """A manual build on main never replaces a sha-<commit> that main already published."""
 
-    def run_build(self, published):
+    def run_build(self, published, inspect_error="manifest unknown"):
         with tempfile.TemporaryDirectory() as tmp:
             log = os.path.join(tmp, "docker-calls")
             docker = os.path.join(tmp, "docker")
+            inspect = "exit 0" if published else "echo '%s' >&2; exit 1" % inspect_error
             with open(docker, "w") as stub:
-                stub.write('#!/bin/sh\necho "$*" >> %s\n[ "$1 $2" = "manifest inspect" ] && exit %d\nexit 0\n'
-                           % (log, 0 if published else 1))
+                stub.write('#!/bin/sh\necho "$*" >> %s\nif [ "$1 $2" = "manifest inspect" ]; then %s; fi\nexit 0\n'
+                           % (log, inspect))
             os.chmod(docker, 0o755)
             env = {"PATH": tmp + os.pathsep + os.environ["PATH"], "IMAGE_REPOSITORY": "ghcr.io/o/r",
                    "SOURCE_URL": "https://example", "COMMIT_SHA": COMMIT, "REF_KIND": "branch",
@@ -353,6 +365,15 @@ class RecoveryBuildTests(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertTrue(any(c.startswith("build ") for c in calls))
         self.assertTrue(any(c.startswith("push ghcr.io/o/r:sha-" + COMMIT) for c in calls))
+
+    def test_an_unclear_registry_answer_stops_the_recovery(self):
+        # Only "manifest unknown" means there is nothing published; any other error (auth,
+        # rate limit, 5xx) must not lead to a rebuild that could replace a published digest.
+        for error in ("unauthorized: authentication required", "toomanyrequests", "500 Internal Server Error"):
+            with self.subTest(error):
+                run, calls = self.run_build(published=False, inspect_error=error)
+                self.assertNotEqual(run.returncode, 0)
+                self.assertEqual([c for c in calls if c.split()[0] in ("build", "push")], [])
 
     def test_the_dispatch_recovery_skips_published_builds(self):
         for name in ("container.yml", "laya-container.yml"):
@@ -395,7 +416,9 @@ class WorkflowTests(unittest.TestCase):
                 self.assertIn("github.event.workflow_run.event == 'push'", condition)
                 self.assertIn("github.event.workflow_run.conclusion == 'success'", condition)
                 self.assertEqual(job["permissions"], {"contents": "read", "packages": "write"})
-                self.assertLessEqual(job["timeout-minutes"], 150)
+                # Both waits (the commit reaching main, then main's build) fit, under GitHub's cap.
+                self.assertGreaterEqual(job["timeout-minutes"], 2 * 120 + 10)
+                self.assertLessEqual(job["timeout-minutes"], 360)
                 self.assertNotIn("needs", job)
                 checkout = job["steps"][0]
                 self.assertTrue(checkout["uses"].startswith("actions/checkout@"))

@@ -39,8 +39,6 @@ if [ "$mode" = promote ]; then
     git check-ref-format "refs/tags/$REF_NAME" || { echo "not a tag name: $REF_NAME" >&2; exit 1; }
     # Explicit refspecs: this checkout's own main, and only the tag being promoted. A shallow
     # checkout (actions/checkout's default) cannot show that an older commit is on main.
-    unshallow=
-    [ "$(git rev-parse --is-shallow-repository)" = true ] && unshallow=--unshallow
     deadline=$(( $(date +%s) + ${PROMOTE_WAIT_SECONDS:-7200} ))
     # Every registry request is bounded, so one hung connection cannot use up the deadline.
     curl_limits="--connect-timeout 10 --max-time 60"
@@ -53,6 +51,9 @@ if [ "$mode" = promote ]; then
     # Fetch main and the one tag (three tries: a passing network error is not a verdict).
     fetch_refs() {
         for attempt in 1 2 3; do
+            # Re-read each time: a failed attempt may still have completed the history.
+            unshallow=
+            [ "$(git rev-parse --is-shallow-repository)" = true ] && unshallow=--unshallow
             if [ -n "$fetch_auth" ]; then
                 set -- -c "$fetch_auth"
             else
@@ -60,7 +61,7 @@ if [ "$mode" = promote ]; then
             fi
             # shellcheck disable=SC2086  # $unshallow is empty or one flag
             git "$@" fetch --quiet --no-tags $unshallow origin "+refs/heads/main:refs/remotes/origin/main" \
-                "+refs/tags/$REF_NAME:refs/promote/tag" && { unshallow=; return 0; }
+                "+refs/tags/$REF_NAME:refs/promote/tag" && return 0
             [ "$attempt" = 3 ] || sleep "${PROMOTE_POLL_SECONDS:-30}"
         done
         echo "cannot fetch main and tag $REF_NAME; nothing promoted" >&2
@@ -149,12 +150,24 @@ if [ "$mode" = promote ]; then
     kind=$(tr -d '\r' < "$work/headers" | sed -n 's/^[Cc]ontent-[Tt]ype:[[:space:]]*//p' | tail -n 1)
     [ -n "$kind" ] || { echo "registry sent sha-$COMMIT_SHA without a media type; nothing promoted" >&2; exit 1; }
     check_tag
-    fresh_token
-    [ -n "$token" ] || { echo "no registry token" >&2; exit 1; }
-    # The same bytes under the alias: the digest cannot change.
-    # shellcheck disable=SC2086
-    curl $curl_limits -fsS -X PUT -H "Authorization: Bearer $token" -H "Content-Type: $kind" \
-        --data-binary "@$work/manifest" -D "$work/put" -o /dev/null "$registry/v2/$path/manifests/$alias"
+    # The same bytes under the alias: the digest cannot change. A passing error (408, 429,
+    # 5xx, no connection, no token) is retried, five tries in all.
+    for attempt in 1 2 3 4 5; do
+        fresh_token
+        status=000
+        if [ -n "$token" ]; then
+            # shellcheck disable=SC2086
+            status=$(curl $curl_limits -sS -X PUT -H "Authorization: Bearer $token" -H "Content-Type: $kind" \
+                --data-binary "@$work/manifest" -D "$work/put" -o /dev/null -w '%{http_code}' \
+                "$registry/v2/$path/manifests/$alias") || status=000
+        fi
+        case $status in
+            2??) break ;;
+            408|429|5??|000) [ "$attempt" = 5 ] || { sleep "${PROMOTE_POLL_SECONDS:-30}"; continue; } ;;
+        esac
+        echo "registry answered $status writing $IMAGE_REPOSITORY:$alias; nothing promoted (re-run this promotion)" >&2
+        exit 1
+    done
     stored=$(tr -d '\r' < "$work/put" | sed -n 's/^[Dd]ocker-[Cc]ontent-[Dd]igest:[[:space:]]*//p')
     if [ "$stored" != "$digest" ]; then
         echo "registry stored $alias as ${stored:-an unreported digest}, not $digest" >&2
@@ -168,9 +181,17 @@ fi
 
 # A manual recovery build (SKIP_IF_PUBLISHED=1) never replaces a sha-<commit> main already
 # published: a rebuild gets a new digest, and release tags promoted from it would stop matching.
-if [ -n "${SKIP_IF_PUBLISHED:-}" ] && docker manifest inspect "$IMAGE_REPOSITORY:sha-$COMMIT_SHA" >/dev/null 2>&1; then
-    echo "$IMAGE_REPOSITORY:sha-$COMMIT_SHA is already published; nothing to recover"
-    exit 0
+# Only a confirmed "manifest unknown" leads to a build; any other answer stops the run.
+if [ -n "${SKIP_IF_PUBLISHED:-}" ]; then
+    if inspect=$(docker manifest inspect "$IMAGE_REPOSITORY:sha-$COMMIT_SHA" 2>&1 >/dev/null); then
+        echo "$IMAGE_REPOSITORY:sha-$COMMIT_SHA is already published; nothing to recover"
+        exit 0
+    fi
+    case $inspect in
+        *"manifest unknown"*|*"no such manifest"*) ;;
+        *) echo "cannot tell whether $IMAGE_REPOSITORY:sha-$COMMIT_SHA is published: $inspect" >&2
+           exit 1 ;;
+    esac
 fi
 
 # Baked into the image so the container can report its commit, tags and build time.

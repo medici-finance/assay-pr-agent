@@ -28,8 +28,9 @@ jobs:
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
-    # Up to two hours waiting for main's build of the commit, then the copy.
-    timeout-minutes: 140
+    # Up to two hours for the commit to reach main, then up to two hours for main's build of
+    # it, then the copy (under GitHub's six-hour job limit).
+    timeout-minutes: 255
     permissions:
       contents: read
       packages: write
@@ -59,8 +60,9 @@ jobs:
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
-    # Up to two hours waiting for main's build of the commit, then the copy.
-    timeout-minutes: 140
+    # Up to two hours for the commit to reach main, then up to two hours for main's build of
+    # it, then the copy (under GitHub's six-hour job limit).
+    timeout-minutes: 255
     permissions:
       contents: read
       packages: write
