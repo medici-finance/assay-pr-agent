@@ -109,16 +109,18 @@ def automatic_head(project, number, *, timeout=5):
 
 
 def discover_automatic(project, numbers, jobs, *, deadline=None):
+    """Return False when no time was left for this project's first read, so it keeps its turn."""
     # Resume after the previous candidate even when that read failed or a change closed.
     # Give comment discovery the earlier part of each cycle and bound this optional work.
     numbers = sorted(numbers)
     offset = bisect_right(numbers, jobs.automatic_cursor.get(project.key, 0))
     order = numbers[offset:] + numbers[:offset]
     deadline = time.monotonic() + 10 if deadline is None else deadline
-    for number in order[:16]:
+    for index, number in enumerate(order[:16]):
         remaining = deadline - time.monotonic()
         if remaining < AUTOMATIC_READ_MIN_SECONDS:
-            break  # Too little time for a read: the change keeps its turn for the next cycle.
+            # Too little time for a read: the change keeps its turn for the next cycle.
+            return index > 0
         jobs.automatic_cursor[project.key] = number
         mode = jobs.auto_mode(project, number)
         if mode == "manual":
@@ -133,6 +135,7 @@ def discover_automatic(project, numbers, jobs, *, deadline=None):
             continue
         if head:
             jobs.enqueue_automatic(project.key, number, head, once=once)
+    return True
 
 
 def comment_threads(project, numbers, *, verb="comments", timeout=120):

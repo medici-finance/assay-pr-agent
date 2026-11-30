@@ -33,6 +33,8 @@ class ForgeCommentError(ReviewError):
 
 AUTOMATIC_GIT_READ_BYTES = 1024 * 1024
 AUTOMATIC_GIT_TOTAL_BYTES = 8 * AUTOMATIC_GIT_READ_BYTES
+# Git's own binary test reads this many leading bytes of a blob.
+BINARY_PROBE_BYTES = 8000
 
 
 def child_env(env=None):
@@ -580,17 +582,23 @@ def read_local_patches(read_git, base, head, *, inspect_blob=None, pathspecs=Non
         flags.extend(("--text", "--ignore-submodules=none", "--submodule=short"))
     names = read_git(*flags, "--name-status", "-z", base, head, "--").decode().split("\0")
     changes = list(zip(names[0:-1:2], names[1::2], strict=True))
+    binary = set()
     if inspect_blob is not None:
         for status, path in changes:
-            if status != "A":
-                inspect_blob(base, path)
-            if status != "D":
-                inspect_blob(head, path)
+            # Both sides are inspected, so each blob's size limit applies before any patch read.
+            sides = [inspect_blob(revision, path) for revision, present in ((base, status != "A"), (head, status != "D"))
+                     if present]
+            if any(sides):
+                binary.add(path)
     files = []
     for status, path in changes:
+        known_no_text = False
+        if path in binary:
+            # A binary file has no usable text coverage; its patch is not read.
+            files.append(File(path, "", status, True, known_no_text=False))
+            continue
         paths = pathspecs(path) if pathspecs is not None else (path,)
         raw = read_git(*flags, "--unified=3", base, head, "--", *paths)
-        known_no_text = False
         try:
             if force_text and b"\0" in raw:
                 # A forced binary diff has no usable UTF-8 text coverage.
@@ -634,29 +642,41 @@ def automatic_git_change(root, checkout, context, target):
 
     remaining_bytes = AUTOMATIC_GIT_TOTAL_BYTES
 
-    def read_git(*args, literal=False):
+    def read_git(*args, literal=False, prefix=None):
         nonlocal remaining_bytes
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise ReviewError("Automatic review patch read exceeded its time limit")
         limit = min(AUTOMATIC_GIT_READ_BYTES, remaining_bytes)
+        wanted = limit + 1
+        if prefix is not None:
+            # Only the first bytes are wanted, and the rest is never read. A probe keeps no bytes,
+            # only its answer, so it is bounded on its own and not charged to the patch total.
+            limit = wanted = min(prefix, AUTOMATIC_GIT_READ_BYTES)
         options = ["--literal-pathspecs"] if literal else []
         output = command_prefix(
             ["git", *options, "-C", str(checkout), "--no-replace-objects", *args],
-            limit + 1, env=child_env(env), timeout=remaining)
+            wanted, env=child_env(env), timeout=remaining)
         if output is None:
             raise ReviewError("Automatic review patch read failed")
         if len(output) > limit:
             raise ReviewError("Automatic review patch read exceeded its byte limit")
-        remaining_bytes -= len(output)
+        if prefix is None:
+            remaining_bytes -= len(output)
         return output
 
     def inspect_blob(revision, path):
         # Git can allocate the original and new blobs before emitting any patch bytes.
         entry = read_git("ls-tree", "-l", "-z", "--full-tree", revision, "--", path, literal=True)
         fields = entry.partition(b"\t")[0].split()
-        if len(fields) == 4 and fields[1] == b"blob" and int(fields[3]) > AUTOMATIC_GIT_READ_BYTES:
+        if len(fields) != 4 or fields[1] != b"blob":
+            return False
+        if int(fields[3]) > AUTOMATIC_GIT_READ_BYTES:
             raise ReviewError("Automatic review source blob exceeded its byte limit")
+        # As Git decides: a NUL in the first 8000 bytes of either side makes the whole file binary,
+        # whatever bytes the changed hunks happen to show.
+        probe = min(BINARY_PROBE_BYTES, int(fields[3]))
+        return probe > 0 and b"\0" in read_git("cat-file", "blob", fields[2].decode(), prefix=probe)
 
     head = context["headSha"]
     for revision in (target, head):

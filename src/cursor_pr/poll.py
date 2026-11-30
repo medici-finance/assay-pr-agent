@@ -725,24 +725,26 @@ def read_all(descriptor, seconds):
     return None
 
 
-def run_automatic(projects, automatic_numbers, state, jobs, since, setup_changed, *, acknowledge=False):
+def run_automatic(projects, automatic_numbers, state, jobs, setup_changed, *, since=None, acknowledge=False):
     # The scan has one time budget across projects, then the next cycle starts after the last
-    # visited project. A large roster cannot delay queued manual reviews or shepherd commands.
+    # project that got a read. A project left without time starts the next scan. A large roster
+    # cannot delay queued manual reviews or shepherd commands.
     keys = sorted(automatic_numbers)
     offset = bisect_right(keys, jobs.automatic_project_cursor)
     deadline = time.monotonic() + 10
     for key in keys[offset:] + keys[:offset]:
-        if setup_changed() or time.monotonic() >= deadline:
+        if setup_changed():
             break
-        jobs.automatic_project_cursor = key
         try:
             project = projects[key]
             numbers = automatic_numbers[key]
             if project.auto_review.mode == "manual":
                 numbers = jobs.subscribed_changes(project, numbers)
-            discover_automatic(project, numbers, jobs, deadline=deadline)
+            if not discover_automatic(project, numbers, jobs, deadline=deadline):
+                break
         except (OSError, sqlite3.Error):
             log.exception("Automatic review discovery failed for %s", key)
+        jobs.automatic_project_cursor = key
     if setup_changed() or not (job := jobs.next(automatic=True)):
         return
     key, number, comment = job
@@ -751,7 +753,8 @@ def run_automatic(projects, automatic_numbers, state, jobs, since, setup_changed
         project = projects.get(key)
         if project is not None and not setup_changed() and jobs.auto_mode(project, number) != "manual":
             with closing(sqlite3.connect(jobs.path)) as db:
-                verified = refresh_auto_preferences(project, number, db, since[key], acknowledge=acknowledge)
+                activated = since[key] if since is not None else jobs.activated(key)
+                verified = refresh_auto_preferences(project, number, db, activated, acknowledge=acknowledge)
             if verified and not setup_changed() and jobs.auto_mode(project, number) != "manual":
                 tier = project.default_tier
                 status = run_review(project, number, state, tier, comment, automatic_pin=jobs.automatic_pin(job))
@@ -909,7 +912,8 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None, *, set
         verify_deferred_preferences(projects, jobs, since, deferred_preferences, setup_changed,
                                     acknowledge=ack is not None)
     if any(auto_preferences.permitted(project) for project in projects.values()):
-        run_automatic(projects, automatic_numbers, state, jobs, since, setup_changed, acknowledge=ack is not None)
+        run_automatic(projects, automatic_numbers, state, jobs, setup_changed, since=since,
+                      acknowledge=ack is not None)
 
 
 @contextmanager

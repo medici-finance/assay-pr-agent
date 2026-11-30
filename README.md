@@ -176,9 +176,11 @@ and does not start an additional verification pass.
 
 For an automatic edit, the worker requires separate verification with a matching quote, or a
 local parser showing that a modified regular Python source file has a syntax error its immutable
-preimage did not have. The parser reads bytes from Git and executes no source code. The nearest
-`.python-version` in the source file's parent directories must be an unchanged regular Git blob
-that pins the reviewer's Python major and minor version. A missing, changed or mismatched pin,
+preimage did not have. The parser reads bytes from Git and executes no source code. The repository
+root must have a `.python-version`, and it and every nested `.python-version` between the root and
+the source file must be unchanged regular Git blobs that pin the reviewer's Python major and minor
+version. The nearest pin alone does not say which interpreter runs a file: CI started at the root
+can import a module under a nested pin. A missing, changed or mismatched pin anywhere on that path,
 or a shebang in either revision, leaves the syntax finding advisory. At least one corroborated
 finding must name a file in the actual bounded repair capture after path, mode and content checks.
 The proposal can edit another captured allowlisted file when the change requires a companion edit.
@@ -249,6 +251,29 @@ Authorized requesters can post `/review subscribe`, `/review unsubscribe`, or `/
 An automatic review refreshes its commands before recording the attempt, before each review pass, and before publishing. A stop found during a pass prevents further passes and publication. A provider request already in progress may finish and use tokens. Each refresh lists the change's conversation within 15 seconds. If the listing or a setting command's verification does not finish, the review stops before its next model call or write, as it does for a stop, and a later eligible poll can try a head that was not yet attempted.
 
 After a confirmed close, automatic reviews wait for a complete, verified read of the reopened conversation. Any preference command already present in that read could have preceded closure. The reply names the command to repost after the conversation has been checked. An undecided unsubscribe pauses automatic reviews until a newer confirmed command. GitLab preference checks run after ordinary review and shepherd work. Each pass shares one five-second deadline, and each verified note response is limited to 128 KiB. When verification runs out of time, the next poll can continue with other threads and notes. Preference replies can arrive on a later poll.
+
+### Verify a repair with a targeted CI result
+
+An operator can set `SHEPHERD_TARGETED_CHECKS` on the project worker to a JSON object of trusted CI producers and exact regression selectors. Use a producer whose CI definition and result metadata the changed branch cannot control. Keep the selected case, its fixtures and the CI definition outside `SHEPHERD_REPAIR_PATHS`: the worker cannot tell which files a selector depends on, so a repair that may edit them could make the case pass without changing the behavior.
+
+- On GitHub, map a required `app-ID/check name` to a selector. The check run carries `assay-regression/v1/<tested-target-sha>/<selector>` in its external ID. After the selected case executes, the App completes the run with `assay-regression-result/v1/<tested-source-sha>/<tested-target-sha>/<check-run-id>/<selector>/<outcome>` as the entire `output.text` value. Use `success` or `failure` to match the check conclusion. Leave this result marker absent for setup failures, cancellation, or skipped cases. [GitHub Checks API](https://docs.github.com/en/rest/checks/runs#update-a-check-run)
+- On GitLab, map an exact `stage/job name` to a JSON pair `[classname, test name]`. Use a stage name without a slash. The trusted job publishes `assay-regression.json` through `artifacts:paths` on both failure and success. The worker reads the artifact by exact job ID from the configured GitLab origin. An unavailable, redirected, ambiguous or truncated result leaves behavior unproven. [GitLab job artifact API](https://docs.gitlab.com/api/job_artifacts/#download-a-single-artifact-file-by-job-id)
+
+A GitLab artifact contains these fields. Use the actual checked-out source and tested target SHAs, and set the outcome only after the selected check executes. A skipped check should leave the file absent. The outcome must agree with the job result.
+
+```json
+{
+  "schema": 1,
+  "job_id": 123,
+  "pipeline_id": 456,
+  "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "target": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "selector": ["loader", "reject_missing_key"],
+  "outcome": "failure"
+}
+```
+
+A repair receipt reports behavioral evidence only when every configured check has a unique result on both the parent and that candidate against the same target, at least one fails on the parent and passes on the candidate, and none fails on the candidate. A missing or ambiguous result on either side leaves behavior unproven. A further repair of the worker's own candidate keeps the original parent as the baseline. A general green suite, skipped test, different selector, moved target or missing result leaves behavior unproven. The worker reads existing CI results without scheduling jobs or spending model tokens on this check.
 
 ### Authorize requesters by repository role
 
@@ -602,6 +627,29 @@ maintainer. The proposal engine reads immutable Git objects and leaves the check
 Every review compares the change with the tip of its base, using local Git objects and no model tokens. The JSON `drift` object and the posted summary give the number of base commits the head lacks, the changed files that the base has also changed since the branch point, and stale references: a name quoted in backticks on an added documentation line (`.md`, `.rst`, `.txt`, `.adoc`) that was in the tree at the branch point and is no longer anywhere on the base. A merge can be textually clean and still leave such a sentence describing something the base removed. At most 60 names are looked up per review and the comment shows 10 rows of each kind.
 
 Local reviews use the requested base. GitHub CI uses the event’s base SHA. GitLab CI reports drift when it supplies a target-branch SHA. A forge review resolves the forge's base branch name as `origin/<branch>` or a local branch in the checkout. A managed checkout has neither, so its synced `HEAD` is reported as a default-branch comparison when the target ref is unavailable. For a managed project the reviewer now fetches every reviewed head, 50 commits deep, into a temporary directory; before, it fetched one commit and only when a scanner needed the source. A change whose branch point is more than 50 commits behind its head, or whose base or head is not available locally, reports `Base drift could not be checked`. That does not change the review state or exit code.
+
+### Sibling configuration advisories
+
+When a forge review changes a root-level JSON Schema, the reviewer can flag an incompatible pair.
+One change removes a top-level property from `config.schema.json` or deletes the file. The other
+adds an exact relative `$ref` to that property in a separate root-level `*.schema.json` file with a
+simple ASCII filename. Supported references point to `config.schema.json#/properties/region` at the
+root or in a direct property schema. The check normalizes relative dot segments and percent escapes
+for unreserved URI characters before comparing the references.
+The property must still exist on the consuming head. If both changes edit the schema containing
+the reference, the comparison discloses that it omitted the possible interaction.
+
+The check validates explicitly declared Draft 7, 2019-09 and 2020-12 documents against bundled
+meta-schemas within bounded document size and depth. Alternate base URIs, schema renames, local
+indirection through other subschemas, and nested reference sites are outside its scope. A site with
+prior unresolved or nested references does not establish a new dependency. The reviewer refetches both
+diff inventories and checks up to six open changes from the same repository and target using the
+current target as their common preimage. The target tip is read live from the branch, and a
+change whose head does not contain it counts as diverged. Forks and existing commit stacks are excluded. Each
+forge request is time-limited, and the sibling API check has a 15-second deadline after the existing
+reviewer credential is available. The JSON `sibling_contracts` field and the advisory give both head
+SHAs and exact JSON pointers. Diverged or moved snapshots, unavailable reads and reached limits
+are disclosed. This advisory uses no model tokens and does not affect the review verdict.
 
 ### GitHub Actions and GitLab CI
 
