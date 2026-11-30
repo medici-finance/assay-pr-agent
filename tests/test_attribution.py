@@ -78,16 +78,14 @@ class LineTests(unittest.TestCase):
     def test_no_model_call_says_so(self):
         self.assertEqual(self.line(agent_version="main@c9c6c72"), f"{LINK} ` main@c9c6c72 ` · Claude Code, no model call.")
 
-    def test_a_model_name_with_markdown_stays_literal(self):
-        # No `/`: a name with one is reduced to its last segment (public_model) before it is quoted.
+    def test_a_model_name_with_markdown_is_withheld_whole(self):
         hostile = "x`` @all [click](javascript:evil.example) <b> **bold** <!--" + "y" * 200
         line = self.line(models=[hostile])
-        self.assertTrue(line.startswith(f"{LINK} ` v0.11.0 ` · Claude Code ```"))
-        live = outside_code_spans(line.removeprefix(LINK))
-        for marker in ("@all", "evil.example", "<b>", "``", "y" * 10):
-            self.assertNotIn(marker, live)
-        self.assertNotIn("y" * 100, line)  # Clipped.
-        self.assertEqual(line.count("\n"), 0)
+        self.assertEqual(line, f"{LINK} ` v0.11.0 ` · Claude Code custom model.")
+        # A name of the allowed shape is still quoted as code.
+        name = "-".join(["model"] * 10) + "-x"
+        line = self.line(models=[name])
+        self.assertTrue(line.endswith(f"Claude Code ` {name} `."), line)
 
     def test_an_unexpected_version_is_not_posted(self):
         self.assertEqual(self.line(agent_version="v1 [x](https://evil.example)"),
@@ -100,8 +98,11 @@ class LineTests(unittest.TestCase):
 
     def test_models_record(self):
         self.assertEqual(receipt.models_record(["a", None, "b", "a"]),
-                         {"models": ["a", "b"], "provider_default_model": True})
-        self.assertEqual(receipt.models_record([]), {"models": [], "provider_default_model": False})
+                         {"models": ["a", "b"], "provider_default_model": True, "model_call_incomplete": False})
+        self.assertEqual(receipt.models_record([]),
+                         {"models": [], "provider_default_model": False, "model_call_incomplete": False})
+        self.assertEqual(receipt.models_record([receipt.INCOMPLETE]),
+                         {"models": [], "provider_default_model": False, "model_call_incomplete": True})
 
 
 class ReportedModelTests(unittest.TestCase):
@@ -118,7 +119,7 @@ class ReportedModelTests(unittest.TestCase):
         # Neither the account nor the region is kept, so neither the JSON nor the comment can publish them.
         self.assertNotIn("123456789012", json.dumps(names))
         self.assertNotIn("us-east-1", json.dumps(names))
-        self.assertIsNone(providers.public_model("arn:aws:bedrock:us-east-1:123456789012:no-slash"))
+        self.assertEqual(providers.public_model("arn:aws:bedrock:us-east-1:123456789012:no-slash"), providers.CUSTOM)
 
     def test_a_resource_path_publishes_only_its_model(self):
         path = "projects/acme-prod-4471/locations/us-east5/publishers/anthropic/models/claude-sonnet-4-5@20250929"
@@ -126,6 +127,117 @@ class ReportedModelTests(unittest.TestCase):
         line = receipt.attribution({"agent_version": "v0.11.0", "provider": "claude", "models": [path]})
         self.assertNotIn("acme-prod", line)
         self.assertNotIn("us-east5", line)
+
+    def test_only_a_public_vendor_namespace_is_shown_and_a_private_one_never(self):
+        # `ollama-gateway` could be a private host: the line shows the model alone.
+        self.assertEqual(providers.public_model("ollama-gateway/llama3"), "llama3")
+        line = receipt.attribution({"agent_version": "v0.11.0", "provider": "claude",
+                                    "models": ["ollama-gateway/llama3"]})
+        self.assertNotIn("ollama-gateway", line)
+        # The accepted trade-off: two custom routes to one model ID show as one name.
+        self.assertEqual(receipt.models_record([providers.public_model("team-a/reviewer"),
+                                                providers.public_model("team-b/reviewer")])["models"], ["reviewer"])
+        # A public vendor namespace still tells two vendors' models apart.
+        self.assertEqual(receipt.models_record([providers.public_model("openai/gpt-oss-120b"),
+                                                providers.public_model("qwen/gpt-oss-120b")])["models"],
+                         ["openai/gpt-oss-120b", "qwen/gpt-oss-120b"])
+        self.assertEqual(providers.public_model("anthropic/claude-sonnet-5-5"), "anthropic/claude-sonnet-5-5")
+        self.assertEqual(providers.public_model("publishers/anthropic/models/claude-sonnet-4-5@20250929"),
+                         "claude-sonnet-4-5@20250929")
+
+    def test_only_the_allowed_shape_is_published_and_everything_else_is_withheld_whole(self):
+        allowed = {
+            "claude-sonnet-5-5": "claude-sonnet-5-5",
+            # Any namespace but a public vendor's cannot be told from a private host: only the model is shown.
+            "team-a/reviewer": "reviewer",
+            "team-b/reviewer": "reviewer",
+            "ollama-gateway/llama3": "llama3",
+            "anthropic/claude-sonnet-5-5": "anthropic/claude-sonnet-5-5",
+            "OpenAI/gpt-5": "OpenAI/gpt-5", "x-ai/grok-4": "x-ai/grok-4",
+            "claude-opus-4-6[1m]": "claude-opus-4-6[1m]",
+            "gemini-1.5-pro@001": "gemini-1.5-pro@001", "meta-llama/Llama-3.1-8B": "meta-llama/Llama-3.1-8B",
+            "ollama/llama3:8b": "llama3:8b",
+            # A namespace that is not shown is not checked: only the model segment is.
+            "cognitivecomputations/dolphin-mixtral-8x22b": "dolphin-mixtral-8x22b",
+            # `arn:` inside a model ID is not an ARN.
+            "deep-learn:7b": "deep-learn:7b", "yarn:7b": "yarn:7b",
+            "claude-sonnet-4-5@20250929": "claude-sonnet-4-5@20250929",
+            "gpt-5.1-codex": "gpt-5.1-codex",
+            "llama3.2": "llama3.2", "qwen2.5-coder": "qwen2.5-coder", "llama3:8b": "llama3:8b",
+            "qwen2.5:7b-instruct": "qwen2.5:7b-instruct",
+            "meta.llama3-70b-instruct-v1:0": "meta.llama3-70b-instruct-v1:0",
+            "  claude-sonnet-5-5  ": "claude-sonnet-5-5",
+            # Recognized cloud formats are reduced to the model first.
+            "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-x-v1:0": "anthropic.claude-x-v1:0",
+            "bedrock/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc": "abc",
+            "arn:aws-us-gov:bedrock:us-gov-west-1:123456789012:foundation-model/anthropic.claude-y": "anthropic.claude-y",
+            "projects/acme/locations/us-east5/publishers/anthropic/models/claude-z@20250929": "claude-z@20250929",
+            "publishers/anthropic/models/claude-z": "claude-z",
+            "projects/acme/locations/us-east5/models/tuned-1": "tuned-1",
+        }
+        for name, published in allowed.items():
+            with self.subTest(name=name):
+                self.assertEqual(providers.public_model(name), published)
+        withheld = [
+            "checkpoints/private-team/model.gguf",          # more than one namespace segment: a directory
+            "https://[gateway/models/reviewer",              # does not even parse as a URL
+            "https://internal-gateway/",                     # a host
+            "https://gw.example/v1/models/x?key=SECRET",     # a URL with a credential
+            "https://user:token@gateway.internal",
+            "ollama://llama3", "file:///home/alice/x.gguf",
+            "/home/alice/models/x.gguf", "~/models/x", "./x", "../x", "C:\\Users\\alice\\x.gguf", "\\\\share\\x",
+            "projects/acme-prod/locations/us-east5/endpoints/1234567890",
+            "https://bedrock-runtime.us-east-1.amazonaws.com/model/arn%3Aaws%3Abedrock%3Aus-east-1%3A123456789012%3Aa%2Fb",
+            "arn:aws:sagemaker:us-east-1:123456789012:endpoint/my-model",
+            "arn:aws:bedrock:us-east-1:123456789012:no-resource",
+            "arn:aws:bedrock:us-east-1:123456789012:inference-profile/123456789012",
+            "team-a//reviewer", "/reviewer", "reviewer/", "a/b/c",
+            "two words", "tab\there", "new\nline", "x" * 65, "-leading-dash", ".hidden",
+            "x`` @all", "[x](javascript:alert)", "<b>bold</b>", "@everyone", "name#frag", "a?b=c", "café",
+            "zero\u200bwidth", "\u202eevil", "%2e%2e/secret", "ft:gpt-4o:org:custom:123456789012",
+            # Hosts, ports and credentials spelled without a scheme, and a fine-tune naming its organization.
+            "user:token@gateway.internal", "10.0.0.5:11434", "gw.corp.internal:4000/claude",
+            "ollama.internal:11434/llama3", "gateway.internal", "team/10.1.2.3",
+            "ft:gpt-4o-mini-2024-07-18:acme-corp::9AbCdEf1", "curie:ft-acme-corp-2023-01-01-00-00-00", "ft:gpt-4o",
+            "user:token@gateway/claude", "alice:s3cret@gateway", "localhost:11434/llama3", "ollama:11434",
+            "gateway:4000/claude", "a:b:c", "x@y@z",
+            # Keys of no known prefix: a long unbroken run of letters and digits.
+            "a" * 64, "0f" * 32, "pplx-" + "Ab1" * 16, "Zx9Qw8Er7Ty6Ui5Op4As3Df2", "ollama/" + "K" * 24,
+            "sk-abc123@gateway/claude", "alice@gateway/claude", "alice@gateway", "claude@latest",
+            "ollama.k8s/llama3", "gw.corp1/claude", "llm.prod-cluster/claude", "team:x/claude",
+            "sk-abc123def456ghi789jkl012mno345pqr678stu901vwx", "AKIAIOSFODNN7EXAMPLE", "ghp_abcdefghijklmnop",
+            "gateway/sk-abc123", "glpat-abcdefghij", "xoxb-123-456",
+        ]
+        for name in withheld:
+            with self.subTest(name=name):
+                self.assertEqual(providers.public_model(name), providers.CUSTOM)
+        for name in (None, "", "   ", 7, b"bytes", ["list"]):
+            with self.subTest(name=name):
+                self.assertIsNone(providers.public_model(name))
+
+    def test_attribution_never_fails_and_never_shows_a_withheld_fragment(self):
+        hostile = ["checkpoints/private-team/model.gguf", "https://internal-gateway/", "https://[gateway/models/reviewer"]
+        line = receipt.attribution({"agent_version": "v0.11.0", "provider": "claude", "models": hostile})
+        self.assertEqual(line, f"{LINK} ` v0.11.0 ` · Claude Code custom model.")
+        for fragment in ("checkpoints", "private-team", "model.gguf", "internal-gateway", "gateway", "reviewer"):
+            self.assertNotIn(fragment, line)
+        # Malformed records still give a line, never an exception.
+        for models in (7, [None, 3, ["x"]], {"a": 1}):
+            with self.subTest(models=models):
+                self.assertTrue(receipt.attribution({"agent_version": "v0.11.0", "provider": "claude",
+                                                     "models": models}).startswith(LINK))
+        with patch.object(receipt, "public_model", side_effect=RuntimeError("boom")):
+            self.assertEqual(receipt.attribution({"agent_version": "v0.11.0", "provider": "claude", "models": ["x"]}),
+                             f"{LINK} · custom model.")
+        # The fallback never claims a model ran when the record shows none did.
+        with patch.object(receipt, "attribution_line", side_effect=RuntimeError("boom")):
+            for record, what in (({"models": []}, "no model call"),
+                                 ({"models": [], "model_call_incomplete": True}, "model call did not complete"),
+                                 ({"models": [], "provider_default_model": True}, "provider default model"),
+                                 ({"models": ["x"]}, "custom model")):
+                with self.subTest(record=record):
+                    self.assertEqual(receipt.attribution(dict(record, agent_version="v0.11.0", provider="claude")),
+                                     f"{LINK} · {what}.")
 
     def test_an_arn_from_the_setting_or_an_older_record_is_reduced_too(self):
         arn = "arn:aws:bedrock:eu-west-1:210987654321:application-inference-profile/abc123"
@@ -137,7 +249,7 @@ class ReportedModelTests(unittest.TestCase):
 
     def test_a_long_context_variant_keeps_its_suffix(self):
         raw = json.dumps({"type": "result", "result": "{}", "modelUsage": {"claude-opus-4-6[1m]": {}, "x[evil](y)": {}}})
-        self.assertEqual(engine.reported_models(raw, "claude"), ["claude-opus-4-6[1m]"])
+        self.assertEqual(engine.reported_models(raw, "claude"), ["claude-opus-4-6[1m]", providers.CUSTOM])
 
     def test_nothing_is_read_from_the_answer_text(self):
         # The Cursor CLI's JSON result has no model field; a routing line in the answer is the model's own text,
@@ -153,7 +265,8 @@ class ReportedModelTests(unittest.TestCase):
     def test_a_name_that_is_not_a_model_id_is_ignored(self):
         raw = json.dumps({"type": "result", "result": "> Auto routed to [x](https://evil.example) @all\n\n{}",
                           "modelUsage": {"`bad`": {}, "": {}, "a" * 300: {}}})
-        self.assertEqual(engine.reported_models(raw), [])
+        # A model ran under each of these names; none may be shown, so they show as one custom model.
+        self.assertEqual(engine.reported_models(raw), [providers.CUSTOM])
         self.assertEqual(engine.reported_models("not json"), [])
         self.assertEqual(engine.reported_models(json.dumps({"type": "result", "result": "{}"})), [])
 
@@ -187,6 +300,129 @@ class InvokeTests(unittest.TestCase):
              self.assertRaises(engine.ModelFailure) as caught:
             engine.invoke("prompt", None, {})
         self.assertEqual(caught.exception.models, ["claude-sonnet-5-5"])
+
+    def test_only_a_successful_answer_counts_as_one(self):
+        self.assertTrue(engine.completed_answer(json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                                                            "result": "review: [unclosed"})))
+        for raw in ("", "not json", json.dumps({"type": "result", "subtype": "error", "is_error": True, "result": "Invalid API key"}),
+                    json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": " "}),
+                    json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "API Error: 401",
+                                "usage": {"input_tokens": 0, "output_tokens": 0}}),
+                    json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "API Error: 401",
+                                "usage": {"input_tokens": 0.0, "output_tokens": 0.0}})):
+            self.assertFalse(engine.completed_answer(raw), raw)
+
+    def test_a_cli_that_exits_after_spending_tokens_counts_as_a_model_that_ran(self):
+        out = json.dumps({"type": "result", "subtype": "error_during_execution", "is_error": True,
+                          "usage": {"input_tokens": 1200, "output_tokens": 40}}).encode()
+        failed = engine.subprocess.CompletedProcess(["claude"], 1, out, b"")
+        with patch.object(engine.shutil, "which", return_value="/usr/bin/claude"), \
+             patch.object(engine.subprocess, "run", return_value=failed), \
+             patch.dict("os.environ", {"REVIEW_PROVIDER": "claude", "ANTHROPIC_API_KEY": "k", "REVIEW_AUTH_MODE": "api-key"}), \
+             self.assertRaises(engine.ModelFailure) as caught:
+            engine.invoke("prompt", None, {})
+        self.assertEqual(caught.exception.usage, {"input_tokens": 1200, "output_tokens": 40})
+        args, row = SimpleNamespace(model="claude-opus-5-5", models_used=[]), {"model_invocations": 1, "state": "failed"}
+        cli.note_models(args, row, None, failure=caught.exception)
+        self.assertEqual((row["models"], row.get("model_call_incomplete")), (["claude-opus-5-5"], None))
+
+    def test_an_answer_that_could_not_be_saved_keeps_its_attribution(self):
+        answer = {"findings": [], "dropped": [], "model_usage": {"input_tokens": 3}, "models": ["claude-sonnet-5-5"]}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(engine, "invoke", return_value=answer), \
+             patch.object(engine.tempfile, "NamedTemporaryFile", side_effect=OSError(28, "No space left on device")), \
+             self.assertRaises(OSError) as caught:
+            engine.review("prompt", None, {}, Path(tmp), "org/repo#1")
+        args, row = SimpleNamespace(model=None, models_used=[]), {"model_invocations": 1, "state": "failed"}
+        cli.note_models(args, row, None, failure=caught.exception)
+        self.assertEqual((row["models"], row.get("model_call_incomplete")), (["claude-sonnet-5-5"], None))
+        self.assertEqual(receipt.models_record(args.models_used)["models"], ["claude-sonnet-5-5"])
+
+    def test_an_answer_that_cannot_be_encoded_for_the_cache_keeps_its_attribution(self):
+        answer = {"findings": [], "dropped": [], "models": ["claude-sonnet-5-5"], "odd": object()}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(engine, "invoke", return_value=answer):
+            with self.assertRaises(TypeError) as caught:
+                engine.review("prompt", None, {}, Path(tmp), "org/repo#1")
+            # The half-written temporary file is removed; only the lock remains.
+            self.assertEqual([p.suffix for p in Path(tmp).iterdir()], [".lock"])
+        self.assertEqual((caught.exception.answered, caught.exception.models), (True, ["claude-sonnet-5-5"]))
+
+    def test_a_successful_answer_before_a_nonzero_exit_counts_as_one(self):
+        out = json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "review: {}",
+                          "usage": {"input_tokens": 0, "output_tokens": 5}}).encode()
+        failed = engine.subprocess.CompletedProcess(["codex"], 1, out, b"")
+        with patch.object(engine.shutil, "which", return_value="/usr/bin/claude"), \
+             patch.object(engine.subprocess, "run", return_value=failed), \
+             patch.dict("os.environ", {"REVIEW_PROVIDER": "claude", "ANTHROPIC_API_KEY": "k", "REVIEW_AUTH_MODE": "api-key"}), \
+             self.assertRaises(engine.ModelFailure) as caught:
+            engine.invoke("prompt", None, {})
+        self.assertTrue(caught.exception.answered)
+
+    def test_a_failed_cleanup_never_hides_who_answered(self):
+        answer = {"findings": [], "dropped": [], "models": ["claude-sonnet-5-5"]}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(engine, "invoke", return_value=answer), \
+             patch.object(engine.os, "replace", side_effect=PermissionError(13, "read-only")), \
+             patch.object(engine.Path, "unlink", side_effect=OSError(30, "cleanup failed")):
+            with self.assertRaises(PermissionError) as caught:
+                engine.review("prompt", None, {}, Path(tmp), "org/repo#1")
+        self.assertEqual((caught.exception.answered, caught.exception.models), (True, ["claude-sonnet-5-5"]))
+        self.assertEqual(str(caught.exception), "[Errno 13] read-only")
+
+    def test_an_error_that_takes_no_attributes_is_raised_as_it_is_and_cleaned_up(self):
+        class Slotted(OSError):
+            __slots__ = ()
+            answered = property(lambda self: False)
+        answer = {"findings": [], "dropped": [], "models": ["claude-sonnet-5-5"]}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(engine, "invoke", return_value=answer), \
+             patch.object(engine.os, "replace", side_effect=Slotted(5, "custom filesystem")):
+            with self.assertRaises(Slotted):
+                engine.review("prompt", None, {}, Path(tmp), "org/repo#1")
+            self.assertEqual([p.suffix for p in Path(tmp).iterdir()], [".lock"])
+
+    def test_any_failure_after_the_answer_keeps_who_answered(self):
+        answer = {"dropped": [], "models": ["claude-sonnet-5-5"]}  # No `findings`: checking it raises KeyError.
+        with tempfile.TemporaryDirectory() as tmp, patch.object(engine, "invoke", return_value=answer):
+            with self.assertRaises(KeyError) as caught:
+                engine.review("prompt", None, {}, Path(tmp), "org/repo#1")
+        self.assertEqual((caught.exception.answered, caught.exception.models), (True, ["claude-sonnet-5-5"]))
+
+    def test_a_single_string_of_models_is_one_name_never_its_characters(self):
+        line = receipt.attribution({"agent_version": "v0.11.0", "provider": "claude", "models": "user:token@gw.internal"})
+        self.assertEqual(line, f"{LINK} ` v0.11.0 ` · Claude Code custom model.")
+        args, row = SimpleNamespace(model=None, models_used=[]), {"model_invocations": 0, "state": "cached"}
+        cli.note_models(args, row, {"models": "user:token@gw.internal"})
+        self.assertEqual(row["models"], [providers.CUSTOM])
+
+    def test_recording_never_fails_a_review(self):
+        args, row = SimpleNamespace(model=None, models_used=[]), {"model_invocations": 1, "state": "called"}
+        with patch.object(cli.providers, "public_model", side_effect=RuntimeError("boom")):
+            cli.note_models(args, row, {"models": ["x"]})
+        self.assertEqual((row["models"], args.models_used), ([providers.CUSTOM], [providers.CUSTOM]))
+        # Without an answer, an error while recording never claims that a model ran.
+        args, row = SimpleNamespace(model=None, models_used=[]), {"model_invocations": 1, "state": "failed"}
+        with patch.object(cli.providers, "public_model", side_effect=RuntimeError("boom")):
+            cli.note_models(args, row, None, failure=engine.ModelFailure("x", models=["x"]))
+        self.assertEqual((row["models"], row["model_call_incomplete"]), ([], True))
+        self.assertTrue(receipt.models_record(args.models_used)["model_call_incomplete"])
+
+    def test_reported_names_count_even_when_usage_cannot_be_read(self):
+        args, row = SimpleNamespace(model=None, models_used=[]), {"model_invocations": 1, "state": "failed"}
+        failure = engine.ModelFailure("x", {"input_tokens": 1}, models=["claude-sonnet-5-5"])
+        with patch.object(cli.receipt, "usage_totals", side_effect=RuntimeError("boom")):
+            cli.note_models(args, row, None, failure=failure)
+        self.assertEqual((row["models"], row.get("model_call_incomplete")), (["claude-sonnet-5-5"], None))
+
+    def test_a_name_cached_by_an_earlier_build_is_vetted_again(self):
+        args, row = SimpleNamespace(model=None, models_used=[]), {"model_invocations": 0, "state": "cached"}
+        cli.note_models(args, row, {"models": ["user:token@gw.internal", "a" * 150, "claude-sonnet-5-5"]})
+        self.assertEqual(row["models"], [providers.CUSTOM, "claude-sonnet-5-5"])
+
+    def test_a_model_listed_with_no_tokens_spent_is_not_reported(self):
+        raw = json.dumps({"type": "result", "modelUsage": {
+            "claude-sonnet-5-5": {"inputTokens": 0, "outputTokens": 0, "costUSD": 0, "contextWindow": 200000,
+                                  "maxOutputTokens": 32000},
+            "claude-haiku-4-5": {"inputTokens": 9, "contextWindow": 200000},
+            "claude-cost-only": {"inputTokens": 0, "costUSD": 0, "contextWindow": 200000}}})
+        self.assertEqual(engine.reported_models(raw, "claude"), ["claude-haiku-4-5"])
 
     def test_a_refused_answer_still_names_the_model_that_wrote_it(self):
         with self.assertRaises(engine.ModelFailure) as caught:
@@ -283,7 +519,11 @@ class ReviewTests(unittest.TestCase):
     def test_a_configured_model_with_markdown_is_quoted(self):
         hostile = "m`` @all [x](javascript:evil.example) <b>"
         report, body = self.run_review("--model", hostile)
-        self.assertEqual(report["models"], [hostile])
+        # Withheld whole: neither the JSON nor the comment carries any of it.
+        self.assertEqual(report["models"], [providers.CUSTOM])
+        # (The report's older `model` field, which predates attribution and is never posted, keeps the setting.)
+        self.assertNotIn("javascript", json.dumps([report["models"], report["receipt"], report["passes"]]))
+        self.assertTrue(body.endswith(f"{LINK} ` v0.11.0 ` · Claude Code custom model.\n"), body)
         last = body.rstrip("\n").rsplit("\n", 1)[1]
         live = outside_code_spans(last.removeprefix(LINK))
         for marker in ("@all", "evil.example", "``", "<b>"):
@@ -300,8 +540,53 @@ class ReviewTests(unittest.TestCase):
             cli.note_models(args, row, answer)
         self.assertEqual([row.get("models") for row in rows],
                          [["claude-sonnet-5-5"], ["claude-haiku-4-5"], ["claude-sonnet-5-5"], [], None])
+        # The failed call started the CLI with no evidence that a model ran: it names no model, not even the default.
+        self.assertEqual([row.get("model_call_incomplete") for row in rows], [None, None, None, True, None])
         self.assertEqual(receipt.models_record(args.models_used),
-                         {"models": ["claude-sonnet-5-5", "claude-haiku-4-5"], "provider_default_model": True})
+                         {"models": ["claude-sonnet-5-5", "claude-haiku-4-5"], "provider_default_model": False,
+                          "model_call_incomplete": True})
+
+    def failing_review(self, failure, *options):
+        args = cli.parser().parse_args(["--change", "org/repo#1", "--repo", str(self.tmp),
+                                        "--cache-dir", str(self.tmp / "cache"), "--max-input-tokens", "6000", *options])
+
+        def invoke(prompt, model, anchors, **kwargs):
+            engine.started += 1  # The CLI started, as the real invoke counts it.
+            raise failure
+        change = source.Change(HEAD, [APP], "org/repo#1")
+        with patch.object(cli, "forge_change", return_value=change), \
+             patch.object(cli, "scan_files", return_value=[]), patch.object(engine, "invoke", side_effect=invoke), \
+             patch.object(cli.drift, "forge", return_value=NO_DRIFT), \
+             patch.object(cli.buildinfo, "version", return_value="v0.11.0"), \
+             patch.dict("os.environ", {"REVIEW_PROVIDER": "claude"}), \
+             patch.object(cli, "post_comment", side_effect=lambda *args, **kwargs: self.posts.append(args[3])):
+            report, _ = cli.run_request(args)
+            cli.publish("org/repo#1", report["head"], report)
+        return report, self.posts[-1]
+
+    def test_a_cli_that_refuses_its_credentials_names_no_model(self):
+        failure = engine.ModelFailure("Claude exited 1: check the Claude credentials. No retry was made.")
+        report, body = self.failing_review(failure, "--model", "claude-opus-5-5")
+        self.assertEqual((report["state"], report["models"], report["provider_default_model"],
+                          report["model_call_incomplete"]), ("model-unavailable", [], False, True))
+        self.assertTrue(body.endswith(f"{LINK} ` v0.11.0 ` · Claude Code, model call did not complete.\n"), body)
+        self.assertNotIn("claude-opus-5-5", body)
+
+    def test_zeroed_usage_is_no_evidence_of_inference(self):
+        failure = engine.ModelFailure("Claude exited 1: check the Claude credentials. No retry was made.",
+                                      {"input_tokens": 0, "output_tokens": 0})
+        report, body = self.failing_review(failure, "--model", "claude-opus-5-5")
+        self.assertEqual((report["models"], report["model_call_incomplete"]), ([], True))
+        self.assertTrue(body.endswith("Claude Code, model call did not complete.\n"), body)
+
+    def test_a_failure_with_evidence_of_inference_names_the_configured_model(self):
+        for failure in (engine.ModelFailure("Claude returned an invalid review: ReviewError", answered=True),
+                        engine.ModelFailure("Claude exceeded the 120-second limit", {"input_tokens": 9},
+                                            interrupted=True)):
+            with self.subTest(failure=str(failure)):
+                report, body = self.failing_review(failure, "--model", "claude-opus-5-5")
+                self.assertEqual((report["models"], report["model_call_incomplete"]), (["claude-opus-5-5"], False))
+                self.assertTrue(body.endswith("Claude Code ` claude-opus-5-5 `.\n"), body)
 
     def test_an_upgrade_does_not_repost_the_same_review(self):
         # The retry keys a summary is posted under do not change with the version or the models it names.
@@ -380,7 +665,8 @@ class ShepherdTests(unittest.TestCase):
              patch.dict("os.environ", {"REVIEW_PROVIDER": "claude", "REVIEW_MODEL": ""}):
             agent = shepherd_worker.repair_agent("c" * 40, result)
         self.assertEqual(agent, {"commit": "c" * 40, "agent_version": "v0.11.0", "provider": "claude",
-                                 "models": ["claude-sonnet-5-5"], "provider_default_model": False})
+                                 "models": ["claude-sonnet-5-5"], "provider_default_model": False,
+                                 "model_call_incomplete": False})
         line = shepherd_worker.repair_attribution({"repair_agent": agent}, "c" * 40, "repair")
         self.assertEqual(line, "Repair proposed by [Assay PR Agent](https://pr-agent.assay.guide/) ` v0.11.0 ` · "
                                "Claude Code ` claude-sonnet-5-5 `.")

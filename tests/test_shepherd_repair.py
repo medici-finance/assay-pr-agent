@@ -72,7 +72,8 @@ class RepairTest(unittest.TestCase):
         # Claude Code reports models in `modelUsage`; the provider is Claude for that call.
         with patch.dict("os.environ", {"REVIEW_PROVIDER": "claude"}):
             result = self.propose(reported={"claude-sonnet-5-5": {"inputTokens": 99}, "`bad`": {}})
-        self.assertEqual((result.status, result.models), ("proposed", ("claude-sonnet-5-5",)))
+        # A name that may not be published still ran: it is withheld whole as a custom model.
+        self.assertEqual((result.status, result.models), ("proposed", ("claude-sonnet-5-5", "custom model")))
 
     def test_excluded_trigger_cannot_fund_edit_to_captured_companion(self):
         self.git("config", "core.filemode", "true")
