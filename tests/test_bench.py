@@ -240,6 +240,19 @@ class StubRunTests(unittest.TestCase):
         self.assertIsNone(bench.advisory_rows(lane, "pre-existing-model"))
         self.assertEqual(bench.advisory_rows({"pre_existing_advisories": {"items": [1]}}, "pre-existing-scanner"), [1])
 
+    def test_removing_a_file_with_glob_characters_removes_only_that_file(self):
+        row = case("literal", source={"files": {"base": {"data[1].py": "a\n", "data1.py": "b\n"}, "head": {},
+                                                "removed": ["data[1].py"]}})
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, _, head = bench.materialize(row, tmp, {})
+            self.assertEqual(git(repo, "ls-tree", "--name-only", head), "data1.py")
+
+    def test_a_file_can_become_a_directory(self):
+        row = case("nested", source={"files": {"base": {"a": "x\n"}, "head": {"a/b.py": "y\n"}, "removed": ["a"]}})
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, _, head = bench.materialize(row, tmp, {})
+            self.assertEqual(git(repo, "ls-tree", "-r", "--name-only", head), "a/b.py")
+
     def test_a_dateless_history_and_a_naive_date_give_the_same_commits_everywhere(self):
         row = case("dated", source={"files": {"history": [{"message": "old", "files": {"a.py": "x = 0\n"},
                                                             "date": "2025-12-01T00:00:00"}],
@@ -328,6 +341,22 @@ class IsolationTests(unittest.TestCase):
         for result in outcomes:
             self.assertEqual(result["outcome"], "skipped")
             self.assertIn("holds the suite's own directory 'bench/dev'", result["reason"])
+
+    def test_a_case_whose_base_or_history_holds_the_suite_is_not_replayed(self):
+        # The change deletes the suite: its head is clean, but its base, and so the diff, hold the labels.
+        with tempfile.TemporaryDirectory() as tmp:
+            source, _, _, _ = self.source_repository(tmp)
+            (source / "bench" / "dev" / "labels").mkdir(parents=True)
+            (source / "bench" / "dev" / "labels" / "x.json").write_text(CANARY)
+            git(source, "add", "bench")
+            git(source, "commit", "-qm", "Add answers")
+            base = git(source, "rev-parse", "HEAD")
+            git(source, "rm", "-rq", "bench")
+            git(source, "commit", "-qm", "Delete answers")
+            head = git(source, "rev-parse", "HEAD")
+            row = case("deleting", source={"git": {"repository": "mine", "base": base, "head": head}})
+            with self.assertRaisesRegex(bench.Unavailable, "holds the suite's own directory"):
+                bench.materialize(row, Path(tmp) / "r", {"mine": source}, {"mine": ["bench/dev"]})
 
     def test_a_hook_environment_cannot_point_the_build_at_another_repository(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -469,6 +498,11 @@ class ScoringTests(unittest.TestCase):
         self.assertTrue(bench.assertion(report, {"field": "coverage.reviewed", "at_least": 2}))
         self.assertFalse(bench.assertion(report, {"field": "missing", "equals": None}))
         self.assertFalse(bench.assertion(None, {"field": "state", "at_most": 1}))
+        # A number never takes part in a substring check: the assertion fails, the run goes on.
+        self.assertFalse(bench.assertion({"state": "reviewed"}, {"field": "state", "contains": 5}))
+        self.assertFalse(bench.assertion({"n": 5}, {"field": "n", "contains": "5"}))
+        self.assertTrue(bench.assertion({"state": "reviewed"}, {"field": "state", "contains": "view"}))
+        self.assertTrue(bench.assertion({"ids": [5, 6]}, {"field": "ids", "contains": 6}))
 
     def test_external_results_are_scored_and_a_missing_case_counts(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -504,6 +538,27 @@ class ScoringTests(unittest.TestCase):
         changes = bench.compare(old, new)["changes"]
         self.assertEqual(changes["visual"]["assertions.failed"], {"baseline": 0, "candidate": 1})
         self.assertEqual(changes["regular"]["outcomes.failed"], {"baseline": None, "candidate": 1})
+
+    def test_an_external_reviewer_is_scored_against_the_selected_commands_defects(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write_suite(Path(tmp) / "suite", [case("a", commands=["security"])],
+                        [label("a", defects=[{"id": "D1", "path": "a.py", "lines": [1, 1], "commands": ["security"]}])])
+            external = Path(tmp) / "ext"
+            external.mkdir()
+            (external / "a.json").write_text(json.dumps({"findings": [{"path": "a.py", "line": 1}]}))
+            suite = bench.load_suite(Path(tmp) / "suite")
+            runs = bench.external_runs(suite, "other", external, ["security"])
+        self.assertEqual((runs[0]["score"]["tp"], runs[0]["score"]["fp"]), (1, 0))
+
+    def test_external_results_of_unselected_cases_are_not_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "regular-benign-rename.json").write_text("[]")
+            (Path(tmp) / "regular-off-by-one.json").write_text(json.dumps({"findings": []}))
+            with patch.object(bench, "run_case", return_value={"case": "regular-off-by-one", "command": "regular",
+                                                               "outcome": "reviewed"}):
+                code, _, err = run("run", "--suite", str(DEVELOPMENT), "--case", "regular-off-by-one",
+                                   "--command", "regular", "--external", f"other={tmp}")
+        self.assertEqual(code, 0, err)
 
     def test_external_results_are_checked_before_any_replay(self):
         with tempfile.TemporaryDirectory() as tmp:

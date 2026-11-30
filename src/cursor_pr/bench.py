@@ -238,7 +238,9 @@ def git(repo, *args, env=None, check=True):
     # No GIT_DIR, GIT_INDEX_FILE or the like from a hook that started the bench: every command acts on `repo`.
     inherited = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
     base = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"}
-    result = subprocess.run(["git", "-C", str(repo), "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args],
+    # Literal pathspecs: a file named data[1].py names that file, never a pattern that also matches data1.py.
+    result = subprocess.run(["git", "--literal-pathspecs", "-C", str(repo), "-c", "commit.gpgsign=false",
+                             "-c", "core.hooksPath=/dev/null", *args],
                             capture_output=True, text=True, env={**inherited, **base, **(env or {})}, timeout=120)
     if check and result.returncode:
         raise Unavailable(f"git {args[0]} failed: {result.stderr.strip()[:300]}")
@@ -246,12 +248,13 @@ def git(repo, *args, env=None, check=True):
 
 
 def write_files(repo, files, removed=()):
+    # Removals first, so a file can give way to a directory of the same name.
+    for name in removed:
+        git(repo, "rm", "-q", "--", name)
     for name, body in files.items():
         target = repo / name
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(body, encoding="utf-8")
-    for name in removed:
-        git(repo, "rm", "-q", "--", name)
 
 
 def commit(repo, message, when, author=AUTHOR):
@@ -302,8 +305,9 @@ def materialize(case, directory, repositories, hidden=None):
             if git(repo, "cat-file", "-t", sha, check=False) != "commit":
                 raise Unavailable(f"commit {sha[:12]} is not in repository {spec['repository']!r}")
         for path in (hidden or {}).get(spec["repository"], ()):
-            # A head committed after the suite was would carry its labels and stubs into the review.
-            if git(repo, "ls-tree", "--name-only", head, "--", path, check=False):
+            # No commit the replay holds may have touched the suite: not the head, not the base (a change
+            # that deletes the suite shows its labels in the diff), not any ancestor the history can read.
+            if git(repo, "log", "-1", "--format=%H", base, head, "--", path, check=False):
                 raise Unavailable(f"its head holds the suite's own directory {path!r}, labels included: "
                                   "replay it from a repository that does not")
         # The head checked out, as a frozen file case has it.
@@ -574,10 +578,12 @@ def match(findings, defects, fits=overlaps):
     return pairs, [f for i, f in enumerate(findings) if i not in owner], missed
 
 
-def applies(defect, command):
+def applies(defect, command, selected=FINDING_COMMANDS):
+    """Whether a run of `command` is scored against `defect`. An external reviewer stands beside the commands
+    the run selected, so it is scored against their defects."""
     wanted = defect.get("commands")
     if command.startswith("external:"):
-        return not wanted or "external" in wanted or "regular" in wanted
+        return not wanted or "external" in wanted or bool(set(wanted) & set(selected))
     return not wanted or command in wanted
 
 
@@ -606,8 +612,10 @@ def assertion(report, row):
     if "equals" in row:
         return bool(values) and all(value == row["equals"] for value in values)
     if "contains" in row:
-        return any(value == row["contains"] or (isinstance(value, (list, str)) and row["contains"] in value)
-                   for value in values)
+        wanted = row["contains"]
+        # A substring only of a string, an item only of a list: any other pairing is a failed assertion.
+        return any(value == wanted or (isinstance(value, list) and wanted in value)
+                   or (isinstance(value, str) and isinstance(wanted, str) and wanted in value) for value in values)
     numbers = [value for value in values if isinstance(value, (int, float)) and not isinstance(value, bool)]
     if "at_least" in row:
         return bool(numbers) and all(value >= row["at_least"] for value in numbers)
@@ -650,7 +658,7 @@ def score(record, report, label):
     command = record["command"]
     findings = [f for f in (report or {}).get("findings") or [] if isinstance(f, dict)]
     if command in FINDING_COMMANDS or command.startswith("external:"):
-        defects = [d for d in label.get("defects", []) if applies(d, command)]
+        defects = [d for d in label.get("defects", []) if applies(d, command, record.get("selected", FINDING_COMMANDS))]
         pairs, extra, missed = match(findings, defects)
         record["score"] = {"defects": len(defects), "tp": len(pairs), "fp": len(extra), "fn": len(missed),
                            "severity_agreed": sum(1 for d, f in pairs if d.get("severity") and d["severity"] == f.get("severity")),
@@ -764,14 +772,16 @@ def scorecard(runs, price=None):
 # External reviewers
 
 
-def external_runs(suite, name, directory, commands):
+def external_runs(suite, name, directory, commands, cases=()):
     """Runs scored from another reviewer's findings on the same cases, one file per case. A case with no
     file is counted as missing, so a reviewer that skipped cases cannot look better for it."""
     runs = []
+    selected = [c for c in FINDING_COMMANDS if c in commands]
     for ident, case in sorted(suite.cases.items()):
-        if not set(case["commands"]) & set(commands) & set(FINDING_COMMANDS):
+        if (cases and ident not in cases) or not set(case["commands"]) & set(selected):
             continue
-        record = {"case": ident, "split": case["split"], "family": case.get("family"), "command": f"external:{name}"}
+        record = {"case": ident, "split": case["split"], "family": case.get("family"), "command": f"external:{name}",
+                  "selected": selected}
         path = Path(directory) / f"{ident}.json"
         report = None
         if path.is_file():
@@ -953,7 +963,7 @@ def run_suite(args):
     if len(set(names)) != len(names):
         raise BenchError("each --external NAME may be given once")
     # Read before any replay: a malformed external file must not cost a real run's spend.
-    external = [(name, external_runs(suite, name, directory, wanted)) for name, directory in args.external]
+    external = [(name, external_runs(suite, name, directory, wanted, args.cases)) for name, directory in args.external]
     runs = []
     planned = [(ident, command) for ident in sorted(suite.cases) if not args.cases or ident in args.cases
                for command in COMMANDS if command in wanted and command in suite.cases[ident]["commands"]]
@@ -967,7 +977,7 @@ def run_suite(args):
             # The runs already made, and paid for, are kept; the results say the run was cut short.
             interrupted = True
     for name, rows in external:
-        runs.extend(row for row in rows if not args.cases or row["case"] in args.cases)
+        runs.extend(rows)
     return {"schema": RESULTS, "suite": {"path": str(suite.directory), **suite.roster()}, "mode": mode,
             "provider": provider, "model": args.model, "agent_version": buildinfo.version(),
             "rules": {"review": engine.VERSION, "rubric": engine.RUBRIC_ID[:16], "visual": visual.VERSION,
