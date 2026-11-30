@@ -1,16 +1,19 @@
 """Read immutable blobs and normalize local tooling into compact review evidence."""
+from codecs import BOM_UTF8
 from collections import Counter
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
+import warnings
 
 from unidiff.errors import UnidiffParseError
 
-from .source import ReviewError, base_line, hunks, child_env, git
+from .source import ReviewError, base_line, blob_entry, blob_prefix, coverage_git, hunks, child_env, git, valid_sha
 
 BASE_SCAN_SECONDS = 30
 RELATED_LOCATION = re.compile(r"(at line:)([0-9]+)(?=,col:[0-9]+)")
@@ -258,3 +261,110 @@ def scan_files(root, head, files, *, base_root=None, base="", advisories=None):
             if advisories is not None and file.status in ("modified", "M"):
                 advisories["omitted"]["unavailable head comparison"] += 1
     return checks
+
+
+PYTHON_SYNTAX = "python-syntax"
+PYTHON_GRAMMAR = f"{sys.version_info.major}.{sys.version_info.minor}"
+PYTHON_PIN = re.compile(re.escape(PYTHON_GRAMMAR.encode("ascii")) + rb"(?:\.[0-9]+)?(?:\r?\n)?")
+SYNTAX_BLOB_LIMIT = 48 * 1024
+
+
+def python_source(root, revision, path, deadline, limit=SYNTAX_BLOB_LIMIT):
+    entry = blob_entry(root, revision, path, deadline).split()
+    if len(entry) != 3 or entry[0] not in (b"100644", b"100755") or entry[1] != b"blob":
+        return None
+    content = blob_prefix(root, entry[2].decode("ascii"), limit + 1, deadline)
+    return content if content is not None and len(content) <= limit else None
+
+
+def governing_python_pin(root, revision, source_path, deadline):
+    # Resolve nearest first. A symlink or invalid higher-priority entry is still an
+    # override, so return the exact tree row instead of falling through to an outer pin.
+    for directory in PurePosixPath(source_path).parents:
+        pin = str(directory / ".python-version")
+        row = coverage_git(root, "ls-tree", "-z", "--full-tree", revision, "--", pin, deadline=deadline)
+        if row:
+            return row
+    return b""
+
+
+def python_grammar_pinned(root, head, base_root, base, path, deadline):
+    try:
+        try:
+            before = governing_python_pin(base_root, base, path, deadline)
+        except (ReviewError, OSError, subprocess.SubprocessError):
+            if root == base_root:
+                return False
+            before = governing_python_pin(root, base, path, deadline)
+        pin = governing_python_pin(root, head, path, deadline)
+        # Comparing the path, mode and blob ID also detects newly introduced and
+        # removed nested overrides even when their text equals the outer pin.
+        if not pin or pin != before:
+            return False
+        entry = pin.partition(b"\t")[0].split()
+        if len(entry) != 3 or entry[:2] != [b"100644", b"blob"]:
+            return False
+        content = blob_prefix(root, entry[2].decode("ascii"), 65, deadline)
+        return content is not None and len(content) <= 64 and PYTHON_PIN.fullmatch(content) is not None
+    except (ReviewError, ValueError, OSError, subprocess.SubprocessError):
+        return False
+
+
+def parse_python(content, path):
+    # Compile without executing: ast.parse alone accepts code the interpreter rejects,
+    # such as a top-level return. The interpreter's warning filters must not decide
+    # validity either: under -W error a SyntaxWarning would read as a parse error.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        try:
+            compile(content, path, "exec", dont_inherit=True)
+        except SyntaxError as error:
+            # The integer digit limit is process state (PYTHONINTMAXSTRDIGITS), not grammar.
+            if "integer string conversion" in str(error.msg):
+                raise ValueError("decimal literal over this process's digit limit") from error
+            raise
+
+
+def has_shebang(content):
+    return content.partition(b"\n")[0].removeprefix(BOM_UTF8).lstrip().startswith(b"#!")
+
+
+def python_syntax_checks(root, head, files, *, base_root, base):
+    """Optional corroboration for a new parse error in a modified regular Python file."""
+    if not valid_sha(base):
+        return []
+    results = []
+    deadline = time.monotonic() + 10
+    for file in files:
+        if time.monotonic() >= deadline:
+            break
+        if not file.path.endswith(".py") or file.status not in ("modified", "M") or file.patch_unavailable:
+            continue
+        try:
+            content = python_source(root, head, file.path, deadline)
+            if content is None:
+                continue
+            try:
+                parse_python(content, file.path)
+            except SyntaxError as error:
+                if type(error.lineno) is not int or error.lineno < 1:
+                    continue
+                old = python_source(base_root, base, file.path, deadline)
+                if old is None and root != base_root:
+                    old = python_source(root, base, file.path, deadline)
+                if old is None:
+                    continue
+                parse_python(old, file.path)
+                grammar = None
+                # A script can select its own interpreter independently of the repository pin.
+                if (not has_shebang(content) and not has_shebang(old)
+                        and python_grammar_pinned(root, head, base_root, base, file.path, deadline)):
+                    grammar = PYTHON_GRAMMAR
+                finding = dict(path=file.path, line=error.lineno, rule=PYTHON_SYNTAX, message=error.msg)
+                results.append(dict(tool=PYTHON_SYNTAX, state="complete", source="local", preimage=base,
+                                    grammar=grammar, findings=[finding]))
+        except (ReviewError, ValueError, SyntaxError, RecursionError, MemoryError, OSError, subprocess.TimeoutExpired):
+            # Without a readable, previously valid preimage, this check cannot corroborate a repair.
+            # Source too complex for the parser's stack raises MemoryError and proves nothing either.
+            continue
+    return results
