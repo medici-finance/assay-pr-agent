@@ -153,6 +153,27 @@ class WorkerTests(unittest.TestCase):
         self.worker.finish(self.job, record, "ready", "Ready.", replace(self.snap, behavior=((*kept, "success"),)))
         self.assertIn("Behavior evidence:", self.record()["reason"])
 
+    @patch("cursor_pr.shepherd_worker.propose")
+    def test_a_pending_parent_baseline_is_read_once_more_before_the_repair(self, propose):
+        check = ("42/targeted", "loader/reject_missing_key")
+        self.forge.targeted = {check[0]: check[1]}
+        self.snap = replace(self.snap, behavior=((*check, "failure"),))
+        pending = replace(self.snap, behavior=(), behavior_status="pending")
+        # The consistency checks before the repair see the full read; the baseline read times out once.
+        self.reviewed(self.snap.head, [self.diagnostic(self.snap.head)])
+        self.repo.repair_commit.return_value = "c"*40
+        propose.return_value = Mock(status="proposed", patch=b"patch")
+        reads = []
+
+        def snapshot(number):
+            reads.append(number)
+            return pending if len(reads) == 3 else self.snap  # The third read is the baseline.
+
+        self.forge.snapshot.side_effect = snapshot
+        self.worker.process(self.job)
+        baseline = self.record()["behavior_parent"]
+        self.assertEqual((baseline["checks"], baseline["status"]), ([list((*check, "failure"))], ""))
+
     def repair_changing(self, propose, changed):
         check = ("42/targeted", "loader/reject_missing_key")
         self.forge.targeted = {check[0]: check[1]}
@@ -730,7 +751,7 @@ class ForgeTests(unittest.TestCase):
         forge = Forge(project, "unused", True, "work/", set(), targeted={"test/focus": ["loader", "reject"]})
         self.addCleanup(forge.client.close)
         head, base = "a"*40, "b"*40
-        pipeline = dict(sha=head, id=9, project_id=3, status="success")
+        pipeline = dict(sha=head, id=9, project_id=3, status="success", source="merge_request_event")
         job = dict(id=21, name="focus", stage="test", pipeline={"id": 9}, commit={"id": head},
                    status="success", allow_failure=False)
         path = "/jobs/21/artifacts/assay-regression.json"
@@ -765,7 +786,7 @@ class ForgeTests(unittest.TestCase):
                       targeted={f"test/{name}": ["loader", name] for name in producers})
         self.addCleanup(forge.client.close)
         head, base = "a"*40, "b"*40
-        pipeline = dict(sha=head, id=9, project_id=3, status="success")
+        pipeline = dict(sha=head, id=9, project_id=3, status="success", source="merge_request_event")
         jobs = [dict(id=21 + index, name=name, stage="test", pipeline={"id": 9}, commit={"id": head},
                      status="success", allow_failure=False) for index, name in enumerate(producers)]
         rows = {"/merge_requests/1": dict(iid=1, state="opened", source_project_id=3, target_project_id=3,
@@ -793,6 +814,19 @@ class ForgeTests(unittest.TestCase):
                 snapshot = forge.gitlab_snapshot(1, dict(project, ci_config_path=config))
                 self.assertEqual((snapshot.behavior, snapshot.behavior_status), ((), "untrusted"))
                 self.assertFalse(any("artifacts" in call.args[0] for call in forge.get.call_args_list))
+
+    def test_gitlab_targeted_evidence_ignores_manually_started_pipelines(self):
+        # A pipeline run by hand or through the API can carry variables the trusted job script reads.
+        forge, rows, project = self.gitlab_targeted()
+        forge.get = Mock(side_effect=lambda path, **_: rows[path])
+        for source in ("push", "merge_request_event"):
+            rows["/merge_requests/1"]["head_pipeline"]["source"] = source
+            self.assertEqual(len(forge.gitlab_snapshot(1, project).behavior), 1)
+        for source in ("web", "api", "trigger", "schedule", "pipeline", None):
+            with self.subTest(source=source):
+                rows["/merge_requests/1"]["head_pipeline"]["source"] = source
+                snapshot = forge.gitlab_snapshot(1, project)
+                self.assertEqual((snapshot.behavior, snapshot.behavior_status), ((), "untrusted"))
 
     def test_gitlab_targeted_reads_share_one_deadline_and_report_pending(self):
         # Follow-up from #104 (medium, Polling Delays): one stalled artifact read after another held a snapshot.

@@ -174,7 +174,11 @@ class ShepherdBehaviorTests(unittest.TestCase):
             behavior.evidence_paths(["src/service.py"], {"42/c": "x"}, ["src/service.py"])
         with self.assertRaisesRegex(ValueError, "SHEPHERD_REPAIR_PATHS"):
             behavior.evidence_paths(["src/"], {"42/c": "x"}, ["src/service.py"])
-        for invalid in (["/etc/passwd"], ["../x.py"], ["a//b"], "src/x.py", [""]):
+        # A directory named without its slash still protects what is under it.
+        self.assertTrue(behavior.protected("spec/regression/data.py",
+                                           behavior.evidence_paths(["spec/regression"], {"42/c": "x"}, [])))
+        for invalid in (["/etc/passwd"], ["../x.py"], ["a//b"], "src/x.py", [""], ["./tests/cases.py"],
+                        ["tests/./cases.py"], ["tests/../src/x.py"]):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 behavior.evidence_paths(invalid, {"42/c": "x"}, [])
         self.assertEqual(behavior.evidence_paths([], {}, ["src/service.py"]), frozenset())

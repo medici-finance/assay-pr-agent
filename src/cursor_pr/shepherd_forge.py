@@ -31,6 +31,9 @@ class Snapshot:
     behavior_status: str = ""  # "pending" or "untrusted" when targeted results give no verdict.
 
 
+TRUSTED_SOURCES = ("push", "merge_request_event")  # Pipelines GitLab starts itself, without user variables.
+
+
 class Pending(Exception):
     """The targeted results could not all be read within the snapshot's time budget."""
 
@@ -291,8 +294,10 @@ class Forge:
                                                     "body": note["body"][:1200]}, sort_keys=True))
         behavior, status = (), ""
         pipeline_id = pipeline.get("id")
-        if self.targeted and not target_config(project, mr["target_branch"]):
+        if self.targeted and (not target_config(project, mr["target_branch"])
+                              or pipeline.get("source") not in TRUSTED_SOURCES):
             # A source branch's CI definition could write any artifact: only the target branch's counts.
+            # A pipeline started by hand or through the API can carry variables its job script reads.
             status = "untrusted"
         elif (self.targeted and type(pipeline_id) is int and pipeline_id > 0
                 and pipeline.get("project_id") == project["id"] and pipeline.get("sha") == head

@@ -23,7 +23,8 @@ PATH = re.compile(r"(?:[A-Za-z0-9_.][A-Za-z0-9_.-]*/)*[A-Za-z0-9_.][A-Za-z0-9_.-
 
 def protected(path, declared):
     """Whether a repository path defines a targeted check: a declared file or directory, or a CI definition."""
-    return any(path == entry or (entry.endswith("/") and path.startswith(entry))
+    # An entry also covers what is under it, so a directory named without its slash is still protected.
+    return any(path == entry.rstrip("/") or path.startswith(entry.rstrip("/") + "/")
                for entry in (*CI_DEFINITIONS, *declared))
 
 
@@ -34,7 +35,7 @@ def evidence_paths(rows, targeted, repair_paths):
         return frozenset()
     if (not isinstance(rows, list) or not 0 < len(rows) <= 64
             or any(not isinstance(row, str) or len(row) > 240 or not PATH.fullmatch(row)
-                   or ".." in row.split("/") for row in rows)):
+                   or any(part in ("", ".", "..") for part in row.rstrip("/").split("/")) for row in rows)):
         raise ValueError(f"{PATHS_CONFIG} must list the repository files or directories (ending in /) "
                          f"that define the {CONFIG} cases")
     declared = frozenset(rows)

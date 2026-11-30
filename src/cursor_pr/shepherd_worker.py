@@ -243,6 +243,9 @@ class Worker:
                     update = {"repaired_feedback": feedback_keys,
                               "repaired_setting_groups": sorted(known_groups | resolved)}
                 verified = self.check(job, snap)
+                if kind == "repair" and self.forge.targeted and verified.behavior_status == "pending":
+                    # The parent is never read again once the candidate is pushed: give its results one more read.
+                    verified = self.check(job, snap)
                 if kind == "repair" and self.forge.targeted:
                     earlier = record.get("behavior_parent")
                     if earlier and earlier["candidate"] == verified.head and earlier["base"] == verified.base:
