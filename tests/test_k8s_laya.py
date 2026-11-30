@@ -124,14 +124,6 @@ class LayaManifestTests(unittest.TestCase):
         self.assertRegex(image, PINNED)
         self.assertEqual(image, self.deployment["spec"]["template"]["spec"]["containers"][0]["image"])
 
-    def test_the_readme_rollout_edits_the_one_pin(self):
-        section = laya_section((LAYA.parent / "README.md").read_text())
-        self.assertIn("`image:` line in `k8s/laya/deployment.yaml`", section)
-        self.assertNotIn("kustomize edit", section)
-        self.assertIn("```sh\n  kubectl apply -k k8s/laya\n  ```", section)
-        for block in re.findall(r"```sh\n(.*?)```", section, re.S):
-            self.assertNotRegex(block, r"\bsed\b|\.bak\b", "text edits of the manifests in a pasted block")
-
     def test_the_laya_shell_blocks_carry_no_comments(self):
         # zsh, by default, does not treat # as a comment at the prompt: a pasted COMMIT=<sha> # ...
         # line runs a command named #, and a trailing comment becomes extra arguments.
@@ -139,7 +131,11 @@ class LayaManifestTests(unittest.TestCase):
         section = laya_section(readme)
         blocks = re.findall(r"```sh\n(.*?)```", section, re.S)
         self.assertGreaterEqual(len(blocks), 3)
+        # The rollout applies the kustomization, and the image is pinned once
+        # (test_the_image_is_pinned_once_in_deployment_yaml): no block edits it in place or adds a second pin.
+        self.assertTrue(any(re.search(r"^\s*kubectl apply -k k8s/laya\s*$", block, re.M) for block in blocks))
         for block in blocks:
+            self.assertNotRegex(block, r"\bsed\b|\.bak\b|\bkustomize edit\b", "edits of the manifests in a pasted block")
             for line in textwrap.dedent(block).splitlines():
                 self.assertNotRegex(line, r"(^|\s)#", "comment in a pasted shell block: %r" % line)
     def test_the_service_mounts_an_optional_calibration(self):
