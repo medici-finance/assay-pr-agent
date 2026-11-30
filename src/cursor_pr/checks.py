@@ -16,6 +16,8 @@ from unidiff.errors import UnidiffParseError
 from .source import ReviewError, base_line, blob_entry, blob_prefix, coverage_git, hunks, child_env, git, valid_sha
 
 BASE_SCAN_SECONDS = 30
+# The largest blob a model advisory's evidence is read from, on each side: the scanner lane's blob limit.
+MODEL_SOURCE_BYTES = 1_000_000
 RELATED_LOCATION = re.compile(r"(at line:)([0-9]+)(?=,col:[0-9]+)")
 
 
@@ -204,6 +206,14 @@ def baseline_proofs(report, findings, rows, locations, source, base, head):
                                     head=dict(commit=head, line=first, end_line=end), exact_source=text))
 
 
+def cited_lines(content, first, end):
+    """Lines first to end of a blob, or None when the blob is missing or shorter than that."""
+    if content is None:
+        return None
+    lines = content.split(b"\n", end)[first - 1:end]
+    return lines if len(lines) == end - first + 1 else None
+
+
 def model_proofs(report, answer, files, findings, root, head, *, base_root=None, base=""):
     """Keep the model's pre-existing candidates whose cited lines are byte-identical on the base and head.
 
@@ -216,7 +226,6 @@ def model_proofs(report, answer, files, findings, root, head, *, base_root=None,
         omitted[reason] += count
     by_path = {file.path: file for file in files}
     taken = [(item["path"], item["line"], item["end_line"]) for item in findings]
-    sources = {}
     for item in (answer or {}).get("candidates", []):
         path, first, end = item["path"], item["line"], item["end_line"]
         if any(other == path and start <= end and first <= stop for other, start, stop in taken):
@@ -238,24 +247,23 @@ def model_proofs(report, answer, files, findings, root, head, *, base_root=None,
         if old is None or old_end is None or old_end - old != end - first:
             omitted["no contiguous base lines"] += 1
             continue
-        if path not in sources:
-            current = blob(root, head, path)
-            previous = blob(base_root if base_root is not None else root, base, file.previous or path)
-            if previous is None and base_root is not None and base_root != root:
-                previous = blob(root, base, file.previous or path)
-            sources[path] = (None if current is None else current.split(b"\n"),
-                             None if previous is None else previous.split(b"\n"))
-        current, previous = sources[path]
-        if current is None or len(current) < end:
-            omitted["unavailable head source"] += 1
+        # Each side is read within the size limit, and only its cited lines are kept: at most one
+        # bounded blob is held at a time, whatever the number of files or candidates.
+        current = cited_lines(blob(root, head, path, MODEL_SOURCE_BYTES), first, end)
+        if current is None:
+            omitted["head source unavailable or over the size limit"] += 1
             continue
-        if previous is None or len(previous) < old_end:
-            omitted["unavailable base source"] += 1
+        previous = blob(base_root if base_root is not None else root, base, file.previous or path, MODEL_SOURCE_BYTES)
+        if previous is None and base_root is not None and base_root != root:
+            previous = blob(root, base, file.previous or path, MODEL_SOURCE_BYTES)
+        previous = cited_lines(previous, old, old_end)
+        if previous is None:
+            omitted["base source unavailable or over the size limit"] += 1
             continue
-        if current[first - 1:end] != previous[old - 1:old_end]:
+        if current != previous:
             omitted["base and head differ"] += 1
             continue
-        text, reason = exact_excerpt(current, first, end)
+        text, reason = exact_excerpt(current, 1, end - first + 1)
         if reason:
             omitted[reason] += 1
             continue

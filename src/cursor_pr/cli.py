@@ -543,6 +543,13 @@ def fit_leading_rows(rows, allowance, label):
     return "".join(included) + notice(len(rows) - len(included))
 
 
+def fit_section(rows, allowance, label):
+    """The section's text within the allowance: all of it when it fits, otherwise its leading rows and a
+    count of the rest, or nothing when not even that count fits."""
+    fitted = fit_leading_rows(rows, allowance, label) if rows else ""
+    return fitted if size_of(fitted) <= allowance else ""
+
+
 def fit_tier_comment(header, findings, coverage, extra_coverage, outside, details, footer, *, coverage_label, withheld):
     """Keep finding summaries and coverage before spending space on optional evidence."""
     body = comment_text(header + ["Some review details were shortened to fit the forge comment."])
@@ -1184,9 +1191,8 @@ def publish(address, head, report, *, project=None, state=None, recovery=None):
         # The count is of lines (heading, items and omission reasons), not of advisories.
         for rows, label in ((scanner_advisories, "lines of the pre-existing scanner advisory section"),
                             (model_advisories, "lines of the pre-existing model advisory section")):
-            spare = FORGE_COMMENT_BYTES - size_of(text)
-            if rows and spare >= size_of(lines_notice(len(rows), label)):
-                text = text.removesuffix(ending) + fit_leading_rows(rows, spare, label) + ending
+            section = fit_section(rows, FORGE_COMMENT_BYTES - size_of(text), label)
+            text = text.removesuffix(ending) + section + ending
         # The advisory section takes only what the decisive comment leaves.
         advisory = proposed_section(report.get("proposed_guidance"), FORGE_COMMENT_BYTES - size_of(text), withheld,
                                     receipt.advisory_line(report.get("receipt") or {}))

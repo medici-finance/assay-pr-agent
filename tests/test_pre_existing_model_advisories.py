@@ -201,6 +201,14 @@ class ModelAdvisoryLaneTest(unittest.TestCase):
         indexes = [int(line.split("Advisory ")[1][0]) for line in shown]
         self.assertEqual(indexes, list(range(len(indexes))))
 
+    def test_a_section_that_fits_whole_is_shown_without_room_for_a_notice(self):
+        heading = "Pre-existing scanner advisories: 0 (limit 3)."
+        label = "lines of the pre-existing scanner advisory section"
+        self.assertGreater(len(cli.lines_notice(1, label)), 60)
+        self.assertEqual(cli.fit_section([heading], 60, label), heading + "\n")
+        self.assertEqual(cli.fit_section([heading, "x" * 200], 60, label), "")
+        self.assertEqual(cli.fit_section([], 60, label), "")
+
     def test_advisory_rows_fit_in_order(self):
         rows = ["Heading", "x" * 200, "short"]
         text = cli.fit_leading_rows(rows, len("Heading\n2 lines of a section omitted from this comment.\n") + 10,
@@ -305,8 +313,9 @@ class ModelProofsTest(unittest.TestCase):
         cases = (
             (dict(findings=[{"path": "stats.py", "line": 4, "end_line": 6}]), "overlaps a patch finding"),
             (dict(base=None), "unavailable base revision"),
-            (dict(blobs=(None, BASE_SOURCE.encode())), "unavailable head source"),
-            (dict(blobs=(HEAD_SOURCE.encode(), None)), "unavailable base source"),
+            (dict(blobs=(None, BASE_SOURCE.encode())), "head source unavailable or over the size limit"),
+            (dict(blobs=(HEAD_SOURCE.encode(), None)), "base source unavailable or over the size limit"),
+            (dict(blobs=(b"short\n", BASE_SOURCE.encode())), "head source unavailable or over the size limit"),
         )
         for options, reason in cases:
             with self.subTest(reason=reason):
@@ -315,6 +324,23 @@ class ModelProofsTest(unittest.TestCase):
                 self.assertEqual(lane["omitted"][reason], 1)
         spans_added = dict(self.candidate, end_line=6)
         self.assertEqual(self.prove([spans_added])["omitted"]["no contiguous base lines"], 1)
+
+    def test_sources_are_read_within_the_size_limit_and_only_cited_lines_are_kept(self):
+        reads = []
+
+        def read(root, revision, path, limit=None, **kwargs):
+            reads.append((revision, limit))
+            return {"head": HEAD_SOURCE, "base": BASE_SOURCE}[revision].encode()
+
+        second = dict(self.candidate, line=4, end_line=4, title="Other")
+        lane = {"cap": 2, "items": [], "omitted": Counter()}
+        with patch.object(checks, "blob", side_effect=read):
+            checks.model_proofs(lane, {"candidates": [self.candidate, second]}, [self.file], [], Path("."), "head",
+                                base="base")
+        self.assertEqual(len(lane["items"]), 2)
+        self.assertEqual(reads, [("head", checks.MODEL_SOURCE_BYTES), ("base", checks.MODEL_SOURCE_BYTES)] * 2)
+        self.assertEqual(checks.cited_lines(b"a\nb\nc\nd", 2, 3), [b"b", b"c"])
+        self.assertIsNone(checks.cited_lines(b"a\nb", 2, 3))
 
     def test_the_cap_counts_shown_advisories_only(self):
         second = dict(self.candidate, line=4, end_line=4, title="Other")
