@@ -47,7 +47,8 @@ class TestsClaimedTests(unittest.TestCase):
                      "Fixes the retry.\n```\nadd tests here\n```", "Should we add tests for this?",
                      "Adds a retry; tested manually.", "Update the test runner flags.",
                      "Update the lockfile so tests pass on CI.", "Add tests to the CI matrix.",
-                     "Adds a new test command to the CLI."):
+                     "Adds a new test command to the CLI.", "Add A/B test for the checkout button.",
+                     "Add a smoke-test endpoint.", "Add test IDs to buttons.", "Add speed test page."):
             with self.subTest(text=text):
                 result = claims.check([added("src/app/cache.py", "x = 1")], "Fix cache", text, "author")
                 self.assertEqual(checks(result, "tests-claimed"), [])
@@ -100,6 +101,9 @@ class ScopeTests(unittest.TestCase):
         rename = [source.File("src/users/store.py", "@@ -1 +1 @@\n-def fetch_user():\n+def load_user():\n", "modified"),
                   source.File("src/jobs/sync.py", "@@ -1 +1 @@\n-x = fetch_user()\n+x = load_user()\n", "modified")]
         result = claims.check(rename, "Rename fetch_user to load_user", "In the users store.", "author")
+        self.assertEqual(checks(result, "scope"), [])
+        unread = [added("src/users/store.py", "x"), source.File("src/jobs/sync.py", "", "modified", absent=True)]
+        result = claims.check(unread, "Rename fetch_user", "In the users store.", "author")
         self.assertEqual(checks(result, "scope"), [])
         beside = [added("src/fetch/latest.py", "x"), added("src/fetch/http.py", "x"), added("src/ui/lookup_view.py", "x")]
         result = claims.check(beside, "Fix latest lookup", "The lookup view showed stale data.", "author")
@@ -172,6 +176,14 @@ class StubTests(unittest.TestCase):
             added("app/s.py", 'raise HTTPException(404, "todo not found")',
                   'raise ValueError("placeholder count does not match")'),
             # A hook documented as one, in an ordinary class.
+            added("app/u.py", "raise FileNotFoundError('todo.json not found')",
+                  "raise ValueError('placeholder: must be a string')"),
+            added("app/v.ts", "throw new Error('placeholder-image missing');"),
+            added("app/w.py", "x = 1  # TODO: remove this shim once upstream implements retries"),
+            added("app/x.py", "class ReadOnlyStore(Store):", "    def write(self, data):",
+                  "        raise NotImplementedError('read-only store')"),
+            added("app/y.py", "class Repository(", "    ABC,", "):", "    def load(self):",
+                  "        raise NotImplementedError"),
             added("app/t.py", "class Exporter:", "    def write(self):", '        """Subclasses must implement this."""',
                   "        raise NotImplementedError"),
         ), [])

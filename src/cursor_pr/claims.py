@@ -67,7 +67,7 @@ def accompanies(path):
 
 VERBS = r"(?:add|adds|added|adding|write|writes|wrote|written|writing|update|updates|updated|updating|extend|extends|" \
         r"extended|include|includes|included|including|introduce|introduces|introduced|new)"
-TESTS = (r"(?:unit\s+|integration\s+|regression\s+|end-to-end\s+|e2e\s+)?tests?\b(?!\s*(?:plan|plans|run|runs|runner|suite|pass|passes|passing|command|commands|matrix|job|jobs|"
+TESTS = (r"(?<![-/])(?:unit\s+|integration\s+|regression\s+|end-to-end\s+|e2e\s+)?tests?\b(?!\s*(?:plan|plans|run|runs|runner|suite|pass|passes|passing|command|commands|matrix|job|jobs|"
          r"target|targets|script|scripts|workflow|workflows|harness|framework|infrastructure|config|configuration|"
          r"environment|step|steps|stage|data|database|server|account|mode|flag|flags|to\s+the\s+ci))")
 CLAIMS = (
@@ -77,6 +77,10 @@ CLAIMS = (
     re.compile(rf"\b(?:with|plus)\s+(?:new\s+)?{TESTS}", re.IGNORECASE),
 )
 # Words that turn a mention of tests into anything but a claim that this change adds them.
+# A product feature named a test, such as an A/B test, a speed test or test IDs.
+FEATURE_TESTS = re.compile(r"\b(?:a/?b|split|speed|load|smoke|stress|canary|usability|blood|driving)[\s-]+tests?\b|"
+                           r"\btests?[\s-]+(?:ids?|page|pages|endpoint|endpoints|button|buttons|mode|user|users)\b",
+                           re.IGNORECASE)
 HEDGES = re.compile(r"\b(?:ci|pipeline|no|not|none|without|never|n't|cannot|can't|untested|skip|skipped|todo|tbd|follow-?up|"
                     r"later|missing|existing|future|will|would|should|could|need|needs|needed|please|may|might|"
                     r"if|unless|whether|planned)\b|n't\b", re.IGNORECASE)
@@ -98,7 +102,7 @@ def tests_claim(title, description):
     for sentence in sentences(title) + sentences(description):
         if not re.search(r"\btests?\b", sentence, re.IGNORECASE):
             continue
-        if HEDGES.search(sentence):
+        if HEDGES.search(sentence) or FEATURE_TESTS.search(sentence):
             return None
         if claim is None and any(pattern.search(sentence) for pattern in CLAIMS):
             claim = sentence
@@ -133,6 +137,8 @@ def area(path):
 def touches(file, mentioned):
     """Whether the file's changed lines use a word of five letters or more from the title or description,
     as a call site of a renamed function does."""
+    if not file.patch or file.patch_unavailable:
+        return True  # Lines nobody read cannot show the file is out of scope.
     wanted = {word for word in mentioned if len(word) >= 5}
     changed = "\n".join(line[1:] for line in (file.patch or "").splitlines() if line[:1] in "+-" and line[:3] not in ("+++", "---"))
     return bool(wanted & words(changed))
@@ -167,16 +173,17 @@ LINE_STUBS = (
 QUOTED = re.compile(r'"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'|`[^`]*`')
 # An error whose message starts by saying the code is a placeholder.
 # Only a message that is the placeholder word alone or followed by a colon, a dash or a stop: `TODO`,
-# `TODO: read the file`. "todo not found" or "placeholder count does not match" are domain errors.
-RAISED = re.compile(r"\b(?:raise|throw|panic)\b[^\"'`]*[\"'`]\s*(?:(?:todo|tbd|fixme|placeholder)\s*(?:[:.!-]|[\"'`])|"
-                    r"not\s+yet\s+implemented\b)", re.IGNORECASE)
+# `TODO: read the file`. "todo not found", "todo.json missing" or "placeholder: must be text" are domain errors.
+RAISED = re.compile(r"\b(?:raise|throw|panic)\b[^\"'`]*[\"'`]\s*(?:(?:todo|tbd|fixme)\s*(?:[:.!-](?:\s|[\"'`])|[\"'`])|"
+                    r"placeholder\s*(?:[.!](?:\s|[\"'`])|[\"'`])|not\s+yet\s+implemented\b)", re.IGNORECASE)
 # Elsewhere than Python, an unfinished body says so in its error type, or in Go in a panic. A thrown
 # `Error("Not implemented")` is left alone: in JavaScript it is also how a base class declares an abstract
 # method, and a 501 response says "Not Implemented" on purpose. Python's NotImplementedError is also the
 # idiom for an unsupported branch, so it counts there only as a new function's whole body.
 NOT_IMPLEMENTED = re.compile(r"\bthrow\b[^\"'`]*\bNotImplementedException\b|"
                              r"\bpanic\(\s*[\"'`]\s*not[\s_-]?implemented\b", re.IGNORECASE)
-TODO = re.compile(r"\b(?:todo|fixme)\b.{0,60}?\b(?:implement\w*|stub\w*|placeholder|fill\s+in|finish)\b",
+# The note must start with the unfinished work: "TODO: implement retries", not "TODO: drop once upstream implements".
+TODO = re.compile(r"\b(?:todo|fixme)\b(?:\([^)]*\))?\s*[:-]?\s*(?:implement\w*|stub\w*|placeholder|fill\s+in|finish)\b",
                   re.IGNORECASE)
 DEF = re.compile(r"^(\s*)(?:async\s+)?def\s+(\w+)")
 CLASS = re.compile(r"^(\s*)class\s+(\w+)\s*(?:\((.*)\))?")
@@ -211,6 +218,8 @@ def python_body(rows, index):
             found = CLASS.match(row.value)
             if found and len(found.group(1)) < indent:
                 owner = found
+                if "(" in row.value and found.group(3) is None:
+                    return None  # Bases continued on later lines are not read.
                 break
             if row.value.strip() and indentation(row.value) < indent and not row.value.lstrip().startswith(("@", "#")):
                 break
@@ -262,7 +271,9 @@ def python_body(rows, index):
         if RETURNS_VALUE.search(signature) or todo or re.search(r"#\s*(?:todo|fixme)\b", statement, re.IGNORECASE):
             return "a new function whose whole body is pass"
         return None
-    if re.match(r"raise\s+NotImplementedError\b", statement) and not OVERRIDE_HINT.search(" ".join([*notes, statement])):
+    # With a message of its own, NotImplementedError usually explains an operation left unsupported on purpose.
+    if re.fullmatch(r"raise\s+NotImplementedError(?:\(\s*\))?\s*(?:#.*)?", statement) \
+            and not OVERRIDE_HINT.search(" ".join([*notes, statement])):
         return "a new function whose whole body raises NotImplementedError"
     return None
 
@@ -271,7 +282,7 @@ C_LIKE = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".rs", ".c", ".h", ".cc"
           ".kt", ".kts", ".go", ".swift", ".scala", ".dart", ".php")
 
 
-def split_comment(text, hash_comments=True):
+def split_comment(text, hash_comments=True, slash_comments=True):
     """(code, comment) of one line: the comment starts at the first `#` (where the language uses it), `//` or
     `/*` outside a quoted string."""
     stripped = text.lstrip()
@@ -287,7 +298,7 @@ def split_comment(text, hash_comments=True):
                 quote = None
         elif char in "\"'`":
             quote = char
-        elif (char == "#" and hash_comments) or text.startswith(("//", "/*"), index):
+        elif (char == "#" and hash_comments) or (slash_comments and text.startswith(("//", "/*"), index)):
             return text[:index], text[index:]
         index += 1
     return text, ""
@@ -302,7 +313,7 @@ def file_stubs(file):
             if not row.is_added or row.target_line_no is None:
                 continue
             text = row.value.rstrip("\n")
-            code, comment = split_comment(text, hash_comments=not file.path.endswith(C_LIKE))
+            code, comment = split_comment(text, hash_comments=not file.path.endswith(C_LIKE), slash_comments=not python)
             kind = None
             if python and DEF.match(code):
                 kind = python_body(rows, index)
