@@ -51,6 +51,10 @@ class Stale(ReviewError):
     """The change moved on, so this head's evidence no longer describes it."""
 
 
+class Systemic(Exception):
+    """A forge error during an evidence read that would refuse every later request too."""
+
+
 class Refused(ReviewError):
     """GitHub answered a GraphQL write with errors: the forge turned this one write down."""
 
@@ -173,7 +177,21 @@ def plan_action(thread, state, head):
     # One follow-up per head, and none that only repeats what the thread was last told.
     if any(at == head for at, _ in posted) or (posted and posted[-1][1] == followup):
         followup = None
-    return followup, state == "fixed" and not replied
+    # Resolved only when the reviewer's last word on it is, or is about to be, that it was fixed.
+    told = followup == "fixed" or bool(posted and posted[-1][1] == "fixed")
+    return followup, state == "fixed" and not replied and told
+
+
+def systemic(error):
+    """Whether a forge error would refuse every later request too: stop the run rather than one thread.
+
+    An expired credential, a rate limit, a server error or a lost connection.
+    """
+    if isinstance(error, httpx.HTTPStatusError):
+        answer = error.response
+        limited = answer.headers.get("retry-after") or answer.headers.get("x-ratelimit-remaining") == "0"
+        return not 400 <= answer.status_code < 500 or answer.status_code in (401, 429) or bool(limited)
+    return isinstance(error, (httpx.TransportError, httpx.StreamError))
 
 
 # ---- GitHub ----
@@ -438,6 +456,8 @@ def reconcile(address, report, project, plan, evidence_args, state, totals, *, b
                     try:
                         files[path] = forge.read(path, head)
                     except (ReviewError, httpx.HTTPError, httpx.StreamError) as error:
+                        if systemic(error):
+                            raise Systemic() from error
                         files[path] = error  # Read once: every thread on this file is then ambiguous.
                 if isinstance(files[path], Exception):
                     raise ReviewError("The file at the head could not be compared") from files[path]
@@ -447,6 +467,8 @@ def reconcile(address, report, project, plan, evidence_args, state, totals, *, b
                 try:
                     return evidence(sighting, citations[sighting], head=head, digests=digests, shown=shown,
                                     complete=complete, read=read)
+                except Systemic as error:
+                    raise error.__cause__ from None  # The run stops as failed, not this thread as ambiguous.
                 except (ReviewError, httpx.HTTPError, httpx.StreamError):
                     return "ambiguous"
 
@@ -478,12 +500,9 @@ def reconcile(address, report, project, plan, evidence_args, state, totals, *, b
                 try:
                     write()
                 except httpx.HTTPStatusError as error:
-                    answer = error.response
-                    # An expired credential or a rate limit would refuse every later write as well.
-                    limited = answer.headers.get("retry-after") or answer.headers.get("x-ratelimit-remaining") == "0"
-                    if not 400 <= answer.status_code < 500 or answer.status_code in (401, 429) or limited:
+                    if systemic(error):
                         raise
-                    reason = f"HTTP {answer.status_code}"
+                    reason = f"HTTP {error.response.status_code}"
                 except Refused as error:
                     reason = str(error)
                 else:
@@ -521,16 +540,26 @@ def reconcile(address, report, project, plan, evidence_args, state, totals, *, b
                         continue  # A thread is resolved only after its follow-up.
                 if resolve:
                     def resolution():
-                        guard(f"Resolved by the review of `{head}`.")
-                        # Read again just before: a reply or a resolution since the list was read wins.
+                        # Read again just before: a reply or a resolution since the list was read wins,
+                        # and the reviewer's last word on the thread must be the fixed follow-up.
                         now = forge.current(thread)
-                        if now is None or now["resolved"] or now["replied"] or not now["complete"]:
+                        if (now is None or now["resolved"] or now["replied"] or not now["complete"]
+                                or not now["followups"] or now["followups"][-1][1] != "fixed"):
                             return False
+                        # The head and policy checks come after that read, right before the write,
+                        # so a push during the read stops the resolution.
+                        guard(f"Resolved by the review of `{head}`.")
                         # Recorded before the write: a resolution whose answer is lost still counts
                         # as this reviewer's, so a later reopen is respected.
                         resolved.add(name)
                         private_file(resolutions, "\n".join(sorted(resolved)))
-                        forge.resolve(thread)
+                        try:
+                            forge.resolve(thread)
+                        except (httpx.ConnectError, httpx.ConnectTimeout):
+                            # Nothing was sent, so nothing was resolved: the next run tries again.
+                            resolved.discard(name)
+                            private_file(resolutions, "\n".join(sorted(resolved)))
+                            raise
                         return True
                     done = []
                     if not refused(lambda: done.append(resolution()), "resolution", "resolve_refused") and done[0]:
