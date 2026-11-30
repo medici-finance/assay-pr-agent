@@ -5,8 +5,8 @@ set -eu
 # RUN_SUITE=0 (its Go tests run inside its own Dockerfile) and SMOKE_TEST=ci/smoke-laya.sh.
 build_context=${BUILD_CONTEXT:-.}
 run_suite=${RUN_SUITE:-1}
-# PLATFORMS: the platforms to publish, comma- or space-separated (the GitHub workflows pass
-# linux/amd64,linux/arm64). More than one builds one multi-platform image, which needs a Docker
+# PLATFORMS: the platforms to publish, comma- or space-separated. The GitHub workflows pass the
+# IMAGE_PLATFORMS repository variable, linux/amd64 when it is unset (README). More than one builds one multi-platform image, which needs a Docker
 # daemon with the containerd image store and the ability to run every listed platform, natively
 # or through QEMU; the check below stops on the classic store, before the build. The
 # suite and the smoke test run once per platform, and the push publishes one image index per

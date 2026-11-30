@@ -5,7 +5,8 @@
 # service needs no network of its own and this also works with a remote Docker daemon.
 set -eu
 image=${1:?image to test}
-platform=${SMOKE_PLATFORM:-linux/amd64}
+# The platform to test; by default the daemon's own, which a plain `docker build` produces.
+platform=${SMOKE_PLATFORM:-linux/$(docker version --format '{{.Server.Arch}}')}
 # ci/publish-image.sh sets never: it tests the image it just built, never a registry copy.
 # By hand the default pulls an image that is not local yet.
 checker_image=${SMOKE_CHECKER_IMAGE:-python:3.12-slim-trixie}

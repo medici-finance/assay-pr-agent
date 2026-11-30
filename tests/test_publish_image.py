@@ -220,6 +220,32 @@ class EmulationTests(unittest.TestCase):
         self.assertEqual(calls, [])
 
 
+class SmokeScriptTests(unittest.TestCase):
+    def run_smoke(self, env_extra):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = os.path.join(tmp, "docker-calls")
+            stub = os.path.join(tmp, "docker")
+            with open(stub, "w") as f:
+                f.write('#!/bin/sh\necho "$*" >> "$DOCKER_STUB_LOG"\n'
+                        'if [ "$1" = version ]; then echo arm64; fi\n')
+            os.chmod(stub, 0o755)
+            env = {"PATH": tmp + os.pathsep + os.environ["PATH"], "DOCKER_STUB_LOG": log, **env_extra}
+            run = subprocess.run(["sh", str(ROOT / "ci" / "smoke-laya.sh"), "laya:local"], capture_output=True,
+                                 text=True, env=env)
+            calls = Path(log).read_text().splitlines()
+        self.assertEqual(run.returncode, 0, run.stderr)
+        [service] = [c for c in calls if c.startswith("run -d ")]
+        return service
+
+    def test_by_hand_it_tests_the_daemons_own_platform_and_may_pull(self):
+        service = self.run_smoke({})
+        self.assertEqual((option(service, "--platform"), option(service, "--pull")), ("linux/arm64", "missing"))
+
+    def test_the_publish_script_settings_win(self):
+        service = self.run_smoke({"SMOKE_PLATFORM": "linux/amd64", "SMOKE_PULL": "never"})
+        self.assertEqual((option(service, "--platform"), option(service, "--pull")), ("linux/amd64", "never"))
+
+
 class WorkflowTests(unittest.TestCase):
     def load(self, name):
         return yaml.safe_load((WORKFLOWS / name).read_text())
