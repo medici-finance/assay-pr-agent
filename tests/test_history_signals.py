@@ -89,8 +89,8 @@ class ScreenTests(unittest.TestCase):
         self.assertEqual((result["history_head"], result["truncated"], result["unscreened"]), (base, False, []))
         self.assertEqual(result["since"], history_signals.day(BASE_TIME - history_signals.WINDOW_DAYS * DAY))
         kinds = [(a["path"], a["kind"]) for a in result["advisories"]]
-        # The hot fixes after the base do not make calm.py's edit in the window one that broke before, and the
-        # revert of reverted.py is named once, as revert history.
+        # The revert of reverted.py is named once, as revert history, and not again as broke-before. (That a fix
+        # after the base pairs with nothing is f.py's case in the broke-before test.)
         self.assertEqual(kinds, [("reverted.py", "revert-history"), ("busy.py", "churn-hotspot"),
                                  ("hot.py", "churn-hotspot")])
         reverted, busy, hot = (a["detail"] for a in result["advisories"])
