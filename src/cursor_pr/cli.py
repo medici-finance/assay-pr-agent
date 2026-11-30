@@ -2018,6 +2018,9 @@ def finish_request(args, report, code, *, replacement=False, diagnostic_only=Fal
     if "model_invocations" not in report:
         report.update(model_invocations=report.get("cursor_invocations"), model_usage=report.get("cursor_usage"))
     preparation_error = None
+    if args.post:
+        # The repository may have been replaced under its name while the review ran.
+        confirm_repository(args, report["head"])
     if args.request and args.post:
         # Older workers read raw provider metrics from these names when resuming a queued post.
         try:
@@ -2083,6 +2086,7 @@ def finish_request(args, report, code, *, replacement=False, diagnostic_only=Fal
     # The answer to /help is no review at all.
     publish_status = "map" not in report and "help" not in report and not getattr(args, "shepherd_evidence", False)
     report["forge_status"] = forge_status.outcome(args, report) if publish_status else "skipped"
+    args.check_posted = report["forge_status"] == "posted"
     report.update(inline.outcome(args, report))
     if args.request and request_row(args)[2] < 0 and report["forge_status"] != "posted":
         return report, 2
@@ -2186,7 +2190,11 @@ def main():
             raise Stopped(f"cursor-review: stopped by its supervisor ({err})") from err
         if args.request:
             # Before the diagnostic, which fails when nobody reads it any more.
-            settle(args, "failed", require_check=request_row(args)[2] < 0)
+            native = request_row(args)[2] < 0
+            settle(args, "failed", require_check=native)
+            if native and getattr(args, "own_row", False) and not getattr(args, "check_posted", False):
+                # Only this process knows it posted no check: show the failed rerun on the signed head.
+                native_rerun.notify_failure(args.queue, getattr(args, "forge_project", None), request_row(args))
         print(f"cursor-review: {err}", file=sys.stderr)
         return 2
     finally:
