@@ -1,0 +1,623 @@
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from cursor_pr import cli, engine, source, visual, walkthrough
+from cursor_pr.config import project_from
+from cursor_pr.source import File
+
+
+STORE = File("src/app/store.py", "@@ -1,2 +1,5 @@\n import os\n+def save_record(x):\n+    return x\n+\n def other():\n",
+             "modified")
+API = File("src/app/api.py", "@@ -10,2 +10,3 @@\n def handler():\n-    pass\n+    save_record(1)\n+    return 2\n", "modified")
+TEST = File("tests/test_store.py", "@@ -0,0 +1,3 @@\n+from app.store import save_record\n+def test_save():\n"
+            "+    assert save_record(1) == 1\n", "added")
+LOCK = File("uv.lock", "@@ -1 +1 @@\n-a\n+b\n", "modified")
+IMAGE = File("img.png", "", "added", absent=True)
+DOCS = File("README.md", "@@ -1 +1,2 @@\n x\n+more docs\n", "modified")
+GONE = File("src/app/old.py", "@@ -1,2 +0,0 @@\n-def legacy():\n-    return 1\n", "removed")
+CHANGE = [TEST, API, LOCK, IMAGE, DOCS, STORE, GONE]
+HEAD, OTHER = "a" * 40, "b" * 40
+
+
+def records(directory):
+    """The files a review left in the record directory, apart from the writers' shared lock."""
+    return sorted(path.name for path in Path(directory).iterdir() if path.name != ".lock")
+ATOMS = walkthrough.atoms
+
+
+class PlanTests(unittest.TestCase):
+    def test_definitions_come_before_their_users_and_tests_name_what_they_exercise(self):
+        plan = walkthrough.plan(CHANGE, HEAD)
+        self.assertEqual([(row["path"], row["after"]) for row in plan["steps"]],
+                         [("src/app/old.py", []), ("src/app/store.py", []), ("src/app/api.py", ["src/app/store.py"]),
+                          ("tests/test_store.py", ["src/app/store.py"]), ("README.md", [])])
+        self.assertEqual([row["path"] for row in plan["folded"]], ["uv.lock"])
+        self.assertEqual(plan["unavailable"], [{"path": "img.png", "deleted": False, "no_text": False}])
+        self.assertTrue(plan["meaningful"])
+
+    def test_every_changed_line_is_in_exactly_one_step(self):
+        plan = walkthrough.plan(CHANGE, HEAD)
+        placed = [*plan["steps"], *plan["folded"]]
+        self.assertEqual(plan["lines"], visual.survey(CHANGE)["lines"])
+        self.assertEqual(plan["lines"], sum(hunk["added"] + hunk["removed"] for row in placed for hunk in row["hunks"]))
+        ids = [hunk["id"] for row in placed for hunk in row["hunks"]]
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertEqual({row["path"] for row in placed} | {"img.png"}, {f.path for f in CHANGE})
+
+    def test_the_same_input_gives_the_same_walkthrough_in_any_file_order(self):
+        first = walkthrough.plan(CHANGE, HEAD, OTHER)
+        self.assertEqual(first, walkthrough.plan(list(reversed(CHANGE)), HEAD, OTHER))
+        self.assertEqual(json.dumps(first, sort_keys=True), json.dumps(walkthrough.plan(CHANGE, HEAD, OTHER), sort_keys=True))
+        self.assertEqual(first["steps"][1]["hunks"][0]["id"], "src/app/store.py@-1,2+1,5")
+
+    def test_a_cycle_is_broken_by_kind_and_path(self):
+        left = File("b.py", "@@ -0,0 +1,2 @@\n+def alpha_one():\n+    beta_two()\n", "added")
+        right = File("a.py", "@@ -0,0 +1,2 @@\n+def beta_two():\n+    alpha_one()\n", "added")
+        plan = walkthrough.plan([left, right], HEAD)
+        self.assertEqual([row["path"] for row in plan["steps"]], ["a.py", "b.py"])
+
+    def test_unrelated_files_are_not_a_cross_file_sequence(self):
+        one = File("a.py", "@@ -0,0 +1 @@\n+def alpha_one(): pass\n", "added")
+        two = File("b.py", "@@ -0,0 +1 @@\n+def beta_two(): pass\n", "added")
+        self.assertFalse(walkthrough.plan([one, two], HEAD)["meaningful"])
+        self.assertFalse(walkthrough.plan([STORE], HEAD)["meaningful"])
+        # Documentation that names a function does not make a sequence either.
+        note = File("docs/guide.md", "@@ -0,0 +1 @@\n+Call save_record to store.\n", "added")
+        self.assertFalse(walkthrough.plan([STORE, note], HEAD)["meaningful"])
+
+    def test_a_rename_without_changed_lines_is_not_a_missing_patch(self):
+        moved = File("src/app/new_name.py", "", "renamed", previous="src/app/old_name.py")
+        plan = walkthrough.plan([STORE, moved, IMAGE], HEAD)
+        self.assertEqual([row["path"] for row in plan["unavailable"]], ["img.png"])
+        self.assertEqual(plan["unchanged"], [{"path": "src/app/new_name.py", "previous": "src/app/old_name.py",
+                                              "status": "renamed"}])
+        text = walkthrough.section(plan, 10_000)
+        self.assertIn("No changed lines (a rename, a mode change or an empty file): ` src/app/new_name.py `.", text)
+        self.assertIn("No patch from the forge, so no lines placed: ` img.png `.", text)
+
+    def test_a_large_change_is_planned_quickly_with_a_bounded_report(self):
+        import time
+        core = File("src/core.py", "@@ -0,0 +1 @@\n+def shared_helper(): pass\n", "added")
+        files = [core] + [File(f"src/m{n:04}.py", "@@ -0,0 +1,2 @@\n+def handler_common():\n+    shared_helper()\n",
+                               "added") for n in range(walkthrough.MAX_FILES - 1)]
+        started = time.monotonic()
+        plan = walkthrough.plan(files, HEAD)
+        self.assertLess(time.monotonic() - started, 20)
+        self.assertEqual(plan["steps"][0]["path"], "src/core.py")
+        # `handler_common` is defined in every module, so it orders none of them after another.
+        self.assertTrue(all(row["after"] == ["src/core.py"] for row in plan["steps"][1:]))
+        with self.assertRaisesRegex(ValueError, "files to order"):
+            walkthrough.plan([*files, File("src/extra.py", "@@ -0,0 +1 @@\n+x = 1\n", "added")], HEAD)
+
+    def test_a_name_every_file_defines_is_no_sequence(self):
+        one = File("routes/a.js", "@@ -0,0 +1,2 @@\n+const router = make();\n+router.get(1);\n", "added")
+        two = File("routes/b.js", "@@ -0,0 +1,2 @@\n+const router = make();\n+router.get(2);\n", "added")
+        plan = walkthrough.plan([one, two], HEAD)
+        self.assertEqual([row["after"] for row in plan["steps"]], [[], []])
+        self.assertFalse(plan["meaningful"])
+
+    def test_a_cycle_is_broken_on_the_cycle_not_before_a_file_that_uses_it(self):
+        user = File("a.py", "@@ -0,0 +1 @@\n+zed_func()\n", "added")
+        y = File("y.py", "@@ -0,0 +1,2 @@\n+def why_func():\n+    zed_func()\n", "added")
+        z = File("z.py", "@@ -0,0 +1,2 @@\n+def zed_func():\n+    why_func()\n", "added")
+        plan = walkthrough.plan([user, y, z], HEAD)
+        self.assertEqual([row["path"] for row in plan["steps"]], ["y.py", "z.py", "a.py"])
+
+    def test_an_edge_to_a_later_kind_does_not_reverse_its_own_kind(self):
+        a = File("db/a.sql", "@@ -0,0 +1 @@\n+SELECT bee_table;\n", "added")
+        b = File("db/b.sql", "@@ -0,0 +1,2 @@\n+CREATE TABLE bee_table;\n+-- calls logic_helper\n", "added")
+        logic = File("src/l.py", "@@ -0,0 +1 @@\n+def logic_helper(): pass\n", "added")
+        with patch.object(walkthrough, "symbols", side_effect=lambda lines: {
+                name for name in ("bee_table", "logic_helper") if any(f"TABLE {name}" in t or f"def {name}" in t
+                                                                       for t in lines)}):
+            plan = walkthrough.plan([a, b, logic], HEAD)
+        self.assertEqual([(row["path"], row["after"]) for row in plan["steps"]],
+                         [("db/b.sql", ["src/l.py"]), ("db/a.sql", ["db/b.sql"]), ("src/l.py", [])])
+
+    def test_a_use_shown_only_as_hunk_context_still_orders(self):
+        caller = File("src/app/api.py", "@@ -1,3 +1,3 @@\n from app.store import save_record\n-x = 1\n+x = 2\n"
+                                       " save_record(x)\n", "modified")
+        plan = walkthrough.plan([STORE, caller], HEAD)
+        self.assertEqual(plan["steps"][-1]["after"], ["src/app/store.py"])
+        self.assertTrue(plan["meaningful"])
+        # Context defines nothing: an unchanged def in context does not make a definer.
+        other = File("src/other.py", "@@ -1,2 +1,2 @@\n def zeta_func(): pass\n-y = 1\n+y = 2\n", "modified")
+        user = File("src/user.py", "@@ -0,0 +1 @@\n+zeta_func()\n", "added")
+        self.assertEqual([row["after"] for row in walkthrough.plan([other, user], HEAD)["steps"]], [[], []])
+
+    def test_grouped_files_are_listed_by_path_whatever_the_patch_order(self):
+        locks = [File("z/uv.lock", "@@ -1 +1 @@\n-a\n+b\n", "modified"), File("a/uv.lock", "@@ -1 +1 @@\n-a\n+b\n", "modified")]
+        missing = [File("z.png", "", "added", absent=True), File("a.png", "", "added", absent=True)]
+        moved = [File("z.py", "", "renamed", previous="y.py"), File("a.py", "", "renamed", previous="b.py")]
+        plan = walkthrough.plan([*locks, *missing, *moved], HEAD)
+        self.assertEqual([row["path"] for row in plan["folded"]], ["a/uv.lock", "z/uv.lock"])
+        self.assertEqual([row["path"] for row in plan["unavailable"]], ["a.png", "z.png"])
+        self.assertEqual([row["path"] for row in plan["unchanged"]], ["a.py", "z.py"])
+
+    def test_a_dense_change_is_ordered_quickly(self):
+        import time
+        names = [f"name_{n:03}" for n in range(300)]
+        files = [File(f"src/f{n:03}.py", f"@@ -0,0 +1,{1 + 20} @@\n+def {names[n]}(): pass\n"
+                      + "".join(f"+{names[(n + k) % 300]}()\n" for k in range(1, 21)), "added") for n in range(300)]
+        started = time.monotonic()
+        plan = walkthrough.plan(files, HEAD)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(len(plan["steps"]), 300)
+
+    def test_prose_in_a_changed_docstring_defines_nothing(self):
+        prose = File("src/doc.py", "@@ -0,0 +1,3 @@\n+    type annotations are read here\n+    let the caller decide\n"
+                                    "+    class names follow\n", "added")
+        user = File("src/use.py", "@@ -0,0 +1 @@\n+# annotations, caller and names\n", "added")
+        self.assertEqual([row["after"] for row in walkthrough.plan([prose, user], HEAD)["steps"]], [[], []])
+        for line, name in (("type Config struct {", "Config"), ("export interface Props extends Base {", "Props"),
+                           ("class Store(Base):", "Store"), ("const handler = () => 1", "handler"),
+                           ("func (s *Server) ServeAll(w http.ResponseWriter) {", "ServeAll"), ("type Alias = int", "Alias")):
+            with self.subTest(line=line):
+                self.assertEqual(walkthrough.symbols([line]), {name})
+
+    def test_a_module_path_on_an_import_line_is_no_use(self):
+        local = File("app/log.py", "@@ -0,0 +1 @@\n+def logging(): pass\n", "added")
+        for line in ("import logging", "import logging.handlers as handlers", "from logging import getLogger",
+                     "import x from 'logging'", "const y = require(\"logging\")"):
+            with self.subTest(line=line):
+                user = File("app/api.py", f"@@ -0,0 +1 @@\n+{line}\n", "added")
+                self.assertEqual([row["after"] for row in walkthrough.plan([local, user], HEAD)["steps"]], [[], []])
+        # The names an import brings in are still uses.
+        user = File("app/api.py", "@@ -0,0 +1 @@\n+from app.log import logging\n", "added")
+        self.assertEqual(walkthrough.plan([local, user], HEAD)["steps"][-1]["after"], ["app/log.py"])
+
+    def test_a_created_table_orders_the_code_that_queries_it(self):
+        ddl = File("db/migrations/0001_orders.sql", "@@ -0,0 +1,2 @@\n+CREATE TABLE IF NOT EXISTS public.customer_orders (\n"
+                                                    "+  id integer);\n", "added")
+        view = File("db/views.sql", "@@ -0,0 +1 @@\n+create or replace view order_totals as select 1;\n", "added")
+        code = File("src/report.py", "@@ -0,0 +1,2 @@\n+QUERY = 'SELECT * FROM customer_orders'\n+TOTALS = 'order_totals'\n",
+                    "added")
+        plan = walkthrough.plan([code, ddl, view], HEAD)
+        self.assertEqual(plan["steps"][-1]["path"], "src/report.py")
+        self.assertEqual(plan["steps"][-1]["after"], ["db/migrations/0001_orders.sql", "db/views.sql"])
+        self.assertTrue(plan["meaningful"])
+        self.assertTrue(walkthrough.decide("auto", plan, None, HEAD))
+
+    def test_an_import_line_uses_the_names_it_binds_and_not_its_module_path(self):
+        cases = {
+            "import { parseInvoice } from \"../src/invoice\";": {"parseInvoice"},
+            "import Foo from './foo'": {"Foo"},
+            "} from \"../logging\";": set(),
+            # Ordinary code that only holds a string keeps it as a use: a query names its table.
+            "    \"SELECT id FROM orders \"": {"SELECT", "id", "FROM", "orders"},
+            "export const q = \"select * from orders\"": {"export", "const", "q", "select", "orders"},
+            "using (var cmd = new SqlCommand(\"SELECT * FROM Orders\", conn))":
+                {"var", "cmd", "new", "SqlCommand", "SELECT", "FROM", "Orders", "conn"},
+            "import com.example.UserRepository": {"UserRepository"},
+            "import a.b.Repo; // note": {"Repo"},
+            "import com.acme.InvoiceService;": {"InvoiceService"},
+            "import static com.acme.Util.helperFn;": {"helperFn"},
+            "use crate::metrics::record;": {"record"},
+            "using System.Text;": {"Text"},
+            "import logging": set(),
+            "import a.b as alias_name": {"alias_name"},
+            "from app.store import save_record, other_name": {"save_record", "other_name"},
+            # Strings in ordinary code stay uses: code names a table in a query string.
+            "x = load('config.json')": {"x", "load", "config", "json"},
+        }
+        for line, names in cases.items():
+            with self.subTest(line=line):
+                found = set(walkthrough.IDENTIFIER.findall(walkthrough.used(line)))
+                found -= {"import", "from", "use", "using", "static", "as"}
+                self.assertEqual(found, names)
+
+    def test_prose_and_locals_define_nothing(self):
+        for line in ("    Create table for each tenant.", "Create view models from rows", "    type hints, defaults",
+                     "    function calls, retries", "NOTE: the default timeout = 30s", "TODO: x = y",
+                     "    const response = await fetch(url)", "  let total = 0;"):
+            with self.subTest(line=line):
+                self.assertEqual(walkthrough.symbols([line]), set())
+        for line, name in (("CREATE TABLE orders (", "orders"), ("create view totals as select 1", "totals"),
+                           ("create table ledger_rows;", "ledger_rows"), ("class Testimonial:", "Testimonial"),
+                           ("TESTNET_RPC_URL = 'x'", "TESTNET_RPC_URL"), ("TIMEOUT: int = 30", "TIMEOUT"),
+                           ("const response = 1", "response"), ("export let total = 0;", "total")):
+            with self.subTest(line=line):
+                self.assertEqual(walkthrough.symbols([line]), {name})
+        for line in ("def test_save():", "class TestStore:", "def testThing():"):
+            with self.subTest(line=line):
+                self.assertEqual(walkthrough.symbols([line]), set())
+
+    def test_a_cycle_that_waits_on_another_cycle_is_broken_after_it(self):
+        def logic(name, defines, uses):
+            body = f"+def {defines}():\n" + "".join(f"+    {use}()\n" for use in uses)
+            return File(name, f"@@ -0,0 +1,{1 + len(uses)} @@\n" + body, "added")
+        files = [logic("a.py", "aaa_f", ["bbb_f", "xxx_f"]), logic("b.py", "bbb_f", ["aaa_f"]),
+                 logic("x.py", "xxx_f", ["yyy_f"]), logic("y.py", "yyy_f", ["zzz_f"]), logic("z.py", "zzz_f", ["yyy_f"])]
+        plan = walkthrough.plan(files, HEAD)
+        order = [row["path"] for row in plan["steps"]]
+        # Only the cycle edges (b after a, z after y) are given up; a still follows x, and x follows y.
+        self.assertEqual(order, ["b.py", "y.py", "x.py", "a.py", "z.py"])
+        self.assertLess(order.index("x.py"), order.index("a.py"))
+        self.assertLess(order.index("y.py"), order.index("x.py"))
+
+    def test_a_standard_library_import_is_not_a_use_of_a_changed_module(self):
+        local = File("app/logging.py", "@@ -0,0 +1 @@\n+LEVEL = 1\n", "added")
+        user = File("app/api.py", "@@ -0,0 +1 @@\n+import logging\n", "added")
+        self.assertEqual([row["after"] for row in walkthrough.plan([local, user], HEAD)["steps"]], [[], []])
+        qualified = File("app/api.py", "@@ -0,0 +1 @@\n+from email.logging import setup\n", "added")
+        self.assertEqual([row["after"] for row in walkthrough.plan([local, qualified], HEAD)["steps"]], [[], []])
+        # A name the changed module defines, used by the importer, still orders it.
+        uses = File("app/api.py", "@@ -0,0 +1 @@\n+from .logging import LEVEL\n", "added")
+        self.assertEqual(walkthrough.plan([local, uses], HEAD)["steps"][-1]["after"], ["app/logging.py"])
+
+    def test_a_removal_is_placed_after_the_line_before_it(self):
+        removal = File("src/r.py", "@@ -10,5 +10,2 @@\n c10\n c11\n-gone1\n-gone2\n-gone3\n", "modified")
+        top = File("src/t.py", "@@ -1,3 +1,1 @@\n-gone1\n-gone2\n keep\n", "modified")
+        text = walkthrough.section(walkthrough.plan([removal, top], HEAD), 10_000)
+        self.assertIn("` src/r.py ` (Logic) +0 −3 · removed after head line 11\n", text)
+        self.assertIn("` src/t.py ` (Logic) +0 −2 · removed at the top\n", text)
+        # A removal the hunk shows nothing before, followed by head line 50, sits after head line 49.
+        below = File("src/w.py", "@@ -50,3 +50,1 @@\n-x\n-y\n keep\n", "modified")
+        text = walkthrough.section(walkthrough.plan([below], HEAD), 10_000)
+        self.assertIn("` src/w.py ` (Logic) +0 −2 · removed after head line 49\n", text)
+        # Without context the header names the line before; several removals keep one label.
+        bare = File("src/b.py", "@@ -50,2 +49,0 @@\n-x\n-y\n@@ -80,1 +77,0 @@\n-z\n", "modified")
+        text = walkthrough.section(walkthrough.plan([bare], HEAD), 10_000)
+        self.assertIn("` src/b.py ` (Logic) +0 −3 · removed after head line 49, removed after head line 77\n", text)
+        mixed = File("src/m.py", "@@ -5,2 +5,1 @@\n a\n-b\n@@ -20,1 +19,2 @@\n c\n+d\n", "modified")
+        text = walkthrough.section(walkthrough.plan([mixed], HEAD), 10_000)
+        self.assertIn("` src/m.py ` (Logic) +1 −1 · removed after head line 5, head line 20\n", text)
+        added_first = File("src/n.py", "@@ -1,1 +1,3 @@\n a\n+b\n+c\n@@ -20,2 +22,1 @@\n d\n-e\n", "modified")
+        text = walkthrough.section(walkthrough.plan([added_first], HEAD), 10_000)
+        self.assertIn("· head lines 2–3, removed after head line 22\n", text)
+
+    def test_a_logic_cycle_still_comes_before_docs_and_config(self):
+        left = File("b.py", "@@ -0,0 +1,2 @@\n+def alpha_one():\n+    beta_two()\n", "added")
+        right = File("a.py", "@@ -0,0 +1,2 @@\n+def beta_two():\n+    alpha_one()\n", "added")
+        config = File("app.toml", "@@ -0,0 +1 @@\n+x = 1\n", "added")
+        test = File("tests/test_a.py", "@@ -0,0 +1 @@\n+beta_two()\n", "added")
+        plan = walkthrough.plan([config, DOCS, test, left, right], HEAD)
+        self.assertEqual([row["path"] for row in plan["steps"]], ["a.py", "b.py", "tests/test_a.py", "app.toml", "README.md"])
+
+    def test_a_walkthrough_that_misplaces_a_line_is_refused(self):
+        with patch.object(walkthrough, "atoms", side_effect=lambda f: ATOMS(f) * 2), \
+                self.assertRaisesRegex(ValueError, "exactly once"):
+            walkthrough.plan([STORE], HEAD)
+
+
+class DecideTests(unittest.TestCase):
+    def test_the_three_settings_on_the_first_review(self):
+        meaningful = walkthrough.plan(CHANGE, HEAD)
+        routine = walkthrough.plan([STORE], HEAD)
+        for mode, plan, shown in (("off", meaningful, False), ("auto", meaningful, True), ("auto", routine, False),
+                                  ("always", routine, True), ("always", walkthrough.plan([IMAGE], HEAD), False),
+                                  ("always", walkthrough.plan([LOCK], HEAD), False)):
+            with self.subTest(mode=mode, steps=len(plan["steps"])):
+                self.assertIs(walkthrough.decide(mode, plan, None, HEAD), shown)
+
+    def test_only_the_first_reviewed_head_shows_it(self):
+        plan = walkthrough.plan(CHANGE, HEAD)
+        self.assertTrue(walkthrough.decide("always", plan, HEAD, HEAD))
+        self.assertFalse(walkthrough.decide("always", plan, OTHER, HEAD))
+        self.assertFalse(walkthrough.decide("always", plan, "", HEAD))
+
+    def test_the_record_is_written_once_and_never_replaced(self):
+        project = project_from(dict(provider="github", url="https://github.com/acme/app", requester_ids=[7],
+                                    checkout=tempfile.gettempdir()))
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIsNone(walkthrough.first_head(tmp, project, 3))
+            walkthrough.remember(tmp, project, 3, HEAD)
+            walkthrough.remember(tmp, project, 3, OTHER)
+            self.assertEqual(walkthrough.first_head(tmp, project, "3"), HEAD)
+            self.assertIsNone(walkthrough.first_head(tmp, project, 4))
+            # Only the record itself is left behind, never a partial or pending file.
+            self.assertEqual(len(records(Path(tmp) / "walkthroughs")), 1)
+
+    def test_a_file_system_without_hard_links_still_gets_the_record(self):
+        project = project_from(dict(provider="github", url="https://github.com/acme/app", requester_ids=[7],
+                                    checkout=tempfile.gettempdir()))
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(walkthrough.os, "link", side_effect=PermissionError("no links")):
+                walkthrough.remember(tmp, project, 3, HEAD)
+                walkthrough.remember(tmp, project, 3, OTHER)
+            self.assertEqual(walkthrough.first_head(tmp, project, 3), HEAD)
+            self.assertEqual(len(records(Path(tmp) / "walkthroughs")), 1)
+
+    def test_a_failed_write_leaves_no_empty_record(self):
+        project = project_from(dict(provider="github", url="https://github.com/acme/app", requester_ids=[7],
+                                    checkout=tempfile.gettempdir()))
+        real = tempfile.NamedTemporaryFile
+
+        def failing(*args, **kwargs):
+            handle = real(*args, **kwargs)
+            handle.write = lambda text: (_ for _ in ()).throw(OSError("disk full"))
+            return handle
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(walkthrough.tempfile, "NamedTemporaryFile", side_effect=failing):
+                walkthrough.remember(tmp, project, 3, HEAD)
+            self.assertIsNone(walkthrough.first_head(tmp, project, 3))
+            self.assertEqual(records(Path(tmp) / "walkthroughs"), [])
+
+    def test_an_empty_record_left_by_a_crash_is_no_record_and_is_replaced(self):
+        project = project_from(dict(provider="github", url="https://github.com/acme/app", requester_ids=[7],
+                                    checkout=tempfile.gettempdir()))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = walkthrough.marker(tmp, project, 3)
+            path.parent.mkdir(parents=True)
+            path.write_text("")
+            self.assertIsNone(walkthrough.first_head(tmp, project, 3))
+            walkthrough.remember(tmp, project, 3, HEAD)
+            self.assertEqual(walkthrough.first_head(tmp, project, 3), HEAD)
+            self.assertEqual(len(records(path.parent)), 1)
+
+    def test_an_empty_record_is_repaired_without_hard_links(self):
+        project = project_from(dict(provider="github", url="https://github.com/acme/app", requester_ids=[7],
+                                    checkout=tempfile.gettempdir()))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = walkthrough.marker(tmp, project, 3)
+            path.parent.mkdir(parents=True)
+            path.write_text("")
+            with patch.object(walkthrough.os, "link", side_effect=PermissionError("no links")):
+                walkthrough.remember(tmp, project, 3, HEAD)
+            self.assertEqual(walkthrough.first_head(tmp, project, 3), HEAD)
+
+    def test_records_are_made_one_at_a_time(self):
+        project = project_from(dict(provider="github", url="https://github.com/acme/app", requester_ids=[7],
+                                    checkout=tempfile.gettempdir()))
+        locks = []
+        real_flock = walkthrough.fcntl.flock
+
+        def flock(handle, operation):
+            locks.append(operation)
+            return real_flock(handle, operation)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(walkthrough.fcntl, "flock", side_effect=flock), \
+                patch.object(walkthrough.os, "link", side_effect=PermissionError("no links")):
+            walkthrough.remember(tmp, project, 3, HEAD)
+            self.assertEqual(walkthrough.first_head(tmp, project, 3), HEAD)
+        self.assertIn(walkthrough.fcntl.LOCK_EX, locks)
+
+    def test_a_failed_write_leaves_no_record(self):
+        project = project_from(dict(provider="github", url="https://github.com/acme/app", requester_ids=[7],
+                                    checkout=tempfile.gettempdir()))
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(walkthrough.os, "replace", side_effect=OSError("disk full")):
+                walkthrough.remember(tmp, project, 3, HEAD)
+            self.assertIsNone(walkthrough.first_head(tmp, project, 3))
+            self.assertEqual(records(Path(tmp) / "walkthroughs"), [])
+
+
+class SectionTests(unittest.TestCase):
+    def test_paths_are_quoted_and_a_refused_path_is_withheld(self):
+        hostile = File("src/`x` @admin [a](http://e).py", "@@ -0,0 +1 @@\n+save_record(2)\n", "added")
+        private = File("src/alice@example.com.py", "@@ -0,0 +1 @@\n+save_record(3)\n", "added")
+        text = walkthrough.section(walkthrough.plan([STORE, hostile, private], HEAD), 10_000)
+        self.assertIn("`` src/`x` @admin [a](http://e).py ``", text)
+        self.assertNotIn("alice@example.com", text)
+        self.assertIn("a path withheld from this comment", text)
+        self.assertTrue(text.startswith("\n<details><summary>Suggested reading order · 3 steps</summary>"))
+
+    def test_leading_steps_fit_with_a_count_of_the_rest_or_nothing(self):
+        plan = walkthrough.plan(CHANGE, HEAD)
+        full = walkthrough.section(plan, 10_000)
+        self.assertNotIn("omitted", full)
+        for spare in range(0, len(full.encode()) + 1, 7):
+            text = walkthrough.section(plan, spare)
+            self.assertLessEqual(len(text.encode()), spare)
+            if text and text != full:
+                self.assertIn("more steps omitted to fit the comment", text)
+                self.assertIn("1. ", text)
+        self.assertEqual(walkthrough.section(plan, 50), "")
+        self.assertEqual(walkthrough.section(plan, len(full.encode())), full)
+
+    def test_the_lines_after_the_steps_are_their_own_paragraphs(self):
+        plan = walkthrough.plan(CHANGE, HEAD)
+        for spare in (10_000, 700):
+            lines = walkthrough.section(plan, spare).splitlines()
+            last = max(index for index, line in enumerate(lines) if line[:1].isdigit() and ". " in line[:5])
+            self.assertEqual(lines[last + 1], "")
+            for index, line in enumerate(lines):
+                if line.startswith(("Folded", "No patch", "Each of", "1 more", "2 more", "3 more")):
+                    self.assertEqual(lines[index - 1], "", line)
+
+    def test_the_accounting_line_counts_folded_lines_apart(self):
+        text = walkthrough.section(walkthrough.plan(CHANGE, HEAD), 10_000)
+        self.assertIn("Each of the 14 lines changed in the patches is in exactly one step or the folded line "
+                      "(12 lines in steps).", text)
+        alone = walkthrough.section(walkthrough.plan([STORE], HEAD), 10_000)
+        self.assertIn("Each of the 3 lines changed in the patches is in exactly one step. ", alone)
+
+    def test_a_step_says_when_the_model_did_not_review_its_file(self):
+        text = walkthrough.section(walkthrough.plan(CHANGE, HEAD), 10_000, {"src/app/api.py"})
+        row = next(line for line in text.splitlines() if "src/app/api.py ` (Logic)" in line)
+        self.assertTrue(row.endswith("not reviewed by the model"))
+        self.assertIn("head lines 11–12", row)
+        self.assertIn("· deleted", next(line for line in text.splitlines() if "old.py" in line))
+
+
+def report(findings=(), state="reviewed", **extra):
+    return dict({"provider": "cursor", "state": state, "tier": "regular", "findings": list(findings), "checks": [],
+                 "omitted": [], "degraded": [], "not_reviewable": [], "failed_coverage": []}, **extra)
+
+
+def finding(n, message="A finding."):
+    return dict(path="src/app/api.py", line=n, end_line=n, title=f"Finding {n}", message=message)
+
+
+class PublishTests(unittest.TestCase):
+    def post(self, value):
+        with patch.object(cli, "post_comment") as post:
+            cli.publish("acme/app#3", HEAD, value)
+        return post.call_args.args[3]
+
+    def test_the_section_follows_the_findings_and_changes_nothing_else(self):
+        plan = dict(walkthrough.plan(CHANGE, HEAD), mode="auto")
+        without = self.post(report([finding(11)]))
+        text = self.post(report([finding(11)], walkthrough=plan))
+        section = walkthrough.section(plan, 10_000)
+        # Added whole, after the findings and before the closing attribution, and nothing else differs.
+        self.assertEqual(text.count(section), 1)
+        self.assertEqual(text.replace(section, ""), without)
+        self.assertLess(text.index("Finding 11"), text.index(section))
+        self.assertLess(text.index(section), text.index("Review by"))
+
+    def test_findings_always_win_the_room(self):
+        plan = dict(walkthrough.plan(CHANGE, HEAD), mode="always")
+        findings = [finding(n, "x" * 2400) for n in range(1, 7)]
+        without = self.post(report(findings))
+        text = self.post(report(findings, walkthrough=plan))
+        self.assertTrue(without.startswith(text.split("<details><summary>Suggested reading order")[0]))
+        self.assertLessEqual(len(text.encode()), cli.FORGE_COMMENT_BYTES)
+        self.assertEqual(text.count("x" * 2400), without.count("x" * 2400))
+
+    def test_one_more_hunk_is_singular(self):
+        patch_text = "".join(f"@@ -{n * 10},1 +{n * 10},1 @@\n-a{n}\n+b{n}\n" for n in range(1, 6))
+        text = walkthrough.section(walkthrough.plan([File("src/x.py", patch_text, "modified")], HEAD), 10_000)
+        self.assertIn("head lines 10, 20, 30, 40 +1 more hunk\n", text)
+        self.assertNotIn("+1 more hunks", text)
+
+    def test_one_step_is_singular(self):
+        text = walkthrough.section(walkthrough.plan([STORE], HEAD), 10_000)
+        self.assertIn("Suggested reading order · 1 step</summary>", text)
+
+    def test_a_failure_while_rendering_posts_the_comment_without_it(self):
+        plan = dict(walkthrough.plan(CHANGE, HEAD), mode="always")
+        without = self.post(report([finding(11)]))
+        with patch.object(walkthrough, "section", side_effect=RuntimeError("boom")):
+            self.assertEqual(self.post(report([finding(11)], walkthrough=plan)), without)
+
+    def test_a_failed_review_has_no_section(self):
+        plan = dict(walkthrough.plan(CHANGE, HEAD), mode="always")
+        for state in ("model-unavailable", "findings-dropped", "over-budget", "empty"):
+            with self.subTest(state=state):
+                value = report(state=state, walkthrough=plan, estimated_input_tokens=1, max_input_tokens=1)
+                self.assertNotIn("Suggested reading order", self.post(value))
+
+
+class SettingTests(unittest.TestCase):
+    row = dict(provider="github", url="https://github.com/acme/app", requester_ids=[7], checkout=tempfile.gettempdir())
+
+    def test_off_by_default_and_only_three_values(self):
+        self.assertEqual(project_from(self.row).walkthrough, "off")
+        for mode in walkthrough.MODES:
+            self.assertEqual(project_from(dict(self.row, walkthrough=mode)).walkthrough, mode)
+        for value in ("on", True, None, ""):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "walkthrough must be"):
+                project_from(dict(self.row, walkthrough=value))
+
+    def test_the_poller_forwards_the_setting_to_the_child(self):
+        from cursor_pr import poll
+        project = project_from(dict(self.row, walkthrough="auto"))
+        done = json.dumps({"state": "reviewed", "publication": "posted-or-already-present"}).encode()
+        with tempfile.TemporaryDirectory() as tmp, patch("cursor_pr.poll.supervised", return_value=done) as run, \
+                patch("cursor_pr.poll.history.interval", return_value=0):
+            poll.run_review(project, 3, Path(tmp))
+        forwarded = json.loads(run.call_args.kwargs["env"]["REVIEW_FORGE_PROJECT"])
+        self.assertEqual(project_from(forwarded).walkthrough, "auto")
+
+
+class RequestTests(unittest.TestCase):
+    """The setting through a whole posted review: first head only, deduplicated, never touching findings."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.row = dict(provider="github", url="https://github.com/acme/app", requester_ids=[7], checkout=tmp.name)
+
+    def review(self, mode, head=HEAD, files=CHANGE, *extra):
+        # A cache of its own per review: a cached answer changes the receipt line.
+        self.runs = getattr(self, "runs", 0) + 1
+        args = cli.parser().parse_args(["--change", "acme/app#3", "--post", "--repo", str(self.tmp),
+                                        "--cache-dir", str(self.tmp / f"cache-{self.runs}"), "--max-input-tokens", "60000", *extra])
+        args.forge_project = project_from(dict(self.row, walkthrough=mode))
+        args.forge_state = self.tmp / "state"
+        answer = {"findings": [{"path": "src/app/api.py", "line": 11, "end_line": 11, "title": "Finding",
+                                "message": "A finding."}], "dropped": [], "model_usage": None}
+        posts = []
+        with patch.dict(os.environ, {"REVIEW_PROVIDER": "cursor"}), \
+                patch.object(cli, "forge_change", return_value=source.Change(head, files, "acme/app#3")), \
+                patch.object(cli.drift, "forge", return_value={"state": "could-not-check", "behind": None,
+                                                               "both": [], "references": []}), \
+                patch.object(cli, "scan_files", return_value=[]), patch.object(engine, "started", 0), \
+                patch.object(engine, "invoke", return_value=answer) as model, \
+                patch.object(cli, "post_comment", side_effect=lambda *a, **k: posts.append(a[3])), \
+                patch.object(cli.forge_status, "outcome", return_value="skipped"), \
+                patch.object(cli.inline, "outcome", return_value={}):
+            os.environ.pop("REVIEW_STATE_DIR", None)  # The finding ledger is not under test.
+            result, code = cli.run_request(args)
+        return result, code, posts, model.call_count
+
+    def test_off_adds_nothing_and_auto_adds_it_to_the_first_review_only(self):
+        off, off_code, off_posts, _ = self.review("off")
+        self.assertNotIn("walkthrough", off)
+        self.assertFalse((self.tmp / "state" / "walkthroughs").exists())
+        first, code, posts, calls = self.review("auto")
+        self.assertEqual(calls, 1)  # The review's own call; the walkthrough makes none.
+        self.assertEqual((first["findings"], first["state"], code), (off["findings"], off["state"], off_code))
+        self.assertEqual(first["walkthrough"]["mode"], "auto")
+        self.assertIn("Suggested reading order", posts[0])
+        self.assertTrue(posts[0].startswith(off_posts[0].split("\nReceipt:")[0].rsplit("\n", 1)[0]))
+        # The same head again: the same comment, so the publication receipt can suppress it.
+        again, _, repeat, _ = self.review("auto")
+        self.assertEqual(repeat, posts)
+        # A later head is no longer the first review.
+        later, _, later_posts, _ = self.review("auto", OTHER)
+        self.assertNotIn("walkthrough", later)
+        self.assertNotIn("Suggested reading order", later_posts[0])
+        self.assertEqual(later["findings"], first["findings"])
+
+    def test_a_routine_first_review_in_auto_mode_ends_the_offer(self):
+        result, _, posts, _ = self.review("auto", HEAD, [STORE])
+        self.assertNotIn("walkthrough", result)
+        later, _, _, _ = self.review("always", OTHER)
+        self.assertNotIn("walkthrough", later)
+
+    def test_a_failure_recording_the_first_review_keeps_the_posted_result(self):
+        expected, code, _, _ = self.review("off")
+        with patch.object(walkthrough, "remember", side_effect=RuntimeError("boom")):
+            result, failed_code, posts, _ = self.review("always")
+        self.assertEqual((result["publication"], result["findings"], failed_code),
+                         ("posted-or-already-present", expected["findings"], code))
+        self.assertIn("Suggested reading order", posts[0])
+
+    def test_a_first_review_with_nothing_to_read_does_not_end_the_offer(self):
+        binary = File("img.png", "", "added", absent=True, known_no_text=True)
+        empty, _, _, _ = self.review("always", HEAD, [binary])
+        self.assertEqual(empty["state"], "empty")
+        self.assertFalse((self.tmp / "state" / "walkthroughs").exists())
+        later, _, posts, _ = self.review("always", OTHER)
+        self.assertIn("walkthrough", later)
+
+    def test_a_first_review_with_no_patch_to_order_does_not_end_the_offer(self):
+        missing = File("src/app/big.py", "", "modified", absent=True)
+        first, _, _, _ = self.review("always", HEAD, [missing, IMAGE])
+        self.assertNotIn("walkthrough", first)
+        self.assertFalse((self.tmp / "state" / "walkthroughs").exists())
+        later, _, _, _ = self.review("always", OTHER)
+        self.assertIn("walkthrough", later)
+
+    def test_a_first_review_whose_plan_fails_still_ends_the_offer(self):
+        with patch.object(walkthrough, "plan", side_effect=ValueError("Over 400 files to order")):
+            first, _, _, _ = self.review("always")
+        self.assertNotIn("walkthrough", first)
+        self.assertIsNotNone(walkthrough.first_head(self.tmp / "state", project_from(self.row), 3))
+        later, _, _, _ = self.review("always", OTHER)
+        self.assertNotIn("walkthrough", later)
+
+    def test_mid_and_dropped_reviews_have_none(self):
+        for extra in (("--tier", "mid"), ("--explain-dropped",)):
+            with self.subTest(extra=extra):
+                result, _, posts, _ = self.review("always", HEAD, CHANGE, *extra)
+                self.assertNotIn("walkthrough", result)
+                self.assertFalse((self.tmp / "state" / "walkthroughs").exists())
+
+    def test_a_failure_while_planning_leaves_the_review_unchanged(self):
+        expected, code, posts, _ = self.review("off")
+        with patch.object(walkthrough, "plan", side_effect=RuntimeError("boom")):
+            result, failed_code, failed_posts, _ = self.review("always")
+        self.assertNotIn("walkthrough", result)
+        self.assertEqual((result["findings"], result["state"], failed_code), (expected["findings"], expected["state"], code))
+        self.assertEqual(failed_posts, posts)
+
+
+if __name__ == "__main__":
+    unittest.main()

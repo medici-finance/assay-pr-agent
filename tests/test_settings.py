@@ -651,6 +651,22 @@ class SettingsTests(unittest.TestCase):
                 settings.save(self.state, {"project": url, "name": "default_tier", "value": "regular"})
         self.assertEqual(field()["value"], "mid")
 
+    def test_the_suggested_reading_order_is_saved_per_repository(self):
+        self.seed()
+        url = self.document()["projects"][0]["url"]
+
+        def field():
+            return next(item for item in settings.view(self.state)["projects"][0]["settings"]
+                        if item["name"] == "walkthrough")
+
+        self.assertEqual(field()["value"], "off")
+        self.assertEqual([value for value, _ in field()["choices"]], ["off", "auto", "always"])
+        settings.save(self.state, {"project": url, "name": "walkthrough", "value": "auto"})
+        self.assertEqual(self.document()["projects"][0]["walkthrough"], "auto")
+        with self.assertRaisesRegex(ValueError, "walkthrough must be"):
+            settings.save(self.state, {"project": url, "name": "walkthrough", "value": "on"})
+        self.assertEqual(field()["value"], "auto")
+
     def test_findings_caps_are_edited_per_tier_within_the_bound(self):
         self.seed()
         view = settings.view(self.state)

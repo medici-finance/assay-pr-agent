@@ -24,6 +24,8 @@ DEFAULT_SECURITY_MAX_INPUT_TOKENS = 12000
 # four-byte text still fit the 16 KiB forge comment limit with the rest of a summary.
 FINDINGS_SETTINGS = {"regular": "REVIEW_MAX_FINDINGS", "mid": "REVIEW_MAX_FINDINGS_MID", "max": "REVIEW_MAX_FINDINGS_MAX"}
 REQUESTER_POLICIES = ("allowlist", "forge-write")
+# When the first regular review of a change carries a suggested reading order (see walkthrough.py).
+WALKTHROUGH_MODES = ("off", "auto", "always")
 DEFAULT_MAX_FINDINGS = 6
 MAX_FINDINGS_LIMIT = 12
 
@@ -74,6 +76,7 @@ class Project:
     requester_policy: str = "allowlist"
     default_tier: str = "regular"
     security_review: bool = False
+    walkthrough: str = "off"
 
     @property
     def key(self):
@@ -162,9 +165,13 @@ def project_from(row):
     security = row.get("security_review", False)
     if type(security) is not bool:
         raise ValueError("security_review must be true or false")
+    walkthrough = row.get("walkthrough", "off")
+    if not isinstance(walkthrough, str) or walkthrough not in WALKTHROUGH_MODES:
+        raise ValueError("walkthrough must be off, auto or always")
     return Project(row["provider"], url, slug, checkout, frozenset(ids), visibility, producer, managed, settings,
                    monthly_input_tokens=allocation, auto_review=auto_review_config(row.get("auto_review", {})),
-                   requester_policy=policy, default_tier=default_tier, security_review=security)
+                   requester_policy=policy, default_tier=default_tier, security_review=security,
+                   walkthrough=walkthrough)
 
 
 def prompt_config(*, visibility=False, default_gitlab=None):
@@ -238,7 +245,7 @@ def load_config(state):
     if save:
         stored_fields = ("provider", "url", "checkout", "requester_ids", "visibility", "go_analysis", "managed",
                          "scanner_ci", "gitlab_base", "monthly_input_tokens", "requester_policy",
-                         "default_tier", "auto_review", "security_review")
+                         "default_tier", "auto_review", "security_review", "walkthrough")
         with tempfile.NamedTemporaryFile(mode="w", dir=state, delete=False) as temp:
             json.dump({"projects": [{key: row[key] for key in stored_fields if key in row} for row in rows]}, temp)
         os.replace(temp.name, path)
