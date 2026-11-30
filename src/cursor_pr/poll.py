@@ -242,6 +242,7 @@ class Jobs:
     # time those reads share. Each read can take its own five seconds.
     CLOSURE_READS = 8
     CLOSURE_SECONDS = 10
+    CLOSURE_READ_MIN_SECONDS = 1
     # A change whose read showed it open, or could not be made, is read again only after this.
     CLOSURE_RECHECK_SECONDS = 600
 
@@ -291,8 +292,8 @@ class Jobs:
                    <= now - self.CLOSURE_RECHECK_SECONDS]
             for number in due[:self.CLOSURE_READS]:
                 left = deadline - time.monotonic()
-                if left <= 0:
-                    return
+                if left < self.CLOSURE_READ_MIN_SECONDS:
+                    return  # Too little time for a useful read: the change keeps its turn for the next cycle.
                 self.closure_project_cursor = key
                 self.closure_cursor[key] = number
                 closed = confirm(project, number, timeout=min(5, left))

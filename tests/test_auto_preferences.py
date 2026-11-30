@@ -901,6 +901,24 @@ class AutomaticPreferenceTests(unittest.TestCase):
         self.assertTrue(self.jobs.recorded(project.key, 3, 1))
         self.assertTrue(self.jobs.recorded(project.key, 3, 2))
 
+    def test_no_closure_read_is_started_with_too_little_time_left(self):
+        with closing(sqlite3.connect(self.jobs.path)) as db:
+            auto_preferences.reconcile_open(db, self.project, {1, 2}, True)
+            for number in (1, 2):
+                auto_preferences.record(db, self.project, number, number, "auto-unsubscribe", 9, 1.0)
+        self.jobs.subscribed_changes(self.project, [], True)
+        clock, read = [100.0], []
+
+        def slow(project, number, *, timeout):
+            read.append(number)
+            clock[0] += 9.9  # The first read leaves a tenth of a second of the cycle's budget.
+            return None
+
+        with patch("cursor_pr.poll.time.monotonic", side_effect=lambda: clock[0]):
+            self.jobs.confirm_closures({self.project.key: self.project}, slow)
+        self.assertEqual(read, [1])
+        self.assertNotIn((self.project.key, 2), self.jobs.confirmed_open)  # Not backed off: read next cycle.
+
     def test_retarget_during_prepublication_command_refresh(self):
         # A later commit on the same target branch is no reason to refuse (the review stays bound to the
         # target commit it compared), but a retarget during the command read is.
