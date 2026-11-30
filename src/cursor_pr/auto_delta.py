@@ -77,6 +77,10 @@ def load(db, project, number):
             and isinstance(row[3], str) and type(row[6]) in (int, float)
             and all(isinstance(value, str) for value in files.values())):
         return None
+    try:
+        when(row[6])  # A time the comment cannot show makes the record unusable, not the publication.
+    except (OverflowError, OSError, ValueError):
+        return None
     return dict(head=row[0], target=row[1], merge_base=row[2], tier=row[3], files=files, findings=findings,
                 recorded=row[6])
 
@@ -225,12 +229,14 @@ def summary(delta):
     elif not carried:
         reviewed = len(delta["reviewed"])
         lines = [f"Covers only changes since `{short(delta['since'])}`, the head of {earlier}: "
-                 f"all {reviewed} file{'s' if reviewed != 1 else ''} changed since then and were reviewed."]
+                 f"all {reviewed} file{'s' if reviewed != 1 else ''} changed since then and "
+                 f"{'were' if reviewed != 1 else 'was'} selected for review."]
     else:
         reviewed = len(delta["reviewed"])
         lines = [f"Covers only changes since `{short(delta['since'])}`: {reviewed} changed "
-                 f"file{'s' if reviewed != 1 else ''} reviewed. The other {len(carried)} "
-                 f"file{'s' if len(carried) != 1 else ''} are unchanged since {earlier}, were not sent "
+                 f"file{'s' if reviewed != 1 else ''} selected for review. The other {len(carried)} "
+                 f"file{'s' if len(carried) != 1 else ''} {'are' if len(carried) != 1 else 'is'} unchanged since {earlier}, "
+                 f"{'were' if len(carried) != 1 else 'was'} not sent "
                  "to the model, and keep that review's findings:"]
         lines.extend(f"- Unchanged since `{short(delta['since'])}`: {fence(path, 120)}" for path in carried[:LISTED_FILES])
         if len(carried) > LISTED_FILES:

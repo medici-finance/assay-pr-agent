@@ -1164,6 +1164,21 @@ class DeltaReviewTests(unittest.TestCase):
             # A record whose time cannot be shown is no record: the review is full, not a failed comment.
             db.execute("UPDATE automatic_review_baselines SET recorded='yesterday'")
             self.assertIsNone(cli.auto_delta.load(db, "p", 3))
+            for damaged in (1e300, -1e300):
+                with self.subTest(recorded=damaged):
+                    db.execute("UPDATE automatic_review_baselines SET recorded=?", (damaged,))
+                    self.assertIsNone(cli.auto_delta.load(db, "p", 3))
             cli.auto_delta.record(db, "p", 3, candidate, [FINDING])
             cli.auto_delta.record(db, "p", 3, candidate, [FINDING] * (cli.auto_delta.MAX_CARRIED_FINDINGS + 1))
             self.assertIsNone(cli.auto_delta.load(db, "p", 3))
+
+    def test_a_delta_pass_that_fails_claims_no_review_and_records_no_baseline(self):
+        project, base, first = self.start()
+        second = self.commit("edit a", **{"a.py": "a = 2\n"})
+        report, prompts, comment = self.review(project, second, base, failure=engine.ModelFailure("provider down"))
+        self.assertEqual((report["delta"]["scope"], report["state"]), ("delta", "model-unavailable"))
+        line = cli.auto_delta.summary(comment["delta"])[0]
+        # The scope line names what was selected; whether it was covered is the coverage lines' job.
+        self.assertIn("1 changed file selected for review", line)
+        self.assertNotIn("reviewed", line.split(". The other")[0])
+        self.assertEqual(self.baseline(project)["head"], first)
