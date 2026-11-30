@@ -349,30 +349,41 @@ def pre_existing_candidates(answer, anchors):
                 omitted["advisory limit"] += len(listed.value) - position
                 break
             try:
-                item = answer_finding(answer_mapping(node, mappings, loader), loader, scalars)
-            except ReviewError:
-                item = None
-            valid, dropped = finding(item, anchors, normalized=True, evidence_budget=budget)
-            if dropped is not None:
-                omitted[dropped["reason"]] += 1
-                continue
-            lines = anchors[valid["path"]]
-            if any(line in getattr(lines, "added", ()) for line in range(valid["line"], valid["end_line"] + 1)):
-                omitted["cites lines this change adds"] += 1
-            elif "relevant_code" not in item or valid["evidence"] != "verified":
-                omitted["no exact quote of the cited lines"] += 1
-            elif finding_key(valid) in seen:
-                omitted["duplicate advisory"] += 1
-            else:
-                seen.add(finding_key(valid))
-                valid.pop("evidence")
-                valid.pop("verification_status", None)
-                candidates.append(valid)
+                reason = pre_existing_candidate(node, mappings, loader, scalars, anchors, budget, seen, candidates)
+            except (ReviewError, *YAML_VALUE_ERRORS):
+                # One odd entry is left out on its own: the entries before and after it still count.
+                reason = "malformed advisory"
+            if reason:
+                omitted[reason] += 1
+        candidates.sort(key=severity.rank)
     except (ReviewError, RecursionError, *YAML_VALUE_ERRORS):
         return {"candidates": [], "omitted": {"malformed advisory list": 1}}
     finally:
         loader.dispose()
-    return {"candidates": sorted(candidates, key=severity.rank), "omitted": dict(omitted)}
+    return {"candidates": candidates, "omitted": dict(omitted)}
+
+
+def pre_existing_candidate(node, mappings, loader, scalars, anchors, budget, seen, candidates):
+    """Add one entry of the list to the candidates, or return why it was left out."""
+    try:
+        item = answer_finding(answer_mapping(node, mappings, loader), loader, scalars)
+    except ReviewError:
+        item = None
+    valid, dropped = finding(item, anchors, normalized=True, evidence_budget=budget)
+    if dropped is not None:
+        return dropped["reason"]
+    lines = anchors[valid["path"]]
+    if any(line in getattr(lines, "added", ()) for line in range(valid["line"], valid["end_line"] + 1)):
+        return "cites lines this change adds"
+    if "relevant_code" not in item or valid["evidence"] != "verified":
+        return "no exact quote of the cited lines"
+    if finding_key(valid) in seen:
+        return "duplicate advisory"
+    seen.add(finding_key(valid))
+    valid.pop("evidence")
+    valid.pop("verification_status", None)
+    candidates.append(valid)
+    return None
 
 
 def removed_excerpt(prefix, suffix, total, width, note, *, before, after):

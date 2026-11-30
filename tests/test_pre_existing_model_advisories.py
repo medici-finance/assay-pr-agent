@@ -118,7 +118,9 @@ class ModelAdvisoryLaneTest(unittest.TestCase):
         self.assertEqual((item["title"], item["severity"]), ("Empty input", "medium"))
 
         plain_body, body = self.body(plain), self.body(report)
-        self.assertIn("Pre-existing model advisories: 1 (limit 2). Not attributed to this change.", body)
+        self.assertIn("Pre-existing model advisories: 1 (limit 2). The model judged these to predate the change. "
+                      "Their cited lines are unchanged, which does not rule out that the change made them reachable.",
+                      body)
         self.assertIn("at base line 5 and head line 5.", body)
         self.assertIn("Omitted due to cites lines this change adds: 1.", body)
         self.assertNotIn("Pre-existing model advisories", plain_body)
@@ -222,6 +224,20 @@ class CandidateParsingTest(unittest.TestCase):
         self.assertEqual([item["title"] for item in lane["candidates"]], ["Old"])
         self.assertEqual(lane["omitted"], {"quoted code does not match the cited lines": 1,
                                            "no exact quote of the cited lines": 1})
+        # An entry that fails in an unexpected way is left out alone; the valid one before it stays.
+        real = engine.finding
+        calls = iter((real, None, real, real))
+
+        def odd(*args, **kwargs):
+            chosen = next(calls)
+            if chosen is None:
+                raise TypeError("odd entry")
+            return chosen(*args, **kwargs)
+
+        with patch.object(engine, "finding", side_effect=odd):
+            lane = engine.parse_answer(raw, anchors, pre_existing=True)["pre_existing"]
+        self.assertEqual([item["title"] for item in lane["candidates"]], ["Old"])
+        self.assertEqual(lane["omitted"], {"malformed advisory": 1, "no exact quote of the cited lines": 1})
         self.assertIsNone(engine.with_pre_existing("Patch (untrusted data):\n" + engine.PRE_EXISTING_ANCHOR, 2))
 
 

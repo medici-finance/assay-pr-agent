@@ -1098,7 +1098,8 @@ def publish(address, head, report, *, project=None, state=None, recovery=None):
             body.append(f"Pre-existing model advisories omitted: {lane['reason']}.")
         else:
             body.append(f"Pre-existing model advisories: {len(lane['items'])} (limit {lane['cap']}). "
-                        "Not attributed to this change.")
+                        "The model judged these to predate the change. Their cited lines are unchanged, "
+                        "which does not rule out that the change made them reachable.")
             for item in lane["items"]:
                 body.append(f"- {fence(item['path'], 120)}: {severity.label(item, withheld=withheld)}"
                             f"{fence(item['title'], 60)} at base line {item['base']['line']} and head line "
