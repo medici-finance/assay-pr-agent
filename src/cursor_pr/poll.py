@@ -28,6 +28,7 @@ from .shepherd_settings import SettingsUnavailable, locked_settings
 from .credentials import SETUP_INPUTS, forge_credentials
 from .discovery import (auto_preference_commands, discover_automatic, poll_project, refresh_auto_preferences,
                         refresh_shepherd_commands, retry_command, writer_reads)
+from . import discovery
 from .forge_status import review_outcome
 from .manager import ConfigurationWatch
 from .source import receipt_state, replacement_receipt, valid_sha
@@ -76,6 +77,8 @@ class Jobs:
         self.deferred_preference_cursor = ("", 0)
         self.deferred_note_cursors = {}
         self.closure_cursor = {}
+        self.closure_project_cursor = ""
+        self.closure_pending = {}  # Project key: missing changes whose closure waits for a state read.
         self.confirmed_open = {}  # (project, number): when a missing change's read last kept it open.
         # The writer authorization queue: when each (project, change, author) was last attempted, or
         # first seen, by a counter that only grows.
@@ -125,8 +128,11 @@ class Jobs:
             db.execute(auto_preferences.SCHEMA)
             db.execute(auto_preferences.CLOSURES)
             db.execute(auto_preferences.UNVERIFIED)
-            if "tries" not in {row[1] for row in db.execute("PRAGMA table_info(automatic_review_unverified)")}:
+            unverified_columns = {row[1] for row in db.execute("PRAGMA table_info(automatic_review_unverified)")}
+            if "tries" not in unverified_columns:
                 db.execute("ALTER TABLE automatic_review_unverified ADD COLUMN tries INTEGER NOT NULL DEFAULT 0")
+            if "listed" not in unverified_columns:
+                db.execute("ALTER TABLE automatic_review_unverified ADD COLUMN listed REAL")
             db.execute(self.TIERS)
             # End an interrupted automatic dispatch. Discovery may queue it again only if it
             # never recorded a potential model call or summary write in the attempt history. The
@@ -237,6 +243,9 @@ class Jobs:
     CLOSURE_RECHECK_SECONDS = 600
 
     def subscribed_changes(self, project, numbers, complete=None, *, confirm=None):
+        """Subscribed open changes. A complete listing also records closures: a missing change with a
+        stored setting or a command still to verify waits for its own state read (confirm_closures),
+        which confirm, when given, makes at once; the others close as listed."""
         open_numbers = set(numbers)
         if complete:
             self.deferred_note_cursors = {
@@ -246,39 +255,55 @@ class Jobs:
         with closing(sqlite3.connect(self.path)) as db:
             if complete is not None:
                 confirmed = None
-                if complete and confirm is not None:
-                    # A listing can leave out a change that is still open. Its own state read decides,
-                    # outside the transaction; one that cannot be read stays open until a later cycle.
+                if complete:
                     candidates = auto_preferences.closure_candidates(db, project, open_numbers)
-                    # Only a change with something to lose costs a read; the others close as listed.
                     missing = sorted(auto_preferences.with_setting(db, project, candidates))
                     for key in [key for key in self.confirmed_open if key[0] == project.key and key[1] not in missing]:
                         del self.confirmed_open[key]  # Listed again, closed, or nothing left to keep.
-                    # Resume after the last change read, so changes that can never be confirmed (a deleted
-                    # merge request, say) cannot keep the others from their turn.
-                    offset = bisect_right(missing, self.closure_cursor.get(project.key, 0))
-                    deadline = time.monotonic() + self.CLOSURE_SECONDS
+                    self.closure_pending[project.key] = missing
                     confirmed = candidates - set(missing)
-                    now = time.monotonic()
-                    due = [number for number in missing[offset:] + missing[:offset]
-                           if self.confirmed_open.get((project.key, number), now - self.CLOSURE_RECHECK_SECONDS)
-                           <= now - self.CLOSURE_RECHECK_SECONDS]
-                    for number in due[:self.CLOSURE_READS]:
-                        left = deadline - time.monotonic()
-                        if left <= 0:
-                            break
-                        self.closure_cursor[project.key] = number
-                        closed = confirm(number, timeout=min(5, left))
-                        if closed is True:
-                            confirmed.add(number)
-                        else:
-                            # Open, or unreadable (a deleted merge request, say): wait before reading again.
-                            self.confirmed_open[project.key, number] = time.monotonic()
                 auto_preferences.reconcile_open(db, project, open_numbers, complete, confirmed=confirmed)
             preferences = db.execute("""SELECT number, preference, actor FROM automatic_review_preferences
                                       WHERE project=?""", (project.key,)).fetchall()
+        if complete and confirm is not None:
+            self.confirm_closures({project.key: project}, lambda _project, number, **limit: confirm(number, **limit))
         return {number for number, preference, actor in preferences
                 if number in open_numbers and preference == "subscribed" and actor in project.requesters}
+
+    def confirm_closures(self, projects, confirm):
+        """Read the state of missing changes that have something to lose, within one shared budget.
+
+        confirm(project, number, timeout=...) is True for a closed change, False for an open one and None
+        when it cannot tell. Projects and their changes rotate, so changes that can never be confirmed (a
+        deleted merge request, say) cannot keep the others from their turn."""
+        deadline = time.monotonic() + self.CLOSURE_SECONDS
+        keys = sorted(key for key, pending in self.closure_pending.items() if pending and key in projects)
+        offset = bisect_right(keys, self.closure_project_cursor)
+        for key in keys[offset:] + keys[:offset]:
+            project, pending = projects[key], self.closure_pending[key]
+            start = bisect_right(pending, self.closure_cursor.get(key, 0))
+            now = time.monotonic()
+            due = [number for number in pending[start:] + pending[:start]
+                   if self.confirmed_open.get((key, number), now - self.CLOSURE_RECHECK_SECONDS)
+                   <= now - self.CLOSURE_RECHECK_SECONDS]
+            for number in due[:self.CLOSURE_READS]:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return
+                self.closure_project_cursor = key
+                self.closure_cursor[key] = number
+                closed = confirm(project, number, timeout=min(5, left))
+                if closed is True:
+                    try:
+                        with closing(sqlite3.connect(self.path)) as db:
+                            auto_preferences.close_confirmed(db, project, {number})
+                    except sqlite3.Error:
+                        log.exception("Could not record the closure of %s #%d", key, number)
+                        continue
+                    pending.remove(number)
+                else:
+                    # Open, or unreadable: wait before reading again. It keeps its setting meanwhile.
+                    self.confirmed_open[key, number] = time.monotonic()
 
     def reopened_changes(self, project, numbers):
         """Open changes whose reopened conversation has not been read yet, so automatic review waits on them."""
@@ -1061,7 +1086,7 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None, *, set
             options = {"automatic_numbers": automatic_numbers} if auto_preferences.permitted(project) else {}
             counts = poll_project(project, jobs, since[project.key], ack, idle, shepherd=queue,
                                   review_numbers=numbers, seen=seen, deferred_preferences=deferred_preferences,
-                                  writer_intake=writer_intake, **options)
+                                  writer_intake=writer_intake, defer_closures=True, **options)
             if idle is not None:
                 polled = [total + count for total, count in zip(polled, counts)]
         except Exception:
@@ -1118,6 +1143,11 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None, *, set
                                                                        allowed=allowed))
         except Exception:
             log.exception("Writer authorization unavailable; will retry next cycle")
+    # Closure reads come after every request has been handled, within one budget for the cycle.
+    try:
+        jobs.confirm_closures(projects, lambda project, number, **limit: discovery.change_closed(project, number, **limit))
+    except Exception:
+        log.exception("Closure confirmation failed; will retry next cycle")
     # At most one automatic review can delay the next cycle's commands.
     if deferred_preferences:
         verify_deferred_preferences(projects, jobs, since, deferred_preferences, setup_changed,

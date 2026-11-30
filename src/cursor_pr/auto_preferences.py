@@ -20,7 +20,7 @@ CLOSURES = """CREATE TABLE IF NOT EXISTS automatic_review_conversations (
     PRIMARY KEY(project, number))"""
 UNVERIFIED = """CREATE TABLE IF NOT EXISTS automatic_review_unverified (
     project TEXT NOT NULL, number INTEGER NOT NULL, comment INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY(project, number, comment))"""
+    listed REAL, PRIMARY KEY(project, number, comment))"""
 # Failed verifications after which a status command, which changes no setting, gets no reply.
 STATUS_TRIES = 3
 
@@ -99,13 +99,15 @@ def ignore(db, job):
     db.execute("DELETE FROM automatic_review_unverified WHERE project=? AND number=? AND comment=?", job)
 
 
-def unverified(db, job, *, status=False, counted=True):
+def unverified(db, job, *, status=False, counted=True, listed=None):
     """Keep a command whose verification failed for another try. A status command is given up after
-    STATUS_TRIES failures, so a note that can never be verified stops costing a forge read each poll."""
+    STATUS_TRIES failures, so a note that can never be verified stops costing a forge read each poll.
+    listed is its creation time as the conversation list gives it, kept so a closure can tell whether
+    the stored setting has already superseded it."""
     with db:
-        tries = db.execute("""INSERT INTO automatic_review_unverified (project, number, comment, tries)
-            VALUES (?, ?, ?, ?) ON CONFLICT(project, number, comment) DO UPDATE SET tries=tries+excluded.tries
-            RETURNING tries""", (*job, int(counted))).fetchone()[0]
+        tries = db.execute("""INSERT INTO automatic_review_unverified (project, number, comment, tries, listed)
+            VALUES (?, ?, ?, ?, ?) ON CONFLICT(project, number, comment) DO UPDATE SET tries=tries+excluded.tries,
+            listed=COALESCE(excluded.listed, listed) RETURNING tries""", (*job, int(counted), listed)).fetchone()[0]
     if status and tries >= STATUS_TRIES:
         with db:
             ignore(db, job)
@@ -175,13 +177,33 @@ def reconcile_open(db, project, numbers, complete, *, confirmed=None):
                        [(project.key, number) for number in numbers - previous])
         if complete:
             missing = previous - numbers
-            closed = [(project.key, number) for number in (missing if confirmed is None else missing & confirmed)]
-            # -1: the reopened conversation has not been read yet. Its first read sets the boundary.
-            db.executemany("""UPDATE automatic_review_conversations SET is_open=0, needs_boundary=1,
-                              note_high_water=-1 WHERE project=? AND number=?""", closed)
-            db.executemany("DELETE FROM automatic_review_preferences WHERE project=? AND number=?", closed)
-            # Commands not yet verified stay pending. They predate the closure, so once verified after a
-            # reopening they fall at or below its boundary and count as undecided: a stop still pauses.
+            close_changes(db, project, missing if confirmed is None else missing & confirmed)
+
+
+def close_changes(db, project, numbers):
+    """Record the closure of changes still recorded as open, inside the caller's transaction."""
+    still = {row[0] for row in db.execute("""SELECT number FROM automatic_review_conversations
+                                             WHERE project=? AND is_open=1""", (project.key,))}
+    closed = [(project.key, number) for number in sorted(set(numbers) & still)]
+    # A command still to verify that the stored setting already supersedes can never win: drop it, or
+    # it would come back as an undecided stop after a reopening.
+    for key, number in closed:
+        for comment, listed in db.execute("""SELECT comment, listed FROM automatic_review_unverified
+                WHERE project=? AND number=? AND listed IS NOT NULL""", (key, number)).fetchall():
+            if supersedes(db, project, number, comment, listed):
+                ignore(db, (key, number, comment))
+    # -1: the reopened conversation has not been read yet. Its first read sets the boundary.
+    db.executemany("""UPDATE automatic_review_conversations SET is_open=0, needs_boundary=1,
+                      note_high_water=-1 WHERE project=? AND number=?""", closed)
+    db.executemany("DELETE FROM automatic_review_preferences WHERE project=? AND number=?", closed)
+    # The other commands not yet verified stay pending. They predate the closure, so once verified after
+    # a reopening they fall at or below its boundary and count as undecided: a stop still pauses.
+
+
+def close_confirmed(db, project, numbers):
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        close_changes(db, project, numbers)
 
 
 def supersedes(db, project, number, comment, listed):
