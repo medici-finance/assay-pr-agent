@@ -1448,7 +1448,8 @@ def check_automatic_commands(args):
     try:
         with open_queue(args) as db:
             since = auto_preferences.activation(db, project)
-            if since is None or not refresh_auto_preferences(project, number, db, since):
+            # A command this read records first is acknowledged like one the poller records.
+            if since is None or not refresh_auto_preferences(project, number, db, since, acknowledge=True):
                 raise ReviewError("Could not verify automatic review commands for this change")
     except sqlite3.Error as err:
         raise ReviewError(f"Review queue: {err}") from err

@@ -68,8 +68,10 @@ def boundary_pending(db, project, number):
 
 def observe_boundary(db, project, number, high_water):
     with db:
-        db.execute("""UPDATE automatic_review_conversations SET note_high_water=max(note_high_water, ?)
-                      WHERE project=? AND number=? AND is_open=1 AND needs_boundary=1""",
+        # Only the first read of the reopened conversation sets it: a command posted after that read
+        # was posted after the reopening, even if a later pass still fails to verify another note.
+        db.execute("""UPDATE automatic_review_conversations SET note_high_water=?
+                      WHERE project=? AND number=? AND is_open=1 AND needs_boundary=1 AND note_high_water<0""",
                    (high_water, project.key, number))
 
 
@@ -148,8 +150,9 @@ def reconcile_open(db, project, numbers, complete):
                        [(project.key, number) for number in numbers - previous])
         if complete:
             closed = [(project.key, number) for number in previous - numbers]
-            db.executemany("""UPDATE automatic_review_conversations SET is_open=0, needs_boundary=1
-                              WHERE project=? AND number=?""", closed)
+            # -1: the reopened conversation has not been read yet. Its first read sets the boundary.
+            db.executemany("""UPDATE automatic_review_conversations SET is_open=0, needs_boundary=1,
+                              note_high_water=-1 WHERE project=? AND number=?""", closed)
             db.executemany("DELETE FROM automatic_review_preferences WHERE project=? AND number=?", closed)
             # These commands were observed during a known, now-closed conversation. Their
             # ordering is established independently of either clock or timestamp resolution.

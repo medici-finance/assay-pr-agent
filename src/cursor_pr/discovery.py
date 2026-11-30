@@ -321,8 +321,24 @@ def auto_preference_commands(project, number, notes, db, since, *, acknowledge=F
         candidates.sort(key=by_id)
         offset = bisect_right(candidates, note_cursors.get(thread, 0), key=by_id)
         candidates = candidates[offset:] + candidates[:offset]
+    # A status command changes no setting. It is read after the setting commands, so it never holds
+    # back the reopening boundary, and one that runs out of time waits for the next pass.
+    candidates.sort(key=lambda note: auto_preferences.COMMANDS[note["body"].strip()] == "auto-status")
+    sealed = False
+
+    def seal():
+        nonlocal sealed
+        if not sealed and reopening and verified and (deadline is None or time.monotonic() < deadline):
+            auto_preferences.seal_boundary(db, project, number)
+        sealed = True
+
     for note in candidates:
+        status = auto_preferences.COMMANDS[note["body"].strip()] == "auto-status"
+        if status:
+            seal()
         if deadline is not None and time.monotonic() >= deadline:
+            if status:
+                break
             return changed, False
         comment = note["databaseId"]
         if auto_preferences.recorded(db, project, number, comment):
@@ -350,8 +366,7 @@ def auto_preference_commands(project, number, notes, db, since, *, acknowledge=F
         kind = auto_preferences.COMMANDS[note["body"].strip()]
         changed |= auto_preferences.record(db, project, number, comment, kind, note["authorId"], created,
                                            acknowledge=acknowledge)
-    if reopening and verified and (deadline is None or time.monotonic() < deadline):
-        auto_preferences.seal_boundary(db, project, number)
+    seal()
     if verified and note_cursors is not None:
         note_cursors.pop(thread, None)
     return changed, verified

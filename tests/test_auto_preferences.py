@@ -358,6 +358,58 @@ class AutomaticPreferenceTests(unittest.TestCase):
         url = f"http://127.0.0.1:{server.server_port}/notes/1"
         self.assertIsNone(bounded_gitlab_note(url, "t", time.monotonic() + 20))
 
+    def gitlab_reopened(self):
+        project = project_from(dict(provider="gitlab", url="https://gitlab.com/acme/api", checkout=str(self.state),
+            requester_ids=[9], auto_review=dict(mode="manual", contributors=[7], target_branches=["main"])))
+        since = self.since[project.key] = self.jobs.activated(project.key)
+        with closing(sqlite3.connect(self.jobs.path)) as db:
+            for numbers in ({3}, set(), {3}):
+                auto_preferences.reconcile_open(db, project, numbers, True)
+        return project, since
+
+    def test_status_note_read_that_runs_out_of_time_does_not_keep_the_boundary_open(self):
+        project, since = self.gitlab_reopened()
+        clock = [100.0]
+
+        def slow(*_, **__):
+            clock[0] += 10  # The single-note read runs until the shared deadline and is cut off.
+            raise TimeoutError("GitLab preference verification deadline expired")
+
+        status = self.note("/review status", 1, project=project)
+        with patch("cursor_pr.discovery.exact_gitlab_time", side_effect=slow), \
+                patch("cursor_pr.discovery.time.monotonic", side_effect=lambda: clock[0]), \
+                closing(sqlite3.connect(self.jobs.path)) as db, self.assertLogs("cursor_pr.discovery", level="ERROR"):
+            auto_preference_commands(project, 3, [status], db, since, deadline=105.0)
+            self.assertFalse(auto_preferences.boundary_pending(db, project, 3))
+
+    def test_reopening_boundary_is_the_first_read_not_each_later_one(self):
+        project, since = self.gitlab_reopened()
+        stop = self.note("/review unsubscribe", 1, project=project)
+        subscribe = self.note("/review subscribe", 5, project=project)
+
+        def verify(_project, _number, note, _since, **_):
+            if note["databaseId"] == 1:
+                raise ReviewError("note read failed")  # Keeps the boundary open.
+            return 50.0
+
+        with patch("cursor_pr.discovery.exact_gitlab_time", side_effect=verify), \
+                closing(sqlite3.connect(self.jobs.path)) as db, self.assertLogs("cursor_pr.discovery", level="ERROR"):
+            auto_preference_commands(project, 3, [stop], db, since)
+            # The subscribe is posted after the reopened conversation was first read.
+            auto_preference_commands(project, 3, [stop, subscribe], db, since)
+            self.assertTrue(auto_preferences.boundary_pending(db, project, 3))
+        self.assertEqual("auto-subscribe", self.jobs.tier((project.key, 3, 5)))
+
+    def test_child_command_check_records_an_acknowledgement(self):
+        project = replace(self.project, auto_review=replace(self.project.auto_review, mode="on-push"))
+        self.jobs.enqueue_automatic(project.key, 3, HEAD, once=False)
+        job = self.jobs.next()
+        args = SimpleNamespace(forge_project=project, own_row=True, queue=self.jobs.path, request=job)
+        with patch("cursor_pr.discovery.comment_threads", return_value=({3: [self.note("/review unsubscribe", 2)]}, True)):
+            with self.assertRaisesRegex(ReviewError, "disabled"):
+                cli.check_automatic_commands(args)
+        self.assertIsNotNone(self.jobs.owed((project.key, 3, 2)))
+
     def test_retarget_during_prepublication_command_refresh(self):
         # A later commit on the same target branch is no reason to refuse (the review stays bound to the
         # target commit it compared), but a retarget during the command read is.
