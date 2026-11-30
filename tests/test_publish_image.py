@@ -153,7 +153,7 @@ class PlatformTests(unittest.TestCase):
         self.assertEqual([c.split()[1] for c in calls if c.startswith("smoke ")], ["linux/amd64", "linux/arm64"])
 
     def test_an_unsupported_or_empty_platform_list_is_refused_before_any_docker_call(self):
-        for platforms in ("linux/amd64,linux/riscv64", "windows/amd64", " , "):
+        for platforms in ("linux/amd64,linux/riscv64", "windows/amd64", " , ", "linux/arm64"):
             with self.subTest(platforms):
                 run, calls = publish("branch", "main", env_extra={"PLATFORMS": platforms}, check=False)
                 self.assertNotEqual(run.returncode, 0)
