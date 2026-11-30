@@ -68,7 +68,9 @@ def atoms(f):
         head = [line.target_line_no for line in added]
         out.append({"id": atom_id(f.path, hunk), "head": [min(head), max(head)] if head else None,
                     "near": hunk.target_start, "added": len(added), "removed": len(removed),
-                    "text": [line.value.rstrip("\r\n") for line in (*added, *removed)]})
+                    "text": [line.value.rstrip("\r\n") for line in (*added, *removed)],
+                    # Unchanged lines the hunk shows: a use or import there still ties the change to another file.
+                    "context": [line.value.rstrip("\r\n") for line in hunk if line.is_context]})
     return out
 
 
@@ -89,7 +91,7 @@ def stem(path):
 
 def plan(files, head="", base=""):
     """The deterministic walkthrough of a change: steps in reading order, and its line accounting."""
-    steps, folded, unavailable, unchanged, texts = [], [], [], [], {}
+    steps, folded, unavailable, unchanged, texts, shown = [], [], [], [], {}, {}
     for f in files:
         kind = visual.category(f.path, f.patch, f.status)
         if f.absent:
@@ -105,6 +107,7 @@ def plan(files, head="", base=""):
                "added": sum(atom["added"] for atom in pieces), "removed": sum(atom["removed"] for atom in pieces),
                "hunks": [{key: atom[key] for key in ("id", "head", "near", "added", "removed")} for atom in pieces]}
         texts[f.path] = [text for atom in pieces for text in atom["text"]]
+        shown[f.path] = texts[f.path] + [text for atom in pieces for text in atom["context"]]
         if kind in FOLDED or visual.BOILERPLATE.search(f.path):
             folded.append(row)
         else:
@@ -120,8 +123,9 @@ def plan(files, head="", base=""):
     # Likewise a module name: with two changed models.py files, an import of models names neither.
     stems = Counter(stem(path) for path in defined)
     defined = {path: {name for name in names if owners[name] == 1} for path, names in defined.items()}
-    words = {row["path"]: set(IDENTIFIER.findall("\n".join(texts[row["path"]]))) for row in steps}
-    imports = {row["path"]: set(IDENTIFIER.findall("\n".join(text for text in texts[row["path"]] if IMPORT.search(text))))
+    # Definitions come from changed lines only; uses and imports from every line a hunk shows.
+    words = {row["path"]: set(IDENTIFIER.findall("\n".join(shown[row["path"]]))) for row in steps}
+    imports = {row["path"]: set(IDENTIFIER.findall("\n".join(text for text in shown[row["path"]] if IMPORT.search(text))))
                for row in steps}
     after = {row["path"]: [] for row in steps}
     for row in steps:
@@ -145,6 +149,9 @@ def plan(files, head="", base=""):
     ids = [hunk["id"] for row in [*ordered, *folded] for hunk in row["hunks"]]
     if accounted != expected or len(ids) != len(set(ids)):
         raise ValueError("The walkthrough did not place every changed line exactly once")
+    # Grouped files are listed by path, so the forge's file order never changes the comment.
+    for group in (folded, unavailable, unchanged):
+        group.sort(key=lambda row: row["path"])
     return {"version": VERSION, "head": head, "base": base, "steps": ordered, "folded": folded,
             "unavailable": unavailable, "unchanged": unchanged, "lines": accounted, "files": len(files),
             # Worth showing unasked: at least two files to read, and one of them builds on another.
@@ -161,16 +168,19 @@ def order(steps):
     def priority(row):
         return RANK.get(row["kind"], len(RANK)), row["path"]
 
-    waiting = {row["path"]: set(row["after"]) for row in steps}
+    rank = {row["path"]: priority(row)[0] for row in steps}
+    # Only a file of the same or an earlier kind holds a file back; a later kind is read later anyway,
+    # and the report still lists the edge.
+    waiting = {row["path"]: {other for other in row["after"] if rank[other] <= rank[row["path"]]} for row in steps}
     remaining = sorted(steps, key=priority)
     out = []
     while remaining:
-        rank = priority(remaining[0])[0]
-        ready = [row for row in remaining if not waiting[row["path"]] and priority(row)[0] <= rank]
+        earliest = priority(remaining[0])[0]
+        ready = [row for row in remaining if not waiting[row["path"]] and priority(row)[0] <= earliest]
         if ready:
             chosen = ready[0]
         else:
-            same = [row for row in remaining if priority(row)[0] == rank]
+            same = [row for row in remaining if priority(row)[0] == earliest]
             chosen = next((row for row in same if cyclic(row["path"], waiting)), same[0])
         out.append(chosen)
         remaining.remove(chosen)

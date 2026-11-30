@@ -2331,8 +2331,9 @@ def offer_walkthrough(args, report, files, change):
         first = walkthrough.first_head(walkthrough_state(args), project, args.change.rsplit("#", 1)[1])
         if first is not None and first != change.head:
             return
-        args.walkthrough_first = True
         plan = walkthrough.plan(files, change.head, change.base or "")
+        # Only a change with a line to order has had its first review: one with no patch to read leaves it.
+        args.walkthrough_first = plan["lines"] > 0
         if walkthrough.decide(mode, plan, first, change.head):
             report["walkthrough"] = dict(plan, mode=mode)
     except Exception as err:  # Optional: no walkthrough failure may change or block the review.

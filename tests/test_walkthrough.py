@@ -111,6 +111,37 @@ class PlanTests(unittest.TestCase):
         lone = walkthrough.plan([one, view], HEAD)
         self.assertEqual(lone["steps"][-1]["after"], ["app1/models.py"])
 
+    def test_an_edge_to_a_later_kind_does_not_reverse_its_own_kind(self):
+        a = File("db/a.sql", "@@ -0,0 +1 @@\n+SELECT bee_table;\n", "added")
+        b = File("db/b.sql", "@@ -0,0 +1,2 @@\n+CREATE TABLE bee_table;\n+-- calls logic_helper\n", "added")
+        logic = File("src/l.py", "@@ -0,0 +1 @@\n+def logic_helper(): pass\n", "added")
+        with patch.object(walkthrough, "symbols", side_effect=lambda lines: {
+                name for name in ("bee_table", "logic_helper") if any(f"TABLE {name}" in t or f"def {name}" in t
+                                                                       for t in lines)}):
+            plan = walkthrough.plan([a, b, logic], HEAD)
+        self.assertEqual([(row["path"], row["after"]) for row in plan["steps"]],
+                         [("db/b.sql", ["src/l.py"]), ("db/a.sql", ["db/b.sql"]), ("src/l.py", [])])
+
+    def test_a_use_shown_only_as_hunk_context_still_orders(self):
+        caller = File("src/app/api.py", "@@ -1,3 +1,3 @@\n from app.store import save_record\n-x = 1\n+x = 2\n"
+                                       " save_record(x)\n", "modified")
+        plan = walkthrough.plan([STORE, caller], HEAD)
+        self.assertEqual(plan["steps"][-1]["after"], ["src/app/store.py"])
+        self.assertTrue(plan["meaningful"])
+        # Context defines nothing: an unchanged def in context does not make a definer.
+        other = File("src/other.py", "@@ -1,2 +1,2 @@\n def zeta_func(): pass\n-y = 1\n+y = 2\n", "modified")
+        user = File("src/user.py", "@@ -0,0 +1 @@\n+zeta_func()\n", "added")
+        self.assertEqual([row["after"] for row in walkthrough.plan([other, user], HEAD)["steps"]], [[], []])
+
+    def test_grouped_files_are_listed_by_path_whatever_the_patch_order(self):
+        locks = [File("z/uv.lock", "@@ -1 +1 @@\n-a\n+b\n", "modified"), File("a/uv.lock", "@@ -1 +1 @@\n-a\n+b\n", "modified")]
+        missing = [File("z.png", "", "added", absent=True), File("a.png", "", "added", absent=True)]
+        moved = [File("z.py", "", "renamed", previous="y.py"), File("a.py", "", "renamed", previous="b.py")]
+        plan = walkthrough.plan([*locks, *missing, *moved], HEAD)
+        self.assertEqual([row["path"] for row in plan["folded"]], ["a/uv.lock", "z/uv.lock"])
+        self.assertEqual([row["path"] for row in plan["unavailable"]], ["a.png", "z.png"])
+        self.assertEqual([row["path"] for row in plan["unchanged"]], ["a.py", "z.py"])
+
     def test_a_logic_cycle_still_comes_before_docs_and_config(self):
         left = File("b.py", "@@ -0,0 +1,2 @@\n+def alpha_one():\n+    beta_two()\n", "added")
         right = File("a.py", "@@ -0,0 +1,2 @@\n+def beta_two():\n+    alpha_one()\n", "added")
@@ -375,6 +406,14 @@ class RequestTests(unittest.TestCase):
         self.assertEqual(empty["state"], "empty")
         self.assertFalse((self.tmp / "state" / "walkthroughs").exists())
         later, _, posts, _ = self.review("always", OTHER)
+        self.assertIn("walkthrough", later)
+
+    def test_a_first_review_with_no_patch_to_order_does_not_end_the_offer(self):
+        missing = File("src/app/big.py", "", "modified", absent=True)
+        first, _, _, _ = self.review("always", HEAD, [missing, IMAGE])
+        self.assertNotIn("walkthrough", first)
+        self.assertFalse((self.tmp / "state" / "walkthroughs").exists())
+        later, _, _, _ = self.review("always", OTHER)
         self.assertIn("walkthrough", later)
 
     def test_mid_and_dropped_reviews_have_none(self):
