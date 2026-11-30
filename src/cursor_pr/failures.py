@@ -10,6 +10,7 @@ the exit code, the HTTP status, the error's class, a provider's machine error co
 plain token, and a fixed phrase for what matched. Raw output can carry credentials of any shape (a
 proxy's Basic authorization, a URL with userinfo), so it is read to classify and then dropped.
 """
+import errno
 import json
 import re
 import subprocess
@@ -39,7 +40,7 @@ PLAIN = {
     FORGE_UNREACHABLE: "Assay PR Agent could not contact the repository host.",
     FORGE_AUTH: "The repository host refused Assay PR Agent's credentials or permissions; "
                 "an operator needs to check its access.",
-    FORGE_RATE_LIMITED: "The repository host is rate limiting the reviewer; it will retry later.",
+    FORGE_RATE_LIMITED: "The repository host is rate limiting the reviewer; try again later.",
     PROVIDER_UNREACHABLE: "Assay PR Agent could not contact the model provider.",
     PROVIDER_AUTH: "The model provider sign-in or API key is missing, expired or invalid; "
                    "an operator needs to sign in again.",
@@ -242,9 +243,11 @@ def classify(err):
 
     The detail is built from allowlisted parts only: see the module's docstring."""
     category = getattr(err, "category", None)
-    if category in PLAIN and isinstance(getattr(err, "detail", None), str):
-        return category, err.detail[:DETAIL_CHARS]  # Built by the engine from the same allowlist.
     kind = type(err).__name__
+    if category in PLAIN:
+        detail = getattr(err, "detail", None)
+        # Built by the engine from the same allowlist; without one, only the class is named.
+        return category, detail[:DETAIL_CHARS] if isinstance(detail, str) and detail else kind
     if isinstance(err, monthly_budget.Denied):
         return MONTHLY_ALLOWANCE, "the monthly allowance refused the call"
     if isinstance(err, httpx.HTTPStatusError):
@@ -252,7 +255,8 @@ def classify(err):
         code = response.status_code
         headers = response.headers
         detail = f"HTTP {code}"  # httpx's text quotes the request URL; none of it is kept.
-        if code == 429 or headers.get("x-ratelimit-remaining") == "0" or (
+        # An exhausted quota counts only on a 403 or 429: a 401 with none left is still a refused credential.
+        if code == 429 or (code == 403 and headers.get("x-ratelimit-remaining") == "0") or (
                 code == 403 and ("retry-after" in headers or any_of(response_text(response).lower(),
                                                                     ("secondary rate limit", "rate limit")))):
             return FORGE_RATE_LIMITED, joined(detail, "rate-limit answer")
@@ -261,7 +265,10 @@ def classify(err):
         return (FORGE_UNREACHABLE if code >= 500 else INTERNAL), detail
     if isinstance(err, httpx.TransportError):
         cause = err.__cause__ or err.__context__
-        return FORGE_UNREACHABLE, kind + (f" ({type(cause).__name__})" if cause is not None else "")
+        detail = kind + (f" ({type(cause).__name__})" if cause is not None else "")
+        # Only these mean the host was not reached; an unsupported URL or a malformed header is a local fault.
+        reached = (httpx.NetworkError, httpx.TimeoutException, httpx.RemoteProtocolError, httpx.ProxyError)
+        return (FORGE_UNREACHABLE if isinstance(err, reached) else INTERNAL), detail
     if isinstance(err, subprocess.TimeoutExpired):
         name = token(command_name(err.cmd)) or "a command"
         detail = (f"{name} exceeded its {err.timeout:g}-second limit" if isinstance(err.timeout, (int, float))
@@ -275,6 +282,8 @@ def classify(err):
         name = token(command_name(err.cmd)) or "a command"
         detail = f"{name} exited {err.returncode}"
         return (REPOSITORY_UNAVAILABLE if name == "git-sync" else INTERNAL), detail
+    if isinstance(err, OSError) and isinstance(err.errno, int) and err.errno in errno.errorcode:
+        return INTERNAL, f"{kind} ({errno.errorcode[err.errno]})"  # The error's symbol, never its path or text.
     text = str(err)
     if isinstance(err, ReviewError):
         if text == "Automatic review target could not be fetched":

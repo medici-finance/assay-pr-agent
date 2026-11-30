@@ -201,6 +201,12 @@ class ForgeAndRepositoryClassificationTests(unittest.TestCase):
                 403, request=request, json={"message": "You have exceeded a secondary rate limit."})),
              failures.FORGE_RATE_LIMITED),
             (httpx.HTTPStatusError("x", request=request, response=self.response(429)), failures.FORGE_RATE_LIMITED),
+            # A refused credential whose unauthenticated quota is also spent is still a refusal.
+            (httpx.HTTPStatusError("x", request=request, response=self.response(401, **{"x-ratelimit-remaining": "0"})),
+             failures.FORGE_AUTH),
+            # A local fault, not an unreachable host.
+            (httpx.UnsupportedProtocol("Request URL is missing an 'http://' or 'https://' protocol."), failures.INTERNAL),
+            (httpx.LocalProtocolError("Illegal header value"), failures.INTERNAL),
             (httpx.HTTPStatusError("x", request=request, response=self.response(503)), failures.FORGE_UNREACHABLE),
             (httpx.HTTPStatusError("x", request=request, response=self.response(404)), failures.INTERNAL),
             (httpx.ConnectError("[Errno -2] Name or service not known"), failures.FORGE_UNREACHABLE),
@@ -247,6 +253,8 @@ class ForgeAndRepositoryClassificationTests(unittest.TestCase):
             (subprocess.TimeoutExpired(["pr-agent-forge", "change"], 45), "pr-agent-forge exceeded its 45-second limit"),
             (monthly_budget.Exhausted("Monthly allowance exhausted for acme"), "the monthly allowance refused the call"),
             (ValueError("anything at all"), "ValueError"),
+            (OSError(28, "No space left on device", "/state/secret-path"), "OSError (ENOSPC)"),
+            (engine.ModelFailure(f"raw {TOKEN}"), "ModelFailure"),  # No detail given: only its class.
         ]
         for err, detail in cases:
             with self.subTest(detail=detail):
@@ -482,6 +490,14 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(stdout, "")  # A review that stopped with an error prints no report, as before.
         self.assertEqual(self.jobs.failure((self.key, 3, 81)), failures.FORGE_AUTH)
 
+    def test_a_named_model_failure_outlives_a_later_error(self):
+        def later(args):
+            args.failure = (failures.PROVIDER_AUTH, "Claude exited 1; matched authentication message")
+            raise KeyError("prepared")
+        stdout, stderr = self.run_child(later)
+        self.assertIn("review failed: provider-auth", stderr)
+        self.assertEqual(self.jobs.failure((self.key, 3, 81)), failures.PROVIDER_AUTH)
+
     def test_an_unnamed_failure_records_internal(self):
         stdout, stderr = self.run_child(ValueError("odd"))
         self.assertIn("review failed: internal", stderr)
@@ -490,6 +506,22 @@ class CommandLineTests(unittest.TestCase):
 
 
 class ModelUnavailableReportTests(unittest.TestCase):
+    def test_without_a_recorded_failure_the_detail_is_fixed(self):
+        class Args:
+            change = "acme/repo#3"
+            forge_project = None
+            explain_dropped = False
+            post = False
+
+        report = {"state": "model-unavailable", "error": f"pr-agent-forge said {TOKEN}", "provider": "codex"}
+        with patch.object(cli, "execute", return_value=(report, 2)), \
+             patch.object(cli, "finish_request", side_effect=lambda args, report, code, **_: (report, code)), \
+             patch("sys.stderr", io.StringIO()) as stderr, patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("REVIEW_STATE_DIR", None)
+            result, _ = cli.review_and_publish(Args())
+        self.assertEqual(result["failure"], {"category": "internal", "detail": "no failure was recorded"})
+        self.assertNotIn(TOKEN, stderr.getvalue())
+
     def test_the_report_names_the_last_failed_pass(self):
         class Args:
             change = "acme/repo#3"

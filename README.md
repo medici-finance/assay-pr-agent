@@ -162,7 +162,7 @@ When a review cannot finish, the reviewer names the reason as one of a few fixed
 | --- | --- | --- |
 | `forge-unreachable` | The repository host could not be reached: DNS, connection, TLS, timeout or a 5xx answer. | Assay PR Agent could not contact the repository host. |
 | `forge-auth` | The repository host refused the reviewer's credential or permissions (401 or 403, an expired App installation). | The repository host refused Assay PR Agent's credentials or permissions; an operator needs to check its access. |
-| `forge-rate-limited` | The repository host rate limited the reviewer: a 429, `x-ratelimit-remaining: 0`, a `retry-after`, or GitHub's secondary-limit 403. | The repository host is rate limiting the reviewer; it will retry later. |
+| `forge-rate-limited` | The repository host rate limited the reviewer: a 429, or a 403 with `x-ratelimit-remaining: 0`, a `retry-after` or GitHub's secondary-limit message. | The repository host is rate limiting the reviewer; try again later. |
 | `provider-unreachable` | The model provider's API could not be reached, or answered with a 5xx or overloaded error. | Assay PR Agent could not contact the model provider. |
 | `provider-auth` | The provider sign-in or API key is missing, expired or invalid. | The model provider sign-in or API key is missing, expired or invalid; an operator needs to sign in again. |
 | `provider-quota` | The provider reports the account is out of credits, over its usage limit or has a billing problem. | The model provider reports this account is out of credits or over its usage limit. |
