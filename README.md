@@ -102,7 +102,7 @@ docker attach review-setup
 
 Use the same state and checkout volumes for the sync and reviewer containers. Compose manages all three services for you. The attachable manager is available when building this checkout.
 
-The setup page listens on port 8765. To use another, set `REVIEW_SETUP_PORT` in the container and publish that port instead. When the host publishes the container's port under a different number (`-p 127.0.0.1:9000:8765`), set `REVIEW_SETUP_PUBLIC_PORT=9000`: the page accepts requests addressed to that port, prints that address, and a GitHub App registered from it is sent back there. It defaults to the port the page listens on.
+The setup page listens on port 8765. To use another, set `REVIEW_SETUP_PORT` in the container and publish that port instead. When the host publishes the container's port under a different number (`-p 127.0.0.1:9000:8765`), set `REVIEW_SETUP_PUBLIC_PORT=9000`: the page accepts requests addressed to that port, prints that address, and a GitHub App registered from it is sent back there. It defaults to the port the page listens on. A port browsers refuse to open, such as 6000 or 10080, is refused at startup.
 
 ### Connect a forge
 

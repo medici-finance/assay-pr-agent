@@ -920,6 +920,25 @@ class SettingsSessionTests(unittest.TestCase):
                  self.assertRaisesRegex(ValueError, "REVIEW_SETUP_PUBLIC_PORT"):
                 web_setup.public_port(8765)
 
+    def test_a_port_browsers_refuse_is_refused_at_startup(self):
+        for port in (1, 6000, 6665, 6669, 6697, 10080):
+            with self.subTest(port=port), patch.dict(os.environ, {"REVIEW_SETUP_PUBLIC_PORT": str(port)}), \
+                 self.assertRaisesRegex(ValueError, f"Browsers refuse to open port {port}"):
+                web_setup.public_port(8765)
+        with patch.dict(os.environ):
+            os.environ.pop("REVIEW_SETUP_PUBLIC_PORT", None)
+            with self.assertRaisesRegex(ValueError, "Browsers refuse to open port 6000"):  # The bound port, published.
+                web_setup.public_port(6000)
+            for port in (8765, 6670, 10081):
+                self.assertEqual(web_setup.public_port(port), port)
+        # serve() refuses before it binds anything or prints a key.
+        out = io.StringIO()
+        with patch.dict(os.environ, {"REVIEW_SETUP_PORT": "0", "REVIEW_SETUP_PUBLIC_PORT": "6000"}), \
+             patch("sys.stdin", io.StringIO()), contextlib.redirect_stdout(out), \
+             self.assertRaisesRegex(ValueError, "Browsers refuse to open port 6000"):
+            web_setup.serve(self.state)
+        self.assertNotIn("Setup key", out.getvalue())
+
     def test_a_published_port_is_the_one_the_page_and_github_use(self):
         # Docker publishes the container's port under another number: the browser and GitHub use that one.
         key, sessions, servers, console = "fixture-setup-key", [], [], io.StringIO()
