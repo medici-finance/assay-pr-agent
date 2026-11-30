@@ -110,6 +110,8 @@ class Jobs:
             db.execute(auto_preferences.SCHEMA)
             db.execute(auto_preferences.CLOSURES)
             db.execute(auto_preferences.UNVERIFIED)
+            if "tries" not in {row[1] for row in db.execute("PRAGMA table_info(automatic_review_unverified)")}:
+                db.execute("ALTER TABLE automatic_review_unverified ADD COLUMN tries INTEGER NOT NULL DEFAULT 0")
             db.execute(self.TIERS)
             # End an interrupted automatic dispatch. Discovery may queue it again only if it
             # never recorded a potential model call or summary write in the attempt history.
@@ -217,6 +219,13 @@ class Jobs:
                                       WHERE project=?""", (project.key,)).fetchall()
         return {number for number, preference, actor in preferences
                 if number in open_numbers and preference == "subscribed" and actor in project.requesters}
+
+    def reopened_changes(self, project, numbers):
+        """Open changes whose reopened conversation has not been read yet, so automatic review waits on them."""
+        with closing(sqlite3.connect(self.path)) as db:
+            pending = {number for (number,) in db.execute("""SELECT number FROM automatic_review_conversations
+                WHERE project=? AND is_open=1 AND needs_boundary=1""", (project.key,))}
+        return pending & set(numbers)
 
     def enqueue_automatic(self, project, number, head, *, once):
         # Zero identifies the automatic slot; comment requests are positive forge comment IDs.

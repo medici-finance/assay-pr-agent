@@ -19,8 +19,10 @@ CLOSURES = """CREATE TABLE IF NOT EXISTS automatic_review_conversations (
     needs_boundary INTEGER NOT NULL DEFAULT 0, note_high_water INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(project, number))"""
 UNVERIFIED = """CREATE TABLE IF NOT EXISTS automatic_review_unverified (
-    project TEXT NOT NULL, number INTEGER NOT NULL, comment INTEGER NOT NULL,
+    project TEXT NOT NULL, number INTEGER NOT NULL, comment INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(project, number, comment))"""
+# Failed verifications after which a status command, which changes no setting, gets no reply.
+STATUS_TRIES = 3
 
 
 def retry_line(command):
@@ -97,9 +99,16 @@ def ignore(db, job):
     db.execute("DELETE FROM automatic_review_unverified WHERE project=? AND number=? AND comment=?", job)
 
 
-def unverified(db, job):
+def unverified(db, job, *, status=False):
+    """Keep a command whose verification failed for another try. A status command is given up after
+    STATUS_TRIES failures, so a note that can never be verified stops costing a forge read each poll."""
     with db:
-        db.execute("INSERT OR IGNORE INTO automatic_review_unverified VALUES (?, ?, ?)", job)
+        tries = db.execute("""INSERT INTO automatic_review_unverified (project, number, comment, tries)
+            VALUES (?, ?, ?, 1) ON CONFLICT(project, number, comment) DO UPDATE SET tries=tries+1
+            RETURNING tries""", job).fetchone()[0]
+    if status and tries >= STATUS_TRIES:
+        with db:
+            ignore(db, job)
 
 
 def record(db, project, number, comment, kind, actor, created, *, acknowledge=False):

@@ -410,6 +410,30 @@ class AutomaticPreferenceTests(unittest.TestCase):
                 cli.check_automatic_commands(args)
         self.assertIsNotNone(self.jobs.owed((project.key, 3, 2)))
 
+    def test_reopened_change_waiting_on_its_idle_schedule_is_read_to_seal_its_boundary(self):
+        self.tick()
+        with patch("cursor_pr.discovery.open_changes", return_value=([], True)):
+            poll_project(self.project, self.jobs, self.since[self.project.key])
+        with patch("cursor_pr.discovery.open_changes", return_value=([3], True)), \
+                patch.object(self.jobs, "waiting", return_value={3}), \
+                patch("cursor_pr.discovery.comment_threads", return_value=({3: []}, True)) as comments:
+            poll_project(self.project, self.jobs, self.since[self.project.key], idle=(30, 600))
+        comments.assert_called_once()
+        with closing(sqlite3.connect(self.jobs.path)) as db:
+            self.assertFalse(auto_preferences.boundary_pending(db, self.project, 3))
+
+    def test_status_note_that_keeps_failing_verification_is_given_up(self):
+        project = project_from(dict(provider="gitlab", url="https://gitlab.com/acme/api", checkout=str(self.state),
+            requester_ids=[9], auto_review=dict(mode="manual", contributors=[7], target_branches=["main"])))
+        since = self.since[project.key] = self.jobs.activated(project.key)
+        status = self.note("/review status", 1, project=project)
+        with patch("cursor_pr.discovery.exact_gitlab_time", side_effect=ReviewError("note too large")) as verify, \
+                closing(sqlite3.connect(self.jobs.path)) as db, self.assertLogs("cursor_pr.discovery", level="ERROR"):
+            for _ in range(5):
+                auto_preference_commands(project, 3, [status], db, since)
+        self.assertEqual(auto_preferences.STATUS_TRIES, verify.call_count)
+        self.assertTrue(self.jobs.recorded(project.key, 3, 1))
+
     def test_retarget_during_prepublication_command_refresh(self):
         # A later commit on the same target branch is no reason to refuse (the review stays bound to the
         # target commit it compared), but a retarget during the command read is.

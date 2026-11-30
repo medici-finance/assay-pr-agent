@@ -354,7 +354,8 @@ def auto_preference_commands(project, number, notes, db, since, *, acknowledge=F
                 created = exact_gitlab_time(project, number, note, since, deadline=note_deadline)
             except (OSError, ValueError, ReviewError, httpx.HTTPError):
                 log.exception("Could not verify automatic review command for %s #%d", project.key, number)
-                auto_preferences.unverified(db, (project.key, number, comment))
+                auto_preferences.unverified(db, (project.key, number, comment),
+                                            status=auto_preferences.COMMANDS[note["body"].strip()] == "auto-status")
                 # A status command changes no setting: it is retried, but never holds back a review
                 # or the reopening boundary.
                 if auto_preferences.COMMANDS[note["body"].strip()] != "auto-status":
@@ -603,6 +604,8 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
     waiting = (jobs.waiting(project.key, numbers, time.time(), idle[1], listing_complete)
                if idle is not None else set())
     waiting.difference_update(jobs.subscribed_changes(project, numbers, listing_complete))
+    # A reopened change stays out of automatic review until a read seals its boundary: read it now.
+    waiting.difference_update(jobs.reopened_changes(project, numbers))
     review_numbers = set(review_numbers)
     waiting.difference_update(review_numbers)
     handoff_failed = False
