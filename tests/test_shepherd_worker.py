@@ -891,6 +891,42 @@ class ForgeTests(unittest.TestCase):
         pipeline["created_at"] = "2026-06-01T00:02:00Z"
         self.assertEqual(forge.gitlab_snapshot(1, project).behavior_status, "")
 
+    def test_a_rejection_reason_is_not_masked_by_the_age_check(self):
+        # Review of f308111 (low, Masked status): the age check overwrote a manual-pipeline or other-target reason.
+        forge, rows, project = self.gitlab_targeted()
+        forge.get = Mock(side_effect=lambda path, **_: rows[path])
+        forge.trust_record.write_text("2026-07-01T00:00:00+00:00\n")  # After the pipeline was created.
+        pipeline = rows["/merge_requests/1"]["head_pipeline"]
+        pipeline["source"] = "web"
+        self.assertEqual(forge.gitlab_snapshot(1, project).behavior_status, "untrusted-source")
+        pipeline["source"] = "push"
+        rows["/merge_requests/1"]["target_branch"] = "release"
+        rows["/repository/branches/release"] = rows["/repository/branches/main"]
+        self.assertEqual(forge.gitlab_snapshot(1, project).behavior_status, "untrusted-target")
+        rows["/merge_requests/1"]["target_branch"] = "main"
+        self.assertEqual(forge.gitlab_snapshot(1, project).behavior_status, "untrusted-age")
+
+    def test_the_targeted_budget_starts_after_the_required_reads(self):
+        # Review of f308111 (medium, Baseline timeout): slow required reads spent the targeted budget.
+        from cursor_pr.shepherd_forge import Budget
+        forge, rows, project = self.gitlab_targeted()
+        clock = [100.0]
+
+        def get(path, **_):
+            if path.endswith("/discussions?per_page=100"):
+                clock[0] += 25  # A slow required read.
+            return rows[path]
+
+        forge.get = Mock(side_effect=get)
+        budget = Budget(forge.TARGETED_SECONDS)
+        with patch("cursor_pr.shepherd_forge.time.monotonic", side_effect=lambda: clock[0]):
+            snapshot = forge.gitlab_snapshot(1, project, budget)
+            self.assertEqual((len(snapshot.behavior), snapshot.behavior_status), (1, ""))
+            self.assertEqual(budget.until, 125.0 + forge.TARGETED_SECONDS)
+            # A second read of the same head spends what is left of the same budget.
+            clock[0] = budget.until + 1
+            self.assertEqual(forge.gitlab_snapshot(1, project, budget).behavior_status, "pending")
+
     def test_a_trickling_targeted_body_cannot_outlast_the_snapshot_deadline(self):
         # Review of 7647ae7 (medium, Snapshot deadline): a body sent a few bytes at a time kept each read alive.
         import time as clock

@@ -22,7 +22,7 @@ from .config import load_config
 from .credentials import private_directory, durable_private_file, validate_token
 from .setup import max_input_tokens, state_dir
 from .shepherd_evidence import FIELDS, complete_review, corroborated, open_policy_findings
-from .shepherd_forge import Forge, Handoff
+from .shepherd_forge import Budget, Forge, Handoff
 from .shepherd_git import Workspace
 from .shepherd_journal import journal_name, parse_journal
 from .shepherd_client import NotGranted, RECOVERY_RECEIPTS, RemoteQueue, Unavailable
@@ -253,7 +253,7 @@ class Worker:
                     update = {"repaired_feedback": feedback_keys,
                               "repaired_setting_groups": sorted(known_groups | resolved)}
                 # The parent's targeted reads, including the one more read below, share one budget.
-                parent_deadline = time.monotonic() + Forge.TARGETED_SECONDS if self.forge.targeted else None
+                parent_deadline = Budget(Forge.TARGETED_SECONDS) if self.forge.targeted else None
                 verified = self.check(job, snap, parent_deadline)
                 earlier = record.get("behavior_parent")
                 keep = bool(earlier) and earlier["candidate"] == verified.head and earlier["base"] == verified.base

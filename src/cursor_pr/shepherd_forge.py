@@ -39,6 +39,19 @@ class Snapshot:
 TRUSTED_SOURCES = ("push", "merge_request_event")  # Pipelines GitLab starts itself, without user variables.
 
 
+class Budget:
+    """A targeted-read budget that starts at its first targeted read, after a snapshot's required reads,
+    and that later reads of the same head share."""
+
+    def __init__(self, seconds):
+        self.seconds, self.until = seconds, None
+
+    def start(self):
+        if self.until is None:
+            self.until = time.monotonic() + self.seconds
+        return self.until
+
+
 class Pending(Exception):
     """The targeted results could not all be read within the snapshot's time budget."""
 
@@ -400,11 +413,12 @@ class Forge:
             status = untrusted(project, mr["target_branch"], pipeline.get("source"))
             if status in SETTINGS_CAUSES:
                 self.distrust()  # Trusting the settings again starts a new observation.
-            elif not created_after(pipeline.get("created_at"), self.trusted_since()):
+            elif not status and not created_after(pipeline.get("created_at"), self.trusted_since()):
                 # The pipeline may have run before the settings were trusted.
                 status = "untrusted-age"
         if self.targeted and completed and not status:
-            deadline = targeted_deadline or time.monotonic() + self.TARGETED_SECONDS
+            # Started only now, after the required reads, so slow ones cannot spend the targeted budget.
+            deadline = (targeted_deadline or Budget(self.TARGETED_SECONDS)).start()
             try:
                 jobs = self.targeted_get(f"/pipelines/{pipeline_id}/jobs?per_page=100", deadline)
                 if not isinstance(jobs, list) or len(jobs) >= 100:
