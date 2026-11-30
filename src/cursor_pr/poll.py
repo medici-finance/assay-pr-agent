@@ -205,17 +205,26 @@ class Jobs:
             return
         # Give the first prepared review a chance to finish its outstanding writes on the same head.
         # A native rerun is not complete on its summary alone: it runs again or fails.
-        if (job[2] > 0 and (attempts >= 2 or not prepared)
-                and (recovered := self.recover_published(db, job))):
+        recovered = self.recover_published(db, job) if job[2] > 0 and (attempts >= 2 or not prepared) else None
+        if recovered is False:
+            log.warning("Review of %s #%d comment %d stays started until the next restart (the queue changed no row)",
+                        *job)
+            return
+        if recovered:
             status, head, receipt = recovered
             receipts.append(receipt)
             settled.append((job, status, f"kept its published summary at {head}"))
             return
-        settled.append((job, "failed", GIVEN_UP) if attempts >= 2 else (job, "queued", "queued again"))
+        status, reason = ("failed", GIVEN_UP) if attempts >= 2 else ("queued", "queued again")
+        if not db.execute("""UPDATE requests SET status=?, prepared=CASE WHEN ?='failed' THEN NULL ELSE prepared END
+                WHERE project=? AND number=? AND comment=? AND status='started'""", (status, status, *job)).rowcount:
+            # The queue ignored the write: the row stays started, with its receipt, for the next restart.
+            log.warning("Review of %s #%d comment %d stays started until the next restart (the queue changed no row)",
+                        *job)
+            return
+        settled.append((job, status, reason))
         if attempts >= 2:
             receipts.append(replacement_receipt(self.path.parent, job, attempted_head))
-        db.execute("""UPDATE requests SET status=?, prepared=CASE WHEN ?='failed' THEN NULL ELSE prepared END
-            WHERE project=? AND number=? AND comment=?""", (settled[-1][1], settled[-1][1], *job))
 
     def restart_replacement(self, job, settled, receipts):
         """Recover a confirmed replacement after the restart's own transaction: replay it once, else settle
@@ -592,9 +601,11 @@ class Jobs:
             head, state = original, original_state
         if state is None:
             return None
-        db.execute("""UPDATE requests SET status=?, head=?, prepared=NULL, fallback_head=NULL, fallback_status=NULL
-            WHERE project=? AND number=? AND comment=? AND status='started'""", (state, head, *job))
-        return state, head, receipt
+        settled = db.execute("""UPDATE requests SET status=?, head=?, prepared=NULL, fallback_head=NULL,
+            fallback_status=NULL WHERE project=? AND number=? AND comment=? AND status='started'""", (state, head, *job))
+        # A row the queue did not change keeps its receipt for a later settlement: False, unlike None,
+        # says a summary was confirmed and the row must not be settled any other way.
+        return (state, head, receipt) if settled.rowcount else False
 
     def resume_replacement(self, db, job):
         """Queue a replacement whose summary is confirmed on its head to replay its prepared report once.
@@ -609,8 +620,8 @@ class Jobs:
         # settles as before. Callers change nothing before it in the same transaction.
         db.execute("SAVEPOINT resume_replacement")
         try:
-            db.execute("""UPDATE requests SET status='queued', fallback_head=head, fallback_status=?
-                WHERE project=? AND number=? AND comment=? AND status='started'""", (state, *job))
+            queued = db.execute("""UPDATE requests SET status='queued', fallback_head=head, fallback_status=?
+                WHERE project=? AND number=? AND comment=? AND status='started'""", (state, *job)).rowcount
         except sqlite3.Error as err:
             if db.in_transaction:
                 db.execute("ROLLBACK TO resume_replacement")
@@ -622,6 +633,11 @@ class Jobs:
                         *job, type(err).__name__)
             return None
         db.execute("RELEASE resume_replacement")
+        if not queued:
+            # A trigger can ignore the write without an error. The receipt then still confirms the summary.
+            log.warning("Review of %s #%d comment %d could not be queued to finish its replacement's writes "
+                        "(the queue changed no row)", *job)
+            return None
         return receipt
 
     def resumable_replacement(self, db, job):
@@ -668,6 +684,12 @@ class Jobs:
             # Parent-side rejection can also end an unstarted row.
             if not queued and fallback:
                 recovered = self.recover_published(db, job, confirmed=(published_head, status))
+                if recovered is False:
+                    # The queue ignored the settlement to a confirmed summary. Settling to anything else
+                    # could lose it: the row stays started, with its receipt, for the next restart.
+                    log.warning("Review of %s #%d comment %d stays started until the next restart "
+                                "(the queue changed no row)", *job)
+                    return "started"
             db.execute("""UPDATE requests SET status=CASE WHEN ? THEN COALESCE(fallback_status, ?) ELSE ? END,
                 head=CASE WHEN ? THEN COALESCE(fallback_head, head) ELSE head END,
                 prepared=NULL, fallback_head=NULL, fallback_status=NULL
@@ -1172,7 +1194,8 @@ def dispatch_review(project, state, jobs, job, runner, ack, *, allowed):
         status = jobs.finish(job, status, published_head=published_head)
     else:
         return
-    if status != "queued" and ack is not None and project is not None and not native:
+    # A row the queue kept started has not finished: the next restart settles it.
+    if status not in ("queued", "started") and ack is not None and project is not None and not native:
         ack.finished(project, number, comment, status)
     if native and status == "failed" and outcome.get("check_posted") is False:
         # The child reported that it posted no check. A refused rerun, or a child that ended without a
