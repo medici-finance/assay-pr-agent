@@ -232,7 +232,8 @@ def first_head(state, project, number):
         # Unreadable: the review is not known to be the first, so no walkthrough is offered.
         print(f"cursor-review: could not read the walkthrough record: {type(err).__name__}", file=sys.stderr)
         return ""
-    return value
+    # An empty record is one a crash cut short before its head was written: there is no record.
+    return value or None
 
 
 def remember(state, project, number, head):
@@ -249,7 +250,11 @@ def remember(state, project, number, head):
         try:
             os.link(temporary, path)
         except FileExistsError:
-            raise
+            if path.stat().st_size:
+                raise
+            # An empty record a crash left behind: replace it with the whole one.
+            os.replace(temporary, path)
+            temporary = None
         except OSError:
             # A file system without hard links: create the record exclusively and write it at once.
             descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -290,7 +295,8 @@ def ranges(row):
             start, end = hunk["head"]
             spans.append(str(start) if start == end else f"{start}–{end}")
     text = ", ".join(spans[:RANGES])
-    return text + (f" +{len(spans) - RANGES} more hunks" if len(spans) > RANGES else "")
+    extra = len(spans) - RANGES
+    return text + (f" +{extra} more hunk{'' if extra == 1 else 's'}" if extra > 0 else "")
 
 
 def step_row(position, row, unreviewed):

@@ -208,6 +208,18 @@ class DecideTests(unittest.TestCase):
                 walkthrough.remember(tmp, project, 3, HEAD)
             self.assertIsNone(walkthrough.first_head(tmp, project, 3))
 
+    def test_an_empty_record_left_by_a_crash_is_no_record_and_is_replaced(self):
+        project = project_from(dict(provider="github", url="https://github.com/acme/app", requester_ids=[7],
+                                    checkout=tempfile.gettempdir()))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = walkthrough.marker(tmp, project, 3)
+            path.parent.mkdir(parents=True)
+            path.write_text("")
+            self.assertIsNone(walkthrough.first_head(tmp, project, 3))
+            walkthrough.remember(tmp, project, 3, HEAD)
+            self.assertEqual(walkthrough.first_head(tmp, project, 3), HEAD)
+            self.assertEqual(len(list(path.parent.iterdir())), 1)
+
     def test_a_failed_write_leaves_no_record(self):
         project = project_from(dict(provider="github", url="https://github.com/acme/app", requester_ids=[7],
                                     checkout=tempfile.gettempdir()))
@@ -294,6 +306,12 @@ class PublishTests(unittest.TestCase):
         self.assertTrue(without.startswith(text.split("<details><summary>Suggested reading order")[0]))
         self.assertLessEqual(len(text.encode()), cli.FORGE_COMMENT_BYTES)
         self.assertEqual(text.count("x" * 2400), without.count("x" * 2400))
+
+    def test_one_more_hunk_is_singular(self):
+        patch_text = "".join(f"@@ -{n * 10},1 +{n * 10},1 @@\n-a{n}\n+b{n}\n" for n in range(1, 6))
+        text = walkthrough.section(walkthrough.plan([File("src/x.py", patch_text, "modified")], HEAD), 10_000)
+        self.assertIn("head lines 10, 20, 30, 40 +1 more hunk\n", text)
+        self.assertNotIn("+1 more hunks", text)
 
     def test_one_step_is_singular(self):
         text = walkthrough.section(walkthrough.plan([STORE], HEAD), 10_000)
@@ -415,6 +433,14 @@ class RequestTests(unittest.TestCase):
         self.assertFalse((self.tmp / "state" / "walkthroughs").exists())
         later, _, _, _ = self.review("always", OTHER)
         self.assertIn("walkthrough", later)
+
+    def test_a_first_review_whose_plan_fails_still_ends_the_offer(self):
+        with patch.object(walkthrough, "plan", side_effect=ValueError("Over 400 files to order")):
+            first, _, _, _ = self.review("always")
+        self.assertNotIn("walkthrough", first)
+        self.assertIsNotNone(walkthrough.first_head(self.tmp / "state", project_from(self.row), 3))
+        later, _, _, _ = self.review("always", OTHER)
+        self.assertNotIn("walkthrough", later)
 
     def test_mid_and_dropped_reviews_have_none(self):
         for extra in (("--tier", "mid"), ("--explain-dropped",)):
