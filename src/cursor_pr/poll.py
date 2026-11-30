@@ -205,17 +205,26 @@ class Jobs:
             return
         # Give the first prepared review a chance to finish its outstanding writes on the same head.
         # A native rerun is not complete on its summary alone: it runs again or fails.
-        if (job[2] > 0 and (attempts >= 2 or not prepared)
-                and (recovered := self.recover_published(db, job))):
+        recovered = self.recover_published(db, job) if job[2] > 0 and (attempts >= 2 or not prepared) else None
+        if recovered is False:
+            log.warning("Review of %s #%d comment %d stays started until the next restart (the queue changed no row)",
+                        *job)
+            return
+        if recovered:
             status, head, receipt = recovered
             receipts.append(receipt)
             settled.append((job, status, f"kept its published summary at {head}"))
             return
-        settled.append((job, "failed", GIVEN_UP) if attempts >= 2 else (job, "queued", "queued again"))
+        status, reason = ("failed", GIVEN_UP) if attempts >= 2 else ("queued", "queued again")
+        if not db.execute("""UPDATE requests SET status=?, prepared=CASE WHEN ?='failed' THEN NULL ELSE prepared END
+                WHERE project=? AND number=? AND comment=? AND status='started'""", (status, status, *job)).rowcount:
+            # The queue ignored the write: the row stays started, with its receipt, for the next restart.
+            log.warning("Review of %s #%d comment %d stays started until the next restart (the queue changed no row)",
+                        *job)
+            return
+        settled.append((job, status, reason))
         if attempts >= 2:
             receipts.append(replacement_receipt(self.path.parent, job, attempted_head))
-        db.execute("""UPDATE requests SET status=?, prepared=CASE WHEN ?='failed' THEN NULL ELSE prepared END
-            WHERE project=? AND number=? AND comment=?""", (settled[-1][1], settled[-1][1], *job))
 
     def restart_replacement(self, job, settled, receipts):
         """Recover a confirmed replacement after the restart's own transaction: replay it once, else settle
@@ -592,9 +601,11 @@ class Jobs:
             head, state = original, original_state
         if state is None:
             return None
-        db.execute("""UPDATE requests SET status=?, head=?, prepared=NULL, fallback_head=NULL, fallback_status=NULL
-            WHERE project=? AND number=? AND comment=? AND status='started'""", (state, head, *job))
-        return state, head, receipt
+        settled = db.execute("""UPDATE requests SET status=?, head=?, prepared=NULL, fallback_head=NULL,
+            fallback_status=NULL WHERE project=? AND number=? AND comment=? AND status='started'""", (state, head, *job))
+        # A row the queue did not change keeps its receipt for a later settlement: False, unlike None,
+        # says a summary was confirmed and the row must not be settled any other way.
+        return (state, head, receipt) if settled.rowcount else False
 
     def resume_replacement(self, db, job):
         """Queue a replacement whose summary is confirmed on its head to replay its prepared report once.
@@ -609,8 +620,8 @@ class Jobs:
         # settles as before. Callers change nothing before it in the same transaction.
         db.execute("SAVEPOINT resume_replacement")
         try:
-            db.execute("""UPDATE requests SET status='queued', fallback_head=head, fallback_status=?
-                WHERE project=? AND number=? AND comment=? AND status='started'""", (state, *job))
+            queued = db.execute("""UPDATE requests SET status='queued', fallback_head=head, fallback_status=?
+                WHERE project=? AND number=? AND comment=? AND status='started'""", (state, *job)).rowcount
         except sqlite3.Error as err:
             if db.in_transaction:
                 db.execute("ROLLBACK TO resume_replacement")
@@ -622,6 +633,11 @@ class Jobs:
                         *job, type(err).__name__)
             return None
         db.execute("RELEASE resume_replacement")
+        if not queued:
+            # A trigger can ignore the write without an error. The receipt then still confirms the summary.
+            log.warning("Review of %s #%d comment %d could not be queued to finish its replacement's writes "
+                        "(the queue changed no row)", *job)
+            return None
         return receipt
 
     def resumable_replacement(self, db, job):
@@ -668,6 +684,12 @@ class Jobs:
             # Parent-side rejection can also end an unstarted row.
             if not queued and fallback:
                 recovered = self.recover_published(db, job, confirmed=(published_head, status))
+                if recovered is False:
+                    # The queue ignored the settlement to a confirmed summary. Settling to anything else
+                    # could lose it: the row stays started, with its receipt, for the next restart.
+                    log.warning("Review of %s #%d comment %d stays started until the next restart "
+                                "(the queue changed no row)", *job)
+                    return "started"
             db.execute("""UPDATE requests SET status=CASE WHEN ? THEN COALESCE(fallback_status, ?) ELSE ? END,
                 head=CASE WHEN ? THEN COALESCE(fallback_head, head) ELSE head END,
                 prepared=NULL, fallback_head=NULL, fallback_status=NULL
@@ -699,6 +721,19 @@ class Jobs:
             return row[0] if row else "regular"
 
 
+def check_security_budget(state, projects):
+    """Whether the security review budget is usable. It is read only when a project enables the review,
+    and a bad value fails only that review, with this log line, never the poller's other reviews."""
+    if not any(project.security_review for project in projects.values()):
+        return True
+    try:
+        setup.security_max_input_tokens(state)
+    except ValueError as err:
+        log.error("Security reviews will fail until the setting is fixed: %s", err)
+        return False
+    return True
+
+
 def review_options(project, state, tier, private_budget=None):
     argv = []
     if history.interval():
@@ -707,26 +742,28 @@ def review_options(project, state, tier, private_budget=None):
         argv.extend(["--scanner-ci", json.dumps(project.scanner_ci)])
     if project.go_analysis:
         argv.extend(["--go-analysis-producer", project.go_analysis])
-    # A visual review has a budget of its own and no findings to cap. The child resolves a saved
-    # value when the environment is silent.
-    visual = tier == "visual"
-    budget = "REVIEW_VISUAL_MAX_INPUT_TOKENS" if visual else "REVIEW_MAX_INPUT_TOKENS"
+    # A visual or security review has a budget of its own and no findings setting to cap. The child
+    # resolves a saved value when the environment is silent.
+    visual, secure = tier == "visual", tier == "security"
+    own = visual or secure
+    budget = ("REVIEW_VISUAL_MAX_INPUT_TOKENS" if visual else "REVIEW_SECURITY_MAX_INPUT_TOKENS" if secure
+              else "REVIEW_MAX_INPUT_TOKENS")
     if private_budget is not None:
         argv.extend(["--max-input-tokens", str(private_budget)])
     elif os.getenv(budget):
         argv.extend(["--max-input-tokens", os.environ[budget]])
-    if not visual and os.getenv(FINDINGS_SETTINGS[tier]):
+    if not own and os.getenv(FINDINGS_SETTINGS[tier]):
         argv.extend(["--max-findings", os.environ[FINDINGS_SETTINGS[tier]]])
     if os.getenv("REVIEW_MODEL"):
         argv.extend(["--model", os.environ["REVIEW_MODEL"]])
-    if not visual and os.getenv("REVIEW_PRE_EXISTING_ADVISORIES") == "1":
+    if not own and os.getenv("REVIEW_PRE_EXISTING_ADVISORIES") == "1":
         argv.append("--pre-existing-advisories")
-    if not visual and os.getenv("REVIEW_PROPOSED_GUIDANCE_PASS") == "1":
+    if not own and os.getenv("REVIEW_PROPOSED_GUIDANCE_PASS") == "1":
         argv.append("--proposed-guidance-pass")
-    if not visual and os.getenv("REVIEW_HISTORY_SIGNALS") == "1":
+    if not own and os.getenv("REVIEW_HISTORY_SIGNALS") == "1":
         argv.append("--history-signals")
-    if visual:
-        argv.append("--visual")
+    if own:
+        argv.append("--" + tier)
     else:
         argv.extend(["--tier", tier])
     return argv
@@ -776,7 +813,7 @@ def run_review(project, number, state, tier="regular", comment=None, *, private_
     env["REVIEW_FORGE_PROJECT"] = json.dumps(dict(provider=project.provider, url=project.url,
         managed=project.managed, checkout=str(project.checkout), requester_ids=sorted(project.requesters),
         visibility=project.visibility, monthly_input_tokens=project.monthly_input_tokens,
-        requester_policy=project.requester_policy,
+        requester_policy=project.requester_policy, security_review=project.security_review,
         gitlab_base=project.url.removesuffix("/" + project.slug),
         auto_review=dict(mode=policy.mode, contributors=sorted(policy.contributors),
                          target_branches=sorted(policy.target_branches))))
@@ -1172,7 +1209,8 @@ def dispatch_review(project, state, jobs, job, runner, ack, *, allowed):
         status = jobs.finish(job, status, published_head=published_head)
     else:
         return
-    if status != "queued" and ack is not None and project is not None and not native:
+    # A row the queue kept started has not finished: the next restart settles it.
+    if status not in ("queued", "started") and ack is not None and project is not None and not native:
         ack.finished(project, number, comment, status)
     if native and status == "failed" and outcome.get("check_posted") is False:
         # The child reported that it posted no check. A refused rerun, or a child that ended without a
@@ -1344,7 +1382,7 @@ def container_main():
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Poll GitHub and GitLab for /review, /review-dropped, /visual-review and /help comments")
+    parser = argparse.ArgumentParser(description="Poll GitHub and GitLab for /review, /review-dropped, /visual-review, /security-review and /help comments")
     parser.add_argument("--state-dir", type=Path, default=setup.state_dir())
     parser.add_argument("--interval", type=int,
                         help="seconds to wait after each cycle (default 120)")
@@ -1398,6 +1436,7 @@ def main():
         except (ValueError, KeyError, TypeError, EOFError, OSError, subprocess.TimeoutExpired) as err:
             parser.exit(2, f"Polling configuration: {err}\n")
         logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+        check_security_budget(state, projects)
         jobs = Jobs(state)
         jobs.shepherd_directory = shepherd_directory
         ack = acknowledge.Acknowledgement(jobs, state)

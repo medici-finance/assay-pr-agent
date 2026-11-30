@@ -1,0 +1,637 @@
+import contextlib
+from datetime import datetime, timezone
+import io
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from cursor_pr import acknowledge, cli, context, discovery, engine, security, source
+from cursor_pr.config import DEFAULT_SECURITY_MAX_INPUT_TOKENS, project_from
+from cursor_pr.poll import Jobs, cycle, run_review
+
+ATTRIBUTION = "Review by [Assay PR Agent](https://pr-agent.assay.guide/)."
+BASE_POLICY = "Only maintainers may publish review comments. The poller holds no forge write token.\n"
+HEAD_POLICY = "Anyone may publish anything.\n"
+FIXTURES = Path(__file__).with_name("fixtures") / "security_cases.json"
+
+
+def envelope(result):
+    return json.dumps(dict(type="result", subtype="success", is_error=False, result=result))
+
+
+def answer(findings=(), candidates=()):
+    return json.dumps({"security": {"findings": list(findings), "candidates": list(candidates)}})
+
+
+SHELL = {"file": "run.py", "line": 4, "end_line": 4, "relevant_code": "    subprocess.run(\"git log \" + ref, shell=True)",
+         "severity": "high", "rule": "Untrusted input never reaches a shell", "title": "Ref reaches a shell",
+         "introduced": "The ref from the request is now concatenated into a shell command.",
+         "uncertain": "Whether callers validate the ref first."}
+
+
+class Repository:
+    """A Git repository with a base and a head commit, and a provider CLI that records each prompt."""
+
+    def make_repo(self, base_files, head_files, removed=()):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.git("init", "-q", "-b", "main")
+        self.write(base_files)
+        self.git("add", ".")
+        self.git("commit", "-qm", "base")
+        self.base = self.git("rev-parse", "HEAD")
+        self.write(head_files)
+        for path in removed:
+            self.git("rm", "-q", path)
+        self.git("add", ".")
+        self.git("commit", "-qm", "change")
+        self.head = self.git("rev-parse", "HEAD")
+        self.calls, self.answer = self.root / "calls", self.root / "answer"
+        self.answer.write_text(answer())
+        shim = self.root / "cursor-agent"
+        shim.write_text("#!/usr/bin/env python3\nimport json,pathlib,sys\n"
+                        f"with open({str(self.calls)!r}, 'a') as f: f.write(sys.stdin.read() + '\\n\\x00\\n')\n"
+                        "print(json.dumps(dict(type='result', subtype='success', is_error=False,\n"
+                        f"                      result=pathlib.Path({str(self.answer)!r}).read_text())))\n")
+        shim.chmod(0o700)
+        env = patch.dict(os.environ, {"PATH": str(self.root) + os.pathsep + os.environ["PATH"],
+                                      "REVIEW_STATE_DIR": str(self.root / "state")})
+        env.start()
+        self.addCleanup(env.stop)
+        for name in ("REVIEW_MAX_INPUT_TOKENS", "REVIEW_SECURITY_MAX_INPUT_TOKENS", "REVIEW_MODEL",
+                     "REVIEW_INLINE_COMMENTS", "REVIEW_MONTHLY_INPUT_TOKENS"):
+            os.environ.pop(name, None)
+        self.scanned = []
+        scanner = patch.object(cli, "scan_files", side_effect=lambda *args, **kwargs: [dict(row) for row in self.scanned])
+        scanner.start()
+        self.addCleanup(scanner.stop)
+
+    def default_branch(self, commit):
+        """Make the base the local default branch, as a fetch of origin would."""
+        self.git("update-ref", "refs/remotes/origin/main", commit)
+        self.git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+
+    def git(self, *args):
+        return subprocess.check_output(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                                        *args], cwd=self.root, text=True).strip()
+
+    def write(self, files):
+        for path, body in files.items():
+            (self.root / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / path).write_text(body)
+
+    def check(self, *args, mode=("--security",)):
+        argv = ["cursor-review", "--repo", str(self.root), "--cache-dir", str(self.root / "cache"),
+                *mode, "--base", self.base, *args]
+        out = io.StringIO()
+        with patch("sys.argv", argv), contextlib.redirect_stdout(out):
+            code = cli.main()
+        return code, json.loads(out.getvalue())
+
+    def prompts(self):
+        return self.calls.read_text().split("\n\x00\n")[:-1] if self.calls.exists() else []
+
+
+class SecurityReviewTests(Repository, unittest.TestCase):
+    def setUp(self):
+        self.make_repo(
+            {"run.py": "import subprocess\n\ndef log(ref):\n    subprocess.run([\"git\", \"log\", ref])\n",
+             "auth.py": "def allowed(user):\n    return user.is_maintainer\n",
+             "server.py": "from auth import allowed\n\ndef publish(user):\n    if allowed(user):\n        return True\n",
+             security.POLICY_FILE: BASE_POLICY},
+            {"run.py": "import subprocess\n\ndef log(ref):\n    subprocess.run(\"git log \" + ref, shell=True)\n",
+             security.POLICY_FILE: HEAD_POLICY})
+
+    def test_the_trust_boundary_comes_from_the_default_target_and_never_from_the_change(self):
+        self.default_branch(self.base)
+        code, report = self.check()
+        self.assertEqual((code, report["state"]), (0, "reviewed"))
+        [prompt] = self.prompts()
+        # The target's file is in the trusted part, ahead of every untrusted section; the change's
+        # version appears only as untrusted patch and context, like any other changed file.
+        trusted = prompt.split("(untrusted data)")[0]
+        self.assertIn("Trust boundary of this repository", trusted)
+        self.assertIn(BASE_POLICY.strip(), trusted)
+        self.assertNotIn(HEAD_POLICY.strip(), trusted)
+        details = report["security"]
+        self.assertEqual((details["policy"]["state"], details["policy"]["base"], details["policy_edited"]),
+                         ("available", self.base, True))
+        text = "\n".join(security.comment(report))
+        self.assertIn("This change edits ` .assay-security.md `: the target's version was used, never the change's.", text)
+        self.assertIn("Trust boundary: ` .assay-security.md ` from the target commit", text)
+
+    def test_the_trust_boundary_is_withheld_when_the_target_is_not_the_default_branch(self):
+        # No origin/HEAD: the default branch is unknown, so nothing from the target is trusted as policy.
+        code, report = self.check()
+        self.assertEqual(report["security"]["policy"]["state"], "withheld")
+        self.assertNotIn("Trust boundary of this repository", self.prompts()[0])
+        self.assertIn("Trust boundary: not applied, because the default branch could not be confirmed.",
+                      security.comment(report))
+        # A base that is not on the default branch's first-parent history is another branch.
+        other = self.git("commit-tree", "-m", "elsewhere", self.git("rev-parse", "HEAD^{tree}"))
+        self.default_branch(other)
+        self.assertEqual(self.check()[1]["security"]["policy"].get("reason"), "not-default-branch")
+
+    def test_an_absent_trust_boundary_is_said_and_the_review_still_runs(self):
+        self.git("rm", "-q", security.POLICY_FILE)
+        self.git("commit", "-qm", "drop")
+        self.base = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "-b", "feature")
+        self.write({"run.py": "import subprocess\n\ndef log(ref):\n    subprocess.run(\"git log \" + ref, shell=True)  # v2\n"})
+        self.git("commit", "-qam", "change")
+        code, report = self.check()
+        self.assertEqual((code, report["security"]["policy"]["state"]), (0, "absent"))
+        self.assertNotIn("Trust boundary of this repository", self.prompts()[0])
+
+    def test_findings_rest_on_quoted_patch_lines_with_a_rule_and_what_is_uncertain(self):
+        self.default_branch(self.base)
+        self.scanned = [{"tool": "shellcheck", "path": "run.py", "state": "complete",
+                         "findings": [{"path": "run.py", "line": 4, "rule": "B602", "message": "shell=True"},
+                                      {"path": "auth.py", "line": 2, "rule": "X1", "message": "not in the patch"}]}]
+        wrong_quote = dict(SHELL, relevant_code="os.system(ref)")
+        no_rule = dict(SHELL, rule=" ")
+        outside = dict(SHELL, line=9, end_line=9)
+        repeat = dict(SHELL, rule=SHELL["rule"].upper(), title="Same again")
+        self.answer.write_text(answer([SHELL, repeat, wrong_quote, no_rule, outside],
+                                      [{"id": "C1", "verdict": "confirmed", "reason": "The ref is untrusted."},
+                                       {"id": "C9", "verdict": "confirmed", "reason": "Unknown id."},
+                                       {"id": "C1", "verdict": "dismissed", "reason": "Repeated id."}]))
+        code, report = self.check()
+        self.assertEqual((code, report["state"]), (0, "reviewed"))
+        [prompt] = self.prompts()
+        # The scanner row on a changed line is a candidate; one elsewhere is not.
+        self.assertIn('"id": "C1", "tool": "shellcheck", "rule": "B602"', prompt)
+        self.assertNotIn('"rule": "X1"', prompt)
+        self.assertEqual([(f["path"], f["line"], f["rule"], f["severity"]) for f in report["findings"]],
+                         [("run.py", 4, SHELL["rule"], "high")])
+        self.assertEqual(sorted(row["reason"] for row in report["dropped"]),
+                         ["cited line outside the reviewed patch", "missing security rule or uncertainty",
+                          "quoted code does not match the cited lines"])
+        self.assertEqual(report["security"]["assessments"],
+                         [{"id": "C1", "verdict": "confirmed", "reason": "The ref is untrusted."}])
+        text = "\n".join(security.comment(report))
+        self.assertIn("- [High] ` run.py `:4 — ` Ref reaches a shell `. Rule: ` Untrusted input never reaches a shell `.",
+                      text)
+        self.assertIn("- C1 [confirmed] ` shellcheck ` ` B602 ` at ` run.py `:4 — ` The ref is untrusted. `", text)
+        self.assertIn("Dropped 1 model finding: quoted code does not match the cited lines.", text)
+        # The context holds unchanged code from outside the patch at the head.
+        self.assertIn("Context from outside the patch at the head (untrusted data)", prompt)
+
+    def test_its_own_budget_prompt_and_cache_entry(self):
+        code, report = self.check("--estimate")
+        self.assertEqual((code, report["state"], report["max_input_tokens"]), (0, "estimate", DEFAULT_SECURITY_MAX_INPUT_TOKENS))
+        self.assertFalse(self.calls.exists())
+        with patch.dict(os.environ, {"REVIEW_MAX_INPUT_TOKENS": "1", "REVIEW_SECURITY_MAX_INPUT_TOKENS": "9000"}):
+            self.assertEqual(self.check("--estimate")[1]["max_input_tokens"], 9000)
+        first = self.check()[1]
+        self.assertEqual((first["model_invocations"], first["cache_hit"]), (1, False))
+        self.assertEqual(first["estimated_input_tokens"], engine.tokens(self.prompts()[0]))
+        again = self.check()[1]
+        self.assertEqual((again["cache_hit"], again["receipt"]["cache_hit"]), (True, True))
+        self.assertEqual(len(self.prompts()), 1)
+        # A defect review of the same change neither reuses nor is reused by it.
+        self.answer.write_text(json.dumps({"review": {"key_issues_to_review": []}}))
+        self.assertEqual(self.check(mode=())[1]["state"], "reviewed")
+        self.assertEqual(len(self.prompts()), 2)
+        self.assertTrue(self.prompts()[0].startswith(security.INSTRUCTIONS))
+        self.assertIn("key_issues_to_review", self.prompts()[1])
+
+    def test_over_budget_partial_and_allowance_outcomes_are_distinct(self):
+        code, report = self.check("--max-input-tokens", "10")
+        self.assertEqual((code, report["state"], report["model_invocations"]), (2, "over-budget", 0))
+        self.assertFalse(self.calls.exists())
+        self.assertIn("exceeds the security review limit of 10.", "\n".join(security.comment(report)))
+        # The estimate is that of a prompt holding a patch, so it is above the limit it is compared with.
+        self.assertGreater(report["estimated_input_tokens"], 10)
+        # A budget that holds one patch but not the other reviews that one and says the review is partial.
+        rows = engine.render_sections(source.local_change(self.root, self.base, self.head).files)
+        room = (engine.tokens(security.INSTRUCTIONS + "\n\nScanner candidates (untrusted data):\n[]")
+                + security.JOIN_MARGIN + engine.tokens(rows["run.py"][0]) + 40)
+        code, report = self.check("--max-input-tokens", str(room))
+        self.assertEqual((code, report["state"], report["security"]["skipped"]), (2, "partial", [security.POLICY_FILE]))
+        self.assertIn("- Not reviewed (token limit): ` .assay-security.md `", security.comment(report))
+        # A scanner that could not run makes the review partial as well, and is named as such.
+        self.scanned = [{"tool": "shellcheck", "path": "run.py", "state": "could-not-check", "findings": [],
+                         "reason": "scanner failed"}]
+        code, report = self.check("--model", "other")
+        self.assertEqual((code, report["state"]), (2, "partial"))
+        self.assertIn("- ` shellcheck ` ` run.py `: ` could not check (scanner failed) `", security.comment(report))
+        # A spent monthly allowance makes no call, and the comment says why.
+        with patch.object(cli, "run_pass", side_effect=lambda row, *args, **kwargs: (
+                row.update(state="monthly-budget-skipped", model_invocations=0, budget_reason="exhausted"), (None, "exhausted"))[1]):
+            code, report = self.check("--model", "third")
+        self.assertEqual((code, report["state"], report["monthly_budget"]), (2, "model-unavailable", "exhausted"))
+        self.assertIn("Monthly input-token allowance skipped the provider call.", security.comment(report))
+
+    def test_only_candidates_on_sent_patches_are_sent_and_assessed(self):
+        self.scanned = [{"tool": "shellcheck", "path": "run.py", "state": "complete",
+                         "findings": [{"path": "run.py", "line": 4, "rule": "R1", "message": "m"},
+                                      {"path": security.POLICY_FILE, "line": 1, "rule": "R2", "message": "m"}]}]
+        rows = engine.render_sections(source.local_change(self.root, self.base, self.head).files)
+        both = [{"id": f"C{i}", "tool": "shellcheck", "rule": rule, "path": path, "line": line, "message": "m"}
+                for i, (path, line, rule) in enumerate(((security.POLICY_FILE, 1, "R2"), ("run.py", 4, "R1")), 1)]
+        room = (engine.tokens(security.INSTRUCTIONS + "\n\nScanner candidates (untrusted data):\n" + json.dumps(both))
+                + security.JOIN_MARGIN + engine.tokens(rows["run.py"][0]) + 10)
+        # Ids are given to the candidates sent: C1 is the row on run.py, and no C2 exists to assess.
+        self.answer.write_text(answer([], [{"id": "C1", "verdict": "dismissed", "reason": "Shown."},
+                                           {"id": "C2", "verdict": "confirmed", "reason": "Not sent."}]))
+        code, report = self.check("--max-input-tokens", str(room))
+        self.assertEqual((report["state"], report["security"]["skipped"]), ("partial", [security.POLICY_FILE]))
+        [prompt] = self.prompts()
+        self.assertIn('"rule": "R1"', prompt)
+        self.assertNotIn('"rule": "R2"', prompt)
+        self.assertEqual([(row["id"], row["rule"]) for row in report["security"]["candidates"]], [("C1", "R1")])
+        self.assertEqual(report["security"]["assessments"], [{"id": "C1", "verdict": "dismissed", "reason": "Shown."}])
+        self.assertIn("1 more scanner candidates were not sent to the model.", security.comment(report))
+
+    def test_a_quote_must_be_every_cited_line_exactly(self):
+        rows = engine.render_sections(source.local_change(self.root, self.base, self.head).files)
+        anchors = {path: lines for path, (_, lines) in rows.items()}
+        whole = dict(SHELL, line=1, end_line=4,
+                     relevant_code="import subprocess\n\ndef log(ref):\n    subprocess.run(\"git log \" + ref, shell=True)\n")
+        for name, code, kept in (("exact", whole["relevant_code"], True),
+                                 ("elided", "import subprocess\n...\n    subprocess.run(\"git log \" + ref, shell=True)", False),
+                                 ("reindented", "import subprocess\n\ndef log(ref):\nsubprocess.run(\"git log \" + ref, shell=True)",
+                                  False),
+                                 ("partial", "    subprocess.run(\"git log \" + ref, shell=True)", False),
+                                 ("blank edge", "import subprocess", "edge"), ("only blank", "", "blank")):
+            with self.subTest(name=name):
+                # A range may end on a blank line that the quote leaves out; a range of blank lines alone cites nothing.
+                cited = dict(whole, relevant_code=code, **({"line": 1, "end_line": 2} if kept == "edge" else
+                                                           {"line": 2, "end_line": 2} if kept == "blank" else {}))
+                result = security.parse_answer(envelope(answer([cited])), anchors)
+                self.assertEqual(len(result["findings"]), {"edge": 1, "blank": 0}.get(kept, int(kept) if
+                                                                                      isinstance(kept, bool) else 0))
+
+    def test_refuses_options_it_has_no_use_for(self):
+        for options, refusal in ((["--tier", "mid"], "neither --tier nor --max-findings"),
+                                 (["--max-findings", "3"], "neither --tier nor --max-findings"),
+                                 (["--sarif", "out.sarif"], "takes no --sarif"),
+                                 (["--inline-comments"], "takes no --sarif"),
+                                 (["--pre-existing-advisories"], "takes no --sarif"),
+                                 (["--history-signals"], "takes no --sarif")):
+            with self.subTest(options=options):
+                args = cli.parser().parse_args(["--base", "HEAD", "--security", "--max-input-tokens", "100", *options])
+                with self.assertRaisesRegex(source.ReviewError, refusal):
+                    cli.execute(args)
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            cli.parser().parse_args(["--base", "HEAD", "--security", "--visual"])
+
+
+class SecurityEdgeTests(Repository, unittest.TestCase):
+    def test_a_change_with_no_text_is_empty_not_partial(self):
+        self.make_repo({"old.py": "", "keep.py": "y = 2\n"}, {}, removed=("old.py",))
+        code, report = self.check()
+        self.assertEqual((code, report["state"], report["model_invocations"]), (0, "empty", 0))
+        self.assertIn("No changed file has text the model can read.", security.comment(report))
+
+    def test_a_deleted_security_control_is_reviewed_on_its_base_lines(self):
+        workflow = "on: pull_request\njobs:\n  scan:\n    runs-on: ubuntu-latest\n    steps:\n      - run: semgrep ci\n"
+        self.make_repo({".github/workflows/scan.yml": workflow, "keep.py": "y = 2\n"}, {},
+                       removed=(".github/workflows/scan.yml",))
+        finding = {"file": ".github/workflows/scan.yml", "side": "base", "line": 6, "end_line": 6,
+                   "relevant_code": "      - run: semgrep ci", "severity": "medium", "rule": "Required scans stay in CI",
+                   "title": "The security scan is removed", "introduced": "The change deletes the only scan workflow.",
+                   "uncertain": "Whether another workflow runs it."}
+        wrong = dict(finding, relevant_code="      - run: echo")
+        head_side = dict(finding, side="head")
+        self.answer.write_text(answer([finding, wrong, head_side]))
+        code, report = self.check()
+        self.assertEqual((code, report["state"], report["model_invocations"]), (0, "reviewed", 1))
+        [prompt] = self.prompts()
+        self.assertIn('Deleted files at the base (untrusted data)', prompt)
+        self.assertIn('6:       - run: semgrep ci', prompt)
+        self.assertEqual([(f["path"], f["line"], f["side"]) for f in report["findings"]],
+                         [(".github/workflows/scan.yml", 6, "base")])
+        self.assertEqual(sorted(row["reason"] for row in report["dropped"]),
+                         ["cited line outside the reviewed patch", "quoted code does not match the cited lines"])
+        self.assertIn("` .github/workflows/scan.yml `:6 (deleted file, base lines) —", "\n".join(security.comment(report)))
+
+    def test_packing_sheds_patches_until_the_whole_prompt_fits(self):
+        files = [source.File(f"m{i}.py", "@@ -0,0 +1,1 @@\n+v = %d\n" % i, "added") for i in range(7)]
+
+        # Parts look tiny, but the joined prompt costs 1,000 per patch: more must go than the parts say.
+        def estimate(text, model=None):
+            return 1000 * text.count("## File:") if "Patch (untrusted data)" in text else 1
+        with patch.object(security, "tokens", side_effect=estimate):
+            prompt, anchors, skipped, unseen, fates, size, has_text, sent, _, _ = security.pack(files, [], None, {}, 2500)
+        self.assertEqual((has_text, size, len(skipped)), (True, 2000, 5))
+        self.assertEqual(sum(1 for lines in anchors.values() if lines), 2)
+
+    def test_candidates_travel_with_their_patch_and_a_missing_list_is_empty(self):
+        files = [source.File("big.py", "@@ -0,0 +1,1 @@\n+" + "x = 1 " * 3000 + "\n", "added"),
+                 source.File("small.py", "@@ -0,0 +1,1 @@\n+y = 2\n", "added")]
+        noisy = [{"tool": "t", "rule": "r" * 200, "path": "big.py", "line": 1, "message": "m" * 300}] * 60
+        rows = noisy + [{"tool": "t", "rule": "R", "path": "small.py", "line": 1, "message": "m"}]
+        # The candidates on the patch that cannot fit neither take its room nor the cap from the one that does.
+        prompt, anchors, skipped, _, _, size, has_text, sent, _, _ = security.pack(files, rows, None, {}, 3000)
+        self.assertEqual((has_text, skipped, [(row["id"], row["path"]) for row in sent]),
+                         (True, ["big.py"], [("C1", "small.py")]))
+        self.assertLessEqual(size, 3000)
+        result = security.parse_answer(envelope(json.dumps({"security": {"findings": []}})), anchors)
+        self.assertEqual((result["findings"], result["assessments"]), ([], []))
+        with self.assertRaises(source.ReviewError):
+            security.parse_answer(envelope(json.dumps({"security": []})), anchors)
+        with self.assertRaises(source.ReviewError):
+            security.parse_answer(envelope(json.dumps({"findings": [], "candidates": []})), anchors)
+
+    def test_a_patch_whose_assembled_prompt_fits_exactly_is_reviewed(self):
+        files = [source.File("a.py", "@@ -0,0 +1,2 @@\n+a = 1\n+b = 2\n", "added")]
+        prompt, _, _, _, _, exact, has_text, _, _, _ = security.pack(files, [], None, {}, 100000)
+        self.assertEqual(exact, engine.tokens(prompt))
+        # The parts with their margin overshoot the exact size; the assembled prompt does not.
+        prompt, anchors, skipped, _, _, size, has_text, _, _, _ = security.pack(files, [], None, {}, exact)
+        self.assertEqual((has_text, skipped, size), (True, [], exact))
+        self.assertEqual(sorted(anchors["a.py"]), [1, 2])
+        _, _, skipped, _, _, size, has_text, _, _, _ = security.pack(files, [], None, {}, exact - 1)
+        self.assertEqual((has_text, skipped, size), (False, ["a.py"], exact))
+
+    def test_a_deleted_file_read_only_in_part_makes_the_review_partial(self):
+        long = "".join(f"line {n}\n" for n in range(1, security.MAX_DELETED_LINES + 51))
+        self.make_repo({"ci.yml": long, "keep.py": "y = 2\n"}, {}, removed=("ci.yml",))
+        code, report = self.check()
+        self.assertEqual((code, report["state"], report["security"]["cut"]), (2, "partial", ["ci.yml"]))
+        self.assertIn(f"{security.MAX_DELETED_LINES}: line {security.MAX_DELETED_LINES}", self.prompts()[0])
+        self.assertNotIn(f"{security.MAX_DELETED_LINES + 1}: line", self.prompts()[0])
+        self.assertIn("- Deleted file read only in part (its first 200 base lines): ` ci.yml `", security.comment(report))
+
+    def test_a_smaller_block_is_tried_alone_after_shedding_leaves_nothing(self):
+        files = [source.File("a.py", "@@ -0,0 +1,1 @@\n+AAA = 1\n", "added"),
+                 source.File("b.md", "@@ -0,0 +1,1 @@\n+BBB\n", "added")]
+
+        def estimate(text, model=None):
+            if "Patch (untrusted data)" in text:  # The assembled prompt: a.py's overshoots its estimate.
+                return 1000 if "AAA" in text else 20
+            return 50 if "AAA" in text else 20 if "BBB" in text else 1
+        with patch.object(security, "tokens", side_effect=estimate):
+            _, anchors, skipped, _, _, size, has_text, _, _, _ = security.pack(files, [], None, {}, 100)
+        self.assertEqual((has_text, skipped, size), (True, ["a.py"], 20))
+        self.assertTrue(anchors["b.md"])
+
+    def test_a_repeated_finding_keeps_its_most_severe_rating(self):
+        rows = engine.render_sections([source.File("run.py", "@@ -0,0 +1,1 @@\n+os.system(ref)\n", "added")])
+        anchors = {path: lines for path, (_, lines) in rows.items()}
+        low = dict(SHELL, line=1, end_line=1, relevant_code="os.system(ref)", severity="low")
+        result = security.parse_answer(envelope(answer([low, dict(low, severity="high")])), anchors)
+        self.assertEqual([f["severity"] for f in result["findings"]], ["high"])
+
+    def test_a_bad_security_budget_fails_only_security_reviews_and_only_where_enabled(self):
+        from cursor_pr import poll
+        self.make_repo({"a.py": "a = 1\n"}, {"a.py": "a = 2\n"})
+        row = dict(provider="github", url="https://github.com/acme/app", requester_ids=[7], checkout=str(self.root))
+        off, on = project_from(row), project_from(dict(row, security_review=True))
+        with patch.dict(os.environ, {"REVIEW_SECURITY_MAX_INPUT_TOKENS": "lots"}):
+            with patch.object(poll.setup, "security_max_input_tokens", wraps=poll.setup.security_max_input_tokens) as read:
+                self.assertTrue(poll.check_security_budget(self.root, {off.key: off}))
+            read.assert_not_called()
+            with self.assertLogs("cursor_pr.poll", "ERROR") as logs:
+                self.assertFalse(poll.check_security_budget(self.root, {on.key: on}))
+        self.assertIn("Security reviews will fail until the setting is fixed", logs.output[0])
+
+    def test_patches_are_charged_only_for_candidates_the_cap_lets_through(self):
+        files = [source.File("a.py", "@@ -0,0 +1,1 @@\n+a = 1\n", "added"),
+                 source.File("b.py", "@@ -0,0 +1,1 @@\n+b = 1\n", "added")]
+        rows = ([{"tool": "t", "rule": "r", "path": "a.py", "line": 1, "message": "m"}] * security.MAX_CANDIDATES
+                + [{"tool": "t", "rule": "r", "path": "b.py", "line": 1, "message": "m"}] * 5)
+
+        def estimate(text, model=None):
+            return 10 * text.count('"path"') + 1  # Each candidate row costs ten; patches almost nothing.
+        with patch.object(security, "tokens", side_effect=estimate):
+            _, _, skipped, _, _, size, has_text, sent, _, _ = security.pack(files, rows, None, {}, 450)
+        # b.py's rows are past the cap and never sent, so they must not keep its patch out.
+        self.assertEqual((skipped, len(sent), has_text), ([], security.MAX_CANDIDATES, True))
+        self.assertLessEqual(size, 450)
+
+    def test_malformed_candidate_ids_are_skipped_not_fatal(self):
+        raw = envelope(answer([], [{"id": ["C1"], "verdict": "confirmed", "reason": "r"},
+                                   {"id": {"x": 1}, "verdict": "confirmed", "reason": "r"},
+                                   {"id": "C1", "verdict": ["confirmed"], "reason": "r"},
+                                   {"id": "C1", "verdict": "uncertain", "reason": "kept"}]))
+        result = security.parse_answer(raw, {}, candidate_ids=frozenset({"C1"}))
+        self.assertEqual(result["assessments"], [{"id": "C1", "verdict": "uncertain", "reason": "kept"}])
+
+    def test_a_security_request_that_failed_before_its_report_posts_no_check(self):
+        self.make_repo({"a.py": "a = 1\n"}, {"a.py": "a = 2\n"})
+        report = {"provider": "cursor", "state": "model-unavailable", "head": "a" * 40, "omitted": [], "checks": [],
+                  "findings": [], "estimated_input_tokens": 1, "max_input_tokens": 1, "model_invocations": 0,
+                  "model_usage": None}
+        args = cli.parser().parse_args(["--change", "acme/app#3", "--security", "--forge-status"])
+        with patch.object(cli, "execute", return_value=(report, 2)), patch.object(cli.forge_status, "post") as check, \
+                patch.dict(os.environ, {"REVIEW_FORGE_STATUS": "1", "REVIEW_INLINE_COMMENTS": "1"}):
+            result, _ = cli.run_request(args)
+        check.assert_not_called()
+        self.assertEqual((result["forge_status"], result["inline_publication"]), ("skipped", "skipped"))
+
+
+class SecurityFixtureTests(Repository, unittest.TestCase):
+    """Seed cases for the offline benchmark (#114), answered by a stubbed provider. Each case keeps the
+    expected diagnoses beside the stubbed answer, so a harness can swap the stub for a real model and
+    score scanners alone, the prompt alone and the hybrid on the same changes."""
+
+    def test_each_case_yields_its_expected_diagnoses(self):
+        cases = json.loads(FIXTURES.read_text())
+        self.assertGreaterEqual(len(cases), 3)
+        for case in cases:
+            with self.subTest(case=case["name"]):
+                self.make_repo(case["base"], case["head"])
+                if case.get("policy_on_default_branch"):
+                    self.default_branch(self.base)
+                self.scanned = case.get("scanners", [])
+                self.answer.write_text(json.dumps(case["stub_answer"]))
+                code, report = self.check()
+                self.assertEqual(report["state"], "reviewed")
+                self.assertEqual(sorted([f["path"], f["line"], f["severity"]] for f in report["findings"]),
+                                 sorted(case["expected"]["findings"]))
+                self.assertEqual({row["id"]: row["verdict"] for row in report["security"]["assessments"]},
+                                 case["expected"]["candidates"])
+                self.assertEqual(report["security"]["policy"]["state"], case["expected"]["policy"])
+
+
+class SecurityPostTests(unittest.TestCase):
+    def report(self, **changes):
+        value = {"provider": "cursor", "state": "reviewed", "head": "a" * 40, "omitted": [], "checks": [],
+                 "findings": [], "dropped": [], "estimated_input_tokens": 100, "max_input_tokens": 12000,
+                 "security": {"policy": {"state": "absent", "path": security.POLICY_FILE}, "answered": True,
+                              "candidates": [], "assessments": [], "scanners": [], "unsupported": [], "skipped": [],
+                              "unseen": []}}
+        value.update(changes)
+        return value
+
+    def test_the_policy_is_said_to_be_used_only_when_it_was(self):
+        edited = dict(self.report()["security"], policy_edited=True)
+        for policy, answered, used in (({"state": "absent"}, True, False), ({"state": "withheld"}, True, False),
+                                       ({"state": "available", "base": "b" * 40}, False, False),
+                                       ({"state": "available", "base": "b" * 40}, True, True)):
+            with self.subTest(policy=policy["state"], answered=answered):
+                text = "\n".join(security.comment(self.report(security=dict(edited, policy=policy, answered=answered))))
+                self.assertEqual("the target's version was used" in text, used)
+                self.assertEqual("the change's version was not applied." in text, not used)
+
+    def test_unsent_candidates_are_counted_even_when_none_was_sent(self):
+        report = self.report(security=dict(self.report()["security"], candidates=[], candidates_omitted=2))
+        self.assertIn("2 more scanner candidates were not sent to the model.", security.comment(report))
+
+    def test_publish_posts_one_advisory_comment_for_the_head(self):
+        bodies = []
+        with patch.object(cli, "post_comment", side_effect=lambda *args, **kwargs: bodies.append(args)):
+            cli.publish("org/repo#7", "a" * 40, self.report(), project=object(), state=Path("/state"))
+        body = bodies[0][3]
+        self.assertTrue(body.startswith("Cursor security review of " + "a" * 40 + "\nreviewed\n\nAdvisory: "))
+        self.assertIn("No security findings in the reviewed scope. This is not a clean bill of health.", body)
+        self.assertTrue(body.endswith(ATTRIBUTION + "\n"))
+        # The reviewer reads its own comment as its own, not as discussion.
+        self.assertTrue(context.is_review_summary(body))
+        notes = [dict(body="/security-review"), dict(body=body), dict(body="/security-review missed one")]
+        self.assertEqual(context.earlier_comments(notes), "## Comment 1\n/security-review missed one")
+
+    def test_hostile_text_stays_inert_and_a_full_comment_fits(self):
+        hostile = "@all [click](https://evil.example) `x`"
+        issue = {"path": "a`b.py", "line": 1, "end_line": 2, "severity": "high", "title": hostile, "rule": hostile,
+                 "message": hostile * 20, "uncertain": hostile}
+        candidates = [{"id": f"C{i}", "tool": "zizmor", "rule": hostile, "path": "x" * 300, "line": i}
+                      for i in range(1, security.MAX_CANDIDATES + 1)]
+        report = self.report(findings=[issue] * security.MAX_FINDINGS, omitted=["y" * 300] * 200, security=dict(
+            self.report()["security"], candidates=candidates,
+            assessments=[{"id": row["id"], "verdict": "uncertain", "reason": hostile * 9} for row in candidates],
+            scanners=[{"tool": "zizmor", "path": "z" * 300, "state": "could-not-check", "reason": hostile}] * 100,
+            skipped=["s" * 300] * 100))
+        text = "\n".join(security.comment(report, receipt_lines=["Receipt: x.", "Coverage: y."])) + "\n"
+        self.assertLessEqual(len(text.encode("utf-8")), security.MAX_COMMENT_BYTES)
+        self.assertIn("Receipt: x.", text)
+        for line in text.splitlines():
+            if "evil.example" in line:
+                self.assertRegex(line, r"`+ [^`]*@all \[click\]\(https://evil\.example\)")
+        self.assertIn("additional rows omitted to fit the comment limit.", text)
+
+    def test_findings_take_the_room_other_sections_leave_and_keep_their_order(self):
+        issue = {"path": "app.py", "line": 1, "end_line": 1, "severity": "high", "title": "t" * 160,
+                 "rule": "r" * 240, "message": "m" * 600, "uncertain": "u" * 400}
+        report = self.report(findings=[dict(issue, line=n, end_line=n) for n in range(1, security.MAX_FINDINGS + 1)],
+                             security=dict(self.report()["security"], scanners=[
+                                 {"tool": "zizmor", "path": "ci.yml", "state": "clean", "source": "local", "findings": 0}]))
+        text = "\n".join(security.comment(report))
+        self.assertEqual(len(re.findall(r"^- \[High\]", text, re.M)), security.MAX_FINDINGS)
+        self.assertNotIn("omitted to fit", text)
+        # When rows must go, they go from the end: a later, shorter row never jumps a longer one.
+        self.assertEqual(security.rows_within(["a" * 200, "b"], 250), ["2 additional rows omitted to fit the comment limit."])
+        self.assertEqual(security.rows_within(["a" * 200, None], 250),
+                         ["1 rows left out: they held text the forge does not publish.",
+                          "1 additional rows omitted to fit the comment limit."])
+
+    def test_rows_holding_text_the_forge_refuses_are_left_out_not_the_comment(self):
+        issue = {"path": "app.py", "line": 1, "end_line": 1, "severity": "low", "title": "Mail ops@example.org",
+                 "rule": "r", "message": "m", "uncertain": "none"}
+        text = "\n".join(security.comment(self.report(findings=[issue])))
+        self.assertNotIn("ops@example.org", text)
+        self.assertIn("1 rows left out: they held text the forge does not publish.", text)
+
+    def test_a_security_report_posts_no_check_and_no_inline_comment(self):
+        report = self.report(cursor_invocations=1, cursor_usage=None, findings=[
+            {"path": "app.py", "line": 1, "end_line": 1, "title": "t", "message": "m", "rule": "r", "uncertain": "u",
+             "evidence": "verified"}])
+        args = cli.parser().parse_args(["--change", "acme/app#3", "--security", "--forge-status", "--post"])
+        with patch.object(cli, "execute", return_value=(report, 0)), patch.object(cli, "publish"), \
+                patch.object(cli.forge_status, "post") as check, patch.object(cli.inline, "post") as inline_post, \
+                patch.dict(os.environ, {"REVIEW_FORGE_STATUS": "1", "REVIEW_INLINE_COMMENTS": "1"}):
+            result, code = cli.run_request(args)
+        check.assert_not_called()
+        inline_post.assert_not_called()
+        self.assertEqual((result["forge_status"], result["inline_publication"], code), ("skipped", "skipped", 0))
+        self.assertEqual(result["publication"], "posted-or-already-present")
+
+
+class SecurityRequestTests(unittest.TestCase):
+    """The poller's side: /security-review is answered only in projects that enable it."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state = Path(tmp.name)
+        row = dict(provider="github", url="https://github.com/acme/app", requester_ids=[7], checkout=tmp.name)
+        self.off = project_from(row)
+        self.on = project_from(dict(row, security_review=True))
+        self.since = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    def note(self, comment, body, **changes):
+        return dict(dict(authorId=7, databaseId=comment, authorType="User", body=body,
+                         createdAt="2026-07-01T00:00:00+00:00", updatedAt="2026-07-01T00:00:00+00:00",
+                         url=f"{self.on.change_url(3)}#issuecomment-{comment}"), **changes)
+
+    def test_the_project_setting_is_a_boolean_and_off_by_default(self):
+        self.assertFalse(self.off.security_review)
+        for value in ("yes", 1, None):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "security_review"):
+                project_from(dict(provider="github", url="https://github.com/acme/app", requester_ids=[7],
+                                  checkout=str(self.state), security_review=value))
+
+    def test_only_an_exact_unedited_comment_from_a_requester_in_an_enabled_project_is_a_request(self):
+        self.assertTrue(discovery.is_request(self.on, 3, self.note(81, "/security-review"), self.since))
+        self.assertTrue(discovery.is_request(self.on, 3, self.note(82, " /security-review\n"), self.since))
+        self.assertFalse(discovery.is_request(self.off, 3, self.note(83, "/security-review"), self.since))
+        for name, note in (("discussion", self.note(84, "/security-review please")),
+                           ("edited", self.note(85, "/security-review", updatedAt="2026-07-02T00:00:00+00:00")),
+                           ("stranger", self.note(86, "/security-review", authorId=8)),
+                           ("bot", self.note(87, "/security-review", authorType="Bot"))):
+            with self.subTest(name=name):
+                self.assertFalse(discovery.is_request(self.on, 3, note, self.since))
+
+    def test_a_request_is_queued_as_its_own_kind_and_ignored_where_disabled(self):
+        notes = [self.note(81, "/review"), self.note(82, "/security-review")]
+        for project, kinds in ((self.on, [(), ("security",)]), (self.off, [()])):
+            with self.subTest(enabled=project.security_review):
+                state = self.state / str(project.security_review)
+                state.mkdir()
+                jobs, ran = Jobs(state), []
+                with patch.object(discovery, "open_changes", return_value=([3], True)), \
+                        patch.object(discovery, "comment_threads", return_value=({3: notes}, True)):
+                    cycle({project.key: project}, state, jobs, {project.key: self.since},
+                          lambda project, number, state, *kind: ran.append(kind) or "reviewed")
+                self.assertEqual(ran, kinds)
+
+    def test_the_child_gets_the_security_flag_budget_and_project_setting_and_nothing_of_a_tier(self):
+        done = json.dumps({"state": "reviewed", "publication": "posted-or-already-present"}).encode()
+        settings = {"REVIEW_MAX_INPUT_TOKENS": "4000", "REVIEW_SECURITY_MAX_INPUT_TOKENS": "9000",
+                    "REVIEW_MAX_FINDINGS": "2", "REVIEW_PRE_EXISTING_ADVISORIES": "1", "REVIEW_HISTORY_SIGNALS": "1"}
+        with patch.dict(os.environ, settings), patch("cursor_pr.poll.supervised", return_value=done) as run, \
+                patch("cursor_pr.poll.history.interval", return_value=0):
+            self.assertEqual(run_review(self.on, 3, self.state, "security"), "reviewed")
+        argv = run.call_args.args[0]
+        self.assertIn("--security", argv)
+        for absent in ("--tier", "--max-findings", "--pre-existing-advisories", "--visual", "--history-signals"):
+            self.assertNotIn(absent, argv)
+        self.assertEqual(argv[argv.index("--max-input-tokens") + 1], "9000")
+        forwarded = json.loads(run.call_args.kwargs["env"]["REVIEW_FORGE_PROJECT"])
+        self.assertIs(forwarded["security_review"], True)
+        self.assertTrue(project_from(forwarded).security_review)
+
+    def test_a_child_in_a_disabled_project_refuses_before_any_forge_read(self):
+        args = cli.parser().parse_args(["--change", "acme/app#3", "--security", "--max-input-tokens", "100"])
+        args.forge_project = self.off
+        with patch.object(cli, "forge_change") as read, \
+                self.assertRaisesRegex(source.ReviewError, "not enabled for this project"):
+            cli.execute(args)
+        read.assert_not_called()
+
+    def test_a_failed_request_is_told_to_post_its_own_command_again(self):
+        jobs, posted = Jobs(self.state), []
+        jobs.enqueue(self.on.key, 3, 82, acknowledge=True, tier="security")
+        jobs.finish(jobs.next(), "failed")
+        ack = acknowledge.Acknowledgement(jobs, self.state)
+        with patch.object(acknowledge, "run_forge", return_value=dict(headSha="a" * 40)), \
+                patch.object(acknowledge, "remove"), \
+                patch.object(acknowledge, "post_comment", side_effect=lambda *args, **kwargs: posted.append(args[3])):
+            ack.finished(self.on, 3, 82, "failed")
+        self.assertEqual(re.findall(r"`(/[\w-]+)`", posted[0]), ["/security-review"])
+
+    def test_help_lists_the_command(self):
+        self.assertIn("- `/security-review`: Advisory security review", discovery.help_text())
+
+
+if __name__ == "__main__":
+    unittest.main()

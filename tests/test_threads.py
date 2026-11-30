@@ -200,11 +200,11 @@ class Harness(unittest.TestCase):
         plan, evidence = self.record(provider, NEW, list(second), second_patch, seen=2.0)
         return self.reconcile(provider, plan, evidence, report_state=report_state)
 
-    def reconcile(self, provider, plan, evidence, *, report_state="reviewed", before_post=None):
+    def reconcile(self, provider, plan, evidence, *, report_state="reviewed", before_post=None, extra=None):
         args = cli.parser().parse_args(["--change", ADDRESS, "--repo", str(self.root), "--post"])
         args.forge_project, args.outcome_evidence = self.project, evidence
         report = {"publication": "posted-or-already-present", "outcomes": {}, "state": report_state,
-                  "head": evidence[1], "source": SITES[provider], "provider": "cursor"}
+                  "head": evidence[1], "source": SITES[provider], "provider": "cursor", **(extra or {})}
         return threads.outcome(args, report, plan, before_post=before_post)
 
 class ReconcileTests(Harness):
@@ -932,6 +932,14 @@ class RefusalTests(Harness):
         report = self.run_twice("github")
         self.assertEqual(([w[0] for w in forge.writes], report["threads_resolved"]), (["reply", "resolve"], 1))
         self.assertTrue(thread["resolved"])
+
+    def test_an_advisory_security_review_reconciles_nothing(self):
+        forge = self.setup_forge("github")
+        forge.thread()
+        self.record("github", OLD, [FINDING], OLD_PATCH, seen=1.0)
+        plan, evidence = self.record("github", NEW, [], NEW_PATCH, seen=2.0)
+        report = self.reconcile("github", plan, evidence, extra={"security": {}})
+        self.assertEqual((report, forge.requests), ({"thread_reconciliation": "skipped"}, []))
 
     def test_the_shown_files_are_prepared_once_per_run(self):
         forge = self.setup_forge("github")

@@ -72,6 +72,7 @@ def requested(args, report, plan):
                 and report.get("publication") == "posted-or-already-present" and plan is not None
                 and "outcomes" in report and report.get("state") in COMPLETE_STATES
                 and not report.get("omitted_findings") and "map" not in report and "help" not in report
+                and "security" not in report  # An advisory security review resolves nothing.
                 and evidence and evidence[1] == report["head"])
 
 
