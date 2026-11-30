@@ -26,7 +26,7 @@ class TestSiblingContracts(unittest.TestCase):
                 sibling_branches=None, many=False, gitlab=False, extra=None, statuses=None,
                 inventory_count=None, consumer_path=USE, producer_paths=None, selected=(),
                 preimages=None, tip=BASE, listing_body="", bulky=False, environment=None,
-                recorded_base=BASE, hanging=False, deadline=None):
+                recorded_base=BASE, hanging=False, deadline=None, lagging_inventory=None):
         provider = "gitlab" if gitlab else "github"
         origin = "https://gitlab.example/prefix" if gitlab else "https://github.com"
         project = Project(provider, origin + "/org/repo", "org/repo", Path("."), frozenset({1}))
@@ -84,8 +84,16 @@ class TestSiblingContracts(unittest.TestCase):
                               "changed_files": len(paths[number])}
                     if bulky:
                         result["body"] = "d" * contracts.MAX_RESPONSE
+            elif path == "/repository/compare" and gitlab:
+                self.assertEqual(request.url.params["from"], tip)
+                number = next(n for n, sha in changes.items() if sha == request.url.params["to"])
+                result = {"diffs": [{"new_path": name, "old_path": name, "new_file": status == "added",
+                                     "deleted_file": status == "removed", "renamed_file": False}
+                                    for name, status in paths[number].items()]}
             elif path.endswith(("/files", "/diffs")):
                 files = paths[int(path.split("/")[2])]
+                # A diff from a lagging base also lists what the target changed since.
+                files = {**files, **(lagging_inventory or {}).get(int(path.split("/")[2]), {})}
                 if gitlab:
                     result = [{"new_path": name, "new_file": status == "added", "deleted_file": status == "removed",
                                "renamed_file": False} for name, status in files.items()]
@@ -163,6 +171,23 @@ class TestSiblingContracts(unittest.TestCase):
         report, _ = self.compare(gitlab=True, recorded_base=MOVED, preimages={CONSUMER: MOVED})
         self.assertEqual(report["advisories"], [])
         self.assertEqual(report["behind"], 1)
+
+    def test_gitlab_lagging_diff_base_reads_the_inventory_from_the_live_tip(self):
+        # The producer's own diff still lists the consumer file the target edited since its recorded base.
+        lagging = {1: {USE: "modified"}}
+        report, calls = self.compare(gitlab=True, recorded_base=MOVED, lagging_inventory=lagging)
+        self.assertIn("/repository/compare", calls)
+        self.assertEqual(len(report["advisories"]), 1, report)
+        self.assertNotIn("overlap", report)
+        # A merge request whose recorded base is the tip keeps reading its own diff.
+        report, calls = self.compare(gitlab=True)
+        self.assertNotIn("/repository/compare", calls)
+
+    def test_deadline_counts_negative_results_not_yet_confirmed(self):
+        report, _ = self.compare(hanging=True, deadline=0.5, use=schema(description="unrelated"))
+        self.assertTrue(report["timed_out"])
+        self.assertEqual(report["advisories"], [])
+        self.assertEqual(report["unchecked"], 2)
 
     def test_example_data_with_a_reference_key_is_not_indirection(self):
         previously = schema(allOf=[{"examples": [{"$ref": "#/definitions/sample"}],

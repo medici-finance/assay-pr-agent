@@ -624,7 +624,8 @@ could name the configuration schema is not compared. The reviewer refetches both
 diff inventories and checks up to six open changes from the same repository and target using the
 current target as their common preimage. The target tip is read live from the branch, and a
 change whose head does not contain it is skipped as not current with the target. A recorded GitLab diff
-base that lags the target is checked against the live tip the same way. Forks and existing commit stacks are
+base that lags the target is checked against the live tip the same way, and its files are then read
+from a comparison of that tip with the head. Forks and existing commit stacks are
 excluded. Each forge request is time-limited, and the sibling API check has a 15-second deadline after the
 existing reviewer credential is available. Advisories confirmed before the deadline are kept, and the summary
 says how many sibling changes it left unchecked. The JSON `sibling_contracts` field and the advisory give both head

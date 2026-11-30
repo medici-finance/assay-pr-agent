@@ -360,12 +360,24 @@ class Forge:
         others = [number for number in numbers if number != current.number]
         return others[:MAX_SIBLINGS], more or len(others) > MAX_SIBLINGS
 
-    async def paths(self, snapshot):
+    async def paths(self, snapshot, tip):
+        if not self.github and snapshot.base != tip:
+            # The merge request's own diff starts at its lagging recorded base and so also lists what
+            # the target changed since. Compare the live tip, which the head contains, with the head.
+            result, more = await self.get("/repository/compare", params={"from": tip, "to": snapshot.head},
+                                          limit=MAX_LISTING)
+            rows = result["diffs"]
+            if more or not isinstance(rows, list) or len(rows) > MAX_FILES:
+                raise Capped("sibling file inventory exceeded comparison limits")
+            return self.inventory(rows)
         suffix = "files" if self.github else "diffs"
         rows, more = await self.get(f"{self.changes}/{snapshot.number}/{suffix}", params={"per_page": MAX_FILES + 1},
                                     limit=MAX_LISTING)
         if more or len(rows) > MAX_FILES or type(snapshot.files) is not int or len(rows) != snapshot.files:
             raise Capped("sibling file inventory exceeded comparison limits")
+        return self.inventory(rows)
+
+    def inventory(self, rows):
         paths = {}
         for row in rows:
             path = row["filename" if self.github else "new_path"]
@@ -499,7 +511,7 @@ async def compare(forge, number, head, selected, result):
     if not await current_with(forge, current, tip):
         behind(result)
         return
-    current_paths = await forge.paths(current)
+    current_paths = await forge.paths(current, tip)
     if await forge.snapshot(number) != current:
         result["stale"] += 1
         return
@@ -527,8 +539,9 @@ async def compare(forge, number, head, selected, result):
     negatives = []
     shown = 0
     for index, number in enumerate(siblings):
-        # Siblings this one and after it that the deadline could still leave unchecked.
-        result["unchecked"] = len(siblings) - index
+        # Siblings the deadline could still leave unchecked: this one, those after it, and the
+        # negative results that have not been confirmed yet.
+        result["unchecked"] = len(siblings) - index + len(negatives)
         try:
             sibling = await forge.snapshot(number)
             if sibling is None or sibling.target != current.target:
@@ -536,7 +549,7 @@ async def compare(forge, number, head, selected, result):
             if not await current_with(forge, sibling, tip):
                 behind(result)
                 continue
-            paths = await forge.paths(sibling)
+            paths = await forge.paths(sibling, tip)
             # The file-list API follows a mutable change, even though blob reads are SHA-pinned.
             if await forge.snapshot(number) != sibling:
                 result["stale"] += 1
@@ -589,9 +602,9 @@ async def compare(forge, number, head, selected, result):
             result["capped"] = True
         except FAILURES:
             result["unavailable"] += 1
-    result.pop("unchecked", None)
-    for sibling in negatives:
+    for index, sibling in enumerate(negatives):
         # A negative result rests on the snapshot it read, so a change that moved since is disclosed.
+        result["unchecked"] = len(negatives) - index
         try:
             if await forge.snapshot(sibling.number) != sibling:
                 result["stale"] += 1
@@ -599,6 +612,7 @@ async def compare(forge, number, head, selected, result):
             result["capped"] = True
         except FAILURES:
             result["unavailable"] += 1
+    result.pop("unchecked", None)
     if await forge.snapshot(current.number) != current or await forge.target_tip(current) != tip:
         drop_results(result)
 
