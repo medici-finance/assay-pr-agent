@@ -111,6 +111,11 @@ class LayaManifestTests(unittest.TestCase):
         container = self.deployment["spec"]["template"]["spec"]["containers"][0]
         self.assertRegex(container["image"], r"^%s@sha256:[0-9a-f]{64}$" % re.escape(IMAGE))
         self.assertEqual(container["imagePullPolicy"], "IfNotPresent")
+        # The same build the Kustomization pins: its images: entry carries the tag and the
+        # digest, so moving the pin without moving deployment.yaml fails here, and an apply -f
+        # never rolls a deployment back to an older build.
+        [image] = yaml.safe_load((LAYA / "kustomization.yaml").read_text())["images"]
+        self.assertEqual(container["image"], "%s@%s" % (IMAGE, image.get("digest")))
 
     def test_the_image_is_pinned_by_kustomize(self):
         # The Kustomization's images: entry is the pin apply -k uses: kustomize sets the
@@ -127,8 +132,9 @@ class LayaManifestTests(unittest.TestCase):
                                   capture_output=True, text=True).stdout
         [deployment] = [d for d in yaml.safe_load_all(rendered) if d and d["kind"] == "Deployment"]
         tag = yaml.safe_load((LAYA / "kustomization.yaml").read_text())["images"][0]["newTag"]
+        digest = yaml.safe_load((LAYA / "kustomization.yaml").read_text())["images"][0]["digest"]
         self.assertEqual(deployment["spec"]["template"]["spec"]["containers"][0]["image"],
-                         "%s:%s" % (IMAGE, tag))
+                         "%s:%s@%s" % (IMAGE, tag, digest))
 
     def test_the_readme_rollout_uses_kustomize_not_text_edits(self):
         readme = (LAYA.parent / "README.md").read_text()
@@ -136,9 +142,12 @@ class LayaManifestTests(unittest.TestCase):
         self.assertIsNotNone(block, "rollout block not found in k8s/README.md")
         lines = textwrap.dedent(block.group(1)).splitlines()
         # Run from the repository root and stay there, like every other block in the section.
-        self.assertRegex(lines[0], r"^\(cd k8s/laya && kustomize edit set image %s:sha-[0-9a-f]{40}\)$"
-                         % re.escape(IMAGE))
+        self.assertRegex(lines[0], r"^\(cd k8s/laya && kustomize edit set image %s:sha-[0-9a-f]{40}"
+                                   r"@sha256:[0-9a-f]{64}\)$" % re.escape(IMAGE))
         self.assertEqual(lines[1:], ["kubectl apply -k k8s/laya"])
+        # The example names the build the manifests pin.
+        container = self.deployment["spec"]["template"]["spec"]["containers"][0]
+        self.assertIn(container["image"].split("@", 1)[1], lines[0])
         section = laya_section(readme)
         for block in re.findall(r"```sh\n(.*?)```", section, re.S):
             self.assertNotRegex(block, r"\bsed\b|\.bak\b", "text edits of the manifests in a pasted block")
@@ -150,14 +159,15 @@ class LayaManifestTests(unittest.TestCase):
         self.assertIsNotNone(match, "the documented kustomize edit line is missing from k8s/README.md")
         edit = match.group(1).split()
         target = "sha-0123456789abcdef0123456789abcdef01234567"
-        edit[-1] = "%s:%s" % (IMAGE, target)
+        digest = "sha256:" + "ab" * 32
+        edit[-1] = "%s:%s@%s" % (IMAGE, target, digest)
         with tempfile.TemporaryDirectory() as tmp:
             copy = Path(tmp, "laya")
             shutil.copytree(LAYA, copy)
             subprocess.run(edit, cwd=copy, check=True, capture_output=True)
             text = (copy / "kustomization.yaml").read_text()
         [image] = yaml.safe_load(text)["images"]
-        self.assertEqual(image, {"name": IMAGE, "newTag": target})
+        self.assertEqual(image, {"name": IMAGE, "newTag": target, "digest": digest})
 
     def test_the_laya_shell_blocks_carry_no_comments(self):
         # zsh, by default, does not treat # as a comment at the prompt: a pasted COMMIT=<sha> # ...

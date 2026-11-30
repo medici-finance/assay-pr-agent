@@ -134,16 +134,17 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
   the build you want:
 
   ```sh
-  (cd k8s/laya && kustomize edit set image ghcr.io/medici-finance/assay-pr-agent-laya:sha-8b707b896fc7076b7a67dab6454f27906b0d386d)
+  (cd k8s/laya && kustomize edit set image ghcr.io/medici-finance/assay-pr-agent-laya:sha-8b707b896fc7076b7a67dab6454f27906b0d386d@sha256:48420725b11e2511e28b29ace9488630326a3e60e01145464aa1902e015a6176)
   kubectl apply -k k8s/laya
   ```
 
   `kustomize edit` needs the standalone `kustomize` binary. Without it, change
   `newTag` in `kustomization.yaml` by hand. Apply this directory with
-  `kubectl apply -k`. On its own, `deployment.yaml` names a published build by
-  digest (the first pinned one), so a plain `kubectl apply -f` pulls a real,
-  immutable image. That digest is not updated with each rollout, so use
-  `apply -k` to move to a newer build.
+  `kubectl apply -k`. The pin carries the build's tag and its digest. Every
+  publish's run log prints `sha-<commit>: digest: sha256:…`, or read it from
+  the registry. Put the same digest in the `image:` of `deployment.yaml`, so
+  that a plain `kubectl apply -f` pulls the same immutable build and never
+  rolls back past an `apply -k`. The tests fail when the two differ.
 - No authentication. The `laya` NetworkPolicy admits only pods of the
   `pr-agent` namespace, on port 8080, and denies all egress, DNS included.
   NetworkPolicy does not filter the kubelet's probes from the node.
