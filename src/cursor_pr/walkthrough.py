@@ -134,14 +134,16 @@ def defining_lines(path, lines):
     name = path.rsplit("/", 1)[-1].lower()
     extension = name.rsplit(".", 1)[-1] if "." in name else name
     if extension in ("py", "pyi", "pyx"):
-        openings, scan = (None, '"""', "\'\'\'"), python_scan
+        marks, openings, scan = ("#",), (None, '"""', "\'\'\'"), python_scan
     else:
         marks, pair = visual.SYNTAX.get(extension) or ((), None)
         openings, scan = ((None, pair[1]) if pair else (None,)), lambda lines, state: block_scan(lines, state, marks, pair)
     best = None
     for opening in openings:
         flags = scan(lines, opening)
-        cost = sum(prose(text) if code else shaped(text) for text, code in zip(lines, flags, strict=True))
+        # A whole-line comment is the same text under every reading, so it weighs on none of them.
+        cost = sum(prose(text) if code else shaped(text) for text, code in zip(lines, flags, strict=True)
+                   if not (marks and text.lstrip().startswith(tuple(marks))))
         if best is None or cost < best[0]:
             best = cost, flags
     return best[1]
@@ -206,11 +208,18 @@ def block_scan(lines, state, marks, pair):
                     break
                 i, state = end + len(pair[1]), None
                 continue
-            line_comment = min((at for at in (text.find(mark, i) for mark in marks) if at >= 0), default=len(text))
-            start = text.find(pair[0], i)
-            if start < 0 or start > line_comment:
+            char = text[i]
+            if char in "\"`'":
+                # A string literal hides comment marks; a lone quote (a Rust lifetime, an apostrophe) is no string.
+                end = text.find(char, i + 1)
+                i = end + 1 if end > i else i + 1
+                continue
+            if any(text.startswith(mark, i) for mark in marks):
                 break
-            i, state = start + len(pair[0]), pair[1]
+            if text.startswith(pair[0], i):
+                i, state = i + len(pair[0]), pair[1]
+                continue
+            i += 1
     return flags
 
 

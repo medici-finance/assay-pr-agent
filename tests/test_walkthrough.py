@@ -272,6 +272,17 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(code("a.ts", [" * Renders the invoice for each", " * customer in the list.", " */",
                                        "export class Shown {"]), [False, False, False, True])
 
+    def test_comment_lines_and_string_literals_do_not_hide_definitions(self):
+        code = walkthrough.defining_lines
+        # Prose comments above a short definition: the hunk is still read as code.
+        self.assertEqual(code("a.py", ["# Compute the tenant budget for each", "# region in the plan and", "# return totals",
+                                       "def budget(region):", "    return totals[region]"]), [True] * 5)
+        self.assertEqual(code("a.ts", ["// Compute the tenant budget for each", "// region in the plan and",
+                                       "// return totals", "function budget(region) {", "  return 1;"]), [True] * 5)
+        # A comment opener or line-comment mark inside a string literal is no comment.
+        self.assertEqual(code("a.ts", ['app.use("/api/*", handler);', "export function handler() {"]), [True, True])
+        self.assertEqual(code("a.ts", ['const u = "http://x"; /* note', "class Hidden {", "*/"]), [True, False, False])
+
     def test_a_cycle_that_waits_on_another_cycle_is_broken_after_it(self):
         def logic(name, defines, uses):
             body = f"+def {defines}():\n" + "".join(f"+    {use}()\n" for use in uses)
