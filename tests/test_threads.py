@@ -688,7 +688,8 @@ class RefusalTests(Harness):
 
     def test_a_minimized_fixed_follow_up_is_not_resolved_on(self):
         forge = self.setup_forge("github")
-        said = f"The review of `{OLD}` ...\n\n<!-- assay:thread-followup head={OLD} state=fixed -->"
+        said = f"The review of `{NEW}` ...\n\n<!-- assay:thread-followup head={NEW} state=fixed -->"
+        # Already said at this head, then minimized: not said twice at one head, and not resolved on.
         thread = forge.thread(replies=[(ME, said, True)])
         report = self.run_twice("github")
         self.assertEqual((report["thread_states"], forge.writes), ({"fixed": 1}, []))
@@ -890,6 +891,47 @@ class RefusalTests(Harness):
         report = self.run_twice("gitlab")
         self.assertEqual((report["thread_states"], forge.writes), ({}, []))
         self.assertEqual(list((self.state / "thread-reconciliation").glob("*.resolved")), [])
+
+    def test_a_gitlab_note_that_cannot_be_read_makes_the_thread_incomplete(self):
+        forge = self.setup_forge("gitlab")
+        thread = forge.thread()
+        original = forge.gitlab
+
+        def unreadable(request, url, method):
+            response = original(request, url, method)
+            if method == "GET" and "/discussions?" in url:
+                rows = response.json()
+                for row in rows:
+                    row["notes"].append(None)  # A human reply GitLab could not return.
+                return httpx.Response(200, json=rows)
+            return response
+        forge.gitlab = unreadable
+        self.run_twice("gitlab")
+        self.assertEqual(forge.writes, [])
+        self.assertFalse(thread["resolved"])
+
+    def test_a_graphql_outage_on_the_re_read_stops_the_run(self):
+        forge = self.setup_forge("github")
+        forge.thread(), forge.thread()
+        original = forge.github
+
+        def outage(request, url, method):
+            if url.endswith("/graphql") and "node(id:" in json.loads(request.content)["query"]:
+                return httpx.Response(200, json={"data": None, "errors": [{"message": "Something went wrong"}]})
+            return original(request, url, method)
+        forge.github = outage
+        with self.assertLogs("cursor_pr.threads", level="WARNING"):
+            report = self.run_twice("github")
+        self.assertEqual((report["thread_reconciliation"], report["threads_resolve_refused"]), ("failed", 0))
+        self.assertEqual([w[0] for w in forge.writes], ["reply"])
+
+    def test_a_minimized_fixed_follow_up_is_said_again_visibly(self):
+        forge = self.setup_forge("github")
+        said = f"The review of `{OLD}` ...\n\n<!-- assay:thread-followup head={OLD} state=fixed -->"
+        thread = forge.thread(replies=[(ME, said, True)])
+        report = self.run_twice("github")
+        self.assertEqual(([w[0] for w in forge.writes], report["threads_resolved"]), (["reply", "resolve"], 1))
+        self.assertTrue(thread["resolved"])
 
     def test_the_shown_files_are_prepared_once_per_run(self):
         forge = self.setup_forge("github")

@@ -192,7 +192,10 @@ def plan_action(thread, state, head):
         return None, False
     posted = thread["followups"]
     # One follow-up per head, and none that only repeats what the thread was last told.
-    if any(at == head for at, _ in posted) or (posted and posted[-1][1] == followup):
+    # A minimized last word on a thread without replies may be said again, visibly, at a new head, so
+    # the thread can still be resolved on it. With replies it only informs, and is not repeated.
+    again = thread["hidden_word"] and not replied
+    if any(at == head for at, _ in posted) or (posted and posted[-1][1] == followup and not again):
         followup = None
     # Resolved only when the reviewer's last word on it is, or is about to be, that it was fixed.
     told = followup == "fixed" or bool(posted and posted[-1][1] == "fixed" and not thread["hidden_word"])
@@ -422,8 +425,14 @@ class GitHub:
 
     def current(self, thread):
         """The thread as the forge has it now, or None when it can no longer be read as ours."""
-        node = graphql(self.client, self.headers, THREAD_QUERY, {"id": thread["id"]}, refusal=Refused,
-                       partial=True).get("node")
+        try:
+            node = graphql(self.client, self.headers, THREAD_QUERY, {"id": thread["id"]}, refusal=Refused,
+                           partial=True).get("node")
+        except Refused as error:
+            if not error.certain:
+                # An untyped error with no data, as an execution timeout: not about this thread.
+                raise ReviewError("GitHub could not read the review thread") from error
+            raise
         return github_node(node, self.me) if isinstance(node, dict) else None
 
     def resolve(self, thread):
@@ -461,14 +470,16 @@ class GitLab:
     def threads(self):
         found = []
         for row in self.discussions():
-            notes = [note for note in row.get("notes") or [] if isinstance(note, dict)]
+            raw = row.get("notes") if isinstance(row.get("notes"), list) else []
+            notes = [note for note in raw if isinstance(note, dict)]
             if not notes or not isinstance(row.get("id"), str) or not re.fullmatch(r"[0-9a-f]{1,64}", row["id"]):
                 continue
-            if thread := self.parse(row, notes):
+            if thread := self.parse(row, notes, len(raw)):
                 found.append(thread)
         return found
 
-    def parse(self, row, notes):
+    def parse(self, row, notes, total):
+        """`total` counts every note GitLab listed: one it could not return makes the thread incomplete."""
         first = notes[0]
         body = str(first.get("body") or "")
         marker = MARKER.search(body)
@@ -486,7 +497,7 @@ class GitLab:
         thread.update(id=row["id"], reply_to=row["id"], resolved=first["resolved"])
         replies = [dict(author=(note.get("author") or {}).get("id"), body=str(note.get("body") or ""),
                         hidden=note.get("system") is True) for note in notes[1:]]
-        return summarize(thread, replies, self.me, len(notes))
+        return summarize(thread, replies, self.me, total)
 
     def current(self, thread):
         """The thread as the forge has it now, or None when it can no longer be read as ours."""
@@ -494,8 +505,9 @@ class GitLab:
         response = self.client.get(url, headers=self.headers)
         response.raise_for_status()
         row = response.json()
-        notes = [note for note in (row.get("notes") or []) if isinstance(note, dict)] if isinstance(row, dict) else []
-        return self.parse(row, notes) if notes and row.get("id") == thread["id"] else None
+        raw = row.get("notes") if isinstance(row, dict) and isinstance(row.get("notes"), list) else []
+        notes = [note for note in raw if isinstance(note, dict)]
+        return self.parse(row, notes, len(raw)) if notes and row.get("id") == thread["id"] else None
 
     def read(self, path, head):
         url = f"{self.project}/repository/files/{quote(path, safe='')}/raw"
