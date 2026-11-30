@@ -178,7 +178,8 @@ comment. A successful result reports that the named check passed for the recorde
 A repeat within the 24-hour recheck window returns the original outcome as historical and exits
 nonzero without another forge request. Interrupted attempts consume the one-shot allowance. Older terminal records, GitLab,
 GitHub Actions' shared App, absent check runs, replacement runs and multiple required checks
-are outside this supported case. Keep the configured external App under maintainer control.
+are outside this supported case. The recheck reads one page of conversation comments for stop
+commands, so a pull request with 100 or more of them always ends `unconfirmed`. Keep the configured external App under maintainer control.
 
 After an adoption ends with an unconfirmed push, the handoff ledger allows at most three
 reconciliation probes. If they end without a confirmed result, the worker posts a receipt with

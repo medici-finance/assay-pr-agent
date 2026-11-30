@@ -326,6 +326,34 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(self.worker.usage(self.job), [1, 11])
         self.assertEqual(self.worker.active(), [])
 
+    def test_policy_change_during_adoption_lets_a_later_bound_head_be_observed(self):
+        runtime, first = self.pending_external_check(expire=False)
+        self.queue.publish_recheck_policies(self.settings.identity, {self.project: "4" * 64})
+        with sqlite3.connect(self.queue.path) as db:
+            self.assertEqual(db.execute("SELECT state FROM handoff_evidence").fetchone(), ("revoked",))
+        later = replace(first, head=self.next, app_check=("724/app-check", 92, "external-app", "in_progress", None))
+        self.assertTrue(self.reserve(tokens=1))
+        self.assertTrue(self.worker.admit_push(self.job, self.head, self.next, kind="repair"))
+        self.assertTrue(self.worker.landed(self.job, self.next))
+        self.assertTrue(self.queue.start_review(self.job, self.next, 5, 12))
+        self.queue.reviewed(self.job, self.next, {"state": "reviewed", "head": self.next, "findings": [],
+                            "recheck_binding": {"base": later.base, "revision": self.settings.identity, "policy": "4" * 64}})
+        self.assertTrue(self.worker.hold_check(self.job, missing_check(later)))
+        with sqlite3.connect(self.queue.path) as db:
+            state, policy, raw = db.execute("SELECT state,policy,obligation FROM handoff_evidence").fetchone()
+            db.execute("UPDATE handoff_runs SET deadline=? WHERE project=?", (time.time()-1, self.project))
+        self.assertEqual((state, policy, json.loads(raw)), ("observed", "4" * 64, missing_check(later)))
+        self.forge.snapshot.return_value = replace(later, pending=False,
+                                                   app_check=(*later.app_check[:3], "completed", "success"))
+        previous = self.forge.get.side_effect
+        def updated_pr(path):
+            response = previous(path)
+            if path == "/pulls/73":
+                response["head"]["sha"] = self.next
+            return response
+        self.forge.get.side_effect = updated_pr
+        self.assertEqual(self.evidence_only(runtime), "passed")
+
     def test_recheck_requires_an_admitted_and_confirmed_candidate_to_capture(self):
         runtime, _ = self.pending_external_check(allow=False, confirmed=False)
         self.assertEqual(self.evidence_only(runtime), "unavailable")

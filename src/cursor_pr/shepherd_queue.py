@@ -129,9 +129,15 @@ class ShepherdQueue:
                 AND EXISTS(SELECT 1 FROM handoff_runs h WHERE h.project=handoff_evidence.project
                     AND h.number=handoff_evidence.number AND h.comment=handoff_evidence.comment AND h.deadline>?)""",
                                                 (raw, *job, old_raw, time.time())).rowcount)
-        return bool(self.connection.execute("""INSERT OR IGNORE INTO handoff_evidence
+        # A policy change revokes the earlier observation. A later head that a review bound
+        # under the current policy replaces only that revoked row; a finished one stays.
+        return bool(self.connection.execute("""INSERT INTO handoff_evidence
             SELECT project,number,comment,?,?,?,?,'observed',deadline+86400,NULL FROM handoff_runs
-            WHERE project=? AND number=? AND comment=? AND deadline>?""",
+            WHERE project=? AND number=? AND comment=? AND deadline>?
+            ON CONFLICT(project,number,comment) DO UPDATE SET obligation=excluded.obligation,
+                watermark=excluded.watermark, revision=excluded.revision, policy=excluded.policy,
+                state='observed', expires=excluded.expires, result=NULL
+            WHERE handoff_evidence.state='revoked'""",
                                             (raw, self.watermark(*job[:2]), revision, policy, *job, time.time())).rowcount)
 
     def recheck(self, job, project, settings, policy, result=None):
