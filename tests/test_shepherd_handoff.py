@@ -650,7 +650,10 @@ class HandoffTests(unittest.TestCase):
             self.assertNotEqual(review_rules.digest(rules, loaded), recorded)
         for unsettled in ({"timed_out": True}, {"tree_capped": True}, {"unread_matching_rules": 1},
                           {"omitted": [{"path": "x/.assay-review.md", "reason": "byte limit"}]},
-                          {"state": "timed-out"}, {"state": "base-unavailable"}, {"state": "default-branch-unknown"}):
+                          {"state": "timed-out"}, {"state": "base-unavailable"}, {"state": "default-branch-unknown"},
+                          {"passes": {"deep": {"applied": [], "omitted": [{"path": rules[0].path,
+                                                                          "reason": "token budget"}]}}},
+                          {"passes": {"deep": {"applied": [rules[0].path], "omitted": [], "state": "not sent"}}}):
             with self.subTest(unsettled=unsettled):
                 self.assertFalse(review_rules.settled(loaded | unsettled))
 

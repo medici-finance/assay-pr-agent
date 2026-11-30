@@ -9,7 +9,7 @@ import unittest
 import warnings
 from unittest.mock import patch
 
-from cursor_pr import cli
+from cursor_pr import cli, engine
 from cursor_pr.checks import PYTHON_GRAMMAR, python_syntax_checks
 from cursor_pr.poll import private_result
 from cursor_pr.shepherd_evidence import corroborated
@@ -80,7 +80,11 @@ class PythonSyntaxEvidenceTests(unittest.TestCase):
                 self.assertEqual([entry["tool"] for entry in private["checks"]], ["python-syntax", "go-analysis"])
                 self.assertEqual(private["checks"][-1]["evidence_producer"], "check.yml")
                 self.assertEqual(private["forge_status"], "skipped")
-                self.assertRegex(private["review_revisions"]["guidance"], "^[0-9a-f]{64}$")
+                # An estimate runs no pass, so it records no applied guidance.
+                self.assertNotIn("guidance", private["review_revisions"])
+                with patch.object(engine, "invoke", return_value={"findings": [], "cursor_usage": None}):
+                    reviewed = run("--shepherd-evidence", "--cache-dir", str(self.root / "cache"))
+                self.assertRegex(reviewed["review_revisions"]["guidance"], "^[0-9a-f]{64}$")
                 status.assert_not_called()
                 with self.assertRaisesRegex(ReviewError, "unpublished"):
                     run("--post", "--shepherd-evidence")

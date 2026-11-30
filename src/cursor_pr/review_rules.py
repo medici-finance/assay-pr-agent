@@ -278,9 +278,14 @@ SETTLED_STATES = ("available", "no-review-scope", "not-default-branch")
 
 
 def settled(report):
-    return (isinstance(report, dict) and report.get("state") in SETTLED_STATES and not report.get("timed_out")
+    # Every loaded rule must also have reached every pass: a pass can drop one for its token budget.
+    if not isinstance(report, dict) or not isinstance(passes := report.get("passes", {}), dict):
+        return False
+    return (report.get("state") in SETTLED_STATES and not report.get("timed_out")
             and not report.get("tree_capped") and not report.get("unread_matching_rules")
-            and not report.get("omitted"))
+            and not report.get("omitted")
+            and all(isinstance(row, dict) and not row.get("omitted") and row.get("state") != "not sent"
+                    for row in passes.values()))
 
 
 def digest(rules, report):
@@ -289,9 +294,7 @@ def digest(rules, report):
     return hashlib.sha256(json.dumps({
         "rubric": engine.RUBRIC_ID, "policy_rubric": hashlib.sha256(policy.RUBRIC.encode()).hexdigest(),
         "rules": [[rule.path, hashlib.sha256(rule.text.encode()).hexdigest()] for rule in rules],
-        "state": report["state"], "omitted": report["omitted"], "passes": report["passes"],
-        "unread": report["unread_matching_rules"], "timed_out": report["timed_out"],
-        "tree_capped": report["tree_capped"]}, sort_keys=True).encode()).hexdigest()
+        "state": report.get("state"), "passes": report.get("passes", {})}, sort_keys=True).encode()).hexdigest()
 
 
 def withheld(report, reason):

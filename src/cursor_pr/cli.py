@@ -1650,8 +1650,6 @@ def execute_review(args, verification_resources):
     # Every changed file is checked, including those outside --path: a narrower scope cannot hide one.
     report["policy_findings"] = policy.findings(all_files)
     report["review_rules"] = rule_report
-    if "review_revisions" in report and review_rules.settled(rule_report):
-        report["review_revisions"]["guidance"] = review_rules.digest(guidance, rule_report)
     proposed_prompt = None
     if args.proposed_guidance_pass and not args.explain_dropped:
         # Sized after the decisive prompts, from what they leave of the tier budget and its reserve.
@@ -1769,6 +1767,10 @@ def execute_review(args, verification_resources):
                 report["verification"] = {"state": "filtered", "before": before, "after": len(findings)}
         if report["verification"]["state"] == "unavailable":
             findings = [dict(finding, verification_status="unverified") for finding in findings]
+    # Recorded once every pass has settled what guidance it sent, so the digest names only rules
+    # each completed pass actually carried.
+    if "review_revisions" in report and review_rules.settled(rule_report):
+        report["review_revisions"]["guidance"] = review_rules.digest(guidance, rule_report)
     if completed and not all_findings_dropped:
         report["severity_counts"] = severity.counts(findings)
     findings.sort(key=severity.rank)
