@@ -234,14 +234,14 @@ def imported_row(row, entry, path):
 # Building a case's repository
 
 
-def git(repo, *args, env=None, check=True):
+def git(repo, *args, env=None, check=True, input=None):
     # No GIT_DIR, GIT_INDEX_FILE or the like from a hook that started the bench: every command acts on `repo`.
     inherited = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
     base = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"}
     # Literal pathspecs: a file named data[1].py names that file, never a pattern that also matches data1.py.
     result = subprocess.run(["git", "--literal-pathspecs", "-C", str(repo), "-c", "commit.gpgsign=false",
                              "-c", "core.hooksPath=/dev/null", *args],
-                            capture_output=True, text=True, env={**inherited, **base, **(env or {})}, timeout=120)
+                            input=input, capture_output=True, text=True, env={**inherited, **base, **(env or {})}, timeout=120)
     if check and result.returncode:
         raise Unavailable(f"git {args[0]} failed: {result.stderr.strip()[:300]}")
     return result.stdout.strip()
@@ -267,7 +267,7 @@ def commit(repo, message, when, author=AUTHOR):
     return git(repo, "rev-parse", "HEAD")
 
 
-def materialize(case, directory, repositories, hidden=None):
+def materialize(case, directory, repositories, hidden=None, secrets=()):
     """A fresh repository holding the case's base and head and nothing that came after them.
 
     Returns the repository, the base and the head. A Git source is fetched by commit ID, so only the
@@ -308,9 +308,15 @@ def materialize(case, directory, repositories, hidden=None):
             # No commit the replay holds may have touched the suite: not the head, not the base (a change
             # that deletes the suite shows its labels in the diff), not any ancestor the history can read.
             # Full history: a side branch that added and removed the suite before a merge is still read.
-            if git(repo, "log", "-1", "--full-history", "--format=%H", base, head, "--", path, check=False):
+            if git(repo, "log", "-1", "--full-history", "--format=%H", base, head, "--", path):
                 raise Unavailable(f"its head holds the suite's own directory {path!r}, labels included: "
                                   "replay it from a repository that does not")
+        # Wherever the suite lives or once lived, a label or stub file the fetched objects hold is refused.
+        # --batch-check answers "<id> missing" for an object the replay does not hold, and its type otherwise.
+        if secrets and any(not row.endswith(" missing") for row in git(
+                repo, "cat-file", "--batch-check", input="".join(blob + "\n" for blob in secrets)).splitlines()):
+            raise Unavailable("its history holds a file of the suite's labels or stubs: "
+                              "replay it from a repository that does not")
         # The head checked out, as a frozen file case has it.
         git(repo, "checkout", "-q", "--detach", head)
     if case.get("context", {}).get("target_is_default_branch"):
@@ -319,6 +325,18 @@ def materialize(case, directory, repositories, hidden=None):
         git(repo, "update-ref", "refs/remotes/origin/main", base)
         git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
     return repo, base, head
+
+
+def secret_blobs(suite):
+    """Git object IDs of every label and stub file of the suite, and of every imported fixture, which holds
+    both. A replay whose objects include one of them could show the reviewer the answers."""
+    paths = [*(suite.directory / "labels").glob("*.json"), *(suite.directory / "stubs").glob("*.json"),
+             *((suite.directory / entry["path"]).resolve() for entry in suite.meta.get("imports", []))]
+    blobs = []
+    for path in sorted(set(paths)):
+        data = path.read_bytes()
+        blobs.append(hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest())
+    return blobs
 
 
 def self_repository(suite):
@@ -397,18 +415,24 @@ def refuse_forge(*_, **__):
     raise cli.ReviewError("review-bench never reads from or writes to a forge")
 
 
+def base_record(case, command, options):
+    """What a run record says before the replay: the case and everything the run asked for."""
+    return {"case": case["id"], "split": case["split"], "family": case.get("family"), "command": command,
+            "requested": {"command": command, "tier": command if command in TIERS else None,
+                          "history_signals": options.history_signals and command in TIERS,
+                          "pre_existing_advisories": options.pre_existing_advisories and command in TIERS,
+                          "model": options.model, "max_input_tokens": options.max_input_tokens},
+            "cache": "reused" if options.cache_dir else "fresh"}
+
+
 def run_case(case, label, stub, command, options, workdir, allowance):
     """Replay one case through one command and return its run record, scored."""
-    record = {"case": case["id"], "split": case["split"], "family": case.get("family"), "command": command,
-              "requested": {"command": command, "tier": command if command in TIERS else None,
-                            "history_signals": options.history_signals and command in TIERS,
-                            "pre_existing_advisories": options.pre_existing_advisories and command in TIERS,
-                            "model": options.model, "max_input_tokens": options.max_input_tokens},
-              "cache": "reused" if options.cache_dir else "fresh"}
+    record = base_record(case, command, options)
     directory = Path(tempfile.mkdtemp(prefix="review-bench-", dir=workdir))
     try:
         try:
-            repo, base, head = materialize(case, directory, options.repositories, getattr(options, "hidden", None))
+            repo, base, head = materialize(case, directory, options.repositories, getattr(options, "hidden", None),
+                                           getattr(options, "secrets", ()))
         except Unavailable as err:
             record.update(outcome="skipped", reason=str(err))
             return score(record, None, label)
@@ -491,7 +515,8 @@ def run_case(case, label, stub, command, options, workdir, allowance):
             record.update(outcome="failed", reason=(err.getvalue().strip() or "no report")[-500:])
             return score(record, None, label)
         try:
-            record.update(outcome=report.get("state", "failed"), **observed(report))
+            state = report.get("state")
+            record.update(outcome=state if isinstance(state, str) and state else "failed", **observed(report))
             if report.get("error"):
                 record["reason"] = str(report["error"])[:500]
             return score(record, report, label)
@@ -527,19 +552,27 @@ def described(context):
         yield
 
 
+def count(value):
+    """A non-negative number from a report, or None: the scorecard sums only numbers."""
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0 else None
+
+
 def observed(report):
     """What a run record keeps of the report: the delivered scope, cost and versions, never the text."""
-    receipt = report.get("receipt") or {}
-    coverage = receipt.get("coverage") or {}
+    receipt = report.get("receipt") if isinstance(report.get("receipt"), dict) else {}
+    coverage = receipt.get("coverage") if isinstance(receipt.get("coverage"), dict) else {}
+    usage = receipt.get("usage") if isinstance(receipt.get("usage"), dict) else {}
+    usage = {key: count(value) for key, value in usage.items() if key in ("input", "output") and count(value) is not None}
     return {"delivered": report.get("delivered", report.get("tier")), "provider": report.get("provider"),
             "models": report.get("models") or ([report["model"]] if report.get("model") else []),
-            "model_invocations": report.get("model_invocations", 0), "cache_hit": bool(report.get("cache_hit")),
-            "estimated_input_tokens": report.get("estimated_input_tokens"),
+            "model_invocations": count(report.get("model_invocations")) or 0, "cache_hit": bool(report.get("cache_hit")),
+            "estimated_input_tokens": count(report.get("estimated_input_tokens")),
             "prompt_limit": report.get("prompt_limit"), "max_findings": report.get("max_findings"),
-            "reported_usage": receipt.get("usage") or None,
-            "coverage": {"reviewed": coverage.get("reviewed"), "text": coverage.get("text"),
-                         "percent": coverage.get("percent")},
-            "passes": [{"name": row.get("name"), "state": row.get("state")} for row in report.get("passes", [])],
+            "reported_usage": usage or None,
+            "coverage": {"reviewed": count(coverage.get("reviewed")), "text": count(coverage.get("text")),
+                         "percent": count(coverage.get("percent"))},
+            "passes": [{"name": row.get("name"), "state": row.get("state")} for row in report.get("passes") or []
+                       if isinstance(row, dict)],
             "findings_dropped": len(report.get("dropped") or []),
             "monthly_budget": report.get("monthly_budget"),
             "agent_version": report.get("agent_version")}
@@ -611,7 +644,9 @@ def resolve(value, path):
 def assertion(report, row):
     values = resolve(report or {}, row["field"])
     if "equals" in row:
-        return bool(values) and all(value == row["equals"] for value in values)
+        # True is not 1, nor False 0: a boolean equals only a boolean.
+        return bool(values) and all(value == row["equals"] and isinstance(value, bool) == isinstance(row["equals"], bool)
+                                    for value in values)
     if "contains" in row:
         wanted = row["contains"]
         # A substring only of a string, an item only of a list: any other pairing is a failed assertion.
@@ -659,9 +694,15 @@ def score(record, report, label):
     command = record["command"]
     findings = [f for f in (report or {}).get("findings") or [] if isinstance(f, dict)]
     if command in FINDING_COMMANDS or command.startswith("external:"):
-        defects = [d for d in label.get("defects", []) if applies(d, command, record.get("selected", FINDING_COMMANDS))]
+        labelled = label.get("defects", [])
+        defects = [d for d in labelled if applies(d, command, record.get("selected", FINDING_COMMANDS))]
         pairs, extra, missed = match(findings, defects)
-        record["score"] = {"defects": len(defects), "tp": len(pairs), "fp": len(extra), "fn": len(missed),
+        # A finding on a real defect labelled for another command is neither a hit nor noise.
+        others = [d for d in labelled if d not in defects]
+        elsewhere = [f for f in extra if any(overlaps(f, d) for d in others)]
+        extra = [f for f in extra if f not in elsewhere]
+        record["score"] = {"defects": len(defects), "labelled_defects": len(labelled), "out_of_scope": len(elsewhere),
+                           "tp": len(pairs), "fp": len(extra), "fn": len(missed),
                            "severity_agreed": sum(1 for d, f in pairs if d.get("severity") and d["severity"] == f.get("severity")),
                            "matched": [d["id"] for d, _ in pairs], "missed": [d["id"] for d in missed],
                            "unmatched_findings": [[f.get("path"), f.get("line"), f.get("severity")] for f in extra]}
@@ -715,7 +756,8 @@ def scorecard(runs, price=None):
         scored = [run["score"] for run in mine if "score" in run]
         tp, fp, fn = (sum(s[k] for s in scored) for k in ("tp", "fp", "fn"))
         # Only a benign control that was reviewed can show whether the command stays quiet.
-        benign = [run for run in mine if "score" in run and run["score"]["defects"] == 0 and run["outcome"] in COMPLETED]
+        benign = [run for run in mine if "score" in run and run["score"].get("labelled_defects", run["score"]["defects"]) == 0
+                  and run["outcome"] in COMPLETED]
         called = [run for run in mine if run.get("model_invocations")]
         metered = [run for run in called if run.get("reported_usage")]
         estimated = [run.get("estimated_input_tokens") or 0 for run in mine]
@@ -956,7 +998,7 @@ def run_suite(args):
     options = argparse.Namespace(mode=mode, model=args.model, max_input_tokens=args.max_input_tokens,
                                  history_signals=args.history_signals,
                                  pre_existing_advisories=args.pre_existing_advisories,
-                                 repositories=repositories, hidden=hidden, cache_dir=args.cache_dir.resolve() if args.cache_dir else None)
+                                 repositories=repositories, hidden=hidden, secrets=secret_blobs(suite), cache_dir=args.cache_dir.resolve() if args.cache_dir else None)
     wanted = args.commands or list(COMMANDS)
     started = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     names = [name for name, _ in args.external]
@@ -965,6 +1007,18 @@ def run_suite(args):
     # Read before any replay: a malformed external file must not cost a real run's spend.
     external = [(name, external_runs(suite, name, directory, wanted, args.cases)) for name, directory in args.external]
     runs = []
+    if args.cache_dir:
+        # A reused cache answers only runs of the mode and provider that filled it: a stub answer must never
+        # come back as a cache hit in a real run.
+        owner, marker = f"{mode}:{provider}", args.cache_dir / "review-bench-mode"
+        try:
+            args.cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if marker.exists() and marker.read_text().strip() != owner:
+                raise BenchError(f"{args.cache_dir} holds answers of a {marker.read_text().strip()} run: "
+                                 f"use another --cache-dir for a {owner} run")
+            marker.write_text(owner + "\n")
+        except OSError as err:
+            raise BenchError(f"--cache-dir {args.cache_dir}: {err}") from None
     planned = [(ident, command) for ident in sorted(suite.cases) if not args.cases or ident in args.cases
                for command in COMMANDS if command in wanted and command in suite.cases[ident]["commands"]]
     interrupted = False
@@ -976,10 +1030,9 @@ def run_suite(args):
                                          options, workdir, allowance))
                 except OSError as error:
                     # Its scratch directory could not even be made: this run fails, the others are kept.
-                    runs.append(score({"case": ident, "split": suite.split, "family": suite.cases[ident].get("family"),
-                                       "command": command, "outcome": "failed",
-                                       "reason": f"could not prepare the replay: {error}"[:500]},
-                                      None, suite.labels[ident]))
+                    record = dict(base_record(suite.cases[ident], command, options), outcome="failed",
+                                  reason=f"could not prepare the replay: {error}"[:500])
+                    runs.append(score(record, None, suite.labels[ident]))
         except KeyboardInterrupt:
             # The runs already made, and paid for, are kept; the results say the run was cut short.
             interrupted = True

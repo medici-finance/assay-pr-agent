@@ -376,6 +376,35 @@ class IsolationTests(unittest.TestCase):
             with self.assertRaisesRegex(bench.Unavailable, "holds the suite's own directory"):
                 bench.materialize(row, Path(tmp) / "m", {"mine": source}, {"mine": ["bench/dev"]})
 
+    def test_a_label_file_anywhere_in_the_history_is_refused_wherever_the_suite_lives(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source, base, head, _ = self.source_repository(tmp)
+            # A suite outside any repository, whose label was once committed to the source under another name.
+            suite = write_suite(Path(tmp) / "loose", [case("x", source={"git": {"repository": "src", "base": base,
+                                                                                  "head": head}})],
+                                [label("x", note=CANARY)])
+            git(source, "checkout", "-q", base)
+            (source / "notes.json").write_bytes((suite / "labels" / "x.json").read_bytes())
+            git(source, "add", "notes.json")
+            git(source, "commit", "-qm", "Keep a copy")
+            leaked = git(source, "rev-parse", "HEAD")
+            git(source, "checkout", "-q", "main")
+            row = case("x", source={"git": {"repository": "src", "base": base, "head": leaked}})
+            (suite / "cases" / "x.json").write_text(json.dumps(row))
+            code, _, _ = run("run", "--suite", str(suite), "--repository", f"src={source}", "--out", str(Path(tmp) / "o"))
+            result = json.loads((Path(tmp) / "o" / "results.json").read_text())["runs"][0]
+        self.assertEqual(code, 0)
+        self.assertEqual(result["outcome"], "skipped")
+        self.assertIn("labels or stubs", result["reason"])
+
+    def test_a_reused_cache_serves_only_the_mode_that_filled_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "review-bench-mode").write_text("stub:cursor\n")
+            os.environ.pop("REVIEW_PROVIDER", None)
+            code, _, err = run("run", "--suite", str(DEVELOPMENT), "--real", "--token-cap", "10", "--cache-dir", tmp)
+        self.assertEqual(code, 2)
+        self.assertIn("holds answers of a stub:cursor run", err)
+
     def test_the_suite_is_hidden_in_every_mapped_repository(self):
         with tempfile.TemporaryDirectory() as tmp:
             source, base, head, _ = self.source_repository(tmp)
@@ -385,6 +414,22 @@ class IsolationTests(unittest.TestCase):
                               {"case": "a", "command": "regular", "outcome": "reviewed"}):
                 run("run", "--suite", str(suite), "--repository", f"clone={Path(tmp) / 'elsewhere'}")
         self.assertEqual(seen, [{"self": ["bench/dev"], "clone": ["bench/dev"]}])
+
+    def test_a_replay_without_a_directory_still_counts_for_the_lanes_it_asked_for(self):
+        real = tempfile.mkdtemp
+
+        def mkdtemp(*args, **kwargs):
+            if "dir" in kwargs:  # Only the per-run directory inside the run's workdir.
+                raise OSError("full")
+            return real(*args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(bench.tempfile, "mkdtemp", side_effect=mkdtemp):
+            code, _, _ = run("run", "--suite", str(DEVELOPMENT), "--case", "history-revert-hotspot", "--history-signals",
+                             "--out", str(Path(tmp) / "o"))
+            results = json.loads((Path(tmp) / "o" / "results.json").read_text())
+        self.assertEqual(code, 0)
+        self.assertEqual(results["runs"][0]["requested"]["history_signals"], True)
+        self.assertEqual(results["scorecard"]["advisory:history-signals"]["fn"], 1)
 
     def test_a_replay_that_cannot_get_a_directory_fails_alone(self):
         calls = []
@@ -534,6 +579,24 @@ class ScoringTests(unittest.TestCase):
         expected = [{"kind": "churn"}, {"kind": "churn", "path": "a.py"}]
         self.assertEqual(bench.advisory_match(expected, actual), (2, 0, 0))
 
+    def test_a_finding_on_another_commands_defect_is_neither_hit_nor_noise(self):
+        expected = label("a", defects=[{"id": "D1", "path": "a.py", "lines": [3, 3], "commands": ["security"]}])
+        record = bench.score({"command": "regular", "outcome": "reviewed"},
+                             {"findings": [{"path": "a.py", "line": 3}]}, expected)
+        self.assertEqual({k: record["score"][k] for k in ("defects", "tp", "fp", "out_of_scope")},
+                         {"defects": 0, "tp": 0, "fp": 0, "out_of_scope": 1})
+        card = bench.scorecard([record])["regular"]
+        self.assertEqual((card["benign_runs"], card["precision"]), (0, None))
+
+    def test_odd_report_values_never_break_the_scorecard(self):
+        report = {"state": None, "model_invocations": "2", "receipt": {"usage": {"input": "1", "output": 3},
+                                                                       "coverage": {"percent": "x"}}, "passes": ["x"]}
+        record = {"command": "regular", "outcome": report["state"] if isinstance(report["state"], str) else "failed",
+                  **bench.observed(report)}
+        self.assertEqual((record["model_invocations"], record["reported_usage"], record["coverage"]["percent"]),
+                         (0, {"output": 3}, None))
+        bench.scorecard([bench.score(record, report, label("a"))])
+
     def test_assertions_read_dotted_fields(self):
         report = {"state": "reviewed", "map": {"files": [{"path": "a"}, {"path": "b"}]}, "coverage": {"reviewed": 2}}
         self.assertTrue(bench.assertion(report, {"field": "map.files[*].path", "contains": "b"}))
@@ -546,6 +609,9 @@ class ScoringTests(unittest.TestCase):
         self.assertFalse(bench.assertion({"n": 5}, {"field": "n", "contains": "5"}))
         self.assertTrue(bench.assertion({"state": "reviewed"}, {"field": "state", "contains": "view"}))
         self.assertTrue(bench.assertion({"ids": [5, 6]}, {"field": "ids", "contains": 6}))
+        self.assertFalse(bench.assertion({"cache_hit": True}, {"field": "cache_hit", "equals": 1}))
+        self.assertFalse(bench.assertion({"n": 0}, {"field": "n", "equals": False}))
+        self.assertTrue(bench.assertion({"cache_hit": False}, {"field": "cache_hit", "equals": False}))
 
     def test_external_results_are_scored_and_a_missing_case_counts(self):
         with tempfile.TemporaryDirectory() as tmp:
