@@ -98,7 +98,9 @@ def screen(repo, base, paths):
         window = [f"--since=@{since}"] if since >= 100_000_000 else []
         # One commit over the limit tells a window that was cut short from one that held exactly the limit.
         rows = commits(_git(repo, deadline, "log", f"--max-count={MAX_COMMITS + 1}", *window,
-                            "--no-merges", "--no-renames", "--name-only", "-z",
+                            # Without full history, a merge that matches one parent hides the other side,
+                            # where a change and its revert often sit together.
+                            "--full-history", "--no-merges", "--no-renames", "--name-only", "-z",
                             "--format=%x00%H%x00%ct%x00%ae%x00%s", "--end-of-options", base, "--",
                             *screened).decode("utf-8", "replace") if screened else "")
     except (ReviewError, OSError, ValueError, TimeoutError, subprocess.SubprocessError):

@@ -161,6 +161,21 @@ class ScreenTests(unittest.TestCase):
             self.assertEqual(history_signals.screen(self.repo.root, base, {"x.txt"})["reason"],
                              "history could not be read")
 
+    def test_a_change_and_its_revert_on_the_side_of_a_merge_are_read(self):
+        self.repo.commit("a.py", "start", days_before=10)
+        self.repo.git("checkout", "-q", "-b", "feature")
+        self.repo.commit("a.py", "feature edit", days_before=9)
+        self.repo.git("checkout", "-q", "main")
+        (self.repo.root / "a.py").write_text("start\nx\n")
+        self.repo.git("commit", "-qam", "X", when=BASE_TIME - 8 * DAY)
+        reverted = self.repo.git("revert", "--no-edit", "HEAD", when=BASE_TIME - 7 * DAY) and \
+            self.repo.git("rev-parse", "HEAD")
+        self.repo.git("merge", "-q", "-X", "theirs", "--no-edit", "feature", when=BASE_TIME - 6 * DAY)
+        base = self.repo.commit("x.txt", "base", days_before=0)
+        result = history_signals.screen(self.repo.root, base, {"a.py"})
+        self.assertEqual([a["kind"] for a in result["advisories"]], ["revert-history"])
+        self.assertIn(reverted[:12], result["advisories"][0]["detail"])
+
     def test_checkout_log_settings_do_not_change_what_is_read(self):
         root = self.repo.commit("a.py", "Revert the first commit", days_before=3)
         self.repo.commit("a.py", "edit", days_before=2)
