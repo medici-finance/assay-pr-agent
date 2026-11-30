@@ -264,7 +264,7 @@ def commit(repo, message, when, author=AUTHOR):
     return git(repo, "rev-parse", "HEAD")
 
 
-def materialize(case, directory, repositories):
+def materialize(case, directory, repositories, hidden=None):
     """A fresh repository holding the case's base and head and nothing that came after them.
 
     Returns the repository, the base and the head. A Git source is fetched by commit ID, so only the
@@ -301,6 +301,11 @@ def materialize(case, directory, repositories):
         for sha in (base, head):
             if git(repo, "cat-file", "-t", sha, check=False) != "commit":
                 raise Unavailable(f"commit {sha[:12]} is not in repository {spec['repository']!r}")
+        for path in (hidden or {}).get(spec["repository"], ()):
+            # A head committed after the suite was would carry its labels and stubs into the review.
+            if git(repo, "ls-tree", "--name-only", head, "--", path, check=False):
+                raise Unavailable(f"its head holds the suite's own directory {path!r}, labels included: "
+                                  "replay it from a repository that does not")
         # The head checked out, as a frozen file case has it.
         git(repo, "checkout", "-q", "--detach", head)
     if case.get("context", {}).get("target_is_default_branch"):
@@ -312,9 +317,19 @@ def materialize(case, directory, repositories):
 
 
 def self_repository(suite):
-    result = subprocess.run(["git", "-C", str(suite.directory), "rev-parse", "--show-toplevel"],
-                            capture_output=True, text=True)
-    return Path(result.stdout.strip()) if result.returncode == 0 and result.stdout.strip() else None
+    """The repository holding the suite, and the suite's path in it, or None. Read without any inherited
+    GIT_DIR, so a hook that started the bench cannot name another repository."""
+    try:
+        top = git(suite.directory, "rev-parse", "--show-toplevel")
+    except (Unavailable, OSError, subprocess.SubprocessError):
+        return None
+    if not top:
+        return None
+    top = Path(top).resolve()
+    try:
+        return top, suite.directory.relative_to(top).as_posix()
+    except ValueError:
+        return None
 
 
 # Running one case through one command
@@ -357,7 +372,8 @@ def review_env(mode, operator, state, shim_dir):
     """The environment of one review. Its state directory is always the run's fresh one; a real run keeps
     only the operator's provider login, read where the operator's own reviews read it."""
     env = {name: operator[name] for name in KEPT if name in operator}
-    env["REVIEW_STATE_DIR"] = str(state)
+    # The review's own Git reads ignore the operator's Git configuration, as the build of the case does.
+    env.update(REVIEW_STATE_DIR=str(state), GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
     if mode == "real":
         keys = set(providers.KEYS.values())
         for name, value in operator.items():
@@ -387,7 +403,7 @@ def run_case(case, label, stub, command, options, workdir, allowance):
     directory = Path(tempfile.mkdtemp(prefix="review-bench-", dir=workdir))
     try:
         try:
-            repo, base, head = materialize(case, directory, options.repositories)
+            repo, base, head = materialize(case, directory, options.repositories, getattr(options, "hidden", None))
         except Unavailable as err:
             record.update(outcome="skipped", reason=str(err))
             return score(record, None, label)
@@ -478,6 +494,10 @@ def run_case(case, label, stub, command, options, workdir, allowance):
             # A report of an unexpected shape fails this run alone.
             record.update(outcome="failed", reason=f"unreadable report: {type(error).__name__}")
             return score(record, None, label)
+    except OSError as error:
+        # The replay's own files could not be written: this run fails, the others go on.
+        record.update(outcome="failed", reason=f"could not prepare the replay: {error}"[:500])
+        return score(record, None, label)
     finally:
         shutil.rmtree(directory, ignore_errors=True)
 
@@ -759,10 +779,16 @@ def external_runs(suite, name, directory, commands):
             findings = data.get("findings") if isinstance(data, dict) else None
             if not isinstance(findings, list) or not all(isinstance(f, dict) for f in findings):
                 raise BenchError(f"{path}: an external result is an object with a list of findings")
-            usage = data.get("usage") if isinstance(data.get("usage"), dict) else None
+            usage, latency = data.get("usage"), data.get("latency_seconds")
+            number = lambda value: isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0  # noqa: E731
+            if usage is not None and not (isinstance(usage, dict) and set(usage) <= {"input", "output"}
+                                          and all(number(v) for v in usage.values())):
+                raise BenchError(f"{path}: usage holds only non-negative input and output token counts")
+            if latency is not None and not number(latency):
+                raise BenchError(f"{path}: latency_seconds is a non-negative number")
             report = {"findings": findings}
             record.update(outcome="reviewed", model_invocations=1 if usage else 0, reported_usage=usage,
-                          latency_seconds=data.get("latency_seconds"))
+                          latency_seconds=latency)
         else:
             record.update(outcome="missing", reason=f"no {path.name}")
         runs.append(score(record, report, suite.labels[ident]))
@@ -810,6 +836,9 @@ def markdown(results):
             cells = [name, row["runs"], row["ran"], row["expected"], row["tp"], row["fp"], row["fn"],
                      show(row["precision"]), show(row["recall"]), f"{row['benign_controls_flagged']}/{row['benign_controls']}"]
             lines.append("| " + " | ".join(str(cell) for cell in cells) + " |")
+    if results.get("interrupted"):
+        lines += ["", f"Interrupted: {sum(1 for r in results['runs'] if not r['command'].startswith('external:'))} "
+                      f"of {results['planned_runs']} planned runs were made. Do not compare these figures."]
     if results["mode"] == "stub":
         lines += ["", "Stub mode: every answer was canned, so these figures test the harness and the scorer, "
                       "not a model."]
@@ -895,8 +924,9 @@ def run_suite(args):
         if name not in suite.cases:
             raise BenchError(f"no case {name!r} in {suite.directory}")
     repositories = dict(args.repository)
+    hidden = {}
     if "self" not in repositories and (own := self_repository(suite)) is not None:
-        repositories["self"] = own
+        repositories["self"], hidden["self"] = own[0], [own[1]]
     operator_state = state_dir().resolve()
     monthly = None
     if mode == "real" and monthly_budget.ENV in os.environ:
@@ -912,20 +942,26 @@ def run_suite(args):
     options = argparse.Namespace(mode=mode, model=args.model, max_input_tokens=args.max_input_tokens,
                                  history_signals=args.history_signals,
                                  pre_existing_advisories=args.pre_existing_advisories,
-                                 repositories=repositories, cache_dir=args.cache_dir.resolve() if args.cache_dir else None)
+                                 repositories=repositories, hidden=hidden, cache_dir=args.cache_dir.resolve() if args.cache_dir else None)
     wanted = args.commands or list(COMMANDS)
     started = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    names = [name for name, _ in args.external]
+    if len(set(names)) != len(names):
+        raise BenchError("each --external NAME may be given once")
     # Read before any replay: a malformed external file must not cost a real run's spend.
     external = [(name, external_runs(suite, name, directory, wanted)) for name, directory in args.external]
     runs = []
+    planned = [(ident, command) for ident in sorted(suite.cases) if not args.cases or ident in args.cases
+               for command in COMMANDS if command in wanted and command in suite.cases[ident]["commands"]]
+    interrupted = False
     with tempfile.TemporaryDirectory(prefix="review-bench-") as workdir:
-        for ident in sorted(suite.cases):
-            if args.cases and ident not in args.cases:
-                continue
-            case = suite.cases[ident]
-            for command in [c for c in COMMANDS if c in wanted and c in case["commands"]]:
-                runs.append(run_case(case, suite.labels[ident], suite.stubs.get(ident), command, options,
+        try:
+            for ident, command in planned:
+                runs.append(run_case(suite.cases[ident], suite.labels[ident], suite.stubs.get(ident), command, options,
                                      workdir, allowance))
+        except KeyboardInterrupt:
+            # The runs already made, and paid for, are kept; the results say the run was cut short.
+            interrupted = True
     for name, rows in external:
         runs.extend(row for row in rows if not args.cases or row["case"] in args.cases)
     return {"schema": RESULTS, "suite": {"path": str(suite.directory), **suite.roster()}, "mode": mode,
@@ -935,8 +971,13 @@ def run_suite(args):
             "options": {"commands": wanted, "cases": args.cases or None, "history_signals": args.history_signals,
                         "pre_existing_advisories": args.pre_existing_advisories, "token_cap": args.token_cap,
                         "monthly_allowance": monthly, "cache": "reused" if args.cache_dir else "fresh",
-                        "max_input_tokens": args.max_input_tokens},
+                        "max_input_tokens": args.max_input_tokens,
+                        # The settings a real review took from the operator, which change what it checks and sends.
+                        "settings": ({name: os.environ[name] for name in PROVIDER_SETTINGS
+                                      if name in os.environ and name not in ("REVIEW_LOGIN_DIR", "CURSOR_CONFIG_DIR")}
+                                     if mode == "real" else {})},
             "estimated_input_tokens_sent": allowance.spent,
+            "interrupted": interrupted, "planned_runs": len(planned),
             "started": started, "finished": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "runs": runs, "scorecard": scorecard(runs, args.price)}
 
@@ -954,6 +995,13 @@ def flat(row, prefix=""):
 
 def compare(baseline, candidate):
     """Metric changes per scorecard row, only between two runs of the same roster."""
+    try:
+        return compared(baseline, candidate)
+    except (KeyError, TypeError, AttributeError) as err:
+        raise BenchError(f"a results file is incomplete ({type(err).__name__}: {err})") from None
+
+
+def compared(baseline, candidate):
     if baseline.get("schema") != RESULTS or candidate.get("schema") != RESULTS:
         raise BenchError(f"both files must be {RESULTS} results")
     if baseline["suite"]["digest"] != candidate["suite"]["digest"]:

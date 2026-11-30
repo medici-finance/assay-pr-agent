@@ -302,6 +302,22 @@ class IsolationTests(unittest.TestCase):
             self.assertNotIn(CANARY, prompt)
             self.assertIn("return x + 1", prompt)
 
+    def test_a_head_that_holds_the_suite_is_not_replayed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source, base, head, _ = self.source_repository(tmp)
+            row = case("late", source={"git": {"repository": "self", "base": base, "head": head}})
+            suite = write_suite(source / "bench" / "dev", [row], [label("late", note=CANARY)])
+            git(source, "add", "bench")
+            git(source, "commit", "-qm", "Add the suite")
+            row["source"]["git"]["head"] = git(source, "rev-parse", "HEAD")
+            (suite / "cases" / "late.json").write_text(json.dumps(row))
+            with patch.dict(os.environ, {"GIT_DIR": str(Path(tmp) / "elsewhere")}):
+                code, _, _ = run("run", "--suite", str(suite), "--out", str(Path(tmp) / "out"))
+            results = json.loads((Path(tmp) / "out" / "results.json").read_text())
+        self.assertEqual(code, 0)
+        self.assertEqual(results["runs"][0]["outcome"], "skipped")
+        self.assertIn("holds the suite's own directory 'bench/dev'", results["runs"][0]["reason"])
+
     def test_a_hook_environment_cannot_point_the_build_at_another_repository(self):
         with tempfile.TemporaryDirectory() as tmp:
             source, base, head, _ = self.source_repository(tmp)
@@ -326,13 +342,14 @@ class IsolationTests(unittest.TestCase):
                     "REVIEW_HISTORY_SIGNALS": "1", "CURSOR_API_KEY": "c", "ANTHROPIC_API_KEY_FILE": "/k",
                     "REVIEW_PROVIDER": "claude", "REVIEW_MODEL": "m", "REVIEW_STATE_DIR": "/s"}
         stub = bench.review_env("stub", operator, Path("/tmp/state"), Path("/tmp/shim"))
+        quiet = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
         self.assertEqual(stub, {"PATH": "/tmp/shim" + os.pathsep + "/usr/bin", "HOME": "/home/x",
-                                "REVIEW_PROVIDER": "cursor", "REVIEW_STATE_DIR": "/tmp/state"})
+                                "REVIEW_PROVIDER": "cursor", "REVIEW_STATE_DIR": "/tmp/state", **quiet})
         real = bench.review_env("real", operator, Path("/tmp/state"), Path("/tmp/shim"))
         # The review's state is the run's fresh one even in real mode; only the login is the operator's.
         self.assertEqual(real, {"PATH": "/usr/bin", "HOME": "/home/x", "CURSOR_API_KEY": "c", "ANTHROPIC_API_KEY_FILE": "/k",
                                 "REVIEW_PROVIDER": "claude", "REVIEW_MODEL": "m", "REVIEW_STATE_DIR": "/tmp/state",
-                                "REVIEW_LOGIN_DIR": "/s/provider-login"})
+                                "REVIEW_LOGIN_DIR": "/s/provider-login", **quiet})
         del operator["REVIEW_STATE_DIR"]
         self.assertEqual(bench.review_env("real", operator, Path("/tmp/state"), Path("/tmp/shim"))["REVIEW_LOGIN_DIR"],
                          "/home/x/.local/state/cursor-review/provider-login")
@@ -480,6 +497,40 @@ class ScoringTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("an external result is an object", err)
         replay.assert_not_called()
+
+    def test_external_usage_latency_and_names_are_checked(self):
+        for data in ({"findings": [], "usage": {"input": "1200"}}, {"findings": [], "latency_seconds": "3"},
+                     {"findings": [], "usage": {"tokens": 3}}, {"findings": ["x"]}):
+            with self.subTest(data=data), tempfile.TemporaryDirectory() as tmp:
+                (Path(tmp) / "regular-off-by-one.json").write_text(json.dumps(data))
+                code, _, err = run("run", "--suite", str(DEVELOPMENT), "--case", "regular-off-by-one", "--external", f"o={tmp}")
+                self.assertEqual(code, 2, err)
+        with tempfile.TemporaryDirectory() as tmp:
+            code, _, err = run("run", "--suite", str(DEVELOPMENT), "--external", f"o={tmp}", "--external", f"o={tmp}")
+        self.assertEqual(code, 2)
+        self.assertIn("each --external NAME may be given once", err)
+
+    def test_an_interrupted_run_keeps_the_runs_it_made(self):
+        made = []
+
+        def replay(*args):
+            if made:
+                raise KeyboardInterrupt
+            made.append(args)
+            return {"case": args[0]["id"], "command": args[3], "outcome": "reviewed"}
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(bench, "run_case", side_effect=replay):
+            code, out, _ = run("run", "--suite", str(DEVELOPMENT), "--case", "regular-off-by-one", "--out", tmp)
+            results = json.loads((Path(tmp) / "results.json").read_text())
+        self.assertEqual(code, 0)
+        self.assertEqual((results["interrupted"], len(results["runs"]), results["planned_runs"]), (True, 1, 3))
+        self.assertIn("Interrupted: 1 of 3 planned runs", out)
+
+    def test_compare_reports_an_incomplete_results_file(self):
+        with self.assertRaisesRegex(bench.BenchError, "incomplete"):
+            bench.compare({"schema": bench.RESULTS}, {"schema": bench.RESULTS})
+        with self.assertRaisesRegex(bench.BenchError, "incomplete"):
+            bench.compare([], {})
 
     def test_a_relative_repository_path_is_read_from_where_the_bench_started(self):
         with tempfile.TemporaryDirectory() as tmp:
