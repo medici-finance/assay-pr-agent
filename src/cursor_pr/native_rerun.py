@@ -201,13 +201,17 @@ def notify_failure(database, project, job, reason="review"):
             return False  # Already noticed.
         try:
             post_comment(project, number, notice_text(head, reason), expected)
-        except Exception:
-            release_notice(database, job, head)
-            raise
+        except Exception as error:
+            try:
+                release_notice(database, job, head)
+            except Exception:
+                log.warning("Native check rerun %d for %s #%d: its notice claim could not be released",
+                            -comment, project.key, number)
+            raise error
         return True
-    except Exception:  # A notice is best effort: it must never end the child's report or the poller's cycle.
-        log.warning("Native check rerun %d for %s #%d failed and its notice could not be posted",
-                    -comment, project.key, number)
+    except Exception as error:  # A notice is best effort: it must never end the child's report or the cycle.
+        log.warning("Native check rerun %d for %s #%d failed and its notice could not be posted (%s)",
+                    -comment, project.key, number, type(error).__name__)
         return False
 
 

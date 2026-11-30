@@ -1331,11 +1331,26 @@ def confirm_repository(args, head):
         binding = native_rerun.pull_binding(project, int(args.change.rsplit("#", 1)[1]), expected)
     except (httpx.HTTPError, KeyError, TypeError, ValueError, OSError) as err:
         raise ReviewError("The change's repository could not be confirmed") from err
-    if binding != (expected, head):
+    if binding[0] != expected:
         raise ReviewError("The change's repository is not the one the rerun was signed for")
+    if binding[1] != head:
+        raise ReviewError(MOVED)
 
 
 MOVED = "Forge change moved from the requested head"
+
+
+def settle_published(args):
+    if not getattr(args, "own_row", False):
+        return
+    try:
+        with open_queue(args) as db, db:
+            db.execute("""UPDATE requests SET status=fallback_status, head=fallback_head, prepared=NULL,
+                fallback_head=NULL, fallback_status=NULL
+                WHERE project=? AND number=? AND comment=? AND status='started' AND fallback_status IS NOT NULL""",
+                       request_row(args))
+    except (sqlite3.Error, ValueError, OSError) as err:
+        print(f"cursor-review: could not record how the review ended: {err}", file=sys.stderr)
 
 
 def settle_failure(args, error=None):
@@ -1343,6 +1358,10 @@ def settle_failure(args, error=None):
     summary, as a comment request does; one that posted no check says on the pull request that it failed."""
     native = request_row(args)[2] < 0
     posted = getattr(args, "check_posted", False)
+    if native and posted:
+        # Its check is on the pull request: settle to the published summary now, so a poller that gets no
+        # report from this process cannot mark the rerun failed.
+        settle_published(args)
     settle(args, "failed", require_check=native and not posted)
     if native and getattr(args, "own_row", False) and not posted:
         # Only this process knows it posted no check.

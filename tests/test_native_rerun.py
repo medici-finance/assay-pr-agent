@@ -214,9 +214,9 @@ class NativeRerunTests(unittest.TestCase):
         args.forge_project = self.project
         with patch.object(native_rerun, "pull_binding", return_value=(43, self.head)):
             cli.confirm_repository(args, self.head)
-        for binding in ((44, self.head), (43, "b"*40)):
+        for binding, message in (((44, self.head), "repository"), ((43, "b"*40), "moved")):
             with self.subTest(binding=binding), patch.object(native_rerun, "pull_binding", return_value=binding), \
-                 self.assertRaisesRegex(cli.ReviewError, "repository"):
+                 self.assertRaisesRegex(cli.ReviewError, message):
                 cli.confirm_repository(args, self.head)
 
     def test_child_checks_the_repository_again_before_publishing(self):
@@ -348,8 +348,40 @@ class NativeRerunTests(unittest.TestCase):
                                         "--request", self.project.key, "3", "-82"])
         args.own_row, args.check_posted = True, True
         cli.settle_failure(args)
+        # Settled to its published summary at once, so a poller that gets no report cannot mark it failed.
         with sqlite3.connect(self.jobs.path) as db:
-            self.assertEqual(db.execute("SELECT status, fallback_status FROM requests").fetchone(), ("started", "reviewed"))
+            self.assertEqual(db.execute("SELECT status FROM requests").fetchone(), ("reviewed",))
+        self.assertEqual(self.jobs.finish(self.job, "failed"), "reviewed")
+
+    def test_a_head_moved_before_publication_is_reported_as_moved(self):
+        args = cli.parser().parse_args(["--change", "acme/repo#3", "--post", "--expected-repository-id", "43"])
+        args.forge_project = self.project
+        with patch.object(native_rerun, "pull_binding", return_value=(43, "b"*40)), \
+             self.assertRaisesRegex(cli.ReviewError, cli.MOVED):
+            cli.confirm_repository(args, self.head)
+        with patch.object(native_rerun, "pull_binding", return_value=(None, self.head)), \
+             self.assertRaisesRegex(cli.ReviewError, "repository"):
+            cli.confirm_repository(args, self.head)
+
+    def test_a_skipped_check_is_not_blamed_on_check_publication(self):
+        native_rerun.enqueue(self.state, self.request())
+        report = dict(state="reviewed", publication="posted-or-already-present", forge_status="skipped",
+                      head=self.head)
+        since = {self.project.key: datetime(2026, 1, 1, tzinfo=timezone.utc)}
+        with patch("cursor_pr.poll.poll_project"), patch.object(native_rerun, "still_authorized", return_value=True), \
+             patch("cursor_pr.poll.supervised", return_value=json.dumps(report).encode()), \
+             patch.object(native_rerun, "notify_failure") as notify:
+            cycle(self.projects, self.state, self.jobs, since)
+        self.assertEqual(notify.call_args.args[3], "review")
+
+    def test_a_failed_claim_release_keeps_the_post_error(self):
+        native_rerun.enqueue(self.state, self.request())
+        with patch.object(native_rerun, "current_repository_id", return_value=43), \
+             patch.object(native_rerun, "post_comment", side_effect=httpx.ReadTimeout("slow")), \
+             patch.object(native_rerun, "release_notice", side_effect=OSError("read-only")), \
+             self.assertLogs(native_rerun.log, "WARNING") as logs:
+            self.assertFalse(native_rerun.notify_failure(self.jobs.path, self.project, self.job))
+        self.assertTrue(any("ReadTimeout" in line for line in logs.output), logs.output)
 
     def test_a_failed_rerun_posts_one_comment_naming_its_head(self):
         # Revision 3 step-back: the notice is a comment, which cannot satisfy or block a required check.

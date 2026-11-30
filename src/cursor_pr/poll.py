@@ -629,6 +629,7 @@ def run_review(project, number, state, tier="regular", comment=None, *, private_
     # A native rerun also needs its replacement check on the change, not only the summary.
     if outcome is not None:
         outcome["check_posted"] = report.get("forge_status") == "posted"
+        outcome["check_failed"] = report.get("forge_status") == "failed"
     status = review_outcome(report, require_check=native)
     # A published summary names its head, as before; a native rerun without its check settles nothing.
     head = report.get("head") if (status != "failed" if native else published) else None
@@ -992,7 +993,7 @@ def dispatch_review(project, state, jobs, job, runner, ack, *, allowed):
     if native and status == "failed" and outcome.get("check_posted") is False:
         # The child reported that it posted no check. A refused rerun, or a child that ended without a
         # report (it may have posted its check, or reported its own failure), changes nothing here.
-        native_rerun.notify_failure(jobs.path, project, job, "check")
+        native_rerun.notify_failure(jobs.path, project, job, "check" if outcome.get("check_failed") else "review")
     return status
 
 
