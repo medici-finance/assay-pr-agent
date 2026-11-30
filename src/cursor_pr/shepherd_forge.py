@@ -8,8 +8,7 @@ import httpx
 from . import shepherd_behavior
 from .source import valid_sha
 
-# The pipeline-wide test report is repair context only: it names no job, so it never decides
-# whether remaining feedback repeats an earlier repair.
+# The pipeline-wide test report is advisory: it cannot attribute a failure to a particular job.
 TEST_REPORT = "Failed test cases: "
 
 
