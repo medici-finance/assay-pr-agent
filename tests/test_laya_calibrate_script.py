@@ -393,6 +393,24 @@ class CalibrateScriptTests(unittest.TestCase):
         calls, _, _ = self.prune("--yes", records=[("calibration-job", f"elsewhere {self.B}\n")])
         self.assertEqual(sorted(self.removed(calls)), sorted([self.B, self.C, self.D]))
 
+    def test_a_record_that_cannot_be_read_stops_the_prune(self):
+        for text in ("", "pr-agent\n"):
+            calls, done, _ = self.prune("--yes", code=1, records=[("calibration-job", text)])
+            self.assertEqual(self.removed(calls), [], repr(text))
+            self.assertIn("./calibration-job cannot be read", done.stderr)
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "calibration-job").mkdir()
+            done = subprocess.run(["sh", str(SCRIPT), "prune", "--yes"], cwd=tmp, capture_output=True, text=True,
+                                  timeout=30, env={**os.environ, "PATH": f"{tmp}/none:/usr/bin:/bin"})
+            self.assertEqual(done.returncode, 1, done.stderr)
+            self.assertIn("./calibration-job cannot be read", done.stderr)
+
+    def test_names_from_the_volume_are_not_globbed_or_split_on_spaces(self):
+        calls, _, _ = self.run_script(
+            "prune", "--yes", files=[("calibration-job", f"pr-agent {self.B}\n")],
+            env={"STUB_DIRS": f"/data/*\n/data/x {self.C}\n/data/{self.C}\n", "STUB_JOB_UIDS": ""})
+        self.assertEqual(self.removed(calls), [self.C])
+
     def test_a_failed_job_listing_removes_nothing(self):
         calls, _, _ = self.prune("--yes", code=1, fail="get jobs -o jsonpath=")
         self.assertEqual(self.removed(calls), [])

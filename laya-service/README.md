@@ -412,12 +412,15 @@ and changes nothing after it:
   stored, then restarts laya, which reads the file only at start.
 - `prune` lists the result directories on the volume that no Job owns any more, and
   `prune --yes` removes them. Kubernetes removes a finished Job a week after it finishes
-  (`ttlSecondsAfterFinished: 604800` in the manifest), scheduled or by hand, but the job's volume
-  keeps its `/data/<uid>/` directory. `prune` lists those directories through a helper pod, then
+  (`ttlSecondsAfterFinished: 604800` in the manifest), and the CronJob keeps only its last three
+  successful and three failed runs (`successfulJobsHistoryLimit`, `failedJobsHistoryLimit`), so a
+  scheduled run's Job can go sooner. The job's volume keeps its `/data/<uid>/` directory either
+  way. `prune` lists those directories through a helper pod, then
   every Job in the namespace by UID, and picks only directories named like a UID that match no
   Job and that neither `calibration-job` nor `calibration.json.job` here names. A directory not
   named like a UID is left alone. It lists the directories before the Jobs, so a Job created
-  between the two lookups is never taken for a gone one, and a failed lookup removes nothing.
+  between the two lookups is never taken for a gone one. A failed lookup, or a record here that
+  exists but cannot be read, removes nothing.
   Run it from the directory you run `start` in, so the result you are about to fetch or install
   stays even after its Job is removed. The job does no pruning itself: it has no API access, so
   it cannot tell which results still belong to a Job.

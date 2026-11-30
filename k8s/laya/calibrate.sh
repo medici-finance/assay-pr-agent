@@ -34,6 +34,7 @@ HELPER_STARTED=""
 HELD=""  # the UID of a Job this start created suspended and has not released yet
 RELEASING=""  # the UID of the Job being unsuspended, while the patch is in flight
 BODY=""
+RECORD=""  # the temporary record, until it is renamed into place
 HINT="kubectl -n $NS delete job $JOB"
 
 k() { kubectl -n "$NS" "$@"; }
@@ -73,6 +74,7 @@ cleanup() {
 	# Stopped while releasing: whether the Job runs is not known here.
 	[ -z "$RELEASING" ] || echo "stopped while starting $JOB ($RELEASING): if it is still Suspended, $HINT" >&2
 	[ -z "$TMP" ] || rm -f "$TMP"
+	[ -z "$RECORD" ] || rm -f "$RECORD"
 	[ -z "$RENDERED" ] || rm -f "$RENDERED" "$RENDERED.suspended"
 }
 
@@ -201,14 +203,18 @@ start() {
 	# cannot be written, nothing is released, and the cleanup gives the name back. The examples
 	# follow, so they are this record's.
 	# Checked again here, just before each move: one made a directory meanwhile is refused too.
-	record=""
-	if ! record=$(mktemp ./calibration-job.XXXXXX) || ! printf '%s %s\n' "$NS" "$uid" >"$record" ||
-		! (regular_or_absent calibration-job examples.jsonl) || ! mv -f "$record" calibration-job; then
-		rm -f "${record:-}"
+	if ! RECORD=$(mktemp ./calibration-job.XXXXXX) || ! printf '%s %s\n' "$NS" "$uid" >"$RECORD" ||
+		! (regular_or_absent calibration-job examples.jsonl) || ! mv -f "$RECORD" calibration-job; then
 		echo "could not write ./calibration-job: $JOB ($uid) not started" >&2
 		exit 1
 	fi
-	mv -f "$TMP" examples.jsonl
+	RECORD=""
+	if ! mv -f "$TMP" examples.jsonl; then
+		# The cleanup deletes the held Job: a record left naming it would point at nothing.
+		rm -f calibration-job
+		echo "could not write ./examples.jsonl: $JOB ($uid) not started" >&2
+		exit 1
+	fi
 	TMP=""
 	HELD=""
 	RELEASING=$uid
@@ -296,10 +302,15 @@ install() {
 	k rollout restart deploy/laya
 }
 
-# kept_uid FILE: the UID a local record names in this namespace, empty when there is none.
+# kept_uid FILE: the UID a local record names in this namespace, empty when there is none. A
+# record that is there but cannot be read stops the prune: what it protects is not known.
 kept_uid() {
-	[ -f "$1" ] || return 0
-	read -r ns uid <"$1" || [ -n "${uid:-}" ] || return 0
+	[ -e "$1" ] || [ -L "$1" ] || return 0
+	ns="" uid=""
+	if [ ! -f "$1" ] || ! { read -r ns uid <"$1" || [ -n "$uid" ]; } || [ -z "$uid" ]; then
+		echo "./$1 cannot be read: nothing pruned" >&2
+		exit 1
+	fi
 	[ "$ns" != "$NS" ] || printf '%s\n' "$uid"
 }
 
@@ -307,7 +318,13 @@ kept_uid() {
 # finishes (ttlSecondsAfterFinished, in the manifest). A directory goes only when no Job in the
 # namespace has its UID and no record here names it; anything not named like a UID stays.
 prune() {
-	keep=$(kept_uid calibration-job; kept_uid calibration.json.job)
+	keep=$(kept_uid calibration-job) && keep2=$(kept_uid calibration.json.job) || exit 1
+	keep="$keep
+$keep2"
+	# Names from the volume are split on newlines only and never globbed.
+	set -f
+	IFS='
+'
 	helper_up
 	# The directories first, then the Jobs: a Job created between the two lookups is in the
 	# second, and its directory, if any, in neither.
@@ -316,12 +333,14 @@ prune() {
 	# its result.
 	uids=$(k get jobs -o jsonpath='{range .items[*]}{.metadata.uid}{"\n"}{end}')
 	stale=""
+	# shellcheck disable=SC2086 # split on the newlines find prints, with globbing off
 	for d in $dirs; do
 		case "$d" in /data/*) ;; *) continue ;; esac
 		name=${d#/data/}
 		printf '%s\n' "$name" | grep -Eqx '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' || continue
 		printf '%s\n' "$uids" "$keep" | grep -Fqx -e "$name" && continue
-		stale="$stale $name"
+		stale="$stale
+$name"
 	done
 	if [ -z "$stale" ]; then
 		echo "no result directory without a Job" >&2
