@@ -218,11 +218,13 @@ def nested_reference(document, validator, omit=()):
 
 def foreign_base(path, document):
     """Whether an embedded resource could take the place of the configuration schema for a reference."""
-    for child in nested_schemas(document, dialect(document), skip=()):
+    validator = dialect(document)
+    for child in nested_schemas(document, validator, skip=()):
         if "$schema" in child:
             return True  # An embedded resource in another dialect is read by rules not followed here.
         identifier = child.get("$id")
-        if identifier is None:
+        if identifier is None or (validator is Draft7Validator and isinstance(child.get("$ref"), str)):
+            # Draft 7 ignores every keyword beside $ref, $id included.
             continue
         if not isinstance(identifier, str):
             return True
@@ -621,13 +623,7 @@ async def compare(forge, number, head, selected, result):
             if not (rows or overlap):
                 negatives.append(sibling)
                 continue
-            # Confirm both snapshots now, so a result kept when the deadline ends the run still holds.
-            if await forge.snapshot(number) != sibling:
-                result["stale"] += 1
-                continue
-            if await forge.snapshot(current.number) != current or await forge.target_tip(current) != tip:
-                drop_results(result)
-                return
+            # The final pass confirms this sibling, the change and the target once for every candidate.
             if overlap:
                 result["overlap"] = result.get("overlap", 0) + overlap
             # Every confirmed row is kept until the final recheck: the row limit applies to what survives.
@@ -715,6 +711,11 @@ async def within_deadline(work, result, deadline=None):
         result.pop("siblings_unread", None)
     except TimeoutError:
         result["timed_out"] = True
+    except Capped:
+        raise  # Disclosed as the coverage limit.
+    except (httpx.HTTPError, ReviewError, OSError):
+        result["read_failed"] = True
+        raise
     finally:
         if not finished:
             # The deadline or a read error ended the run before its final read of the change and the
@@ -779,9 +780,11 @@ def summary(result):
         if result.get("siblings_unread"):
             rest = " before it read the sibling changes"
         lines.append(f"Sibling configuration comparison did not finish: it reached its time limit{rest}.")
-        if count := result.get("unconfirmed"):
-            lines.append(f"Sibling configuration comparison left out {count} advisory(ies) not confirmed against "
-                         "the final target.")
+    elif result.get("read_failed"):
+        lines.append("Sibling configuration comparison did not finish: a forge read failed.")
+    if count := result.get("unconfirmed"):
+        lines.append(f"Sibling configuration comparison left out {count} advisory(ies) not confirmed against "
+                     "the final target.")
     if result["capped"]:
         lines.append("Sibling configuration comparison reached its coverage limit.")
     if result.get("indirection"):

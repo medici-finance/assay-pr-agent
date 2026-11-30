@@ -163,7 +163,14 @@ def gitlab_source_ref(client, headers, base, slug, number, head):
     return {"ref": ref}
 
 
-def post(address, value, project, *, before_post=None):
+def check_runs_endpoint(slug, repository=None):
+    """A rerun signed for a repository ID publishes by that ID, so a rename cannot redirect its check."""
+    if repository is not None:
+        return f"https://api.github.com/repositories/{int(repository)}/check-runs"
+    return f"https://api.github.com/repos/{slug}/check-runs"
+
+
+def post(address, value, project, *, before_post=None, repository=None):
     """Apply the comment publication policy before creating a status on the reviewed head."""
     number = int(address.rsplit("#", 1)[1])
     url = value["source"]
@@ -173,7 +180,7 @@ def post(address, value, project, *, before_post=None):
     withheld = withheld_identifiers(project.visibility)
     title, detail, head = facts(value, withheld=withheld)
     if provider == "github":
-        endpoint = f"https://api.github.com/repos/{slug}/check-runs"
+        endpoint = check_runs_endpoint(slug, repository)
         body = github(value, url, title, detail, head, withheld=withheld)
         output = body["output"]
         checked = [output["title"], output["summary"]]
@@ -205,7 +212,8 @@ def outcome(args, value, *, before_post=None):
             and (getattr(args, "forge_status", False) or os.getenv("REVIEW_FORGE_STATUS") == "1")):
         return "skipped"
     try:
-        post(args.change, value, getattr(args, "forge_project", None), before_post=before_post)
+        post(args.change, value, getattr(args, "forge_project", None), before_post=before_post,
+             repository=getattr(args, "expected_repository_id", None))
     # Optional output must not fail a review, whatever the transport or the forge answer was.
     except Exception as error:
         reason = str(error) if isinstance(error, ReviewError) else (
