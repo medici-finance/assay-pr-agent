@@ -352,7 +352,7 @@ and `calibration.json` there, mode 0600), with the CronJob suspended:
 ```sh
 REPO=/path/to/assay-pr-agent; mkdir -p ~/laya-calibration && cd ~/laya-calibration
 "$REPO"/k8s/laya/calibrate.sh start      # export, copy, start the fit
-kubectl -n pr-agent logs -f --pod-running-timeout=5m job/laya-calibrate-now   # read the report
+kubectl -n "${LAYA_NAMESPACE:-pr-agent}" logs -f --pod-running-timeout=5m job/laya-calibrate-now  # the report
 "$REPO"/k8s/laya/calibrate.sh fetch      # once the job completed
 "$REPO"/k8s/laya/calibrate.sh install    # into the ConfigMap; restarts laya
 ```
