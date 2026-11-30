@@ -553,6 +553,7 @@ class AutomaticPreferenceTests(unittest.TestCase):
             with closing(sqlite3.connect(self.jobs.path)) as db:
                 self.assertFalse(auto_preferences.boundary_pending(db, project, 3))
         self.change_closed.return_value = True
+        self.jobs.confirmed_open.clear()  # The recheck delay after the open read has passed.
         with patch("cursor_pr.discovery.open_changes", return_value=([], True)):
             poll_project(project, self.jobs, self.since[project.key])
         self.assertIsNone(self.jobs.auto_preference(project, 3))
@@ -637,7 +638,7 @@ class AutomaticPreferenceTests(unittest.TestCase):
             auto_preferences.reconcile_open(db, self.project, set(numbers), True)
         read = []
 
-        def unknown(number):
+        def unknown(number, **_):
             read.append(number)
             return None  # Every read fails, as for deleted changes.
 
@@ -651,7 +652,7 @@ class AutomaticPreferenceTests(unittest.TestCase):
             auto_preferences.reconcile_open(db, self.project, set(numbers), True)
         clock, read = [100.0], []
 
-        def slow(number):
+        def slow(number, **_):
             read.append(number)
             clock[0] += 5  # Each read runs to its own time limit.
             return None
@@ -659,6 +660,53 @@ class AutomaticPreferenceTests(unittest.TestCase):
         with patch("cursor_pr.poll.time.monotonic", side_effect=lambda: clock[0]):
             self.jobs.subscribed_changes(self.project, [], True, confirm=slow)
         self.assertEqual(len(read), 2)
+
+    def test_unresolved_setting_command_keeps_the_reopening_boundary_open(self):
+        project, since = self.gitlab_reopened()
+        stop = self.note("/review unsubscribe", 1, project=project)
+        status = self.note("/review status", 2, project=project)
+
+        def verify(_project, _number, note, _since, **_):
+            if note["databaseId"] == 1:
+                raise ReviewError("note read failed")
+            return since.timestamp() + 2
+
+        with patch("cursor_pr.discovery.exact_gitlab_time", side_effect=verify), \
+                closing(sqlite3.connect(self.jobs.path)) as db, self.assertLogs("cursor_pr.discovery", level="ERROR"):
+            _, verified = auto_preference_commands(project, 3, [stop, status], db, since)
+            self.assertFalse(verified)
+            self.assertTrue(auto_preferences.boundary_pending(db, project, 3))
+
+    def test_a_change_confirmed_open_is_not_read_again_every_cycle(self):
+        with closing(sqlite3.connect(self.jobs.path)) as db:
+            auto_preferences.reconcile_open(db, self.project, {3}, True)
+        clock, read = [100.0], []
+
+        def still_open(number, **_):
+            read.append(number)
+            return False
+
+        with patch("cursor_pr.poll.time.monotonic", side_effect=lambda: clock[0]):
+            for _ in range(3):
+                self.jobs.subscribed_changes(self.project, [], True, confirm=still_open)
+            clock[0] += self.jobs.CLOSURE_RECHECK_SECONDS
+            self.jobs.subscribed_changes(self.project, [], True, confirm=still_open)
+        self.assertEqual(read, [3, 3])
+
+    def test_each_closure_read_gets_only_the_time_left(self):
+        numbers = [1, 2]
+        with closing(sqlite3.connect(self.jobs.path)) as db:
+            auto_preferences.reconcile_open(db, self.project, set(numbers), True)
+        clock, limits = [100.0], []
+
+        def slow(number, *, timeout):
+            limits.append(timeout)
+            clock[0] += 8
+            return None
+
+        with patch("cursor_pr.poll.time.monotonic", side_effect=lambda: clock[0]):
+            self.jobs.subscribed_changes(self.project, [], True, confirm=slow)
+        self.assertEqual(limits, [5, 2])
 
     def test_retarget_during_prepublication_command_refresh(self):
         # A later commit on the same target branch is no reason to refuse (the review stays bound to the

@@ -76,6 +76,7 @@ class Jobs:
         self.deferred_preference_cursor = ("", 0)
         self.deferred_note_cursors = {}
         self.closure_cursor = {}
+        self.confirmed_open = {}  # (project, number): when a read last showed a missing change open.
         # The writer authorization queue: when each (project, change, author) was last attempted, or
         # first seen, by a counter that only grows.
         self.read_order = {}
@@ -217,6 +218,8 @@ class Jobs:
     # time those reads share. Each read can take its own five seconds.
     CLOSURE_READS = 8
     CLOSURE_SECONDS = 10
+    # A change whose read showed it open although a listing left it out is read again only after this.
+    CLOSURE_RECHECK_SECONDS = 600
 
     def subscribed_changes(self, project, numbers, complete=None, *, confirm=None):
         open_numbers = set(numbers)
@@ -237,12 +240,20 @@ class Jobs:
                     offset = bisect_right(missing, self.closure_cursor.get(project.key, 0))
                     deadline = time.monotonic() + self.CLOSURE_SECONDS
                     confirmed = set()
-                    for number in (missing[offset:] + missing[:offset])[:self.CLOSURE_READS]:
-                        if time.monotonic() >= deadline:
+                    now = time.monotonic()
+                    due = [number for number in missing[offset:] + missing[:offset]
+                           if self.confirmed_open.get((project.key, number), now - self.CLOSURE_RECHECK_SECONDS)
+                           <= now - self.CLOSURE_RECHECK_SECONDS]
+                    for number in due[:self.CLOSURE_READS]:
+                        left = deadline - time.monotonic()
+                        if left <= 0:
                             break
                         self.closure_cursor[project.key] = number
-                        if confirm(number) is True:
+                        closed = confirm(number, timeout=min(5, left))
+                        if closed is True:
                             confirmed.add(number)
+                        elif closed is False:
+                            self.confirmed_open[project.key, number] = time.monotonic()
                 auto_preferences.reconcile_open(db, project, open_numbers, complete, confirmed=confirmed)
             preferences = db.execute("""SELECT number, preference, actor FROM automatic_review_preferences
                                       WHERE project=?""", (project.key,)).fetchall()
