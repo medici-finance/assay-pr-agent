@@ -776,6 +776,8 @@ def review_options(project, state, tier, private_budget=None):
         argv.append("--pre-existing-advisories")
     if not own and os.getenv("REVIEW_PROPOSED_GUIDANCE_PASS") == "1":
         argv.append("--proposed-guidance-pass")
+    if not own and os.getenv("REVIEW_CLAIM_CHECKS", "1").strip() == "0":
+        argv.append("--no-claim-checks")
     if not own and os.getenv("REVIEW_HISTORY_SIGNALS") == "1":
         argv.append("--history-signals")
     if own:

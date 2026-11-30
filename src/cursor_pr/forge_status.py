@@ -9,6 +9,7 @@ from urllib.parse import quote, urlsplit
 import httpx
 
 from . import severity
+from .receipt import attribution as footer_line
 from .gitlab_tls import client_options
 from .scanners import fence, safe_path
 from .source import ReviewError, check_publication, reviewer_token, withheld_identifiers
@@ -109,10 +110,16 @@ def request_external_id(args, head):
     return rerun_external_id(-int(request[2]), head)
 
 
+def attribution(value):
+    """The posted comment's attribution line: the agent version and the models the review used, names quoted."""
+    receipt = value.get("receipt")
+    return "\n\n" + footer_line(receipt) if isinstance(receipt, dict) and "agent_version" in receipt else ""
+
+
 def github(value, url, title, detail, head, *, withheld=(), external_id=None):
     body = {"name": NAME, "head_sha": head, "status": "completed",
             "conclusion": "success" if value["state"] in COMPLETE else "failure", "details_url": url,
-            "output": {"title": title, "summary": f"Assay PR Agent review of {head}\n\n{detail}",
+            "output": {"title": title, "summary": f"Assay PR Agent review of {head}\n\n{detail}{attribution(value)}",
                        "annotations": annotations(value, withheld=withheld)}}
     if external_id is not None:
         body["external_id"] = external_id  # Lets a failed rerun tell its own check from another review's.

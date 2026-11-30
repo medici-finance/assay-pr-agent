@@ -49,6 +49,10 @@ FIELDS = (
      "help": "When a change edits an applicable .assay-review.md, one more model pass uses the change's own rules and "
              "the comment shows how its findings differ. It never affects the result and uses tokens of its own.",
      "kind": "choice", "default": "0", "choices": (("0", "Off"), ("1", "Run the advisory pass"))},
+    {"name": "REVIEW_CLAIM_CHECKS", "section": "Timing and limits", "label": "Checks of a change's own claims",
+     "help": "Deterministic advisories, at no model tokens, when a description claims tests that are missing, the "
+             "change edits areas its description does not name, or added code is a placeholder. They never affect the result.",
+     "kind": "choice", "default": "1", "choices": (("1", "On"), ("0", "Off"))},
     {"name": "REVIEW_HISTORY_SIGNALS", "section": "Timing and limits", "label": "Churn and revert history signals",
      "help": "Experimental. Adds advisories about changed files with many recent commits or authors, or with recent "
              "revert or hot-fix commits, read from at most 90 days of local Git history up to the change's base. "
@@ -221,6 +225,7 @@ VALIDATORS = {
     "REVIEW_SYNC_SECONDS": plain(setup.number), "REVIEW_QUALGEN_INTERVAL_SECONDS": plain(setup.nonnegative),
     "REVIEW_OSV_DOWNLOAD_DATABASES": plain(choice(("1", "0"))), "REVIEW_PROPOSED_GUIDANCE_PASS": plain(choice(("0", "1"))),
     "REVIEW_HISTORY_SIGNALS": plain(choice(("0", "1"))), "REVIEW_MODEL": model,
+    "REVIEW_CLAIM_CHECKS": plain(choice(("1", "0"))),
     "REVIEW_CURSOR_TEAM_ID": cursor_team, "REVIEW_OPERATOR": operator,
     APP_ID: plain(lambda value: setup.number(value).lstrip("0")),
     INSTALL_ID: plain(lambda value: setup.number(value).lstrip("0"))}

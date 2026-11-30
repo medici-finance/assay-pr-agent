@@ -16,7 +16,7 @@ import time
 
 import httpx
 
-from . import failures, gitlab_tls, shepherd_behavior
+from . import buildinfo, failures, gitlab_tls, providers, receipt, shepherd_behavior
 from .setting_references import repeated_notice, resolved_groups
 from .config import load_config
 from .credentials import private_directory, durable_private_file, validate_token
@@ -34,6 +34,25 @@ from .shepherd_settings import SettingsUnavailable, ensure_current, locked_setti
 
 log = logging.getLogger(__name__)
 
+
+
+def repair_agent(commit, result):
+    """What the repair notice names: the agent version, the provider and the model(s) that proposed `commit`."""
+    models = result.models if isinstance(getattr(result, "models", None), tuple) else ()
+    names = [name for name in models if isinstance(name, str) and name]
+    configured = providers.public_model(os.getenv("REVIEW_MODEL") or "") or ""
+    if not names and configured and configured.lower() != "auto":
+        names = [configured]
+    return {"commit": commit, "agent_version": buildinfo.version(), "provider": providers.provider(),
+            **receipt.models_record(names or [None])}
+
+
+def repair_attribution(record, commit, kind):
+    """The notice's last line for a pushed repair whose proposal the journal recorded, else None."""
+    agent = record.get("repair_agent")
+    if kind != "repair" or not isinstance(agent, dict) or agent.get("commit") != commit:
+        return None
+    return receipt.attribution(agent, lead="Repair proposed by")
 
 class Worker:
     def __init__(self, queue, forge, directory, workspace, budget, total, attempts, paths):
@@ -259,7 +278,8 @@ class Worker:
                     kind = "repair"
                     resolved = resolved_groups(groups, repo.repo, snap.head, commit, result.path)
                     update = {"repaired_feedback": feedback_keys,
-                              "repaired_setting_groups": sorted(known_groups | resolved)}
+                              "repaired_setting_groups": sorted(known_groups | resolved),
+                              "repair_agent": repair_agent(commit, result)}
                 # Each parent read has its own bounded budget, which starts after its required reads.
                 parent_deadline = Budget(Forge.TARGETED_SECONDS) if self.forge.targeted else None
                 verified = self.check(job, snap, parent_deadline)
@@ -339,7 +359,8 @@ class Worker:
                        if self.queue.requester(job) is not None else "Adoption ended.")
         self.queue.settle_push(job, commit)
         self.remember_push(job, record, commit, kind)
-        self.notify(job, f"Pushed {kind} commit `{commit}`. {disposition} Undo with `{undo}`.")
+        self.notify(job, f"Pushed {kind} commit `{commit}`. {disposition} Undo with `{undo}`.",
+                    footer=repair_attribution(record, commit, kind))
 
     def observation_path(self, job, candidate):
         project = hashlib.sha256(job[0].encode()).hexdigest()
@@ -451,11 +472,12 @@ class Worker:
             except (Handoff, httpx.HTTPError, ValueError, TypeError, KeyError, OSError, RecursionError, sqlite3.Error):
                 log.warning("Could not reconcile inactive shepherd push on %s %s", project, number)
 
-    def notify(self, job, message, *, usage=None):
+    def notify(self, job, message, *, usage=None, footer=None):
         try:
             attempts, tokens = usage if usage is not None else self.queue.usage(job)
             self.forge.notice(job[1], f"Assay PR Shepherd · request {job[2]}\n\n{message}\n\n"
-                              f"Repair attempts: {attempts}. Reserved input tokens: {tokens}.")
+                              f"Repair attempts: {attempts}. Reserved input tokens: {tokens}."
+                              + (f"\n\n{footer}" if footer else ""))
             return True
         except (ValueError, KeyError, TypeError, Handoff, httpx.HTTPError, sqlite3.Error):
             log.warning("Could not publish shepherd receipt for %s %s", *job[:2])
@@ -467,6 +489,7 @@ class Worker:
         for number, comment, state, reason, head in self.queue.pending_receipts():
             job = self.forge.project.key, number, comment
             recovery = state in RECOVERY_RECEIPTS
+            footer = None
             if recovery:
                 event, message = f"{state}:{head}", reason
             else:
@@ -482,6 +505,7 @@ class Worker:
                         record = {}
                     if pushed:
                         self.remember_push(job, record, head, state)
+                        footer = repair_attribution(record, head, state)
                     else:
                         record.update(state=state, reason=reason)
                         self.save(job, record)
@@ -494,7 +518,7 @@ class Worker:
             if recovery and not self.queue.receipt_current(job, event):
                 continue
             # Handoff state can still change after the fence while the forge accepts the post.
-            if self.notify(job, message, usage=usage):
+            if self.notify(job, message, usage=usage, footer=footer):
                 self.queue.delivered(job, event)
 
     def finish(self, job, record, state, reason, snap):

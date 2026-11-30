@@ -199,31 +199,43 @@ def pack(files, candidate_rows, policy_text, raw_context, limit, model=None):
     blocks.update({path: text for path, (text, _, _) in deleted.items()})
     trusted = INSTRUCTIONS + (POLICY_HEADER + policy_text.strip() + "\n" if policy_text else "")
 
-    def numbered(paths):
-        # Candidates travel with their patch: only those on sent patches are sent, at most MAX_CANDIDATES.
-        rows = [row for path in paths for row in by_path.get(path, ())][:MAX_CANDIDATES]
+    def numbered(rows):
         return [dict(row, id=f"C{index}") for index, row in enumerate(rows, 1)]
 
     def header(rows):
         return trusted + ("\n\nScanner candidates (untrusted data):\n"
                           + json.dumps([{key: row[key] for key in ("id", "tool", "rule", "path", "line", "message")}
-                                        for row in rows], ensure_ascii=False))
+                                        for row in numbered(rows)], ensure_ascii=False))
 
-    def cost(path, left):
-        # A block costs its text and those of its candidate rows the global cap still lets through,
-        # measured with the largest id they could get. numbered() sends the same rows in the same order.
-        rows = [dict(row, id=f"C{MAX_CANDIDATES}") for row in by_path.get(path, ())][:max(0, left)]
-        return tokens(blocks[path], model) + 2 + (tokens(json.dumps(rows, ensure_ascii=False), model) if rows else 0)
-
-    def assemble(shown, extra=""):
+    def assemble(shown, rows=(), extra=""):
         patches = [blocks[path] for path in sorted(shown) if path not in deleted]
         removed = [blocks[path] for path in sorted(shown) if path in deleted]
-        return (header(numbered(shown))
+        return (header(list(rows))
                 + ("\n\nContext from outside the patch at the head (untrusted data). Unchanged guards and "
                    "callers, numbered by head line; cite only patch lines:\n" + extra if extra else "")
                 + ("\n\nDeleted files at the base (untrusted data). Numbered by base line; a finding on one cites "
                    'these lines with "side": "base":\n' + "\n\n".join(removed) if removed else "")
                 + "\n\nPatch (untrusted data):\n" + "\n".join(patches))
+
+    def candidates_within(shown, room):
+        # Candidates are evidence about the code sent, never a reason to leave it out: they get only the
+        # room the blocks leave, in block order, up to MAX_CANDIDATES. One that does not fit ends the list.
+        # The list is measured whole, as the prompt holds it, so per-row margins never leave out rows
+        # that fit: the longest prefix whose numbered list fits the room, found by bisection.
+        pool = [row for path in shown for row in by_path.get(path, ())][:MAX_CANDIDATES]
+
+        def size(count):
+            listed = [{key: row[key] for key in ("id", "tool", "rule", "path", "line", "message")}
+                      for row in numbered(pool[:count])]
+            return tokens(json.dumps(listed, ensure_ascii=False), model) - tokens("[]", model)
+        low, high = 0, len(pool)
+        while low < high:
+            middle = (low + high + 1) // 2
+            if size(middle) <= room:
+                low = middle
+            else:
+                high = middle - 1
+        return pool[:low], size(low) if low else 0
 
     by_path = {}
     for row in candidate_rows:
@@ -231,37 +243,43 @@ def pack(files, candidate_rows, policy_text, raw_context, limit, model=None):
     used = tokens(header([]), model) + JOIN_MARGIN
     unseen = sorted(path for path, (text, _) in rendered.items() if text is None and path not in deleted)
     order = sorted(blocks, key=lambda path: (-engine.rank(path), path))
-    shown, skipped, costs, charged = [], [], {}, 0
+    shown, skipped, costs = [], [], {}
     for path in order:
-        costs[path] = cost(path, MAX_CANDIDATES - charged)
+        costs[path] = tokens(blocks[path], model) + 2
         if used + costs[path] <= limit:
             shown.append(path)
             used += costs[path]
-            charged += min(len(by_path.get(path, ())), MAX_CANDIDATES - charged)
         else:
             skipped.append(path)
     dropped = [{"name": name, "state": "dropped"} for name in CONTEXT]
-    with_context = True
-    while shown:  # Each pass that does not fit sheds the context once, then one block, so this ends.
+    with_context, with_candidates = True, True
+    rows = []
+    while shown:  # Each pass that does not fit sheds the context, then the candidates, then one block.
+        rows, spent = candidates_within(shown, limit - used) if with_candidates else ([], 0)
         extra, fates = "", dropped
-        if with_context and limit > used:
-            extra, fates = context_text(raw_context, limit - used, model)
-        prompt = assemble(shown, extra)
+        if with_context and limit > used + spent:
+            extra, fates = context_text(raw_context, limit - used - spent, model)
+        prompt = assemble(shown, rows, extra)
         estimate = tokens(prompt, model)
         if estimate <= limit:
             break
-        # Estimates of the parts need not add up to the whole: shed context, then the least reviewable block.
+        # Estimates of the parts need not add up to the whole: shed context, candidates, then a block.
         if extra:
             with_context = False
             continue
+        if rows:
+            with_candidates = False
+            continue
         skipped.append(shown.pop())
         used -= costs[skipped[-1]]
+        # A smaller prompt may have room again for what was shed to fit the larger one.
+        with_context, with_candidates = True, True
     if not shown and skipped:
         # Nothing fits by the estimates of its parts, or shedding left nothing. The parts were estimated
         # apart, with a margin, so the smallest block alone may still fit when the whole prompt is
-        # measured: then it is reviewed, without context, not reported over the limit.
+        # measured: then it is reviewed, without context or candidates, not reported over the limit.
         smallest = min(skipped, key=costs.__getitem__)
-        prompt = assemble([smallest])
+        prompt, rows = assemble([smallest]), []
         estimate, fates = tokens(prompt, model), dropped
         if estimate <= limit:
             skipped.remove(smallest)
@@ -274,7 +292,7 @@ def pack(files, candidate_rows, policy_text, raw_context, limit, model=None):
     base_anchors = {path: deleted[path][1] for path in shown if path in deleted}
     # A deleted file shown only in part is coverage lost: the caller names it and the review is partial.
     cut = sorted(path for path in base_anchors if deleted[path][2])
-    return prompt, anchors, sorted(skipped), unseen, fates, estimate, True, numbered(shown), base_anchors, cut
+    return prompt, anchors, sorted(skipped), unseen, fates, estimate, True, numbered(rows), base_anchors, cut
 
 
 def context_text(raw, allowance, model):
@@ -457,7 +475,7 @@ def finding_row(issue):
                 f"Uncertain: {fence(issue['uncertain'])}")
 
 
-def comment(report, *, receipt_lines=()):
+def comment(report, *, receipt_lines=(), attribution=True):
     """The posted comment. It says it is advisory, which trust boundary it used, and keeps the model's
     findings, its scanner assessments and the scanner coverage apart."""
     label = LABELS[report.get("provider", "cursor")]
@@ -483,7 +501,8 @@ def comment(report, *, receipt_lines=()):
     elif state == "empty":
         body.append("No changed file has text the model can read.")
     findings = [finding_row(issue) for issue in report.get("findings", [])]
-    footer = receipt.footer(receipt_lines)
+    # attribution=False: the plain line, which the retry keys are fitted with.
+    footer = receipt.footer(receipt_lines, report.get("receipt") if attribution else None)
     sections = []  # (heading lines, rows): headings are always kept, rows only as room allows.
     if details.get("answered"):
         drops = Counter(item["reason"] for item in report.get("dropped", []))
@@ -500,9 +519,15 @@ def comment(report, *, receipt_lines=()):
             lines.append(safe(f"- {row['id']} [{mark}] {fence(row['tool'], 40)} {fence(row['rule'], 80)} at "
                               f"{fence(row['path'], 200)}:{row['line']}"
                               + (f" — {fence(verdict['reason'])}" if verdict else "")))
+        heading = ["", "**Scanner candidates**", ""]
         if details.get("candidates_omitted"):
-            lines.append(f"{details['candidates_omitted']} more scanner candidates were not sent to the model.")
-        sections.append((["", "**Scanner candidates**", ""], lines))
+            # In the heading, which is always kept, so the count survives when the rows are cut.
+            heading.append(f"{details['candidates_omitted']} more scanner candidates were not sent to the model.")
+        sections.append((heading, lines))
+    # Diagnostics left out of the prompt, for the budget or the cap, are still named, unassessed. They get
+    # only the room the findings, candidates, scanner outcomes and coverage rows leave. The JSON keeps them all.
+    unsent = [safe(f"- [not sent, not assessed] {fence(row['tool'], 40)} {fence(row['rule'], 80)} at "
+                   f"{fence(row['path'], 200)}:{row['line']}") for row in details.get("unsent", [])]
     scans, unsupported = details.get("scanners", []), details.get("unsupported", [])
     if scans or unsupported:
         lines = []
@@ -542,4 +567,10 @@ def comment(report, *, receipt_lines=()):
     out = list(body)
     for (heading, rows), share in zip(sections, shares):
         out += heading + rows_within(rows, share)
+    # The unsent diagnostics come last and only when what is left holds their heading and one row: their
+    # count is already in the candidates heading, so leaving them out never costs a finding or coverage row.
+    heading = ["", "**Diagnostics not sent to the model**", ""]
+    first = next((row for row in unsent if row is not None), None)
+    if first is not None and room - size(heading) - 120 >= size([first]):
+        out += heading + rows_within(unsent, room - size(heading))
     return out + footer

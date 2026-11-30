@@ -19,7 +19,7 @@ import httpx
 from unidiff.errors import UnidiffParseError
 import yaml
 
-from . import (auto_preferences, context, contracts, drift, engine, history, monthly_budget, outcomes, policy, providers, receipt,
+from . import (auto_preferences, claims, context, contracts, drift, engine, history, monthly_budget, outcomes, policy, providers, receipt,
                requester_access, review_rules, sarif, scanners, setting_references, severity, usage)
 from .scanners import fence
 from .login import auth_mode, login_directory
@@ -40,7 +40,7 @@ from .engine import (MAX_FINDINGS, ModelFailure, fit_verification, merge_finding
 from .source import (AutomaticIneligible, ForgeCommentError, ReviewError, automatic_git_change, automatic_snapshot,
                      ci_refs, classify_absent, commit, forge_change, local_change, open_change, post_comment,
                      receipt_state, replacement_receipt, valid_sha, withheld_identifiers)
-from . import failures, guidance_target, native_rerun, security, visual
+from . import buildinfo, failures, guidance_target, native_rerun, security, visual
 
 
 MAX_DEGRADED_ROWS = 50
@@ -315,18 +315,43 @@ def run_attempt(row, prompt, anchors, args, source, *, cap, timeout, originals=N
         row.update(state="failed", model_invocations=engine.started - before)
         if row["model_invocations"] and err.usage is not None:
             row["model_usage"] = err.usage
+        note_models(args, row, {"models": getattr(err, "models", ())})
         args.failure = failures.classify(err)
         return None, str(err), err.interrupted
     except (ReviewError, OSError, ValueError, KeyError, TypeError, AttributeError,
             subprocess.TimeoutExpired, yaml.YAMLError) as err:
         row.update(state="failed", model_invocations=engine.started - before)
+        note_models(args, row, None)
         args.failure = failures.classify(err)
         return None, str(err) if isinstance(err, ReviewError) else type(err).__name__, False
     row.update(state="cached" if cached else "called", model_invocations=engine.started - before)
+    note_models(args, row, answer)
     usage = answer.get("model_usage", answer.get("cursor_usage"))
     if not cached and usage is not None:
         row["model_usage"] = usage
     return answer, None, False
+
+
+def configured_model(args):
+    """The model named in the settings, or None for the provider's default (`auto` included)."""
+    model = providers.public_model(getattr(args, "model", None) or "")
+    return model if model and model.lower() != "auto" else None
+
+
+def note_models(args, row, answer):
+    """Record the models an attempt used on its row and for the request: the names the provider reported for
+    the answer (kept with a cached answer), else the configured model, else the provider's unnamed default.
+    An attempt that called no provider and reused no answer used no model."""
+    if not (row.get("model_invocations") or row.get("state") in ("called", "cached")):
+        return
+    names = [name for name in (answer or {}).get("models") or () if isinstance(name, str) and name]
+    if not names and (configured := configured_model(args)):
+        names = [configured]
+    row["models"] = names
+    used = getattr(args, "models_used", None)
+    if used is None:
+        used = args.models_used = []
+    used.extend(names or [None])
 
 
 def attempt_record(row):
@@ -992,22 +1017,27 @@ def rejection_rows(dropped):
 def render_publication(format_summary, report, max_bytes):
     """Fit the posted content and use it for retry identity without the variable costs."""
     if "receipt" not in report:
-        return format_summary([]), {}
+        return format_summary([], True), {}
 
     cost, coverage = receipt.render(report["receipt"])
-    # Different billing text must leave the same room for evidence on a cached retry.
-    fitted_cost = cost + " " * max(0, RECEIPT_COST_BYTES - size_of(cost))
-    text = format_summary([fitted_cost, coverage])
-    if size_of(text) > max_bytes:
-        # A very full comment might only fit with the actual cost line.
-        fitted_cost = cost
-        text = format_summary([cost, coverage])
 
-    fitted_footer = comment_text(receipt.footer([fitted_cost, coverage]))
-    content = text.removesuffix(fitted_footer)
-    text = content + comment_text(receipt.footer([cost, coverage]))
-    legacy_body = receipt.dedupe_body(format_summary([]), report)
-    visible = content + comment_text(receipt.footer([coverage]))
+    def fitted(value):
+        """The content fitted ahead of the footer whose attribution `value` renders (None: the plain line)."""
+        # Different billing text must leave the same room for evidence on a cached retry.
+        fitted_cost = cost + " " * max(0, RECEIPT_COST_BYTES - size_of(cost))
+        text = format_summary([fitted_cost, coverage], value is not None)
+        if size_of(text) > max_bytes:
+            # A very full comment might only fit with the actual cost line.
+            fitted_cost = cost
+            text = format_summary([cost, coverage], value is not None)
+        return text.removesuffix(comment_text(receipt.footer([fitted_cost, coverage], value)))
+
+    text = fitted(report["receipt"]) + comment_text(receipt.footer([cost, coverage], report["receipt"]))
+    # The retry keys are fitted on their own with the plain attribution line, so neither the version nor the
+    # model names, whose length can change what else fits, change them: a repeat of the same review at the
+    # same head after an upgrade is still recognized as already posted.
+    legacy_body = receipt.dedupe_body(format_summary([], False), report)
+    visible = fitted(None) + comment_text(receipt.footer([coverage]))
     return text, {"dedupe_body": visible, "legacy_dedupe_body": legacy_body}
 
 
@@ -1021,8 +1051,8 @@ def publish(address, head, report, *, project=None, state=None, recovery=None):
     if "map" in report:
         # A visual review is a comment of its own shape, laid out and bounded by its module.
         details = evidence(report)
-        def format_visual(lines):
-            return "\n".join(visual.comment(report, details, receipt_lines=lines)) + "\n"
+        def format_visual(lines, attribution):
+            return "\n".join(visual.comment(report, details, receipt_lines=lines, attribution=attribution)) + "\n"
 
         text, options = render_publication(format_visual, report, visual.MAX_COMMENT_BYTES)
         if len(text.encode("utf-8")) > visual.MAX_COMMENT_BYTES:
@@ -1031,8 +1061,8 @@ def publish(address, head, report, *, project=None, state=None, recovery=None):
         return
     if "security" in report:
         # An advisory security review is a comment of its own shape, laid out and bounded by its module.
-        def format_security(lines):
-            return "\n".join(security.comment(report, receipt_lines=lines)) + "\n"
+        def format_security(lines, attribution):
+            return "\n".join(security.comment(report, receipt_lines=lines, attribution=attribution)) + "\n"
 
         text, options = render_publication(format_security, report, security.MAX_COMMENT_BYTES)
         if len(text.encode("utf-8")) > security.MAX_COMMENT_BYTES:
@@ -1181,6 +1211,8 @@ def publish(address, head, report, *, project=None, state=None, recovery=None):
     body.extend(guidance_rows(report.get("review_rules")))
     if "setting_references" in report:
         body.extend(setting_references.summary(report["setting_references"]))
+    if rows := claims.summary(report.get("change_claims")):
+        body.extend(["", *rows, ""])
     if not_reviewable := report.get("not_reviewable"):
         listed = ", ".join(fence(path, 200) for path in not_reviewable[:20])
         extra_files = len(not_reviewable) - 20
@@ -1189,8 +1221,8 @@ def publish(address, head, report, *, project=None, state=None, recovery=None):
     outside = [f"- Outside review coverage: {fence(path)}" for path in report["omitted"]]
     extra_label = "Not reviewed" if failed_coverage else "Not reviewed (token limit)"
     extra = [f"- {extra_label}: {extra_coverage} more files"] if extra_coverage else []
-    def format_comment(lines):
-        footer = receipt.footer(lines)
+    def format_comment(lines, attribution):
+        footer = receipt.footer(lines, report.get("receipt") if attribution else None)
         text = comment_text(intro + coverage + extra + header + findings + body + outside + footer)
         # The forge helper refuses a body over 16 KiB: shorten rather than lose the whole comment.
         if tier == "regular" and findings and size_of(text) > FORGE_COMMENT_BYTES:
@@ -1593,6 +1625,8 @@ def parser():
     p.add_argument("--proposed-guidance-pass", action="store_true",
                    help="When the change edits an applicable .assay-review.md, run one more, advisory pass with the "
                         "change's own rules and report how its findings differ; it never affects the result")
+    p.add_argument("--no-claim-checks", action="store_true",
+                   help="Skip the zero-token checks of a change's own claims (also REVIEW_CLAIM_CHECKS=0)")
     p.add_argument("--estimate", action="store_true", help="Prepare the inputs and report cost estimate without calling the model")
     p.add_argument("--cache-dir", type=Path, default=Path(os.getenv("XDG_CACHE_HOME", Path.home()/".cache"))/"cursor-pr-review")
     p.add_argument("--post", action="store_true", help="Publish a head-bound summary with --change")
@@ -1785,6 +1819,9 @@ def execute_review(args, verification_resources):
         prepared = claim_head(args, change.head, provider=providers.provider)
         if prepared is not None:
             report, code = json.loads(prepared)
+            # A replay keeps the version and models it was prepared with, or the plain footer of a report
+            # prepared before they were recorded: this process called no model for it.
+            args.prepared_replay = True
             return report, code
 
     # A visual review reports no findings, so a cap that is set wrongly is not its problem.
@@ -2044,6 +2081,13 @@ def execute_review(args, verification_resources):
     # Made from the patch alone, ahead of any model call: no model, verifier, cap or guidance can drop them.
     # Every changed file is checked, including those outside --path: a narrower scope cannot hide one.
     report["policy_findings"] = policy.findings(all_files)
+    # The change's own claims, checked the same way: from the diff and description alone, as advisories.
+    try:
+        report["change_claims"] = (claims.disabled(claims_off) if (claims_off := claim_checks_off(args)) else
+                                   claims.check(all_files, change.title, change.description, claim_kind(args, change)))
+    except Exception as error:  # noqa: BLE001 - an advisory never decides whether the review itself runs.
+        report["change_claims"] = {"state": "failed", "claims": "failed", "reason": f"the claim checks failed: {type(error).__name__}",
+                                   "advisories": []}
     report["review_rules"] = rule_report
     proposed_prompt = None
     if args.proposed_guidance_pass and not args.explain_dropped:
@@ -2272,6 +2316,24 @@ def execute_review(args, verification_resources):
     return report, 2 if incomplete or degraded or lowered else 0
 
 
+def claim_checks_off(args):
+    """Why the claim checks are off, or None. Only `0` turns the setting off; unset or any other value leaves them on."""
+    if getattr(args, "no_claim_checks", False):
+        return "turned off by --no-claim-checks"
+    if os.getenv(claims.SETTING, "1").strip() == "0":
+        return f"turned off by {claims.SETTING}=0"
+    return None
+
+
+def claim_kind(args, change):
+    """How the change's description reached this review, for the claim checks."""
+    if not args.change:
+        return "history"
+    if change.description_truncated:
+        return "truncated"
+    return "author" if change.description else "missing"
+
+
 def visual_review(args, change, files, all_files, checks, static, qualgen, drifted):
     """Explain the change in one prompt of its own: no tiers, no context beyond the patch, no findings.
 
@@ -2316,7 +2378,8 @@ def visual_review(args, change, files, all_files, checks, static, qualgen, drift
             counts["failed"] = len(shown)
             return dict(report, state="model-unavailable", error=error), 2
         counts["reviewed"] = len(shown)
-        report.update({name: value for name, value in answer.items() if name not in ("model_usage", "cursor_usage")}, cache_hit=row["state"] == "cached")
+        report.update({name: value for name, value in answer.items() if name not in ("model_usage", "cursor_usage", "models")},
+                      cache_hit=row["state"] == "cached")
     incomplete = bool(omitted or any(c["state"] != "complete" for c in [*checks, *static.values()]))
     report["state"] = "partial" if incomplete else ("reviewed" if has_text else "empty")
     return report, 2 if incomplete else 0
@@ -2341,8 +2404,18 @@ def security_review(args, change, files, all_files, checks, static, qualgen, dri
     limit = args.max_input_tokens
     prompt, anchors, skipped, unseen, fates, estimated, has_text, sent, base_anchors, cut = security.pack(
         files, candidate_rows, policy_text, raw, limit, args.model)
-    # Candidates on patches left out for the budget, or past the cap, were not sent and are not assessed.
-    candidates_omitted = len(candidate_rows) - len(sent)
+    # A qualifying diagnostic the prompt left out (its patch was not sent, the cap was reached, or the
+    # candidates were shed to fit) is not assessed, and is kept for publication as such.
+    left = Counter(json.dumps({key: value for key, value in row.items() if key != "id"}, sort_keys=True)
+                   for row in sent)
+    unsent = []
+    for row in candidate_rows:
+        key = json.dumps(row, sort_keys=True)
+        if left[key]:
+            left[key] -= 1
+        else:
+            unsent.append(row)
+    candidates_omitted = len(unsent)
     candidate_rows = sent
     selected = {f.path for f in files}
     omitted = sorted(f.path for f in all_files if f.path not in selected)
@@ -2352,7 +2425,8 @@ def security_review(args, change, files, all_files, checks, static, qualgen, dri
     counts = receipt.count_files(all_files, selected, reviewable, validated=rendered)
     backend = providers.provider()
     details = {"policy": policy_report, "policy_edited": security.edits_policy(change.files),
-               "candidates": candidate_rows, "candidates_omitted": candidates_omitted, "assessments": [],
+               "candidates": candidate_rows, "candidates_omitted": candidates_omitted, "unsent": unsent,
+               "assessments": [],
                "scanners": scans, "unsupported": unsupported, "skipped": skipped, "unseen": unseen,
                "context": fates, "answered": False, "cut": cut}
     report = {"provider": backend, "source": change.identity, "head": change.head, "model": args.model or f"{backend}-default",
@@ -2404,6 +2478,11 @@ def account_review_attempts(result, other):
     calls = result["model_invocations"] + other["model_invocations"]
     usage = total_usage(attempt for attempt in (result, other) if attempt.get("model_usage") is not None)
     combined = dict(result, model_invocations=calls, model_usage=usage)
+    if "agent_version" in result and "models" in other:
+        # Request-wide, like the call totals: each posted comment names only its own head's models.
+        combined.update(receipt.models_record([*result.get("models", ()), *other["models"],
+                                       *([None] if result.get("provider_default_model")
+                                         or other.get("provider_default_model") else [])]))
     if result["provider"] == "cursor":
         combined.update(cursor_invocations=calls, cursor_usage=usage)
     return combined
@@ -2491,6 +2570,7 @@ def say_failure(args, failure, provider=None):
 
 def review_and_publish(args, *, replacement=False, keep_original=False):
     args.outcome_evidence = args.outcome_seen = None
+    args.models_used, args.prepared_replay = [], False
     args.failure = None  # The last provider or budget failure of this review's passes.
     report, code = execute(args)
     if report.get("state") == "model-unavailable" and "failure" not in report:
@@ -2543,6 +2623,9 @@ def finish_request(args, report, code, *, replacement=False, diagnostic_only=Fal
     # answer from a new worker can also have leaked its model_usage into that older report.
     if "model_invocations" not in report:
         report.update(model_invocations=report.get("cursor_invocations"), model_usage=report.get("cursor_usage"))
+    if "help" not in report and "agent_version" not in report and not getattr(args, "prepared_replay", False):
+        # Saved with a prepared publication, so a restart posts the same footer.
+        report.update(agent_version=buildinfo.version(), **receipt.models_record(getattr(args, "models_used", None)))
     preparation_error = None
     if args.post:
         confirm_publication(args, report, code)

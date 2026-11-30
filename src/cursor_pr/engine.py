@@ -22,7 +22,7 @@ from .source import TRUNCATED, ReviewError, hunks
 from .login import auth_mode, login_directory, login_env
 from .setup import state_dir
 from .config import DEFAULT_MAX_FINDINGS
-from .providers import KEYS, LABELS, provider
+from .providers import KEYS, LABELS, provider, public_model
 from .vendor.patch import evidence_line, numbered, one_line
 from .vendor.tokens import encoding
 
@@ -164,10 +164,12 @@ class ModelFailure(ReviewError):
     """A provider call that gave no usable answer. `category` is one of failures.CATEGORIES, and
     `detail` the redacted provider diagnostic behind it, for the operator's log only."""
 
-    def __init__(self, message, usage=None, *, interrupted=False, category=failures.INTERNAL, detail=None):
+    def __init__(self, message, usage=None, *, interrupted=False, models=(), category=failures.INTERNAL, detail=None):
         super().__init__(message)
         self.usage = usage
         self.interrupted = interrupted
+        # The model names the provider reported for a call that ran and whose answer was then refused.
+        self.models = list(models)
         self.category = category
         self.detail = message if detail is None else detail
 
@@ -1408,9 +1410,37 @@ def failure_usage(output):
     return usage if isinstance(usage, dict) else None
 
 
+# A model name as a provider CLI reports it. Anything else in that place is not taken as a name.
+# Claude Code marks a long-context variant with a bracketed suffix, as in `claude-opus-4-6[1m]`. Vertex AI names
+# a version after `@`. A Bedrock inference-profile ARN is reduced to its model identifier (public_model) first,
+# so no account ID or region is kept; the footer clips what it shows.
+MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}(?:\[[0-9a-z]{1,8}\])?")
+# A bound on what one result is read for, far above any real call. The footer lists four and counts the rest.
+MAX_REPORTED_MODELS = 32
+
+
+def reported_models(raw, backend="claude"):
+    """The model names one successful provider result reports in a structured field: Claude Code's `modelUsage`
+    keys. The Cursor CLI's JSON result has no model field and Codex reports none, so neither names one. Nothing
+    is read from the answer text: whatever is there, the model wrote. Each name must look like a model ID."""
+    if backend != "claude":
+        return []
+    try:
+        usage = json.loads(raw).get("modelUsage")
+    except (ValueError, AttributeError, RecursionError):
+        return []
+    found = []
+    for name in usage if isinstance(usage, dict) else ():
+        name = public_model(name)
+        if name and MODEL_NAME.fullmatch(name) and name not in found:
+            found.append(name)
+    return found[:MAX_REPORTED_MODELS]
+
+
 def invoke(prompt, model, anchors, limit=MAX_FINDINGS, timeout=120, *, verification=False, parse=None,
            explain_dropped=False, first_pass_keys=(), pre_existing=False):
-    """One call of the provider CLI. `parse` reads an answer that is not a list of findings."""
+    """One call of the provider CLI. `parse` reads an answer that is not a list of findings. A dict answer
+    carries the model names the provider reported, if any, under `models`."""
     global started
     backend = provider()
     label = LABELS[backend]
@@ -1499,17 +1529,25 @@ def invoke(prompt, model, anchors, limit=MAX_FINDINGS, timeout=120, *, verificat
                 break
         message = f"{label} exited {response.returncode}: {reason}. No retry was made."
         evidence = failures.provider_evidence(backend, response.stdout, response.stderr)
-        raise ModelFailure(message, category=failures.provider_category(evidence),
+        # A CLI that stops after the model ran (an error result, a turn or budget stop) can still report it.
+        raise ModelFailure(message, models=reported_models(response.stdout, backend),
+                           category=failures.provider_category(evidence),
                            detail=message + (" Provider said: " + failures.redact(evidence) if evidence else ""))
     try:
         if parse is not None:
-            return parse(response.stdout, anchors)
-        extra = {"pre_existing": True} if pre_existing else {}
-        return parse_answer(response.stdout, anchors, limit, verification=verification, explain_dropped=explain_dropped,
-                            first_pass_keys=first_pass_keys, **extra)
+            result = parse(response.stdout, anchors)
+        else:
+            extra = {"pre_existing": True} if pre_existing else {}
+            result = parse_answer(response.stdout, anchors, limit, verification=verification,
+                                  explain_dropped=explain_dropped, first_pass_keys=first_pass_keys, **extra)
     except (ReviewError, ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError) as err:
         raise ModelFailure(f"{label} returned an invalid review: " + type(err).__name__,
-                            failure_usage(response.stdout)) from err
+                            failure_usage(response.stdout),
+                            models=reported_models(response.stdout, backend)) from err
+    if isinstance(result, dict) and (reported := reported_models(response.stdout, backend)):
+        # Cached with the answer, so a cache hit names the model that wrote it.
+        result["models"] = reported
+    return result
 
 
 def review(prompt, model, anchors, cache, source, *, limit=MAX_FINDINGS, timeout=120, originals=None,
@@ -1573,7 +1611,8 @@ def review(prompt, model, anchors, cache, source, *, limit=MAX_FINDINGS, timeout
             try:
                 result["findings"] = kept(originals, result)
             except ReviewError as err:
-                raise ModelFailure(str(err), result.get("model_usage", result.get("cursor_usage"))) from err
+                raise ModelFailure(str(err), result.get("model_usage", result.get("cursor_usage")),
+                                   models=result.get("models") or ()) from err
         if parse is None and result.get("dropped") and not result["findings"]:
             return result, False  # A later request can retry a reply that yielded no usable findings.
         with tempfile.NamedTemporaryFile(dir=cache, mode="w", delete=False) as file:
