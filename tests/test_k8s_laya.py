@@ -2,19 +2,18 @@
 
 CI streams `k8s/` next to the tests.
 """
-import ipaddress
 import re
 import textwrap
 from pathlib import Path
 import shutil
 import subprocess
-import tempfile
 import unittest
 
 import yaml
 
 LAYA = Path(__file__).resolve().parent.parent / "k8s" / "laya"
 IMAGE = "ghcr.io/medici-finance/assay-pr-agent-laya"
+PINNED = r"^%s:sha-[0-9a-f]{40}@sha256:[0-9a-f]{64}$" % re.escape(IMAGE)
 
 
 def laya_section(readme):
@@ -104,57 +103,34 @@ class LayaManifestTests(unittest.TestCase):
             self.assertEqual(container["readinessProbe"]["httpGet"]["path"], "/readyz")
             self.assertIn("limits", container["resources"])
 
-    def test_the_image_is_pinned_in_one_place_by_kustomize(self):
-        # The Kustomization's images: entry is the only pin: kustomize sets the structured field
-        # (never a comment), and a moving tag such as :main would leave the pod template
-        # unchanged after a publish, so a reapply would roll nothing out.
+    def test_the_image_is_pinned_once_in_deployment_yaml(self):
+        # One pin, in deployment.yaml: the published sha-<commit> tag plus its digest. A plain
+        # kubectl apply -f and kubectl apply -k then run the same immutable build with the same
+        # pod template (no rollback, no spurious restart), and nothing else has to be kept in
+        # step. Neither :latest, a moving :main under IfNotPresent, nor an unpublished
+        # placeholder.
         container = self.deployment["spec"]["template"]["spec"]["containers"][0]
-        # deployment.yaml carries a tag that is never published, so an apply -f instead of -k
-        # fails visibly (ImagePullBackOff) rather than running a cached :latest.
-        self.assertEqual(container["image"], IMAGE + ":set-by-kustomization")
+        self.assertRegex(container["image"], PINNED)
         self.assertEqual(container["imagePullPolicy"], "IfNotPresent")
         kustomization = yaml.safe_load((LAYA / "kustomization.yaml").read_text())
-        [image] = kustomization["images"]
-        self.assertEqual(image["name"], IMAGE)
-        self.assertRegex(image.get("newTag", ""), r"^sha-[0-9a-f]{40}$")
+        self.assertNotIn("images", kustomization, "a second pin would drift from deployment.yaml")
 
     @unittest.skipUnless(shutil.which("kubectl"), "kubectl renders the Kustomization")
     def test_the_rendered_deployment_runs_the_pinned_build(self):
         rendered = subprocess.run(["kubectl", "kustomize", str(LAYA)], check=True,
                                   capture_output=True, text=True).stdout
         [deployment] = [d for d in yaml.safe_load_all(rendered) if d and d["kind"] == "Deployment"]
-        tag = yaml.safe_load((LAYA / "kustomization.yaml").read_text())["images"][0]["newTag"]
-        self.assertEqual(deployment["spec"]["template"]["spec"]["containers"][0]["image"],
-                         "%s:%s" % (IMAGE, tag))
+        image = deployment["spec"]["template"]["spec"]["containers"][0]["image"]
+        self.assertRegex(image, PINNED)
+        self.assertEqual(image, self.deployment["spec"]["template"]["spec"]["containers"][0]["image"])
 
-    def test_the_readme_rollout_uses_kustomize_not_text_edits(self):
-        readme = (LAYA.parent / "README.md").read_text()
-        block = re.search(r"```sh\n(  \(cd k8s/laya && kustomize edit .*?)  ```", readme, re.S)
-        self.assertIsNotNone(block, "rollout block not found in k8s/README.md")
-        lines = textwrap.dedent(block.group(1)).splitlines()
-        # Run from the repository root and stay there, like every other block in the section.
-        self.assertRegex(lines[0], r"^\(cd k8s/laya && kustomize edit set image %s:sha-[0-9a-f]{40}\)$"
-                         % re.escape(IMAGE))
-        self.assertEqual(lines[1:], ["kubectl apply -k k8s/laya"])
-        section = laya_section(readme)
+    def test_the_readme_rollout_edits_the_one_pin(self):
+        section = laya_section((LAYA.parent / "README.md").read_text())
+        self.assertIn("`image:` line in `k8s/laya/deployment.yaml`", section)
+        self.assertNotIn("kustomize edit", section)
+        self.assertIn("```sh\n  kubectl apply -k k8s/laya\n  ```", section)
         for block in re.findall(r"```sh\n(.*?)```", section, re.S):
             self.assertNotRegex(block, r"\bsed\b|\.bak\b", "text edits of the manifests in a pasted block")
-
-    @unittest.skipUnless(shutil.which("kustomize"), "the standalone kustomize binary edits the pin")
-    def test_the_readme_kustomize_edit_moves_the_pin(self):
-        readme = (LAYA.parent / "README.md").read_text()
-        match = re.search(r"^  \(cd k8s/laya && (kustomize edit set image [^)\s]+)\)$", readme, re.M)
-        self.assertIsNotNone(match, "the documented kustomize edit line is missing from k8s/README.md")
-        edit = match.group(1).split()
-        target = "sha-0123456789abcdef0123456789abcdef01234567"
-        edit[-1] = "%s:%s" % (IMAGE, target)
-        with tempfile.TemporaryDirectory() as tmp:
-            copy = Path(tmp, "laya")
-            shutil.copytree(LAYA, copy)
-            subprocess.run(edit, cwd=copy, check=True, capture_output=True)
-            text = (copy / "kustomization.yaml").read_text()
-        [image] = yaml.safe_load(text)["images"]
-        self.assertEqual(image, {"name": IMAGE, "newTag": target})
 
     def test_the_laya_shell_blocks_carry_no_comments(self):
         # zsh, by default, does not treat # as a comment at the prompt: a pasted COMMIT=<sha> # ...
