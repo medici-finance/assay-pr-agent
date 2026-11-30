@@ -88,7 +88,7 @@ def attribution(value=None, lead="Review by"):
         return ATTRIBUTION
     try:
         return attribution_line(value, lead)
-    except Exception:  # Attribution never fails a review: the line then names no model at all.
+    except Exception:  # Attribution never fails a review: the line then shows the model as withheld.
         return f"{lead}{ATTRIBUTION.removeprefix('Review by').removesuffix('.')} · {CUSTOM}."
 
 

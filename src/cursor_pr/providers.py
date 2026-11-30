@@ -28,6 +28,11 @@ ACCOUNT = re.compile(r"(?<![0-9])[0-9]{12}(?![0-9])")
 # shape (`team-a/reviewer`), and Claude Code's bracketed long-context suffix (`claude-opus-4-6[1m]`).
 SEGMENT = r"[A-Za-z0-9][A-Za-z0-9._:@+-]{0,63}"
 PUBLIC = re.compile(rf"(?:{SEGMENT}/)?{SEGMENT}(?:\[[0-9a-z]{{1,8}}\])?")
+# Shapes the allowed characters can still spell that name a place or an account rather than a model: inline
+# credentials or a host after `@`, an IPv4 address, a dotted host name ending a segment or before a port, and
+# an OpenAI fine-tune (`ft:<base>:<org>:...`), which names its organization.
+ADDRESS = re.compile(r"@[^/]*[.:]|(?:^|[^0-9])[0-9]{1,3}(?:\.[0-9]{1,3}){3}(?:[^0-9]|$)|\.[A-Za-z]{2,}(?::[0-9]+)?(?:/|$)"
+                     r"|(?:^|/)ft:", re.IGNORECASE)
 # What the line shows for a model that ran under a name it may not publish. It has a space, so it never
 # matches PUBLIC and can never be a real model's name.
 CUSTOM = "custom model"
@@ -55,7 +60,7 @@ def public_model(name):
             name = vertex["id"]
         elif "arn:" in name.lower():
             return CUSTOM  # An ARN of any other shape: its colon fields name a region and an account.
-        return name if PUBLIC.fullmatch(name) and not ACCOUNT.search(name) else CUSTOM
+        return name if PUBLIC.fullmatch(name) and not ACCOUNT.search(name) and not ADDRESS.search(name) else CUSTOM
     except Exception:  # Attribution never fails a review.
         return CUSTOM
 

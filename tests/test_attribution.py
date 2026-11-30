@@ -145,6 +145,8 @@ class ReportedModelTests(unittest.TestCase):
             "claude-opus-4-6[1m]": "claude-opus-4-6[1m]",
             "claude-sonnet-4-5@20250929": "claude-sonnet-4-5@20250929",
             "gpt-5.1-codex": "gpt-5.1-codex",
+            "llama3.2": "llama3.2", "qwen2.5-coder": "qwen2.5-coder",
+            "meta.llama3-70b-instruct-v1:0": "meta.llama3-70b-instruct-v1:0",
             "  claude-sonnet-5-5  ": "claude-sonnet-5-5",
             # Recognized cloud formats are reduced to the model first.
             "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-x-v1:0": "anthropic.claude-x-v1:0",
@@ -174,6 +176,10 @@ class ReportedModelTests(unittest.TestCase):
             "two words", "tab\there", "new\nline", "x" * 65, "-leading-dash", ".hidden",
             "x`` @all", "[x](javascript:alert)", "<b>bold</b>", "@everyone", "name#frag", "a?b=c", "café",
             "zero\u200bwidth", "\u202eevil", "%2e%2e/secret", "ft:gpt-4o:org:custom:123456789012",
+            # Hosts, ports and credentials spelled without a scheme, and a fine-tune naming its organization.
+            "user:token@gateway.internal", "10.0.0.5:11434", "gw.corp.internal:4000/claude",
+            "ollama.internal:11434/llama3", "gateway.internal", "team/10.1.2.3",
+            "ft:gpt-4o-mini-2024-07-18:acme-corp::9AbCdEf1",
         ]
         for name in withheld:
             with self.subTest(name=name):
@@ -298,6 +304,22 @@ class InvokeTests(unittest.TestCase):
         with patch.object(cli.receipt, "usage_totals", side_effect=RuntimeError("boom")):
             cli.note_models(args, row, {"models": ["x"]})
         self.assertEqual((row["models"], args.models_used), ([providers.CUSTOM], [providers.CUSTOM]))
+        # Without an answer, an error while recording never claims that a model ran.
+        args, row = SimpleNamespace(model=None, models_used=[]), {"model_invocations": 1, "state": "failed"}
+        with patch.object(cli.receipt, "usage_totals", side_effect=RuntimeError("boom")):
+            cli.note_models(args, row, None, failure=engine.ModelFailure("x", {"input_tokens": "?"}))
+        self.assertEqual((row["models"], row["model_call_incomplete"]), ([], True))
+        self.assertTrue(receipt.models_record(args.models_used)["model_call_incomplete"])
+
+    def test_a_name_cached_by_an_earlier_build_is_vetted_again(self):
+        args, row = SimpleNamespace(model=None, models_used=[]), {"model_invocations": 0, "state": "cached"}
+        cli.note_models(args, row, {"models": ["user:token@gw.internal", "a" * 150, "claude-sonnet-5-5"]})
+        self.assertEqual(row["models"], [providers.CUSTOM, "claude-sonnet-5-5"])
+
+    def test_a_model_listed_with_no_tokens_spent_is_not_reported(self):
+        raw = json.dumps({"type": "result", "modelUsage": {
+            "claude-sonnet-5-5": {"inputTokens": 0, "outputTokens": 0}, "claude-haiku-4-5": {"inputTokens": 9}}})
+        self.assertEqual(engine.reported_models(raw, "claude"), ["claude-haiku-4-5"])
 
     def test_a_refused_answer_still_names_the_model_that_wrote_it(self):
         with self.assertRaises(engine.ModelFailure) as caught:

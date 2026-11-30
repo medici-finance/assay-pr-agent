@@ -1441,7 +1441,10 @@ def reported_models(raw, backend="claude"):
     try:
         usage = json.loads(raw).get("modelUsage")
         found = []
-        for name in usage if isinstance(usage, dict) else ():
+        for name, spent in usage.items() if isinstance(usage, dict) else ():
+            counts = [count for count in spent.values() if type(count) in (int, float)] if isinstance(spent, dict) else []
+            if counts and not any(counts):
+                continue  # Listed with no tokens spent: no evidence that this model ran.
             name = public_model(name)
             if name and name not in found:
                 found.append(name)

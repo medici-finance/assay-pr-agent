@@ -347,7 +347,11 @@ def note_models(args, row, answer, failure=None):
         return
     try:
         reported = [*((answer or {}).get("models") or ()), *(getattr(failure, "models", None) or ())]
-        names = [name for name in reported if isinstance(name, str) and name]
+        # Vetted again: an answer cached by an earlier build carries names its rules allowed.
+        names = []
+        for name in map(providers.public_model, reported):
+            if name and name not in names:
+                names.append(name)
         # Usage counts only when it spent tokens: a CLI that refuses its credentials can still print zeroed usage.
         spent = any(receipt.usage_totals(getattr(failure, "usage", None)).values())
         inferred = answer is not None or bool(names) or spent or getattr(failure, "answered", False) is True
@@ -361,7 +365,11 @@ def note_models(args, row, answer, failure=None):
             row["models"] = names
             recorded = names or [None]
     except Exception:
-        row["models"] = recorded = [providers.CUSTOM]
+        # Never claim a model ran without an answer to show for it.
+        if answer is not None:
+            row["models"] = recorded = [providers.CUSTOM]
+        else:
+            row["models"], row["model_call_incomplete"], recorded = [], True, [receipt.INCOMPLETE]
     used = getattr(args, "models_used", None)
     if used is None:
         used = args.models_used = []
