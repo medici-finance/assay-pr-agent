@@ -15,8 +15,8 @@ spec:
         app.kubernetes.io/name: laya
     spec:
       automountServiceAccountToken: false
-      # The build pinned below is amd64-only. Builds since linux/arm64 publishing began are
-      # multi-platform: after pinning one, this selector can go (k8s/README.md).
+      # The build pinned below is amd64-only. Remove this selector only after pinning a build
+      # whose index lists linux/arm64 too (docker buildx imagetools inspect; k8s/README.md).
       nodeSelector:
         kubernetes.io/arch: amd64
       enableServiceLinks: false
