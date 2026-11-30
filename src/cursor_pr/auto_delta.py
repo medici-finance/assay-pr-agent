@@ -51,12 +51,16 @@ def fingerprints(read_git, base, head):
     for meta, raw_path in zip(fields[0::2], fields[1::2]):
         if not meta.startswith(b":"):
             raise ReviewError("Automatic review could not read the change's file identities")
-        try:
-            path = raw_path.decode("utf8")
-        except UnicodeDecodeError:
-            path = unnamed_path(raw_path)  # The name the review lists the file under.
-        result[path] = meta[1:].decode("ascii", "replace")
+        result[listed_name(raw_path)] = meta[1:].decode("ascii", "replace")
     return result
+
+
+def listed_name(raw_path):
+    """A path as the review lists it, so names read by different Git commands compare equal."""
+    try:
+        return raw_path.decode("utf8")
+    except UnicodeDecodeError:
+        return unnamed_path(raw_path)
 
 
 def load(db, project, number):
@@ -98,9 +102,11 @@ def stored_finding(finding):
 
 
 def complete(report):
-    """Whether a posted report covered the whole change: no file left out, none skipped or failed."""
+    """Whether a posted report covered the whole change: no file left out, none skipped or failed, and
+    no finding left out by the tier's cap, which a later review could otherwise never report again."""
     return (report.get("state") in ("reviewed", "empty", "partial") and not report.get("omitted")
-            and not report.get("degraded") and not report.get("failed_coverage"))
+            and not report.get("degraded") and not report.get("failed_coverage")
+            and not report.get("omitted_findings"))
 
 
 class Probe:
@@ -142,7 +148,7 @@ def changed_paths(read_git, before, after, *pathspecs):
         raw = read_git("diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", before, after, "--", *pathspecs)
     except ReviewError:
         return None
-    return {name.decode("utf8", "replace") for name in raw.split(b"\0") if name}
+    return {listed_name(name) for name in raw.split(b"\0") if name}
 
 
 def is_ancestor(read_git, ancestor, head):

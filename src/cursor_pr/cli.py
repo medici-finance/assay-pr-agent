@@ -1690,7 +1690,7 @@ def automatic_delta_probe(args):
     try:
         with open_queue(args) as db, db:
             baseline = auto_delta.load(db, key, number)
-    except sqlite3.Error:
+    except (sqlite3.Error, OSError):
         # A record that cannot be read means a full review, never a failed one.
         return auto_delta.Probe(None, reviewer, unreadable=True)
     return auto_delta.Probe(baseline, reviewer)
@@ -1714,7 +1714,7 @@ def record_delta_baseline(args, report):
     try:
         with open_queue(args) as db, db:
             auto_delta.record(db, key, number, candidate, report["findings"])
-    except sqlite3.Error as err:
+    except (sqlite3.Error, OSError) as err:
         # The review is posted. The next automatic review is then compared with an older one, or is full.
         print(f"cursor-review: could not record the automatic review baseline: {err}", file=sys.stderr)
 

@@ -1114,6 +1114,12 @@ class DeltaReviewTests(unittest.TestCase):
                                                    ("over-budget", [], [], False), ("model-unavailable", [], [], False)):
             with self.subTest(state=state, omitted=omitted):
                 self.assertEqual(cli.auto_delta.complete(dict(state=state, omitted=omitted, degraded=degraded)), recorded)
+        # Findings the tier's cap left out would never be reported again on files a later delta carries.
+        self.assertFalse(cli.auto_delta.complete(dict(state="reviewed", omitted=[], omitted_findings=2)))
+        # A name that is not UTF-8 is spelled the same by every Git read, so a moved base still sees it.
+        self.assertEqual(cli.auto_delta.changed_paths(lambda *args: b"caf\xe9.py\0", HEAD, NEXT),
+                         set(cli.auto_delta.fingerprints(
+                             lambda *args: b":100644 100644 1 2 M\0caf\xe9.py\0", HEAD, NEXT)))
 
     def test_the_default_full_scope_records_and_reports_nothing_new(self):
         self.cache = self.state / "xdg-cache"
