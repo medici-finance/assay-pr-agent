@@ -523,6 +523,11 @@ def run_case(case, label, stub, command, options, workdir, allowance):
         try:
             state = report.get("state")
             record.update(outcome=state if isinstance(state, str) and state else "failed", **observed(report))
+            if calls and not record["model_invocations"]:
+                # A report that left out its calls still spent the ones this replay saw.
+                record["model_invocations"] = len(calls)
+                record["estimated_input_tokens"] = record["estimated_input_tokens"] or sum(
+                    call["estimated_input_tokens"] for call in calls)
             if report.get("error"):
                 record["reason"] = str(report["error"])[:500]
             return score(record, report, label)
@@ -620,8 +625,11 @@ def fits_for(defects):
             return True
         if defect.get("match"):
             return evidence(finding, defect)
-        rivals = [nearness(finding, other) for other in defects if other is not defect and overlaps(finding, other)]
-        return all(nearness(finding, defect) < distance for distance in rivals)
+        # A rival is another defect the finding could itself be paired with. At equal distance both fit, and the
+        # matching gives the finding to one of them.
+        rivals = [nearness(finding, other) for other in defects if other is not defect and overlaps(finding, other)
+                  and (nearness(finding, other) == 0 or not other.get("match") or evidence(finding, other))]
+        return all(nearness(finding, defect) <= distance for distance in rivals)
     return fits
 
 
@@ -739,7 +747,8 @@ def score(record, report, label):
         pairs, extra, missed = match(findings, defects, fits_for(labelled))
         # A finding on a real defect labelled for another command is neither a hit nor noise.
         others = [d for d in labelled if d not in defects]
-        elsewhere = [f for f in extra if any(overlaps(f, d) for d in others)]
+        fits = fits_for(labelled)
+        elsewhere = [f for f in extra if any(fits(f, d) for d in others)]
         extra = [f for f in extra if f not in elsewhere]
         record["score"] = {"defects": len(defects), "labelled_defects": len(labelled), "out_of_scope": len(elsewhere),
                            "tp": len(pairs), "fp": len(extra), "fn": len(missed),
@@ -1154,8 +1163,10 @@ def compared(baseline, candidate, allow_partial=False):
     if baseline["suite"]["digest"] != candidate["suite"]["digest"]:
         raise BenchError("the two results replayed different rosters (split, version, cases or labels): "
                          "rerun the baseline on the candidate's roster before comparing")
-    replayed = [sorted({(run["case"], run["command"]) for run in results["runs"]}) for results in (baseline, candidate)]
-    if replayed[0] != replayed[1]:
+    replayed = [{(run["case"], run["command"]) for run in results["runs"]} for results in (baseline, candidate)]
+    # A partial comparison, when asked for, takes a run that made only part of the other's selection.
+    nested = allow_partial and (replayed[0] <= replayed[1] or replayed[1] <= replayed[0])
+    if replayed[0] != replayed[1] and not nested:
         raise BenchError("the two results replayed different cases or commands: run both with the same --case "
                          "and --command selection before comparing")
     rows = {}

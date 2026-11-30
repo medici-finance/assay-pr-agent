@@ -198,6 +198,17 @@ class StubRunTests(unittest.TestCase):
         self.assertEqual(record["model_invocations"], 1)
         self.assertEqual(bench.scorecard([record])["regular"]["model_calls"], 1)
 
+    def test_calls_left_out_of_a_report_still_count(self):
+        suite = bench.load_suite(DEVELOPMENT)
+        real_observed = bench.observed
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+                bench, "observed", side_effect=lambda report: dict(real_observed(report), model_invocations=0,
+                                                                   estimated_input_tokens=None)):
+            record = bench.run_case(suite.cases["regular-off-by-one"], suite.labels["regular-off-by-one"],
+                                    suite.stubs["regular-off-by-one"], "regular", options(), tmp, bench.Allowance(None))
+        self.assertEqual(record["model_invocations"], 1)
+        self.assertGreater(record["estimated_input_tokens"], 0)
+
     def test_the_token_cap_skips_calls_and_says_so(self):
         suite = bench.load_suite(DEVELOPMENT)
         allowance = bench.Allowance(10)
@@ -625,6 +636,14 @@ class ScoringTests(unittest.TestCase):
         defects = [{"id": "D1", "path": "a.py", "lines": [10, 10]}, {"id": "D2", "path": "a.py", "lines": [14, 14]}]
         pairs, extra, missed = bench.match([{"path": "a.py", "line": 13}], defects, bench.fits_for(defects))
         self.assertEqual([d["id"] for d, _ in pairs], ["D2"])
+        # A rival the finding cannot name does not keep it from the defect without terms.
+        named = [{"id": "A", "path": "a.py", "lines": [10, 10]},
+                 {"id": "B", "path": "a.py", "lines": [13, 13], "match": ["overflow"]}]
+        pairs, _, _ = bench.match([{"path": "a.py", "line": 12, "title": "Off by one"}], named, bench.fits_for(named))
+        self.assertEqual([d["id"] for d, _ in pairs], ["A"])
+        # At equal distance from two defects without terms, the finding is still paired with one of them.
+        pairs, _, _ = bench.match([{"path": "a.py", "line": 12}], defects, bench.fits_for(defects))
+        self.assertEqual(len(pairs), 1)
         # A cited range on the defect's own lines always fits.
         self.assertTrue(bench.fits_for(defects)({"path": "a.py", "line": 10}, defects[0]))
 
@@ -657,6 +676,12 @@ class ScoringTests(unittest.TestCase):
                          {"defects": 0, "tp": 0, "fp": 0, "out_of_scope": 1})
         card = bench.scorecard([record])["regular"]
         self.assertEqual((card["benign_runs"], card["precision"]), (0, None))
+
+    def test_a_noisy_finding_near_another_commands_defect_stays_noise(self):
+        expected = label("a", defects=[{"id": "D1", "path": "a.py", "lines": [3, 3], "commands": ["security"],
+                                        "match": ["injection"]}])
+        record = bench.score({"command": "regular"}, {"findings": [{"path": "a.py", "line": 5, "title": "Style"}]}, expected)
+        self.assertEqual((record["score"]["fp"], record["score"]["out_of_scope"]), (1, 0))
 
     def test_odd_report_values_never_break_the_scorecard(self):
         report = {"state": None, "model_invocations": "2", "receipt": {"usage": {"input": "1", "output": 3},
@@ -719,6 +744,11 @@ class ScoringTests(unittest.TestCase):
         with self.assertRaisesRegex(bench.BenchError, "interrupted or incomplete"):
             bench.compare(results("x", 1), short)
         self.assertTrue(bench.compare(partial, results("x", 1), allow_partial=True)["partial"])
+        whole = results("x", 1, runs=(("a", "regular"), ("b", "regular")))
+        cut = dict(results("x", 1), interrupted=True)
+        self.assertTrue(bench.compare(whole, cut, allow_partial=True)["partial"])
+        with self.assertRaisesRegex(bench.BenchError, "different cases or commands"):
+            bench.compare(whole, dict(results("x", 1, runs=(("c", "regular"),)), interrupted=True), allow_partial=True)
         stubbed = results("x", 1)
         stubbed.update(mode="stub", stubs_digest="a")
         changed = dict(stubbed, stubs_digest="b")
