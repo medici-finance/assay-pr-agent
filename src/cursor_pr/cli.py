@@ -28,7 +28,7 @@ from .config import (DEFAULT_MAX_FINDINGS, DEFAULT_MAX_INPUT_TOKENS, DEFAULT_VIS
                      MAX_FINDINGS_LIMIT, load_config, project_from)
 from .credentials import forge_credentials
 from .artifacts import forge_go_report
-from .checks import blob, go_report, scan_files
+from .checks import blob, go_report, python_syntax_checks, scan_files
 from .sync import scan_checkout
 from . import forge_status, inline
 from .forge_status import review_outcome
@@ -1268,6 +1268,7 @@ def parser():
     mode.add_argument("--base", help="Local base revision to compare against")
     mode.add_argument("--ci", action="store_true", help="Use provider CI event SHAs in the checkout")
     p.add_argument("--expected-head", help="Require this exact forge change head before running checks or inference")
+    p.add_argument("--shepherd-evidence", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--expected-change-url", help="Require this exact open forge change before reviewing")
     p.add_argument("--queue", type=Path, help="The poller's request queue, with --request")
     p.add_argument("--request", nargs=3, metavar=("PROJECT", "NUMBER", "COMMENT"),
@@ -1353,6 +1354,12 @@ def help_answer(args):
 
 
 def execute_review(args, verification_resources):
+    shepherd_evidence = getattr(args, "shepherd_evidence", False)
+    if shepherd_evidence and (os.getenv("CURSOR_REVIEW_POLLER_CHILD") != "1"
+                              or not args.change or not getattr(args, "expected_head", None)
+                              or args.request or args.post or args.sarif or args.visual
+                              or args.help_comment or args.forge_status or args.inline_comments):
+        raise ReviewError("--shepherd-evidence requires an unpublished, head-pinned private poller review")
     if args.help_comment:
         return help_answer(args)
     if args.max_input_tokens < 1 or (args.head and not args.base) or (args.post and (not args.change or args.estimate)):
@@ -1437,6 +1444,8 @@ def execute_review(args, verification_resources):
             advisory = dict(cap=cap, items=[], omitted=Counter())
             proof["advisories"] = advisory
         checks = scan_files(checkout, change.head, files, base_root=root, base=patch_base, **proof)
+        if shepherd_evidence:
+            checks.extend(python_syntax_checks(checkout, change.head, files, base_root=root, base=patch_base))
         settings = (None if args.visual or args.path else
                     setting_references.scan(checkout, change.head, files, base_root=root, base=patch_base))
         deadline = time.monotonic() + 180
@@ -1467,6 +1476,8 @@ def execute_review(args, verification_resources):
     elif args.go_analysis_producer:
         go = forge_go_report(change.identity, args.go_analysis_producer, change.head, root)
     if go is not None:
+        if shepherd_evidence and args.go_analysis_producer:
+            go["evidence_producer"] = args.go_analysis_producer
         go["findings"] = [row for row in go["findings"] if row["path"] in selected]
         checks.append(go)
 
@@ -2024,7 +2035,8 @@ def finish_request(args, report, code, *, replacement=False, diagnostic_only=Fal
     # The check says how a review for defects ended, and a visual review is none: posted under the
     # same name it would replace that review's findings, or pass for one that never ran.
     # The answer to /help is no review at all.
-    report["forge_status"] = "skipped" if "map" in report or "help" in report else forge_status.outcome(args, report)
+    publish_status = "map" not in report and "help" not in report and not getattr(args, "shepherd_evidence", False)
+    report["forge_status"] = forge_status.outcome(args, report) if publish_status else "skipped"
     report.update(inline.outcome(args, report))
     if args.request and request_row(args)[2] < 0 and report["forge_status"] != "posted":
         return report, 2
