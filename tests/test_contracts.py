@@ -280,7 +280,7 @@ class TestSiblingContracts(unittest.TestCase):
                                   for n in range(contracts.MAX_REFS)})
         one = schema(properties={"select": {"$ref": "config.schema.json#/properties/region"}})
         # Sibling 2 fills the limit, then moves before the final recheck.
-        report, _ = self.compare(use=many, third_use=one, head_reads={(2, 4): MOVED})
+        report, _ = self.compare(use=many, third_use=one, head_reads={(2, 3): MOVED})
         self.assertEqual([row["consumer"] for row in report["advisories"]], [3], report)
         self.assertFalse(report["capped"])
         self.assertNotIn("_over", report)
@@ -291,7 +291,7 @@ class TestSiblingContracts(unittest.TestCase):
 
     def test_deadline_during_the_final_recheck_counts_kept_and_negative_siblings(self):
         # Sibling 2 is kept, sibling 3 has no interaction; the deadline hits sibling 2's final read.
-        report, _ = self.compare(third_use=schema(description="unrelated"), hang_read=(2, 4), deadline=0.5)
+        report, _ = self.compare(third_use=schema(description="unrelated"), hang_read=(2, 3), deadline=0.5)
         self.assertTrue(report["timed_out"])
         self.assertEqual(report["advisories"], [])
         self.assertEqual(report["unconfirmed"], 1)
@@ -341,8 +341,8 @@ class TestSiblingContracts(unittest.TestCase):
         self.assertNotIn("indirection", report)
 
     def test_sibling_that_moves_after_its_advisory_is_confirmed_is_withdrawn(self):
-        # Reads of sibling 2: listing snapshot, after its inventory, at confirmation, and the final recheck.
-        report, _ = self.compare(head_reads={(2, 4): MOVED})
+        # Reads of sibling 2: listing snapshot, after its inventory, and the final recheck.
+        report, _ = self.compare(head_reads={(2, 3): MOVED})
         self.assertEqual(report["advisories"], [])
         self.assertEqual(report["stale"], 1)
         self.assertNotIn("target_head", report)
@@ -364,8 +364,37 @@ class TestSiblingContracts(unittest.TestCase):
         self.assertIn("did not finish: it reached its time limit with up to 1 sibling change(s) unchecked", text)
         self.assertIn("left out 1 advisory(ies) not confirmed against the final target", text)
 
+    def test_a_matching_sibling_costs_no_reads_beyond_the_final_pass(self):
+        report, calls = self.compare()
+        self.assertEqual(len(report["advisories"]), 1)
+        # Each change: its first read, the read after its inventory, and one in the final pass.
+        self.assertEqual(calls.count("/pulls/1"), 3)
+        self.assertEqual(calls.count("/pulls/2"), 3)
+        self.assertEqual(calls.count("/branches/main"), 2)
+
+    def test_draft7_ignores_an_id_beside_a_reference(self):
+        site = {"$ref": "config.schema.json#/properties/other", "$id": "config.schema.json"}
+        previously = {"$schema": contracts.DRAFT7, "properties": {"existing": site}}
+        use = {"$schema": contracts.DRAFT7, "properties": {
+            "existing": site, "select": {"$ref": "config.schema.json#/properties/region"}}}
+        report, _ = self.compare(use=use, extra={(BASE, USE): previously}, statuses={2: "modified"})
+        self.assertEqual(len(report["advisories"]), 1, report)
+        # 2020-12 evaluates both keywords, so the same identifier still blocks the file.
+        site2020 = {"allOf": [site]}
+        report, _ = self.compare(use=schema(properties={"existing": site2020, "select": {
+            "$ref": "config.schema.json#/properties/region"}}), extra={(BASE, USE): schema(properties={"existing": site2020})},
+            statuses={2: "modified"})
+        self.assertEqual(report["advisories"], [])
+
+    def test_read_error_on_the_final_check_discloses_the_failure_and_count(self):
+        report, _ = self.compare(fail_read=(1, 3))
+        text = "\n".join(contracts.summary(report))
+        self.assertIn("did not finish: a forge read failed", text)
+        self.assertIn("left out 1 advisory(ies) not confirmed against the final target", text)
+        self.assertNotIn("time limit", text)
+
     def test_read_error_on_the_final_check_publishes_nothing(self):
-        report, _ = self.compare(fail_read=(1, 4))
+        report, _ = self.compare(fail_read=(1, 3))
         self.assertEqual(report["advisories"], [])
         self.assertNotIn("target_head", report)
         self.assertEqual(report["unconfirmed"], 1)
@@ -386,8 +415,8 @@ class TestSiblingContracts(unittest.TestCase):
         self.assertNotIn("siblings_unread", report)
 
     def test_deadline_on_the_final_target_read_publishes_nothing(self):
-        # Reads of change 1: start, after its inventory, at sibling 2's confirmation, and the final check.
-        report, _ = self.compare(hang_read=(1, 4), deadline=0.5)
+        # Reads of change 1: start, after its inventory, and the final check.
+        report, _ = self.compare(hang_read=(1, 3), deadline=0.5)
         self.assertTrue(report["timed_out"])
         self.assertEqual(report["advisories"], [])
         self.assertEqual(report["unconfirmed"], 1)
