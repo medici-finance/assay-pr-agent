@@ -41,6 +41,12 @@ ADDRESS = re.compile(r"(?:^|[^0-9])[0-9]{1,3}(?:\.[0-9]{1,3}){3}(?:[^0-9]|$)|\.[
                      r"|(?:^|/)ft:|:ft-"
                      # A credential put in the model setting by mistake, by its well-known prefixes.
                      r"|(?:^|[/:])(?:sk-|sk_|AKIA|ASIA|ghp_|gho_|ghs_|github_pat_|glpat-|xox[abpr]-|AIza)", re.IGNORECASE)
+# Public vendor and router namespaces (the OpenRouter and Hugging Face style) kept before a model ID. Any other
+# namespace cannot be told from a single-label private host (`ollama-gateway/llama3`), so only the model
+# segment is published: two custom routes to one model ID then show as one name, which is the accepted
+# trade-off, since disclosing a host is worse than an ambiguous attribution.
+PUBLIC_NAMESPACES = frozenset({"anthropic", "openai", "google", "meta-llama", "mistralai", "deepseek-ai", "qwen",
+                               "cohere", "x-ai", "amazon", "microsoft", "nvidia"})
 # What the line shows for a model that ran under a name it may not publish. It has a space, so it never
 # matches PUBLIC and can never be a real model's name.
 CUSTOM = "custom model"
@@ -68,7 +74,10 @@ def public_model(name):
             name = vertex["id"]
         elif "arn:" in name.lower():
             return CUSTOM  # An ARN of any other shape: its colon fields name a region and an account.
-        return name if PUBLIC.fullmatch(name) and not ACCOUNT.search(name) and not ADDRESS.search(name) else CUSTOM
+        if not PUBLIC.fullmatch(name) or ACCOUNT.search(name) or ADDRESS.search(name):
+            return CUSTOM
+        namespace, slash, model = name.partition("/")
+        return name if not slash or namespace.lower() in PUBLIC_NAMESPACES else model
     except Exception:  # Attribution never fails a review.
         return CUSTOM
 

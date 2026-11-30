@@ -1551,7 +1551,8 @@ def invoke(prompt, model, anchors, limit=MAX_FINDINGS, timeout=120, *, verificat
                 break
         # A CLI that stops after the model ran (an error result, a turn or budget stop) can still report it.
         raise ModelFailure(f"{label} exited {response.returncode}: {reason}. No retry was made.",
-                           failure_usage(response.stdout), models=reported_models(response.stdout, backend))
+                           failure_usage(response.stdout), models=reported_models(response.stdout, backend),
+                           answered=completed_answer(response.stdout))
     try:
         if parse is not None:
             result = parse(response.stdout, anchors)
@@ -1640,9 +1641,13 @@ def review(prompt, model, anchors, cache, source, *, limit=MAX_FINDINGS, timeout
                 json.dump(result, file)
             os.replace(file.name, path)
         except Exception as err:
-            # The model answered; only saving it failed. The failure still carries who answered.
-            if file is not None:
-                Path(file.name).unlink(missing_ok=True)
+            # The model answered; only saving it failed. The failure still carries who answered, and a cleanup
+            # that fails too (a read-only cache directory) never replaces it.
             err.answered, err.models = True, list(result.get("models") or ())
+            if file is not None:
+                try:
+                    Path(file.name).unlink(missing_ok=True)
+                except Exception:
+                    pass
             raise
         return result, False

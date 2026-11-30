@@ -127,11 +127,19 @@ class ReportedModelTests(unittest.TestCase):
         self.assertNotIn("acme-prod", line)
         self.assertNotIn("us-east5", line)
 
-    def test_a_gateway_name_is_kept_whole_so_two_models_stay_two(self):
-        self.assertEqual(providers.public_model("team-a/reviewer"), "team-a/reviewer")
+    def test_only_a_public_vendor_namespace_is_shown_and_a_private_one_never(self):
+        # `ollama-gateway` could be a private host: the line shows the model alone.
+        self.assertEqual(providers.public_model("ollama-gateway/llama3"), "llama3")
+        line = receipt.attribution({"agent_version": "v0.11.0", "provider": "claude",
+                                    "models": ["ollama-gateway/llama3"]})
+        self.assertNotIn("ollama-gateway", line)
+        # The accepted trade-off: two custom routes to one model ID show as one name.
         self.assertEqual(receipt.models_record([providers.public_model("team-a/reviewer"),
-                                                providers.public_model("team-b/reviewer")])["models"],
-                         ["team-a/reviewer", "team-b/reviewer"])
+                                                providers.public_model("team-b/reviewer")])["models"], ["reviewer"])
+        # A public vendor namespace still tells two vendors' models apart.
+        self.assertEqual(receipt.models_record([providers.public_model("openai/gpt-oss-120b"),
+                                                providers.public_model("qwen/gpt-oss-120b")])["models"],
+                         ["openai/gpt-oss-120b", "qwen/gpt-oss-120b"])
         self.assertEqual(providers.public_model("anthropic/claude-sonnet-5-5"), "anthropic/claude-sonnet-5-5")
         self.assertEqual(providers.public_model("publishers/anthropic/models/claude-sonnet-4-5@20250929"),
                          "claude-sonnet-4-5@20250929")
@@ -139,15 +147,19 @@ class ReportedModelTests(unittest.TestCase):
     def test_only_the_allowed_shape_is_published_and_everything_else_is_withheld_whole(self):
         allowed = {
             "claude-sonnet-5-5": "claude-sonnet-5-5",
-            "team-a/reviewer": "team-a/reviewer",
-            "team-b/reviewer": "team-b/reviewer",
+            # Any namespace but a public vendor's cannot be told from a private host: only the model is shown.
+            "team-a/reviewer": "reviewer",
+            "team-b/reviewer": "reviewer",
+            "ollama-gateway/llama3": "llama3",
             "anthropic/claude-sonnet-5-5": "anthropic/claude-sonnet-5-5",
+            "OpenAI/gpt-5": "OpenAI/gpt-5", "x-ai/grok-4": "x-ai/grok-4",
             "claude-opus-4-6[1m]": "claude-opus-4-6[1m]",
             "gemini-1.5-pro@001": "gemini-1.5-pro@001", "meta-llama/Llama-3.1-8B": "meta-llama/Llama-3.1-8B",
+            "ollama/llama3:8b": "llama3:8b",
             "claude-sonnet-4-5@20250929": "claude-sonnet-4-5@20250929",
             "gpt-5.1-codex": "gpt-5.1-codex",
             "llama3.2": "llama3.2", "qwen2.5-coder": "qwen2.5-coder", "llama3:8b": "llama3:8b",
-            "qwen2.5:7b-instruct": "qwen2.5:7b-instruct", "ollama/llama3:8b": "ollama/llama3:8b",
+            "qwen2.5:7b-instruct": "qwen2.5:7b-instruct",
             "meta.llama3-70b-instruct-v1:0": "meta.llama3-70b-instruct-v1:0",
             "  claude-sonnet-5-5  ": "claude-sonnet-5-5",
             # Recognized cloud formats are reduced to the model first.
@@ -324,6 +336,27 @@ class InvokeTests(unittest.TestCase):
             # The half-written temporary file is removed; only the lock remains.
             self.assertEqual([p.suffix for p in Path(tmp).iterdir()], [".lock"])
         self.assertEqual((caught.exception.answered, caught.exception.models), (True, ["claude-sonnet-5-5"]))
+
+    def test_a_successful_answer_before_a_nonzero_exit_counts_as_one(self):
+        out = json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "review: {}",
+                          "usage": {"input_tokens": 0, "output_tokens": 5}}).encode()
+        failed = engine.subprocess.CompletedProcess(["codex"], 1, out, b"")
+        with patch.object(engine.shutil, "which", return_value="/usr/bin/claude"), \
+             patch.object(engine.subprocess, "run", return_value=failed), \
+             patch.dict("os.environ", {"REVIEW_PROVIDER": "claude", "ANTHROPIC_API_KEY": "k", "REVIEW_AUTH_MODE": "api-key"}), \
+             self.assertRaises(engine.ModelFailure) as caught:
+            engine.invoke("prompt", None, {})
+        self.assertTrue(caught.exception.answered)
+
+    def test_a_failed_cleanup_never_hides_who_answered(self):
+        answer = {"findings": [], "dropped": [], "models": ["claude-sonnet-5-5"]}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(engine, "invoke", return_value=answer), \
+             patch.object(engine.os, "replace", side_effect=PermissionError(13, "read-only")), \
+             patch.object(engine.Path, "unlink", side_effect=OSError(30, "cleanup failed")):
+            with self.assertRaises(PermissionError) as caught:
+                engine.review("prompt", None, {}, Path(tmp), "org/repo#1")
+        self.assertEqual((caught.exception.answered, caught.exception.models), (True, ["claude-sonnet-5-5"]))
+        self.assertEqual(str(caught.exception), "[Errno 13] read-only")
 
     def test_recording_never_fails_a_review(self):
         args, row = SimpleNamespace(model=None, models_used=[]), {"model_invocations": 1, "state": "called"}
