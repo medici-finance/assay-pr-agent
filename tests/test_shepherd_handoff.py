@@ -242,7 +242,7 @@ class HandoffTests(unittest.TestCase):
         self.assertTrue(self.worker.admit_push(self.job, parent, self.head, kind="repair"))
 
     def pending_external_check(self, *, review_state="reviewed", allow=True, exhaust=False, confirmed=True, expire=True,
-                               first="merge"):
+                               first="merge", policy_findings=0):
         project = Project("github", "https://github.com/org/demo", "org/demo", self.root, frozenset({17}))
         self.projects[self.project] = project
         pinned = "3" * 64
@@ -260,6 +260,8 @@ class HandoffTests(unittest.TestCase):
         self.assertTrue(self.queue.start_review(self.job, self.head, 5, 12))
         result = {"state": review_state, "head": self.head, "findings": [],
                   "recheck_binding": {"base": snap.base, "revision": self.settings.identity, "policy": pinned}}
+        if policy_findings:
+            result["policy_findings"] = policy_findings
         self.queue.reviewed(self.job, self.head, result)
         self.forge = Mock(project=project, checks={app[0]})
         self.forge.get.side_effect = lambda path: ([] if path.startswith("/issues/") else {
@@ -577,6 +579,41 @@ class HandoffTests(unittest.TestCase):
                          {"base": base, "revision": self.settings.identity,
                           "policy": policy(project, self.settings, self.root)})
         self.assertEqual(self.worker.usage(self.job), [0, 5])
+
+    def test_review_with_a_policy_finding_is_never_sealed_held_or_certified(self):
+        project = Project("github", "https://github.com/org/demo", "org/demo", self.root, frozenset({17}))
+        self.projects[self.project] = project
+        self.settings = parse({"schema": 1, "revision": 2, "enabled": True, "max_total_tokens": 12, "max_input_tokens": 5})
+        self.worker.bind_settings(self.settings)
+        self.assertTrue(self.worker.request_review(self.job, self.head))
+        base = "e" * 40
+        governance = [{"path": ".assay-review.md", "line": 1, "end_line": 1, "title": "Review policy changed",
+                       "message": "A review-policy file changed.", "severity": "high"}]
+        raw = dict(head=self.head, state="reviewed", findings=[], checks=[], policy_findings=governance,
+                   review_revisions={"base": base, "preimage": base}, **review_parameters(self.root, self.settings))
+        result = private_result(json.dumps(raw), self.head)
+        self.assertEqual(result["policy_findings"], 1)
+        with patch("cursor_pr.poll.locked_settings", side_effect=lambda: nullcontext(self.settings)), \
+             patch("cursor_pr.poll.refresh_shepherd_commands", return_value=True), \
+             patch("cursor_pr.poll.run_review", return_value=result):
+            shepherd_reviews(self.queue, self.projects, self.root, self.queue.pending_reviews())
+        stored = self.queue.review_result(self.job, self.head)
+        self.assertEqual(stored["policy_findings"], 1)
+        self.assertNotIn("recheck_binding", stored)
+
+    def test_policy_finding_on_the_review_prevents_holding_the_check(self):
+        runtime, _ = self.pending_external_check(allow=False, policy_findings=1)
+        self.assertEqual(self.evidence_only(runtime), "unavailable")
+
+    def test_policy_finding_on_the_held_review_refuses_a_pass(self):
+        runtime, snap = self.pending_external_check()
+        with sqlite3.connect(self.queue.path) as db:
+            row, = db.execute("SELECT result FROM reviews WHERE head=?", (self.head,)).fetchone()
+            db.execute("UPDATE reviews SET result=? WHERE head=?",
+                       (json.dumps(json.loads(row) | {"policy_findings": 1}), self.head))
+        self.forge.snapshot.return_value = replace(snap, pending=False,
+                                                   app_check=(*snap.app_check[:3], "completed", "success"))
+        self.assertEqual(self.evidence_only(runtime), "unconfirmed")
 
     def test_recheck_only_observes_one_explicit_external_app(self):
         external = {"id": 91, "status": "in_progress", "app": {"slug": "external-app"}}

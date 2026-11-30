@@ -104,7 +104,7 @@ class ShepherdQueue:
         review = self.review_result(job, head)
         if (self.requester(job) is None or not review or review.get("head") != head
                 or review.get("state") not in ("empty", "reviewed")
-                or review.get("findings") != [] or review.get("omitted_findings")
+                or review.get("findings") != [] or review.get("omitted_findings") or review.get("policy_findings")
                 or review.get("recheck_binding") != {"base": obligation["base"], "revision": revision, "policy": policy}
                 or self.latest_push(job) != (head, 1)):
             return False
@@ -159,6 +159,9 @@ class ShepherdQueue:
                 WHERE project=? AND number=? AND comment=?""", job)
             return {"obligation": obligation, "watermark": watermark}
         if result is not None and state == "reading":
+            review = self.review_result(job, obligation["head"])
+            if result == "passed" and (not isinstance(review, dict) or review.get("policy_findings")):
+                result = "unconfirmed"  # A governance finding on the head is never certified clean.
             self.connection.execute("""UPDATE handoff_evidence SET state='done',result=?
                 WHERE project=? AND number=? AND comment=?""", (result, *job))
             return {"result": result, "obligation": obligation}

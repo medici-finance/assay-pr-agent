@@ -514,6 +514,10 @@ def private_result(stdout, head):
         context = {}
         if groups := setting_references.continuity(report.get("setting_references", {})):
             context["setting_groups"] = groups
+        # A review-policy change is a governance finding the model never sees: it keeps the
+        # review from being clean evidence even when the model and scanners report nothing.
+        if policy_rows := report.get("policy_findings"):
+            context["policy_findings"] = len(policy_rows) if isinstance(policy_rows, list) else 1
         if omitted:
             return dict(head=head, state=incomplete(state), findings=bounded, omitted_findings=omitted, **context)
         result = dict(head=head, state=state, findings=findings, **context)
@@ -567,7 +571,8 @@ def shepherd_reviews(queue, projects, state, pending):
         except Exception:
             log.exception("Shepherd review failed for %s #%d", key, number)
         revisions = result.pop("review_revisions", None)
-        if revisions and pinned and result["state"] in ("reviewed", "empty") and result["findings"] == []:
+        if (revisions and pinned and result["state"] in ("reviewed", "empty") and result["findings"] == []
+                and not result.get("policy_findings")):
             try:
                 with locked_settings() as live:
                     if (live == settings and revisions["inputs"] == review_parameters(state, live)
