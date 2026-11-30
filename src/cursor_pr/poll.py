@@ -243,6 +243,7 @@ class Jobs:
     CLOSURE_READS = 8
     CLOSURE_SECONDS = 10
     CLOSURE_READ_MIN_SECONDS = 1
+    CLOSURE_READ_SECONDS = 5
     # A change whose read showed it open, or could not be made, is read again only after this.
     CLOSURE_RECHECK_SECONDS = 600
 
@@ -303,7 +304,8 @@ class Jobs:
                     return  # Too little time for a useful read: the change keeps its turn for the next cycle.
                 self.closure_project_cursor = key
                 self.closure_cursor[key] = number
-                closed = confirm(project, number, timeout=min(5, left))
+                limit = min(self.CLOSURE_READ_SECONDS, left)
+                closed = confirm(project, number, timeout=limit)
                 if closed is True:
                     try:
                         with closing(sqlite3.connect(self.path)) as db:
@@ -312,8 +314,9 @@ class Jobs:
                         log.exception("Could not record the closure of %s #%d", key, number)
                         continue
                     pending.remove(number)
-                else:
-                    # Open, or unreadable: wait before reading again. It keeps its setting meanwhile.
+                elif closed is False or limit >= self.CLOSURE_READ_SECONDS:
+                    # Open, or unreadable with a full read's time: wait before reading again. It keeps its
+                    # setting meanwhile. A read the cycle's budget cut short is tried again next cycle.
                     self.confirmed_open[key, number] = time.monotonic()
 
     def reopened_changes(self, project, numbers):
