@@ -99,19 +99,29 @@ def ignore(db, job):
     db.execute("DELETE FROM automatic_review_unverified WHERE project=? AND number=? AND comment=?", job)
 
 
-def unverified(db, job, *, status=False, counted=True, listed=None):
-    """Keep a command whose verification failed for another try. A status command is given up after
-    STATUS_TRIES failures, so a note that can never be verified stops costing a forge read each poll.
-    listed is its creation time as the conversation list gives it, kept so a closure can tell whether
-    the stored setting has already superseded it."""
+def unverified(db, job, *, status=False, counted=True, listed=None, carried=False):
+    """Keep a command whose verification failed for another try, and return whether it was given up.
+
+    A status command, and a command carried over a closure (carried), are given up after STATUS_TRIES
+    failures, so a note that can never be verified stops costing a forge read each poll and cannot hold
+    a reopened change back for good. listed is its creation time as the conversation list gives it,
+    kept so a closure can tell whether the stored setting has already superseded it."""
     with db:
         tries = db.execute("""INSERT INTO automatic_review_unverified (project, number, comment, tries, listed, status)
             VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(project, number, comment) DO UPDATE SET tries=tries+excluded.tries,
             listed=COALESCE(excluded.listed, listed), status=excluded.status
             RETURNING tries""", (*job, int(counted), listed, int(status))).fetchone()[0]
-    if status and tries >= STATUS_TRIES:
+    if (status or carried) and tries >= STATUS_TRIES:
         with db:
             ignore(db, job)
+        return True
+    return False
+
+
+def boundary_high_water(db, project, number):
+    row = db.execute("""SELECT note_high_water FROM automatic_review_conversations
+                        WHERE project=? AND number=?""", (project.key, number)).fetchone()
+    return row[0] if row else -1
 
 
 def record(db, project, number, comment, kind, actor, created, *, acknowledge=False):
@@ -189,6 +199,8 @@ def close_changes(db, project, numbers):
     # A status request still to verify asked about the closed conversation: it is not answered after a
     # reopening. A command still to verify that the stored setting already supersedes can never win:
     # drop it, or it would come back as an undecided stop after a reopening.
+    # A kept command starts its tries afresh: after the reopening it has STATUS_TRIES of its own.
+    db.executemany("UPDATE automatic_review_unverified SET tries=0 WHERE project=? AND number=?", closed)
     for key, number in closed:
         # A row from before the upgrade (NULL kind) is settled as ignored too, as it was then.
         for (comment,) in db.execute("""SELECT comment FROM automatic_review_unverified

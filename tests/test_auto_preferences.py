@@ -955,6 +955,41 @@ class AutomaticPreferenceTests(unittest.TestCase):
         self.assertIn((self.project.key, 1), self.jobs.confirmed_open)    # A full read: backed off.
         self.assertNotIn((self.project.key, 2), self.jobs.confirmed_open)  # Cut short: tried next cycle.
 
+    def closed_and_reopened_with_an_unverifiable(self, kind):
+        project = project_from(dict(provider="gitlab", url="https://gitlab.com/acme/api", checkout=str(self.state),
+            requester_ids=[9], auto_review=dict(mode="on-push", contributors=[7], target_branches=["main"])))
+        since = self.since[project.key] = self.jobs.activated(project.key)
+        note = self.note(kind, 1, project=project)
+        failing = patch("cursor_pr.discovery.exact_gitlab_time", side_effect=ReviewError("note read failed"))
+        with closing(sqlite3.connect(self.jobs.path)) as db:
+            auto_preferences.reconcile_open(db, project, {3}, True)
+            with failing, self.assertLogs("cursor_pr.discovery", level="ERROR"):
+                for _ in range(auto_preferences.STATUS_TRIES):  # Its tries before the closure do not count after it.
+                    auto_preference_commands(project, 3, [note], db, since)
+            auto_preferences.reconcile_open(db, project, set(), True)  # Confirmed closed.
+            auto_preferences.reconcile_open(db, project, {3}, True)    # Reopened.
+        return project, since, note, failing
+
+    def test_kept_subscribe_that_never_verifies_does_not_hold_the_reopened_change(self):
+        project, since, note, failing = self.closed_and_reopened_with_an_unverifiable("/review subscribe")
+        with failing, closing(sqlite3.connect(self.jobs.path)) as db, \
+                self.assertLogs("cursor_pr.discovery", level="ERROR"):
+            _, verified = auto_preference_commands(project, 3, [note], db, since)
+            self.assertTrue(verified)  # It could only ever be undecided, which changes no setting.
+            self.assertFalse(auto_preferences.boundary_pending(db, project, 3))
+        self.assertEqual("on-push", self.jobs.auto_mode(project, 3))
+
+    def test_kept_stop_that_never_verifies_is_dropped_after_its_tries(self):
+        project, since, note, failing = self.closed_and_reopened_with_an_unverifiable("/review unsubscribe")
+        with failing, closing(sqlite3.connect(self.jobs.path)) as db, \
+                self.assertLogs("cursor_pr.discovery", level="ERROR"):
+            for attempt in range(1, auto_preferences.STATUS_TRIES + 1):
+                _, verified = auto_preference_commands(project, 3, [note], db, since)
+                self.assertEqual(attempt == auto_preferences.STATUS_TRIES, verified)
+            self.assertFalse(auto_preferences.boundary_pending(db, project, 3))
+        self.assertTrue(self.jobs.recorded(project.key, 3, 1))
+        self.assertEqual("on-push", self.jobs.auto_mode(project, 3))  # The project default applies.
+
     def test_retarget_during_prepublication_command_refresh(self):
         # A later commit on the same target branch is no reason to refuse (the review stays bound to the
         # target commit it compared), but a retarget during the command read is.
