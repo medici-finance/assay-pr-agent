@@ -25,7 +25,8 @@ class TestSiblingContracts(unittest.TestCase):
     def compare(self, *, use=None, head_reads=None, common=BASE, sibling_repo=None, producer=1,
                 sibling_branches=None, many=False, gitlab=False, extra=None, statuses=None,
                 inventory_count=None, consumer_path=USE, producer_paths=None, selected=(),
-                preimages=None, tip=BASE, listing_body="", bulky=False, environment=None):
+                preimages=None, tip=BASE, listing_body="", bulky=False, environment=None,
+                recorded_base=BASE, hanging=False, deadline=None):
         provider = "gitlab" if gitlab else "github"
         origin = "https://gitlab.example/prefix" if gitlab else "https://github.com"
         project = Project(provider, origin + "/org/repo", "org/repo", Path("."), frozenset({1}))
@@ -59,9 +60,11 @@ class TestSiblingContracts(unittest.TestCase):
                 result = {"id": 7}
             elif path == collection:
                 result = [{"iid" if gitlab else "number": n, "description" if gitlab else "body": listing_body}
-                          for n in (1, 2)]
+                          for n in ((1, 2, 3) if hanging else (1, 2))]
                 if many:
                     headers = {"X-Next-Page": "2"}
+            elif path == collection + "/3" and hanging:
+                await asyncio.sleep(30)
             elif path in (collection + "/1", collection + "/2"):
                 number = int(path[-1])
                 reads[number] = reads.get(number, 0) + 1
@@ -71,7 +74,7 @@ class TestSiblingContracts(unittest.TestCase):
                     result = {"web_url": project.change_url(number), "iid": number, "state": "opened",
                               "sha": head, "target_branch": branch, "source_project_id": 7,
                               "target_project_id": 7, "changes_count": str(len(paths[number])) if inventory_count is None else inventory_count,
-                              "diff_refs": {"head_sha": head, "base_sha": BASE}}
+                              "diff_refs": {"head_sha": head, "base_sha": recorded_base}}
                     if bulky:
                         result["description"] = "d" * contracts.MAX_RESPONSE
                 else:
@@ -102,8 +105,12 @@ class TestSiblingContracts(unittest.TestCase):
             elif path == "/repository/branches/main":
                 result = {"name": TARGET, "commit": {"id": BASE}}
             elif path == "/repository/merge_base":
-                self.assertEqual(set(request.url.params.get_list("refs[]")), {PRODUCER, CONSUMER})
-                result = {"id": common}
+                refs = request.url.params.get_list("refs[]")
+                if refs[0] == tip:
+                    result = {"id": (preimages or {}).get(refs[1], BASE)}
+                else:
+                    self.assertEqual(set(refs), {PRODUCER, CONSUMER})
+                    result = {"id": common}
             elif path.startswith("/compare/"):
                 left, right = path.removeprefix("/compare/").split("...")
                 pages.append(request.url.params.get("page"))
@@ -124,7 +131,12 @@ class TestSiblingContracts(unittest.TestCase):
         env.update(environment or {})
         async def run():
             async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-                await contracts.compare(contracts.Forge(project, client), producer, changes[producer], selected, report)
+                work = contracts.compare(contracts.Forge(project, client), producer, changes[producer], selected, report)
+                try:
+                    async with asyncio.timeout(deadline):
+                        await work
+                except TimeoutError:
+                    report["timed_out"] = True
         with patch.dict(os.environ, env, clear=True):
             try:
                 asyncio.run(run())
@@ -140,7 +152,64 @@ class TestSiblingContracts(unittest.TestCase):
         report, calls = self.compare(tip=MOVED)
         self.assertIn("/branches/main", calls)
         self.assertEqual(report["advisories"], [])
-        self.assertGreaterEqual(report["stale"], 1)
+        self.assertGreaterEqual(report["behind"], 1)
+
+    def test_gitlab_lagging_diff_base_asks_whether_the_head_contains_the_live_tip(self):
+        # GitLab still records OLD as the diff base, but the target fast-forwarded to BASE inside both heads.
+        report, calls = self.compare(gitlab=True, recorded_base=MOVED)
+        self.assertIn("/repository/merge_base", calls)
+        self.assertEqual(len(report["advisories"]), 1, report)
+        self.assertNotIn("behind", report)
+        report, _ = self.compare(gitlab=True, recorded_base=MOVED, preimages={CONSUMER: MOVED})
+        self.assertEqual(report["advisories"], [])
+        self.assertEqual(report["behind"], 1)
+
+    def test_example_data_with_a_reference_key_is_not_indirection(self):
+        previously = schema(allOf=[{"examples": [{"$ref": "#/definitions/sample"}],
+                                    "default": {"nested": {"$ref": "x"}}}],
+                            properties={"select": {"type": "string",
+                                                   "examples": [{"$ref": "#/sample"}]}})
+        report, _ = self.compare(extra={(BASE, USE): previously}, statuses={2: "modified"})
+        self.assertEqual(len(report["advisories"]), 1, report)
+        self.assertNotIn("indirection", report)
+        # A reference in a real subschema is still indirection.
+        previously = schema(allOf=[{"$ref": "#/definitions/sample"}])
+        report, _ = self.compare(extra={(BASE, USE): previously}, statuses={2: "modified"})
+        self.assertEqual(report["advisories"], [])
+        self.assertTrue(report["indirection"])
+
+    def test_property_named_like_a_data_keyword_is_still_searched(self):
+        previously = schema(properties={"select": {"type": "object", "properties": {
+            "examples": {"$ref": "config.schema.json#/properties/region"}}}})
+        report, _ = self.compare(extra={(BASE, USE): previously}, statuses={2: "modified"})
+        self.assertEqual(report["advisories"], [])
+        self.assertTrue(report["indirection"])
+
+    def test_embedded_resource_named_like_the_configuration_schema_is_uncomparable(self):
+        embedded = {"$id": "config.schema.json", "properties": {"region": {"type": "string"}}}
+        for side in ("preimage", "head"):
+            with self.subTest(side=side):
+                use = schema(**{"$defs": {"cfg": embedded}},
+                             properties={"select": {"$ref": "config.schema.json#/properties/region"}})
+                extra = {(BASE, USE): schema(**{"$defs": {"cfg": embedded}})} if side == "preimage" else {}
+                report, _ = self.compare(use=use, extra=extra, statuses={2: "modified"} if extra else None)
+                self.assertEqual(report["advisories"], [])
+                self.assertTrue(report["unsupported_reference_scope"])
+        # An embedded resource under another name leaves the configuration reference intact.
+        use = schema(**{"$defs": {"other": {"$id": "other.schema.json"}}},
+                     properties={"select": {"$ref": "config.schema.json#/properties/region"}})
+        report, _ = self.compare(use=use)
+        self.assertEqual(len(report["advisories"]), 1, report)
+
+    def test_deadline_keeps_confirmed_advisories_and_counts_unchecked_siblings(self):
+        report, _ = self.compare(hanging=True, deadline=0.5)
+        self.assertTrue(report["timed_out"])
+        self.assertEqual(len(report["advisories"]), 1, report)
+        self.assertEqual(report["target_head"], BASE)
+        self.assertEqual(report["unchecked"], 1)
+        text = "\n".join(contracts.summary(report))
+        self.assertIn("Change #2", text)
+        self.assertIn("time limit before checking 1 sibling change(s)", text)
 
     def test_github_merge_base_reads_skip_the_first_page_of_file_patches(self):
         report, _ = self.compare()
@@ -297,7 +366,8 @@ class TestSiblingContracts(unittest.TestCase):
         with patch.object(contracts.httpx, "AsyncClient", return_value=client), \
              patch.object(contracts, "reviewer_token", return_value="fixture"), patch.object(contracts, "DEADLINE", 0.01):
             report = contracts.check(project, 1, PRODUCER, {CONFIG: "modified"})
-        self.assertTrue(report["capped"])
+        self.assertTrue(report["timed_out"])
+        self.assertIn("reached its time limit", "\n".join(contracts.summary(report)))
         self.assertEqual(report["advisories"], [])
 
     def test_does_not_report_if_producer_also_edits_the_consumer_even_in_scoped_review(self):
@@ -403,7 +473,9 @@ class TestSiblingContracts(unittest.TestCase):
     def test_discloses_diverged_negative_snapshot_and_refetches_current_inventory(self):
         report, calls = self.compare(use=schema(description="unrelated"), preimages={CONSUMER: MOVED})
         self.assertEqual(report["advisories"], [])
-        self.assertEqual(report["stale"], 1)
+        self.assertEqual(report["stale"], 0)
+        self.assertEqual(report["behind"], 1)
+        self.assertIn("1 change(s) not current with the target", "\n".join(contracts.summary(report)))
         self.assertIn("/pulls/1/files", calls)
         self.assertNotIn("/pulls/2/files", calls)
 

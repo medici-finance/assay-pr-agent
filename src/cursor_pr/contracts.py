@@ -32,7 +32,14 @@ URI_ESCAPE = re.compile(r"%[0-9a-fA-F]{2}")
 URI_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 ALTERNATE_REFS = ("$dynamicRef", "$recursiveRef")
 REFERENCE_KEYWORDS = ("$ref", *ALTERNATE_REFS)
-INERT_CHILDREN = frozenset({"$defs", "definitions", "default", "examples", "const", "enum"})
+# Keywords whose values are instance data, never subschemas, at any depth.
+DATA_KEYWORDS = frozenset({"default", "examples", "const", "enum", "example", "$comment", "title", "description",
+                           "required", "type", "format", "pattern", "contentMediaType", "contentEncoding",
+                           "$anchor", "$dynamicAnchor", "$vocabulary"})
+DEFINITIONS = frozenset({"$defs", "definitions"})
+INERT_CHILDREN = DATA_KEYWORDS | DEFINITIONS
+# Keywords whose value maps names to subschemas: the names are not keywords.
+SCHEMA_MAPS = frozenset({"properties", "patternProperties", "dependentSchemas", "dependencies", *DEFINITIONS})
 MAX_SIBLINGS = 6
 MAX_FILES = 24
 MAX_REFS = 8
@@ -160,18 +167,47 @@ def ignores_properties(document):
     return DIALECTS[document["$schema"]] is Draft7Validator and isinstance(document.get("$ref"), str)
 
 
-def nested_reference(document, omit=()):
-    # The validated document already has a node and depth limit. Look beyond direct sites to
-    # establish whether a nested schema might already refer to the same configuration key.
-    pending = [value for name, value in document.items() if name not in INERT_CHILDREN and name not in omit]
+def subschemas(node, skip):
+    """The schemas directly under one schema node, leaving out data and the keywords in skip."""
+    for name, value in node.items():
+        if name in DATA_KEYWORDS or name in skip:
+            continue
+        if name in SCHEMA_MAPS and isinstance(value, dict):
+            values = value.values()
+        else:
+            # An unknown keyword may hold a subschema, so it is searched like one.
+            values = value if isinstance(value, list) else (value,)
+        yield from (item for item in values if isinstance(item, dict))
+
+
+def nested_schemas(document, omit=(), skip=DEFINITIONS):
+    # The validated document already has a node and depth limit.
+    pending = list(subschemas(document, {*skip, *omit}))
     while pending:
         child = pending.pop()
-        if isinstance(child, dict):
-            if any(isinstance(child.get(keyword), str) for keyword in REFERENCE_KEYWORDS):
-                return True
-            pending.extend(child.values())
-        elif isinstance(child, list):
-            pending.extend(child)
+        yield child
+        pending.extend(subschemas(child, skip))
+
+
+def nested_reference(document, omit=()):
+    # Look beyond direct sites to establish whether a nested schema might already refer to the
+    # same configuration key. Example and default values are data, not references.
+    return any(any(isinstance(child.get(keyword), str) for keyword in REFERENCE_KEYWORDS)
+               for child in nested_schemas(document, omit))
+
+
+def foreign_base(path, document):
+    """Whether an embedded resource could take the place of the configuration schema for a reference."""
+    for child in nested_schemas(document, skip=()):
+        identifier = child.get("$id")
+        if identifier is None:
+            continue
+        if not isinstance(identifier, str):
+            return True
+        location = identifier.partition("#")[0]
+        # A fragment-only identifier is an anchor in this same resource.
+        if location and local_resource(path, location) in (None, CONFIG):
+            return True
     return False
 
 
@@ -420,6 +456,10 @@ async def contract(forge, snapshot, paths, baseline, original_keys, coverage, *,
             if "/$ref" in uncomparable:
                 # A root indirection can supply the preimage of any direct property site.
                 continue
+            if (old is not None and foreign_base(path, old)) or foreign_base(path, new):
+                # An embedded resource named like the configuration schema can answer its references.
+                coverage["unsupported_reference_scope"] = True
+                continue
             for key, pointer in sorted(after - before):
                 if pointer not in uncomparable and key in names and key in original_keys:
                     uses.append((key, path, pointer))
@@ -434,10 +474,15 @@ FAILURES = (httpx.HTTPError, ReviewError, OSError, ValueError, TypeError, KeyErr
 
 
 async def current_with(forge, snapshot, tip):
-    if forge.github:
-        # The recorded base can lag the target, so ask whether the head already contains the live tip.
-        return await forge.common_base(tip, snapshot.head) == tip
-    return snapshot.base == tip
+    if not forge.github and snapshot.base == tip:
+        return True
+    # A recorded base can lag the target, so ask whether the head already contains the live tip.
+    return await forge.common_base(tip, snapshot.head) == tip
+
+
+def behind(result):
+    # A change that has not merged the live target is expected, not a problem with its snapshot.
+    result["behind"] = result.get("behind", 0) + 1
 
 
 async def compare(forge, number, head, selected, result):
@@ -452,7 +497,7 @@ async def compare(forge, number, head, selected, result):
         return
     tip = await forge.target_tip(current)
     if not await current_with(forge, current, tip):
-        result["stale"] += 1
+        behind(result)
         return
     current_paths = await forge.paths(current)
     if await forge.snapshot(number) != current:
@@ -479,14 +524,17 @@ async def compare(forge, number, head, selected, result):
         return
     siblings, capped = await forge.siblings(current)
     result["capped"] |= capped
-    proposed = {}
-    for number in siblings:
+    negatives = []
+    shown = 0
+    for index, number in enumerate(siblings):
+        # Siblings this one and after it that the deadline could still leave unchecked.
+        result["unchecked"] = len(siblings) - index
         try:
             sibling = await forge.snapshot(number)
             if sibling is None or sibling.target != current.target:
                 continue
             if not await current_with(forge, sibling, tip):
-                result["stale"] += 1
+                behind(result)
                 continue
             paths = await forge.paths(sibling)
             # The file-list API follows a mutable change, even though blob reads are SHA-pinned.
@@ -515,45 +563,66 @@ async def compare(forge, number, head, selected, result):
                 elif base != tip:
                     result["stale"] += 1
                     rows, overlap = [], 0
-            proposed[sibling] = rows, overlap
+            if not (rows or overlap):
+                negatives.append(sibling)
+                continue
+            # Confirm both snapshots now, so a result kept when the deadline ends the run still holds.
+            if await forge.snapshot(number) != sibling:
+                result["stale"] += 1
+                continue
+            if await forge.snapshot(current.number) != current or await forge.target_tip(current) != tip:
+                drop_results(result)
+                return
+            result["capped"] |= len(rows) + overlap > MAX_REFS
+            if overlap:
+                result["overlap"] = result.get("overlap", 0) + overlap
+            for row in rows[:MAX_REFS]:
+                if withheld(advisory(row, label)):
+                    result["withheld"] = result.get("withheld", 0) + 1
+                elif shown < MAX_REFS:
+                    result["advisories"].append(row)
+                    result["target_head"] = tip
+                    shown += 1
+                else:
+                    result["capped"] = True
         except Capped:
             result["capped"] = True
         except FAILURES:
             result["unavailable"] += 1
-    visible = []
-    for sibling, (rows, overlap) in proposed.items():
+    result.pop("unchecked", None)
+    for sibling in negatives:
+        # A negative result rests on the snapshot it read, so a change that moved since is disclosed.
         try:
             if await forge.snapshot(sibling.number) != sibling:
                 result["stale"] += 1
-            else:
-                result["capped"] |= len(rows) + overlap > MAX_REFS
-                if overlap:
-                    result["overlap"] = result.get("overlap", 0) + overlap
-                for row in rows[:MAX_REFS]:
-                    if withheld(advisory(row, label)):
-                        result["withheld"] = result.get("withheld", 0) + 1
-                    else:
-                        visible.append(row)
         except Capped:
             result["capped"] = True
         except FAILURES:
             result["unavailable"] += 1
     if await forge.snapshot(current.number) != current or await forge.target_tip(current) != tip:
-        result["stale"] += 1
-        result.pop("overlap", None)
-        result.pop("withheld", None)
-        return
-    if visible:
-        result["target_head"] = tip
-        result["capped"] |= len(visible) > MAX_REFS
-        result["advisories"] = visible[:MAX_REFS]
+        drop_results(result)
+
+
+def drop_results(result):
+    result["stale"] += 1
+    result["advisories"] = []
+    for name in ("overlap", "withheld", "target_head", "unchecked"):
+        result.pop(name, None)
+
+
+async def within_deadline(work, result, deadline=None):
+    try:
+        async with asyncio.timeout(DEADLINE if deadline is None else deadline):
+            await work
+    except TimeoutError:
+        # Advisories already confirmed stay; the summary says what the deadline left unchecked.
+        result["timed_out"] = True
 
 
 async def checked_compare(project, number, head, paths, result, headers, options):
-    async with asyncio.timeout(DEADLINE):
-        async with httpx.AsyncClient(headers={**headers, "Accept-Encoding": "identity"},
-                                     follow_redirects=False, **options) as client:
-            await compare(Forge(project, client), number, head, paths, result)
+    async with httpx.AsyncClient(headers={**headers, "Accept-Encoding": "identity"},
+                                 follow_redirects=False, **options) as client:
+        await within_deadline(compare(Forge(project, client), number, head, paths, result), result)
 
 
 def check(project, number, head, paths):
@@ -592,6 +661,12 @@ def summary(result):
         lines.append(f"Sibling configuration comparison left out {count} advisory(ies) the forge would refuse to publish.")
     if result["stale"]:
         lines.append(f"Sibling configuration comparison skipped {result['stale']} stale or diverged snapshot(s).")
+    if count := result.get("behind"):
+        lines.append(f"Sibling configuration comparison skipped {count} change(s) not current with the target.")
+    if result.get("timed_out"):
+        unchecked = result.get("unchecked")
+        rest = f" before checking {unchecked} sibling change(s)" if unchecked else ""
+        lines.append(f"Sibling configuration comparison reached its time limit{rest}.")
     if result["capped"]:
         lines.append("Sibling configuration comparison reached its coverage limit.")
     if result.get("indirection"):
