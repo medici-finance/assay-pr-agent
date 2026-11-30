@@ -102,15 +102,6 @@ class PlanTests(unittest.TestCase):
         plan = walkthrough.plan([user, y, z], HEAD)
         self.assertEqual([row["path"] for row in plan["steps"]], ["y.py", "z.py", "a.py"])
 
-    def test_a_module_name_two_changed_files_share_orders_nothing(self):
-        one = File("app1/models.py", "@@ -0,0 +1 @@\n+x = 1\n", "added")
-        two = File("app2/models.py", "@@ -0,0 +1 @@\n+y = 2\n", "added")
-        view = File("app1/views.py", "@@ -0,0 +1 @@\n+from .models import thing\n", "added")
-        plan = walkthrough.plan([one, two, view], HEAD)
-        self.assertEqual([row["after"] for row in plan["steps"]], [[], [], []])
-        lone = walkthrough.plan([one, view], HEAD)
-        self.assertEqual(lone["steps"][-1]["after"], ["app1/models.py"])
-
     def test_an_edge_to_a_later_kind_does_not_reverse_its_own_kind(self):
         a = File("db/a.sql", "@@ -0,0 +1 @@\n+SELECT bee_table;\n", "added")
         b = File("db/b.sql", "@@ -0,0 +1,2 @@\n+CREATE TABLE bee_table;\n+-- calls logic_helper\n", "added")
@@ -142,6 +133,16 @@ class PlanTests(unittest.TestCase):
         self.assertEqual([row["path"] for row in plan["unavailable"]], ["a.png", "z.png"])
         self.assertEqual([row["path"] for row in plan["unchanged"]], ["a.py", "z.py"])
 
+    def test_a_dense_change_is_ordered_quickly(self):
+        import time
+        names = [f"name_{n:03}" for n in range(300)]
+        files = [File(f"src/f{n:03}.py", f"@@ -0,0 +1,{1 + 20} @@\n+def {names[n]}(): pass\n"
+                      + "".join(f"+{names[(n + k) % 300]}()\n" for k in range(1, 21)), "added") for n in range(300)]
+        started = time.monotonic()
+        plan = walkthrough.plan(files, HEAD)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(len(plan["steps"]), 300)
+
     def test_a_cycle_that_waits_on_another_cycle_is_broken_after_it(self):
         def logic(name, defines, uses):
             body = f"+def {defines}():\n" + "".join(f"+    {use}()\n" for use in uses)
@@ -159,8 +160,11 @@ class PlanTests(unittest.TestCase):
         local = File("app/logging.py", "@@ -0,0 +1 @@\n+LEVEL = 1\n", "added")
         user = File("app/api.py", "@@ -0,0 +1 @@\n+import logging\n", "added")
         self.assertEqual([row["after"] for row in walkthrough.plan([local, user], HEAD)["steps"]], [[], []])
-        relative = File("app/api.py", "@@ -0,0 +1 @@\n+from .logging import setup\n", "added")
-        self.assertEqual(walkthrough.plan([local, relative], HEAD)["steps"][-1]["after"], ["app/logging.py"])
+        qualified = File("app/api.py", "@@ -0,0 +1 @@\n+from email.logging import setup\n", "added")
+        self.assertEqual([row["after"] for row in walkthrough.plan([local, qualified], HEAD)["steps"]], [[], []])
+        # A name the changed module defines, used by the importer, still orders it.
+        uses = File("app/api.py", "@@ -0,0 +1 @@\n+from .logging import LEVEL\n", "added")
+        self.assertEqual(walkthrough.plan([local, uses], HEAD)["steps"][-1]["after"], ["app/logging.py"])
 
     def test_a_removal_is_placed_after_the_line_before_it(self):
         removal = File("src/r.py", "@@ -10,5 +10,2 @@\n c10\n c11\n-gone1\n-gone2\n-gone3\n", "modified")
@@ -168,6 +172,13 @@ class PlanTests(unittest.TestCase):
         text = walkthrough.section(walkthrough.plan([removal, top], HEAD), 10_000)
         self.assertIn("` src/r.py ` (Logic) +0 −3 · removed after head line 11\n", text)
         self.assertIn("` src/t.py ` (Logic) +0 −2 · removed at the top\n", text)
+        # Without context the header names the line before; several removals keep one label.
+        bare = File("src/b.py", "@@ -50,2 +49,0 @@\n-x\n-y\n@@ -80,1 +77,0 @@\n-z\n", "modified")
+        text = walkthrough.section(walkthrough.plan([bare], HEAD), 10_000)
+        self.assertIn("` src/b.py ` (Logic) +0 −3 · removed after head line 49, removed after 77\n", text)
+        mixed = File("src/m.py", "@@ -5,2 +5,1 @@\n a\n-b\n@@ -20,1 +19,2 @@\n c\n+d\n", "modified")
+        text = walkthrough.section(walkthrough.plan([mixed], HEAD), 10_000)
+        self.assertIn("· head lines removed after 5, 20\n", text)
 
     def test_a_logic_cycle_still_comes_before_docs_and_config(self):
         left = File("b.py", "@@ -0,0 +1,2 @@\n+def alpha_one():\n+    beta_two()\n", "added")
@@ -188,7 +199,8 @@ class DecideTests(unittest.TestCase):
         meaningful = walkthrough.plan(CHANGE, HEAD)
         routine = walkthrough.plan([STORE], HEAD)
         for mode, plan, shown in (("off", meaningful, False), ("auto", meaningful, True), ("auto", routine, False),
-                                  ("always", routine, True), ("always", walkthrough.plan([IMAGE], HEAD), False)):
+                                  ("always", routine, True), ("always", walkthrough.plan([IMAGE], HEAD), False),
+                                  ("always", walkthrough.plan([LOCK], HEAD), False)):
             with self.subTest(mode=mode, steps=len(plan["steps"])):
                 self.assertIs(walkthrough.decide(mode, plan, None, HEAD), shown)
 

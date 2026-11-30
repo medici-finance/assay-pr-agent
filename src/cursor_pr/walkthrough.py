@@ -47,10 +47,6 @@ DEFINITION = re.compile(
     r"|^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)"
     r"|^([A-Z][A-Z0-9_]{2,})\s*(?::[^=]*)?=")
 IDENTIFIER = re.compile(r"[A-Za-z_$][\w$]*")
-# A module named on an import line after a dot or slash: `from .store`, `from app.store`, `require("./store")`.
-# A bare `import logging` names a library as often as a changed file, so it orders nothing.
-QUALIFIED = re.compile(r"[./]([A-Za-z_][\w]*)")
-IMPORT = re.compile(r"^\s*(?:from|import|require|use|using|include|#include|@import)\b|\brequire\s*\(|\bimport\s*\(")
 # Names too common to say that one file uses another.
 COMMON = frozenset("""main init __init__ __main__ self this cls new get set run call test setUp tearDown setup
 teardown value values data name type args kwargs options config result error index item items key keys len
@@ -70,12 +66,15 @@ def atoms(f):
         removed = [line for line in hunk if line.is_removed]
         head = [line.target_line_no for line in added]
         # Where a removal sits: after the last head line the hunk shows before its first removed line.
-        near = 0
+        near = None
         for line in hunk:
             if line.is_removed:
                 break
             if line.target_line_no is not None:
                 near = line.target_line_no
+        if near is None:
+            # Nothing shown before it: a diff without context names the line before in its header.
+            near = hunk.target_start if hunk.target_length == 0 else 0
         out.append({"id": atom_id(f.path, hunk), "head": [min(head), max(head)] if head else None,
                     "near": near, "added": len(added), "removed": len(removed),
                     "text": [line.value.rstrip("\r\n") for line in (*added, *removed)],
@@ -92,11 +91,6 @@ def symbols(lines):
             if len(name) >= 3 and name not in COMMON and not name.lower().startswith("test"):
                 names.add(name)
     return names
-
-
-def stem(path):
-    name = path.rsplit("/", 1)[-1].split(".", 1)[0]
-    return name if len(name) >= 4 and name not in COMMON else ""
 
 
 def plan(files, head="", base=""):
@@ -122,7 +116,9 @@ def plan(files, head="", base=""):
             folded.append(row)
         else:
             steps.append(row)
-    # A file comes after a changed file whose definitions it uses, or which it imports by name.
+    # A file comes after a changed file whose definitions it uses. Module names on import lines are not
+    # read: `from email.utils` or `import logging` names a library as often as a changed file, and the
+    # names an import brings in are uses of their own.
     if len(steps) > MAX_FILES:
         raise ValueError(f"Over {MAX_FILES} files to order")
     # Only schema and logic define what others use, and only they and the tests are ordered by use. A
@@ -130,20 +126,15 @@ def plan(files, head="", base=""):
     # nothing about which comes first, so only a name one file defines can order another after it.
     defined = {row["path"]: symbols(texts[row["path"]]) for row in steps if row["kind"] in visual.READ}
     owners = Counter(name for names in defined.values() for name in names)
-    # Likewise a module name: with two changed models.py files, an import of models names neither.
-    stems = Counter(stem(path) for path in defined)
     defined = {path: {name for name in names if owners[name] == 1} for path, names in defined.items()}
-    # Definitions come from changed lines only; uses and imports from every line a hunk shows.
+    # Definitions come from changed lines only; uses from every line a hunk shows.
     words = {row["path"]: set(IDENTIFIER.findall("\n".join(shown[row["path"]]))) for row in steps}
-    imports = {row["path"]: set(QUALIFIED.findall("\n".join(text for text in shown[row["path"]] if IMPORT.search(text))))
-               for row in steps}
     after = {row["path"]: [] for row in steps}
     for row in steps:
         if row["kind"] not in visual.READ | {"Tests"}:
             continue
         for other, names in defined.items():
-            module = stem(other) if stems[stem(other)] == 1 else ""
-            if other != row["path"] and (names & words[row["path"]] or module in imports[row["path"]] - {""}):
+            if other != row["path"] and names & words[row["path"]]:
                 after[row["path"]].append(other)
     for row in steps:
         row["after"] = sorted(after[row["path"]])
@@ -172,8 +163,9 @@ def order(steps):
     """Kahn's order over `after`, the earliest kind and path first.
 
     The earliest kind still waiting goes first, rather than letting configuration or documentation
-    that waits on nothing come before it. A cycle among its files is broken at the first path that is
-    on the cycle, so a file that only uses a member of the cycle still follows it.
+    that waits on nothing come before it. When none of it is ready, a cycle is broken at the first
+    path whose remaining waits are all on its own cycle, so a file that only uses a member of a cycle
+    still follows it. The cycles are found once, so a break costs no search.
     """
     def priority(row):
         return RANK.get(row["kind"], len(RANK)), row["path"]
@@ -183,6 +175,8 @@ def order(steps):
     # and the report still lists the edge.
     waiting = {row["path"]: {other for other in row["after"] if rank[other] <= rank[row["path"]]} for row in steps}
     remaining = sorted(steps, key=priority)
+    component = components(waiting)
+    sizes = Counter(component.values())
     out = []
     while remaining:
         earliest = priority(remaining[0])[0]
@@ -191,10 +185,10 @@ def order(steps):
             chosen = ready[0]
         else:
             same = [row for row in remaining if priority(row)[0] == earliest]
-            on_cycle = [row for row in same if cyclic(row["path"], waiting)]
+            on_cycle = [row for row in same if sizes[component[row["path"]]] > 1]
             # Prefer a file whose every wait is on its own cycle, so only a cycle edge is broken.
             chosen = next((row for row in on_cycle
-                           if all(reaches(other, row["path"], waiting) for other in waiting[row["path"]])),
+                           if all(component[other] == component[row["path"]] for other in waiting[row["path"]])),
                           (on_cycle or same)[0])
         out.append(chosen)
         remaining.remove(chosen)
@@ -203,23 +197,40 @@ def order(steps):
     return out
 
 
-def reaches(start, target, waiting):
-    """Whether `start` waits, directly or through others, on `target`."""
-    seen, stack = set(), [start]
-    while stack:
-        current = stack.pop()
-        for other in waiting.get(current, ()):
-            if other == target:
-                return True
-            if other not in seen:
-                seen.add(other)
-                stack.append(other)
-    return False
-
-
-def cyclic(path, waiting):
-    """Whether `path` waits, directly or through others, on itself."""
-    return reaches(path, path, waiting)
+def components(waiting):
+    """The strongly connected component of each file of a wait graph (Kosaraju, iterative)."""
+    finished, seen = [], set()
+    for start in sorted(waiting):
+        if start in seen:
+            continue
+        seen.add(start)
+        stack = [(start, iter(sorted(waiting[start])))]
+        while stack:
+            node, edges = stack[-1]
+            for other in edges:
+                if other not in seen:
+                    seen.add(other)
+                    stack.append((other, iter(sorted(waiting[other]))))
+                    break
+            else:
+                stack.pop()
+                finished.append(node)
+    reverse = {path: [] for path in waiting}
+    for path, others in waiting.items():
+        for other in others:
+            reverse[other].append(path)
+    component = {}
+    for start in reversed(finished):
+        if start in component:
+            continue
+        component[start] = start
+        stack = [start]
+        while stack:
+            for other in reverse[stack.pop()]:
+                if other not in component:
+                    component[other] = start
+                    stack.append(other)
+    return component
 
 
 def decide(mode, walkthrough, marker_head, head):
@@ -232,8 +243,8 @@ def decide(mode, walkthrough, marker_head, head):
         return False
     if marker_head is not None and marker_head != head:
         return False
-    if not walkthrough["steps"] and not walkthrough["folded"]:
-        return False
+    if not walkthrough["steps"]:
+        return False  # Folded files alone are no reading order.
     return mode == "always" or walkthrough["meaningful"]
 
 
@@ -316,7 +327,9 @@ def ranges(row):
     spans = []
     for hunk in row["hunks"]:
         if hunk["head"] is None:
-            spans.append(f"removed after {'' if spans or len(row['hunks']) > 1 else 'head line '}{hunk['near']}"
+            # Only a row of removals alone has no "head lines" label, so its first span names the line.
+            lead = "head line " if not spans and all(other["head"] is None for other in row["hunks"]) else ""
+            spans.append(f"removed after {lead}{hunk['near']}"
                          if hunk["near"] else "removed at the top")
         else:
             start, end = hunk["head"]
@@ -329,7 +342,7 @@ def ranges(row):
 def step_row(position, row, unreviewed):
     text = f"{position}. {shown_path(row['path'])} ({row['kind']}) +{row['added']} −{row['removed']}"
     single = len(row["hunks"]) == 1 and row["hunks"][0]["head"] is not None and len(set(row["hunks"][0]["head"])) == 1
-    removal = len(row["hunks"]) == 1 and row["hunks"][0]["head"] is None
+    removal = all(hunk["head"] is None for hunk in row["hunks"])
     label = "" if removal else f"head line{'' if single else 's'} "
     text += " · deleted" if row["deleted"] else f" · {label}{ranges(row)}"
     if row["after"]:
