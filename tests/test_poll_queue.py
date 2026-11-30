@@ -1037,7 +1037,7 @@ class SupervisorTests(unittest.TestCase):
         self.open = set()
         # The supervisor keeps ignoring a signal it was started to ignore. A test run started as a shell's
         # background job (or under nohup) ignores these, so the supervisor is started with them taken
-        # again, in the child only; the test that is about ignored signals passes them on.
+        # again, in the supervisor only; the test that is about ignored signals passes them on.
         self.ignored = [number for number in (signal.SIGINT, signal.SIGHUP, signal.SIGQUIT)
                         if signal.getsignal(number) == signal.SIG_IGN]
 
@@ -1051,23 +1051,20 @@ class SupervisorTests(unittest.TestCase):
         self.open.add(hold)
         self.addCleanup(self.let_go, hold)
         argv = [str(lifeline), str(seconds), ",".join(map(str, keep)), *command]
-        if grace is None and say is None:
+        # Signals this test run ignores are taken again in the child itself, before the supervisor starts:
+        # not in a preexec_fn, which is unsafe in a process with other threads.
+        ignored = [] if inherit_ignored else self.ignored
+        if grace is None and say is None and not ignored:
             start = [sys.executable, "-I", str(poll.SUPERVISOR), *argv]
         else:  # The same code with another wait for the review to stop, or for its diagnostic to be written.
+            taken = "".join(f"signal.signal({int(number)}, signal.SIG_DFL); " for number in ignored)
             tuned = "".join(f"supervise.{name} = {value}; " for name, value in
                             (("GRACE_SECONDS", grace), ("SAY_SECONDS", say)) if value is not None)
-            start = [sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv.pop(1)); import supervise\n"
-                     f"{tuned}sys.exit(supervise.main(sys.argv[1:]))",
+            start = [sys.executable, "-c", f"import signal, sys; {taken}sys.path.insert(0, sys.argv.pop(1)); "
+                     f"import supervise\n{tuned}sys.exit(supervise.main(sys.argv[1:]))",
                      str(poll.SUPERVISOR.parent), *argv]
-        ignored = [] if inherit_ignored else self.ignored
-
-        def taken():
-            for number in ignored:
-                signal.signal(number, signal.SIG_DFL)
-
         process = subprocess.Popen(start, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   text=True, pass_fds=(lifeline, *keep), process_group=0,
-                                   preexec_fn=taken if ignored else None)
+                                   text=True, pass_fds=(lifeline, *keep), process_group=0)
         os.close(lifeline)
         # Its group as well: a test that fails must leave nothing of it behind.
         self.addCleanup(lambda: [self.end(process.pid, how) for how in (os.kill, os.killpg)] and process.wait())
