@@ -347,7 +347,7 @@ class AutomaticReviewTests(unittest.TestCase):
                                forge_state=self.state, own_row=True, queue=self.jobs.path, request=job)
         cli.claim_head(args, HEAD)
         first, second = {"estimated_input_tokens": 100}, {"estimated_input_tokens": 200}
-        with patch.object(cli, "automatic_snapshot", side_effect=[(context, NEXT), (context, HEAD)]) as refresh, \
+        with patch.object(cli, "automatic_snapshot", side_effect=[(context, NEXT), (context | {"baseRef": "outside-policy"}, NEXT)]) as refresh, \
              patch.object(cli.monthly_budget, "reserve_project") as reserve, \
              patch.object(engine, "invoke", return_value={"findings": [], "cursor_usage": None}) as provider:
             result, error = cli.run_pass(first, "first prompt", {}, args, context["url"], cap=3, timeout=120)
@@ -564,6 +564,16 @@ class AutomaticReviewTests(unittest.TestCase):
         self.assertFalse(self.jobs.automatic_spent(self.project.key, 3))
         self.discover(last)
         self.assertIsNotNone(self.jobs.next())
+
+    def test_target_branch_advancing_during_the_review_keeps_the_eligible_publication(self):
+        # A merge into the same target branch changes its tip, not the change's eligibility.
+        base, first, last = self.history()
+        self.discover(last)
+        detail = self.detail(headSha=last, baseSha=base, changedFiles=0)
+        output, failure = self.cli_dispatch(detail, detail, self.project, publication=detail | {"baseSha": first})
+        self.assertEqual(json.loads(output)["publication"], "posted-or-already-present", failure)
+        self.assertEqual(self.publication_calls, (1, 1, 1))
+        self.assertTrue(self.jobs.automatic_spent(self.project.key, 3))
 
     def test_draft_during_scans_leaves_once_when_ready_available_for_the_same_head(self):
         project = replace(self.project, auto_review=replace(self.project.auto_review, mode="once-when-ready"))

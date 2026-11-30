@@ -1424,11 +1424,11 @@ def help_answer(args):
 
 
 def confirm_automatic_snapshot(args, snapshot):
-    first, target = snapshot
-    current, current_target = automatic_snapshot(args.change, args.expected_change_url, args.forge_project,
-                                                  args.expected_head)
-    if current_target != target or any(first.get(key) != current.get(key) for key in
-            ("baseRef", "authorId", "sourceRepoId", "targetRepoId")):
+    first, _ = snapshot
+    # The review stays bound to the target commit it compared against. A later commit on the same
+    # target branch changes no eligibility; a retarget, new author or other repository does.
+    current, _ = automatic_snapshot(args.change, args.expected_change_url, args.forge_project, args.expected_head)
+    if any(first.get(key) != current.get(key) for key in ("baseRef", "authorId", "sourceRepoId", "targetRepoId")):
         raise ReviewError("Automatic review eligibility changed")
 
 
