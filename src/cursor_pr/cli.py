@@ -2693,8 +2693,8 @@ def finish_request(args, report, code, *, replacement=False, diagnostic_only=Fal
                 return dict(report, publication="failed", publication_error=str(err) or type(err).__name__,
                             publication_failure_stage="forge" if isinstance(err, ForgeCommentError) else "summary"), 2
         report["publication"] = "posted-or-already-present"
-        if (("walkthrough" in report or getattr(args, "walkthrough_first", False)) and has_review_result(report)
-                and report.get("tier") == "regular"):
+        if (("walkthrough" in report or getattr(args, "walkthrough_first", False))
+                and report.get("state") in WALKTHROUGH_STATES and report.get("tier") == "regular"):
             # Later heads of this change are no longer its first review; this head keeps its walkthrough.
             try:
                 walkthrough.remember(walkthrough_state(args), getattr(args, "forge_project", None),

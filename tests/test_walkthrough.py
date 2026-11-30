@@ -74,17 +74,34 @@ class PlanTests(unittest.TestCase):
         self.assertIn("No changed lines (a rename, a mode change or an empty file): ` src/app/new_name.py `.", text)
         self.assertIn("No patch from the forge, so no lines placed: ` img.png `.", text)
 
-    def test_a_large_uniform_change_is_planned_quickly_with_a_bounded_report(self):
+    def test_a_large_change_is_planned_quickly_with_a_bounded_report(self):
         import time
-        files = [File(f"src/m{n:04}.py", "@@ -0,0 +1,2 @@\n+def handler_common():\n+    handler_common()\n", "added")
-                 for n in range(600)]
+        core = File("src/core.py", "@@ -0,0 +1 @@\n+def shared_helper(): pass\n", "added")
+        files = [core] + [File(f"src/m{n:04}.py", "@@ -0,0 +1,2 @@\n+def handler_common():\n+    shared_helper()\n",
+                               "added") for n in range(walkthrough.MAX_FILES - 1)]
         started = time.monotonic()
         plan = walkthrough.plan(files, HEAD)
         self.assertLess(time.monotonic() - started, 20)
-        self.assertEqual(len(plan["steps"]), 600)
-        self.assertTrue(all(len(row["after"]) <= walkthrough.KEPT_AFTER for row in plan["steps"]))
-        self.assertEqual(plan["steps"][-1]["after_count"], 599)
-        self.assertIn("+596 more", walkthrough.section(plan, 100_000))
+        self.assertEqual(plan["steps"][0]["path"], "src/core.py")
+        # `handler_common` is defined in every module, so it orders none of them after another.
+        self.assertTrue(all(row["after"] == ["src/core.py"] for row in plan["steps"][1:]))
+        with self.assertRaisesRegex(ValueError, "files to order"):
+            walkthrough.plan([*files, File("src/extra.py", "@@ -0,0 +1 @@\n+x = 1\n", "added")], HEAD)
+
+    def test_a_name_every_file_defines_is_no_sequence(self):
+        one = File("routes/a.js", "@@ -0,0 +1,2 @@\n+const router = make();\n+router.get(1);\n", "added")
+        two = File("routes/b.js", "@@ -0,0 +1,2 @@\n+const router = make();\n+router.get(2);\n", "added")
+        plan = walkthrough.plan([one, two], HEAD)
+        self.assertEqual([row["after"] for row in plan["steps"]], [[], []])
+        self.assertFalse(plan["meaningful"])
+
+    def test_a_logic_cycle_still_comes_before_docs_and_config(self):
+        left = File("b.py", "@@ -0,0 +1,2 @@\n+def alpha_one():\n+    beta_two()\n", "added")
+        right = File("a.py", "@@ -0,0 +1,2 @@\n+def beta_two():\n+    alpha_one()\n", "added")
+        config = File("app.toml", "@@ -0,0 +1 @@\n+x = 1\n", "added")
+        test = File("tests/test_a.py", "@@ -0,0 +1 @@\n+beta_two()\n", "added")
+        plan = walkthrough.plan([config, DOCS, test, left, right], HEAD)
+        self.assertEqual([row["path"] for row in plan["steps"]], ["a.py", "b.py", "tests/test_a.py", "app.toml", "README.md"])
 
     def test_a_walkthrough_that_misplaces_a_line_is_refused(self):
         with patch.object(walkthrough, "atoms", side_effect=lambda f: ATOMS(f) * 2), \
@@ -119,11 +136,22 @@ class DecideTests(unittest.TestCase):
             # Only the record itself is left behind, never a partial or pending file.
             self.assertEqual(len(list((Path(tmp) / "walkthroughs").iterdir())), 1)
 
+    def test_a_file_system_without_hard_links_still_gets_the_record(self):
+        project = project_from(dict(provider="github", url="https://github.com/acme/app", requester_ids=[7],
+                                    checkout=tempfile.gettempdir()))
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(walkthrough.os, "link", side_effect=PermissionError("no links")):
+                walkthrough.remember(tmp, project, 3, HEAD)
+                walkthrough.remember(tmp, project, 3, OTHER)
+            self.assertEqual(walkthrough.first_head(tmp, project, 3), HEAD)
+            self.assertEqual(len(list((Path(tmp) / "walkthroughs").iterdir())), 1)
+
     def test_a_failed_write_leaves_no_record(self):
         project = project_from(dict(provider="github", url="https://github.com/acme/app", requester_ids=[7],
                                     checkout=tempfile.gettempdir()))
         with tempfile.TemporaryDirectory() as tmp:
-            with patch.object(walkthrough.os, "link", side_effect=OSError("disk full")):
+            with patch.object(walkthrough.os, "link", side_effect=OSError("disk full")), \
+                    patch.object(walkthrough.os, "open", side_effect=OSError("disk full")):
                 walkthrough.remember(tmp, project, 3, HEAD)
             self.assertIsNone(walkthrough.first_head(tmp, project, 3))
             self.assertEqual(list((Path(tmp) / "walkthroughs").iterdir()), [])
@@ -309,6 +337,14 @@ class RequestTests(unittest.TestCase):
         self.assertEqual((result["publication"], result["findings"], failed_code),
                          ("posted-or-already-present", expected["findings"], code))
         self.assertIn("Suggested reading order", posts[0])
+
+    def test_a_first_review_with_nothing_to_read_does_not_end_the_offer(self):
+        binary = File("img.png", "", "added", absent=True, known_no_text=True)
+        empty, _, _, _ = self.review("always", HEAD, [binary])
+        self.assertEqual(empty["state"], "empty")
+        self.assertFalse((self.tmp / "state" / "walkthroughs").exists())
+        later, _, posts, _ = self.review("always", OTHER)
+        self.assertIn("walkthrough", later)
 
     def test_mid_and_dropped_reviews_have_none(self):
         for extra in (("--tier", "mid"), ("--explain-dropped",)):

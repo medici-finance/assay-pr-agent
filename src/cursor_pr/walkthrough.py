@@ -10,6 +10,7 @@ patch the forge sent is in exactly one step, and a file without a patch is named
 The walkthrough says where to start reading. It is not a review and never changes one: no finding,
 state, exit code, check or line comment depends on it.
 """
+from collections import Counter
 import hashlib
 import json
 import os
@@ -32,6 +33,9 @@ FOLDED = visual.COUNTED_ONLY
 RANGES, AFTER = 4, 3
 # The JSON report keeps this many of the files a step follows, and their count.
 KEPT_AFTER = 20
+# Over this many files to order, no walkthrough is made: a list that long is no reading order, and the
+# pairwise use check must stay cheap before the review's model call.
+MAX_FILES = 400
 PATH = 160
 
 # A definition on a changed line, in the common languages: def, class, func (with a Go receiver), fn,
@@ -106,8 +110,14 @@ def plan(files, head="", base=""):
         else:
             steps.append(row)
     # A file comes after a changed file whose definitions it uses, or which it imports by name.
-    # Only schema and logic define what others use, and only they and the tests are ordered by use.
+    if len(steps) > MAX_FILES:
+        raise ValueError(f"Over {MAX_FILES} files to order")
+    # Only schema and logic define what others use, and only they and the tests are ordered by use. A
+    # name defined in more than one changed file (each route's `router`, each class's `to_dict`) says
+    # nothing about which comes first, so only a name one file defines can order another after it.
     defined = {row["path"]: symbols(texts[row["path"]]) for row in steps if row["kind"] in visual.READ}
+    owners = Counter(name for names in defined.values() for name in names)
+    defined = {path: {name for name in names if owners[name] == 1} for path, names in defined.items()}
     words = {row["path"]: set(IDENTIFIER.findall("\n".join(texts[row["path"]]))) for row in steps}
     imports = {row["path"]: set(IDENTIFIER.findall("\n".join(text for text in texts[row["path"]] if IMPORT.search(text))))
                for row in steps}
@@ -139,7 +149,11 @@ def plan(files, head="", base=""):
 
 
 def order(steps):
-    """Kahn's order over `after`, the earliest kind and path first; a cycle is broken the same way."""
+    """Kahn's order over `after`, the earliest kind and path first.
+
+    The earliest kind still waiting goes first: a cycle among its files is broken at its first path,
+    rather than letting configuration or documentation that waits on nothing come before it.
+    """
     def priority(row):
         return RANK.get(row["kind"], len(RANK)), row["path"]
 
@@ -147,7 +161,8 @@ def order(steps):
     remaining = sorted(steps, key=priority)
     out = []
     while remaining:
-        ready = [row for row in remaining if not waiting[row["path"]]]
+        rank = priority(remaining[0])[0]
+        ready = [row for row in remaining if not waiting[row["path"]] and priority(row)[0] <= rank]
         chosen = (ready or remaining)[0]
         out.append(chosen)
         remaining.remove(chosen)
@@ -200,7 +215,15 @@ def remember(state, project, number, head):
         with tempfile.NamedTemporaryFile("w", dir=path.parent, prefix=".pending-", delete=False) as out:
             temporary = out.name
             out.write(head + "\n")
-        os.link(temporary, path)
+        try:
+            os.link(temporary, path)
+        except FileExistsError:
+            raise
+        except OSError:
+            # A file system without hard links: create the record exclusively and write it at once.
+            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(descriptor, "w") as out:
+                out.write(head + "\n")
     except FileExistsError:
         pass
     except OSError as err:
