@@ -158,6 +158,35 @@ Post `/shepherd` to adopt an existing open change, or `/shepherd stop` to cancel
 
 The worker can request one independent regular review per adoption and commit. The poller binds the review to the requested SHA before inference and returns its result privately. Each review reserves the full effective regular review input-token budget before it starts, including cached and interrupted attempts. Repair prompts and reviews share one cumulative `SHEPHERD_MAX_INPUT_TOKENS` allowance per adoption (default five times the effective regular review budget). Set the same allowance on both services. Polling and waiting use zero model tokens. Partial coverage, interrupted reviews and exhausted budgets remain explicit in the receipt. The queue holds pointers, counters and review evidence and contains no forge credentials.
 
+An operator with access to the original GitHub worker can run
+`python -I -m cursor_pr.shepherd_worker --recheck CHANGE ADOPTION` with that worker's environment.
+The two numbers are the pull request and the original adoption comment ID. The command checks
+evidence once after an adoption reaches its deadline. It supports one explicitly required external
+GitHub App check run that the worker saw queued or in progress, with a complete clean private
+review of the same head and immutable target preimage. The head must be the last admitted push
+confirmed for that adoption. While the adoption remains active, observing an eligible newer
+candidate replaces the older observation and keeps the original deadline and allowance.
+The command compares the recorded run, head, target, base, review
+policy and requester authority before reporting the result. The review policy covers the review
+rubric and the governance rubric. The private review also records a digest of the trusted
+guidance it applied, which the target commit fixes. The digest includes the repository's default branch,
+and a recheck that finds a different one reports `unavailable`. Only a full review is sealed: a
+reviewed state with every check and scanner complete. A review whose guidance did not load completely,
+or that has a policy-file finding, is never certified clean. A stopped, revoked, moved or
+incompletely read change cannot get a passing result. The reviewer refreshes a nonsecret policy
+digest in the shared ledger each poll and withdraws it on normal exit. A missing digest or one
+older than ten minutes prevents a recheck, so keep the poll interval and cycle well under ten
+minutes where rechecks are wanted. The handoff service needs no reviewer configuration
+or credential mounts for this check.
+
+The command returns JSON. It leaves the original adoption and budget intact and writes no forge
+comment. A successful result reports that the named check passed for the recorded snapshot.
+A repeat within the 24-hour recheck window returns the original outcome as historical and exits
+nonzero without another forge request. Interrupted attempts consume the one-shot allowance. Older terminal records, GitLab,
+GitHub Actions' shared App, absent check runs, replacement runs and multiple required checks
+are outside this supported case. The recheck reads one page of conversation comments for stop
+commands, so a pull request with 100 or more of them always ends `unconfirmed`. Keep the configured external App under maintainer control.
+
 After an adoption ends with an unconfirmed push, the handoff ledger allows at most three
 reconciliation probes. If they end without a confirmed result, the worker posts a receipt with
 the admitted candidate SHA and asks for maintainer inspection. The ledger keeps the receipt
@@ -190,6 +219,9 @@ was read. They do not prove the pull request was isolated from its producer or a
 CI diagnostics and summaries remain advisory for repair admission. Standalone forge comments,
 local report files and older records without provenance also remain advisory. Unresolved advice
 goes to a maintainer before the worker spends a repair attempt or marks the change ready.
+So does a policy-file finding, such as a change to review, CI, ownership or scanner policy:
+while one is open, the worker hands off and the handoff service refuses both readiness and a
+repair reservation.
 The current model finding format carries no machine-check identifier. A finding with similar text
 or a nearby location cannot dismiss an advisory as a duplicate of a parser diagnostic.
 An allowlisted human's verified `/shepherd` command starts the adoption and is recorded separately
@@ -229,6 +261,22 @@ List the exact ordinary source files a worker may edit in `SHEPHERD_REPAIR_PATHS
 The worker adopts same-repository source branches under the configured prefix. It waits for configured CI evidence, requests an independent regular review from the poller, merges a clean base update at most once, and proposes one bounded source edit per attempt. Each successful push starts another independent review. A human push, ambiguous conflict, persistent finding, unresolved human decision, incomplete review or exhausted budget ends the run with a handoff. The worker reports its own commits and the corresponding revert commands. The forge continues to own approvals and merges. Protect the worker's temporary filesystem with a size limit as in the reviewer deployment; Git fetches up to 256 commits of history for each branch.
 
 Progress and terminal reasons survive in JSON files beside the private queue. A forge notice contains the reviewed SHA or repair commit and reserved input-token count. When the forge is unreachable, inspect the journal for the local receipt. A stop takes effect once the poller records it; a push already accepted by the forge remains in branch history. To disable the feature, stop the worker first, then remove the poller's handoff-directory setting and rotate or revoke the worker credential. Preserve the private volume to retain accounting history.
+
+### Review changes automatically
+
+The default `manual` mode accepts review comments only. Set `auto_review` on a project entry in `REVIEW_PROJECTS` or the persisted project roster to run automatic reviews for specific PR or MR authors and target branches.
+
+```json
+"auto_review": {
+  "mode": "on-push",
+  "contributors": [12345],
+  "target_branches": ["main", "release/stable"]
+}
+```
+
+`once-when-ready` starts one automatic review when the poller first sees an eligible non-draft change, including changes already open when you enable the mode. `on-push` reviews the first eligible head and each new eligible head the poller observes. The two modes use the same history. A previously attempted head is skipped even if the branch later returns to it. The review rebuilds the patch from the exact source and allowed target commits and groups hunks by their exact file path. Both revisions and their full history must be available to the reviewer. A missing commit, ambiguous merge base, or changed eligibility defers the attempt before inference. Managed reviews can fetch the exact source and target revisions and verify their full history in temporary checkouts. Automatic patch construction limits each Git read and source blob to 1 MiB and total Git output to 8 MiB. Use an explicit request if an automatic patch exceeds those limits. Automatic patch construction treats both commit blobs as text regardless of local Git attributes. A binary or undecodable patch counts as incomplete coverage. Checks and comparisons use the verified source and target histories. The reviewer rechecks the source head, target branch and eligibility before each model call, the summary, each status write and each individual inline comment. A later commit on the same target branch does not stop the review, which stays bound to the target commit it compared against. The reviewer records the attempt immediately before its first model call or summary, whichever comes first. If the change loses eligibility during scanning, a later eligible poll can retry the same head. Once either operation may have started, the attempt remains recorded across refusals and restarts. A refusal after the summary preserves the posted result. Explicit comment requests are independent of this history.
+
+Use exact target branch names and numeric author IDs. Only open, non-draft changes with a source branch in the target repository qualify. The allowlist checks the change author because polling observes the current head without reliably identifying the push actor. Each poll handles manual and shepherd requests before scanning a rotating set of open changes for up to ten seconds across projects. It dispatches at most one automatic review per cycle. Automatic requests use the project's default review depth (`default_tier`). Set the project to `manual` to disable new automatic attempts when the poller loads the changed roster. Restart after editing environment settings or a standalone roster.
 
 ### Verify a repair with a targeted CI result
 
