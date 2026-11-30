@@ -99,13 +99,13 @@ def ignore(db, job):
     db.execute("DELETE FROM automatic_review_unverified WHERE project=? AND number=? AND comment=?", job)
 
 
-def unverified(db, job, *, status=False):
+def unverified(db, job, *, status=False, counted=True):
     """Keep a command whose verification failed for another try. A status command is given up after
     STATUS_TRIES failures, so a note that can never be verified stops costing a forge read each poll."""
     with db:
         tries = db.execute("""INSERT INTO automatic_review_unverified (project, number, comment, tries)
-            VALUES (?, ?, ?, 1) ON CONFLICT(project, number, comment) DO UPDATE SET tries=tries+1
-            RETURNING tries""", job).fetchone()[0]
+            VALUES (?, ?, ?, ?) ON CONFLICT(project, number, comment) DO UPDATE SET tries=tries+excluded.tries
+            RETURNING tries""", (*job, int(counted))).fetchone()[0]
     if status and tries >= STATUS_TRIES:
         with db:
             ignore(db, job)

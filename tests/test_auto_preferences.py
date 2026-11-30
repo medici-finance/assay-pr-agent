@@ -434,6 +434,45 @@ class AutomaticPreferenceTests(unittest.TestCase):
         self.assertEqual(auto_preferences.STATUS_TRIES, verify.call_count)
         self.assertTrue(self.jobs.recorded(project.key, 3, 1))
 
+    def test_status_note_cut_off_by_the_pass_deadline_keeps_its_tries(self):
+        project, since = self.gitlab_reopened()
+        status = self.note("/review status", 1, project=project)
+        with patch("cursor_pr.discovery.exact_gitlab_time",
+                   side_effect=TimeoutError("GitLab preference verification deadline expired")), \
+                closing(sqlite3.connect(self.jobs.path)) as db, self.assertLogs("cursor_pr.discovery", level="ERROR"):
+            for _ in range(auto_preferences.STATUS_TRIES + 1):
+                auto_preference_commands(project, 3, [status], db, since)
+        self.assertFalse(self.jobs.recorded(project.key, 3, 1))
+
+    def test_a_note_read_that_completes_just_after_the_deadline_is_kept(self):
+        from cursor_pr.discovery import bounded_gitlab_note
+        clock = [100.0]
+
+        def finished(command, **_):
+            clock[0] = 106.0  # The child exited successfully, just after the shared deadline.
+            return subprocess.CompletedProcess(command, 0, b'{"id": 1}')
+
+        with patch("cursor_pr.discovery.subprocess.run", side_effect=finished), \
+                patch("cursor_pr.discovery.time.monotonic", side_effect=lambda: clock[0]):
+            self.assertEqual({"id": 1}, bounded_gitlab_note("https://gitlab.com/api/v4/n/1", "t", 105.0))
+
+    def test_status_note_cut_off_by_the_deadline_keeps_the_rotation(self):
+        project, since = self.gitlab_reopened()
+        first, second = (self.note("/review status", comment, project=project) for comment in (1, 2))
+        clock, cursors, visited = [100.0], {}, []
+
+        def slow(_project, _number, note, _since, **_):
+            visited.append(note["databaseId"])
+            clock[0] += 10
+            raise TimeoutError("GitLab preference verification deadline expired")
+
+        with patch("cursor_pr.discovery.exact_gitlab_time", side_effect=slow), \
+                patch("cursor_pr.discovery.time.monotonic", side_effect=lambda: clock[0]), \
+                closing(sqlite3.connect(self.jobs.path)) as db, self.assertLogs("cursor_pr.discovery", level="ERROR"):
+            auto_preference_commands(project, 3, [first, second], db, since, deadline=clock[0] + 5, note_cursors=cursors)
+            auto_preference_commands(project, 3, [first, second], db, since, deadline=clock[0] + 5, note_cursors=cursors)
+        self.assertEqual([1, 2], visited)
+
     def test_retarget_during_prepublication_command_refresh(self):
         # A later commit on the same target branch is no reason to refuse (the review stays bound to the
         # target commit it compared), but a retarget during the command read is.

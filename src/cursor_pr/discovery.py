@@ -239,8 +239,7 @@ def bounded_gitlab_note(url, token, deadline):
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=remaining)
     except subprocess.TimeoutExpired:
         raise TimeoutError("GitLab preference verification deadline expired") from None
-    if time.monotonic() >= deadline:
-        raise TimeoutError("GitLab preference verification deadline expired")
+    # A child that exited within its timeout finished its read; its answer stands.
     if result.returncode == NOT_FOUND:
         return None
     if result.returncode or len(result.stdout) > NOTE_BYTES:
@@ -327,7 +326,7 @@ def auto_preference_commands(project, number, notes, db, since, *, acknowledge=F
     # A status command changes no setting. It is read after the setting commands, so it never holds
     # back the reopening boundary, and one that runs out of time waits for the next pass.
     candidates.sort(key=lambda note: auto_preferences.COMMANDS[note["body"].strip()] == "auto-status")
-    sealed = False
+    sealed = interrupted = False
 
     def seal():
         nonlocal sealed
@@ -341,6 +340,7 @@ def auto_preference_commands(project, number, notes, db, since, *, acknowledge=F
             seal()
         if deadline is not None and time.monotonic() >= deadline:
             if status:
+                interrupted = True  # The next pass resumes after the note read last.
                 break
             return changed, False
         comment = note["databaseId"]
@@ -352,10 +352,12 @@ def auto_preference_commands(project, number, notes, db, since, *, acknowledge=F
             try:
                 note_deadline = time.monotonic() + 15 if deadline is None else deadline
                 created = exact_gitlab_time(project, number, note, since, deadline=note_deadline)
-            except (OSError, ValueError, ReviewError, httpx.HTTPError):
+            except (OSError, ValueError, ReviewError, httpx.HTTPError) as error:
                 log.exception("Could not verify automatic review command for %s #%d", project.key, number)
+                # Running out of the pass's shared time is not a failed verification of the note.
                 auto_preferences.unverified(db, (project.key, number, comment),
-                                            status=auto_preferences.COMMANDS[note["body"].strip()] == "auto-status")
+                                            status=auto_preferences.COMMANDS[note["body"].strip()] == "auto-status",
+                                            counted=not isinstance(error, TimeoutError))
                 # A status command changes no setting: it is retried, but never holds back a review
                 # or the reopening boundary.
                 if auto_preferences.COMMANDS[note["body"].strip()] != "auto-status":
@@ -371,7 +373,7 @@ def auto_preference_commands(project, number, notes, db, since, *, acknowledge=F
         changed |= auto_preferences.record(db, project, number, comment, kind, note["authorId"], created,
                                            acknowledge=acknowledge)
     seal()
-    if verified and note_cursors is not None:
+    if verified and not interrupted and note_cursors is not None:
         note_cursors.pop(thread, None)
     return changed, verified
 
