@@ -146,6 +146,7 @@ class StubTests(unittest.TestCase):
         ), [("app/a.py", 1, "a new function whose whole body is pass"),
             ("app/b.py", 1, "a new function whose whole body raises NotImplementedError"),
             ("app/c.py", 1, "a new function whose whole body is pass"),
+            ("app/c.py", 2, "a comment marking unfinished work"),
             ("app/d.py", 2, "an error raised as a placeholder"),
             ("app/e.py", 1, "a comment marking unfinished work"),
             ("app/f.rs", 2, "a Rust unimplemented or todo macro"),
