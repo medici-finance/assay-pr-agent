@@ -620,7 +620,7 @@ class AutomaticReviewTests(unittest.TestCase):
 
     def test_project_default_selects_tier_and_automatic_request_posts_expected_head(self):
         self.discover()
-        project = SimpleNamespace(**self.project.__dict__, default_tier="mid", key=self.project.key)
+        project = SimpleNamespace(**{**self.project.__dict__, "default_tier": "mid"}, key=self.project.key)
         calls = self.dispatch(project=project)
         self.assertEqual(calls[0].args[3], "mid")
         result = json.dumps(dict(state="reviewed", publication="posted-or-already-present"))

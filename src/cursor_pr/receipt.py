@@ -63,6 +63,8 @@ def usage_totals(usage):
 
 
 def build(report):
+    # Decisive spend only: an advisory pass's calls are in the JSON totals and in its own section's line.
+    decisive = (report.get("proposed_guidance") or {}).get("decisive_totals") or {}
     coverage = report.get("coverage") or {}
     reviewed, text = coverage.get("reviewed"), coverage.get("text")
     percent = None
@@ -78,7 +80,7 @@ def build(report):
     return {
         "state": report["state"],
         "provider": report.get("provider"),
-        "model_calls": report.get("model_invocations"),
+        "model_calls": decisive.get("model_invocations", report.get("model_invocations")),
         "cache_hit": report.get("cache_hit"),
         "cached_passes": cached_passes,
         "estimated_input_tokens": report["estimated_input_tokens"],
@@ -86,17 +88,37 @@ def build(report):
         "prompt_limit": prompt_limit,
         "first_prompt_limit": report.get("first_prompt_limit", prompt_limit),
         "full_input_tokens": report.get("full_input_tokens"),
-        "usage": usage_totals(report.get("model_usage") or {}),
+        "usage": usage_totals(decisive.get("model_usage", report.get("model_usage")) or {}),
         "coverage": {"reviewed": reviewed, "text": text, "percent": percent},
         "skipped": coverage.get("skipped", 0), "no_text": coverage.get("no_text", 0),
         "failed": coverage.get("failed", 0),
         "excluded": coverage.get("excluded", 0), "unavailable": coverage.get("unavailable", 0),
         "counted_only": coverage.get("counted_only", 0),
         "findings": {"model": len(report["findings"]), "static": sum(len(c["findings"]) for c in checks),
+                     "policy": len(report.get("policy_findings") or []),
                      "dropped": len(report.get("dropped") or []),
                      "unchecked": sum(f.get("evidence") == "unverified" for f in report["findings"])},
         "checks": {"complete": sum(c["state"] == "complete" for c in checks), "total": len(checks)},
+        "advisory": advisory(report),
     }
+
+
+def advisory(report):
+    """The advisory pass's own spend, already counted in the model calls and usage totals."""
+    row = (report.get("proposed_guidance") or {}).get("pass")
+    if row is None or not row.get("model_invocations"):
+        return None  # Refused, cached or failed before a call: nothing was spent.
+    return {"calls": row["model_invocations"], "input_tokens": row["estimated_input_tokens"]}
+
+
+def advisory_line(receipt):
+    """The advisory pass's own receipt line. It is posted only in the advisory section, from the bytes the
+    decisive comment and its receipt leave, so it never shortens them."""
+    extra = receipt.get("advisory")
+    if not extra:
+        return None
+    return (f"Advisory receipt: {extra['calls']} call{'s' if extra['calls'] != 1 else ''}, "
+            f"{extra['input_tokens']:,} estimated input tokens, in addition to the receipt below; the JSON totals include both.")
 
 
 def render(receipt):
@@ -140,6 +162,7 @@ def render(receipt):
         if receipt["counted_only"]:
             foot += f" Text counted only: {receipt['counted_only']}."
     findings, checks = receipt["findings"], receipt["checks"]
-    foot += (f" Findings: {findings['model']} model and {findings['static']} static; {findings['dropped']} dropped; "
+    policy = f", {findings['policy']} review policy" if findings.get("policy") else ""
+    foot += (f" Findings: {findings['model']} model{policy} and {findings['static']} static; {findings['dropped']} dropped; "
              f"{findings['unchecked']} without a quote to check. Checks: {checks['complete']} of {checks['total']} complete.")
     return [head + ".", foot]

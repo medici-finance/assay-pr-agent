@@ -20,6 +20,7 @@ DEFAULT_VISUAL_MAX_INPUT_TOKENS = 12000
 # Findings each tier asks the model for, by setting. Twelve compact finding rows of
 # four-byte text still fit the 16 KiB forge comment limit with the rest of a summary.
 FINDINGS_SETTINGS = {"regular": "REVIEW_MAX_FINDINGS", "mid": "REVIEW_MAX_FINDINGS_MID", "max": "REVIEW_MAX_FINDINGS_MAX"}
+REQUESTER_POLICIES = ("allowlist", "forge-write")
 DEFAULT_MAX_FINDINGS = 6
 MAX_FINDINGS_LIMIT = 12
 
@@ -62,6 +63,8 @@ class Project:
     scanner_ci: dict = field(default_factory=dict)
     monthly_input_tokens: int | None = None
     auto_review: AutoReview = AutoReview()
+    requester_policy: str = "allowlist"
+    default_tier: str = "regular"
 
     @property
     def key(self):
@@ -116,8 +119,12 @@ def project_from(row):
         raise ValueError("Invalid project slug")
     if row["provider"] not in ("github", "gitlab"):
         raise ValueError("Provider must be github or gitlab")
+    policy = row.get("requester_policy", "allowlist")
+    if policy not in REQUESTER_POLICIES:
+        raise ValueError("requester_policy must be allowlist or forge-write")
     ids = row["requester_ids"]
-    if not isinstance(ids, list) or not ids or any(type(i) is not int or i <= 0 for i in ids):
+    if (not isinstance(ids, list) or (not ids and policy == "allowlist")
+            or any(type(i) is not int or i <= 0 for i in ids)):
         raise ValueError("requester_ids must list positive numeric IDs of human reviewers")
     managed = row.get("managed", False)
     if type(managed) is not bool:
@@ -140,8 +147,12 @@ def project_from(row):
     allocation = row.get("monthly_input_tokens")
     if allocation is not None and (type(allocation) is not int or not 0 < allocation < 2**63):
         raise ValueError("monthly_input_tokens must be a positive SQLite-sized integer")
+    default_tier = row.get("default_tier", "regular")
+    if not isinstance(default_tier, str) or default_tier not in FINDINGS_SETTINGS:
+        raise ValueError("default_tier must be regular, mid or max")
     return Project(row["provider"], url, slug, checkout, frozenset(ids), visibility, producer, managed, settings,
-                   monthly_input_tokens=allocation, auto_review=auto_review_config(row.get("auto_review", {})))
+                   monthly_input_tokens=allocation, auto_review=auto_review_config(row.get("auto_review", {})),
+                   requester_policy=policy, default_tier=default_tier)
 
 
 def prompt_config(*, visibility=False, default_gitlab=None):
@@ -213,10 +224,10 @@ def load_config(state):
         raise ValueError("Run cursor-review-setup with a TTY or set REVIEW_PROJECTS")
     projects = parse_projects(rows)
     if save:
+        stored_fields = ("provider", "url", "checkout", "requester_ids", "visibility", "go_analysis", "managed",
+                         "scanner_ci", "gitlab_base", "monthly_input_tokens", "requester_policy",
+                         "default_tier", "auto_review")
         with tempfile.NamedTemporaryFile(mode="w", dir=state, delete=False) as temp:
-            json.dump({"projects": [{k: row[k] for k in ("provider", "url", "checkout", "requester_ids", "visibility",
-                                      "go_analysis", "managed", "scanner_ci", "gitlab_base", "monthly_input_tokens",
-                                      "auto_review") if k in row}
-                                    for row in rows]}, temp)
+            json.dump({"projects": [{key: row[key] for key in stored_fields if key in row} for row in rows]}, temp)
         os.replace(temp.name, path)
     return projects

@@ -117,8 +117,7 @@ class HelpRequestTests(unittest.TestCase):
 
     def test_help_is_published_once_on_the_current_head_without_a_model_a_scanner_or_a_check(self):
         jobs = Jobs(self.state)
-        jobs.enqueue(self.gh.key, 3, 82)
-        jobs.set_tier(self.gh.key, 3, 82, "help")
+        jobs.enqueue(self.gh.key, 3, 82, tier="help")
         self.assertEqual(jobs.next(), (self.gh.key, 3, 82))
         argv = self.child_argv(82)
         forge = dict(url=self.gh.change_url(3), state="open", headSha=HEAD, title="@all [hostile](https://evil.example)")
@@ -173,15 +172,16 @@ class HelpRequestTests(unittest.TestCase):
     def test_a_failed_help_request_is_told_to_post_its_own_command_again(self):
         jobs = Jobs(self.state)
         posted = []
-        jobs.enqueue(self.gh.key, 3, 82, acknowledge=True)
-        jobs.set_tier(self.gh.key, 3, 82, "help")
+        jobs.enqueue(self.gh.key, 3, 82, acknowledge=True, tier="help")
         jobs.finish(jobs.next(), "failed")
         ack = acknowledge.Acknowledgement(jobs, self.state)
         with patch.object(acknowledge, "run_forge", return_value=dict(headSha=HEAD)), \
                 patch.object(acknowledge, "remove"), \
-                patch.object(acknowledge, "post_comment", side_effect=lambda *args: posted.append(args[3])):
+                patch.object(acknowledge, "post_comment", side_effect=lambda *args, **kwargs: posted.append(args[3])):
             ack.finished(self.gh, 3, 82, "failed")
-        self.assertEqual([re.findall(r"`(/[\w-]+)`", text) for text in posted], [["/help"] * 2])
+        # The request is linked, not renamed; only the retry instruction names a command.
+        self.assertEqual([re.findall(r"`(/[\w-]+)`", text) for text in posted], [["/help"]])
+        self.assertTrue(posted[0].startswith("The request " + self.gh.change_url(3) + "#issuecomment-82 "), posted[0])
 
     def test_a_later_max_review_does_not_read_the_command_or_the_help_comment_as_conversation(self):
         lines = discovery.help_text().splitlines()

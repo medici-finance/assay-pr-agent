@@ -1,0 +1,50 @@
+# The service has no authentication, so only pods in this namespace may reach it,
+# and only on its port. It never initiates a connection: no egress at all, not
+# even DNS. NetworkPolicy cannot restrict traffic from the node itself (kubelet
+# probes), which is what keeps the probes working.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: laya
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: laya
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector: {}
+      ports:
+        - protocol: TCP
+          port: 8080
+  egress: []
+---
+# pr-agent-egress (../pr-agent.yaml) blocks private ranges, which include the
+# pod and Service CIDRs. This adds the one in-cluster destination the reviewer
+# may reach: laya on its port. Policies are additive, so the rest of
+# pr-agent-egress is unchanged.
+#
+# A connection to laya.pr-agent.svc is addressed to the Service's ClusterIP.
+# Identity-based CNIs (Cilium, Calico) apply egress policy after Service DNAT,
+# where this podSelector matches the laya pods. A CNI that applies it before
+# DNAT needs an extra rule for the Service IP; see k8s/README.md.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: pr-agent-to-laya
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: pr-agent
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: laya
+      ports:
+        - protocol: TCP
+          port: 8080

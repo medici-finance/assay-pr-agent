@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import re
+import subprocess
 import time
 from urllib.parse import parse_qs, urlsplit
 
@@ -23,7 +24,7 @@ from . import forge_status, providers, severity
 from .credentials import private_file
 from .scanners import fence, safe_path
 from .setup import state_dir
-from .source import ReviewError, publication, reviewer_token, run_forge, withheld_identifiers
+from .source import ReviewError, publication, reviewer_token, run_forge, valid_sha, withheld_identifiers
 
 log = logging.getLogger(__name__)
 # Caps for the two code spans; the summary comment carries each finding in full.
@@ -241,10 +242,10 @@ def post(address, value, project, state, rows, progress, *, before_post=None):
             keep(outcomes, held, receipts, progress)
             if error := answer.get("error"):
                 try:
-                    moved = run_forge("change", project, numbers=[number]).get("headSha") != head
+                    current = run_forge("change", project, numbers=[number]).get("headSha")
                 except Exception:
-                    moved = False
-                if moved:
+                    current = None
+                if valid_sha(current) and current != head:
                     raise Stale("the change moved on since the review")
                 raise ReviewError(str(error))
             return len(outcomes) == len(batch) and all(o["result"] == "already-present" for o in outcomes)
@@ -261,12 +262,17 @@ def post(address, value, project, state, rows, progress, *, before_post=None):
     return "already-present" if all_present else "failed"
 
 
+def requested(args):
+    return (args.change and args.post and not args.estimate
+            and (getattr(args, "inline_comments", False) or os.getenv("REVIEW_INLINE_COMMENTS") == "1"))
+
+
 def outcome(args, value, *, before_post=None):
     """Keys for the report. Inline comments never change the review's own result or exit code."""
-    if not (args.change and args.post and not args.estimate and value.get("publication") == "posted-or-already-present"
-            and (getattr(args, "inline_comments", False) or os.getenv("REVIEW_INLINE_COMMENTS") == "1")):
+    if not requested(args) or value.get("publication") != "posted-or-already-present":
         return {"inline_publication": "skipped"}
     progress = Progress()
+    interrupted = False
     try:
         project = getattr(args, "forge_project", None)
         rows, progress.refused = comments(value, withheld=withheld_identifiers(project.visibility) if project else ())
@@ -284,7 +290,11 @@ def outcome(args, value, *, before_post=None):
             f"HTTP {error.response.status_code}" if isinstance(error, httpx.HTTPStatusError) else type(error).__name__)
         log.warning("Inline comment publication for %s stopped (%s)", args.change, reason)
         result = "failed"
+        interrupted = isinstance(error, subprocess.TimeoutExpired)
     if progress.refused:
         log.warning("Inline comments for %s: %d posted, %d refused by the forge or left out",
                     args.change, progress.posted, progress.refused)
-    return {"inline_publication": result, "inline_posted": progress.posted, "inline_refused": progress.refused}
+    report = {"inline_publication": result, "inline_posted": progress.posted, "inline_refused": progress.refused}
+    if interrupted:
+        report["inline_publication_interrupted"] = True
+    return report
