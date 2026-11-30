@@ -375,12 +375,17 @@ def auto_preference_commands(project, number, notes, db, since, *, acknowledge=F
                     listed = datetime.fromisoformat(note["createdAt"]).timestamp()
                 except (TypeError, ValueError, KeyError):
                     listed = None
-                auto_preferences.unverified(db, (project.key, number, comment),
-                                            status=auto_preferences.COMMANDS[note["body"].strip()] == "auto-status",
-                                            counted=not isinstance(error, TimeoutError), listed=listed)
+                kind = auto_preferences.COMMANDS[note["body"].strip()]
+                # A command at or below the reopening boundary, before or after the boundary seals, may
+                # predate the closure and can only be undecided: it has a bounded number of tries, and a
+                # subscribe never holds the change back.
+                carried = comment <= auto_preferences.boundary_high_water(db, project, number)
+                dropped = auto_preferences.unverified(db, (project.key, number, comment), status=kind == "auto-status",
+                                                      counted=not isinstance(error, TimeoutError), listed=listed,
+                                                      carried=carried)
                 # A status command changes no setting: it is retried, but never holds back a review
                 # or the reopening boundary.
-                if auto_preferences.COMMANDS[note["body"].strip()] != "auto-status":
+                if kind != "auto-status" and not dropped and not (carried and kind == "auto-subscribe"):
                     unresolved.append(note)
                     verified = False  # Until the stored setting is shown to be newer, after the loop.
                 continue
