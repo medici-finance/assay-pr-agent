@@ -8,7 +8,7 @@ run_suite=${RUN_SUITE:-1}
 # PLATFORMS: the platforms to publish, comma- or space-separated (the GitHub workflows pass
 # linux/amd64,linux/arm64). More than one builds one multi-platform image, which needs a Docker
 # daemon with the containerd image store and the ability to run every listed platform, natively
-# or through QEMU; `docker build` refuses a multi-platform build on the classic store. The
+# or through QEMU; the check below stops on the classic store, before the build. The
 # suite and the smoke test run once per platform, and the push publishes one image index per
 # name, so a pinned index digest resolves to the right image on each architecture.
 platforms=$(printf '%s\n' "${PLATFORMS:-linux/amd64}" | tr ',' ' ' |
@@ -24,6 +24,16 @@ for platform in $platforms; do
     esac
 done
 build_platforms=$(printf '%s' "$platforms" | tr ' ' ',')
+# Say why up front rather than leave it to the build's own refusal.
+case "$build_platforms" in
+    *,*)
+        if ! docker info --format '{{json .DriverStatus}}' | grep -q 'io.containerd.snapshotter'; then
+            echo "Building $build_platforms needs the Docker daemon's containerd image store" \
+                "(https://docs.docker.com/engine/storage/containerd/); set PLATFORMS to one platform" \
+                "to build without it." >&2
+            exit 1
+        fi ;;
+esac
 
 case "$REF_KIND:$REF_NAME" in
     branch:main) aliases="main latest" ;;

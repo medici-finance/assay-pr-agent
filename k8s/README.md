@@ -63,8 +63,10 @@ kubectl exec -n pr-agent deploy/pr-agent -c setup -- touch /state/.reauth
 
 - Image: `ghcr.io/medici-finance/assay-pr-agent:main` (linux/amd64 and linux/arm64);
   `latest` is an alias of `main`. Pin a digest or `sha-<commit>` tag for reproducible
-  deployments. A published digest is a multi-platform index: each node pulls the image
-  for its own architecture, so one pin works on amd64 and arm64 nodes.
+  deployments. A digest published since arm64 publishing began is a multi-platform
+  index: each node pulls the image for its own architecture, so one pin works on amd64
+  and arm64 nodes. An older digest or `sha-<commit>` is amd64-only; keep such a pin on
+  amd64 nodes.
 - If the GHCR package is private, uncomment `imagePullSecrets` and create the
   pull secret.
 - The three PVCs are `ReadWriteOnce`; the Deployment uses one replica and the

@@ -35,7 +35,10 @@ def publish(kind, name, calls_out=None, root=None, env_extra=None, cwd=None, che
         stub = os.path.join(tmp, "docker")
         with open(stub, "w") as f:
             # The log path comes through the environment, quoted, so spaces in it are safe.
-            f.write('#!/bin/sh\necho "$*" >> "$DOCKER_STUB_LOG"\n')
+            # `docker info` reports the containerd image store unless STUB_CLASSIC_STORE is set.
+            f.write('#!/bin/sh\necho "$*" >> "$DOCKER_STUB_LOG"\n'
+                    'if [ "$1" = info ] && [ -z "${STUB_CLASSIC_STORE:-}" ]; then\n'
+                    '  echo \'[["driver-type","io.containerd.snapshotter.v1"]]\'\nfi\n')
         os.chmod(stub, 0o755)
         smoke = os.path.join(tmp, "smoke")
         with open(smoke, "w") as f:
@@ -153,6 +156,15 @@ class PlatformTests(unittest.TestCase):
                 run, calls = publish("branch", "main", env_extra={"PLATFORMS": platforms}, check=False)
                 self.assertNotEqual(run.returncode, 0)
                 self.assertEqual(calls, [])
+
+
+    def test_several_platforms_on_the_classic_image_store_stop_before_the_build(self):
+        run, calls = publish("branch", "main", env_extra={**BOTH, "STUB_CLASSIC_STORE": "1"}, check=False)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("containerd image store", run.stderr)
+        self.assertEqual([c for c in calls if not c.startswith("info ")], [])
+        # One platform needs no check, as on GitLab's classic-store DinD.
+        self.assertEqual(publish("tag", "v1", env_extra={"STUB_CLASSIC_STORE": "1"}), [REPO + ":v1"])
 
 
 class EmulationTests(unittest.TestCase):
