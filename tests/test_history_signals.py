@@ -176,6 +176,27 @@ class ScreenTests(unittest.TestCase):
         self.assertEqual([a["kind"] for a in result["advisories"]], ["revert-history"])
         self.assertIn(reverted[:12], result["advisories"][0]["detail"])
 
+    def test_old_dated_ancestors_do_not_hide_an_older_commit_dated_in_the_window(self):
+        inside = self.repo.commit("a.py", "Revert the parser change", days_before=5)
+        # A clock behind by a year on the commits after it: Git's --since would stop walking at them.
+        for n in range(8):
+            self.repo.commit("x.txt", f"skewed {n}", days_before=400 + n)
+        base = self.repo.commit("x.txt", "base", days_before=0)
+        result = history_signals.screen(self.repo.root, base, {"a.py"})
+        self.assertEqual([a["kind"] for a in result["advisories"]], ["revert-history"])
+        self.assertIn(inside[:12], result["advisories"][0]["detail"])
+
+    def test_ancestors_dated_after_the_base_are_outside_the_window(self):
+        for n in range(3):
+            self.repo.commit("a.py", f"Revert step {n}", days_before=-30 - n)
+        kept = self.repo.commit("b.py", "Revert the kept one", days_before=2)
+        base = self.repo.commit("x.txt", "base", days_before=0)
+        with patch.object(history_signals, "MAX_COMMITS", 1):
+            result = history_signals.screen(self.repo.root, base, {"a.py", "b.py"})
+        self.assertEqual([a["path"] for a in result["advisories"]], ["b.py"])
+        self.assertIn(kept[:12], result["advisories"][0]["detail"])
+        self.assertEqual((result["commits_read"], result["truncated"]), (1, False))
+
     def test_checkout_log_settings_do_not_change_what_is_read(self):
         root = self.repo.commit("a.py", "Revert the first commit", days_before=3)
         self.repo.commit("a.py", "edit", days_before=2)

@@ -69,6 +69,10 @@ def commits(output):
     return rows
 
 
+def moment(stamp):
+    return datetime.fromtimestamp(stamp, timezone.utc).strftime("%Y-%m-%d %H:%M:%S +0000")
+
+
 def day(stamp):
     return datetime.fromtimestamp(stamp, timezone.utc).strftime("%Y-%m-%d")
 
@@ -91,11 +95,14 @@ def screen(repo, base, paths):
                       base + "^{commit}").decode().strip().split("\0")
         if len(cutoff) != 2 or cutoff[0] != base or not cutoff[1].isdigit() or int(cutoff[1]) > LAST_SECOND:
             raise ValueError("unreadable base commit")
-        since = int(cutoff[1]) - WINDOW_DAYS * 86400
+        until = int(cutoff[1])
+        since = max(0, until - WINDOW_DAYS * 86400)
         start = day(since)
-        # git reads `@<seconds>` as a time only from nine digits on. A window that starts before that is
-        # filtered here instead, still within the commit limit.
-        window = [f"--since=@{since}"] if since >= 100_000_000 else []
+        # Both ends are filters, applied before the commit limit, not limits on the walk: --since would stop
+        # at an ancestor dated before the window and miss older commits dated inside it (Git 2.37 or later).
+        # A clock that ran fast leaves ancestors dated after the base, outside the window too. The times are
+        # written out in full, as git reads `@<seconds>` as a time only from nine digits on.
+        window = [f"--since-as-filter={moment(since)}", f"--until={moment(until)}"]
         # One commit over the limit tells a window that was cut short from one that held exactly the limit.
         rows = commits(_git(repo, deadline, "log", f"--max-count={MAX_COMMITS + 1}", *window,
                             # Without full history, a merge that matches one parent hides the other side,
@@ -106,19 +113,19 @@ def screen(repo, base, paths):
     except (ReviewError, OSError, ValueError, TimeoutError, subprocess.SubprocessError):
         return dict(result, reason="history could not be read")
     try:
-        return advise(result, base, paths, screened, rows, since, start)
+        return advise(result, base, paths, screened, rows, since, until, start)
     except (ValueError, OverflowError, OSError):
         # A date a commit carries can be past what this platform writes.
         return dict(result, reason="history could not be read")
 
 
-def advise(result, base, paths, screened, rows, since, start):
+def advise(result, base, paths, screened, rows, since, until, start):
     truncated = len(rows) > MAX_COMMITS
     rows = rows[:MAX_COMMITS]
     churn = {path: [0, set()] for path in screened}
     reverts = {path: [] for path in screened}
     for sha, stamp, author, subject, touched in rows:
-        if stamp < since:
+        if not since <= stamp <= until:
             continue
         for path in set(touched) & churn.keys():
             churn[path][0] += 1
