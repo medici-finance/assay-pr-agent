@@ -252,14 +252,15 @@ class Worker:
                     resolved = resolved_groups(groups, repo.repo, snap.head, commit, result.path)
                     update = {"repaired_feedback": feedback_keys,
                               "repaired_setting_groups": sorted(known_groups | resolved)}
-                # The parent's targeted reads, including the one more read below, share one budget.
+                # Each parent read has its own bounded budget, which starts after its required reads.
                 parent_deadline = Budget(Forge.TARGETED_SECONDS) if self.forge.targeted else None
                 verified = self.check(job, snap, parent_deadline)
                 earlier = record.get("behavior_parent")
                 keep = bool(earlier) and earlier["candidate"] == verified.head and earlier["base"] == verified.base
                 if kind == "repair" and self.forge.targeted and not keep and verified.behavior_status == "pending":
-                    # The parent is never read again once the candidate is pushed: give its results one more read.
-                    verified = self.check(job, snap, parent_deadline)
+                    # The parent is never read again once the candidate is pushed: give its results one more read,
+                    # once, with a fresh budget, since the first usually went pending by spending its own.
+                    verified = self.check(job, snap, Budget(Forge.TARGETED_SECONDS))
                 if kind == "repair" and self.forge.targeted:
                     if keep:
                         # A further repair of our own candidate keeps the original parent as the baseline.

@@ -181,9 +181,14 @@ class WorkerTests(unittest.TestCase):
         self.worker.process(self.job)
         baseline = self.record()["behavior_parent"]
         self.assertEqual((baseline["checks"], baseline["status"]), ([list((*check, "failure"))], ""))
-        # The second read of the parent spends what is left of the first read's budget.
-        self.assertIsNotNone(reads[2])
-        self.assertEqual(reads[2], reads[3])
+        # Review of eed31fb (medium, Expired retry): the one extra read has its own fresh budget, once,
+        # since the first read usually went pending by spending its own. The total wait stays bounded.
+        from cursor_pr.shepherd_forge import Budget
+        self.assertIsInstance(reads[2], Budget)
+        self.assertIsInstance(reads[3], Budget)
+        self.assertIsNot(reads[2], reads[3])
+        self.assertIsNone(reads[3].until)  # Not started before the second read's own targeted reads.
+        self.assertEqual(len(reads), 4)  # At most one extra read per repair.
 
     @patch("cursor_pr.shepherd_worker.propose")
     def test_a_kept_baseline_is_not_read_again(self, propose):
