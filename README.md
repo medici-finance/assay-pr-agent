@@ -574,7 +574,7 @@ The JSON pass record shows the retry outcome, the tokens reserved for each attem
 
 ### Pre-existing advisories
 
-Set `REVIEW_PRE_EXISTING_ADVISORIES=1` in the poller, or use `--pre-existing-advisories` for a command-line review. The option adds two advisory sections to the review, one for scanner diagnostics and one for defects the model identifies. Both leave patch findings, status conclusions, and shepherd readiness unchanged. In the forge summary, the advisory sections take only the bytes left after the findings and verification rows, so they never shorten a finding; rows that do not fit are counted as omitted from the comment.
+Set `REVIEW_PRE_EXISTING_ADVISORIES=1` in the poller, or use `--pre-existing-advisories` for a command-line review. The option adds two advisory sections to the review, one for scanner diagnostics and one for defects the model identifies. Both leave patch findings, status conclusions, and shepherd readiness unchanged. In the forge summary, the advisory sections take only the bytes left after the findings and verification rows, so they never shorten a finding; each section shows its leading rows that fit and counts the rest as omitted from the comment. When not even that count fits, the section is left out of the comment; the JSON report still holds it in full.
 
 #### Scanner diagnostics
 

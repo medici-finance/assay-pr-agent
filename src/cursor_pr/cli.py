@@ -522,6 +522,19 @@ def fit_comment_rows(rows, allowance, label, *, already_omitted=0):
     return "".join(included) + omission_notice(omitted, label)
 
 
+def fit_leading_rows(rows, allowance, label):
+    """Fit the leading rows that fit, in order, and count the rest: a later row never shows without those before it."""
+    rendered = [comment_text([row]) for row in rows]
+    if sum(size_of(row) for row in rendered) <= allowance:
+        return "".join(rendered)
+    included = []
+    for row in rendered:
+        if size_of("".join(included) + row + omission_notice(len(rows) - len(included) - 1, label)) > allowance:
+            break
+        included.append(row)
+    return "".join(included) + omission_notice(len(rows) - len(included), label)
+
+
 def fit_tier_comment(header, findings, coverage, extra_coverage, outside, details, footer, *, coverage_label, withheld):
     """Keep finding summaries and coverage before spending space on optional evidence."""
     body = comment_text(header + ["Some review details were shortened to fit the forge comment."])
@@ -1095,7 +1108,7 @@ def publish(address, head, report, *, project=None, state=None, recovery=None):
     if summarized:
         body.append(f"Scanner diagnostics also reported on the base: {summarized}.")
     # Advisories are not about the change: they take only the bytes the decisive comment leaves.
-    pre_existing = []
+    pre_existing = scanner_advisories = []
     if advisory := report.get("pre_existing_advisories"):
         pre_existing.append(f"Pre-existing scanner advisories: {len(advisory['items'])} (limit {advisory['cap']}).")
         for item in advisory["items"]:
@@ -1103,6 +1116,7 @@ def publish(address, head, report, *, project=None, state=None, recovery=None):
                                 f"base line {item['base']['line']} and head line {item['head']['line']}.")
         for reason, count in sorted(advisory["omitted"].items()):
             pre_existing.append(f"- Omitted due to {reason}: {count}.")
+    pre_existing = model_advisories = []
     if lane := report.get("pre_existing_model_advisories"):
         if lane["state"] == "omitted":
             pre_existing.append(f"Pre-existing model advisories omitted: {lane['reason']}.")
@@ -1156,10 +1170,12 @@ def publish(address, head, report, *, project=None, state=None, recovery=None):
         if verification and spare >= size_of(omission_notice(len(verification), label)):
             text = text.removesuffix(ending) + fit_comment_rows(verification, spare, label) + ending
         # Pre-existing advisories come next, from what is left: they never shorten a finding or verification row.
-        spare = FORGE_COMMENT_BYTES - size_of(text)
-        label = "pre-existing advisory rows"
-        if pre_existing and spare >= size_of(omission_notice(len(pre_existing), label)):
-            text = text.removesuffix(ending) + fit_comment_rows(pre_existing, spare, label) + ending
+        # Each section keeps its order, so an item never shows without the heading that qualifies it.
+        for rows, label in ((scanner_advisories, "pre-existing scanner advisory rows"),
+                            (model_advisories, "pre-existing model advisory rows")):
+            spare = FORGE_COMMENT_BYTES - size_of(text)
+            if rows and spare >= size_of(omission_notice(len(rows), label)):
+                text = text.removesuffix(ending) + fit_leading_rows(rows, spare, label) + ending
         # The advisory section takes only what the decisive comment leaves.
         advisory = proposed_section(report.get("proposed_guidance"), FORGE_COMMENT_BYTES - size_of(text), withheld,
                                     receipt.advisory_line(report.get("receipt") or {}))

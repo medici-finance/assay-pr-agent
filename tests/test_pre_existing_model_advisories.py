@@ -193,7 +193,21 @@ class ModelAdvisoryLaneTest(unittest.TestCase):
         lighter = self.body(dict(heavy, findings=findings[:-3]))
         self.assertNotIn("shortened", lighter)
         self.assertIn("Pre-existing scanner advisories: 3 (limit 3).", lighter)
-        self.assertIn("pre-existing advisory rows omitted from this comment.", lighter)
+        self.assertIn("pre-existing model advisory rows omitted from this comment.", lighter)
+        # Rows are kept in order: the shown model rows are the heading and the items right after it.
+        shown = [line for line in lighter.splitlines() if "Advisory " in line]
+        if shown:
+            self.assertIn("Pre-existing model advisories: 4 (limit 4).", lighter)
+        indexes = [int(line.split("Advisory ")[1][0]) for line in shown]
+        self.assertEqual(indexes, list(range(len(indexes))))
+
+    def test_advisory_rows_fit_in_order(self):
+        rows = ["Heading", "x" * 50, "short"]
+        text = cli.fit_leading_rows(rows, len("Heading\n") + 45, "rows")
+        self.assertEqual(text, "Heading\n2 rows omitted from this comment.\n")
+        self.assertNotIn("short", text)
+        self.assertIn("2 rows omitted from this comment.", text)
+        self.assertEqual(cli.fit_leading_rows(rows, 1000, "rows"), "Heading\n" + "x" * 50 + "\nshort\n")
 
     def test_a_malformed_advisory_list_leaves_the_findings_alone(self):
         _, plain = self.check(cache="plain")
