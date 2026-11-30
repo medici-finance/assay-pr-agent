@@ -2329,8 +2329,18 @@ def security_review(args, change, files, all_files, checks, static, qualgen, dri
     limit = args.max_input_tokens
     prompt, anchors, skipped, unseen, fates, estimated, has_text, sent, base_anchors, cut = security.pack(
         files, candidate_rows, policy_text, raw, limit, args.model)
-    # Candidates on patches left out for the budget, or past the cap, were not sent and are not assessed.
-    candidates_omitted = len(candidate_rows) - len(sent)
+    # A qualifying diagnostic the prompt left out (its patch was not sent, the cap was reached, or the
+    # candidates were shed to fit) is not assessed, and is kept for publication as such.
+    left = Counter(json.dumps({key: value for key, value in row.items() if key != "id"}, sort_keys=True)
+                   for row in sent)
+    unsent = []
+    for row in candidate_rows:
+        key = json.dumps(row, sort_keys=True)
+        if left[key]:
+            left[key] -= 1
+        else:
+            unsent.append(row)
+    candidates_omitted = len(unsent)
     candidate_rows = sent
     selected = {f.path for f in files}
     omitted = sorted(f.path for f in all_files if f.path not in selected)
@@ -2340,7 +2350,8 @@ def security_review(args, change, files, all_files, checks, static, qualgen, dri
     counts = receipt.count_files(all_files, selected, reviewable, validated=rendered)
     backend = providers.provider()
     details = {"policy": policy_report, "policy_edited": security.edits_policy(change.files),
-               "candidates": candidate_rows, "candidates_omitted": candidates_omitted, "assessments": [],
+               "candidates": candidate_rows, "candidates_omitted": candidates_omitted, "unsent": unsent,
+               "assessments": [],
                "scanners": scans, "unsupported": unsupported, "skipped": skipped, "unseen": unseen,
                "context": fates, "answered": False, "cut": cut}
     report = {"provider": backend, "source": change.identity, "head": change.head, "model": args.model or f"{backend}-default",
