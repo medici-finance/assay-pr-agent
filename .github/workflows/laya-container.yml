@@ -34,6 +34,8 @@ jobs:
         with:
           persist-credentials: false
       - name: Build and smoke-test
+        env:
+          SMOKE_PLATFORM: linux/amd64
         run: |
           docker build --platform linux/amd64 -t laya-service:pr laya-service
           ci/smoke-laya.sh laya-service:pr

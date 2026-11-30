@@ -304,6 +304,14 @@ class WorkflowTests(unittest.TestCase):
             with self.subTest(script):
                 self.assertTrue(os.access(ROOT / "ci" / script, os.X_OK))
 
+    def test_each_laya_pull_request_job_smoke_tests_the_platform_it_built(self):
+        jobs = self.load("laya-container.yml")["jobs"]
+        for name, platform in (("test", "linux/amd64"), ("test-arm64", "linux/arm64")):
+            with self.subTest(name):
+                [step] = [s for s in jobs[name]["steps"] if "run" in s]
+                self.assertIn("docker build --platform %s " % platform, step["run"])
+                self.assertEqual(step["env"], {"SMOKE_PLATFORM": platform})
+
     def test_laya_pull_requests_are_also_built_and_smoke_tested_natively_on_arm64(self):
         workflow = self.load("laya-container.yml")
         job = workflow["jobs"]["test-arm64"]
