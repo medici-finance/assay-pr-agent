@@ -5,6 +5,43 @@ set -eu
 # RUN_SUITE=0 (its Go tests run inside its own Dockerfile) and SMOKE_TEST=ci/smoke-laya.sh.
 build_context=${BUILD_CONTEXT:-.}
 run_suite=${RUN_SUITE:-1}
+# PLATFORMS: the platforms to publish, comma- or space-separated. The GitHub workflows pass the
+# IMAGE_PLATFORMS repository variable, linux/amd64 when it is unset (README). More than one builds one multi-platform image, which needs a Docker
+# daemon with the containerd image store and the ability to run every listed platform, natively
+# or through QEMU; the check below stops on the classic store, before the build. The
+# suite and the smoke test run once per platform, and the push publishes one image index per
+# name, so a pinned index digest resolves to the right image on each architecture.
+platforms=$(printf '%s\n' "${PLATFORMS:-linux/amd64}" | tr ',' ' ' |
+    awk '{ for (i = 1; i <= NF; i++) print $i }' | LC_ALL=C sort -u | paste -sd ' ' -)
+if [ -z "$platforms" ]; then
+    echo "PLATFORMS names no platform" >&2
+    exit 1
+fi
+for platform in $platforms; do
+    case "$platform" in
+        linux/amd64|linux/arm64) ;;
+        *) echo "Unsupported platform: $platform (linux/amd64 and linux/arm64 only)" >&2; exit 1 ;;
+    esac
+done
+# Every published name has always carried amd64; a list without it would replace main and
+# latest with images amd64 hosts cannot run.
+case " $platforms " in
+    *" linux/amd64 "*) ;;
+    *) echo "PLATFORMS must include linux/amd64 (got: $platforms)" >&2; exit 1 ;;
+esac
+build_platforms=$(printf '%s' "$platforms" | tr ' ' ',')
+# Say why up front rather than leave it to the build's own refusal.
+case "$build_platforms" in
+    *,*)
+        # A separate step, so an unreachable daemon fails here (set -e) with its own error.
+        driver_status=$(docker info --format '{{json .DriverStatus}}')
+        if ! printf '%s\n' "$driver_status" | grep -q 'io.containerd.snapshotter'; then
+            echo "Building $build_platforms needs the Docker daemon's containerd image store" \
+                "(https://docs.docker.com/engine/storage/containerd/); set PLATFORMS to one platform" \
+                "to build without it." >&2
+            exit 1
+        fi ;;
+esac
 
 case "$REF_KIND:$REF_NAME" in
     branch:main) aliases="main latest" ;;
@@ -29,7 +66,7 @@ image="$IMAGE_REPOSITORY:sha-$COMMIT_SHA"
 if [ "$REF_KIND" = tag ]; then
     image="$IMAGE_REPOSITORY:$aliases"
 fi
-docker build --platform linux/amd64 \
+docker build --platform "$build_platforms" \
     --label "org.opencontainers.image.source=$SOURCE_URL" \
     --label "org.opencontainers.image.revision=$COMMIT_SHA" \
     --label "org.opencontainers.image.created=$built_at" \
@@ -43,18 +80,28 @@ if [ "$run_suite" = 1 ]; then
     test_archive=$(mktemp)
     trap 'rm -f "$test_archive"' EXIT
     tar --exclude='__pycache__' -cf "$test_archive" tests k8s ci/capture-prompt.py \
-        ci/smoke-laya.py ci/publish-image.sh .github/workflows \
+        ci/smoke-laya.py ci/smoke-laya.sh ci/publish-image.sh ci/install-emulation.sh .github/workflows \
+        Dockerfile laya-service/Dockerfile compose.yaml compose.shepherd.yaml \
         laya-service/cmd/laya-calibrate/questions.json
-    # Test the hardened runtime with networking disabled. Forge fixtures use loopback.
-    docker run -i --rm --platform linux/amd64 --network none --read-only --cap-drop ALL \
-        --security-opt no-new-privileges:true --tmpfs /tmp:mode=1777,size=1g,exec \
-        --entrypoint sh "$image" \
-        -ec 'mkdir -p /tmp/reviewer-tests && tar -xf - -C /tmp/reviewer-tests && python -m unittest discover -s /tmp/reviewer-tests/tests -v' < "$test_archive"
 fi
-# An image-specific check of the built image (the Laya service: ci/smoke-laya.sh), before any push.
-if [ -n "${SMOKE_TEST:-}" ]; then
-    "$SMOKE_TEST" "$image"
-fi
+# Every check runs on every platform the push will publish, before any push. --pull never: the
+# platform's image must be the one just built, never a copy the registry already holds under
+# this name (a re-run main build's sha-<commit>).
+for platform in $platforms; do
+    if [ "$run_suite" = 1 ]; then
+        echo "Running the test suite on $platform"
+        # Test the hardened runtime with networking disabled. Forge fixtures use loopback.
+        docker run -i --rm --pull never --platform "$platform" --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges:true --tmpfs /tmp:mode=1777,size=1g,exec \
+            --entrypoint sh "$image" \
+            -ec 'mkdir -p /tmp/reviewer-tests && tar -xf - -C /tmp/reviewer-tests && python -m unittest discover -s /tmp/reviewer-tests/tests -v' < "$test_archive"
+    fi
+    # An image-specific check of the built image (the Laya service: ci/smoke-laya.sh), before any push.
+    if [ -n "${SMOKE_TEST:-}" ]; then
+        echo "Smoke-testing $platform"
+        SMOKE_PLATFORM=$platform SMOKE_PULL=never "$SMOKE_TEST" "$image"
+    fi
+done
 # shellcheck disable=SC2086  # aliases are space-separated registry tags
 for alias in $aliases; do
     docker tag "$image" "$IMAGE_REPOSITORY:$alias"
