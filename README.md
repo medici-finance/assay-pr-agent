@@ -156,7 +156,7 @@ Only one poller may use a state volume. A second poller on the same volume waits
 
 ### When a review fails
 
-When a review cannot finish, the reviewer names the reason as one of a few fixed categories. It picks a category only on clear evidence: the provider CLI's exit and error message, the HTTP status of a forge call, a `git-sync` or `git fetch` error, or the monthly allowance refusing a call. Anything else is `internal`.
+When a review cannot finish, the reviewer names the reason as one of a few fixed categories. It picks a category only on clear evidence: a documented machine error code in the provider CLI's output (such as `insufficient_quota` or `authentication_error`), which decides on its own, else the CLI's exit and error message, the HTTP status of a forge call, a `git-sync` or `git fetch` error, or the monthly allowance refusing a call. Anything else is `internal`.
 
 | Category | Meaning | The PR or MR is told |
 | --- | --- | --- |
