@@ -89,31 +89,53 @@ def unique(rows):
     return {key: state for key, state in states.items() if key not in duplicate}
 
 
+def plural(checks):
+    return f"{len(checks)} targeted {'check' if len(checks) == 1 else 'checks'}"
+
+
 def summary(checks, sentence):
     matches = ", ".join(f"{fence(producer)} / {fence(selector)}" for producer, selector in checks)
     return f" {sentence}" + (f" Matching checks: {matches}." if len(matches.encode("utf-8")) <= 512 else "")
 
 
-def evidence(record, snapshot):
-    """Evidence belongs to this candidate and target tip, never to just a green pipeline."""
+def selected(configured):
+    """The (producer, selector) keys the current setting collects, as observations name them."""
+    return {(producer, selector if isinstance(selector, str) else json.dumps(selector, ensure_ascii=False))
+            for producer, selector in configured.items()}
+
+
+def evidence(record, snapshot, configured=None):
+    """Evidence belongs to this candidate and target tip, never to just a green pipeline.
+
+    With configured, the current setting, baseline cases it no longer selects are left out: the
+    candidate cannot have a result for them."""
     baseline = record.get("behavior_parent")
     if baseline is None:
         return ""
     if snapshot is not None and snapshot.head == baseline["candidate"] and snapshot.base == baseline["base"]:
         before = unique(baseline["checks"])
+        if configured is not None:
+            keys = selected(configured)
+            before = {key: state for key, state in before.items() if key in keys}
         after = unique(snapshot.behavior)
         verified = [(producer, selector) for (producer, selector), state in before.items()
                     if state == "failure" and after.get((producer, selector)) == "success"]
         # A case that passed on the parent must still pass, not merely lack a failing result: a
         # missing or ambiguous result can hide a case the candidate broke.
-        regressed = [(producer, selector) for (producer, selector), state in before.items()
-                     if state == "success" and after.get((producer, selector)) != "success"]
-        if regressed:
-            # A targeted case the candidate broke, or left unproven, outweighs one it fixed.
-            count = len(regressed)
-            return (" Behavior evidence remains unproven." + summary(regressed, f"{count} targeted "
-                    f"{'check' if count == 1 else 'checks'} passed on parent `{baseline['head']}` and did not "
-                    f"pass on candidate `{snapshot.head}`."))
+        passed = [key for key, state in before.items() if state == "success"]
+        broken = [key for key in passed if after.get(key) == "failure"]
+        unobserved = [key for key in passed if after.get(key) not in ("success", "failure")]
+        if broken or unobserved:
+            # A targeted case the candidate broke, or left without a result, outweighs one it fixed.
+            receipt = " Behavior evidence remains unproven."
+            if broken:
+                receipt += summary(broken, f"{plural(broken)} passed on parent `{baseline['head']}` and failed on "
+                                           f"candidate `{snapshot.head}`.")
+            if unobserved:
+                receipt += summary(unobserved, f"{plural(unobserved)} that passed on parent `{baseline['head']}` "
+                                               f"{'has' if len(unobserved) == 1 else 'have'} no unique result on "
+                                               f"candidate `{snapshot.head}`.")
+            return receipt
         if verified:
             count = len(verified)
             return " Behavior evidence:" + summary(verified, f"{count} targeted {'check' if count == 1 else 'checks'} "

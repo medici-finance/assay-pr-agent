@@ -133,6 +133,14 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.record()["state"], "ready")
         self.assertIn(f"failed on parent `{parent}` and passed on candidate `{second}`", self.record()["reason"])
 
+    def test_receipt_ignores_baseline_cases_the_operator_no_longer_selects(self):
+        kept, dropped = ("42/kept", "loader/a"), ("42/dropped", "loader/b")
+        self.forge.targeted = {kept[0]: kept[1]}
+        record = {"behavior_parent": {"head": "d"*40, "base": self.snap.base, "candidate": self.snap.head,
+                                      "checks": [(*kept, "failure"), (*dropped, "success")]}}
+        self.worker.finish(self.job, record, "ready", "Ready.", replace(self.snap, behavior=((*kept, "success"),)))
+        self.assertIn("Behavior evidence:", self.record()["reason"])
+
     def test_disabling_targeted_behavior_omits_old_journal_evidence(self):
         record = {"behavior_parent": {"head": "d"*40, "base": self.snap.base,
                                       "candidate": self.snap.head, "checks": []}}

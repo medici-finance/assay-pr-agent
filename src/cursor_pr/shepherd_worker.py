@@ -434,7 +434,7 @@ class Worker:
 
     def finish(self, job, record, state, reason, snap):
         if self.forge.targeted:
-            reason += shepherd_behavior.evidence(record, snap)
+            reason += shepherd_behavior.evidence(record, snap, self.forge.targeted)
         if isinstance(self.queue, RemoteQueue):
             record["diagnosis"] = reason
             try:
