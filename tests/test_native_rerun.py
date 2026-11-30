@@ -64,6 +64,46 @@ class NativeRerunTests(unittest.TestCase):
             with self.subTest(fields=fields), self.assertRaises(ValueError):
                 self.request(dict(self.payload(), **fields))
 
+    def test_forge_write_project_neither_accepts_nor_dispatches_a_native_rerun(self):
+        # Reruns are authorized by the numeric requester list, which forge write access does not use.
+        native_rerun.enqueue(self.state, self.request())
+        writer = replace(self.project, requester_policy="forge-write")
+        with self.assertRaises(ValueError):
+            native_rerun.request(self.payload(), {writer.key: writer}, 16, 17)
+        with patch.dict(os.environ, {native_rerun.APP_ID: "16", native_rerun.INSTALL_ID: "17"}), \
+             patch.object(native_rerun, "current_repository_id", return_value=43):
+            self.assertFalse(native_rerun.still_authorized(self.jobs.path, writer, self.job))
+        since = {writer.key: datetime(2026, 1, 1, tzinfo=timezone.utc)}
+        with patch("cursor_pr.poll.poll_project"), patch("cursor_pr.poll.run_review") as review, \
+             patch("cursor_pr.poll.writer_reads") as reads:
+            cycle({writer.key: writer}, self.state, self.jobs, since)
+        review.assert_not_called()
+        reads.assert_not_called()
+        self.assertIn("use /review", native_rerun.enqueue(self.state, self.request()))
+
+    def test_a_published_summary_alone_does_not_settle_a_native_rerun(self):
+        # A summary kept for recovery stands for a comment request, but a native rerun also needs its check.
+        import sqlite3
+        item = self.request()
+
+        def started_with_summary():
+            native_rerun.enqueue(self.state, item)
+            self.assertEqual(self.jobs.next(), self.job)
+            with sqlite3.connect(self.jobs.path) as db:
+                db.execute("""UPDATE requests SET head=?, fallback_head=?, fallback_status='reviewed'
+                    WHERE project=? AND number=? AND comment=?""", (self.head, self.head, *self.job))
+
+        started_with_summary()
+        self.assertEqual(self.jobs.finish(self.job, "failed"), "failed")
+        with sqlite3.connect(self.jobs.path) as db:
+            db.execute("DELETE FROM requests")
+            db.execute("DELETE FROM native_reruns")
+        started_with_summary()
+        with sqlite3.connect(self.jobs.path) as db:
+            db.execute("UPDATE requests SET attempts=2")
+        Jobs(self.state)  # A restart finds the row still started.
+        self.assertIn("use /review", native_rerun.enqueue(self.state, item))
+
     def test_dispatch_rechecks_sender_and_does_not_mark_a_forge_comment(self):
         native_rerun.enqueue(self.state, self.request())
         project = replace(self.project, requesters=frozenset({27}))

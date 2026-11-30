@@ -408,7 +408,7 @@ class VisualTests(unittest.TestCase):
                                    "title": "Integer division", "why": "Rounding moved."}]}
             return json.dumps({"visual": dict(value, **changes)})
         clean = visual.parse_answer(envelope(answer()), anchors)
-        self.assertEqual(clean, {"cursor_usage": None, "visual": {
+        self.assertEqual(clean, {"model_usage": None, "visual": {
             "summary": "Gives the fee a floor.", "changes": [{"title": "Floor the fee", "paths": ["app.py"]}],
             "hotspots": [{"path": "app.py", "line": 2, "end_line": 3, "severity": "careful",
                           "title": "Integer division", "why": "Rounding moved."}]}})
@@ -428,7 +428,7 @@ class VisualTests(unittest.TestCase):
         usage = {"inputTokens": 4}
         wrapped = json.dumps(dict(type="result", subtype="success", is_error=False, usage=usage,
                                   result="> Auto routed to Example Model\n\n```json\n" + answer() + "\n```"))
-        self.assertEqual(visual.parse_answer(wrapped, anchors), dict(clean, cursor_usage=usage))
+        self.assertEqual(visual.parse_answer(wrapped, anchors), dict(clean, model_usage=usage))
         look = dict(file="app.py", line=2, end_line=3, severity="look", title="Title", why="Why.")
         for name, changes in (
                 ("unknown file in a change", {"changes": [{"title": "Floor", "files": ["elsewhere.py"]}]}),
@@ -819,7 +819,7 @@ class VisualRequestTests(unittest.TestCase):
                     patch("cursor_pr.poll.history.interval", return_value=0):
                 self.assertEqual(run_review(self.gh, 3, self.state, kind), "reviewed")
             argv = run.call_args.args[0]
-            self.assertEqual(("--visual" in argv, "--tier" in argv), (flag, False))
+            self.assertEqual(("--visual" in argv, "--tier" in argv), (flag, not flag))
             self.assertEqual(argv[argv.index("--max-input-tokens") + 1], budget)
             self.assertEqual(argv[argv.index("--max-findings") + 1] if "--max-findings" in argv else None, cap)
         # With neither budget in the environment the child resolves the saved one for its command.
@@ -834,18 +834,20 @@ class VisualRequestTests(unittest.TestCase):
         jobs = Jobs(self.state)
         posted = []
         for comment, body in ((81, "/review"), (82, "/visual-review"), (83, "/review-max")):
-            jobs.enqueue(self.gh.key, 3, comment, acknowledge=True)
-            if discovery.COMMANDS[body] != "regular":
-                jobs.set_tier(self.gh.key, 3, comment, discovery.COMMANDS[body])
+            tier = self.gh.default_tier if body == "/review" else discovery.COMMANDS[body]
+            jobs.enqueue(self.gh.key, 3, comment, acknowledge=True, tier=tier)
             jobs.finish(jobs.next(), "failed")
         ack = acknowledge.Acknowledgement(jobs, self.state)
         with patch.object(acknowledge, "run_forge", return_value=dict(headSha="a" * 40)), \
                 patch.object(acknowledge, "remove"), \
-                patch.object(acknowledge, "post_comment", side_effect=lambda *args: posted.append(args[3])):
+                patch.object(acknowledge, "post_comment", side_effect=lambda *args, **kwargs: posted.append(args[3])):
             for comment in (81, 82, 83):
                 ack.finished(self.gh, 3, comment, "failed")
         self.assertEqual([re.findall(r"`(/[\w-]+)`", text) for text in posted],
-                         [["/review"] * 2, ["/visual-review"] * 2, ["/review-max"] * 2])
+                         [["/review-regular"], ["/visual-review"], ["/review-max"]])
+        # A plain /review is frozen at the project's depth: the retry names that depth, and the request
+        # itself is linked rather than called by a command its requester never posted.
+        self.assertTrue(all(text.startswith("The request ") for text in posted), posted)
 
     def test_a_visual_report_is_not_posted_as_the_review_check(self):
         report = {"provider": "cursor", "state": "reviewed", "head": "a" * 40, "omitted": [], "checks": [], "findings": [],
@@ -870,6 +872,11 @@ class VisualRequestTests(unittest.TestCase):
             args = cli.parser().parse_args(["--base", "HEAD", "--visual", "--max-input-tokens", "100", *options])
             with self.assertRaisesRegex(source.ReviewError, "nothing to write with --sarif"):
                 cli.execute(args)
+
+    def test_visual_refuses_pre_existing_advisories_instead_of_skipping_them(self):
+        args = cli.parser().parse_args(["--base", "HEAD", "--visual", "--max-input-tokens", "100", "--pre-existing-advisories"])
+        with self.assertRaisesRegex(source.ReviewError, "shows no --pre-existing-advisories"):
+            cli.execute(args)
 
     def test_visual_takes_no_tier_and_no_findings_cap(self):
         for options in (["--tier", "mid"], ["--max-findings", "3"]):

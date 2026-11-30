@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: laya
+  labels:
+    app.kubernetes.io/name: laya
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: laya
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http

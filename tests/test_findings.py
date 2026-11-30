@@ -26,16 +26,23 @@ class ParseAnswerTests(unittest.TestCase):
         parsed = engine.parse_answer(envelope([issue(), issue("a.py", 9)]), ANCHORS)
         self.assertEqual([f["path"] for f in parsed["findings"]], ["a.py"])
         self.assertEqual(parsed["dropped"], [{"path": "a.py", "line": 9, "reason": "cited line outside the reviewed patch"}])
-        self.assertIsNone(parsed["cursor_usage"])
+        self.assertIsNone(parsed["model_usage"])
 
     def test_every_reason_and_the_finding_limit(self):
         issues = [issue(), "text", {"relevant_file": "a.py", "start_line": True, "end_line": 2}, issue("a.py", 4, 2),
-                  issue(header=" "), dict(issue(), issue_header="x" * 5), issue(), issue(), issue()]
+                  issue(header=" "), issue(header="xxxxx"), issue(header="Third"),
+                  issue(header="Fourth"), issue(header="Fifth")]
         parsed = engine.parse_answer(envelope(issues), ANCHORS, limit=3)
-        self.assertEqual([f["title"] for f in parsed["findings"]], ["Possible Bug", "xxxxx", "Possible Bug"])
+        self.assertEqual([f["title"] for f in parsed["findings"]], ["Possible Bug", "xxxxx", "Third"])
         self.assertEqual(sorted(d["reason"] for d in parsed["dropped"]),
                          ["cited line outside the reviewed patch", "empty finding", "malformed finding",
                           "malformed finding", "over the finding limit", "over the finding limit"])
+
+    def test_duplicate_verifier_rows_still_invalidate_the_verdict(self):
+        original = engine.parse_answer(envelope([issue()]), ANCHORS)["findings"]
+        repeated = engine.parse_answer(envelope([issue(), issue()]), ANCHORS, limit=2, verification=True)
+        with self.assertRaisesRegex(source.ReviewError, "Verifier repeated a finding"):
+            engine.kept(original, repeated)
 
     def test_all_dropped_still_answers(self):
         parsed = engine.parse_answer(envelope([issue("@team secret"), issue("a.py", 2, 2, body="")]), ANCHORS)
@@ -347,7 +354,7 @@ review:
         decode.assert_called_once()
 
     def test_dropped_path_detail_stays_bounded_without_losing_reasons(self):
-        raw = envelope([issue(), issue(body=""), issue(), issue()])
+        raw = envelope([issue(), issue(body=""), issue(header="Next"), issue(header="Last")])
         with patch.object(engine, "DROPPED_PATH_CHARS", len("a.py")):
             parsed = engine.parse_answer(raw, ANCHORS, limit=1)
         self.assertEqual([row["path"] for row in parsed["findings"]], ["a.py"])
@@ -429,7 +436,7 @@ class DroppedSummaryTests(unittest.TestCase):
 
     def test_a_review_whose_findings_were_all_dropped_is_not_reported_as_clean(self):
         parsed = {"findings": [], "dropped": [{"path": "a.py", "line": 9, "reason": "cited line outside the reviewed patch"}],
-                  "cursor_usage": None}
+                  "model_usage": None}
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         posts = []
@@ -992,8 +999,8 @@ class QuotedEvidenceTests(unittest.TestCase):
 
     def test_the_prompt_asks_for_the_quote_and_the_summary_counts_the_unchecked(self):
         prompt = engine.pack([source.File("a.py", "@@ -0,0 +1 @@\n+x = 1\n", "added")], [])[0]
-        self.assertIn("Give every finding a `relevant_code` field with the cited head lines as plain source. "
-                      "Omit line numbers and diff markers.", prompt)
+        self.assertIn("Give each finding a `relevant_code` field with the cited head lines as displayed, "
+                      "unless the quote is too large to include. Omit line numbers and diff markers.", prompt)
         posts = []
         report = {"provider": "cursor", "state": "reviewed", "checks": [], "omitted": [], "findings": [
             {"path": "a.py", "line": 1, "title": "t", "message": "m", "evidence": "unverified"},

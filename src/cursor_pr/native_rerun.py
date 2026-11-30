@@ -15,6 +15,7 @@ import httpx
 from .config import load_config
 from .credentials import APP_ID, INSTALL_ID
 from .forge_status import NAME as CHECK_NAME
+from .requester_access import ALLOWLIST
 from .setup import apply_saved_setup, state_dir
 from .source import ReviewError, reviewer_token, valid_sha
 
@@ -64,7 +65,7 @@ def request(payload, projects, app, installation):
             or not positive(configured_app) or configured_app != app
             or not positive(configured_installation) or configured_installation != installation
             or run.get("name") != CHECK_NAME or not positive(check) or not valid_sha(head)
-            or not positive(actor) or actor not in project.requesters
+            or project.requester_policy != ALLOWLIST or not positive(actor) or actor not in project.requesters
             or sender.get("type") != "User" or not isinstance(login, str) or login.casefold() in ("", "ghost")):
         raise ValueError("GitHub check rerun is outside the configured requester or check scope")
     prefix = project.url + "/pull/"
@@ -98,8 +99,8 @@ def enqueue(state, item):
 
 
 def still_authorized(database, project, job):
-    if project.provider != "github":
-        return False
+    if project.provider != "github" or project.requester_policy != ALLOWLIST:
+        return False  # Only the numeric requester list authorizes a native rerun.
     with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         row = db.execute("SELECT actor,app,installation,repository FROM native_reruns WHERE project=? AND number=? AND comment=?",
                          job).fetchone()

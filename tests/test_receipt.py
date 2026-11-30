@@ -1,3 +1,4 @@
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -278,7 +279,146 @@ class ReceiptTests(unittest.TestCase):
         self.assertNotEqual(first["Body"], retried["Body"])
         self.assertTrue(retried["AlreadyPosted"])
 
-    def test_legacy_marker_stops_old_retries_but_allows_a_new_fitted_body(self):
+    def test_replacement_confirmation_survives_a_failed_deduplication_marker(self):
+        project = SimpleNamespace(key="github/org/repo", visibility="private")
+        head = "a" * 40
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge") as forge:
+            state = Path(tmp)
+            job = (project.key, 1, 81)
+            path = source.replacement_receipt(state, job, head)
+            with patch.object(source, "private_file", side_effect=OSError("marker write failed")), \
+                 self.assertLogs("cursor_pr.source", level="WARNING"):
+                source.post_comment(project, 1, head, "Replacement summary", state, legacy_dedupe_body="legacy",
+                                    recovery=(path, "reviewed"))
+            self.assertEqual(source.receipt_state(path), "reviewed")
+            self.assertIsNone(source.receipt_state(source.replacement_receipt(state, job, "b" * 40)))
+            self.assertEqual(len(list((state / "publications").glob("*.posted"))), 1)
+            path.unlink(missing_ok=True)  # Queue settlement removes the link and keeps the exact summary marker.
+            source.post_comment(project, 1, head, "Replacement summary", state)
+            source.post_comment(project, 1, head, "Different summary", state)
+        self.assertEqual([call.kwargs["publication"]["AlreadyPosted"] for call in forge.call_args_list],
+                         [False, True, False])
+
+    def test_replacement_uses_one_confirmation_when_queue_and_publications_are_separate(self):
+        project = SimpleNamespace(key="github/org/repo", visibility="private")
+        head = "a" * 40
+        write_receipt = source.durable_private_file
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge") as forge:
+            original = Path(tmp) / "original"
+            state = original / "forge"
+            path = source.replacement_receipt(original / "queue", (project.key, 1, 81), head)
+
+            def stop_after_confirmation(record, outcome):
+                write_receipt(record, outcome)
+                raise cli.Stopped("interrupted after confirmation")
+
+            with patch.object(source, "durable_private_file", side_effect=stop_after_confirmation), \
+                 self.assertRaises(cli.Stopped):
+                source.post_comment(project, 1, head, "Replacement summary", state, recovery=(path, "reviewed"))
+            moved = original.rename(Path(tmp) / "moved")
+            state = moved / "forge"
+            path = moved / path.relative_to(original)
+            self.assertEqual(source.receipt_state(path), "reviewed")
+            self.assertTrue(path.is_symlink())
+            other = source.replacement_receipt(moved / "queue", (project.key, 1, 82), head)
+            other.symlink_to(path.readlink())
+            self.assertIsNone(source.receipt_state(other))
+            path.unlink()
+            source.post_comment(project, 1, head, "Replacement summary", state)
+        self.assertEqual([call.kwargs["publication"]["AlreadyPosted"] for call in forge.call_args_list], [False, True])
+
+    def test_replacement_records_confirmation_when_the_durable_write_fails(self):
+        project = SimpleNamespace(key="github/org/repo", visibility="private")
+        head = "a" * 40
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge") as forge:
+            state = Path(tmp)
+            path = source.replacement_receipt(state, (project.key, 1, 81), head)
+            with patch.object(source, "durable_private_file", side_effect=OSError("fsync failed")):
+                source.post_comment(project, 1, head, "Replacement summary", state, recovery=(path, "reviewed"))
+            self.assertEqual(source.receipt_state(path), "reviewed")
+            source.post_comment(project, 1, head, "Replacement summary", state)
+        self.assertEqual([call.kwargs["publication"]["AlreadyPosted"] for call in forge.call_args_list], [False, True])
+
+    def test_a_marker_write_failure_preserves_the_forges_acknowledgement(self):
+        project = SimpleNamespace(key="github/org/repo", visibility="private")
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge") as forge, \
+             patch.object(source, "private_file", side_effect=OSError("marker write failed")), \
+             self.assertLogs("cursor_pr.source", level="WARNING"):
+            source.post_comment(project, 1, "a" * 40, "Summary", Path(tmp))
+        forge.assert_called_once()
+
+    def test_replacement_can_publish_when_the_receipt_link_is_unavailable(self):
+        project = SimpleNamespace(key="github/org/repo", visibility="private")
+        head = "a" * 40
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge") as forge:
+            state = Path(tmp) / "forge"
+            path = source.replacement_receipt(Path(tmp) / "queue", (project.key, 1, 81), head)
+            with patch.object(Path, "symlink_to", side_effect=PermissionError("links are unavailable")), \
+                 self.assertLogs("cursor_pr.source", level="WARNING"):
+                source.post_comment(project, 1, head, "Replacement summary", state, recovery=(path, "reviewed"))
+            self.assertIsNone(source.receipt_state(path))
+            source.post_comment(project, 1, head, "Replacement summary", state)
+        self.assertEqual([call.kwargs["publication"]["AlreadyPosted"] for call in forge.call_args_list], [False, True])
+
+    def test_replacement_syncs_the_queue_receipt_before_posting(self):
+        project = SimpleNamespace(key="github/org/repo", visibility="private")
+        head = "a" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "forge"
+            path = source.replacement_receipt(Path(tmp) / "queue", (project.key, 1, 81), head)
+            synced = []
+            sync = os.fsync
+
+            def track_sync(descriptor):
+                info = os.fstat(descriptor)
+                synced.append((info.st_dev, info.st_ino))
+                sync(descriptor)
+
+            def forge(*args, **options):
+                for directory in (path.parent, path.parent.parent):
+                    info = directory.stat()
+                    self.assertIn((info.st_dev, info.st_ino), synced)
+
+            with patch.object(os, "fsync", side_effect=track_sync), patch.object(source, "run_forge", side_effect=forge):
+                source.post_comment(project, 1, head, "Replacement summary", state, recovery=(path, "reviewed"))
+            self.assertEqual(source.receipt_state(path), "reviewed")
+
+    def test_obsolete_confirmation_directory_does_not_block_publication(self):
+        project = SimpleNamespace(key="github/org/repo", visibility="private")
+        head = "a" * 40
+        list_directory = Path.iterdir
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge") as forge:
+            state = Path(tmp)
+            obsolete = state / "publications" / "confirmed"
+            obsolete.mkdir(parents=True)
+            path = source.replacement_receipt(state, (project.key, 1, 81), head)
+
+            def deny_obsolete(directory):
+                if directory == obsolete:
+                    raise PermissionError("obsolete confirmation directory is unreadable")
+                return list_directory(directory)
+
+            with patch.object(Path, "iterdir", deny_obsolete):
+                source.post_comment(project, 1, head, "Ordinary summary", state)
+                source.post_comment(project, 1, head, "Replacement summary", state, recovery=(path, "reviewed"))
+                self.assertEqual(source.receipt_state(path), "reviewed")
+                source.post_comment(project, 1, head, "Replacement summary", state)
+        self.assertEqual([call.kwargs["publication"]["AlreadyPosted"] for call in forge.call_args_list],
+                         [False, False, True])
+
+    def test_failed_forge_write_cannot_record_a_replacement_confirmation(self):
+        project = SimpleNamespace(key="github/org/repo", visibility="private")
+        head = "a" * 40
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(source, "run_forge", side_effect=source.ReviewError("forge refused")):
+            state = Path(tmp)
+            path = source.replacement_receipt(state, (project.key, 1, 81), head)
+            with self.assertRaisesRegex(source.ReviewError, "forge refused"):
+                source.post_comment(project, 1, head, "Replacement summary", state, recovery=(path, "reviewed"))
+            self.assertIsNone(source.receipt_state(path))
+            self.assertEqual(list((state / "publications").glob("*.posted")), [])
+
+    def test_legacy_alias_does_not_confirm_a_different_fitted_body(self):
         project = SimpleNamespace(key="github/org/repo", visibility="private")
         head = "a" * 40
         with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge") as forge:
@@ -290,8 +430,24 @@ class ReceiptTests(unittest.TestCase):
                                 legacy_dedupe_body="legacy")
             source.post_comment(project, 1, head, "First fitted retry", state, dedupe_body="first",
                                 legacy_dedupe_body="legacy")
+            source.post_comment(project, 1, head, "Legacy rendering retry", state, dedupe_body="legacy")
         self.assertEqual([call.kwargs["publication"]["AlreadyPosted"] for call in forge.call_args_list],
-                         [False, True, False, True])
+                         [False, False, False, True, True])
+
+    def test_a_replacement_receipt_is_not_a_legacy_match_for_a_different_summary(self):
+        project = SimpleNamespace(key="github/org/repo", visibility="private")
+        head = "a" * 40
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge") as forge:
+            state = Path(tmp)
+            receipt = source.replacement_receipt(state, (project.key, 1, 81), head)
+            source.post_comment(project, 1, head, "Original replacement", state, dedupe_body="legacy",
+                                recovery=(receipt, "reviewed"))
+            for _ in range(2):
+                source.post_comment(project, 1, head, "Different fitted summary", state, dedupe_body="fitted",
+                                    legacy_dedupe_body="legacy")
+            self.assertEqual(source.receipt_state(receipt), "reviewed")
+        self.assertEqual([call.kwargs["publication"]["AlreadyPosted"] for call in forge.call_args_list],
+                         [False, False, True])
 
 
 if __name__ == "__main__":

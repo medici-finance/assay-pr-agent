@@ -20,17 +20,18 @@ from .config import FINDINGS_SETTINGS, load_config
 from .shepherd_queue import ShepherdQueue
 from .shepherd_settings import SettingsUnavailable, locked_settings
 from .credentials import SETUP_INPUTS, forge_credentials
-from .discovery import poll_project, refresh_shepherd_commands
+from .discovery import poll_project, refresh_shepherd_commands, retry_command, writer_reads
 from .forge_status import review_outcome
 from .manager import ConfigurationWatch
+from .source import receipt_state, replacement_receipt, valid_sha
 from .login import auth_mode, ensure_session, login_directory
-from . import acknowledge, buildinfo, history, native_rerun, setup, providers
+from . import acknowledge, buildinfo, history, native_rerun, requester_access, setting_references, setup, providers
 
 log = logging.getLogger(__name__)
 
 # How a restart settles a review it found running.
-GIVEN_UP = "marked failed, a new /review retries it"
-UNRECORDED = "marked failed, the head it started at was not recorded, a new /review retries it"
+GIVEN_UP = "marked failed"
+UNRECORDED = "marked failed, the head it started at was not recorded"
 
 # The longest a review may run. Its waits on the forge, the model and the scanners have timeouts of
 # their own. This is for one that hangs anyway.
@@ -61,7 +62,11 @@ class Jobs:
         # When this process last read each change, by the steady clock. Not kept across a restart,
         # after which the saved wall-clock times are all there is.
         self.read = {}
-        settled = []
+        # The writer authorization queue: when each (project, change, author) was last attempted, or
+        # first seen, by a counter that only grows.
+        self.read_order = {}
+        self.read_turns = 0
+        settled, receipts = [], []
         with closing(sqlite3.connect(self.path)) as db, db:
             # One transaction for the schema and the recovery: sqlite3 opens none for DDL by itself,
             # and a poller that stops halfway must leave nothing behind.
@@ -69,7 +74,8 @@ class Jobs:
             db.execute("""CREATE TABLE IF NOT EXISTS requests (
                 project TEXT NOT NULL, number INTEGER NOT NULL, comment INTEGER NOT NULL,
                 status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, head TEXT NOT NULL DEFAULT '',
-                prepared TEXT,
+                prepared TEXT, requester INTEGER, writer_recheck_deferred INTEGER NOT NULL DEFAULT 0,
+                fallback_head TEXT, fallback_status TEXT,
                 PRIMARY KEY(project, number, comment))""")
             columns = {row[1] for row in db.execute("PRAGMA table_info(requests)")}
             if "attempts" not in columns:
@@ -83,6 +89,13 @@ class Jobs:
                 db.execute("UPDATE requests SET status='failed' WHERE status='started'")
             if "prepared" not in columns:
                 db.execute("ALTER TABLE requests ADD COLUMN prepared TEXT")
+            if "requester" not in columns:
+                db.execute("ALTER TABLE requests ADD COLUMN requester INTEGER")
+            if "writer_recheck_deferred" not in columns:
+                db.execute("ALTER TABLE requests ADD COLUMN writer_recheck_deferred INTEGER NOT NULL DEFAULT 0")
+            for column in ("fallback_head", "fallback_status"):
+                if column not in columns:
+                    db.execute(f"ALTER TABLE requests ADD COLUMN {column} TEXT")
             db.execute("""CREATE TABLE IF NOT EXISTS activations (
                 project TEXT PRIMARY KEY, since TEXT NOT NULL)""")
             db.execute("""CREATE TABLE IF NOT EXISTS schedule (
@@ -100,6 +113,7 @@ class Jobs:
                                  ("notice_tries", "INTEGER"), ("notice_retry_at", "REAL")):
                 if column not in columns:
                     db.execute(f"ALTER TABLE acknowledgements ADD COLUMN {column} {kind} NOT NULL DEFAULT 0")
+            db.execute(self.TIERS)
             if upgraded:
                 # Requests a version without acknowledgements left waiting. With a record, they are
                 # marked and, when one fails, reported like any other.
@@ -109,14 +123,28 @@ class Jobs:
             # that lock until it exits and settles its own row before it does. So a row still started
             # belongs to a review that was cut off. It runs once more, held to the head in its row if
             # it had resolved one. A request that keeps killing the poller must not loop.
-            for *job, attempts in db.execute(
-                    "SELECT project, number, comment, attempts FROM requests WHERE status='started'").fetchall():
+            for *job, attempts, attempted_head, prepared in db.execute("""SELECT project, number, comment,
+                    attempts, head, prepared IS NOT NULL FROM requests WHERE status='started'""").fetchall():
+                # Give the first prepared review a chance to finish its outstanding writes on the same head.
+                # A native rerun is not complete on its summary alone: it runs again or fails.
+                if (job[2] > 0 and (attempts >= 2 or not prepared)
+                        and (recovered := self.recover_published(db, job))):
+                    status, head, receipt = recovered
+                    receipts.append(receipt)
+                    settled.append((job, status, f"kept its published summary at {head}"))
+                    continue
                 settled.append((job, "failed", GIVEN_UP) if attempts >= 2 else (job, "queued", "queued again"))
+                if attempts >= 2:
+                    receipts.append(replacement_receipt(self.path.parent, job, attempted_head))
                 db.execute("""UPDATE requests SET status=?, prepared=CASE WHEN ?='failed' THEN NULL ELSE prepared END
                     WHERE project=? AND number=? AND comment=?""", (settled[-1][1], settled[-1][1], *job))
             db.executemany("INSERT OR IGNORE INTO acknowledgements (project, number, comment) VALUES (?,?,?)",
                            [job for job, status, _ in settled if status == "failed" and job[2] > 0])
-        for job, _, reason in settled:
+        for receipt in receipts:
+            self.clear_receipt(receipt)
+        for job, status, reason in settled:
+            if status == "failed":
+                reason += f", a new {retry_command(self.tier(job))} retries it"
             log.warning("Review of %s #%d comment %d was interrupted by a restart; %s", *job, reason)
 
     def activated(self, project):
@@ -131,16 +159,51 @@ class Jobs:
             return db.execute("SELECT 1 FROM requests WHERE project=? AND number=? AND comment=?",
                               (project, number, comment)).fetchone() is not None
 
-    def enqueue(self, project, number, comment, status="queued", *, acknowledge=False):
+    def enqueue(self, project, number, comment, status="queued", *, acknowledge=False, tier="regular", author=None):
         with closing(sqlite3.connect(self.path)) as db, db:
-            inserted = db.execute("INSERT OR IGNORE INTO requests (project, number, comment, status) VALUES (?,?,?,?)",
-                                  (project, number, comment, status))
+            inserted = db.execute("""INSERT OR IGNORE INTO requests (project, number, comment, status, requester)
+                                  VALUES (?,?,?,?,?)""", (project, number, comment, status, author))
+            if inserted.rowcount:
+                # A tier row left without its request, by an earlier version that stopped between the two
+                # writes, is not this request's: the depth resolved now replaces it.
+                db.execute("DELETE FROM tiers WHERE project=? AND number=? AND comment=?", (project, number, comment))
+                if tier != "regular":
+                    db.execute("INSERT INTO tiers VALUES (?,?,?,?)", (project, number, comment, tier))
             if acknowledge and inserted.rowcount:
                 db.execute("INSERT INTO acknowledgements (project, number, comment) VALUES (?,?,?)",
                            (project, number, comment))
 
-    def next(self):
+    def next_read_turn(self):
+        self.read_turns += 1
+        return self.read_turns
+
+    def queued_for(self, project, number, author):
+        with closing(sqlite3.connect(self.path)) as db:
+            return [(project, number, comment) for (comment,) in db.execute(
+                """SELECT comment FROM requests WHERE project=? AND number=? AND requester=? AND status='queued'
+                ORDER BY rowid""", (project, number, author))]
+
+    def set_requester(self, job, author):
+        """Record the author recovered for a queued row kept from before authors were stored."""
         with closing(sqlite3.connect(self.path)) as db, db:
+            return db.execute("""UPDATE requests SET requester=? WHERE project=? AND number=? AND comment=?
+                AND status='queued' AND requester IS NULL""", (author, *job)).rowcount == 1
+
+    def requester(self, job):
+        with closing(sqlite3.connect(self.path)) as db:
+            return db.execute("SELECT requester FROM requests WHERE project=? AND number=? AND comment=?", job).fetchone()[0]
+
+    def queued(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            return db.execute("""SELECT project, number, comment, requester FROM requests
+                WHERE status='queued' ORDER BY rowid""").fetchall()
+
+    def next(self, job=None):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            if job is not None:
+                return db.execute("""UPDATE requests SET status='started', attempts=attempts+1
+                    WHERE project=? AND number=? AND comment=? AND status='queued'
+                    RETURNING project, number, comment""", job).fetchone()
             return db.execute("""UPDATE requests SET status='started', attempts=attempts+1 WHERE rowid=(
                 SELECT rowid FROM requests WHERE status='queued' ORDER BY rowid LIMIT 1)
                 RETURNING project, number, comment""").fetchone()
@@ -256,31 +319,73 @@ class Jobs:
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("DELETE FROM acknowledgements WHERE project=? AND number=? AND comment=?", job)
 
-    def finish(self, job, status):
+    def recover_published(self, db, job, *, confirmed=None):
+        row = db.execute("""SELECT head, attempts, fallback_head, fallback_status FROM requests
+            WHERE project=? AND number=? AND comment=? AND status='started'""", job).fetchone()
+        if row is None:
+            return None
+        head, attempts, original, original_state = row
+        receipt = replacement_receipt(self.path.parent, job, head)
+        state = receipt_state(receipt) if attempts == 2 else None
+        if confirmed is not None and confirmed[0] == head:
+            state = confirmed[1]
+        if state is None:
+            head, state = original, original_state
+        if state is None:
+            return None
+        db.execute("""UPDATE requests SET status=?, head=?, prepared=NULL, fallback_head=NULL, fallback_status=NULL
+            WHERE project=? AND number=? AND comment=? AND status='started'""", (state, head, *job))
+        return state, head, receipt
+
+    @staticmethod
+    def clear_receipt(receipt):
+        try:
+            receipt.unlink(missing_ok=True)
+        except OSError as err:
+            log.warning("Could not remove the settled replacement receipt (%s)", type(err).__name__)
+
+    def finish(self, job, status, *, published_head=None, queued=False):
         """Settle a review the child did not settle itself, and return how the request ended."""
+        recovered = None
         with closing(sqlite3.connect(self.path)) as db, db:
-            # The review child settles its own row. This is for a review that did not get that far.
-            db.execute("""UPDATE requests SET status=?, prepared=NULL WHERE project=? AND number=? AND comment=?
-                AND status='started'""", (status, *job))
-            row = db.execute("SELECT status, attempts FROM requests WHERE project=? AND number=? AND comment=?",
+            if status == "interrupted":
+                replay = db.execute("""UPDATE requests SET status='queued'
+                    WHERE project=? AND number=? AND comment=? AND status='started' AND attempts=1
+                    AND prepared IS NOT NULL AND fallback_head=head AND fallback_status IS NOT NULL""", job)
+                if replay.rowcount:
+                    log.warning("Review of %s #%d comment %d was queued to finish publishing its saved report", *job)
+                    return "queued"
+                status = "failed"
+            # A summary kept for recovery does not complete a native rerun that failed without its check.
+            fallback = job[2] > 0 or status != "failed"
+            # Parent-side rejection can also end an unstarted row.
+            if not queued and fallback:
+                recovered = self.recover_published(db, job, confirmed=(published_head, status))
+            db.execute("""UPDATE requests SET status=CASE WHEN ? THEN COALESCE(fallback_status, ?) ELSE ? END,
+                head=CASE WHEN ? THEN COALESCE(fallback_head, head) ELSE head END,
+                prepared=NULL, fallback_head=NULL, fallback_status=NULL
+                WHERE project=? AND number=? AND comment=? AND status=?""",
+                       (fallback, status, status, fallback, *job, "queued" if queued else "started"))
+            row = db.execute("SELECT status, attempts, head FROM requests WHERE project=? AND number=? AND comment=?",
                              job).fetchone()
-        if row and row[0] == "failed" and row[1] > 1:
+        if recovered:
+            self.clear_receipt(recovered[2])
+            if recovered[1] != published_head:
+                log.warning("Review of %s #%d comment %d could not finish; kept its published summary at %s",
+                            *job, recovered[1])
+        elif row and row[0] == "failed" and row[1] > 1:
+            self.clear_receipt(replacement_receipt(self.path.parent, job, row[2]))
             # The head may have moved on since the first start, or the retry failed like the first did.
-            log.warning("Review of %s #%d comment %d was not completed by its retry; a new /review retries it", *job)
+            log.warning("Review of %s #%d comment %d was not completed by its retry; a new %s retries it",
+                        *job, retry_command(self.tier(job)))
         return row[0] if row else status
 
-    # Tiers live in their own table: a request without a row is a plain /review.
+    # Legacy requests and requests queued at regular depth have no separate tier row.
     TIERS = "CREATE TABLE IF NOT EXISTS tiers (project TEXT, number INTEGER, comment INTEGER, tier TEXT NOT NULL, " \
             "PRIMARY KEY(project, number, comment))"
 
-    def set_tier(self, project, number, comment, tier):
-        with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute(self.TIERS)
-            db.execute("INSERT OR IGNORE INTO tiers VALUES (?,?,?,?)", (project, number, comment, tier))
-
     def tier(self, job):
-        with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute(self.TIERS)
+        with closing(sqlite3.connect(self.path)) as db:
             row = db.execute("SELECT tier FROM tiers WHERE project=? AND number=? AND comment=?", job).fetchone()
             return row[0] if row else "regular"
 
@@ -305,14 +410,19 @@ def review_options(project, state, tier, private_budget=None):
         argv.extend(["--max-findings", os.environ[FINDINGS_SETTINGS[tier]]])
     if os.getenv("REVIEW_MODEL"):
         argv.extend(["--model", os.environ["REVIEW_MODEL"]])
+    if not visual and os.getenv("REVIEW_PRE_EXISTING_ADVISORIES") == "1":
+        argv.append("--pre-existing-advisories")
+    if not visual and os.getenv("REVIEW_PROPOSED_GUIDANCE_PASS") == "1":
+        argv.append("--proposed-guidance-pass")
     if visual:
         argv.append("--visual")
-    elif tier != "regular":
+    else:
         argv.extend(["--tier", tier])
     return argv
 
 
-def run_review(project, number, state, tier="regular", comment=None, *, private_head=None, private_budget=None):
+def run_review(project, number, state, tier="regular", comment=None, *, private_head=None, private_budget=None,
+               with_head=False):
     address = f"{project.slug}#{number}"
     argv = [sys.executable, "-I", "-m", "cursor_pr.cli", "--repo", str(project.checkout),
             "--change", address, "--expected-change-url", project.change_url(number),
@@ -345,6 +455,7 @@ def run_review(project, number, state, tier="regular", comment=None, *, private_
     env["REVIEW_FORGE_PROJECT"] = json.dumps(dict(provider=project.provider, url=project.url,
         managed=project.managed, checkout=str(project.checkout), requester_ids=sorted(project.requesters),
         visibility=project.visibility, monthly_input_tokens=project.monthly_input_tokens,
+        requester_policy=project.requester_policy,
         gitlab_base=project.url.removesuffix("/" + project.slug)))
     for key in ("REVIEW_PROJECTS", *SETUP_INPUTS):
         env.pop(key, None)
@@ -356,17 +467,28 @@ def run_review(project, number, state, tier="regular", comment=None, *, private_
         return private_result(stdout, private_head)
     if stdout is None:
         log.warning("Review %s did not end within %d seconds and was stopped", address, REVIEW_SECONDS + STOP_SECONDS)
-        return "failed"
     try:
-        report = json.loads(stdout)
+        report = json.loads(stdout or b"{}")
     except ValueError:
-        return "failed"
+        report = {}
+    if not isinstance(report, dict) or "state" not in report:
+        return ("interrupted", None) if with_head else "failed"
     log.info("Review %s state=%s publication=%s provider=%s model_invocations=%s", address, report["state"],
              report.get("publication"), report.get("provider", "cursor"), report.get("model_invocations"))
     if report.get("publication") == "failed":
         log.warning("Review %s publication failed: %r", address,
                     report.get("publication_error", "reason not reported"))
-    return review_outcome(report, require_check=native)
+    published = report.get("publication") == "posted-or-already-present"
+    if failure := report.get("replacement_failure"):
+        if published:
+            log.warning("Review %s kept its published summary at %s after the replacement at %s failed: %r",
+                        address, report["head"], failure["head"], failure["reason"])
+        else:
+            log.warning("Review %s replacement at %s failed: %r", address, failure["head"], failure["reason"])
+    # A native rerun also needs its replacement check on the change, not only the summary.
+    status = review_outcome(report, require_check=native)
+    head = report.get("head") if status != "failed" else None
+    return (status, head if valid_sha(head) else None) if with_head else status
 
 
 def private_result(stdout, head):
@@ -404,9 +526,12 @@ def private_result(stdout, head):
             bounded.append(finding)
             remaining -= size
         omitted = report.get("omitted_findings", 0) + len(findings) - len(bounded)
+        context = {}
+        if groups := setting_references.continuity(report.get("setting_references", {})):
+            context["setting_groups"] = groups
         if omitted:
-            return dict(head=head, state=incomplete(state), findings=bounded, omitted_findings=omitted)
-        return dict(head=head, state=state, findings=findings)
+            return dict(head=head, state=incomplete(state), findings=bounded, omitted_findings=omitted, **context)
+        return dict(head=head, state=state, findings=findings, **context)
     except (AttributeError, KeyError, IndexError, TypeError, ValueError):
         return failed
 
@@ -541,6 +666,45 @@ def read_all(descriptor, seconds):
     return None
 
 
+def dispatch_review(project, state, jobs, job, runner, ack, *, allowed):
+    """Start one queued request and settle it. Returns "revalidate" for a native rerun whose
+    repository identity could not be read: the caller queues it again for one later cycle."""
+    key, number, comment = job
+    native = comment < 0  # A signed check rerun has no comment to acknowledge.
+    status = "failed"
+    if not allowed:
+        if project is not None:
+            log.warning("Review of %s #%d request %d lost requester authorization before inference", *job)
+        status = jobs.finish(job, status, queued=True)
+    elif jobs.next(job):
+        if ack is not None and not native:
+            ack.starting(project, number, comment)
+        published_head = None
+        try:
+            if native and not native_rerun.still_authorized(jobs.path, project, job):
+                log.warning("Native check rerun %d for %s #%d no longer has an authorized requester or installation",
+                            -comment, key, number)
+            else:
+                tier = jobs.tier(job)
+                extra = () if tier == "regular" else (tier,)
+                if runner is not None and not native:
+                    status = runner(project, number, state, *extra)
+                else:
+                    status, published_head = run_review(project, number, state, tier, comment, with_head=True)
+        except native_rerun.RevalidationUnavailable:
+            log.warning("Repository identity unavailable for native check rerun %d on %s #%d", -comment, key, number)
+            return "revalidate"
+        except Exception:
+            log.exception("Review failed for %s #%d request %d", key, number, comment)
+        # A confirmed report can settle the exact in-flight head if the child's queue write failed.
+        status = jobs.finish(job, status, published_head=published_head)
+    else:
+        return
+    if status != "queued" and ack is not None and project is not None and not native:
+        ack.finished(project, number, comment, status)
+    return status
+
+
 def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
     if ack is not None:
         ack.settle(projects)
@@ -568,11 +732,12 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
         queue = None
     polled = [0, 0]
     seen = set()
+    writer_intake = []
     for project in projects.values():
         try:
             numbers = {row[1] for row in pending if row[0] == project.key}
             counts = poll_project(project, jobs, since[project.key], ack, idle, shepherd=queue,
-                                  review_numbers=numbers, seen=seen)
+                                  review_numbers=numbers, seen=seen, writer_intake=writer_intake)
             if idle is not None:
                 polled = [total + count for total, count in zip(polled, counts)]
         except Exception:
@@ -587,33 +752,18 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
     if ack is not None:
         ack.mark(projects)
     revalidations = []
-    while job := jobs.next():
-        key, number, comment = job
-        status = "failed"
-        if key in projects:
-            project = projects[key]
-            if ack is not None and comment > 0:
-                ack.starting(project, number, comment)
-            try:
-                if comment > 0 or native_rerun.still_authorized(jobs.path, project, job):
-                    tier = jobs.tier(job)
-                    extra = () if tier == "regular" else (tier,)
-                    status = (runner(project, number, state, *extra) if runner is not None and comment > 0
-                              else run_review(project, number, state, tier, comment))
-                else:
-                    log.warning("Native check rerun %d for %s #%d no longer has an authorized requester or installation",
-                                -comment, key, number)
-            except native_rerun.RevalidationUnavailable:
-                log.warning("Repository identity unavailable for native check rerun %d on %s #%d",
-                            -comment, key, number)
+    for key, number, comment, author in jobs.queued():
+        project = projects.get(key)
+        job = key, number, comment
+        if comment < 0:
+            # A native rerun is authorized by the numeric requester list, never by a forge role read.
+            allowed = project is not None and project.requester_policy == requester_access.ALLOWLIST
+            if dispatch_review(project, state, jobs, job, runner, ack, allowed=allowed) == "revalidate":
                 revalidations.append(job)
-                continue
-            except Exception:
-                log.exception("Review failed for %s #%d request %d", key, number, comment)
-        # The row, not the report, says how it ended: the child settles it before its report can fail.
-        status = jobs.finish(job, status)
-        if ack is not None and key in projects and comment > 0:
-            ack.finished(projects[key], number, comment, status)
+        elif project is None or project.requester_policy != requester_access.FORGE_WRITE:
+            allowed = project is not None and project.requester_policy == requester_access.ALLOWLIST and (
+                author is None or author in project.requesters)
+            dispatch_review(project, state, jobs, job, runner, ack, allowed=allowed)
     if revalidations:
         jobs.retry_native_validation(revalidations)
     if queue is not None:
@@ -624,6 +774,17 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
             shepherd_reviews(queue, projects, state, pending)
         except (sqlite3.Error, OSError, SettingsUnavailable):
             log.exception("Shepherd review queue unavailable; will retry next cycle")
+    # Writer requests, new and queued, need forge reads: they wait until the reviews already queued have
+    # run, and share one fair queue with one cap per cycle.
+    writers = [(projects[key], (key, number, comment), author) for key, number, comment, author in jobs.queued()
+               if comment > 0 and key in projects and projects[key].requester_policy == requester_access.FORGE_WRITE]
+    if writer_intake or writers:
+        try:
+            writer_reads(jobs, writer_intake, ack is not None, writers,
+                         lambda project, job, allowed: dispatch_review(project, state, jobs, job, runner, ack,
+                                                                       allowed=allowed))
+        except Exception:
+            log.exception("Writer authorization unavailable; will retry next cycle")
 
 
 @contextmanager
