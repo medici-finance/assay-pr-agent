@@ -512,6 +512,10 @@ def private_result(stdout, head):
         context = {}
         if groups := setting_references.continuity(report.get("setting_references", {})):
             context["setting_groups"] = groups
+        # A review-policy change is a governance finding the model never sees: it keeps the
+        # review from being clean evidence even when the model and scanners report nothing.
+        if policy_rows := report.get("policy_findings"):
+            context["policy_findings"] = len(policy_rows) if isinstance(policy_rows, list) else 1
         if omitted:
             return dict(head=head, state=incomplete(state), findings=bounded, omitted_findings=omitted, **context)
         return dict(head=head, state=state, findings=findings, **context)
