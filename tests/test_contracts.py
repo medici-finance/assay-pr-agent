@@ -28,7 +28,7 @@ class TestSiblingContracts(unittest.TestCase):
                 inventory_count=None, consumer_path=USE, producer_paths=None, selected=(),
                 preimages=None, tip=BASE, listing_body="", bulky=False, environment=None,
                 recorded_base=BASE, hanging=False, deadline=None, lagging_inventory=None,
-                compare_timeout=False, rewound=None, third_use=None):
+                compare_timeout=False, rewound=None, third_use=None, hang_read=None):
         provider = "gitlab" if gitlab else "github"
         origin = "https://gitlab.example/prefix" if gitlab else "https://github.com"
         project = Project(provider, origin + "/org/repo", "org/repo", Path("."), frozenset({1}))
@@ -75,6 +75,8 @@ class TestSiblingContracts(unittest.TestCase):
             elif path in (collection + "/1", collection + "/2", collection + "/3"):
                 number = int(path[-1])
                 reads[number] = reads.get(number, 0) + 1
+                if (number, reads[number]) == hang_read:
+                    await asyncio.sleep(30)
                 head = (head_reads or {}).get((number, reads[number]), changes[number])
                 branch = (sibling_branches or {}).get(number, TARGET)
                 if gitlab:
@@ -287,6 +289,13 @@ class TestSiblingContracts(unittest.TestCase):
         report, _ = self.compare(use=many, third_use=one)
         self.assertEqual(len(report["advisories"]), contracts.MAX_REFS)
         self.assertTrue(report["capped"])
+
+    def test_deadline_during_the_final_recheck_counts_kept_and_negative_siblings(self):
+        # Sibling 2 is kept, sibling 3 has no interaction; the deadline hits sibling 2's final read.
+        report, _ = self.compare(third_use=schema(description="unrelated"), hang_read=(2, 4), deadline=0.5)
+        self.assertTrue(report["timed_out"])
+        self.assertEqual(len(report["advisories"]), 1)
+        self.assertEqual(report["unchecked"], 2)
 
     def test_extension_keyword_data_is_neither_a_reference_nor_an_embedded_resource(self):
         use = schema(**{"x-metadata": {"$id": "config.schema.json", "owner": {"$ref": "#/elsewhere"}}},

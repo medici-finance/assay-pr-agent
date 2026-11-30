@@ -625,8 +625,10 @@ async def compare(forge, number, head, selected, result):
             result["capped"] = True
         except FAILURES:
             result["unavailable"] += 1
-    for sibling, *contribution in kept:
+    for index, (sibling, *contribution) in enumerate(kept):
         # A sibling can move after its advisory was confirmed, while later siblings are compared.
+        # Until it is read again it counts as unchecked, as do the negatives still to confirm.
+        result["unchecked"] = len(kept) - index + len(negatives)
         try:
             if await forge.snapshot(sibling.number) != sibling:
                 withdraw(result, *contribution)
