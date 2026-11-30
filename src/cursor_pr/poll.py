@@ -15,11 +15,14 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import re
 import threading
 import time
 
 from .config import FINDINGS_SETTINGS, load_config
 from .shepherd_evidence import diagnostic_finding, model_finding
+from .shepherd_recheck import policy as recheck_policy, review_parameters
+from .source import valid_sha
 from .shepherd_queue import ShepherdQueue
 from .shepherd_settings import SettingsUnavailable, locked_settings
 from .credentials import SETUP_INPUTS, forge_credentials
@@ -632,7 +635,22 @@ def private_result(stdout, head):
             context["policy_findings"] = len(policy_rows) if isinstance(policy_rows, list) else 1
         if omitted:
             return dict(head=head, state=incomplete(state), findings=bounded, omitted_findings=omitted, **context)
-        return dict(head=head, state=state, findings=findings, **context)
+        result = dict(head=head, state=state, findings=findings, **context)
+        revisions = report.get("review_revisions")
+        guidance = revisions.get("guidance") if isinstance(revisions, dict) else None
+        default_branch = revisions.get("default_branch") if isinstance(revisions, dict) else None
+        # Only a full review can be sealed: every check and scanner completed and nothing was left out.
+        covered = state == "reviewed" and all(isinstance(check, dict) and check.get("state") == "complete"
+                                              for check in [*report["checks"], *report.get("static_checks", [])])
+        if (covered and isinstance(revisions, dict) and valid_sha(revisions.get("base"))
+                and revisions.get("preimage") == revisions["base"]
+                and isinstance(guidance, str) and re.fullmatch("[0-9a-f]{64}", guidance)
+                and isinstance(default_branch, str) and 0 < len(default_branch) <= 255 and default_branch.isprintable()):
+            result["review_revisions"] = {"base": revisions["base"], "guidance": guidance,
+                                          "default_branch": default_branch, "inputs": {
+                key: report.get(key) for key in ("max_input_tokens", "max_findings", "provider", "model")
+            }}
+        return result
     except (AttributeError, KeyError, IndexError, TypeError, ValueError):
         return failed
 
@@ -662,6 +680,12 @@ def shepherd_reviews(queue, projects, state, pending):
                 if not settings.permits(actor) or actor not in project.requesters:
                     continue
                 base, limit, _ = settings.limits(base, limit, 5)
+            pinned = None
+            if settings and project.provider == "github":
+                try:
+                    pinned = recheck_policy(project, settings, state)
+                except (OSError, ValueError, TypeError, KeyError):
+                    log.warning("Could not bind private review policy for an evidence-only recheck")
             if not queue.start_review(job, head, base, limit):
                 continue
         result = dict(state="failed", head=head, findings=[])
@@ -669,6 +693,18 @@ def shepherd_reviews(queue, projects, state, pending):
             result = run_review(project, number, state, private_head=head, private_budget=base)
         except Exception:
             log.exception("Shepherd review failed for %s #%d", key, number)
+        revisions = result.pop("review_revisions", None)
+        if (revisions and pinned and result["state"] == "reviewed" and result["findings"] == []
+                and not result.get("policy_findings")):
+            try:
+                with locked_settings() as live:
+                    if (live == settings and revisions["inputs"] == review_parameters(state, live)
+                            and recheck_policy(project, live, state) == pinned):
+                        result["recheck_binding"] = {"base": revisions["base"], "revision": live.identity, "policy": pinned,
+                                                     "guidance": revisions["guidance"],
+                                                     "default_branch": revisions["default_branch"]}
+            except (SettingsUnavailable, OSError, ValueError, TypeError, KeyError):
+                log.warning("Could not finish binding private review policy for an evidence-only recheck")
         queue.reviewed(job, head, result)
         # At most one private inference per cycle. A candidate whose fresh read failed, or whose
         # reservation was refused, did not take the slot, so a later candidate may.
@@ -765,6 +801,18 @@ def read_all(descriptor, seconds):
                     return b"".join(parts)
                 parts.append(part)
     return None
+
+
+def publish_recheck_policies(queue, projects, state, settings):
+    policies = {}
+    if settings is not None:
+        for key, project in projects.items():
+            if project.provider == "github":
+                try:
+                    policies[key] = recheck_policy(project, settings, state)
+                except (OSError, ValueError, TypeError, KeyError):
+                    log.warning("Could not project the review policy for an evidence-only recheck")
+    queue.publish_recheck_policies(settings.identity if settings else "static", policies)
 
 
 def run_automatic(projects, automatic_numbers, state, jobs, setup_changed, *, since=None, acknowledge=False):
@@ -896,11 +944,13 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None, *, set
                         key: replace(p, requesters=frozenset(i for i in p.requesters if settings.permits(i)))
                         for key, p in projects.items()}
                     queue.reconcile(allowed)
+                    publish_recheck_policies(queue, projects, state, settings)
                 pending = queue.pending_reviews()
             except SettingsUnavailable as err:
                 # Revocations in the bootstrap configuration still apply; private reviews stay paused.
                 log.warning("Shepherd settings unavailable: %s", err)
                 queue.reconcile(projects)
+                queue.publish_recheck_policies("static", {})
     except (sqlite3.Error, OSError, ValueError):
         log.exception("Shepherd handoff unavailable; will retry next cycle")
         queue = None
@@ -1091,12 +1141,19 @@ def main():
         if mine_seconds:
             threading.Thread(target=history.mine_periodically, args=(projects, state, mine_seconds),
                              name="qualgen-miner", daemon=True).start()
-        while not watch.changed():
-            if watch.enabled and any(p.managed and not p.checkout.is_dir() for p in projects.values()):
-                watch.wait(2)
-                continue
-            cycle(projects, state, jobs, since, ack=ack, idle=idle, setup_changed=watch.changed)
-            watch.wait(args.interval)
+        try:
+            while not watch.changed():
+                if watch.enabled and any(p.managed and not p.checkout.is_dir() for p in projects.values()):
+                    watch.wait(2)
+                    continue
+                cycle(projects, state, jobs, since, ack=ack, idle=idle, setup_changed=watch.changed)
+                watch.wait(args.interval)
+        finally:
+            if jobs.shepherd is not None:
+                try:
+                    jobs.shepherd.publish_recheck_policies("static", {})
+                except (OSError, sqlite3.Error):
+                    log.warning("Could not withdraw the recheck policy projection; it will expire")
 
 
 if __name__ == "__main__":
