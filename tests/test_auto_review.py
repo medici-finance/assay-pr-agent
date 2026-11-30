@@ -101,7 +101,8 @@ class AutomaticReviewTests(unittest.TestCase):
         stdout, stderr = io.StringIO(), io.StringIO()
         snapshots = [first, last]
         if inference is not None:
-            snapshots.append(inference)
+            # The pre-reservation check reads the identity before and after the command refresh.
+            snapshots.extend([inference] * 2)
         snapshots.extend([publication or last] * 2)
 
         def supervised(args, *, cwd, env):
@@ -386,7 +387,7 @@ class AutomaticReviewTests(unittest.TestCase):
                                forge_state=self.state, own_row=True, queue=self.jobs.path, request=job)
         cli.claim_head(args, HEAD)
         first, second = {"estimated_input_tokens": 100}, {"estimated_input_tokens": 200}
-        with patch.object(cli, "automatic_snapshot", side_effect=[(context, NEXT), (context | {"baseRef": "outside-policy"}, NEXT)]) as refresh, \
+        with patch.object(cli, "automatic_snapshot", side_effect=[(context, NEXT), (context, NEXT), (context | {"baseRef": "outside-policy"}, NEXT)]) as refresh, \
              patch.object(cli, "refresh_auto_preferences", return_value=True), \
              patch.object(cli.monthly_budget, "reserve_project") as reserve, \
              patch.object(engine, "invoke", return_value={"findings": [], "cursor_usage": None}) as provider:
@@ -396,7 +397,7 @@ class AutomaticReviewTests(unittest.TestCase):
             self.assertIsNone(result)
             self.assertIn("eligibility changed", error)
             self.assertEqual((second["state"], second["model_invocations"]), ("failed", 0))
-            self.assertEqual(refresh.call_count, 2)
+            self.assertEqual(refresh.call_count, 3)
             reserve.assert_called_once_with(self.state, project, 100)
             provider.assert_called_once()
             self.assertTrue(self.jobs.automatic_spent(project.key, 3))

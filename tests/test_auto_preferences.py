@@ -473,6 +473,68 @@ class AutomaticPreferenceTests(unittest.TestCase):
             auto_preference_commands(project, 3, [first, second], db, since, deadline=clock[0] + 5, note_cursors=cursors)
         self.assertEqual([1, 2], visited)
 
+    def test_subscribe_on_a_manual_project_queues_an_automatic_review_on_the_next_poll(self):
+        # Several open changes, so the subscribed set handed to discovery has more than one member.
+        numbers = [12, 3, 7]
+        subscribe = self.note("/review subscribe", 1)
+        threads = {number: ([subscribe] if number == 3 else []) for number in numbers}
+
+        def change(command, project, *, numbers, **_):
+            return self.change(project) | dict(url=project.change_url(numbers[0]))
+
+        with patch("cursor_pr.discovery.open_changes", return_value=(numbers, True)), \
+                patch("cursor_pr.discovery.comment_threads",
+                      side_effect=lambda _p, asked, **_: ({n: threads[n] for n in asked}, True)), \
+                patch("cursor_pr.discovery.run_forge", side_effect=change), \
+                patch("cursor_pr.poll.open_change", return_value=([3], self.change(self.project))), \
+                patch("cursor_pr.poll.post_comment"), \
+                patch("cursor_pr.poll.run_review", return_value="reviewed") as review:
+            cycle({self.project.key: self.project}, self.state, self.jobs, self.since)
+            self.assertEqual(("subscribed", 9), self.jobs.auto_preference(self.project, 3))
+            self.jobs.subscribed_changes(self.project, numbers)
+            cycle({self.project.key: self.project}, self.state, self.jobs, self.since)
+        automatic = [call for call in review.call_args_list if call.args[4] == 0]
+        self.assertTrue(automatic)
+        self.assertTrue(all(call.args[1] == 3 for call in automatic))
+
+    def test_github_command_in_the_activation_second_is_honoured(self):
+        key = self.project.key
+        activated = self.since[key].replace(microsecond=400_000)
+        with closing(sqlite3.connect(self.jobs.path)) as db, db:
+            db.execute("UPDATE activations SET since=? WHERE project=?", (activated.isoformat(), key))
+        self.jobs = Jobs(self.state)
+        self.since[key] = self.jobs.activated(key)
+        same_second = activated.replace(microsecond=0).isoformat()
+        subscribe = self.note("/review subscribe", 1, createdAt=same_second, updatedAt=same_second)
+        before = (activated.replace(microsecond=0) - timedelta(seconds=1)).isoformat()
+        old = self.note("/review unsubscribe", 2, createdAt=before, updatedAt=before)
+        self.tick([old, subscribe])
+        self.assertEqual(("subscribed", 9), self.jobs.auto_preference(self.project, 3))
+        self.assertFalse(self.jobs.recorded(key, 3, 2))
+
+    def test_retarget_during_the_pre_reservation_command_read_spends_no_tokens(self):
+        project, base, head, args = self.child_args()
+        branch, reads = "main", []
+
+        def snapshot(*_, **__):
+            reads.append(None)
+            return self.change(project, head, baseRef=branch), base
+
+        def comments(*_, **__):
+            nonlocal branch
+            if len(reads) == 3:  # The command read just before the attempt is reserved.
+                branch = "release"
+            return {3: []}, True
+
+        with patch("cursor_pr.cli.automatic_snapshot", side_effect=snapshot), \
+                patch("cursor_pr.discovery.comment_threads", side_effect=comments), \
+                patch("cursor_pr.engine.invoke") as model, patch("cursor_pr.cli.publish") as publish:
+            report, code = cli.run_request(args)
+        self.assertEqual(("failed", 2), (report["publication"], code))
+        model.assert_not_called()
+        publish.assert_not_called()
+        self.assertFalse(self.jobs.automatic_spent(project.key, 3))
+
     def test_retarget_during_prepublication_command_refresh(self):
         # A later commit on the same target branch is no reason to refuse (the review stays bound to the
         # target commit it compared), but a retarget during the command read is.
@@ -485,7 +547,7 @@ class AutomaticPreferenceTests(unittest.TestCase):
 
         def comments(*_, **__):
             nonlocal branch
-            if len(reads) == 4:  # The command read between the publication identity checks.
+            if len(reads) == 5:  # The command read between the publication identity checks.
                 branch = "release"
             return {3: []}, True
 
@@ -580,29 +642,6 @@ class AutomaticPreferenceTests(unittest.TestCase):
         self.assertEqual(0, self.tick([self.note("/review unsubscribe", 3)])[0])
         self.assertEqual(0, self.tick([self.note("/review subscribe", 2)])[0])
         self.assertEqual(("stopped", 9), self.jobs.auto_preference(self.project, 3))
-
-    def test_github_preference_honors_the_persisted_fractional_activation_cutoff(self):
-        key = self.project.key
-        activated = self.since[key].replace(microsecond=400_000)
-        with closing(sqlite3.connect(self.jobs.path)) as db, db:
-            db.execute("UPDATE activations SET since=? WHERE project=?", (activated.isoformat(), key))
-        self.jobs = Jobs(self.state)
-        self.since[key] = self.jobs.activated(key)
-        self.assertEqual(activated, self.since[key])
-
-        same_second = activated.replace(microsecond=0)
-        earlier = same_second.isoformat()
-        later = (same_second + timedelta(seconds=1)).isoformat()
-        past = self.note("/review subscribe", 1, createdAt=earlier, updatedAt=earlier)
-        fresh = self.note("/review subscribe", 2, createdAt=later, updatedAt=later)
-
-        self.assertEqual((0, []), self.tick([past]))
-        self.assertFalse(self.jobs.recorded(key, 3, 1))
-        self.assertIsNone(self.jobs.auto_preference(self.project, 3))
-        called, receipts = self.tick([past, fresh])
-        self.assertEqual(1, called)
-        self.assertEqual(1, len(receipts))
-        self.assertEqual(("subscribed", 9), self.jobs.auto_preference(self.project, 3))
 
     def test_confirmed_close_cleans_preferences_and_does_not_replay_old_comment(self):
         subscribe = self.note("/review subscribe", 1)

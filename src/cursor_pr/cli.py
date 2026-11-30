@@ -283,10 +283,9 @@ def run_attempt(row, prompt, anchors, args, source, *, cap, timeout, originals=N
                 if getattr(args, "automatic_review_denied", False):
                     raise ReviewError("Automatic review eligibility changed")
                 args.automatic_review_denied = True
-                confirm_automatic_snapshot(args, automatic)
-                # The command read is the last forge read before the reservation, so a stop posted
-                # during the identity read above is seen before any token is spent.
-                check_automatic_commands(args)
+                # Identity, commands, then identity again: a stop posted during the first identity read
+                # and a retarget during the command read are both seen before any token is spent.
+                confirm_automatic_publication(args, automatic)
                 reserved = reserve_automatic_attempt(args, args.expected_head)
                 args.automatic_review_denied = False
             if monthly:
