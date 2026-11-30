@@ -537,7 +537,9 @@ class NativeRerunTests(unittest.TestCase):
                                (cli.ReviewError("withheld by the publication policy"), True),
                                (httpx.HTTPStatusError("busy", request=request,
                                                       response=httpx.Response(502, request=request)), False),
-                               (httpx.ReadTimeout("slow"), False)):
+                               (httpx.ReadTimeout("slow"), False),
+                               # Review of 45f95f3 (medium, Missing notice): no request was sent.
+                               (httpx.ConnectTimeout("no route"), True), (httpx.ConnectError("refused"), True)):
             with self.subTest(error=type(error).__name__), patch.object(forge_status, "post", side_effect=error), \
                  self.assertLogs(forge_status.log, "WARNING"):
                 self.assertEqual(forge_status.outcome(args, {"source": self.project.change_url(3)}), "failed")

@@ -237,8 +237,10 @@ def outcome(args, value, *, before_post=None):
         reason = str(error) if isinstance(error, ReviewError) else (
             f"HTTP {error.response.status_code}" if isinstance(error, httpx.HTTPStatusError) else type(error).__name__)
         log.warning("Forge status for %s was not posted (%s)", args.change, reason)
-        # Certain only for a refusal before any write or a 4xx rejection; a timeout or 5xx may have created it.
-        args.forge_status_certain = isinstance(error, ReviewError) or (
+        # Certain for a refusal before any write, an unsent request or a 4xx rejection; a read timeout or a
+        # 5xx may have created it.
+        # A connect error or connect timeout sent no request, so nothing was written either.
+        args.forge_status_certain = isinstance(error, (ReviewError, httpx.ConnectError, httpx.ConnectTimeout)) or (
             isinstance(error, httpx.HTTPStatusError) and 400 <= error.response.status_code < 500)
         return "failed"
     return "posted"
