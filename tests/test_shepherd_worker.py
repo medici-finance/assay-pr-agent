@@ -1147,6 +1147,26 @@ class ForgeTests(unittest.TestCase):
             run_bounded(resolving())
         self.assertLess(clock.monotonic() - started, 1.0)
 
+    def test_a_stalled_lookup_does_not_delay_interpreter_exit(self):
+        # Review of bc2888e (medium, Shutdown delay): the executor's worker thread was joined at exit.
+        import sys, time as clock
+        script = """
+import asyncio, socket, time
+from cursor_pr.bounded import run_bounded
+socket.getaddrinfo = lambda *args, **kwargs: time.sleep(60)
+async def resolve():
+    async with asyncio.timeout(0.2):
+        await asyncio.get_running_loop().getaddrinfo("forge.example", 443)
+try:
+    run_bounded(resolve())
+except TimeoutError:
+    print("pending", flush=True)
+"""
+        started = clock.monotonic()
+        result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.stdout.strip(), "pending", result.stderr)
+        self.assertLess(clock.monotonic() - started, 10)
+
     def test_a_targeted_client_always_has_a_numeric_timeout(self):
         forge, _, _ = self.gitlab_targeted()
         import asyncio

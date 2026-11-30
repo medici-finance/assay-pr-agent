@@ -575,28 +575,56 @@ class NativeRerunTests(unittest.TestCase):
         self.assertEqual(ours, forge_status.rerun_external_id(82, self.head))
         self.assertNotEqual(ours, forge_status.rerun_external_id(83, self.head))
         self.assertNotEqual(ours, forge_status.rerun_external_id(82, "b"*40))
-        request = httpx.Request("GET", "https://api.github.com/repositories/43/commits/x/check-runs")
         review = {"id": 90, "app": {"id": 16}, "external_id": None}
         runs = {"check_runs": [review, {"id": 91, "app": {"id": 99}, "external_id": ours}]}
         scope = {native_rerun.APP_ID: "16", native_rerun.INSTALL_ID: "17"}
+        urls = []
+
+        def answer(request):
+            urls.append(str(request.url))
+            return httpx.Response(200, json=runs)
+
+        lookups = lambda: httpx.AsyncClient(transport=httpx.MockTransport(answer))
         with patch.dict(os.environ, scope), patch.object(native_rerun, "reviewer_token", return_value="fixture"), \
-             patch.object(native_rerun.httpx, "get",
-                          side_effect=lambda *a, **k: httpx.Response(200, json=runs, request=request)) as get:
+             patch.object(native_rerun, "lookup_client", lookups):
             # A /review run and another App's run with our ID do not count.
             self.assertFalse(native_rerun.our_check_exists(self.project, self.head, 43, 82))
             runs["check_runs"].append({"id": 92, "app": {"id": 16}, "external_id": ours})
             self.assertTrue(native_rerun.our_check_exists(self.project, self.head, 43, 82))
-        self.assertTrue(get.call_args.args[0].startswith("https://api.github.com/repositories/43/commits/"))
+        self.assertTrue(all(url.startswith("https://api.github.com/repositories/43/commits/") for url in urls), urls)
         # The notice is posted when the only newer run is the /review one.
         native_rerun.enqueue(self.state, self.request())
         runs["check_runs"] = [review]
         with patch.dict(os.environ, scope), patch.object(native_rerun, "reviewer_token", return_value="fixture"), \
-             patch.object(native_rerun.httpx, "get",
-                          side_effect=lambda *a, **k: httpx.Response(200, json=runs, request=request)), \
+             patch.object(native_rerun, "lookup_client", lookups), \
              patch.object(native_rerun, "current_repository_id", return_value=43), \
              patch.object(native_rerun, "post_comment") as post:
             self.assertTrue(native_rerun.notify_failure(self.jobs.path, self.project, self.job, "check", verify=True))
         post.assert_called_once()
+
+    def test_a_trickling_check_lookup_cannot_stall_the_poller(self):
+        # Review of bc2888e (medium, Poller stall): the lookup had only httpx's per-step timeout.
+        import asyncio, time as clock
+
+        class Trickle(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                while True:
+                    await asyncio.sleep(0.05)
+                    yield b" "
+
+        lookups = lambda: httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, stream=Trickle())))
+        native_rerun.enqueue(self.state, self.request())
+        scope = {native_rerun.APP_ID: "16", native_rerun.INSTALL_ID: "17"}
+        started = clock.monotonic()
+        with patch.dict(os.environ, scope), patch.object(native_rerun, "reviewer_token", return_value="fixture"), \
+             patch.object(native_rerun, "lookup_client", lookups), patch.object(native_rerun, "LOOKUP_SECONDS", 0.3), \
+             patch.object(native_rerun, "current_repository_id", return_value=43), \
+             patch.object(native_rerun, "post_comment") as post, self.assertLogs(native_rerun.log, "WARNING"):
+            # A lookup that runs out of time counts as a failed read: nothing is posted.
+            self.assertFalse(native_rerun.notify_failure(self.jobs.path, self.project, self.job, "check", verify=True))
+        self.assertLess(clock.monotonic() - started, 1.5)
+        post.assert_not_called()
 
     def test_a_rerun_check_carries_its_external_id(self):
         from cursor_pr import forge_status

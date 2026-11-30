@@ -1,5 +1,6 @@
 """Queue authorized GitHub check reruns from signed App deliveries."""
 import argparse
+import asyncio
 from contextlib import closing
 import hashlib
 import hmac
@@ -13,6 +14,7 @@ import sys
 import httpx
 import logging
 
+from .bounded import run_bounded
 from .config import load_config
 from .credentials import APP_ID, INSTALL_ID
 from .forge_status import NAME as CHECK_NAME, rerun_external_id
@@ -183,19 +185,38 @@ def release_notice(database, job, head):
         db.execute("DELETE FROM native_notices WHERE project=? AND number=? AND comment=? AND head=?", (*job, head))
 
 
+LOOKUP_SECONDS = 10  # A hard bound on the check lookup, whatever pace the forge answers at.
+
+
+def lookup_client():
+    return httpx.AsyncClient(follow_redirects=False, timeout=LOOKUP_SECONDS)
+
+
+async def fetch_runs(url, params, headers):
+    async with asyncio.timeout(LOOKUP_SECONDS):
+        async with lookup_client() as client:
+            async with client.stream("GET", url, params=params, headers=headers) as response:
+                response.raise_for_status()
+                raw = bytearray()
+                async for chunk in response.aiter_bytes():
+                    raw.extend(chunk)
+                    if len(raw) > 2_000_000:
+                        raise ValueError("The check listing exceeds the supported size")
+                return json.loads(raw)
+
+
 def our_check_exists(project, head, repository_id, after):
     """Whether this rerun's own replacement check exists: a run of this App's check whose external ID names
-    this rerun and head. Read by repository ID; another review's run of the same check does not count."""
+    this rerun and head. Read by repository ID, within a hard time bound: a lookup that runs out of time
+    raises, which counts as a failed read. Another review's run of the same check does not count."""
     app, _ = configured_scope()
     token = reviewer_token("github", project.slug, project.checkout)
-    response = httpx.get(by_id(repository_id, f"/commits/{head}/check-runs"),
-                         params={"check_name": CHECK_NAME, "app_id": app, "filter": "all", "per_page": 100},
-                         headers={"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json"},
-                         follow_redirects=False, timeout=10)
-    response.raise_for_status()
+    runs = run_bounded(fetch_runs(by_id(repository_id, f"/commits/{head}/check-runs"),
+                                  {"check_name": CHECK_NAME, "app_id": app, "filter": "all", "per_page": 100},
+                                  {"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json"}))
     ours = rerun_external_id(after, head)
     return any(run.get("external_id") == ours and (run.get("app") or {}).get("id") == app
-               for run in response.json()["check_runs"])
+               for run in runs["check_runs"])
 
 
 def notify_failure(database, project, job, reason="review", *, verify=False):

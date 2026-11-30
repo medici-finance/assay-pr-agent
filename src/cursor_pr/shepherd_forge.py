@@ -9,6 +9,7 @@ from urllib.parse import quote
 import httpx
 
 from . import shepherd_behavior
+from .bounded import run_bounded
 from .credentials import durable_private_file
 from .shepherd_recheck import app_evidence
 from .source import valid_sha
@@ -50,20 +51,6 @@ class Budget:
         if self.until is None:
             self.until = time.monotonic() + self.seconds
         return self.until
-
-
-def run_bounded(coroutine):
-    """Run one coroutine in a loop of its own and close it without waiting for its executor. asyncio.run
-    would wait there for name resolution, which runs in that executor and outlives a cancelled read; the
-    lookup thread holds no connection and ends at the resolver's own timeout."""
-    loop = asyncio.new_event_loop()
-    try:
-        return loop.run_until_complete(coroutine)
-    finally:
-        try:
-            loop.run_until_complete(loop.shutdown_asyncgens())
-        finally:
-            loop.close()  # Shuts the default executor down without waiting.
 
 
 class Pending(Exception):
