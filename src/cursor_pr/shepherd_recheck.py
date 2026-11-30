@@ -129,9 +129,10 @@ def check_once(forge, number, observation):
         if (live[side]["sha"] != obligation[side] or live[side]["ref"] != obligation[branch]
                 or (live[side].get("repo") or {}).get("full_name") != forge.project.slug):
             return "moved"
-    if stopped(forge, number, watermark):
-        return "stopped"
-    # The last read before a pass: a default branch changed during the reads above ends it unavailable.
+    # A default branch changed during the reads above ends it unavailable.
     if forge.get("").get("default_branch") != recorded:
         raise GuidanceMoved()
+    # The stop read is the last before a pass, so no forge wait follows it.
+    if stopped(forge, number, watermark):
+        return "stopped"
     return "passed"

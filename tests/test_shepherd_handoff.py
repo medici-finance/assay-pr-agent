@@ -541,6 +541,29 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(self.worker.usage(self.job), [0, 5])
         self.forge.notice.assert_not_called()
 
+    def test_final_stop_read_sees_a_stop_posted_during_the_final_branch_read(self):
+        runtime, snap = self.pending_external_check()
+        self.forge.snapshot.return_value = replace(
+            snap, pending=False, app_check=(*snap.app_check[:3], "completed", "success"))
+        stop = {"id": 12, "user": {"id": 17, "type": "User"}, "body": "/shepherd stop",
+                "html_url": "https://github.com/org/demo/pull/73#issuecomment-12",
+                "created_at": "2026-01-01T10:00:00Z", "updated_at": "2026-01-01T10:00:00Z"}
+        previous = self.forge.get.side_effect
+        branch_reads = 0
+
+        def posted_during_final_branch_read(path):
+            nonlocal branch_reads
+            if path == "":
+                branch_reads += 1
+            if branch_reads >= 2 and path.startswith("/issues/"):
+                return [stop]
+            return previous(path)
+
+        self.forge.get.side_effect = posted_during_final_branch_read
+        self.assertEqual(self.evidence_only(runtime), "stopped")
+        self.assertEqual(branch_reads, 2)
+        self.forge.notice.assert_not_called()
+
     def test_final_ledger_fence_honors_a_concurrent_accepted_stop(self):
         runtime, snap = self.pending_external_check()
         self.forge.snapshot.return_value = Snapshot(snap.head, snap.base, snap.branch, snap.target, False, (), False,
