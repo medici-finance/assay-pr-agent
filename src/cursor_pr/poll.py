@@ -483,8 +483,10 @@ class Jobs:
         read: a notice then has its generic text, and is never held back for it."""
         try:
             with closing(sqlite3.connect(self.path)) as db:
-                row = db.execute("""SELECT category FROM request_failures JOIN requests USING (project, number, comment)
-                    WHERE project=? AND number=? AND comment=? AND attempt=attempts""", job).fetchone()
+                row = db.execute("""SELECT request_failures.category FROM request_failures
+                    JOIN requests USING (project, number, comment)
+                    WHERE project=? AND number=? AND comment=?
+                    AND request_failures.attempt=requests.attempts""", job).fetchone()
         except sqlite3.Error:
             log.warning("Could not read why %s #%d comment %d failed; its notice has the generic text", *job)
             return None

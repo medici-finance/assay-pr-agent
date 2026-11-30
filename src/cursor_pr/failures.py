@@ -247,6 +247,7 @@ def provider_code(backend, stdout, stderr=b""):
     text = "\n".join(part.decode("utf-8", "replace") if isinstance(part, bytes) else str(part or "")
                      for part in (stderr, stdout))
     unrecognized = None
+    found = []
     lines = text.splitlines()
     if backend == "codex":
         # As with the category: the fatal `turn.failed` event names the failure, not a retry before it.
@@ -257,7 +258,9 @@ def provider_code(backend, stdout, stderr=b""):
             event = json.loads(raw)
         except (ValueError, RecursionError):
             event = None
-        if isinstance(event, dict):
+        # Only an error event's own error object: any other event can carry a transcript, the code under
+        # review among it, and a code found there is no evidence of why the call failed.
+        if isinstance(event, dict) and (event.get("type") in ("error", "turn.failed") or event.get("is_error") is True):
             error = event.get("error")
             values = [error.get("code"), error.get("type")] if isinstance(error, dict) else []
             if backend == "claude" and event.get("is_error") is True:
@@ -267,10 +270,12 @@ def provider_code(backend, stdout, stderr=b""):
                 if code == UNRECOGNIZED:
                     unrecognized = code
                 elif code:
-                    return code
-    # Then a documented code named inside the error text, such as Claude's `{"type":"authentication_error"}`.
-    found = MACHINE.search(provider_evidence(backend, stdout, stderr))
-    return found.group(1) if found else unrecognized
+                    found.append(code)
+    # Then documented codes named inside the error text, such as Claude's `{"type":"authentication_error"}`.
+    found += MACHINE.findall(provider_evidence(backend, stdout, stderr))
+    # A code that names a category goes first: OpenAI puts `"type": "invalid_request_error"` beside the
+    # `"code": "invalid_api_key"` that says what was wrong.
+    return next((code for code in found if code in CODE_CATEGORIES), found[0] if found else unrecognized)
 
 
 FORGE_AUTH_MARKERS = ("bad credentials", "unauthorized", "forbidden", "resource not accessible",

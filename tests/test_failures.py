@@ -199,6 +199,16 @@ class ProviderClassificationTests(unittest.TestCase):
                 err = provider_failure(backend, stdout, stderr)
                 self.assertEqual(err.category, category)
                 self.assertIn("provider code ", failures.classify(err)[1])
+        # The code that says what was wrong goes before the type beside it.
+        stdout = b'{"type":"error","error":{"type":"invalid_request_error","code":"invalid_api_key"}}\n'
+        self.assertEqual(provider_failure("codex", stdout).category, failures.PROVIDER_AUTH)
+        stdout = b'{"type":"error","error":{"code":"invalid_request_error"},"message":"x"}\n' \
+                 b'{"type":"turn.failed","error":{"type":"x","code":"insufficient_quota"}}\n'
+        self.assertEqual(failures.provider_code("codex", stdout), "insufficient_quota")
+        # A code in an event that is not an error (a transcript item, a tool result) is no evidence.
+        stdout = json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                             "error": {"type": "billing_error"}}).encode()
+        self.assertIsNone(failures.provider_code("claude", stdout))
         # A code merely named in the error's prose is no evidence, and is not named either.
         err = provider_failure("cursor", b"", b"Error: unknown option; see the docs on server_error handling\n")
         self.assertEqual(err.category, failures.INTERNAL)
