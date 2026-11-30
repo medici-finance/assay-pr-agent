@@ -92,7 +92,8 @@ class AutomaticReviewTests(unittest.TestCase):
             cli.reserve_automatic_attempt(args, head)
             return "reviewed"
 
-        with patch("cursor_pr.poll.poll_project"), patch("cursor_pr.poll.run_review", side_effect=child) as review:
+        with patch("cursor_pr.poll.poll_project"), patch("cursor_pr.poll.refresh_auto_preferences", return_value=True), \
+                patch("cursor_pr.poll.run_review", side_effect=child) as review:
             cycle({project.key: project}, self.state, self.jobs, self.since, setup_changed=setup_changed)
             return review.mock_calls
 
@@ -100,12 +101,14 @@ class AutomaticReviewTests(unittest.TestCase):
         stdout, stderr = io.StringIO(), io.StringIO()
         snapshots = [first, last]
         if inference is not None:
-            snapshots.append(inference)
-        snapshots.append(publication or last)
+            # The pre-reservation check reads the identity before and after the command refresh.
+            snapshots.extend([inference] * 2)
+        snapshots.extend([publication or last] * 2)
 
         def supervised(args, *, cwd, env):
             with patch.dict(os.environ, env, clear=True), patch("sys.argv", ["cursor-review", *args[4:]]), \
                  patch("cursor_pr.source.run_forge", side_effect=snapshots), \
+                 patch("cursor_pr.cli.refresh_auto_preferences", return_value=True), \
                  patch("cursor_pr.cli.publish", side_effect=publish_error) as summary, \
                  patch("cursor_pr.cli.forge_status.outcome", return_value="skipped") as status, \
                  patch("cursor_pr.cli.inline.outcome", return_value={}) as inline, \
@@ -114,7 +117,8 @@ class AutomaticReviewTests(unittest.TestCase):
             self.publication_calls = summary.call_count, status.call_count, inline.call_count
             return stdout.getvalue()
 
-        with patch("cursor_pr.poll.poll_project"), patch("cursor_pr.poll.supervised", side_effect=supervised):
+        with patch("cursor_pr.poll.poll_project"), patch("cursor_pr.poll.refresh_auto_preferences", return_value=True), \
+                patch("cursor_pr.poll.supervised", side_effect=supervised):
             cycle({project.key: project}, self.state, self.jobs, self.since)
         return stdout.getvalue(), stderr.getvalue()
 
@@ -383,7 +387,8 @@ class AutomaticReviewTests(unittest.TestCase):
                                forge_state=self.state, own_row=True, queue=self.jobs.path, request=job)
         cli.claim_head(args, HEAD)
         first, second = {"estimated_input_tokens": 100}, {"estimated_input_tokens": 200}
-        with patch.object(cli, "automatic_snapshot", side_effect=[(context, NEXT), (context | {"baseRef": "outside-policy"}, NEXT)]) as refresh, \
+        with patch.object(cli, "automatic_snapshot", side_effect=[(context, NEXT), (context, NEXT), (context | {"baseRef": "outside-policy"}, NEXT)]) as refresh, \
+             patch.object(cli, "refresh_auto_preferences", return_value=True), \
              patch.object(cli.monthly_budget, "reserve_project") as reserve, \
              patch.object(engine, "invoke", return_value={"findings": [], "cursor_usage": None}) as provider:
             result, error = cli.run_pass(first, "first prompt", {}, args, context["url"], cap=3, timeout=120)
@@ -392,7 +397,7 @@ class AutomaticReviewTests(unittest.TestCase):
             self.assertIsNone(result)
             self.assertIn("eligibility changed", error)
             self.assertEqual((second["state"], second["model_invocations"]), ("failed", 0))
-            self.assertEqual(refresh.call_count, 2)
+            self.assertEqual(refresh.call_count, 3)
             reserve.assert_called_once_with(self.state, project, 100)
             provider.assert_called_once()
             self.assertTrue(self.jobs.automatic_spent(project.key, 3))
@@ -410,6 +415,7 @@ class AutomaticReviewTests(unittest.TestCase):
         self.jobs.finish(job, "failed")
         row = {"estimated_input_tokens": 100}
         with patch.object(cli, "automatic_snapshot", return_value=(context, NEXT)), \
+             patch.object(cli, "refresh_auto_preferences", return_value=True), \
              patch.object(cli.monthly_budget, "reserve_project") as monthly, \
              patch.object(engine, "invoke") as provider:
             result, error = cli.run_pass(row, "review", {}, args, context["url"], cap=3, timeout=120)
@@ -489,6 +495,7 @@ class AutomaticReviewTests(unittest.TestCase):
 
         with patch("cursor_pr.poll.poll_project", side_effect=intake), \
              patch("cursor_pr.poll.discover_automatic", side_effect=discovery), \
+             patch("cursor_pr.poll.refresh_auto_preferences", return_value=True), \
              patch("cursor_pr.poll.run_review", side_effect=child):
             cycle({self.project.key: self.project}, self.state, self.jobs, self.since, runner=manual)
             self.assertEqual(events, ["manual", "discovery", 3])

@@ -8,6 +8,7 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
+from .auto_preferences import RETRY_COMMANDS
 from .discovery import retry_command
 from .gitlab_tls import client_options
 from .source import ReviewError, post_comment, reviewer_token, run_forge, valid_sha
@@ -337,7 +338,10 @@ class Acknowledgement:
         def report_failure():
             # Named for what was asked: posting another command would start another kind of review.
             tier = self.jobs.tier(job)
-            notify(project, number, comment, self.state, deadline, retry_command(tier), legacy_command(tier))
+            if tier in RETRY_COMMANDS:
+                notify(project, number, comment, self.state, deadline, RETRY_COMMANDS[tier])
+            else:
+                notify(project, number, comment, self.state, deadline, retry_command(tier), legacy_command(tier))
 
         # Kept apart: each is done, tried again and given up by itself, and while only one is owed
         # the other is left alone. The notice goes first and has the whole of the time. A removal
