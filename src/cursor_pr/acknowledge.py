@@ -8,6 +8,7 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
+from . import failures
 from .auto_preferences import RETRY_COMMANDS
 from .discovery import retry_command
 from .gitlab_tls import client_options
@@ -22,6 +23,9 @@ MARK = {"github": ("eyes", "content"), "gitlab": ("hourglass", "name")}
 # the retry names that depth so a changed default cannot change what is retried.
 NOTICE = ("The request {request} was not completed: its answer could not be finished or "
           "published. Post `{command}` to retry it.\n")
+# The notice of a request that failed for a named operational reason: `cause` is that category's fixed
+# sentence from failures.PLAIN, never an error's text. Its dedupe key is the same as the plain notice's.
+CAUSE_NOTICE = "The request {request} was not completed. {cause} Post `{command}` to retry it.\n"
 # The text earlier versions posted, which named a plain /review by its command. A notice is recorded
 # once per head under its request, not its text, and a notice recorded under this text is not posted again.
 LEGACY_NOTICE = ("The `{command}` request {request} was not completed: the review could not be finished or "
@@ -264,7 +268,7 @@ def legacy_command(tier):
     return "/review" if tier == "regular" else retry_command(tier)
 
 
-def notify(project, number, comment, state, deadline=None, command="/review", legacy=None):
+def notify(project, number, comment, state, deadline=None, command="/review", legacy=None, category=None):
     # The helper publishes only on the change's current head. The notice is about the request, not a
     # head, so it goes on whatever head the change has now, once per head like any comment.
     left = HELPER_SECONDS if deadline is None else min(HELPER_SECONDS, deadline - time.monotonic())
@@ -279,7 +283,10 @@ def notify(project, number, comment, state, deadline=None, command="/review", le
     # Started within the deadline and then never cut short: a helper stopped just after the forge
     # took the comment would leave no receipt, and the next try would post the notice again.
     request = f"{project.change_url(number)}{NOTE[project.provider]}{comment}"
-    post_comment(project, number, head, NOTICE.format(command=command, request=request), state,
+    cause = failures.sentence(category)
+    body = (CAUSE_NOTICE.format(command=command, request=request, cause=cause) if cause
+            else NOTICE.format(command=command, request=request))
+    post_comment(project, number, head, body, state,
                  dedupe_body="failure notice " + request,
                  legacy_dedupe_body=LEGACY_NOTICE.format(command=legacy or command, request=request))
 
@@ -338,10 +345,12 @@ class Acknowledgement:
         def report_failure():
             # Named for what was asked: posting another command would start another kind of review.
             tier = self.jobs.tier(job)
+            category = self.jobs.failure(job)
             if tier in RETRY_COMMANDS:
-                notify(project, number, comment, self.state, deadline, RETRY_COMMANDS[tier])
+                notify(project, number, comment, self.state, deadline, RETRY_COMMANDS[tier], category=category)
             else:
-                notify(project, number, comment, self.state, deadline, retry_command(tier), legacy_command(tier))
+                notify(project, number, comment, self.state, deadline, retry_command(tier), legacy_command(tier),
+                       category=category)
 
         # Kept apart: each is done, tried again and given up by itself, and while only one is owed
         # the other is left alone. The notice goes first and has the whole of the time. A removal
