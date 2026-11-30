@@ -42,7 +42,7 @@ def publish(kind, name, calls_out=None, root=None, env_extra=None, cwd=None, che
         os.chmod(stub, 0o755)
         smoke = os.path.join(tmp, "smoke")
         with open(smoke, "w") as f:
-            f.write('#!/bin/sh\necho "smoke $SMOKE_PLATFORM $*" >> "$DOCKER_STUB_LOG"\n')
+            f.write('#!/bin/sh\necho "smoke $SMOKE_PLATFORM $*" >> "$DOCKER_STUB_LOG"\necho "smoke-pull ${SMOKE_PULL:-unset}" >> "$DOCKER_STUB_LOG"\n')
         os.chmod(smoke, 0o755)
         env = {"PATH": tmp + os.pathsep + os.environ["PATH"], "DOCKER_STUB_LOG": log, "IMAGE_REPOSITORY": REPO,
                "SOURCE_URL": "https://example", "COMMIT_SHA": COMMIT, "REF_KIND": kind,
@@ -130,6 +130,8 @@ class PlatformTests(unittest.TestCase):
             self.assertIn(image, suite.split())
         self.assertEqual([c.split()[1:] for c in calls if c.startswith("smoke ")],
                          [["linux/amd64", image], ["linux/arm64", image]])
+        # The smoke test, too, runs the image just built and never pulls one.
+        self.assertEqual([c for c in calls if c.startswith("smoke-pull ")], ["smoke-pull never"] * 2)
         first_publish = min(i for i, c in enumerate(calls) if c.startswith(("push ", "tag ")))
         last_check = max(i for i, c in enumerate(calls) if c.startswith(("run ", "smoke ")))
         self.assertLess(last_check, first_publish)
@@ -258,9 +260,9 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual([c for c in calls if c.startswith("info ")], [])
 
     def test_the_variable_turns_on_both_platforms_and_needs_the_containerd_store(self):
-        # The README's opt-in value, as the workflows pass it through.
+        # The README's opt-in value, as the workflows pass it through. (The README is not in the
+        # archive the in-image suite gets, so the value is not read from it here.)
         value = "linux/amd64,linux/arm64"
-        self.assertIn("`IMAGE_PLATFORMS` to `%s`" % value, (ROOT / "README.md").read_text())
         calls = []
         publish("branch", "main", calls, env_extra={"PLATFORMS": value})
         [build] = [c for c in calls if c.startswith("build ")]

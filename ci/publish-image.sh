@@ -92,7 +92,7 @@ for platform in $platforms; do
     # An image-specific check of the built image (the Laya service: ci/smoke-laya.sh), before any push.
     if [ -n "${SMOKE_TEST:-}" ]; then
         echo "Smoke-testing $platform"
-        SMOKE_PLATFORM=$platform "$SMOKE_TEST" "$image"
+        SMOKE_PLATFORM=$platform SMOKE_PULL=never "$SMOKE_TEST" "$image"
     fi
 done
 # shellcheck disable=SC2086  # aliases are space-separated registry tags
