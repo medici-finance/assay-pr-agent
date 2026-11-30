@@ -644,13 +644,31 @@ func TestTheFileCountsEachLabelSource(t *testing.T) {
 
 func TestAnUnwritableOutStopsBeforeAnyRequest(t *testing.T) {
 	h := newHarness(t, 50)
-	h.out = filepath.Join(h.dir, "missing", "calibration.json")
+	locked := filepath.Join(h.dir, "locked")
+	if err := os.Mkdir(locked, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	h.out = filepath.Join(locked, "run", "calibration.json")
 	if code, _, stderr := h.run(t); code != exitInvalid || !strings.Contains(stderr, "--out") {
 		t.Errorf("exit %d: %s", code, stderr)
 	}
 	if n := h.fake.calls.Load(); n != 0 {
 		t.Errorf("%d requests before the refusal", n)
 	}
+}
+
+func TestOutsDirectoryIsCreated(t *testing.T) {
+	// The job writes under a directory named by its own Job UID, which does not exist yet.
+	h := newHarness(t, 400)
+	h.out = filepath.Join(h.dir, "0f3c-uid", "calibration.json")
+	if code, _, stderr := h.run(t, "--min-per-label", "10"); code != exitOK {
+		t.Fatalf("exit %d: %s", code, stderr)
+	}
+	info, err := os.Stat(filepath.Dir(h.out))
+	if err != nil || info.Mode().Perm() != 0o700 {
+		t.Errorf("directory %v, %v; want mode 0700", info, err)
+	}
+	readOut(t, h.out)
 }
 
 func TestAnOutThatIsADirectoryStopsBeforeAnyRequest(t *testing.T) {

@@ -350,7 +350,7 @@ your own, outside the working tree (it keeps its files there, mode 0600), with t
 suspended, and one step at a time: each needs the one before to have finished well.
 
 1. Start a fit. This exports the findings to `examples.jsonl`, copies them to the job's volume and
-   creates a job with a name of its own, which it records in `calibration-job`:
+   starts the Job `laya-calibrate-now`, recording its namespace and UID in `calibration-job`:
 
    ```sh
    REPO=/path/to/assay-pr-agent; mkdir -p ~/laya-calibration && cd ~/laya-calibration
@@ -360,7 +360,7 @@ suspended, and one step at a time: each needs the one before to have finished we
 2. Read the report, and wait for the job to complete:
 
    ```sh
-   kubectl -n "${LAYA_NAMESPACE:-pr-agent}" logs -f --pod-running-timeout=5m job/"$(cat calibration-job)"
+   kubectl -n "${LAYA_NAMESPACE:-pr-agent}" logs -f --pod-running-timeout=5m job/laya-calibrate-now
    ```
 
 3. Only if the report is good, fetch the result, then install it:
@@ -370,26 +370,33 @@ suspended, and one step at a time: each needs the one before to have finished we
    "$REPO"/k8s/laya/calibrate.sh install
    ```
 
-Each action stops at its first failed step and changes nothing after it:
+The fit is always the Job `laya-calibrate-now`. Kubernetes refuses to create a second Job of a
+name while one exists, and that refusal is the lock between operators. Each Job writes its
+result under a directory named by its own UID (`/data/<uid>/calibration.json`, from the pod's
+`batch.kubernetes.io/controller-uid` label, so Kubernetes 1.27 or later), so `fetch` reads exactly
+the result of the Job it names, whatever ran since. Each action stops at its first failed step
+and changes nothing after it:
 
-- `start` applies the manifest and stops, cancelling nothing, while any calibration job (by hand
-  or on the schedule) has neither completed nor failed, including one waiting to retry, or while
-  a calibration pod is live; it looks again just before it creates its own. It refuses an empty export, copies the examples through a
-  helper pod of its own (a name unique to the invocation, which is the only pod its cleanup
-  deletes), checks the copied byte count before it replaces the file on the volume, and deletes
-  the helper so the job can mount the ReadWriteOnce claim. It never deletes a job: each start's
-  job is new, and finished ones go after the template's `ttlSecondsAfterFinished`.
+- `start` applies the manifest and stops, cancelling nothing, while a scheduled run or any
+  calibration pod is in progress, or while `laya-calibrate-now` exists and is neither complete
+  nor failed (an older one, from before this procedure, is found by its name too). It refuses an
+  empty export. Only then does it delete a finished `laya-calibrate-now`, with that object's UID
+  as the delete's precondition, so a Job created meanwhile is never the one deleted. It creates the
+  new Job suspended, which takes the name before the volume changes, so a second start fails
+  there. It copies the examples through a helper pod of its own (a name unique to the
+  invocation, the only pod its cleanup deletes), checking the byte count before replacing the
+  file on the volume, deletes the helper so the Job can mount the ReadWriteOnce claim, and lets
+  the Job run. If a step after taking the name fails, it deletes its suspended Job, again by UID.
 - `fetch` first removes any `calibration.json` left from an earlier fetch, so a failed fetch
-  leaves none to install. It copies `/data/calibration.json` only when the job named in
-  `calibration-job` has completed, no run is in progress, and the file was written between that
-  job's start and completion, within a minute's clock tolerance (so not by a later run). It keeps it only when its byte count matches
-  the file on the volume, and records the job it came from in `calibration.json.job`. A job
-  already removed (after its week, or past the CronJob's history limit) means starting again.
-- `install` refuses a `calibration.json` that is not from the job named in `calibration-job`,
-  the last fit started from the directory. It patches the `calibration.json` key of the
-  `laya-calibration` ConfigMap in place (creating the ConfigMap on a first install), so its
-  labels and annotations stay and no last-applied copy of the file is stored, then restarts laya,
-  which reads the file only at start.
+  leaves none to install. It copies `/data/<uid>/calibration.json` only when `laya-calibrate-now`
+  is still the Job `calibration-job` names, and has completed. It keeps the copy only when its
+  byte count matches the file on the volume, and records the namespace and UID it came from in
+  `calibration.json.job`.
+- `install` refuses a `calibration.json` that is not from the Job `calibration-job` names, or a
+  record from another namespace than the one it would install into. It patches the
+  `calibration.json` key of the `laya-calibration` ConfigMap in place (creating the ConfigMap on a
+  first install), so its labels and annotations stay and no last-applied copy of the file is
+  stored, then restarts laya, which reads the file only at start.
 
 The job writes a file rather than the ConfigMap itself. Writing a ConfigMap would need a
 ServiceAccount token, a Role and a route to the API server; without them the job can change
