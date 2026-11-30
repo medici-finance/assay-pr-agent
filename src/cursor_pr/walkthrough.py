@@ -47,6 +47,9 @@ DEFINITION = re.compile(
     r"|^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)"
     r"|^([A-Z][A-Z0-9_]{2,})\s*(?::[^=]*)?=")
 IDENTIFIER = re.compile(r"[A-Za-z_$][\w$]*")
+# A module named on an import line after a dot or slash: `from .store`, `from app.store`, `require("./store")`.
+# A bare `import logging` names a library as often as a changed file, so it orders nothing.
+QUALIFIED = re.compile(r"[./]([A-Za-z_][\w]*)")
 IMPORT = re.compile(r"^\s*(?:from|import|require|use|using|include|#include|@import)\b|\brequire\s*\(|\bimport\s*\(")
 # Names too common to say that one file uses another.
 COMMON = frozenset("""main init __init__ __main__ self this cls new get set run call test setUp tearDown setup
@@ -66,8 +69,15 @@ def atoms(f):
         added = [line for line in hunk if line.is_added]
         removed = [line for line in hunk if line.is_removed]
         head = [line.target_line_no for line in added]
+        # Where a removal sits: after the last head line the hunk shows before its first removed line.
+        near = 0
+        for line in hunk:
+            if line.is_removed:
+                break
+            if line.target_line_no is not None:
+                near = line.target_line_no
         out.append({"id": atom_id(f.path, hunk), "head": [min(head), max(head)] if head else None,
-                    "near": hunk.target_start, "added": len(added), "removed": len(removed),
+                    "near": near, "added": len(added), "removed": len(removed),
                     "text": [line.value.rstrip("\r\n") for line in (*added, *removed)],
                     # Unchanged lines the hunk shows: a use or import there still ties the change to another file.
                     "context": [line.value.rstrip("\r\n") for line in hunk if line.is_context]})
@@ -125,7 +135,7 @@ def plan(files, head="", base=""):
     defined = {path: {name for name in names if owners[name] == 1} for path, names in defined.items()}
     # Definitions come from changed lines only; uses and imports from every line a hunk shows.
     words = {row["path"]: set(IDENTIFIER.findall("\n".join(shown[row["path"]]))) for row in steps}
-    imports = {row["path"]: set(IDENTIFIER.findall("\n".join(text for text in shown[row["path"]] if IMPORT.search(text))))
+    imports = {row["path"]: set(QUALIFIED.findall("\n".join(text for text in shown[row["path"]] if IMPORT.search(text))))
                for row in steps}
     after = {row["path"]: [] for row in steps}
     for row in steps:
@@ -181,7 +191,11 @@ def order(steps):
             chosen = ready[0]
         else:
             same = [row for row in remaining if priority(row)[0] == earliest]
-            chosen = next((row for row in same if cyclic(row["path"], waiting)), same[0])
+            on_cycle = [row for row in same if cyclic(row["path"], waiting)]
+            # Prefer a file whose every wait is on its own cycle, so only a cycle edge is broken.
+            chosen = next((row for row in on_cycle
+                           if all(reaches(other, row["path"], waiting) for other in waiting[row["path"]])),
+                          (on_cycle or same)[0])
         out.append(chosen)
         remaining.remove(chosen)
         for path in waiting:
@@ -189,17 +203,23 @@ def order(steps):
     return out
 
 
-def cyclic(path, waiting):
-    """Whether `path` waits, directly or through others, on itself."""
-    seen, stack = set(), list(waiting[path])
+def reaches(start, target, waiting):
+    """Whether `start` waits, directly or through others, on `target`."""
+    seen, stack = set(), [start]
     while stack:
         current = stack.pop()
-        if current == path:
-            return True
-        if current not in seen:
-            seen.add(current)
-            stack.extend(waiting.get(current, ()))
+        for other in waiting.get(current, ()):
+            if other == target:
+                return True
+            if other not in seen:
+                seen.add(other)
+                stack.append(other)
     return False
+
+
+def cyclic(path, waiting):
+    """Whether `path` waits, directly or through others, on itself."""
+    return reaches(path, path, waiting)
 
 
 def decide(mode, walkthrough, marker_head, head):
@@ -257,7 +277,13 @@ def remember(state, project, number, head):
             temporary = None
         except OSError:
             # A file system without hard links: create the record exclusively and write it at once.
-            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                if path.stat().st_size:
+                    raise
+                # An empty record a crash left behind: write the head into it.
+                descriptor = os.open(path, os.O_WRONLY | os.O_TRUNC)
             try:
                 with os.fdopen(descriptor, "w") as out:
                     out.write(head + "\n")
@@ -290,7 +316,8 @@ def ranges(row):
     spans = []
     for hunk in row["hunks"]:
         if hunk["head"] is None:
-            spans.append(f"removed after {hunk['near']}" if hunk["near"] else "removed at the top")
+            spans.append(f"removed after {'' if spans or len(row['hunks']) > 1 else 'head line '}{hunk['near']}"
+                         if hunk["near"] else "removed at the top")
         else:
             start, end = hunk["head"]
             spans.append(str(start) if start == end else f"{start}–{end}")
@@ -302,7 +329,9 @@ def ranges(row):
 def step_row(position, row, unreviewed):
     text = f"{position}. {shown_path(row['path'])} ({row['kind']}) +{row['added']} −{row['removed']}"
     single = len(row["hunks"]) == 1 and row["hunks"][0]["head"] is not None and len(set(row["hunks"][0]["head"])) == 1
-    text += " · deleted" if row["deleted"] else f" · head line{'' if single else 's'} {ranges(row)}"
+    removal = len(row["hunks"]) == 1 and row["hunks"][0]["head"] is None
+    label = "" if removal else f"head line{'' if single else 's'} "
+    text += " · deleted" if row["deleted"] else f" · {label}{ranges(row)}"
     if row["after"]:
         verb = "exercises" if row["kind"] == "Tests" else "uses"
         names = ", ".join(shown_path(path) for path in row["after"][:AFTER])

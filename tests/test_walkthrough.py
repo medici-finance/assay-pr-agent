@@ -142,6 +142,33 @@ class PlanTests(unittest.TestCase):
         self.assertEqual([row["path"] for row in plan["unavailable"]], ["a.png", "z.png"])
         self.assertEqual([row["path"] for row in plan["unchanged"]], ["a.py", "z.py"])
 
+    def test_a_cycle_that_waits_on_another_cycle_is_broken_after_it(self):
+        def logic(name, defines, uses):
+            body = f"+def {defines}():\n" + "".join(f"+    {use}()\n" for use in uses)
+            return File(name, f"@@ -0,0 +1,{1 + len(uses)} @@\n" + body, "added")
+        files = [logic("a.py", "aaa_f", ["bbb_f", "xxx_f"]), logic("b.py", "bbb_f", ["aaa_f"]),
+                 logic("x.py", "xxx_f", ["yyy_f"]), logic("y.py", "yyy_f", ["zzz_f"]), logic("z.py", "zzz_f", ["yyy_f"])]
+        plan = walkthrough.plan(files, HEAD)
+        order = [row["path"] for row in plan["steps"]]
+        # Only the cycle edges (b after a, z after y) are given up; a still follows x, and x follows y.
+        self.assertEqual(order, ["b.py", "y.py", "x.py", "a.py", "z.py"])
+        self.assertLess(order.index("x.py"), order.index("a.py"))
+        self.assertLess(order.index("y.py"), order.index("x.py"))
+
+    def test_a_standard_library_import_is_not_a_use_of_a_changed_module(self):
+        local = File("app/logging.py", "@@ -0,0 +1 @@\n+LEVEL = 1\n", "added")
+        user = File("app/api.py", "@@ -0,0 +1 @@\n+import logging\n", "added")
+        self.assertEqual([row["after"] for row in walkthrough.plan([local, user], HEAD)["steps"]], [[], []])
+        relative = File("app/api.py", "@@ -0,0 +1 @@\n+from .logging import setup\n", "added")
+        self.assertEqual(walkthrough.plan([local, relative], HEAD)["steps"][-1]["after"], ["app/logging.py"])
+
+    def test_a_removal_is_placed_after_the_line_before_it(self):
+        removal = File("src/r.py", "@@ -10,5 +10,2 @@\n c10\n c11\n-gone1\n-gone2\n-gone3\n", "modified")
+        top = File("src/t.py", "@@ -1,3 +1,1 @@\n-gone1\n-gone2\n keep\n", "modified")
+        text = walkthrough.section(walkthrough.plan([removal, top], HEAD), 10_000)
+        self.assertIn("` src/r.py ` (Logic) +0 −3 · removed after head line 11\n", text)
+        self.assertIn("` src/t.py ` (Logic) +0 −2 · removed at the top\n", text)
+
     def test_a_logic_cycle_still_comes_before_docs_and_config(self):
         left = File("b.py", "@@ -0,0 +1,2 @@\n+def alpha_one():\n+    beta_two()\n", "added")
         right = File("a.py", "@@ -0,0 +1,2 @@\n+def beta_two():\n+    alpha_one()\n", "added")
@@ -219,6 +246,17 @@ class DecideTests(unittest.TestCase):
             walkthrough.remember(tmp, project, 3, HEAD)
             self.assertEqual(walkthrough.first_head(tmp, project, 3), HEAD)
             self.assertEqual(len(list(path.parent.iterdir())), 1)
+
+    def test_an_empty_record_is_repaired_without_hard_links(self):
+        project = project_from(dict(provider="github", url="https://github.com/acme/app", requester_ids=[7],
+                                    checkout=tempfile.gettempdir()))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = walkthrough.marker(tmp, project, 3)
+            path.parent.mkdir(parents=True)
+            path.write_text("")
+            with patch.object(walkthrough.os, "link", side_effect=PermissionError("no links")):
+                walkthrough.remember(tmp, project, 3, HEAD)
+            self.assertEqual(walkthrough.first_head(tmp, project, 3), HEAD)
 
     def test_a_failed_write_leaves_no_record(self):
         project = project_from(dict(provider="github", url="https://github.com/acme/app", requester_ids=[7],
