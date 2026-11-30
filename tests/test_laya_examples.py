@@ -399,14 +399,14 @@ LAYA_README = Path(__file__).resolve().parent.parent / "laya-service" / "README.
 # CI runs the tests inside the reviewer image, which carries tests/ and k8s/ but not laya-service/.
 @unittest.skipUnless(LAYA_README.is_file(), "laya-service/ is not next to the tests")
 class ReadmeTests(unittest.TestCase):
-    def run_block(self, failing, job="absent", active="", result="Complete", code=None):
+    def run_block(self, failing, job="absent", active="", result="Complete", code=None, export='{"text": "t"}'):
         """Run the README's copy-and-fit block under sh with a stub kubectl; return its calls.
 
         job is an earlier laya-calibrate-now (absent, running, complete, failed), active the
         CronJob's active jobs, result the new job's final condition; code, when given, is the
         exit status the block must end with."""
         readme = LAYA_README.read_text()
-        start = readme.index("```sh\nkubectl apply -n pr-agent -f k8s/laya/calibration-job.yaml")
+        start = readme.index("```sh\n# Apply the job's manifest, put the examples on its volume")
         block = readme[start + len("```sh\n"):readme.index("```", start + 5)]
         with tempfile.TemporaryDirectory() as tmp:
             stub = Path(tmp) / "kubectl"
@@ -414,6 +414,7 @@ class ReadmeTests(unittest.TestCase):
 echo "$*" >> {tmp}/calls
 case "$*" in *"$FAIL"*) exit 1;; esac
 case "$*" in
+  *"cursor-review-laya-examples"*) printf '%s' "$EXPORT"; exit 0;;
   *"get cronjob laya-calibrate"*) echo "$ACTIVE"; exit 0;;
   *"get job laya-calibrate-now --ignore-not-found -o name"*)
     [ -e created ] || [ "$JOB" != absent ] && echo job.batch/laya-calibrate-now; exit 0;;
@@ -430,7 +431,7 @@ exit 0
             stub.chmod(0o755)
             done = subprocess.run(["sh", "-c", block], cwd=tmp, capture_output=True, timeout=30, text=True,
                                   env={**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}", "FAIL": failing,
-                                       "JOB": job, "ACTIVE": active, "RESULT": result})
+                                       "JOB": job, "ACTIVE": active, "RESULT": result, "EXPORT": export})
             if code is not None:
                 self.assertEqual(done.returncode, code, done.stderr)
             return (Path(tmp) / "calls").read_text()
@@ -452,6 +453,12 @@ exit 0
             self.assertNotIn("delete job", calls, kwargs)
             self.assertNotIn("cursor-review-laya-examples", calls, kwargs)
             self.assertNotIn("create job", calls, kwargs)
+        # An export that succeeds with nothing in it never replaces the examples on the volume.
+        calls = self.run_block(failing="no-such-step", export="", code=1)
+        self.assertNotIn("run laya-calibration-files", calls)
+        # The manifest is applied inside the block: a refused apply starts nothing.
+        calls = self.run_block(failing="apply -n pr-agent -f k8s/laya/calibration-job.yaml", code=1)
+        self.assertNotIn("cursor-review-laya-examples", calls)
         # A failed lookup is not "no earlier job": the block stops.
         calls = self.run_block(failing="get job laya-calibrate-now --ignore-not-found", code=1)
         self.assertNotIn("cursor-review-laya-examples", calls)

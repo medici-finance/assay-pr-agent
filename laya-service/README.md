@@ -346,9 +346,8 @@ takes effect on the next restart.
 In Kubernetes, `k8s/laya/calibration-job.yaml` is the job, suspended until there are examples:
 
 ```sh
-kubectl apply -n pr-agent -f k8s/laya/calibration-job.yaml
-# Put the examples on the job's volume through a short-lived pod that mounts it, then start the
-# fit. The steps run in a subshell with set -e, so any failed step (a cut-off export, a short
+# Apply the job's manifest, put the examples on its volume through a short-lived pod that mounts
+# it, then start the fit. The steps run in a subshell with set -e, so any failed step (a cut-off export, a short
 # copy) stops the rest and no job starts; the pod is deleted however they end. The subshell is
 # not tested with && or ||, which would switch set -e off inside it, and your own shell keeps
 # its options.
@@ -356,6 +355,7 @@ kubectl apply -n pr-agent -f k8s/laya/calibration-job.yaml
   set -e
   trap 'kubectl -n pr-agent delete pod laya-calibration-files --ignore-not-found' EXIT
   trap 'exit 130' INT TERM
+  kubectl apply -n pr-agent -f k8s/laya/calibration-job.yaml
   kubectl -n pr-agent delete pod laya-calibration-files --ignore-not-found
   # An earlier job's report would read as this run's, and its pod may still hold the volume:
   # remove a finished one; stop, cancelling nothing, while one still runs. The lookups are plain
@@ -374,6 +374,7 @@ kubectl apply -n pr-agent -f k8s/laya/calibration-job.yaml
   if [ -n "$active" ]; then echo "a laya-calibrate run is active ($active): wait for it" >&2; exit 1; fi
   umask 077
   kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- cursor-review-laya-examples > examples.jsonl
+  test -s examples.jsonl  # an empty export would replace good examples with none
   kubectl -n pr-agent run laya-calibration-files --restart=Never --image=busybox:1.37 \
     --overrides='{"spec":{"securityContext":{"runAsNonRoot":true,"runAsUser":65532,"fsGroup":65532,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"files","image":"busybox:1.37","command":["sleep","3600"],"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}},"volumeMounts":[{"name":"data","mountPath":"/data"}]}],"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"laya-calibration"}}]}}'
   kubectl -n pr-agent wait --for=condition=Ready pod/laya-calibration-files --timeout=120s
