@@ -119,6 +119,13 @@ class ReviewRulesTests(unittest.TestCase):
         self.assertEqual([rule.path for rule in rules], ["src/.assay-review.md"])
         self.assertTrue(report["tree_capped"])
 
+    def test_a_path_that_cannot_be_named_in_utf8_marks_scope_unknown(self):
+        self.write(".assay-review.md", "root")
+        base = self.commit()
+        rules, report = review_rules.load(self.root, self.root, base, {"src/\udcff/app.py"})
+        self.assertEqual([rule.path for rule in rules], [".assay-review.md"])
+        self.assertTrue(report["tree_capped"])
+
     def test_an_empty_rule_file_is_reported_and_a_timeout_is_not_a_missing_base(self):
         self.write("src/.assay-review.md", " \n\t\n")
         base = self.commit()

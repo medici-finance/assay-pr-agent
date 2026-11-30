@@ -226,6 +226,8 @@ class DispositionTests(unittest.TestCase):
                        "https://github.com/acme/app/PULL/7", "https://github.com/acme/app/Pull/7/"):
             with self.subTest(change=change):
                 finding, = self.run_cli(change=change)["findings"]
+        # An upper-case GitLab route is read too, and names another change.
+        self.assertEqual(self.run_cli(change="https://gitlab.example/team/app/-/MERGE_REQUESTS/7")["findings"], [])
         self.assertEqual(self.mark(finding, "fixed", change="HTTPS://github.com/ACME/app/pull/7")["accept_rate"], 100.0)
         self.assertEqual(self.run_cli()["dispositions"]["accept_rate"], 100.0)
 
@@ -340,6 +342,14 @@ class DispositionTests(unittest.TestCase):
                           FROM reviewed_heads""")
         report = self.run_cli()
         self.assertEqual((report["outcomes"], len(report["findings"])), ({"open": 1, "repeated": 0}, 1))
+
+    def test_gitlab_installation_paths_that_differ_in_case_stay_separate_changes(self):
+        upper, lower = ("https://gitlab.example/GitLab/team/app/-/merge_requests/3",
+                        "https://gitlab.example/gitlab/team/app/-/merge_requests/3")
+        outcomes.commit(self.state, outcomes.publication_plan(upper, FIRST, [FINDING], SOURCE, {"app.py"}))
+        self.assertEqual(self.run_cli(change=lower)["findings"], [])
+        listed, = self.run_cli(change="https://GITLAB.example/GitLab/Team/App/-/merge_requests/3")["findings"]
+        self.assertEqual(listed["title"], "First")
 
     def test_a_change_recorded_under_another_spelling_keeps_one_history(self):
         # Rows written before addresses were made canonical keep the form they were recorded under.

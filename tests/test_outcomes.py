@@ -770,6 +770,7 @@ class OutcomeTests(unittest.TestCase):
             cli.publish("org/repo#7", head, report)
             cli.publish("org/repo#7", head, dict(report, outcomes={"open": 1, "repeated": 1}))
         first, later = post.call_args_list
+        self.assertNotIn("Tracked findings", later.args[3])
         self.assertEqual(first, later)
 
     def test_outcome_summary_cannot_crowd_out_a_comment_that_otherwise_fits(self):
@@ -797,6 +798,8 @@ class OutcomeTests(unittest.TestCase):
         self.assertEqual(later["outcomes"], {"open": 1, "repeated": 1})
         # The ledger records a review after its post, so the comment never states its counts.
         self.assertIn("Possible Bug", body)
+        self.assertNotIn("Tracked findings", body)
+        self.assertNotIn("repeat sightings", body)
 
     def test_previewed_counts_never_reach_a_report_before_the_commit(self):
         seen = []
@@ -850,6 +853,7 @@ class OutcomeTests(unittest.TestCase):
                 report, body = self.review(head, ["before()", "suspect()", "after()"], [finding("app.py", 2)], "--post")
                 self.assertEqual((report["state"], report["publication"]), ("reviewed", "posted-or-already-present"))
                 self.assertIn("Possible Bug", body)
+                self.assertNotIn("Tracked findings", body)  # No preview counts in the posted comment.
                 self.assertNotIn("outcomes", report)
 
     def test_failed_publication_does_not_record_or_link_findings(self):

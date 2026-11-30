@@ -27,6 +27,7 @@ class FindingsCapTests(unittest.TestCase):
                                  [{"path": "app.py", "line": 7, "reason": "over the finding limit"}] if count == 7 else [])
 
     def test_the_prompt_advertises_the_cap_the_parser_enforces(self):
+        self.assertEqual(cli.DEFAULT_MAX_FINDINGS, engine.MAX_FINDINGS)  # The CLI's default is the engine's.
         # The default, and a configured cap: the model is asked for at most as many findings as are kept.
         for options, cap in (({}, engine.MAX_FINDINGS), ({"max_findings": 3}, 3)):
             with self.subTest(cap=cap):
