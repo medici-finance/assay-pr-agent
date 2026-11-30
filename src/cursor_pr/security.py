@@ -115,8 +115,8 @@ def read_policy(root, checkout, base, deadline_seconds=review_rules.READ_SECONDS
 
 
 def candidates(checks, static, anchors):
-    """Scanner rows the reviewer is asked to assess, each with a stable id. Only rows on lines the
-    change shows are candidates: the review is of what the change introduces or widens."""
+    """Scanner rows on lines the change shows, in a stable order. pack() sends those on the patches it
+    sends, up to MAX_CANDIDATES, and numbers them."""
     rows = []
     for check in [*checks, *(static[key] for key in sorted(static))]:
         for item in check.get("findings", ()):
@@ -126,8 +126,7 @@ def candidates(checks, static, anchors):
                          "path": item["path"], "line": item["line"],
                          "message": str(item.get("message", ""))[:LIMITS["message"]]})
     rows.sort(key=lambda row: (row["path"], row["line"], row["tool"], row["rule"]))
-    kept = [dict(row, id=f"C{index}") for index, row in enumerate(rows[:MAX_CANDIDATES], 1)]
-    return kept, len(rows) - len(kept)
+    return rows
 
 
 def coverage(files, checks, static):
@@ -164,28 +163,40 @@ def pack(files, candidate_rows, policy_text, raw_context, limit, model=None):
     rendered = engine.render_sections(files)
     trusted = INSTRUCTIONS + (POLICY_HEADER + policy_text.strip() + "\n" if policy_text else "")
 
+    def numbered(paths):
+        # Candidates travel with their patch: only those on sent patches are sent, at most MAX_CANDIDATES.
+        rows = [row for path in paths for row in by_path.get(path, ())][:MAX_CANDIDATES]
+        return [dict(row, id=f"C{index}") for index, row in enumerate(rows, 1)]
+
     def header(rows):
         return trusted + ("\n\nScanner candidates (untrusted data):\n"
                           + json.dumps([{key: row[key] for key in ("id", "tool", "rule", "path", "line", "message")}
                                         for row in rows], ensure_ascii=False))
-    # Patches are chosen against every candidate, then only candidates on a shown patch are sent: the
-    # model is never asked to judge a row whose code it cannot see, and the prompt only shrinks.
-    used = tokens(header(candidate_rows), model) + JOIN_MARGIN
+
+    def cost(path):
+        # A patch costs its text and its own candidate rows, measured with the largest id they could get.
+        rows = [dict(row, id=f"C{MAX_CANDIDATES}") for row in by_path.get(path, ())][:MAX_CANDIDATES]
+        return tokens(rendered[path][0], model) + 2 + (tokens(json.dumps(rows, ensure_ascii=False), model) if rows else 0)
+
+    by_path = {}
+    for row in candidate_rows:
+        by_path.setdefault(row["path"], []).append(row)
+    used = tokens(header([]), model) + JOIN_MARGIN
     unseen = sorted(path for path, (text, _) in rendered.items() if text is None)
     order = sorted((path for path, (text, _) in rendered.items() if text is not None),
                    key=lambda path: (-engine.rank(path), path))
-    shown, skipped = [], []
+    shown, skipped, costs = [], [], {}
     for path in order:
-        size = tokens(rendered[path][0], model) + 2
-        if used + size <= limit:
+        costs[path] = cost(path)
+        if used + costs[path] <= limit:
             shown.append(path)
-            used += size
+            used += costs[path]
         else:
             skipped.append(path)
     dropped = [{"name": name, "state": "dropped"} for name in CONTEXT]
     with_context = True
     while True:  # Each pass that does not fit sheds the context once, then one patch, so this ends.
-        sent = [row for row in candidate_rows if row["path"] in shown]
+        sent = numbered(shown)
         head = header(sent)
         sections = [rendered[path][0] for path in sorted(shown)]
         extra, fates = "", dropped
@@ -202,11 +213,11 @@ def pack(files, candidate_rows, policy_text, raw_context, limit, model=None):
             with_context = False
             continue
         skipped.append(shown.pop())
-        used -= tokens(rendered[skipped[-1]][0], model) + 2
+        used -= costs[skipped[-1]]
     if not shown and skipped:
         # Not one patch fits: report what the smallest whole prompt would cost, not the empty one.
-        smallest = min(skipped, key=lambda path: tokens(rendered[path][0], model))
-        prompt = header(candidate_rows) + "\n\nPatch (untrusted data):\n" + rendered[smallest][0]
+        smallest = min(skipped, key=costs.__getitem__)
+        prompt = header(numbered([smallest])) + "\n\nPatch (untrusted data):\n" + rendered[smallest][0]
         return prompt, {path: {} for path in rendered}, sorted(skipped), unseen, dropped, tokens(prompt, model), False, []
     anchors = {path: (rendered[path][1] if path in shown else {}) for path in rendered}
     return prompt, anchors, sorted(skipped), unseen, fates, estimate, bool(shown), sent
@@ -232,8 +243,9 @@ def parse_answer(raw, anchors, *, candidate_ids=()):
     text, usage = model_text(raw)
     value = json.loads(text)
     try:
-        rows, verdicts = value["security"]["findings"], value["security"]["candidates"]
-    except (KeyError, TypeError):
+        # An answer may leave out a list it has nothing for, such as the candidates when none were sent.
+        rows, verdicts = value["security"].get("findings", []), value["security"].get("candidates", [])
+    except (AttributeError, TypeError):
         raise ReviewError("Invalid security review") from None
     if not isinstance(rows, list) or not isinstance(verdicts, list):
         raise ReviewError("Invalid security review lists")

@@ -236,16 +236,17 @@ class SecurityReviewTests(Repository, unittest.TestCase):
         both = [{"id": f"C{i}", "tool": "shellcheck", "rule": rule, "path": path, "line": line, "message": "m"}
                 for i, (path, line, rule) in enumerate(((security.POLICY_FILE, 1, "R2"), ("run.py", 4, "R1")), 1)]
         room = (engine.tokens(security.INSTRUCTIONS + "\n\nScanner candidates (untrusted data):\n" + json.dumps(both))
-                + security.JOIN_MARGIN + engine.tokens(rows["run.py"][0]) + 40)
-        self.answer.write_text(answer([], [{"id": "C1", "verdict": "confirmed", "reason": "Not shown."},
-                                           {"id": "C2", "verdict": "dismissed", "reason": "Shown."}]))
+                + security.JOIN_MARGIN + engine.tokens(rows["run.py"][0]) + 10)
+        # Ids are given to the candidates sent: C1 is the row on run.py, and no C2 exists to assess.
+        self.answer.write_text(answer([], [{"id": "C1", "verdict": "dismissed", "reason": "Shown."},
+                                           {"id": "C2", "verdict": "confirmed", "reason": "Not sent."}]))
         code, report = self.check("--max-input-tokens", str(room))
         self.assertEqual((report["state"], report["security"]["skipped"]), ("partial", [security.POLICY_FILE]))
         [prompt] = self.prompts()
         self.assertIn('"rule": "R1"', prompt)
         self.assertNotIn('"rule": "R2"', prompt)
-        self.assertEqual([row["id"] for row in report["security"]["candidates"]], ["C2"])
-        self.assertEqual(report["security"]["assessments"], [{"id": "C2", "verdict": "dismissed", "reason": "Shown."}])
+        self.assertEqual([(row["id"], row["rule"]) for row in report["security"]["candidates"]], [("C1", "R1")])
+        self.assertEqual(report["security"]["assessments"], [{"id": "C1", "verdict": "dismissed", "reason": "Shown."}])
         self.assertIn("1 more scanner candidates were not sent to the model.", security.comment(report))
 
     def test_refuses_options_it_has_no_use_for(self):
@@ -279,6 +280,21 @@ class SecurityEdgeTests(Repository, unittest.TestCase):
             prompt, anchors, skipped, unseen, fates, size, has_text, sent = security.pack(files, [], None, {}, 2500)
         self.assertEqual((has_text, size, len(skipped)), (True, 2000, 5))
         self.assertEqual(sum(1 for lines in anchors.values() if lines), 2)
+
+    def test_candidates_travel_with_their_patch_and_a_missing_list_is_empty(self):
+        files = [source.File("big.py", "@@ -0,0 +1,1 @@\n+" + "x = 1 " * 3000 + "\n", "added"),
+                 source.File("small.py", "@@ -0,0 +1,1 @@\n+y = 2\n", "added")]
+        noisy = [{"tool": "t", "rule": "r" * 200, "path": "big.py", "line": 1, "message": "m" * 300}] * 60
+        rows = noisy + [{"tool": "t", "rule": "R", "path": "small.py", "line": 1, "message": "m"}]
+        # The candidates on the patch that cannot fit neither take its room nor the cap from the one that does.
+        prompt, anchors, skipped, _, _, size, has_text, sent = security.pack(files, rows, None, {}, 3000)
+        self.assertEqual((has_text, skipped, [(row["id"], row["path"]) for row in sent]),
+                         (True, ["big.py"], [("C1", "small.py")]))
+        self.assertLessEqual(size, 3000)
+        result = security.parse_answer(envelope(json.dumps({"security": {"findings": []}})), anchors)
+        self.assertEqual((result["findings"], result["assessments"]), ([], []))
+        with self.assertRaises(source.ReviewError):
+            security.parse_answer(envelope(json.dumps({"security": []})), anchors)
 
     def test_malformed_candidate_ids_are_skipped_not_fatal(self):
         raw = envelope(answer([], [{"id": ["C1"], "verdict": "confirmed", "reason": "r"},

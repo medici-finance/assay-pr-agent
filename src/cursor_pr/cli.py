@@ -2171,13 +2171,13 @@ def security_review(args, change, files, all_files, checks, static, qualgen, dri
             policy_report = dict(policy_report, state="withheld", reason=reason)
     rendered = render_sections(files)
     anchors_all = {path: lines for path, (_, lines) in rendered.items()}
-    candidate_rows, candidates_omitted = security.candidates(checks, static, anchors_all)
+    candidate_rows = security.candidates(checks, static, anchors_all)
     scans, unsupported = security.coverage(files, checks, static)
     limit = args.max_input_tokens
     prompt, anchors, skipped, unseen, fates, estimated, has_text, sent = security.pack(
         files, candidate_rows, policy_text, raw, limit, args.model)
-    # Candidates on patches left out for the budget were not sent, so none of them is assessed.
-    candidates_omitted += len(candidate_rows) - len(sent)
+    # Candidates on patches left out for the budget, or past the cap, were not sent and are not assessed.
+    candidates_omitted = len(candidate_rows) - len(sent)
     candidate_rows = sent
     selected = {f.path for f in files}
     omitted = sorted(f.path for f in all_files if f.path not in selected)
