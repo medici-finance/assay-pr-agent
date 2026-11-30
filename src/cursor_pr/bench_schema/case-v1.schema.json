@@ -1,0 +1,79 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "review-bench-case/v1",
+  "title": "review-bench case",
+  "description": "What a reviewer may see of one frozen change: its code, the context available at review time and the frozen artifacts. Labels, later fixes and review threads never go here.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "id", "split", "commands", "source"],
+  "properties": {
+    "schema": {"const": "review-bench-case/v1"},
+    "id": {"$ref": "#/$defs/id"},
+    "split": {"enum": ["development", "holdout"]},
+    "family": {"type": "string", "maxLength": 200, "description": "The PR family, defect or fix/variant group the case belongs to. A split keeps a family on one side."},
+    "about": {"type": "string", "maxLength": 2000},
+    "commands": {
+      "type": "array", "minItems": 1, "uniqueItems": true,
+      "items": {"enum": ["regular", "mid", "max", "security", "visual"]}
+    },
+    "source": {
+      "type": "object", "additionalProperties": false,
+      "minProperties": 1, "maxProperties": 1,
+      "properties": {
+        "files": {
+          "type": "object", "additionalProperties": false, "required": ["base", "head"],
+          "properties": {
+            "history": {
+              "type": "array", "maxItems": 200,
+              "items": {
+                "type": "object", "additionalProperties": false, "required": ["message", "files"],
+                "properties": {
+                  "message": {"type": "string", "minLength": 1, "maxLength": 2000},
+                  "author": {"type": "string", "pattern": "^[^<>\\n]+ <[^<>\\n]+>$"},
+                  "date": {"type": "string", "format": "date-time"},
+                  "files": {"$ref": "#/$defs/files"},
+                  "removed": {"$ref": "#/$defs/paths"}
+                }
+              }
+            },
+            "base": {"$ref": "#/$defs/files"},
+            "head": {"$ref": "#/$defs/files"},
+            "removed": {"$ref": "#/$defs/paths"},
+            "message": {"type": "string", "minLength": 1, "maxLength": 2000}
+          }
+        },
+        "git": {
+          "type": "object", "additionalProperties": false, "required": ["repository", "base", "head"],
+          "properties": {
+            "repository": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", "description": "'self' for the repository that holds the suite, or a name the operator maps with --repository NAME=PATH."},
+            "base": {"$ref": "#/$defs/sha"},
+            "head": {"$ref": "#/$defs/sha"}
+          }
+        }
+      }
+    },
+    "context": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "title": {"type": "string", "maxLength": 1000},
+        "description": {"type": "string", "maxLength": 20000},
+        "description_truncated": {"type": "boolean"},
+        "target_is_default_branch": {"type": "boolean"}
+      }
+    },
+    "artifacts": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "scanners": {"type": "array", "items": {"type": "object"}}
+      }
+    },
+    "history_cutoff": {"type": "string", "description": "When the evidence was frozen. Git sources hold only the ancestry of base and head, so nothing later is readable either way."}
+  },
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,79}$"},
+    "sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "path": {"type": "string", "minLength": 1, "maxLength": 300, "pattern": "^(?!/)(?!.*(^|/)\\.\\.?(/|$))(?!\\.git(/|$))[^\\x00-\\x1f\\\\]+$"},
+    "paths": {"type": "array", "items": {"$ref": "#/$defs/path"}},
+    "files": {"type": "object", "propertyNames": {"$ref": "#/$defs/path"}, "additionalProperties": {"type": "string"}}
+  }
+}

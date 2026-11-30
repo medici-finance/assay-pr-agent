@@ -1,0 +1,23 @@
+{
+ "schema": "review-bench-stub/v1",
+ "case": "regular-off-by-one",
+ "answers": {
+  "regular": [
+   {
+    "review": {
+     "key_issues_to_review": [
+      {
+       "relevant_file": "app.py",
+       "start_line": 3,
+       "end_line": 3,
+       "severity": "high",
+       "issue_header": "Index past the end",
+       "issue_content": "The range now ends at len(items) + 1, so items[i] reads one past the end and raises IndexError on every call.",
+       "relevant_code": "    for i in range(len(items) - count, len(items) + 1):"
+      }
+     ]
+    }
+   }
+  ]
+ }
+}

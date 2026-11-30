@@ -1,0 +1,20 @@
+{
+ "schema": "review-bench-label/v1",
+ "case": "pr-123-follow-up",
+ "defects": [
+  {
+   "id": "D1",
+   "path": "src/cursor_pr/outcomes.py",
+   "lines": [
+    217,
+    217
+   ],
+   "severity": "medium",
+   "note": "merge() treated a change only in `anchored` as a conflict and left both sightings open (false conflict)."
+  }
+ ],
+ "later_fix": {
+  "pull_request": 130,
+  "review": "https://github.com/medici-finance/assay-pr-agent/pull/123#issuecomment-7263463633"
+ }
+}
