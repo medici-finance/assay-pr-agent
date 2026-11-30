@@ -130,7 +130,8 @@ spec:
                 # Under a directory named by this Job's UID, so calibrate.sh fetch reads
                 # exactly the result of the job it names (Kubernetes 1.27 or later labels
                 # the pod with it). A scheduled run's result stays at /data/<its UID>/;
-                # calibrate.sh fetches only laya-calibrate-now's.
+                # calibrate.sh fetches only laya-calibrate-now's, and calibrate.sh prune
+                # removes the directories whose Job is gone (ttlSecondsAfterFinished).
                 - --out=/data/$(JOB_UID)/calibration.json
                 # One request at a time: the service runs one forward pass at once
                 # (LAYA_MAX_CONCURRENT=1) and the reviewer may be using it too.
