@@ -1,5 +1,6 @@
 import argparse
 import contextlib
+import inspect
 import io
 import json
 import os
@@ -250,6 +251,35 @@ class StubRunTests(unittest.TestCase):
             write_suite(tmp, [case("a", source={"files": {"base": {"Foo.py": "x"}, "head": {"foo.py": "y"}}})], [label("a")])
             with self.assertRaisesRegex(bench.BenchError, "only in case"):
                 bench.load_suite(tmp)
+
+    def test_an_impossible_history_date_is_a_suite_error(self):
+        for date in ("2026-02-30T00:00:00Z", "yesterday"):
+            files = {"history": [{"message": "m", "files": {"a.py": "x"}, "date": date}], "base": {}, "head": {"b.py": "y"}}
+            with self.subTest(date=date), tempfile.TemporaryDirectory() as tmp:
+                write_suite(tmp, [case("a", source={"files": files})], [label("a")])
+                with self.assertRaisesRegex(bench.BenchError, "date"):
+                    bench.load_suite(tmp)
+
+    def test_the_claim_controls_change_no_behaviour_beyond_the_retry(self):
+        # A benign control must be benign: the head retries a fixed number of times and has no new parameter
+        # through which a caller could make it return None.
+        suite = bench.load_suite(DEVELOPMENT)
+        for ident in ("claims-tests-claimed-no-tests", "claims-tests-present"):
+            with self.subTest(case=ident):
+                namespace = {}
+                exec(suite.cases[ident]["source"]["files"]["head"]["fetch.py"], namespace)
+                self.assertEqual(list(inspect.signature(namespace["fetch"]).parameters), ["client", "url"])
+
+                class Client:
+                    calls = 0
+
+                    def get(self, url):
+                        self.calls += 1
+                        if self.calls < 3:
+                            raise TimeoutError
+                        return url
+
+                self.assertEqual(namespace["fetch"](Client(), "u"), "u")
 
     def test_a_path_that_is_a_file_and_a_directory_is_a_suite_error(self):
         for files in ({"history": [{"message": "m", "files": {"a": "x"}}], "base": {"a/b.py": "y"}, "head": {}},
@@ -755,6 +785,10 @@ class ScoringTests(unittest.TestCase):
         self.assertTrue(bench.assertion(report, {"field": "coverage.reviewed", "at_least": 2}))
         self.assertFalse(bench.assertion(report, {"field": "missing", "equals": None}))
         self.assertFalse(bench.assertion(None, {"field": "state", "at_most": 1}))
+        # Every value a bound reads must be a number within it.
+        self.assertFalse(bench.assertion({"v": [2, "unavailable"]}, {"field": "v[*]", "at_least": 1}))
+        self.assertFalse(bench.assertion({"v": [2, True]}, {"field": "v[*]", "at_most": 5}))
+        self.assertTrue(bench.assertion({"v": [2, 3]}, {"field": "v[*]", "at_least": 1}))
         # A number never takes part in a substring check: the assertion fails, the run goes on.
         self.assertFalse(bench.assertion({"state": "reviewed"}, {"field": "state", "contains": 5}))
         self.assertFalse(bench.assertion({"n": 5}, {"field": "n", "contains": "5"}))
@@ -845,6 +879,17 @@ class ScoringTests(unittest.TestCase):
             suite = bench.load_suite(Path(tmp) / "suite")
             runs = bench.external_runs(suite, "other", external, ["security"])
         self.assertEqual((runs[0]["score"]["tp"], runs[0]["score"]["fp"]), (1, 0))
+
+    def test_an_external_reviewer_answers_only_for_the_commands_a_case_runs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write_suite(Path(tmp) / "suite", [case("a", commands=["regular"])],
+                        [label("a", defects=[{"id": "D1", "path": "a.py", "lines": [1, 1], "commands": ["security"]}])])
+            external = Path(tmp) / "ext"
+            external.mkdir()
+            (external / "a.json").write_text(json.dumps({"findings": []}))
+            runs = bench.external_runs(bench.load_suite(Path(tmp) / "suite"), "other", external, ["regular", "security"])
+        # The case is never reviewed for security, so its security-only defect is not the external reviewer's miss.
+        self.assertEqual((runs[0]["score"]["defects"], runs[0]["score"]["fn"]), (0, 0))
 
     def test_external_results_of_unselected_cases_are_not_read(self):
         with tempfile.TemporaryDirectory() as tmp:

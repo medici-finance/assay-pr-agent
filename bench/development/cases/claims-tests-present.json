@@ -13,7 +13,7 @@
     "fetch.py": "def fetch(client, url):\n    return client.get(url)\n"
    },
    "head": {
-    "fetch.py": "def fetch(client, url, attempts=3):\n    for attempt in range(attempts):\n        try:\n            return client.get(url)\n        except TimeoutError:\n            if attempt == attempts - 1:\n                raise\n",
+    "fetch.py": "ATTEMPTS = 3\n\n\ndef fetch(client, url):\n    for attempt in range(ATTEMPTS):\n        try:\n            return client.get(url)\n        except TimeoutError:\n            if attempt == ATTEMPTS - 1:\n                raise\n",
     "tests/test_fetch.py": "from fetch import fetch\n\n\ndef test_retries():\n    assert fetch\n"
    },
    "message": "Retry fetch on timeouts"
