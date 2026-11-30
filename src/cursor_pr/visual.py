@@ -473,7 +473,7 @@ def limited_rows(rows, allowance):
     return kept
 
 
-def comment(report, evidence=(), *, receipt_lines=()):
+def comment(report, evidence=(), *, receipt_lines=(), attribution=True):
     """The posted comment: the map, then the model's reading of it, then the zero-token evidence."""
     label = LABELS[report.get("provider", "cursor")]
     body = [f"{label} visual review of {report['head']}", report["state"], ""]
@@ -508,7 +508,8 @@ def comment(report, evidence=(), *, receipt_lines=()):
         body += ["", f"{label} could not complete the review."]
     else:
         body += ["", "No changed file has text the model can read."]
-    footer = receipt.footer(receipt_lines)
+    # attribution=False: the plain line, which the retry keys are fitted with.
+    footer = receipt.footer(receipt_lines, report.get("receipt") if attribution else None)
     diff_map = report.get("map", {})
     # Each list names what was kept from the model or is named nowhere else: a file outside the
     # review, one its own header kept back, one sent without text and not known to be code, a
