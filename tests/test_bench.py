@@ -223,8 +223,15 @@ class StubRunTests(unittest.TestCase):
 
 
     def test_a_case_that_cannot_be_written_fails_alone(self):
-        rows = [case("clash", source={"files": {"base": {"a": "x"}, "head": {"a/b": "y"}}}), case("fine")]
-        with tempfile.TemporaryDirectory() as tmp:
+        rows = [case("clash", source={"files": {"base": {"a": "x"}, "head": {"unwritable": "y"}}}), case("fine")]
+        real = bench.write_files
+
+        def write_files(repo, files, removed=()):
+            if "unwritable" in files:
+                raise PermissionError("cannot write")
+            return real(repo, files, removed)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(bench, "write_files", side_effect=write_files):
             write_suite(tmp, rows, [label("clash"), label("fine")])
             code, _, _ = run("run", "--suite", tmp, "--out", str(Path(tmp) / "out"))
             results = json.loads((Path(tmp) / "out" / "results.json").read_text())
@@ -232,6 +239,14 @@ class StubRunTests(unittest.TestCase):
         self.assertEqual(results["scorecard"]["regular"]["outcomes"], {"failed": 1, "reviewed": 1})
         failed = next(r for r in results["runs"] if r["case"] == "clash")
         self.assertIn("could not build the case", failed["reason"])
+
+    def test_a_path_that_is_a_file_and_a_directory_is_a_suite_error(self):
+        for files in ({"history": [{"message": "m", "files": {"a": "x"}}], "base": {"a/b.py": "y"}, "head": {}},
+                      {"base": {"a/x.py": "x"}, "head": {"a": "y"}}):
+            with self.subTest(files=files), tempfile.TemporaryDirectory() as tmp:
+                write_suite(tmp, [case("a", source={"files": files})], [label("a")])
+                with self.assertRaisesRegex(bench.BenchError, "a file and a directory"):
+                    bench.load_suite(tmp)
 
     def test_a_removed_file_that_is_not_there_is_a_suite_error(self):
         for files in ({"base": {"a.py": "x"}, "head": {}, "removed": ["b.py"]},
@@ -457,6 +472,17 @@ class IsolationTests(unittest.TestCase):
                 code, _, err = run("run", "--suite", str(DEVELOPMENT), "--real", "--token-cap", "10", "--cache-dir", tmp)
         self.assertEqual(code, 2)
         self.assertIn("holds answers of a stub:cursor run", err)
+
+    def test_labels_are_also_recognised_as_their_repository_stores_them(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            git(root, "init", "-q")
+            (root / ".gitattributes").write_text("*.json text eol=crlf\n")
+            suite = write_suite(root / "s", [case("a")], [label("a")])
+            raw = (suite / "labels" / "a.json").read_bytes()
+            (suite / "labels" / "a.json").write_bytes(raw.replace(b"\n", b"\r\n") + b"\r\n")
+            stored = git(root, "hash-object", "--", "s/labels/a.json")
+            self.assertIn(stored, bench.secret_blobs(bench.load_suite(suite)))
 
     def test_the_suite_is_hidden_in_every_mapped_repository(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -744,9 +770,19 @@ class ScoringTests(unittest.TestCase):
         with self.assertRaisesRegex(bench.BenchError, "interrupted or incomplete"):
             bench.compare(results("x", 1), short)
         self.assertTrue(bench.compare(partial, results("x", 1), allow_partial=True)["partial"])
-        whole = results("x", 1, runs=(("a", "regular"), ("b", "regular")))
-        cut = dict(results("x", 1), interrupted=True)
-        self.assertTrue(bench.compare(whole, cut, allow_partial=True)["partial"])
+        def run_of(case, tp):
+            return {"case": case, "command": "regular", "outcome": "reviewed",
+                    "score": {"defects": 1, "tp": tp, "fp": 0, "fn": 1 - tp, "severity_agreed": 0}}
+        whole = dict(results("x", 1), runs=[run_of("a", 1), run_of("b", 0)])
+        whole["scorecard"] = bench.scorecard(whole["runs"])
+        cut = dict(results("x", 1), runs=[run_of("a", 1)], interrupted=True)
+        cut["scorecard"] = bench.scorecard(cut["runs"])
+        compared = bench.compare(whole, cut, allow_partial=True)
+        # Only the replay both made is compared, so a smaller selection shows no change at all.
+        self.assertEqual((compared["partial"], compared["shared_runs"], compared["changes"]["regular"]), (True, 1, {}))
+        subset = dict(results("x", 1), runs=[run_of("a", 1)])
+        subset["scorecard"] = bench.scorecard(subset["runs"])
+        self.assertTrue(bench.compare(whole, subset, allow_partial=True)["partial"])
         with self.assertRaisesRegex(bench.BenchError, "different cases or commands"):
             bench.compare(whole, dict(results("x", 1, runs=(("c", "regular"),)), interrupted=True), allow_partial=True)
         stubbed = results("x", 1)

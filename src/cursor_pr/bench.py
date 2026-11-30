@@ -154,6 +154,12 @@ def check_case(case, where):
                 if name not in present or name in entry["files"]:
                     raise BenchError(f"{where}: removed file {name!r} is not there to remove")
                 present.discard(name)
+            present |= set(entry["files"])
+            for name in present:
+                parts = name.split("/")
+                for depth in range(1, len(parts)):
+                    if "/".join(parts[:depth]) in present:
+                        raise BenchError(f"{where}: {'/'.join(parts[:depth])!r} is a file and a directory at once")
 
 
 def load_suite(directory):
@@ -335,11 +341,18 @@ def secret_blobs(suite):
     both. A replay whose objects include one of them could show the reviewer the answers."""
     paths = [*(suite.directory / "labels").glob("*.json"), *(suite.directory / "stubs").glob("*.json"),
              *((suite.directory / entry["path"]).resolve() for entry in suite.meta.get("imports", []))]
-    blobs = []
+    blobs = set()
     for path in sorted(set(paths)):
         data = path.read_bytes()
-        blobs.append(hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest())
-    return blobs
+        blobs.add(hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest())
+        # And as the suite's own repository would store it, after its end-of-line and clean filters.
+        try:
+            stored = git(path.parent, "hash-object", "--", path.name, check=False)
+        except (Unavailable, OSError, subprocess.SubprocessError):
+            stored = ""
+        if len(stored) == 40:
+            blobs.add(stored)
+    return sorted(blobs)
 
 
 def self_repository(suite):
@@ -523,11 +536,11 @@ def run_case(case, label, stub, command, options, workdir, allowance):
         try:
             state = report.get("state")
             record.update(outcome=state if isinstance(state, str) and state else "failed", **observed(report))
-            if calls and not record["model_invocations"]:
-                # A report that left out its calls still spent the ones this replay saw.
+            if len(calls) > record["model_invocations"]:
+                # A report that left out some of its calls still spent every one this replay saw.
                 record["model_invocations"] = len(calls)
-                record["estimated_input_tokens"] = record["estimated_input_tokens"] or sum(
-                    call["estimated_input_tokens"] for call in calls)
+                record["estimated_input_tokens"] = max(record["estimated_input_tokens"] or 0,
+                                                       sum(call["estimated_input_tokens"] for call in calls))
             if report.get("error"):
                 record["reason"] = str(report["error"])[:500]
             return score(record, report, label)
@@ -1169,14 +1182,21 @@ def compared(baseline, candidate, allow_partial=False):
     if replayed[0] != replayed[1] and not nested:
         raise BenchError("the two results replayed different cases or commands: run both with the same --case "
                          "and --command selection before comparing")
+    cards = [baseline["scorecard"], candidate["scorecard"]]
+    if replayed[0] != replayed[1]:
+        # Only the replays both made are compared, scored again: a smaller selection is not a change in quality.
+        shared = replayed[0] & replayed[1]
+        cards = [scorecard([run for run in results["runs"] if (run["case"], run["command"]) in shared])
+                 for results in (baseline, candidate)]
     rows = {}
-    for name in sorted(set(baseline["scorecard"]) | set(candidate["scorecard"])):
-        old, new = flat(baseline["scorecard"].get(name, {})), flat(candidate["scorecard"].get(name, {}))
+    for name in sorted(set(cards[0]) | set(cards[1])):
+        old, new = flat(cards[0].get(name, {})), flat(cards[1].get(name, {}))
         rows[name] = {key: {"baseline": old.get(key), "candidate": new.get(key)}
                       for key in sorted(set(old) | set(new)) if old.get(key) != new.get(key)}
     side = lambda results: {"mode": results["mode"], "agent_version": results["agent_version"],  # noqa: E731
                             "options": results.get("options")}
-    return {"roster": baseline["suite"]["digest"], "partial": any(cut), "baseline": side(baseline),
+    return {"roster": baseline["suite"]["digest"], "partial": any(cut) or replayed[0] != replayed[1],
+            "shared_runs": len(replayed[0] & replayed[1]), "baseline": side(baseline),
             "candidate": side(candidate), "changes": rows}
 
 
