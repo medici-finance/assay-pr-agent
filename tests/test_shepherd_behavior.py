@@ -150,7 +150,8 @@ class ShepherdBehaviorTests(unittest.TestCase):
         after = replace(self.snap, behavior=((*case, "success"),))
         self.assertIn("Behavior evidence:", behavior.evidence(record, after))
         for status, text in (("pending", "pending"), ("untrusted-config", "target branch"),
-                             ("untrusted-variables", "pipeline variables"), ("untrusted-source", "push or a merge")):
+                             ("untrusted-variables", "pipeline variables"), ("untrusted-source", "push or a merge"),
+                             ("untrusted-age", "created after")):
             with self.subTest(candidate=status):
                 receipt = behavior.evidence(record, replace(after, behavior_status=status))
                 self.assertNotIn("Behavior evidence:", receipt)

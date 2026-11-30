@@ -13,7 +13,7 @@ import httpx
 from cursor_pr.checks import PYTHON_GRAMMAR
 from cursor_pr.config import Project
 from cursor_pr.poll import private_result
-from cursor_pr.shepherd_forge import Forge, Handoff, Snapshot
+from cursor_pr.shepherd_forge import Forge, Handoff, Pending, Snapshot
 from cursor_pr.shepherd_git import Workspace
 from cursor_pr.shepherd_queue import ShepherdQueue
 from cursor_pr.shepherd_worker import Worker
@@ -172,14 +172,17 @@ class WorkerTests(unittest.TestCase):
         propose.return_value = Mock(status="proposed", patch=b"patch")
         reads = []
 
-        def snapshot(number):
-            reads.append(number)
+        def snapshot(number, **options):
+            reads.append(options.get("targeted_deadline"))
             return pending if len(reads) == 3 else self.snap  # The third read is the baseline.
 
         self.forge.snapshot.side_effect = snapshot
         self.worker.process(self.job)
         baseline = self.record()["behavior_parent"]
         self.assertEqual((baseline["checks"], baseline["status"]), ([list((*check, "failure"))], ""))
+        # The second read of the parent spends what is left of the first read's budget.
+        self.assertIsNotNone(reads[2])
+        self.assertEqual(reads[2], reads[3])
 
     @patch("cursor_pr.shepherd_worker.propose")
     def test_a_kept_baseline_is_not_read_again(self, propose):
@@ -776,10 +779,12 @@ class ForgeTests(unittest.TestCase):
 
     def test_gitlab_targeted_evidence_reads_only_the_exact_job_artifact(self):
         project = Project("gitlab", "https://gitlab.example/g/r", "g/r", Path("/tmp"), frozenset({1}))
-        forge = Forge(project, "unused", True, "work/", set(), targeted={"test/focus": ["loader", "reject"]})
+        forge = Forge(project, "unused", True, "work/", set(), targeted={"test/focus": ["loader", "reject"]},
+                      trust_record=self.trust_record())
         self.addCleanup(forge.client.close)
         head, base = "a"*40, "b"*40
-        pipeline = dict(sha=head, id=9, project_id=3, status="success", source="merge_request_event")
+        pipeline = dict(sha=head, id=9, project_id=3, status="success", source="merge_request_event",
+                        created_at="2026-06-01T00:00:00.000Z")
         job = dict(id=21, name="focus", stage="test", pipeline={"id": 9}, commit={"id": head},
                    status="success", allow_failure=False)
         path = "/jobs/21/artifacts/assay-regression.json"
@@ -810,13 +815,62 @@ class ForgeTests(unittest.TestCase):
         self.assertEqual(forge.gitlab_snapshot(1, trusted).behavior, ())
         self.assertNotIn("/pipelines/9/jobs?per_page=100", [call.args[0] for call in forge.get.call_args_list])
 
+    def trust_record(self, since="2026-01-01T00:00:00+00:00"):
+        directory = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(directory, ignore_errors=True))
+        record = directory / "gitlab-trust"
+        if since is not None:
+            record.write_text(since + "\n")
+        return record
+
+    def test_gitlab_targeted_evidence_counts_only_pipelines_created_after_trust_was_observed(self):
+        # Review of 7647ae7 follow-up (trust check timing): a pipeline that ran before the settings were
+        # trusted could have used a source-branch definition or a variable.
+        forge, rows, project = self.gitlab_targeted()
+        forge.get = Mock(side_effect=lambda path, **_: rows[path])
+        pipeline = rows["/merge_requests/1"]["head_pipeline"]
+        self.assertEqual(len(forge.gitlab_snapshot(1, project).behavior), 1)
+        for created in ("2025-12-31T23:59:59Z", None, "not a time"):
+            with self.subTest(created=created):
+                pipeline["created_at"] = created
+                snapshot = forge.gitlab_snapshot(1, project)
+                self.assertEqual((snapshot.behavior, snapshot.behavior_status), ((), "untrusted-age"))
+        # The worker records when it first sees the trusted settings; earlier pipelines never count.
+        forge.trust_record.unlink()
+        pipeline["created_at"] = "2026-06-01T00:00:00Z"
+        snapshot = forge.gitlab_snapshot(1, project)
+        self.assertEqual(snapshot.behavior_status, "untrusted-age")
+        self.assertTrue(forge.trust_record.exists())
+        # Untrusted settings clear the record, so trusting them again starts a new observation.
+        forge.gitlab_snapshot(1, dict(project, ci_config_path=".gitlab-ci.yml"))
+        self.assertFalse(forge.trust_record.exists())
+
+    def test_a_trickling_targeted_body_cannot_outlast_the_snapshot_deadline(self):
+        # Review of 7647ae7 (medium, Snapshot deadline): a body sent a few bytes at a time kept each read alive.
+        import time as clock
+
+        class Trickle(httpx.SyncByteStream):
+            def __iter__(self):
+                while True:
+                    clock.sleep(0.05)
+                    yield b" "
+
+        forge, rows, project = self.gitlab_targeted()
+        forge.client = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, stream=Trickle())))
+        self.addCleanup(forge.client.close)
+        started = clock.monotonic()
+        with self.assertRaises(Pending):
+            forge.targeted_get("/jobs/21/artifacts/assay-regression.json", started + 0.4)
+        self.assertLess(clock.monotonic() - started, 1.0)
+
     def gitlab_targeted(self, producers=("focus",)):
         project = Project("gitlab", "https://gitlab.example/g/r", "g/r", Path("/tmp"), frozenset({1}))
         forge = Forge(project, "unused", True, "work/", set(),
-                      targeted={f"test/{name}": ["loader", name] for name in producers})
+                      targeted={f"test/{name}": ["loader", name] for name in producers}, trust_record=self.trust_record())
         self.addCleanup(forge.client.close)
         head, base = "a"*40, "b"*40
-        pipeline = dict(sha=head, id=9, project_id=3, status="success", source="merge_request_event")
+        pipeline = dict(sha=head, id=9, project_id=3, status="success", source="merge_request_event",
+                        created_at="2026-06-01T00:00:00.000Z")
         jobs = [dict(id=21 + index, name=name, stage="test", pipeline={"id": 9}, commit={"id": head},
                      status="success", allow_failure=False) for index, name in enumerate(producers)]
         rows = {"/merge_requests/1": dict(iid=1, state="opened", source_project_id=3, target_project_id=3,

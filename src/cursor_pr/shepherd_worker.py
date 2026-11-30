@@ -62,10 +62,10 @@ class Worker:
     def path(self, job):
         return self.directory / journal_name(job)
 
-    def check(self, job, snapshot):
+    def check(self, job, snapshot, deadline=None):
         if self.authorized_actor(job) is None:
             raise Handoff("Adoption has stopped or the requester lost access.")
-        live = self.forge.snapshot(job[1])
+        live = self.forge.snapshot(job[1]) if deadline is None else self.forge.snapshot(job[1], targeted_deadline=deadline)
         if replace(live, behavior=(), behavior_status="") != replace(snapshot, behavior=(), behavior_status=""):
             raise Handoff("The change or its evidence moved during this operation.")
         return live
@@ -244,12 +244,14 @@ class Worker:
                     resolved = resolved_groups(groups, repo.repo, snap.head, commit, result.path)
                     update = {"repaired_feedback": feedback_keys,
                               "repaired_setting_groups": sorted(known_groups | resolved)}
-                verified = self.check(job, snap)
+                # The parent's targeted reads, including the one more read below, share one budget.
+                parent_deadline = time.monotonic() + Forge.TARGETED_SECONDS if self.forge.targeted else None
+                verified = self.check(job, snap, parent_deadline)
                 earlier = record.get("behavior_parent")
                 keep = bool(earlier) and earlier["candidate"] == verified.head and earlier["base"] == verified.base
                 if kind == "repair" and self.forge.targeted and not keep and verified.behavior_status == "pending":
                     # The parent is never read again once the candidate is pushed: give its results one more read.
-                    verified = self.check(job, snap)
+                    verified = self.check(job, snap, parent_deadline)
                 if kind == "repair" and self.forge.targeted:
                     if keep:
                         # A further repair of our own candidate keeps the original parent as the baseline.
@@ -564,7 +566,8 @@ def main():
                 from urllib.parse import urlsplit
                 url = relay["REVIEW_GITLAB_LOCAL_ORIGIN"] + urlsplit(url).path
                 ca = relay["REVIEW_GITLAB_LOCAL_CA"]
-        forge = Forge(project, token, verify, prefix, set(required), targeted=targeted, targeted_paths=evidence_paths)
+        forge = Forge(project, token, verify, prefix, set(required), targeted=targeted, targeted_paths=evidence_paths,
+                      trust_record=directory / (hashlib.sha256(project.key.encode()).hexdigest() + ".gitlab-trust"))
         stack.callback(forge.client.close)
         worker = Worker(queue, forge, directory, lambda path: Workspace(path, url, token, forge.github, ca),
                         budget, total, attempts, frozenset(paths))
