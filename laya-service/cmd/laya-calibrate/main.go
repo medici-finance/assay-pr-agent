@@ -68,6 +68,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, e env) in
 	// written, and remove an earlier run's file before anything else can fail. That file was never
 	// installed (the service reads a ConfigMap), and after this run a file at --out must be this
 	// run's result or nothing.
+	// The job writes under a directory named by its Job UID, made here on its first run.
+	if err := os.MkdirAll(filepath.Dir(opts.out), 0o700); err != nil {
+		fmt.Fprintf(stderr, "laya-calibrate: --out %s cannot be written: %v\n", opts.out, err)
+		return exitInvalid
+	}
 	if info, err := os.Stat(opts.out); err == nil && info.IsDir() {
 		fmt.Fprintf(stderr, "laya-calibrate: --out %s is a directory\n", opts.out)
 		return exitInvalid

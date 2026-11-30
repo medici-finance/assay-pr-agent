@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -180,6 +181,23 @@ class ForgeStatusRequestTests(unittest.TestCase):
              (patch.object(cli, "review", side_effect=model) if model else contextlib.nullcontext()):
             report, code = cli.run_request(args)
         return report, code, posts, desk
+
+    def test_automatic_gate_follows_gitlab_pipeline_lookup_and_runs_again_before_retry(self):
+        args = SimpleNamespace(change=SLUG + "#7", estimate=False, forge_status=True,
+                               forge_project=project_from(dict(provider="gitlab", url="https://gitlab.example/" + SLUG,
+                                                               checkout=str(self.root), requester_ids=[7])))
+        value = review() | {"source": SITES["gitlab"]}
+        self.first = [409]
+
+        def gate():
+            methods = [request.method for request in self.requests]
+            self.assertIn("GET", methods)
+            if "POST" in methods:
+                raise source.ReviewError("Automatic review eligibility changed")
+
+        with patch.object(forge_status.time, "sleep"), self.assertLogs("cursor_pr.forge_status", level="WARNING"):
+            self.assertEqual(forge_status.outcome(args, value, before_post=gate), "failed")
+        self.assertEqual([request.method for request in self.requests], ["GET", "POST"])
 
     def test_posts_one_check_run_or_one_commit_status(self):
         for provider in SITES:

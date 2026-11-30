@@ -68,6 +68,11 @@ def complete_review(review, head):
             and isinstance(review.get("findings"), list) and not review.get("omitted_findings"))
 
 
+def open_policy_findings(review):
+    # A governance finding needs a maintainer: it neither leaves a head ready nor funds an edit.
+    return isinstance(review, dict) and bool(review.get("policy_findings"))
+
+
 def corroborated_review(review, head):
-    return (complete_review(review, head) and bool(review["findings"])
+    return (complete_review(review, head) and bool(review["findings"]) and not open_policy_findings(review)
             and all(corroborated(item, head) for item in review["findings"]))
