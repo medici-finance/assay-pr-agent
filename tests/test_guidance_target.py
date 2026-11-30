@@ -13,6 +13,19 @@ from cursor_pr import guidance_target
 from cursor_pr.config import project_from
 
 
+def with_path(values):
+    """A cleared environment still needs PATH: Git may live outside os.defpath, as in the image."""
+    return {**values, **({"PATH": os.environ["PATH"]} if "PATH" in os.environ else {})}
+
+
+class WithPathTests(unittest.TestCase):
+    def test_path_is_kept_only_when_it_is_set(self):
+        with patch.dict(os.environ, {"PATH": "/opt/git/bin"}):
+            self.assertEqual(with_path({"A": "1"}), {"A": "1", "PATH": "/opt/git/bin"})
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(with_path({"A": "1"}), {"A": "1"})
+
+
 class GuidanceTargetTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -73,15 +86,15 @@ class GuidanceTargetTests(unittest.TestCase):
                                                       "head": {"repo": {"full_name": "acme/app"}}}}))
         args = SimpleNamespace(change=None, ci=True, base=None)
         github = {"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "pull_request", "GITHUB_EVENT_PATH": str(event)}
-        with patch.dict(os.environ, github, clear=True):
+        with patch.dict(os.environ, with_path(github), clear=True):
             self.assertIsNone(guidance_target.withheld(args, SimpleNamespace(base="a" * 40), self.root))
         gitlab = {"CI_PIPELINE_SOURCE": "merge_request_event", "CI_MERGE_REQUEST_TARGET_BRANCH_NAME": "release",
                   "CI_DEFAULT_BRANCH": "main", "CI_PROJECT_ID": "5", "CI_MERGE_REQUEST_PROJECT_ID": "5",
                   "CI_MERGE_REQUEST_SOURCE_PROJECT_ID": "5"}
-        with patch.dict(os.environ, gitlab, clear=True):
+        with patch.dict(os.environ, with_path(gitlab), clear=True):
             self.assertEqual(guidance_target.withheld(args, SimpleNamespace(base="b" * 40), self.root),
                              guidance_target.NOT_DEFAULT)
-        with patch.dict(os.environ, {"CI_PIPELINE_SOURCE": "merge_request_event"}, clear=True):
+        with patch.dict(os.environ, with_path({"CI_PIPELINE_SOURCE": "merge_request_event"}), clear=True):
             self.assertEqual(guidance_target.withheld(args, SimpleNamespace(base="b" * 40), self.root),
                              guidance_target.UNKNOWN)
 
@@ -91,7 +104,7 @@ class GuidanceTargetTests(unittest.TestCase):
         fork = {"CI_PIPELINE_SOURCE": "merge_request_event", "CI_MERGE_REQUEST_TARGET_BRANCH_NAME": "release",
                 "CI_DEFAULT_BRANCH": "release", "CI_PROJECT_ID": "9", "CI_MERGE_REQUEST_PROJECT_ID": "5",
                 "CI_MERGE_REQUEST_SOURCE_PROJECT_ID": "9"}
-        with patch.dict(os.environ, fork, clear=True):
+        with patch.dict(os.environ, with_path(fork), clear=True):
             self.assertEqual(guidance_target.withheld(args, SimpleNamespace(base="b" * 40), self.root),
                              guidance_target.UNKNOWN)
         event = self.root / "fork.json"
@@ -99,7 +112,7 @@ class GuidanceTargetTests(unittest.TestCase):
             "base": {"ref": "main", "repo": {"full_name": "acme/app", "default_branch": "main"}},
             "head": {"repo": {"full_name": "someone/app"}}}}))
         github = {"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "pull_request", "GITHUB_EVENT_PATH": str(event)}
-        with patch.dict(os.environ, github, clear=True):
+        with patch.dict(os.environ, with_path(github), clear=True):
             self.assertEqual(guidance_target.withheld(args, SimpleNamespace(base="b" * 40), self.root),
                              guidance_target.UNKNOWN)
 
@@ -129,19 +142,19 @@ class GuidanceTargetTests(unittest.TestCase):
         gitlab = {"CI_PIPELINE_SOURCE": "merge_request_event", "CI_MERGE_REQUEST_TARGET_BRANCH_NAME": "main",
                   "CI_DEFAULT_BRANCH": "main", "CI_PROJECT_ID": "5", "CI_MERGE_REQUEST_PROJECT_ID": "5",
                   "CI_MERGE_REQUEST_SOURCE_PROJECT_ID": "5", "CI_MERGE_REQUEST_TARGET_BRANCH_SHA": main}
-        with patch.dict(os.environ, gitlab, clear=True):
+        with patch.dict(os.environ, with_path(gitlab), clear=True):
             self.assertEqual(guidance_target.withheld(ci, SimpleNamespace(base=side), self.root),
                              guidance_target.NOT_DEFAULT)
             self.assertIsNone(guidance_target.withheld(ci, SimpleNamespace(base=git("rev-parse", "HEAD^1")),
                                                        self.root))
         gitlab.pop("CI_MERGE_REQUEST_TARGET_BRANCH_SHA")
-        with patch.dict(os.environ, gitlab, clear=True):
+        with patch.dict(os.environ, with_path(gitlab), clear=True):
             # Without a reported tip and without an origin remote to ask, the target tip is unknown.
             self.assertEqual(guidance_target.withheld(ci, SimpleNamespace(base=side), self.root),
                              guidance_target.UNKNOWN)
         # A tip that is not a commit ID never reaches Git, where an option such as --all would widen the check.
         gitlab["CI_MERGE_REQUEST_TARGET_BRANCH_SHA"] = "--all"
-        with patch.dict(os.environ, gitlab, clear=True):
+        with patch.dict(os.environ, with_path(gitlab), clear=True):
             self.assertEqual(guidance_target.withheld(ci, SimpleNamespace(base=side), self.root),
                              guidance_target.UNKNOWN)
         # History too long to list, or a listing that fails, is unknown rather than another branch.
@@ -233,7 +246,7 @@ class GuidanceTargetTests(unittest.TestCase):
                   "CI_DEFAULT_BRANCH": "main", "CI_PROJECT_ID": "5", "CI_MERGE_REQUEST_PROJECT_ID": "5",
                   "CI_MERGE_REQUEST_SOURCE_PROJECT_ID": "5", "PATH": os.environ["PATH"],
                   "CI_PROJECT_URL": f"file://{source}"}
-        with patch.dict(os.environ, gitlab, clear=True):
+        with patch.dict(os.environ, with_path(gitlab), clear=True):
             self.assertIsNone(guidance_target.withheld(ci, SimpleNamespace(base=on_main), clone))
             self.assertEqual(guidance_target.withheld(ci, SimpleNamespace(base=side), clone),
                              guidance_target.NOT_DEFAULT)
@@ -264,7 +277,7 @@ class GuidanceTargetTests(unittest.TestCase):
                     self.assertIsNone(guidance_target.ci_target_tip(clone, name))
                     self.assertFalse(any("ls-remote" in args for args in asked), asked)
             # Only a GitLab merge request pipeline asks the remote, even with a working origin.
-            with patch.dict(os.environ, {"PATH": os.environ["PATH"]}, clear=True), \
+            with patch.dict(os.environ, with_path({"PATH": os.environ["PATH"]}), clear=True), \
                  patch.object(guidance_target, "git_output", side_effect=recorded):
                 asked.clear()
                 self.assertIsNone(guidance_target.ci_target_tip(clone, "main"))
@@ -312,13 +325,13 @@ class GuidanceTargetTests(unittest.TestCase):
             return None if "fetch" in args else run(root, *args, **options)
 
         # As in a shallow checkout or a failed transfer, the new tip cannot be fetched.
-        with patch.dict(os.environ, gitlab, clear=True), patch.object(guidance_target, "git_output", side_effect=no_fetch):
+        with patch.dict(os.environ, with_path(gitlab), clear=True), patch.object(guidance_target, "git_output", side_effect=no_fetch):
             self.assertIsNone(guidance_target.ci_target_tip(clone, "main"))
             self.assertEqual(guidance_target.withheld(ci, SimpleNamespace(base=dropped), clone),
                              guidance_target.UNKNOWN)
         # A remote with no such branch is an answer too: a leftover tracking ref for it is not used.
         git(clone, "update-ref", "refs/remotes/origin/gone", dropped)
-        with patch.dict(os.environ, gitlab, clear=True):
+        with patch.dict(os.environ, with_path(gitlab), clear=True):
             self.assertIsNone(guidance_target.ci_target_tip(clone, "gone"))
 
     def test_an_origin_that_is_not_the_ci_project_supplies_no_tip(self):
@@ -336,16 +349,16 @@ class GuidanceTargetTests(unittest.TestCase):
         gitlab = {"CI_PIPELINE_SOURCE": "merge_request_event", "PATH": os.environ["PATH"]}
         # A mirror or another project behind origin: its branch tip is never trusted.
         for project in ("file:///elsewhere/mirror", "", "not a url"):
-            with self.subTest(project=project), patch.dict(os.environ, dict(gitlab, CI_PROJECT_URL=project),
-                                                           clear=True):
+            with self.subTest(project=project), patch.dict(os.environ,
+                                                           with_path(dict(gitlab, CI_PROJECT_URL=project)), clear=True):
                 self.assertIsNone(guidance_target.ci_target_tip(clone, "main"))
-        with patch.dict(os.environ, dict(gitlab, CI_REPOSITORY_URL=f"file://{source}.git/"), clear=True):
+        with patch.dict(os.environ, with_path(dict(gitlab, CI_REPOSITORY_URL=f"file://{source}.git/")), clear=True):
             self.assertEqual(guidance_target.ci_target_tip(clone, "main"), git(source, "rev-parse", "HEAD"))
         # The URL Git contacts decides, not the configured text: an insteadOf rewrite to a mirror is refused.
         mirror = self.root / "mirror"
         subprocess.check_call(["git", "clone", "-q", "--bare", f"file://{source}", str(mirror)])
         git(clone, "config", f"url.file://{mirror}.insteadOf", f"file://{source}")
-        with patch.dict(os.environ, dict(gitlab, CI_PROJECT_URL=f"file://{source}"), clear=True):
+        with patch.dict(os.environ, with_path(dict(gitlab, CI_PROJECT_URL=f"file://{source}")), clear=True):
             self.assertIsNone(guidance_target.ci_target_tip(clone, "main"))
 
     def test_project_addresses_ignore_credentials_port_case_and_git_suffix(self):
@@ -377,7 +390,7 @@ class GuidanceTargetTests(unittest.TestCase):
 
         gitlab = {"CI_PIPELINE_SOURCE": "merge_request_event", "CI_PROJECT_URL": "https://gitlab.example/group/app",
                   "PATH": os.environ["PATH"]}
-        with patch.dict(os.environ, gitlab, clear=True), \
+        with patch.dict(os.environ, with_path(gitlab), clear=True), \
              patch.object(guidance_target, "git_output", side_effect=stub_git), \
              patch.object(guidance_target, "shallow", return_value=False):
             self.assertIsNone(guidance_target.ci_target_tip(self.root, "main"))
