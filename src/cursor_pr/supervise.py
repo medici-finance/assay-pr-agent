@@ -25,6 +25,7 @@ import selectors
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 # How long a review asked to stop has to remove its temporary files before it is ended outright.
@@ -76,28 +77,16 @@ def supervise(lifeline, seconds, keep, command):
 
 
 def say(message):
-    # Said before the group is ended, because this process ends with it, and written here rather than
-    # in a thread a busy machine might not run before the group is ended. It is never waited on for
-    # long: with nobody reading the diagnostics, a write can block, and ending the review must not. So
-    # the line is written only once stderr has room for it, which a pipe guarantees for a write of at
-    # most 512 bytes (PIPE_BUF) and keeps whole; a stderr with no room for SAY_SECONDS goes without.
-    # Cut on a character boundary, so that a long line still decodes.
-    data = message.encode("utf-8", "replace")[:511].decode("utf-8", "ignore").encode("utf-8") + b"\n"
-    try:
-        # Through the descriptor sys.stderr holds: none when this process was started with it closed, and
-        # then descriptor 2 may since have been reused for something else.
-        descriptor = sys.stderr.fileno()
-        with selectors.DefaultSelector() as waiting:
-            try:
-                waiting.register(descriptor, selectors.EVENT_WRITE)
-            except OSError:  # A regular file cannot be waited on, and never makes a write wait.
-                ready = True
-            else:
-                ready = bool(waiting.select(SAY_SECONDS))
-        if ready:
-            os.write(descriptor, data)
-    except (AttributeError, OSError, ValueError):
-        pass
+    # Said before the group is ended, because this process ends with it, but never waited on:
+    # with nobody reading the diagnostics, a write can block, and ending the review must not.
+    def write():
+        try:
+            print(message, file=sys.stderr, flush=True)
+        except OSError:
+            pass
+    writer = threading.Thread(target=write, daemon=True)
+    writer.start()
+    writer.join(SAY_SECONDS)
 
 
 def watch(lifeline, ended, woken, seconds):

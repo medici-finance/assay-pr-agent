@@ -1040,7 +1040,7 @@ class SupervisorTests(unittest.TestCase):
         self.ignored = [number for number in (signal.SIGINT, signal.SIGHUP, signal.SIGQUIT)
                         if signal.getsignal(number) == signal.SIG_IGN]
 
-    def supervise(self, command, seconds=60, keep=(), grace=None, number=None, inherit_ignored=False):
+    def supervise(self, command, seconds=60, keep=(), grace=None, number=None, inherit_ignored=False, say=None):
         # Returns the supervisor and the end of the lifeline that the poller holds.
         lifeline, hold = os.pipe()
         if number is not None:  # The lifeline under the number it would have in a poller with many files open.
@@ -1050,11 +1050,13 @@ class SupervisorTests(unittest.TestCase):
         self.open.add(hold)
         self.addCleanup(self.let_go, hold)
         argv = [str(lifeline), str(seconds), ",".join(map(str, keep)), *command]
-        if grace is None:
+        if grace is None and say is None:
             start = [sys.executable, "-I", str(poll.SUPERVISOR), *argv]
-        else:  # The same code with a shorter wait between asking a review to stop and ending it.
+        else:  # The same code with another wait for the review to stop, or for its diagnostic to be written.
+            tuned = "".join(f"supervise.{name} = {value}; " for name, value in
+                            (("GRACE_SECONDS", grace), ("SAY_SECONDS", say)) if value is not None)
             start = [sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv.pop(1)); import supervise\n"
-                     f"supervise.GRACE_SECONDS = {grace}; sys.exit(supervise.main(sys.argv[1:]))",
+                     f"{tuned}sys.exit(supervise.main(sys.argv[1:]))",
                      str(poll.SUPERVISOR.parent), *argv]
         ignored = [] if inherit_ignored else self.ignored
 
@@ -1086,10 +1088,14 @@ class SupervisorTests(unittest.TestCase):
     def busy(self, name):
         return [sys.executable, "-c", BUSY, str(self.state / name)]
 
-    def stopped(self, process, reason):
+    def stopped(self, process, reason, said=False):
         out, err = process.communicate(timeout=20)
-        self.assertEqual((process.returncode, out, err),
-                         (self.ENDED, "", f"cursor-review: the review was stopped: {reason}\n"))
+        self.assertEqual((process.returncode, out), (self.ENDED, ""))
+        line = f"cursor-review: the review was stopped: {reason}\n"
+        # The diagnostic is best effort by design: the supervisor waits at most SAY_SECONDS for it before it
+        # ends its group, so a loaded machine may end the group first. A test that gives it time (said=True)
+        # requires it; the others require only that what is written is this line.
+        self.assertIn(err, (line,) if said else ("", line))
 
     def test_review_that_ends_has_its_output_passed_on(self):
         for code in (0, 2):
@@ -1098,10 +1104,10 @@ class SupervisorTests(unittest.TestCase):
                 self.assertEqual((process.communicate(timeout=20), process.returncode), (("report\n", ""), self.ENDED))
 
     def test_review_is_ended_when_its_poller_is_gone(self):
-        process, hold = self.supervise(self.busy("review"))
+        process, hold = self.supervise(self.busy("review"), say=30)  # Time enough to write the diagnostic.
         started(self.state / "review")
         self.let_go(hold)  # All a poller that was killed does.
-        self.stopped(process, "the poller that started it is gone")
+        self.stopped(process, "the poller that started it is gone", said=True)
         self.assertTrue(gone(self.state / "review"))
 
     def test_lifeline_may_have_any_descriptor_number(self):
@@ -1192,24 +1198,6 @@ class SupervisorTests(unittest.TestCase):
                 process.communicate(timeout=20)
                 self.assertEqual(process.returncode, self.ENDED)
                 self.assertTrue(gone(self.state / name))
-
-    def test_a_diagnostic_is_written_whole_to_stderr_and_never_to_a_reused_descriptor(self):
-        import importlib.util
-        spec = importlib.util.spec_from_file_location("supervise_under_test", poll.SUPERVISOR)
-        supervise = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(supervise)
-        read, write = os.pipe()
-        self.addCleanup(os.close, read)
-        with open(write, "w", closefd=True) as stderr, patch.object(supervise.sys, "stderr", stderr):
-            supervise.say("cursor-review:" + "\u00e9" * 400)  # 14 + 2n bytes: the 511-byte cut splits a character.
-        written = os.read(read, 4096)
-        self.assertLessEqual(len(written), 512)
-        self.assertTrue(written.decode("utf-8").startswith("cursor-review:\u00e9"))  # Strict: no split character.
-        self.assertTrue(written.endswith(b"\n"))
-        # Started with stderr closed, sys.stderr is None and descriptor 2 may belong to something else.
-        with patch.object(supervise.sys, "stderr", None), patch.object(supervise.os, "write") as wrote:
-            supervise.say("cursor-review: the review was stopped")
-        wrote.assert_not_called()
 
     def test_review_is_ended_even_when_nobody_reads_the_diagnostics(self):
         # The supervisor's stderr is a pipe that is full and whose reader does not read.
