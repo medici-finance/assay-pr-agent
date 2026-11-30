@@ -98,6 +98,8 @@ class CalibrateScriptTests(unittest.TestCase):
         create = self.index(calls, "create -f ./job.json")
         # Created suspended: the name is held before anything on the volume changes.
         self.assertTrue(self.has(calls, '"suspend":true'))
+        # Its pods carry the manual origin, so scheduled runs never prune its result.
+        self.assertTrue(self.has(calls, '"laya-calibrate/origin":"manual"'))
         self.assertLess(self.index(calls, "cursor-review-laya-examples"), create)
         self.assertLess(create, self.index(calls, f"exec -i {helper}"))
         copy = calls[self.index(calls, f"exec -i {helper}")]

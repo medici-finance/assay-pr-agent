@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -1199,6 +1200,7 @@ func TestOlderResultDirectoriesArePrunedToTheNewestN(t *testing.T) {
 		dir := filepath.Join(root, uid(i))
 		_ = os.MkdirAll(dir, 0o700)
 		_ = os.WriteFile(filepath.Join(dir, "calibration.json"), []byte("{}"), 0o600)
+		_ = os.WriteFile(filepath.Join(dir, "origin"), []byte("scheduled\n"), 0o600)
 		at := now.Add(time.Duration(i-10) * time.Hour)
 		_ = os.Chtimes(dir, at, at)
 	}
@@ -1225,6 +1227,7 @@ func TestAFailedRunPrunesNothing(t *testing.T) {
 	old := filepath.Join(root, "00000000-0000-0000-0000-000000000001")
 	_ = os.MkdirAll(old, 0o700)
 	_ = os.WriteFile(filepath.Join(old, "calibration.json"), []byte("{}"), 0o600)
+	_ = os.WriteFile(filepath.Join(old, "origin"), []byte("scheduled\n"), 0o600)
 	h.out = filepath.Join(root, "00000000-0000-0000-0000-000000000099", "calibration.json")
 	if code, _, _ := h.run(t, "--min-per-label", "40", "--keep-results", "1"); code != exitRefused {
 		t.Fatalf("exit %d", code)
@@ -1241,6 +1244,7 @@ func TestPruningOnlyCountsResultsAndOnlyBesideAUIDDirectory(t *testing.T) {
 		_ = os.MkdirAll(dir, 0o700)
 		if result {
 			_ = os.WriteFile(filepath.Join(dir, "calibration.json"), []byte("{}"), 0o600)
+			_ = os.WriteFile(filepath.Join(dir, "origin"), []byte("scheduled\n"), 0o600)
 		}
 		at := time.Now().Add(-age)
 		_ = os.Chtimes(dir, at, at)
@@ -1257,5 +1261,65 @@ func TestPruningOnlyCountsResultsAndOnlyBesideAUIDDirectory(t *testing.T) {
 	pruneResults(filepath.Join(root, "flat"), 1, io.Discard)
 	if _, err := os.Stat(filepath.Join(root, uid(1))); err != nil {
 		t.Errorf("pruned beside a directory that is not a run's: %v", err)
+	}
+}
+
+func TestAFailedWritePrunesNothing(t *testing.T) {
+	h := newHarness(t, 400)
+	root := filepath.Join(h.dir, "data")
+	old := filepath.Join(root, "00000000-0000-0000-0000-000000000001")
+	_ = os.MkdirAll(old, 0o700)
+	_ = os.WriteFile(filepath.Join(old, "calibration.json"), []byte("{}"), 0o600)
+	_ = os.WriteFile(filepath.Join(old, "origin"), []byte("scheduled\n"), 0o600)
+	h.out = filepath.Join(root, "00000000-0000-0000-0000-000000000099", "calibration.json")
+	write := writeFileFn
+	writeFileFn = func(string, *calibration.File) error { return errors.New("disk full") }
+	defer func() { writeFileFn = write }()
+	if code, _, _ := h.run(t, "--min-per-label", "10", "--keep-results", "1"); code != exitInvalid {
+		t.Fatalf("exit %d", code)
+	}
+	if _, err := os.Stat(old); err != nil {
+		t.Errorf("a run whose write failed removed an earlier result: %v", err)
+	}
+}
+
+func TestScheduledRunsPruneOnlyScheduledResults(t *testing.T) {
+	root := t.TempDir()
+	uid := func(i int) string { return fmt.Sprintf("00000000-0000-0000-0000-%012d", i) }
+	mk := func(i int, origin string, age time.Duration) {
+		dir := filepath.Join(root, uid(i))
+		_ = os.MkdirAll(dir, 0o700)
+		_ = os.WriteFile(filepath.Join(dir, "calibration.json"), []byte("{}"), 0o600)
+		if origin != "" {
+			_ = os.WriteFile(filepath.Join(dir, "origin"), []byte(origin+"\n"), 0o600)
+		}
+		at := time.Now().Add(-age)
+		_ = os.Chtimes(dir, at, at)
+	}
+	mk(1, "manual", 5*time.Hour)    // a manual run's result: never pruned by a scheduled run
+	mk(2, "", 4*time.Hour)          // from before origins were recorded: left alone
+	mk(3, "scheduled", 3*time.Hour) // older scheduled: goes
+	mk(4, "scheduled", 2*time.Hour) // newest other scheduled: stays
+	mk(9, "scheduled", 0)
+	pruneResults(filepath.Join(root, uid(9)), 2, io.Discard)
+	for i, want := range map[int]bool{1: true, 2: true, 3: false, 4: true, 9: true} {
+		_, err := os.Stat(filepath.Join(root, uid(i)))
+		if (err == nil) != want {
+			t.Errorf("%s: present %v, want %v", uid(i), err == nil, want)
+		}
+	}
+}
+
+func TestARunRecordsItsOrigin(t *testing.T) {
+	for origin, want := range map[string]string{"manual": "manual\n", "": "scheduled\n"} {
+		h := newHarness(t, 400)
+		h.out = filepath.Join(h.dir, "00000000-0000-0000-0000-000000000099", "calibration.json")
+		if code, _, stderr := h.run(t, "--min-per-label", "10", "--origin", origin); code != exitOK {
+			t.Fatalf("%q: exit %d: %s", origin, code, stderr)
+		}
+		got, _ := os.ReadFile(filepath.Join(filepath.Dir(h.out), "origin"))
+		if string(got) != want {
+			t.Errorf("--origin %q recorded %q, want %q", origin, got, want)
+		}
 	}
 }

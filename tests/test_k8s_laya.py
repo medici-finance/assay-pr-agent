@@ -190,6 +190,9 @@ class LayaManifestTests(unittest.TestCase):
         self.assertTrue(args["--examples"].startswith(mounts["data"]["mountPath"] + "/"))
         # Each job writes under a directory named by its own UID, so a fetch reads exactly its result.
         self.assertEqual(args["--out"], mounts["data"]["mountPath"] + "/$(JOB_UID)/calibration.json")
+        (origin,) = [e for e in container["env"] if e["name"] == "JOB_ORIGIN"]
+        self.assertEqual(origin["valueFrom"]["fieldRef"]["fieldPath"], "metadata.labels['laya-calibrate/origin']")
+        self.assertEqual(args["--origin"], "$(JOB_ORIGIN)")
         (uid,) = [e for e in container["env"] if e["name"] == "JOB_UID"]
         self.assertEqual(uid["valueFrom"]["fieldRef"]["fieldPath"],
                          "metadata.labels['batch.kubernetes.io/controller-uid']")

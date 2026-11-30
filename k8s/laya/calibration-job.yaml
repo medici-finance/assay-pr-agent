@@ -132,12 +132,18 @@ spec:
                 # the pod with it). A scheduled run's result stays at /data/<its UID>/;
                 # calibrate.sh fetches only laya-calibrate-now's.
                 - --out=/data/$(JOB_UID)/calibration.json
-                # This run's and the two newest other runs' result directories stay.
+                # This run's and the two newest other scheduled runs' results stay. A run
+                # calibrate.sh starts is labelled manual, and its result is never pruned here.
                 - --keep-results=3
+                - --origin=$(JOB_ORIGIN)
                 # One request at a time: the service runs one forward pass at once
                 # (LAYA_MAX_CONCURRENT=1) and the reviewer may be using it too.
                 - --concurrency=1
               env:
+                - name: JOB_ORIGIN
+                  valueFrom:
+                    fieldRef:
+                      fieldPath: metadata.labels['laya-calibrate/origin']
                 - name: JOB_UID
                   valueFrom:
                     fieldRef:

@@ -125,14 +125,21 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, e env) in
 		fmt.Fprintf(stderr, "laya-calibrate: refused; no calibration written\n")
 		return exitRefused
 	}
-	// Only a run with a result to write prunes, just before writing it: a failed run removes
-	// nothing.
-	if opts.keepResults > 0 {
-		pruneResults(filepath.Dir(opts.out), opts.keepResults, stderr)
-	}
-	if err := writeFile(opts.out, cal); err != nil {
+	if err := writeFileFn(opts.out, cal); err != nil {
 		fmt.Fprintf(stderr, "laya-calibrate: writing %s: %v\n", opts.out, err)
 		return exitInvalid // a retry would collect everything again to fail the same way
+	}
+	// Which kind of run wrote this result: scheduled runs prune only scheduled results.
+	origin := opts.origin
+	if origin == "" {
+		origin = "scheduled"
+	}
+	if err := os.WriteFile(filepath.Join(filepath.Dir(opts.out), "origin"), []byte(origin+"\n"), 0o600); err != nil {
+		fmt.Fprintf(stderr, "laya-calibrate: recording the origin: %v\n", err)
+	}
+	// Only once this run's result is in place: a run that failed to write removes nothing.
+	if opts.keepResults > 0 {
+		pruneResults(filepath.Dir(opts.out), opts.keepResults, stderr)
 	}
 	fmt.Fprintf(stderr, "laya-calibrate: wrote %s (version %s)\n", opts.out, cal.Version)
 	return exitOK
@@ -157,8 +164,13 @@ func checkInputSize(o options) error {
 // uidDir matches a Job UID, the name of one run's result directory.
 var uidDir = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
-// pruneResults keeps own and the newest keep-1 other result directories beside it (UID-named
-// directories holding a calibration.json), by modification time, and removes the rest. The job
+// writeFileFn writes the result; the tests stand in a failing one.
+var writeFileFn = writeFile
+
+// pruneResults keeps own and the newest keep-1 other scheduled results beside it (UID-named
+// directories holding a calibration.json whose origin file says "scheduled"), by modification
+// time, and removes the rest. A manual run's result, or one from before origins were recorded,
+// is never pruned here: calibrate.sh removes a manual result with its Job. The job
 // has no API access to ask which Jobs still exist, so age stands in. It does nothing unless own
 // is itself UID-named, leaves directories without a result (failed runs) alone, and only warns
 // on an error: housekeeping must not stop a calibration.
@@ -183,6 +195,9 @@ func pruneResults(own string, keep int, stderr io.Writer) {
 			continue
 		}
 		if _, err := os.Stat(filepath.Join(root, e.Name(), "calibration.json")); err != nil {
+			continue
+		}
+		if origin, err := os.ReadFile(filepath.Join(root, e.Name(), "origin")); err != nil || string(origin) != "scheduled\n" {
 			continue
 		}
 		info, err := e.Info()

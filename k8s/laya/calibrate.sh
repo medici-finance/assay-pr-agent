@@ -152,7 +152,7 @@ start() {
 	# (Through files: a failed step in a pipeline would go unseen without pipefail.)
 	RENDERED=$(mktemp ./job.json.XXXXXX)
 	k create job "$JOB" --from=cronjob/laya-calibrate --dry-run=client -o json >"$RENDERED"
-	k patch --local -f "$RENDERED" --type merge -p '{"spec":{"suspend":true}}' -o json >"$RENDERED.suspended"
+	k patch --local -f "$RENDERED" --type merge -p '{"spec":{"suspend":true,"template":{"metadata":{"labels":{"laya-calibrate/origin":"manual"}}}}}' -o json >"$RENDERED.suspended"
 	# The UID from the create itself: no lookup can fail between taking the name and knowing
 	# what the cleanup gives back.
 	if ! HELD=$(k create -f "$RENDERED.suspended" -o jsonpath='{.metadata.uid}'); then
