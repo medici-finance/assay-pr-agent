@@ -17,6 +17,9 @@ DEFAULT_MAX_INPUT_TOKENS = 6000
 # far shorter than the review rubric and each hunk is shown once, so twice the budget reads
 # several times more of the change.
 DEFAULT_VISUAL_MAX_INPUT_TOKENS = 12000
+# A security review reads the patch with code context, scanner candidates and the trust boundary in
+# one call, so it has a budget of its own too. Only projects with security_review set accept it.
+DEFAULT_SECURITY_MAX_INPUT_TOKENS = 12000
 # Findings each tier asks the model for, by setting. Twelve compact finding rows of
 # four-byte text still fit the 16 KiB forge comment limit with the rest of a summary.
 FINDINGS_SETTINGS = {"regular": "REVIEW_MAX_FINDINGS", "mid": "REVIEW_MAX_FINDINGS_MID", "max": "REVIEW_MAX_FINDINGS_MAX"}
@@ -65,6 +68,7 @@ class Project:
     auto_review: AutoReview = AutoReview()
     requester_policy: str = "allowlist"
     default_tier: str = "regular"
+    security_review: bool = False
 
     @property
     def key(self):
@@ -150,9 +154,12 @@ def project_from(row):
     default_tier = row.get("default_tier", "regular")
     if not isinstance(default_tier, str) or default_tier not in FINDINGS_SETTINGS:
         raise ValueError("default_tier must be regular, mid or max")
+    security = row.get("security_review", False)
+    if type(security) is not bool:
+        raise ValueError("security_review must be true or false")
     return Project(row["provider"], url, slug, checkout, frozenset(ids), visibility, producer, managed, settings,
                    monthly_input_tokens=allocation, auto_review=auto_review_config(row.get("auto_review", {})),
-                   requester_policy=policy, default_tier=default_tier)
+                   requester_policy=policy, default_tier=default_tier, security_review=security)
 
 
 def prompt_config(*, visibility=False, default_gitlab=None):
@@ -226,7 +233,7 @@ def load_config(state):
     if save:
         stored_fields = ("provider", "url", "checkout", "requester_ids", "visibility", "go_analysis", "managed",
                          "scanner_ci", "gitlab_base", "monthly_input_tokens", "requester_policy",
-                         "default_tier", "auto_review")
+                         "default_tier", "auto_review", "security_review")
         with tempfile.NamedTemporaryFile(mode="w", dir=state, delete=False) as temp:
             json.dump({"projects": [{key: row[key] for key in stored_fields if key in row} for row in rows]}, temp)
         os.replace(temp.name, path)
