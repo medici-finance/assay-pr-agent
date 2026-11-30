@@ -1,21 +1,28 @@
 #!/bin/sh
 # Calibrate laya-service on the reviewer's own findings (laya-service/README.md, "Calibration").
+# Run each action on its own, from a directory of your own:
 #
-#   k8s/laya/calibrate.sh start     export the examples, copy them to the job's volume, start the fit
-#   k8s/laya/calibrate.sh fetch     after the job completed: copy the result to ./calibration.json
+#   k8s/laya/calibrate.sh start     export the examples, copy them to the job's volume, start a fit
+#   k8s/laya/calibrate.sh fetch     after that fit completed: copy its result to ./calibration.json
 #   k8s/laya/calibrate.sh install   put ./calibration.json in the laya-calibration ConfigMap, restart laya
 #
 # Each action stops at its first failed step and changes nothing after it. Files are read from
-# and written to the current directory, mode 0600. LAYA_NAMESPACE overrides the namespace.
+# and written to the current directory, mode 0600:
+#   examples.jsonl         the exported findings (start)
+#   calibration-job        the name of the job start created
+#   calibration.json       the result fetched from that job (fetch)
+#   calibration.json.job   the job it was fetched from; install refuses a file from another job
+# LAYA_NAMESPACE overrides the namespace.
 set -eu
 
 NS=${LAYA_NAMESPACE:-pr-agent}
-JOB=laya-calibrate-now
 # CDPATH off, so a relative path cannot resolve elsewhere or print the directory into HERE.
 HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
-# The helper pod that mounts the job's volume is this invocation's own: another operator's run
-# has another name, and the cleanup deletes only this one.
-HELPER="laya-calibration-files-$(date +%s)-$$"
+# The helper pod that mounts the job's volume, and the job start creates, are this invocation's
+# own: another run has other names, the cleanup deletes only this helper, and nothing is ever
+# deleted by a name another run may have reused.
+RUN="$(date +%s)-$$"
+HELPER="laya-calibration-files-$RUN"
 TMP=""
 HELPER_STARTED=""
 
@@ -31,10 +38,6 @@ usage() {
 	exit 2
 }
 
-job_state() {
-	k get job "$JOB" -o jsonpath='{range .status.conditions[?(@.status=="True")]}{.type}{"\n"}{end}'
-}
-
 helper_up() {
 	HELPER_STARTED=1
 	k run "$HELPER" --restart=Never --image=busybox:1.37 \
@@ -45,72 +48,74 @@ helper_up() {
 # The lookups below are plain assignments: under set -e a failed one stops the script, where an
 # `if` or `[ ]` around it would read the failure as "nothing there".
 
-# A scheduled run uses the same volume and files, and may be writing /data/calibration.json. Keep
-# the CronJob suspended while running by hand.
-no_scheduled_run() {
-	active=$(k get cronjob laya-calibrate -o jsonpath='{.status.active[*].name}')
-	if [ -n "$active" ]; then
-		echo "a laya-calibrate run is active ($active): wait for it" >&2
+# Any calibration run still going, by hand or on the schedule, uses the same volume and files.
+no_run_in_progress() {
+	running=$(k get pods -l app.kubernetes.io/name=laya-calibrate \
+		--field-selector=status.phase!=Succeeded,status.phase!=Failed -o name)
+	if [ -n "$running" ]; then
+		echo "a calibration run is in progress ($running): wait for it" >&2
 		exit 1
 	fi
 }
 
 start() {
 	k apply -f "$HERE/calibration-job.yaml"
-	# Checked first, so a refusal here deletes nothing.
-	no_scheduled_run
-	# An earlier job's report would read as this run's, and its pod may still hold the volume:
-	# remove a finished one; stop, cancelling nothing, while one runs.
-	earlier=$(k get job "$JOB" --ignore-not-found -o name)
-	if [ -n "$earlier" ]; then
-		state=$(job_state)
-		case "$state" in
-		*Complete* | *Failed*) ;;
-		*) echo "$JOB is still running: wait for it, or delete it yourself" >&2; exit 1 ;;
-		esac
-	fi
+	no_run_in_progress
 	TMP=$(mktemp ./examples.jsonl.XXXXXX)
 	k exec deploy/pr-agent -c reviewer -- cursor-review-laya-examples >"$TMP"
 	# An empty export would replace the examples on the volume with none.
 	test -s "$TMP"
 	helper_up
-	n=$(wc -c <"$TMP" | tr -d ' ')
+	n=$(wc -c <"$TMP")
+	n=$((n))
 	k exec -i "$HELPER" -- sh -c "umask 077 && cat > /data/examples.jsonl.tmp && test \$(wc -c < /data/examples.jsonl.tmp) -eq $n && mv -f /data/examples.jsonl.tmp /data/examples.jsonl" <"$TMP"
 	mv -f "$TMP" examples.jsonl
 	TMP=""
 	# Let go of the volume before the job mounts it: a ReadWriteOnce claim attaches to one node.
 	k delete pod "$HELPER" --wait
-	# Only now, with the new examples in place, does the finished earlier job (its report, and
-	# the result fetch would take) go: a start that failed before here leaves it fetchable.
-	[ -z "$earlier" ] || k delete job "$JOB" --cascade=foreground --wait
-	k create job "$JOB" --from=cronjob/laya-calibrate
-	echo "started $JOB; follow it with: kubectl -n $NS logs -f --pod-running-timeout=5m job/$JOB" >&2
+	# A new name each time: no earlier job is deleted or mistaken for this one. Finished jobs go
+	# after the template's ttlSecondsAfterFinished.
+	job="laya-calibrate-$RUN"
+	k create job "$job" --from=cronjob/laya-calibrate
+	printf '%s\n' "$job" >calibration-job
+	echo "started $job; follow it with: kubectl -n $NS logs -f --pod-running-timeout=5m job/$job" >&2
 }
 
 fetch() {
-	earlier=$(k get job "$JOB" --ignore-not-found -o name)
-	state=""
-	[ -z "$earlier" ] || state=$(job_state)
+	# A file left from an earlier fetch must not survive a failed one, where install could take it.
+	rm -f calibration.json calibration.json.job
+	test -s calibration-job || { echo "no ./calibration-job: run start here first" >&2; exit 1; }
+	job=$(cat calibration-job)
+	state=$(k get job "$job" -o jsonpath='{range .status.conditions[?(@.status=="True")]}{.type}{"\n"}{end}')
 	case "$state" in
 	*Complete*) ;;
-	*) echo "$JOB has not completed: no calibration to fetch (see its log)" >&2; exit 1 ;;
+	*) echo "$job has not completed: no calibration to fetch (see its log)" >&2; exit 1 ;;
 	esac
-	no_scheduled_run
+	# Another run may be writing /data/calibration.json.
+	no_run_in_progress
 	helper_up
 	TMP=$(mktemp ./calibration.json.XXXXXX)
 	n=$(k exec "$HELPER" -- sh -c 'wc -c < /data/calibration.json')
-	n=$(echo $n)
+	n=$((n))
 	k exec "$HELPER" -- cat /data/calibration.json >"$TMP"
 	# A cut stream would save half a file as the result.
 	test -s "$TMP"
-	test "$(wc -c <"$TMP" | tr -d ' ')" -eq "$n"
+	got=$(wc -c <"$TMP")
+	test "$((got))" -eq "$n"
 	mv -f "$TMP" calibration.json
 	TMP=""
+	printf '%s\n' "$job" >calibration.json.job
 	k delete pod "$HELPER" --wait
 }
 
 install() {
 	test -s calibration.json || { echo "no ./calibration.json to install (run fetch)" >&2; exit 1; }
+	# Only the result of the fit started here last: not a file from an earlier cycle.
+	if ! test -s calibration-job || ! test -s calibration.json.job ||
+		[ "$(cat calibration.json.job)" != "$(cat calibration-job)" ]; then
+		echo "./calibration.json is not the result of the last fit started here (run fetch)" >&2
+		exit 1
+	fi
 	TMP=$(mktemp ./calibration-configmap.json.XXXXXX)
 	k create configmap laya-calibration --from-file=calibration.json=calibration.json --dry-run=client -o json >"$TMP"
 	existing=$(k get configmap laya-calibration --ignore-not-found -o name)

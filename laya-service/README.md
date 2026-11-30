@@ -346,32 +346,47 @@ takes effect on the next restart.
 
 In Kubernetes, `k8s/laya/calibration-job.yaml` is the job, suspended until there are examples.
 [`k8s/laya/calibrate.sh`](../k8s/laya/calibrate.sh) does each step. Run it from a directory of
-your own, outside the working tree (it reads and writes `examples.jsonl`, the exported findings,
-and `calibration.json` there, mode 0600), with the CronJob suspended:
+your own, outside the working tree (it keeps its files there, mode 0600), with the CronJob
+suspended, and one step at a time: each needs the one before to have finished well.
 
-```sh
-REPO=/path/to/assay-pr-agent; mkdir -p ~/laya-calibration && cd ~/laya-calibration
-"$REPO"/k8s/laya/calibrate.sh start      # export, copy, start the fit
-kubectl -n "${LAYA_NAMESPACE:-pr-agent}" logs -f --pod-running-timeout=5m job/laya-calibrate-now  # the report
-"$REPO"/k8s/laya/calibrate.sh fetch      # once the job completed
-"$REPO"/k8s/laya/calibrate.sh install    # into the ConfigMap; restarts laya
-```
+1. Start a fit. This exports the findings to `examples.jsonl`, copies them to the job's volume and
+   creates a job with a name of its own, which it records in `calibration-job`:
+
+   ```sh
+   REPO=/path/to/assay-pr-agent; mkdir -p ~/laya-calibration && cd ~/laya-calibration
+   "$REPO"/k8s/laya/calibrate.sh start
+   ```
+
+2. Read the report, and wait for the job to complete:
+
+   ```sh
+   kubectl -n "${LAYA_NAMESPACE:-pr-agent}" logs -f --pod-running-timeout=5m job/"$(cat calibration-job)"
+   ```
+
+3. Only if the report is good, fetch the result, then install it:
+
+   ```sh
+   "$REPO"/k8s/laya/calibrate.sh fetch
+   "$REPO"/k8s/laya/calibrate.sh install
+   ```
 
 Each action stops at its first failed step and changes nothing after it:
 
-- `start` applies the manifest. It stops, cancelling nothing, while the CronJob has an active run
-  or an earlier `laya-calibrate-now` runs. It refuses an empty export, copies the examples to the
-  job's volume through a helper pod of its own (a name unique to the invocation, which is the only
-  pod its cleanup deletes), checks the copied byte count before it replaces the file there, and
-  deletes the helper so the job can mount the ReadWriteOnce claim. Only then does it remove a
-  finished earlier `laya-calibrate-now` (whose report would read as this run's; until then its
-  result can still be fetched) and create the job.
-- `fetch` copies `/data/calibration.json` through such a helper, only when the job's `Complete`
-  condition is true and no scheduled run is active, and keeps it only when its byte count
-  matches the file on the volume.
-- `install` patches the `calibration.json` key of the `laya-calibration` ConfigMap in place
-  (creating the ConfigMap on a first install), so its labels and annotations stay and no
-  last-applied copy of the file is stored, then restarts laya, which reads the file only at start.
+- `start` applies the manifest and stops, cancelling nothing, while any calibration run (by hand
+  or on the schedule) is in progress. It refuses an empty export, copies the examples through a
+  helper pod of its own (a name unique to the invocation, which is the only pod its cleanup
+  deletes), checks the copied byte count before it replaces the file on the volume, and deletes
+  the helper so the job can mount the ReadWriteOnce claim. It never deletes a job: each start's
+  job is new, and finished ones go after the template's `ttlSecondsAfterFinished`.
+- `fetch` first removes any `calibration.json` left from an earlier fetch, so a failed fetch
+  leaves none to install. It copies `/data/calibration.json` only when the job named in
+  `calibration-job` has completed and no run is in progress, keeps it only when its byte count
+  matches the file on the volume, and records the job it came from in `calibration.json.job`.
+- `install` refuses a `calibration.json` that is not from the job named in `calibration-job`,
+  the last fit started from the directory. It patches the `calibration.json` key of the
+  `laya-calibration` ConfigMap in place (creating the ConfigMap on a first install), so its
+  labels and annotations stay and no last-applied copy of the file is stored, then restarts laya,
+  which reads the file only at start.
 
 The job writes a file rather than the ConfigMap itself. Writing a ConfigMap would need a
 ServiceAccount token, a Role and a route to the API server; without them the job can change
