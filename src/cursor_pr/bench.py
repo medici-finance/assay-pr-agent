@@ -57,6 +57,8 @@ EMPTY_ANSWERS = {"regular": {"review": {"key_issues_to_review": []}},
                  "visual": {"visual": {"summary": "No stubbed summary for this case.", "changes": [], "hotspots": []}}}
 # The commit time of a frozen file case's head. Earlier commits are a day apart before it.
 FROZEN = datetime(2026, 1, 1, tzinfo=timezone.utc)
+# A first fetch of a large repository's whole ancestry takes longer than any other Git command here.
+FETCH_SECONDS = 900
 AUTHOR = "Bench <bench@example.invalid>"
 # What a review process keeps from the operator's environment. Everything else, every forge token and
 # setting among it, is left out: the replay could not reach a forge even if a code path tried.
@@ -234,14 +236,14 @@ def imported_row(row, entry, path):
 # Building a case's repository
 
 
-def git(repo, *args, env=None, check=True, input=None):
+def git(repo, *args, env=None, check=True, input=None, timeout=120):
     # No GIT_DIR, GIT_INDEX_FILE or the like from a hook that started the bench: every command acts on `repo`.
     inherited = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
     base = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"}
     # Literal pathspecs: a file named data[1].py names that file, never a pattern that also matches data1.py.
     result = subprocess.run(["git", "--literal-pathspecs", "-C", str(repo), "-c", "commit.gpgsign=false",
                              "-c", "core.hooksPath=/dev/null", *args],
-                            input=input, capture_output=True, text=True, env={**inherited, **base, **(env or {})}, timeout=120)
+                            input=input, capture_output=True, text=True, env={**inherited, **base, **(env or {})}, timeout=timeout)
     if check and result.returncode:
         raise Unavailable(f"git {args[0]} failed: {result.stderr.strip()[:300]}")
     return result.stdout.strip()
@@ -260,7 +262,8 @@ def write_files(repo, files, removed=()):
 def commit(repo, message, when, author=AUTHOR):
     name, _, email = author.partition(" <")
     stamp = when.isoformat()
-    git(repo, "add", "-A")
+    # Forced: a case's own .gitignore must not keep one of its frozen files out of the commit.
+    git(repo, "add", "-A", "--force")
     git(repo, "commit", "-q", "--allow-empty", "-m", message,
         env={"GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email.rstrip(">"), "GIT_AUTHOR_DATE": stamp,
              "GIT_COMMITTER_NAME": name, "GIT_COMMITTER_EMAIL": email.rstrip(">"), "GIT_COMMITTER_DATE": stamp})
@@ -299,7 +302,7 @@ def materialize(case, directory, repositories, hidden=None, secrets=()):
         # Fetched by ID from the source's own upload-pack, which then serves an unadvertised commit too.
         git(repo, "fetch", "-q", "--no-tags", "--no-write-fetch-head",
             "--upload-pack", "git -c uploadpack.allowAnySHA1InWant=true upload-pack",
-            str(origin), spec["base"], spec["head"])
+            str(origin), spec["base"], spec["head"], timeout=FETCH_SECONDS)
         base, head = spec["base"], spec["head"]
         for sha in (base, head):
             if git(repo, "cat-file", "-t", sha, check=False) != "commit":
@@ -982,7 +985,9 @@ def run_suite(args):
         repositories.setdefault("self", own[0])
         # Checked in every mapped repository, by the commits fetched and not by where it lives on disk: a
         # clone, a worktree or the .git directory of the suite's repository carries the same history.
-        hidden = {name: [own[1]] for name in repositories}
+        # The answers are labels/ and stubs/: a suite at the root of its own repository hides only those.
+        answers = [part if own[1] == "." else f"{own[1]}/{part}" for part in ("labels", "stubs")]
+        hidden = {name: answers for name in repositories}
     operator_state = state_dir().resolve()
     monthly = None
     if mode == "real" and monthly_budget.ENV in os.environ:
@@ -1013,6 +1018,9 @@ def run_suite(args):
         owner, marker = f"{mode}:{provider}", args.cache_dir / "review-bench-mode"
         try:
             args.cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if not marker.exists() and any(args.cache_dir.iterdir()):
+                raise BenchError(f"{args.cache_dir} already holds answers no bench run marked: "
+                                 "give --cache-dir a new or empty directory, never a review cache")
             if marker.exists() and marker.read_text().strip() != owner:
                 raise BenchError(f"{args.cache_dir} holds answers of a {marker.read_text().strip()} run: "
                                  f"use another --cache-dir for a {owner} run")

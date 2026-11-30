@@ -247,6 +247,12 @@ class StubRunTests(unittest.TestCase):
             repo, _, head = bench.materialize(row, tmp, {})
             self.assertEqual(git(repo, "ls-tree", "--name-only", head), "data1.py")
 
+    def test_a_case_ignoring_its_own_file_still_commits_it(self):
+        row = case("ignored", source={"files": {"base": {".gitignore": ".env\n"}, "head": {".env": "TOKEN=x\n"}}})
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, _, head = bench.materialize(row, tmp, {})
+            self.assertEqual(git(repo, "ls-tree", "--name-only", head), ".env\n.gitignore")
+
     def test_a_file_can_become_a_directory(self):
         row = case("nested", source={"files": {"base": {"a": "x\n"}, "head": {"a/b.py": "y\n"}, "removed": ["a"]}})
         with tempfile.TemporaryDirectory() as tmp:
@@ -340,7 +346,7 @@ class IsolationTests(unittest.TestCase):
         # Found by itself as self, or mapped explicitly under any name: the head that holds the suite is skipped.
         for result in outcomes:
             self.assertEqual(result["outcome"], "skipped")
-            self.assertIn("holds the suite's own directory 'bench/dev'", result["reason"])
+            self.assertIn("holds the suite's own directory 'bench/dev/labels'", result["reason"])
 
     def test_a_case_whose_base_or_history_holds_the_suite_is_not_replayed(self):
         # The change deletes the suite: its head is clean, but its base, and so the diff, hold the labels.
@@ -397,6 +403,13 @@ class IsolationTests(unittest.TestCase):
         self.assertEqual(result["outcome"], "skipped")
         self.assertIn("labels or stubs", result["reason"])
 
+    def test_a_cache_with_unmarked_answers_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "abc.json").write_text("{}")
+            code, _, err = run("run", "--suite", str(DEVELOPMENT), "--cache-dir", tmp)
+        self.assertEqual(code, 2)
+        self.assertIn("no bench run marked", err)
+
     def test_a_reused_cache_serves_only_the_mode_that_filled_it(self):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "review-bench-mode").write_text("stub:cursor\n")
@@ -413,7 +426,18 @@ class IsolationTests(unittest.TestCase):
             with patch.object(bench, "run_case", side_effect=lambda *a: seen.append(a[4].hidden) or
                               {"case": "a", "command": "regular", "outcome": "reviewed"}):
                 run("run", "--suite", str(suite), "--repository", f"clone={Path(tmp) / 'elsewhere'}")
-        self.assertEqual(seen, [{"self": ["bench/dev"], "clone": ["bench/dev"]}])
+        answers = ["bench/dev/labels", "bench/dev/stubs"]
+        self.assertEqual(seen, [{"self": answers, "clone": answers}])
+
+    def test_a_suite_at_the_root_of_its_repository_hides_only_its_answers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            suite = write_suite(Path(tmp) / "holdout", [case("a")], [label("a")])
+            git(suite, "init", "-q")
+            seen = []
+            with patch.object(bench, "run_case", side_effect=lambda *a: seen.append(a[4].hidden) or
+                              {"case": "a", "command": "regular", "outcome": "reviewed"}):
+                run("run", "--suite", str(suite))
+        self.assertEqual(seen, [{"self": ["labels", "stubs"]}])
 
     def test_a_replay_without_a_directory_still_counts_for_the_lanes_it_asked_for(self):
         real = tempfile.mkdtemp
