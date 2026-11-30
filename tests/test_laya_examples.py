@@ -415,6 +415,7 @@ exit 0
         calls = self.run_block(failing="no-such-step")
         self.assertIn("create job --from=cronjob/laya-calibrate", calls)
         # An earlier job of the same name is gone before the copy, so its report cannot be read as new.
+        self.assertIn("delete job laya-calibrate-now --ignore-not-found --cascade=foreground --wait", calls)
         self.assertLess(calls.index("delete job laya-calibrate-now --ignore-not-found"),
                         calls.index("exec -i laya-calibration-files"))
         self.assertLess(calls.index("create job"), calls.index("logs -f"))
@@ -450,7 +451,9 @@ exit 0
         # A failed or cut-off export must stop the steps after it, so it never replaces good examples.
         block = readme[readme.rindex("```sh", 0, readme.index(line)):readme.index(line)]
         self.assertIn("set -e", block)
-        self.assertIn("trap 'kubectl -n pr-agent delete pod laya-calibration-files --ignore-not-found' EXIT INT TERM", block)
+        self.assertIn("trap 'kubectl -n pr-agent delete pod laya-calibration-files --ignore-not-found' EXIT", block)
+        # A signal stops the steps; a trap that only cleaned up would let sh carry on after it.
+        self.assertIn("trap 'exit 130' INT TERM", block)
         self.assertNotIn("\nset -e", block)  # in the subshell only, never the reader's own shell
 
 

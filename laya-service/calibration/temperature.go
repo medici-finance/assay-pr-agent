@@ -114,8 +114,10 @@ func rawTie(e Example) bool {
 // ECEBins is the number of confidence bins ECE uses.
 const ECEBins = 15
 
-// Measure computes the metrics of examples after Apply at temperature t (1 leaves them as the
-// service returned them, apart from the floor). It returns zero metrics for no examples.
+// Measure computes the metrics of examples at temperature t, as a caller with that calibration
+// loaded reads them (each order calibrated, then averaged). For the figures without a
+// calibration use Baseline: with orders, Measure at t = 1 is not the raw average. It returns
+// zero metrics for no examples.
 func Measure(examples []Example, t float64) Metrics {
 	return measure(examples, func(e Example) []float64 { return e.Calibrated(t) }, false)
 }

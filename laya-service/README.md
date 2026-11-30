@@ -349,9 +349,11 @@ kubectl apply -n pr-agent -f k8s/laya/calibration-job.yaml
 # its options.
 (
   set -e
-  trap 'kubectl -n pr-agent delete pod laya-calibration-files --ignore-not-found' EXIT INT TERM
+  trap 'kubectl -n pr-agent delete pod laya-calibration-files --ignore-not-found' EXIT
+  trap 'exit 130' INT TERM
   kubectl -n pr-agent delete pod laya-calibration-files --ignore-not-found
-  kubectl -n pr-agent delete job laya-calibrate-now --ignore-not-found  # its report would read as this run's
+  # An earlier job's report would read as this run's, and its pod may still hold the volume.
+  kubectl -n pr-agent delete job laya-calibrate-now --ignore-not-found --cascade=foreground --wait
   umask 077
   kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- cursor-review-laya-examples > examples.jsonl
   kubectl -n pr-agent run laya-calibration-files --restart=Never --image=busybox:1.37 \
@@ -370,7 +372,7 @@ then install it:
 
 ```sh
 kubectl -n pr-agent create configmap laya-calibration --from-file=calibration.json \
-  --dry-run=client -o yaml | kubectl apply -f -
+  --dry-run=client -o yaml | kubectl apply --server-side -f -  # no 256 KiB last-applied annotation
 kubectl -n pr-agent rollout restart deploy/laya
 ```
 
