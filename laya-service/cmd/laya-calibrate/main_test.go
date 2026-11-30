@@ -997,3 +997,36 @@ func TestARepairMoveDoesNotDragAnotherLabelFarPastItsShare(t *testing.T) {
 		t.Errorf("missing from the holdout %v; B gets its held-out text from the smaller one", missing)
 	}
 }
+
+func TestARepairMovesTheSmallestText(t *testing.T) {
+	// B has a 100-example text and a 1-example text shared with C; neither is held out at first
+	// (the first is past B's share, the second would take C past its). Repairing B must hold out
+	// the small text, not 100 of B's 101 examples.
+	var names []string
+	for i := range 200 {
+		names = append(names, fmt.Sprint("repair text ", i))
+	}
+	slices.SortFunc(names, func(a, b string) int { return strings.Compare(splitKey(1, a), splitKey(1, b)) })
+	ca, t1, t2, cb := names[0], names[1], names[2], names[3]
+	var xs []*example
+	add := func(text string, label, n int) {
+		for range n {
+			xs = append(xs, &example{record: record{Text: text}, label: label})
+		}
+	}
+	add(ca, 2, 3)
+	add(t1, 1, 100)
+	add(t2, 1, 1)
+	add(t2, 2, 1)
+	add(cb, 2, 6)
+	_, holdout := split(xs, 3, 0.3, 1)
+	held := 0
+	for _, x := range holdout {
+		if x.label == 1 {
+			held++
+		}
+	}
+	if held != 1 {
+		t.Errorf("%d of B's 101 examples held out; want the 1-example text", held)
+	}
+}

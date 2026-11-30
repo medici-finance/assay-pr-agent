@@ -479,6 +479,40 @@ exit 0
                               calls[calls.index("run laya-calibration-files"):], step)
 
 
+    def run_install(self, failing, have_file=True):
+        """Run the README's install block under sh with a stub kubectl; return its calls."""
+        readme = LAYA_README.read_text()
+        start = readme.index("```sh\n", readme.index("then install it"))
+        block = readme[start + len("```sh\n"):readme.index("```", start + 5)]
+        with tempfile.TemporaryDirectory() as tmp:
+            if have_file:
+                (Path(tmp) / "calibration.json").write_text("{}")
+            stub = Path(tmp) / "kubectl"
+            stub.write_text(f"""#!/bin/sh
+echo "$*" >> {tmp}/calls
+case "$*" in *"$FAIL"*) exit 1;; esac
+exit 0
+""")
+            stub.chmod(0o755)
+            subprocess.run(["sh", "-c", block], cwd=tmp, capture_output=True, timeout=30,
+                           env={**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}", "FAIL": failing})
+            calls = Path(tmp) / "calls"
+            return calls.read_text() if calls.exists() else ""
+
+    def test_the_install_never_removes_the_installed_calibration_first(self):
+        calls = self.run_install("no-such-step")
+        self.assertNotIn("delete configmap", calls)
+        self.assertTrue(calls.rstrip().endswith("rollout restart deploy/laya"), calls)
+        # The first install: replace finds nothing, create makes it.
+        calls = self.run_install("replace -f")
+        self.assertLess(calls.index("replace -f"), calls.index("create -f"))
+        self.assertIn("rollout restart", calls)
+        # No file to install, or the API refusing: the service is left as it was.
+        self.assertEqual(self.run_install("no-such-step", have_file=False), "")
+        for step in ("--dry-run=client", "create -f"):
+            calls = self.run_install(step if step != "create -f" else "-f calibration-configmap.yaml")
+            self.assertNotIn("rollout restart", calls, step)
+
     def test_the_copy_to_the_volume_is_private_and_replaces_atomically(self):
         readme = LAYA_README.read_text()
         (line,) = [l for l in readme.splitlines() if "/data/examples.jsonl" in l and "kubectl" in l and "exec -i" in l]

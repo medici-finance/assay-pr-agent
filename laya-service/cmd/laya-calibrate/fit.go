@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -129,7 +130,11 @@ func split(examples []*example, nOptions int, fraction float64, seed uint64) (tr
 				}
 				return trained[l] > 0
 			}
-			for _, text := range order {
+			// The candidates with the fewest of the label's examples first, so a repair moves as
+			// little as it can; ties in hash order.
+			candidates := slices.Clone(order)
+			slices.SortStableFunc(candidates, func(a, b string) int { return perLabel(a)[l] - perLabel(b)[l] })
+			for _, text := range candidates {
 				if has() {
 					break
 				}

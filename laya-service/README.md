@@ -396,11 +396,17 @@ Read the report. If the fit is good, fetch `/data/calibration.json` through the 
 then install it:
 
 ```sh
-# Replace rather than apply: no last-applied annotation, whose 256 KiB limit a large file passes.
-# The service reads the file only at start, so the moment without it changes nothing.
-kubectl -n pr-agent delete configmap laya-calibration --ignore-not-found
-kubectl -n pr-agent create configmap laya-calibration --from-file=calibration.json
-kubectl -n pr-agent rollout restart deploy/laya
+# Replace rather than apply (no last-applied annotation, whose 256 KiB limit a large file
+# passes), create on the first install, and restart only once the ConfigMap holds the new file:
+# any failed step leaves the installed calibration and the service as they were.
+(
+  set -e
+  test -s calibration.json
+  kubectl -n pr-agent create configmap laya-calibration --from-file=calibration.json \
+    --dry-run=client -o yaml > calibration-configmap.yaml
+  kubectl -n pr-agent replace -f calibration-configmap.yaml || kubectl -n pr-agent create -f calibration-configmap.yaml
+  kubectl -n pr-agent rollout restart deploy/laya
+)
 ```
 
 The job writes a file rather than the ConfigMap itself. Writing a ConfigMap would need a
