@@ -1593,7 +1593,7 @@ def parser():
     p.add_argument("--scanner-ci", type=json.loads, help="Per-tool trusted CI report settings for a forge change")
     p.add_argument("--qualgen-store", type=Path, help="Read the poller’s mined Qualgen history for this project")
     p.add_argument("--history-signals", action="store_true",
-                   help="Add churn and revert advisories read from bounded local Git history up to the base commit "
+                   help="Add churn, revert and broke-before advisories read from bounded local Git history up to the base commit "
                         "(experimental, off by default)")
     p.add_argument("--model", help="Explicit provider model (otherwise the CLI default)")
     p.add_argument("--max-input-tokens", type=int,
