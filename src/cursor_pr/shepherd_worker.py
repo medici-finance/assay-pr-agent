@@ -257,7 +257,8 @@ class Worker:
                             category, detail = result.failure
                             failures.report(category, log, provider=os.getenv("REVIEW_PROVIDER", "cursor"),
                                             forge=self.forge.project.provider,
-                                            change=f"{self.forge.project.slug}#{job[1]}", detail=detail)
+                                            change=f"{self.forge.project.slug}#{job[1]}", detail=detail,
+                                            subject="repair failed")
                             if cause := failures.sentence(category):
                                 raise Handoff(reason["unavailable"] + " " + cause)
                         raise Handoff(reason[result.status])

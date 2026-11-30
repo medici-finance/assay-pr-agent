@@ -282,6 +282,7 @@ class ForgeAndRepositoryClassificationTests(unittest.TestCase):
             (subprocess.CalledProcessError(128, ["git", "-C", "/r", "clone", "x"]), failures.REPOSITORY_UNAVAILABLE),
             (subprocess.CalledProcessError(128, ["git", "-C", "/r", "cat-file", "-e", "x"]), failures.INTERNAL),
             (ReviewError("git cat-file exited 128: fatal: Not a valid object name"), failures.INTERNAL),
+            (ReviewError("git remote exited 3: error: could not lock config file"), failures.INTERNAL),
             (ValueError("bad"), failures.INTERNAL),
             (monthly_budget.Exhausted("Monthly input-token allowance is exhausted"), failures.MONTHLY_ALLOWANCE),
         ]
@@ -476,6 +477,9 @@ class LogLineTests(unittest.TestCase):
         self.assertEqual(failures.line(failures.FORGE_UNREACHABLE, provider="codex", forge="gitlab", change="g/r#7",
                                        detail="x"), "review failed: forge-unreachable (gitlab) project=g/r change=#7: x")
         self.assertEqual(failures.line(failures.INTERNAL, detail=""), "review failed: internal project=local: no detail")
+        self.assertEqual(failures.line(failures.FORGE_UNREACHABLE, forge="github", change="a/b#1", detail="HTTP 502",
+                                       subject="publication failed"),
+                         "publication failed: forge-unreachable (github) project=a/b change=#1: HTTP 502")
 
     def test_the_first_named_failure_stands(self):
         timeout = (failures.PROVIDER_TIMEOUT, "x")

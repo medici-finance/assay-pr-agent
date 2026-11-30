@@ -239,7 +239,7 @@ def provider_code(backend, stdout, stderr=b""):
 FORGE_AUTH_MARKERS = ("bad credentials", "unauthorized", "forbidden", "resource not accessible",
                       "requires authentication", "insufficient_scope", "token is expired", "token expired",
                       "invalid token", "revoked")
-GIT_FETCH = re.compile(r"^git(?:-sync)?\s+(?:fetch|clone|ls-remote|pull|remote)\b|^git-sync\b")
+GIT_FETCH = re.compile(r"^git(?:-sync)?\s+(?:fetch|clone|ls-remote|pull)\b|^git-sync\b")
 
 
 FORGE_GROUPS = (
@@ -387,12 +387,13 @@ def cause(report):
     return " " + words if words else ""
 
 
-def line(category, *, provider=None, forge=None, change=None, detail=""):
-    """The one greppable console line for a failed review."""
+def line(category, *, provider=None, forge=None, change=None, detail="", subject="review failed"):
+    """The one greppable console line for a failed review; `subject` names another kind of failure
+    (a publication, a repair) so that `review failed:` counts reviews only."""
     who = provider if category in PROVIDER else forge
     project, _, number = (change or "").rpartition("#")
     where = f"project={project} change=#{number}" if project and number else f"project={change or 'local'}"
-    return (f"review failed: {category}" + (f" ({who})" if who else "") + f" {where}: "
+    return (f"{subject}: {category}" + (f" ({who})" if who else "") + f" {where}: "
             + (str(detail or "")[:DETAIL_CHARS] or "no detail"))
 
 

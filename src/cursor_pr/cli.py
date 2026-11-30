@@ -2622,7 +2622,7 @@ def run_request(args):
     return (account_review_attempts(result, fresh) if fresh is not None else result), code
 
 
-def say_failure(args, failure, provider=None):
+def say_failure(args, failure, provider=None, subject="review failed"):
     """The console line for a review that failed, with the category and its allowlisted detail."""
     project = getattr(args, "forge_project", None)
     try:
@@ -2631,7 +2631,7 @@ def say_failure(args, failure, provider=None):
         provider = None
     change = getattr(args, "change", None)
     failures.report(failure["category"], provider=provider, forge=getattr(project, "provider", None),
-                    change=change if isinstance(change, str) else None, detail=failure["detail"])
+                    change=change if isinstance(change, str) else None, detail=failure["detail"], subject=subject)
 
 
 def review_and_publish(args, *, replacement=False, keep_original=False):
@@ -2677,7 +2677,7 @@ def failed_publication(args, report, err):
     category, detail = failures.classify(err)
     if "failure" not in report:
         report["failure"] = failures.record(category, detail)
-    say_failure(args, failures.record(category, "publication failed: " + detail), report.get("provider"))
+    say_failure(args, failures.record(category, detail), report.get("provider"), subject="publication failed")
     return report
 
 
