@@ -40,7 +40,7 @@ from .engine import (MAX_FINDINGS, ModelFailure, fit_verification, merge_finding
 from .source import (AutomaticIneligible, ForgeCommentError, ReviewError, automatic_git_change, automatic_snapshot,
                      ci_refs, classify_absent, commit, forge_change, local_change, open_change, post_comment,
                      receipt_state, replacement_receipt, valid_sha, withheld_identifiers)
-from . import buildinfo, guidance_target, native_rerun, security, visual
+from . import buildinfo, guidance_target, native_rerun, security, visual, walkthrough
 
 
 MAX_DEGRADED_ROWS = 50
@@ -1247,7 +1247,10 @@ def publish(address, head, report, *, project=None, state=None, recovery=None):
         # The advisory section takes only what the decisive comment leaves.
         advisory = proposed_section(report.get("proposed_guidance"), FORGE_COMMENT_BYTES - size_of(text), withheld,
                                     receipt.advisory_line(report.get("receipt") or {}))
-        return text.removesuffix(ending) + advisory + ending
+        text = text.removesuffix(ending) + advisory + ending
+        # The suggested reading order is last: it takes only what every other part of the comment leaves.
+        reading = walkthrough_section(report, FORGE_COMMENT_BYTES - size_of(text))
+        return text.removesuffix(ending) + reading + ending
 
     # Ledger counts stay out of the comment: the ledger records this review only after the post.
     text, options = render_publication(format_comment, report, FORGE_COMMENT_BYTES)
@@ -2069,6 +2072,7 @@ def execute_review(args, verification_resources):
     # Made from the patch alone, ahead of any model call: no model, verifier, cap or guidance can drop them.
     # Every changed file is checked, including those outside --path: a narrower scope cannot hide one.
     report["policy_findings"] = policy.findings(all_files)
+    offer_walkthrough(args, report, all_files, change)
     # The change's own claims, checked the same way: from the diff and description alone, as advisories.
     try:
         report["change_claims"] = (claims.disabled(claims_off) if (claims_off := claim_checks_off(args)) else
@@ -2302,6 +2306,47 @@ def execute_review(args, verification_resources):
         complete = {path for path, lines in coverage.items() if set(lines) == rendered[path][1].keys() and path not in unavailable}
         args.outcome_evidence = change.identity, change.head, findings, shown, complete
     return report, 2 if incomplete or degraded or lowered else 0
+
+
+WALKTHROUGH_STATES = ("reviewed", "partial", "degraded")
+
+
+def walkthrough_state(args):
+    return getattr(args, "forge_state", None) or state_dir()
+
+
+def offer_walkthrough(args, report, files, change):
+    """Attach the reading order the project asks for to the first regular review of a change.
+
+    It is made from the patch, costs no model tokens, and only ever adds the report's own field: a
+    failure here leaves the review as it would have been without the setting.
+    """
+    args.walkthrough_first = False
+    project = getattr(args, "forge_project", None)
+    mode = getattr(project, "walkthrough", "off")
+    if (mode == "off" or not args.change or not args.post or args.estimate or args.explain_dropped
+            or report.get("tier") != "regular" or getattr(args, "shepherd_evidence", False)):
+        return
+    try:
+        first = walkthrough.first_head(walkthrough_state(args), project, args.change.rsplit("#", 1)[1])
+        if first is not None and first != change.head:
+            return
+        args.walkthrough_first = True
+        plan = walkthrough.plan(files, change.head, change.base or "")
+        if walkthrough.decide(mode, plan, first, change.head):
+            report["walkthrough"] = dict(plan, mode=mode)
+    except Exception as err:  # Optional: no walkthrough failure may change or block the review.
+        print(f"cursor-review: suggested reading order skipped: {type(err).__name__}", file=sys.stderr)
+
+
+def walkthrough_section(report, spare):
+    """The suggested reading order in the bytes the rest of the comment leaves, or nothing."""
+    plan = report.get("walkthrough")
+    if not plan or report.get("state") not in WALKTHROUGH_STATES:
+        return ""
+    unreviewed = {*report.get("omitted", ()), *report.get("degraded", ()), *report.get("not_reviewable", ()),
+                  *report.get("failed_coverage", ())}
+    return walkthrough.section(plan, spare, unreviewed)
 
 
 def claim_checks_off(args):
@@ -2547,7 +2592,7 @@ def run_request(args):
 
 def review_and_publish(args, *, replacement=False, keep_original=False):
     args.outcome_evidence = args.outcome_seen = None
-    args.models_used, args.prepared_replay = [], False
+    args.models_used, args.prepared_replay, args.walkthrough_first = [], False, False
     report, code = execute(args)
     # Counts come only from this run's ledger commit after the post.
     report.pop("outcomes", None)
@@ -2644,6 +2689,11 @@ def finish_request(args, report, code, *, replacement=False, diagnostic_only=Fal
                 return dict(report, publication="failed", publication_error=str(err) or type(err).__name__,
                             publication_failure_stage="forge" if isinstance(err, ForgeCommentError) else "summary"), 2
         report["publication"] = "posted-or-already-present"
+        if (("walkthrough" in report or getattr(args, "walkthrough_first", False)) and has_review_result(report)
+                and report.get("tier") == "regular"):
+            # Later heads of this change are no longer its first review; this head keeps its walkthrough.
+            walkthrough.remember(walkthrough_state(args), getattr(args, "forge_project", None),
+                                 args.change.rsplit("#", 1)[1], report["head"])
         if args.request and not diagnostic_only:
             # A prepared report can replay optional work without reposting its confirmed summary.
             # For a replacement, try this checkpoint even when the receipt is readable.

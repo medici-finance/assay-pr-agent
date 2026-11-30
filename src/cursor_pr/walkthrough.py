@@ -1,0 +1,273 @@
+"""Suggested reading order: a walkthrough of a change made from its diff alone, at zero model tokens.
+
+Each hunk of the patch is one atom, with an ID that the same head and patch always give it. The atoms of
+one file form one step, so an import stays with the code that needs it. Steps are ordered so that a
+file comes after the changed files whose definitions it uses: schema and logic first, then the tests
+that exercise them, then configuration and documentation. Lockfiles, generated code, fixtures and
+licence texts are folded into one step that is counted, not ordered. Every changed line of every
+patch the forge sent is in exactly one step, and a file without a patch is named as such.
+
+The walkthrough says where to start reading. It is not a review and never changes one: no finding,
+state, exit code, check or line comment depends on it.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sys
+
+from . import visual
+from .scanners import fence, withheld
+from .source import hunks as parsed
+
+VERSION = "walkthrough-1"
+MODES = ("off", "auto", "always")
+TITLE = "Suggested reading order"
+# The kinds a step is ordered by, in reading order. Every other kind is folded or follows these.
+RANK = {"Schema": 0, "Logic": 1, "Tests": 2, "Config & CI": 3, "Docs": 4}
+FOLDED = visual.COUNTED_ONLY
+# A step's comment row names this many hunk ranges and this many files it follows; the JSON report has all.
+RANGES, AFTER = 4, 3
+PATH = 160
+
+# A definition on a changed line, in the common languages: def, class, func (with a Go receiver), fn,
+# function, interface, struct, enum, trait, type, and a constant or variable at the start of a line.
+DEFINITION = re.compile(
+    r"^\s*(?:(?:export|public|private|protected|internal|static|pub(?:\([^)]*\))?|async|abstract|final|default)\s+)*"
+    r"(?:def|class|func|fn|function|interface|struct|enum|trait|type|module|object|record)\s+"
+    r"(?:\([^)]*\)\s*)?([A-Za-z_$][\w$]*)"
+    r"|^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)"
+    r"|^([A-Z][A-Z0-9_]{2,})\s*(?::[^=]*)?=")
+IDENTIFIER = re.compile(r"[A-Za-z_$][\w$]*")
+IMPORT = re.compile(r"^\s*(?:from|import|require|use|using|include|#include|@import)\b|\brequire\s*\(|\bimport\s*\(")
+# Names too common to say that one file uses another.
+COMMON = frozenset("""main init __init__ __main__ self this cls new get set run call test setUp tearDown setup
+teardown value values data name type args kwargs options config result error index item items key keys len
+str int list dict string object none None True False null true false undefined""".split())
+
+
+def atom_id(path, hunk):
+    """Stable for the same patch: the file and the hunk's header ranges."""
+    return (f"{path}@-{hunk.source_start},{hunk.source_length}+{hunk.target_start},{hunk.target_length}")
+
+
+def atoms(f):
+    """The hunks of one file's patch, each with its ID, head range and its added and removed lines."""
+    out = []
+    for hunk in parsed(f):
+        added = [line for line in hunk if line.is_added]
+        removed = [line for line in hunk if line.is_removed]
+        head = [line.target_line_no for line in added]
+        out.append({"id": atom_id(f.path, hunk), "head": [min(head), max(head)] if head else None,
+                    "near": hunk.target_start, "added": len(added), "removed": len(removed),
+                    "text": [line.value.rstrip("\r\n") for line in (*added, *removed)]})
+    return out
+
+
+def symbols(lines):
+    names = set()
+    for text in lines:
+        if match := DEFINITION.match(text):
+            name = next(group for group in match.groups() if group)
+            if len(name) >= 3 and name not in COMMON and not name.lower().startswith("test"):
+                names.add(name)
+    return names
+
+
+def stem(path):
+    name = path.rsplit("/", 1)[-1].split(".", 1)[0]
+    return name if len(name) >= 4 and name not in COMMON else ""
+
+
+def plan(files, head="", base=""):
+    """The deterministic walkthrough of a change: steps in reading order, and its line accounting."""
+    steps, folded, unavailable, texts = [], [], [], {}
+    for f in files:
+        kind = visual.category(f.path, f.patch, f.status)
+        if f.absent or not f.patch:
+            # No patch from the forge: nothing to place, so it is named rather than counted.
+            unavailable.append({"path": f.path, "deleted": visual.gone(f.status), "no_text": f.known_no_text})
+            continue
+        pieces = atoms(f)
+        row = {"path": f.path, "kind": kind, "deleted": visual.gone(f.status), "previous": f.previous or "",
+               "added": sum(atom["added"] for atom in pieces), "removed": sum(atom["removed"] for atom in pieces),
+               "hunks": [{key: atom[key] for key in ("id", "head", "near", "added", "removed")} for atom in pieces]}
+        texts[f.path] = [text for atom in pieces for text in atom["text"]]
+        if kind in FOLDED or visual.BOILERPLATE.search(f.path):
+            folded.append(row)
+        else:
+            steps.append(row)
+    # A file comes after a changed file whose definitions it uses, or which it imports by name.
+    # Only schema and logic define what others use, and only they and the tests are ordered by use.
+    defined = {row["path"]: symbols(texts[row["path"]]) for row in steps if row["kind"] in visual.READ}
+    words = {row["path"]: set(IDENTIFIER.findall("\n".join(texts[row["path"]]))) for row in steps}
+    imports = {row["path"]: set(IDENTIFIER.findall("\n".join(text for text in texts[row["path"]] if IMPORT.search(text))))
+               for row in steps}
+    after = {row["path"]: [] for row in steps}
+    for row in steps:
+        if row["kind"] not in visual.READ | {"Tests"}:
+            continue
+        for other, names in defined.items():
+            if other != row["path"] and (names & words[row["path"]] or stem(other) in imports[row["path"]] - {""}):
+                after[row["path"]].append(other)
+    for row in steps:
+        row["after"] = sorted(after[row["path"]])
+    ordered = order(steps)
+    accounted = sum(row["added"] + row["removed"] for row in [*ordered, *folded])
+    expected = sum(added + removed for added, removed, _ in (visual.counts(f) for f in files))
+    ids = [hunk["id"] for row in [*ordered, *folded] for hunk in row["hunks"]]
+    if accounted != expected or len(ids) != len(set(ids)):
+        raise ValueError("The walkthrough did not place every changed line exactly once")
+    read = [row for row in ordered if row["kind"] in visual.READ | {"Tests"}]
+    edges = sum(1 for row in read for other in row["after"] if any(step["path"] == other for step in read))
+    return {"version": VERSION, "head": head, "base": base, "steps": ordered, "folded": folded,
+            "unavailable": unavailable, "lines": accounted, "files": len(files),
+            # Worth showing unasked: at least two files to read, and one of them builds on another.
+            "meaningful": len(read) >= 2 and edges > 0}
+
+
+def order(steps):
+    """Kahn's order over `after`, the earliest kind and path first; a cycle is broken the same way."""
+    def priority(row):
+        return RANK.get(row["kind"], len(RANK)), row["path"]
+
+    waiting = {row["path"]: set(row["after"]) for row in steps}
+    remaining = sorted(steps, key=priority)
+    out = []
+    while remaining:
+        ready = [row for row in remaining if not waiting[row["path"]]]
+        chosen = (ready or remaining)[0]
+        out.append(chosen)
+        remaining.remove(chosen)
+        for path in waiting:
+            waiting[path].discard(chosen["path"])
+    return out
+
+
+def decide(mode, walkthrough, marker_head, head):
+    """Whether the walkthrough is shown on this review: the first regular review of a change only.
+
+    A repeat at the head it was first posted for shows it again, so the comment is the same and the
+    forge deduplication recognises it.
+    """
+    if mode not in ("auto", "always") or walkthrough is None:
+        return False
+    if marker_head is not None and marker_head != head:
+        return False
+    if not walkthrough["steps"] and not walkthrough["folded"]:
+        return False
+    return mode == "always" or walkthrough["meaningful"]
+
+
+def marker(state, project, number):
+    key = hashlib.sha256(json.dumps([project.key, int(number)]).encode()).hexdigest()
+    return Path(state) / "walkthroughs" / key
+
+
+def first_head(state, project, number):
+    """The head the change's first regular review was posted at, or None before one was."""
+    try:
+        value = marker(state, project, number).read_text().strip()
+    except FileNotFoundError:
+        return None
+    except OSError as err:
+        # Unreadable: the review is not known to be the first, so no walkthrough is offered.
+        print(f"cursor-review: could not read the walkthrough record: {type(err).__name__}", file=sys.stderr)
+        return ""
+    return value
+
+
+def remember(state, project, number, head):
+    """Record the change's first posted regular review. An existing record is never replaced."""
+    path = marker(state, project, number)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return
+    except OSError as err:
+        print(f"cursor-review: could not record the walkthrough: {type(err).__name__}", file=sys.stderr)
+        return
+    with os.fdopen(descriptor, "w") as out:
+        out.write(head + "\n")
+
+
+def shown_path(path):
+    """A path quoted as code, or a placeholder where the forge helper would refuse the whole comment."""
+    return "a path withheld from this comment" if withheld(path) else fence(path, PATH)
+
+
+def lines_of(count):
+    return f"{count:,} line" + ("" if count == 1 else "s")
+
+
+def ranges(row):
+    spans = []
+    for hunk in row["hunks"]:
+        if hunk["head"] is None:
+            spans.append(f"removed after {hunk['near']}" if hunk["near"] else "removed at the top")
+        else:
+            start, end = hunk["head"]
+            spans.append(str(start) if start == end else f"{start}–{end}")
+    text = ", ".join(spans[:RANGES])
+    return text + (f" +{len(spans) - RANGES} more hunks" if len(spans) > RANGES else "")
+
+
+def step_row(position, row, unreviewed):
+    text = f"{position}. {shown_path(row['path'])} ({row['kind']}) +{row['added']} −{row['removed']}"
+    single = len(row["hunks"]) == 1 and row["hunks"][0]["head"] is not None and len(set(row["hunks"][0]["head"])) == 1
+    text += " · deleted" if row["deleted"] else f" · head line{'' if single else 's'} {ranges(row)}"
+    if row["after"]:
+        verb = "exercises" if row["kind"] == "Tests" else "uses"
+        names = ", ".join(shown_path(path) for path in row["after"][:AFTER])
+        text += f" · {verb} {names}" + (f" +{len(row['after']) - AFTER} more" if len(row["after"]) > AFTER else "")
+    if row["path"] in unreviewed:
+        text += " · not reviewed by the model"
+    return text
+
+
+def rows(walkthrough, unreviewed=frozenset()):
+    """The section's rows after its opening: steps, folded files, files without a patch, then the accounting."""
+    steps = [step_row(position, row, unreviewed) for position, row in enumerate(walkthrough["steps"], 1)]
+    tail = []
+    if walkthrough["folded"]:
+        count = sum(row["added"] + row["removed"] for row in walkthrough["folded"])
+        tail.append(f"Folded, counted and not ordered ({lines_of(count)}): "
+                    + ", ".join(f"{shown_path(row['path'])} +{row['added']} −{row['removed']}"
+                                for row in walkthrough["folded"][:5])
+                    + (f" +{len(walkthrough['folded']) - 5} more" if len(walkthrough["folded"]) > 5 else "") + ".")
+    if walkthrough["unavailable"]:
+        tail.append("No patch from the forge, so no lines placed: "
+                    + ", ".join(shown_path(row["path"]) for row in walkthrough["unavailable"][:5])
+                    + (f" +{len(walkthrough['unavailable']) - 5} more" if len(walkthrough["unavailable"]) > 5 else "")
+                    + ".")
+    tail.append(f"Each of the {lines_of(walkthrough['lines'])} changed in the patches is in exactly one step. "
+                "Ordered from the diff alone, without a model: a file follows the changed files it uses.")
+    return steps, tail
+
+
+def section(walkthrough, spare, unreviewed=frozenset()):
+    """The collapsed section in at most `spare` bytes, with as many leading steps as fit, or nothing."""
+    steps, tail = rows(walkthrough, unreviewed)
+    opening = ["", f"<details><summary>{TITLE} · {len(walkthrough['steps'])} steps</summary>", ""]
+    closing = ["", "</details>"]
+
+    def text(lines):
+        return "".join(" ".join(line.splitlines()) + "\n" for line in lines)
+
+    def size(value):
+        return len(value.encode("utf-8"))
+
+    fixed = size(text(opening + tail + closing))
+    sizes = [size(text([row])) for row in steps]
+    if fixed + sum(sizes) <= spare:
+        return text(opening + steps + tail + closing)
+    used = fixed
+    for keep, step_size in enumerate(sizes):
+        left = len(steps) - keep
+        notice = [f"{left} more step{'s' if left != 1 else ''} omitted to fit the comment; the JSON report lists them."]
+        if used + step_size + size(text(notice)) > spare:
+            return text(opening + steps[:keep] + notice + tail + closing) if keep else ""
+        used += step_size
+    return ""

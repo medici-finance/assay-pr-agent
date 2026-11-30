@@ -816,6 +816,7 @@ def run_review(project, number, state, tier="regular", comment=None, *, private_
         managed=project.managed, checkout=str(project.checkout), requester_ids=sorted(project.requesters),
         visibility=project.visibility, monthly_input_tokens=project.monthly_input_tokens,
         requester_policy=project.requester_policy, security_review=project.security_review,
+        walkthrough=project.walkthrough,
         gitlab_base=project.url.removesuffix("/" + project.slug),
         auto_review=dict(mode=policy.mode, contributors=sorted(policy.contributors),
                          target_branches=sorted(policy.target_branches))))
