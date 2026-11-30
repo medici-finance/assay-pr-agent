@@ -21,6 +21,7 @@ import hashlib
 import json
 import logging
 import re
+from typing import Protocol
 from urllib.parse import quote
 
 import httpx
@@ -224,6 +225,37 @@ def systemic(error):
                 limited = False
         return not 400 <= answer.status_code < 500 or answer.status_code in (401, 429) or bool(limited)
     return isinstance(error, (httpx.TransportError, httpx.StreamError))
+
+
+# ---- The forge interface ----
+
+class Forge(Protocol):
+    """Every forge call reconciliation makes. The two classes below implement it with direct API
+    calls and the reviewer credential; a forgechange-backed one can replace them here alone.
+
+    Errors: httpx.HTTPStatusError and transport errors as the API answers; ReviewError for an
+    answer that cannot be used; Refused for a write the forge turned down.
+    """
+
+    def threads(self) -> list:
+        """The change's review threads this reviewer opened, as own_thread() and summarize() shape them."""
+
+    def current(self, thread) -> dict | None:
+        """One of those threads as the forge has it now, or None when it can no longer be read as ours."""
+
+    def read(self, path, head) -> str | None:
+        """A file's text at a commit, None when it is not there."""
+
+    def reply(self, thread, body) -> None:
+        """Post one reply in the thread."""
+
+    def resolve(self, thread) -> None:
+        """Resolve the thread."""
+
+
+def connect(provider, client, headers, base, slug, number, me) -> Forge:
+    return GitHub(client, headers, slug, number, me) if provider == "github" else GitLab(
+        client, headers, base, slug, number)
 
 
 # ---- GitHub ----
@@ -492,8 +524,7 @@ def reconcile(address, report, project, plan, evidence_args, state, totals, *, b
         resolved = set(resolutions.read_text().split()) if resolutions.is_file() else set()
         me = reviewer(project, address, report) if provider == "github" else None
         with forge_status.connection(address, report["source"], project.checkout) as (client, _, _, _, headers):
-            forge = GitHub(client, headers, slug, number, me) if provider == "github" else GitLab(
-                client, headers, base, slug, number)
+            forge = connect(provider, client, headers, base, slug, number, me)
             files = {}
 
             def read(path):
