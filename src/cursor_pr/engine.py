@@ -1522,7 +1522,9 @@ def invoke(prompt, model, anchors, limit=MAX_FINDINGS, timeout=120, *, verificat
             if any(marker in diagnostic for marker in markers):
                 reason = explanation
                 break
-        raise ModelFailure(f"{label} exited {response.returncode}: {reason}. No retry was made.")
+        # A CLI that stops after the model ran (an error result, a turn or budget stop) can still report it.
+        raise ModelFailure(f"{label} exited {response.returncode}: {reason}. No retry was made.",
+                           models=reported_models(response.stdout, backend))
     try:
         if parse is not None:
             result = parse(response.stdout, anchors)

@@ -20,14 +20,18 @@ GEOGRAPHY = ("us.", "eu.", "apac.", "jp.", "au.", "ca.", "global.", "us-gov.")
 
 def public_model(name):
     """The part of a model name that may be published: the model identifier alone. A Bedrock ARN
-    (`arn:aws:bedrock:<region>:<account>:inference-profile/<id>`) names its region and AWS account,
-    so only the identifier after its last `/` is kept, without a geography prefix. None when nothing is left."""
+    (`arn:aws:bedrock:<region>:<account>:inference-profile/<id>`) names its region and AWS account, and a
+    resource path such as Vertex AI's `projects/<project>/locations/<region>/.../models/<id>` its project and
+    region, so only the last `/` segment is kept, an ARN's without its geography prefix. None when nothing
+    is left."""
     if not isinstance(name, str):
         return None
     name = name.strip()
-    if name.lower().startswith("arn:"):
+    arn = name.lower().startswith("arn:")
+    if arn or "/" in name:
         _, slash, tail = name.rpartition("/")
         name = tail if slash else ""
+    if arn:
         for prefix in GEOGRAPHY:
             if name.startswith(prefix):
                 name = name.removeprefix(prefix)

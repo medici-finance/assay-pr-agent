@@ -79,7 +79,8 @@ class LineTests(unittest.TestCase):
         self.assertEqual(self.line(agent_version="main@c9c6c72"), f"{LINK} ` main@c9c6c72 ` · Claude Code, no model call.")
 
     def test_a_model_name_with_markdown_stays_literal(self):
-        hostile = "x`` @all [click](https://evil.example) <b>" + "y" * 200
+        # No `/`: a name with one is reduced to its last segment (public_model) before it is quoted.
+        hostile = "x`` @all [click](javascript:evil.example) <b> **bold** <!--" + "y" * 200
         line = self.line(models=[hostile])
         self.assertTrue(line.startswith(f"{LINK} ` v0.11.0 ` · Claude Code ```"))
         live = outside_code_spans(line.removeprefix(LINK))
@@ -118,6 +119,13 @@ class ReportedModelTests(unittest.TestCase):
         self.assertNotIn("123456789012", json.dumps(names))
         self.assertNotIn("us-east-1", json.dumps(names))
         self.assertIsNone(providers.public_model("arn:aws:bedrock:us-east-1:123456789012:no-slash"))
+
+    def test_a_resource_path_publishes_only_its_model(self):
+        path = "projects/acme-prod-4471/locations/us-east5/publishers/anthropic/models/claude-sonnet-4-5@20250929"
+        self.assertEqual(cli.configured_model(SimpleNamespace(model=path)), "claude-sonnet-4-5@20250929")
+        line = receipt.attribution({"agent_version": "v0.11.0", "provider": "claude", "models": [path]})
+        self.assertNotIn("acme-prod", line)
+        self.assertNotIn("us-east5", line)
 
     def test_an_arn_from_the_setting_or_an_older_record_is_reduced_too(self):
         arn = "arn:aws:bedrock:eu-west-1:210987654321:application-inference-profile/abc123"
@@ -168,6 +176,17 @@ class InvokeTests(unittest.TestCase):
         self.assertEqual(result["models"], names)
         line = receipt.attribution({"agent_version": "v0.11.0", "provider": "claude", "models": result["models"]})
         self.assertTrue(line.endswith("` claude-model-3 `, 1 more."), line)
+
+    def test_a_cli_that_exits_after_the_model_ran_still_names_it(self):
+        out = json.dumps({"type": "result", "subtype": "error_max_turns", "is_error": True,
+                          "modelUsage": {"claude-sonnet-5-5": {}}}).encode()
+        failed = engine.subprocess.CompletedProcess(["claude"], 1, out, b"")
+        with patch.object(engine.shutil, "which", return_value="/usr/bin/claude"), \
+             patch.object(engine.subprocess, "run", return_value=failed), \
+             patch.dict("os.environ", {"REVIEW_PROVIDER": "claude", "ANTHROPIC_API_KEY": "k", "REVIEW_AUTH_MODE": "api-key"}), \
+             self.assertRaises(engine.ModelFailure) as caught:
+            engine.invoke("prompt", None, {})
+        self.assertEqual(caught.exception.models, ["claude-sonnet-5-5"])
 
     def test_a_refused_answer_still_names_the_model_that_wrote_it(self):
         with self.assertRaises(engine.ModelFailure) as caught:
@@ -262,12 +281,12 @@ class ReviewTests(unittest.TestCase):
         self.assertTrue(body.endswith(f"{LINK} ` v0.11.0 ` · Claude Code, no model call.\n"), body)
 
     def test_a_configured_model_with_markdown_is_quoted(self):
-        hostile = "m`` @all [x](https://evil.example)"
+        hostile = "m`` @all [x](javascript:evil.example) <b>"
         report, body = self.run_review("--model", hostile)
         self.assertEqual(report["models"], [hostile])
         last = body.rstrip("\n").rsplit("\n", 1)[1]
         live = outside_code_spans(last.removeprefix(LINK))
-        for marker in ("@all", "evil.example", "``"):
+        for marker in ("@all", "evil.example", "``", "<b>"):
             self.assertNotIn(marker, live)
 
     def test_each_attempt_names_its_models_and_the_request_lists_each_once(self):
