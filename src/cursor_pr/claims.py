@@ -415,23 +415,30 @@ def python_run(rows, start, end, whole_file):
 
 TRIPLES = ('"""', "'''")
 STRING_PREFIX = re.compile(r"(?i)(?:^|(?<=\W))(?:rb|br|fr|rf|tr|rt|[rbfut])$")
-# Only what plainly starts an expression: an assignment, a call or a bracket, a comma, or return or yield.
-# Anything else before a quote, such as "50%" or "Example:" at the end of a docstring, leaves its role unknown.
-OPENER_BEFORE = re.compile(r"(?:[=(\[{,]|(?:^|\W)(?:return|yield))$")
+# Only what plainly starts an expression: an assignment, a call or a bracket, or a comma. A keyword such as
+# or, return or yield can also end a docstring's prose, and "50%" or "Example:" can end one too, so any of
+# those leaves the role unknown.
+OPENER_BEFORE = re.compile(r"[=(\[{,]$")
+KEYWORD_BEFORE = re.compile(r"(?:^|\W)(?:return|yield|and|or|not|in|is|if|else|lambda|await|assert|from)$")
 HEADER = re.compile(r"^\s*(?:async\s+)?(?:def|class)\b.*:\s*(?:#.*)?$")
 
 
 def quote_role(text, at, previous):
     """What the triple quote at text[at] does: "open", "close", or None when the row alone cannot say.
 
-    It opens after an assignment, a call, a bracket, a comma, return or yield (a string prefix such as r, rb or
-    t aside), or as a docstring right under a def or class header. It closes after prose ending in a word or a
-    full stop, or at the start of a line when a bracket, comma or dot follows. Anything else is None."""
+    It opens after an assignment, a call, a bracket or a comma (a string prefix such as r, rb or t aside), or
+    as a docstring right under a def or class header. It closes after prose ending in a word that is not a
+    keyword, or a full stop, or at the start of a line when a bracket, comma or dot follows. A comment or
+    another quote before it on the row, a keyword, or anything else makes it None."""
     before = STRING_PREFIX.sub("", text[:at]).rstrip()
     rest = text[at + 3:].lstrip()
+    if "#" in before or any(quote in before for quote in "\"'"):
+        return None  # The quote may sit in a comment or another string, which only a scan from the start can tell.
     if before:
         if OPENER_BEFORE.search(before):
             return "open"
+        if KEYWORD_BEFORE.search(before):
+            return None
         return "close" if re.search(r"[A-Za-z0-9.!?)\]]$", before) and not re.search(r"=\s*\w+$", before) else None
     if rest[:1] and rest[0] in ")]},.":
         return "close"

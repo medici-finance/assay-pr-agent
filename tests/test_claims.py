@@ -142,6 +142,15 @@ class TestsClaimedTests(unittest.TestCase):
             "t-string": hunk(f" PROMPT = t{D}\n", "+def f() -> int:\n", "+    pass\n", f" {D}\n", " X = 1\n"),
             # A closing quote after "50%" cannot be told from an opening one.
             "percent": hunk("+def f() -> int:\n", "+    pass\n", f"     Defaults to 50%{D}\n", " X = 1\n"),
+            # A string opened after "or" is not taken for a closer.
+            "or": hunk(f' HELP = os.environ.get("HELP_TEXT") or {D}\n', "+def example() -> int:\n", "+    pass\n",
+                       f" {D}\n", " X = 1\n"),
+            # A first quote inside a comment says nothing about where the hunk starts.
+            "comment": hunk(f" # Drop the {D}...{D} wrapper.\n", " def run():\n", f"     {D}\n",
+                            "+    # TODO: implement your parser here\n", f"     {D}\n"),
+            # Docstring prose may end in "yield" right before its closing quote.
+            "yield": hunk("+        # TODO: implement your parser here\n",
+                          f"     Each item is what the step should yield{D}\n", " X = 1\n"),
             # An escaped quote does not close the string.
             "escaped": hunk(f" X = {D}\n", f"     write \\{D}\n", "+def f() -> int:\n", "+    pass\n",
                             f" {D}\n", " Y = 1\n"),
