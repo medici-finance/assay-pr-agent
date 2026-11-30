@@ -395,7 +395,7 @@ class TierTests(unittest.TestCase):
                          [".assay-review.md", "src/.assay-review.md"])
         # The posted summary counts the rules the reclaimed pass left out.
         self.assertIn("Repository guidance, verification: none; verification took back the finding passes' guidance "
-                      "tokens to fit its findings. 2 omitted to make room.", cli.guidance_rows(guided["review_rules"]))
+                      "tokens to fit its findings. Applicable rule files left out: 2.", cli.guidance_rows(guided["review_rules"]))
         self.assertEqual(guided["estimated_input_tokens"],
                          guided["max_input_tokens"] + row["reclaimed_guidance_tokens"])
         # Only the smallest, status-only prompt is sent, so nothing optional rides on the reclaimed tokens.
