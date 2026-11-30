@@ -205,15 +205,19 @@ class Jobs:
             return
         # Give the first prepared review a chance to finish its outstanding writes on the same head.
         # A native rerun is not complete on its summary alone: it runs again or fails.
-        if (job[2] > 0 and (attempts >= 2 or not prepared)
-                and (recovered := self.recover_published(db, job))):
+        recovered = self.recover_published(db, job) if job[2] > 0 and (attempts >= 2 or not prepared) else None
+        if recovered is False:
+            log.warning("Review of %s #%d comment %d stays started until the next restart (the queue changed no row)",
+                        *job)
+            return
+        if recovered:
             status, head, receipt = recovered
             receipts.append(receipt)
             settled.append((job, status, f"kept its published summary at {head}"))
             return
         status, reason = ("failed", GIVEN_UP) if attempts >= 2 else ("queued", "queued again")
         if not db.execute("""UPDATE requests SET status=?, prepared=CASE WHEN ?='failed' THEN NULL ELSE prepared END
-                WHERE project=? AND number=? AND comment=?""", (status, status, *job)).rowcount:
+                WHERE project=? AND number=? AND comment=? AND status='started'""", (status, status, *job)).rowcount:
             # The queue ignored the write: the row stays started, with its receipt, for the next restart.
             log.warning("Review of %s #%d comment %d stays started until the next restart (the queue changed no row)",
                         *job)
@@ -599,8 +603,9 @@ class Jobs:
             return None
         settled = db.execute("""UPDATE requests SET status=?, head=?, prepared=NULL, fallback_head=NULL,
             fallback_status=NULL WHERE project=? AND number=? AND comment=? AND status='started'""", (state, head, *job))
-        # A row the queue did not change keeps its receipt for a later settlement.
-        return (state, head, receipt) if settled.rowcount else None
+        # A row the queue did not change keeps its receipt for a later settlement: False, unlike None,
+        # says a summary was confirmed and the row must not be settled any other way.
+        return (state, head, receipt) if settled.rowcount else False
 
     def resume_replacement(self, db, job):
         """Queue a replacement whose summary is confirmed on its head to replay its prepared report once.
