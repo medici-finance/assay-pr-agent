@@ -31,17 +31,21 @@ RENDERED=""
 HELPER_STARTED=""
 HELD=""  # the UID of a Job this start created suspended and has not released yet
 RELEASING=""  # the UID of the Job being unsuspended, while the patch is in flight
+BODY=""
+HINT="kubectl -n $NS delete job $JOB"
 
 k() { kubectl -n "$NS" "$@"; }
 
 # delete_job UID: delete laya-calibrate-now only if it is still the object with that UID.
 delete_job() {
-	body=$(mktemp ./delete-options.json.XXXXXX)
-	printf '{"kind":"DeleteOptions","apiVersion":"v1","propagationPolicy":"Foreground","preconditions":{"uid":"%s"}}\n' "$1" >"$body"
-	if k delete --raw "/apis/batch/v1/namespaces/$NS/jobs/$JOB" -f "$body" >/dev/null; then
-		rm -f "$body"
+	BODY=$(mktemp ./delete-options.json.XXXXXX)
+	printf '{"kind":"DeleteOptions","apiVersion":"v1","propagationPolicy":"Foreground","preconditions":{"uid":"%s"}}\n' "$1" >"$BODY"
+	if k delete --raw "/apis/batch/v1/namespaces/$NS/jobs/$JOB" -f "$BODY" >/dev/null; then
+		rm -f "$BODY"
+		BODY=""
 	else
-		rm -f "$body"
+		rm -f "$BODY"
+		BODY=""
 		return 1
 	fi
 	# Gone, by its UID: a new Job of the name (another start's) ends the wait too.
@@ -60,9 +64,12 @@ delete_job() {
 cleanup() {
 	[ -z "$HELPER_STARTED" ] || k delete pod "$HELPER" --ignore-not-found >/dev/null 2>&1 || true
 	# A start that failed after taking the name gives it back.
-	[ -z "$HELD" ] || delete_job "$HELD" >/dev/null 2>&1 || true
+	if [ -n "$HELD" ] && ! delete_job "$HELD" >/dev/null 2>&1; then
+		echo "could not give back $JOB ($HELD), left Suspended: when no start is running, $HINT" >&2
+	fi
+	[ -z "$BODY" ] || rm -f "$BODY"
 	# Stopped while releasing: whether the Job runs is not known here.
-	[ -z "$RELEASING" ] || echo "stopped while starting $JOB ($RELEASING): if it is still Suspended, delete it by hand" >&2
+	[ -z "$RELEASING" ] || echo "stopped while starting $JOB ($RELEASING): if it is still Suspended, $HINT" >&2
 	[ -z "$TMP" ] || rm -f "$TMP"
 	[ -z "$RENDERED" ] || rm -f "$RENDERED" "$RENDERED.suspended"
 }
@@ -105,10 +112,21 @@ no_other_run() {
 
 start() {
 	k apply -f "$HERE/calibration-job.yaml"
+	# Scheduled runs would share the volume and laya with this one.
+	suspended=$(k get cronjob laya-calibrate -o jsonpath='{.spec.suspend}')
+	if [ "$suspended" != true ]; then
+		echo "the laya-calibrate CronJob is not suspended: suspend it while running by hand" >&2
+		exit 1
+	fi
 	no_other_run
 	now=$(job_now)
 	case "$now" in
 	"" | *Complete* | *Failed*) ;;
+	*Suspended*)
+		# Held by a start in progress, or left by one that died: it never runs on its own.
+		echo "$JOB ($now) is suspended: another start holds it, or one failed mid-way; when no start is running, $HINT" >&2
+		exit 1
+		;;
 	*) echo "$JOB is still running: wait for it, or delete it yourself" >&2; exit 1 ;;
 	esac
 	TMP=$(mktemp ./examples.jsonl.XXXXXX)
@@ -132,7 +150,7 @@ start() {
 		HELD=""
 		holder=$(job_now) || holder="(could not look it up)"
 		echo "could not create $JOB; it now is: ${holder:-absent}" >&2
-		echo "if it is Suspended and no start is running (one may have failed mid-way), delete it by hand" >&2
+		echo "if it is Suspended and no start is running (one may have failed mid-way), $HINT" >&2
 		exit 1
 	fi
 	if [ -z "$HELD" ]; then
@@ -160,7 +178,9 @@ start() {
 		state=$(k get job "$JOB" -o jsonpath='{.metadata.uid} {.spec.suspend}') || state=""
 		RELEASING=""
 		if [ "$state" = "$uid true" ]; then
-			delete_job "$uid" || echo "could not delete the suspended $JOB ($uid): delete it by hand" >&2
+			delete_job "$uid" || echo "could not delete the suspended $JOB ($uid): $HINT" >&2
+		elif [ -z "$state" ]; then
+			echo "could not tell whether $JOB ($uid) was released: if it is still Suspended, $HINT" >&2
 		else
 			echo "$JOB ($uid) may be running ($state); see its log, and fetch when it completes" >&2
 			printf '%s %s\n' "$NS" "$uid" >calibration-job

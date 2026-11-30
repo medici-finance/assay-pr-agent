@@ -31,12 +31,13 @@ case "$*" in
   *"get job laya-calibrate-now --ignore-not-found"*)
     # Gone once deleted; before that, STUB_OLD (or STUB_AFTER_CREATE once a create was tried).
     if [ -e "$CALLS.body" ]; then [ "$STUB_LOOKUP_FAILS_AFTER_DELETE" = 1 ] && exit 1; :; elif [ -e "$CALLS.created" ]; then printf '%s' "$STUB_AFTER_CREATE"; else printf '%s' "$STUB_OLD"; fi;;
+  *"get cronjob laya-calibrate -o jsonpath={.spec.suspend}"*) printf '%s' "${STUB_CRON_SUSPENDED-true}";;
   *"get jobs -l app.kubernetes.io/name=laya-calibrate"*) printf '%s' "$STUB_UNFINISHED";;
   *"get pods -l app.kubernetes.io/name=laya-calibrate"*) printf '%s' "$STUB_PODS";;
   *"create job laya-calibrate-now --from=cronjob/laya-calibrate --dry-run=client -o json"*) echo '{"kind":"Job"}';;
   *"patch --local"*) echo '{"kind":"Job","spec":{"suspend":true}}';;
   *"create -f ./job.json"*) touch "$CALLS.created"; [ "$STUB_TAKEN" = 1 ] && exit 1; printf '%s' "$STUB_NEW";;
-  *"delete --raw"*) for f; do :; done; cat "$f" > "$CALLS.body";;
+  *"delete --raw"*) [ "$STUB_FAIL_DELETE" = 1 ] && exit 1; for f; do :; done; cat "$f" > "$CALLS.body";;
   *"get configmap laya-calibration --ignore-not-found -o name"*) [ "$STUB_CM" = absent ] || echo configmap/laya-calibration;;
   *"--dry-run=client -o json"*) echo '{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"laya-calibration"},"data":{}}';;
 esac
@@ -112,10 +113,10 @@ class CalibrateScriptTests(unittest.TestCase):
         self.assertNotIn("calibration-job", left)
 
     def test_an_unfinished_job_of_that_name_stops_start_and_is_not_deleted(self):
-        for old in ("uid-old ", "uid-old Suspended,"):
+        for old, says in (("uid-old ", "still running"), ("uid-old Suspended,", "is suspended")):
             calls, done, _ = self.run_script("start", code=1, old=old)
             self.assertFalse(self.has(calls, "delete --raw") or self.has(calls, "create -f ./job.json"), old)
-            self.assertIn("still running", done.stderr)
+            self.assertIn(says, done.stderr)
 
     def test_a_finished_job_of_that_name_is_deleted_only_with_its_uid_as_precondition(self):
         for state in ("Complete,", "Failed,"):
@@ -137,8 +138,7 @@ class CalibrateScriptTests(unittest.TestCase):
         self.assertTrue(self.has(calls, "create -f ./job.json"))
 
     def test_a_failed_step_after_the_lock_deletes_the_held_job_and_the_helper(self):
-        for step in ("run laya-calibration-files-", "wait --for=condition=Ready", "exec -i laya-calibration-files-",
-                     '"suspend":false'):
+        for step in ("run laya-calibration-files-", "wait --for=condition=Ready", "exec -i laya-calibration-files-"):
             calls, _, left = self.run_script("start", code=1, fail=step, files=MINE[:0])
             self.assertTrue(self.has(calls, step), step)
             # The suspended job is this start's own: deleted by its UID, so the name is free again.
@@ -183,6 +183,26 @@ class CalibrateScriptTests(unittest.TestCase):
         calls, _, _ = self.run_script("start", code=1, old="uid-old Complete,",
                                       env={"STUB_LOOKUP_FAILS_AFTER_DELETE": "1"})
         self.assertFalse(self.has(calls, "create -f ./job.json"))
+
+    def test_a_suspended_job_of_that_name_gets_the_hand_delete_hint(self):
+        # A start that died holding the name leaves a Suspended Job that never runs.
+        _, done, _ = self.run_script("start", code=1, old="uid-old Suspended,")
+        self.assertIn("kubectl -n pr-agent delete job laya-calibrate-now", done.stderr)
+
+    def test_start_refuses_while_the_cronjob_is_not_suspended(self):
+        calls, done, _ = self.run_script("start", code=1, env={"STUB_CRON_SUSPENDED": "false"})
+        self.assertFalse(self.has(calls, "cursor-review-laya-examples"))
+        self.assertIn("suspend", done.stderr)
+
+    def test_an_unknown_state_after_a_failed_unsuspend_is_reported_as_unknown(self):
+        _, done, left = self.run_script("start", code=1, fail='"suspend":false', after_patch="")
+        self.assertIn("delete job laya-calibrate-now", done.stderr)
+        self.assertNotIn("calibration-job", left)
+
+    def test_a_cleanup_that_cannot_give_the_name_back_says_so(self):
+        _, done, _ = self.run_script("start", code=1, fail="exec -i laya-calibration-files-",
+                                     env={"STUB_FAIL_DELETE": "1"})
+        self.assertIn("delete job laya-calibrate-now", done.stderr)
 
     def test_a_failed_render_leaves_no_files(self):
         for step in ("--dry-run=client -o json", "patch --local"):
