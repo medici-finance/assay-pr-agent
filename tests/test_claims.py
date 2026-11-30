@@ -1,5 +1,6 @@
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -77,7 +78,9 @@ class TestsClaimedTests(unittest.TestCase):
                      "Add a smoke-test endpoint.", "Add test IDs to buttons.", "Add speed test page.",
                      "Tests added: no", "Tests updated? N/A", "### Tests added/updated\n\nFixes the retry.",
                      "Adds a parser for JUnit test reports.", "Show new test failures in the summary.",
-                     "Update mypy config to exclude tests.", "Include tests in the coverage report."):
+                     "Update mypy config to exclude tests.", "Include tests in the coverage report.",
+                     "Remaining work\n- add tests for the error paths", "Tests were added for this in #482.",
+                     "Added tests for it in the previous PR."):
             with self.subTest(text=text):
                 result = claims.check([added("src/app/cache.py", "x = 1")], "Fix cache", text, "author")
                 self.assertEqual(checks(result, "tests-claimed"), [])
@@ -137,6 +140,10 @@ class ScopeTests(unittest.TestCase):
         camel = [added("src/profile/EditForm.tsx", "x"),
                  added("src/hooks/useQueryCache.ts", "client.invalidateQueries(userKey)")]
         result = claims.check(camel, "Fix stale invalidation on profile edits", "Profile edits kept old data.", "author")
+        self.assertEqual(checks(result, "scope"), [])
+        plural = [added("src/uploads/sender.py", "x"), added("src/jobs/worker.py", "max_attempts = 3"),
+                  added("src/queries/cache.py", "x")]
+        result = claims.check(plural, "Retry failed job uploads", "Each query is retried.", "author")
         self.assertEqual(checks(result, "scope"), [])
         beside = [added("src/fetch/latest.py", "x"), added("src/fetch/http.py", "x"), added("src/ui/lookup_view.py", "x")]
         result = claims.check(beside, "Fix latest lookup", "The lookup view showed stale data.", "author")
@@ -240,11 +247,28 @@ class StubTests(unittest.TestCase):
             added("app/d.py", "raise NotImplementedError('Not yet implemented for read-only stores')"),
             added("app/e.ts", "throw new Error('Not yet implemented');"),
             added("app/f.yaml", "docs: https://example.com/guides/todo-implementation"),
+            added("app/h.tsx", "// Todo placeholder shown when the list is empty",
+                  "# TODO: implementation detail, do not rely on ordering"),
+            added("app/i.rs", "#[cfg(test)]", "mod tests {", '    fn save(&self) { panic!("TODO") }',
+                  "    // TODO: implement", "}"),
             added("app/g.sh", "curl https://example.com/page#todo-implementation"),
         ), [])
         # The body still counts when nothing follows the pass in it.
         self.assertEqual(stub_kinds(added("app/c.py", "def total(items) -> int:", "    pass", "", "x = 1")),
                          [("app/c.py", 1, "a new function whose whole body is pass")])
+
+    def test_a_decorator_above_a_removed_definition_still_counts(self):
+        patch = ("@@ -1,3 +1,3 @@\n @singledispatch\n-def to_json(value):\n-    raise TypeError(value)\n"
+                 "+def to_json(value) -> str:\n+    raise NotImplementedError\n")
+        self.assertEqual(stub_kinds(source.File("app/a.py", patch, "modified")), [])
+
+    def test_a_large_patch_is_compared_in_bounded_time(self):
+        lines = [f"value_{n} = compute_{n}()" for n in range(4000)]
+        files = [added("src/app/cache.py", "x")] + [added(f"src/area{n}/mod.py", *lines) for n in range(8)]
+        description = " ".join(f"word{n}abcdef" for n in range(300))
+        start = time.monotonic()
+        claims.check(files, "Fix cache", description, "author")
+        self.assertLess(time.monotonic() - start, 20)
 
     def test_unreadable_patches_are_disclosed(self):
         missing = source.File("app/a.py", "", "modified", absent=True)

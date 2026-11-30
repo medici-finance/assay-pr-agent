@@ -19,6 +19,7 @@ from .scanners import fence, withheld
 from .source import TRUNCATED, ReviewError, hunks
 
 SETTING = "REVIEW_CLAIM_CHECKS"
+TOUCH_CHARS = 20000
 # Bounds on what one review reports, so a large change cannot flood the JSON or the comment.
 STUB_ROWS = 20
 SCOPE_PATHS = 10
@@ -75,9 +76,13 @@ def accompanies(path):
 # A claim is one of three narrow phrasings, with tests as the direct object or subject: "adds regression
 # tests", "wrote a new unit test", "tests were added", "with tests". A verb a few words away from "test", as in
 # "adds a parser for JUnit test reports", is not one: accepting less is what keeps the advisory quiet.
-VERBS = r"(?:add|adds|added|adding|write|writes|wrote|written|writing|update|updates|updated|updating)"
+# The base forms (add, write, update) count only in the title, where they are the usual imperative. In the
+# description they are as often a list of work still to do ("- add tests for the error paths").
+VERBS = r"(?:adds|added|adding|writes|wrote|written|writing|updates|updated|updating)"
+TITLE_VERBS = r"(?:add|write|update|adds|added|adding|writes|wrote|written|writing|updates|updated|updating)"
 KINDS = r"(?:(?:a|an|new|more|some|the|unit|integration|regression|e2e|end-to-end|failing|parser|focused)\s+){0,3}"
 END = r"(?=\s*(?:$|,|\.|for\b|to\s+cover\b|that\b|which\b|covering\b|and\b))"
+TITLE_CLAIM = re.compile(rf"\b{TITLE_VERBS}\s+{KINDS}tests?\b{END}", re.IGNORECASE)
 CLAIMS = (
     re.compile(rf"\b{VERBS}\s+{KINDS}tests?\b{END}", re.IGNORECASE),
     re.compile(r"^\s*(?:new\s+|unit\s+|regression\s+)?tests?\s+(?:are\s+|were\s+|have\s+been\s+|has\s+been\s+)"
@@ -91,7 +96,8 @@ FEATURE_TESTS = re.compile(r"\b(?:a/?b|split|speed|load|smoke|stress|canary|usab
                            re.IGNORECASE)
 HEDGES = re.compile(r"\b(?:ci|pipeline|no|not|none|without|never|n't|cannot|can't|untested|skip|skipped|todo|tbd|follow-?up|"
                     r"later|missing|existing|future|will|would|should|could|need|needs|needed|please|may|might|"
-                    r"if|unless|whether|planned)\b|n't\b", re.IGNORECASE)
+                    r"if|unless|whether|planned|previous|previously|earlier|upstream|another|separate|remaining)\b|n't\b|#\d+",
+                    re.IGNORECASE)
 
 
 def sentences(text):
@@ -115,12 +121,13 @@ def tests_claim(title, description):
     parts = [sentences(title), sentences(description)]
     if None in parts:
         return None
-    for sentence in parts[0] + parts[1]:
+    for in_title, sentence in [(True, part) for part in parts[0]] + [(False, part) for part in parts[1]]:
         if not re.search(r"\btests?\b", sentence, re.IGNORECASE):
             continue
         if HEDGES.search(sentence) or FEATURE_TESTS.search(sentence):
             return None
-        if claim is None and any(pattern.search(sentence) for pattern in CLAIMS):
+        patterns = (*CLAIMS, TITLE_CLAIM) if in_title else CLAIMS
+        if claim is None and any(pattern.search(sentence) for pattern in patterns):
             claim = sentence
     return claim
 
@@ -138,7 +145,14 @@ def named(path, mentioned):
     return any(same_stem(part, word) for part in words(path) for word in mentioned)
 
 
+def singular(word):
+    if len(word) > 4 and word.endswith("ies"):
+        return word[:-3] + "y"
+    return word[:-1] if len(word) > 3 and word.endswith("s") and not word.endswith("ss") else word
+
+
 def same_stem(part, word):
+    part, word = singular(part), singular(word)
     return (part == word or (min(len(part), len(word)) >= 4 and (part.startswith(word) or word.startswith(part)))
             or len(commonprefix((part, word))) >= 5)
 
@@ -155,9 +169,13 @@ def touches(file, mentioned):
     as a call site of a renamed function does."""
     if not file.patch or file.patch_unavailable:
         return True  # Lines nobody read cannot show the file is out of scope.
-    wanted = {word for word in mentioned if len(word) >= 5}
+    wanted = {singular(word) for word in mentioned if len(word) >= 5}
     changed = "\n".join(line[1:] for line in (file.patch or "").splitlines() if line[:1] in "+-" and line[:3] not in ("+++", "---"))
-    return any(same_stem(part, word) for part in words(changed) for word in wanted)
+    # Bounded: the first 20,000 characters of changed lines, and an exact match is tried before any stem.
+    found = {singular(part) for part in words(changed[:TOUCH_CHARS])}
+    if found & wanted:
+        return True
+    return any(same_stem(part, word) for part in found for word in wanted)
 
 
 def scope(files, title, description):
@@ -200,8 +218,9 @@ RAISED = re.compile(r"\b(?:raise|throw|panic)\b[^\"'`;{}:]{0,60}[\"'`]\s*(?:(?:T
 NOT_IMPLEMENTED = re.compile(r"\bthrow\b[^\"'`]*\bNotImplementedException\b|"
                              r"\bpanic\(\s*[\"'`]\s*not[\s_-]?implemented\b", re.IGNORECASE)
 # The note must start with the unfinished work: "TODO: implement retries", not "TODO: drop once upstream implements".
-TODO = re.compile(r"\b(?:todo|fixme)\b(?:\([^)]*\))?\s*[:-]?\s*(?:implement\w*|stub\w*|placeholder|fill\s+in|finish)\b",
-                  re.IGNORECASE)
+# In capitals, as markers are written, so a "Todo" item in a to-do app is not one; "implementation" is not the work.
+TODO = re.compile(r"\b(?:TODO|FIXME)\b(?:\([^)]*\))?\s*[:-]?\s*(?i:implement(?:s|ed|ing)?|stub(?:s|bed)?|placeholder|"
+                  r"fill\s+in|finish)\b")
 DEF = re.compile(r"^(\s*)(?:async\s+)?def\s+(\w+)")
 ABSTRACT_DECORATOR = re.compile(r"^\s*@.*\b(?:abstract\w*|overload|singledispatch\w*)\b")
 OVERRIDE_HINT = re.compile(r"subclass|override|abstract|implemented\s+by|must\s+(?:be\s+)?implement", re.IGNORECASE)
@@ -217,8 +236,8 @@ def python_body(rows, index):
         return None
     # The decorators right above, added or not.
     above = index - 1
-    while above >= 0 and rows[above].value.strip().startswith("@"):
-        if ABSTRACT_DECORATOR.match(rows[above].value):
+    while above >= 0 and (rows[above].is_removed or rows[above].value.strip().startswith("@")):
+        if not rows[above].is_removed and ABSTRACT_DECORATOR.match(rows[above].value):
             return None
         above -= 1
     # A method is left alone: a class can declare an informal interface or refuse an operation on purpose
@@ -336,8 +355,9 @@ def split_comment(text, hash_comments=True, slash_comments=True):
 def file_stubs(file):
     rows_found = []
     python = file.path.endswith(".py")
-    # A Rust file that adds a test module may fill a mock's unused methods with unimplemented!().
-    inline_tests = file.path.endswith(".rs") and "cfg(test)" in (file.patch or "")
+    # A Rust file whose patch touches a test module may fill a mock's unused methods with placeholders.
+    if file.path.endswith(".rs") and "cfg(test)" in (file.patch or ""):
+        return []
     for hunk in hunks(file):
         rows = list(hunk)
         for index, row in enumerate(rows):
@@ -349,7 +369,7 @@ def file_stubs(file):
             kind = None
             if python and DEF.match(code):
                 kind = python_body(rows, index)
-            if kind is None and code.strip() and not inline_tests:
+            if kind is None and code.strip():
                 for pattern, suffixes, label in LINE_STUBS:
                     if file.path.endswith(suffixes) and pattern.search(QUOTED.sub('""', code)):
                         kind = label
