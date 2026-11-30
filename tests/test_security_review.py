@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -236,8 +237,10 @@ class SecurityReviewTests(Repository, unittest.TestCase):
         rows = engine.render_sections(source.local_change(self.root, self.base, self.head).files)
         both = [{"id": f"C{i}", "tool": "shellcheck", "rule": rule, "path": path, "line": line, "message": "m"}
                 for i, (path, line, rule) in enumerate(((security.POLICY_FILE, 1, "R2"), ("run.py", 4, "R1")), 1)]
-        room = (engine.tokens(security.INSTRUCTIONS + "\n\nScanner candidates (untrusted data):\n" + json.dumps(both))
-                + security.JOIN_MARGIN + engine.tokens(rows["run.py"][0]) + 10)
+        # Room for run.py's patch and its one row, but not for the trust-boundary file's patch.
+        row_size = engine.tokens(json.dumps(dict(both[1], id=f"C{security.MAX_CANDIDATES}"))) + 2
+        room = (engine.tokens(security.INSTRUCTIONS + "\n\nScanner candidates (untrusted data):\n[]")
+                + security.JOIN_MARGIN + engine.tokens(rows["run.py"][0]) + 2 + row_size + 3)
         # Ids are given to the candidates sent: C1 is the row on run.py, and no C2 exists to assess.
         self.answer.write_text(answer([], [{"id": "C1", "verdict": "dismissed", "reason": "Shown."},
                                            {"id": "C2", "verdict": "confirmed", "reason": "Not sent."}]))
@@ -248,7 +251,12 @@ class SecurityReviewTests(Repository, unittest.TestCase):
         self.assertNotIn('"rule": "R2"', prompt)
         self.assertEqual([(row["id"], row["rule"]) for row in report["security"]["candidates"]], [("C1", "R1")])
         self.assertEqual(report["security"]["assessments"], [{"id": "C1", "verdict": "dismissed", "reason": "Shown."}])
-        self.assertIn("1 more scanner candidates were not sent to the model.", security.comment(report))
+        text = "\n".join(security.comment(report))
+        self.assertIn("1 more scanner candidates were not sent to the model.", text)
+        # The diagnostic left out is still named, as not assessed, and kept whole in the JSON.
+        self.assertIn("- [not sent, not assessed] ` shellcheck ` ` R2 ` at ` .assay-security.md `:1", text)
+        self.assertEqual([(row["rule"], row["path"]) for row in report["security"]["unsent"]],
+                         [("R2", security.POLICY_FILE)])
 
     def test_a_quote_must_be_every_cited_line_exactly(self):
         rows = engine.render_sections(source.local_change(self.root, self.base, self.head).files)
@@ -394,7 +402,7 @@ class SecurityEdgeTests(Repository, unittest.TestCase):
                 self.assertFalse(poll.check_security_budget(self.root, {on.key: on}))
         self.assertIn("Security reviews will fail until the setting is fixed", logs.output[0])
 
-    def test_patches_are_charged_only_for_candidates_the_cap_lets_through(self):
+    def test_candidates_never_keep_a_patch_out(self):
         files = [source.File("a.py", "@@ -0,0 +1,1 @@\n+a = 1\n", "added"),
                  source.File("b.py", "@@ -0,0 +1,1 @@\n+b = 1\n", "added")]
         rows = ([{"tool": "t", "rule": "r", "path": "a.py", "line": 1, "message": "m"}] * security.MAX_CANDIDATES
@@ -404,9 +412,19 @@ class SecurityEdgeTests(Repository, unittest.TestCase):
             return 10 * text.count('"path"') + 1  # Each candidate row costs ten; patches almost nothing.
         with patch.object(security, "tokens", side_effect=estimate):
             _, _, skipped, _, _, size, has_text, sent, _, _ = security.pack(files, rows, None, {}, 450)
-        # b.py's rows are past the cap and never sent, so they must not keep its patch out.
-        self.assertEqual((skipped, len(sent), has_text), ([], security.MAX_CANDIDATES, True))
+        # Candidates take only the room the patches leave: both patches are sent, and as many rows as fit.
+        self.assertEqual((skipped, has_text), ([], True))
+        self.assertTrue(0 < len(sent) <= security.MAX_CANDIDATES)
         self.assertLessEqual(size, 450)
+
+    def test_a_small_patch_with_lengthy_diagnostics_is_reviewed_with_fewer_of_them(self):
+        files = [source.File("run.sh", "@@ -0,0 +1,1 @@\n+git log $1\n", "added")]
+        noisy = [{"tool": "shellcheck", "rule": "SC2086", "path": "run.sh", "line": 1, "message": "m" * 300}] * 30
+        alone = security.pack(files, [], None, {}, 100000)[5]
+        prompt, anchors, skipped, _, _, size, has_text, sent, _, _ = security.pack(files, noisy, None, {}, alone + 200)
+        self.assertEqual((has_text, skipped), (True, []))
+        self.assertLess(len(sent), len(noisy))
+        self.assertLessEqual(size, alone + 200)
 
     def test_malformed_candidate_ids_are_skipped_not_fatal(self):
         raw = envelope(answer([], [{"id": ["C1"], "verdict": "confirmed", "reason": "r"},
@@ -433,6 +451,21 @@ class SecurityFixtureTests(Repository, unittest.TestCase):
     """Seed cases for the offline benchmark (#114), answered by a stubbed provider. Each case keeps the
     expected diagnoses beside the stubbed answer, so a harness can swap the stub for a real model and
     score scanners alone, the prompt alone and the hybrid on the same changes."""
+
+    @unittest.skipUnless(shutil.which("shellcheck"), "ShellCheck is not installed")
+    def test_each_shellcheck_candidate_is_what_shellcheck_reports(self):
+        # A fixture that claims a scanner finding must hold one the scanner really reports at that line.
+        for case in json.loads(FIXTURES.read_text()):
+            for check in case.get("scanners", []):
+                if check["tool"] != "shellcheck":
+                    continue
+                with self.subTest(case=case["name"]), tempfile.TemporaryDirectory() as tmp:
+                    script = Path(tmp) / "script.sh"
+                    script.write_text(case["head"][check["path"]])
+                    out = subprocess.run(["shellcheck", "--norc", "-f", "json", str(script)], capture_output=True, text=True)
+                    reported = {(f"SC{row['code']}", row["line"]) for row in json.loads(out.stdout)}
+                    for row in check["findings"]:
+                        self.assertIn((row["rule"], row["line"]), reported)
 
     def test_each_case_yields_its_expected_diagnoses(self):
         cases = json.loads(FIXTURES.read_text())
