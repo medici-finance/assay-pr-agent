@@ -35,6 +35,7 @@ type options struct {
 	maxExamples              int
 	maxInputBytes            int64
 	allowPartial             bool
+	allowUncovered           bool
 }
 
 // Defaults, stated in the README. 25 per option is the least that leaves a few of each in the
@@ -84,6 +85,7 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 	fs.IntVar(&o.maxExamples, "max-examples", defaultMaxExamples, "refuse an examples file with more lines than this")
 	fs.Int64Var(&o.maxInputBytes, "max-input-bytes", defaultMaxInputBytes, "refuse examples and questions files larger than this together")
 	fs.BoolVar(&o.allowPartial, "allow-partial", false, "write the questions that pass even when others are refused")
+	fs.BoolVar(&o.allowUncovered, "allow-uncovered", false, "accept a fit whose split leaves an option without held-out or training examples")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return o, errHelp
@@ -297,6 +299,9 @@ func readExamples(path string, questions map[string]calibration.QuestionSpec, ma
 	for _, ex := range out {
 		if evidence[ex.Question] == nil {
 			evidence[ex.Question] = map[string]bool{}
+		}
+		if ex.Evidence == "" {
+			continue // optional: no evidence is one "unspecified" count, not a value
 		}
 		evidence[ex.Question][ex.Evidence] = true
 		if len(evidence[ex.Question]) > maxEvidenceValues {

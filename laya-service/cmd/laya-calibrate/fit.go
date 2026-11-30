@@ -259,6 +259,18 @@ func fit(examples []*example, questions map[string]calibration.QuestionSpec, o o
 			Train:    calibration.Comparison{Before: calibration.Baseline(tr), After: calibration.Measure(tr, t)},
 			Holdout:  calibration.Comparison{Before: calibration.Baseline(ho), After: calibration.Measure(ho, t)},
 		}
+		// Full coverage is the default gate: an option the split left without a side is one the
+		// held-out check does not judge, accepted only on request.
+		if m := qc.Examples.HoldoutMissing; len(m) > 0 && !o.allowUncovered {
+			problems = append(problems, fmt.Sprintf("%s: no held-out examples of %s, so the held-out check does not judge "+
+				"them; pass --allow-uncovered to accept the fit anyway", id, strings.Join(m, ", ")))
+			continue
+		}
+		if m := qc.Examples.TrainMissing; len(m) > 0 && !o.allowUncovered {
+			problems = append(problems, fmt.Sprintf("%s: no training examples of %s; pass --allow-uncovered to accept the fit anyway",
+				id, strings.Join(m, ", ")))
+			continue
+		}
 		before, after := qc.Holdout.Before.NLL, qc.Holdout.After.NLL
 		if after > before-o.minNLLGain {
 			problems = append(problems, fmt.Sprintf("%s: held-out NLL %.4f -> %.4f at T=%.3f does not improve by at least %g",
@@ -316,10 +328,10 @@ func writeReport(w io.Writer, cal *calibration.File, problems []string) {
 			}
 			fmt.Fprintf(w, "%s: T=%.3f%s, train %d, held out %d\n", id, q.Temperature, bound, q.Examples.Train, q.Examples.Holdout)
 			if m := q.Examples.HoldoutMissing; len(m) > 0 {
-				fmt.Fprintf(w, "  no held-out examples of %s: the held-out figures do not cover them\n", strings.Join(m, ", "))
+				fmt.Fprintf(w, "  no held-out examples of %s: the held-out figures do not cover them (accepted with --allow-uncovered)\n", strings.Join(m, ", "))
 			}
 			if m := q.Examples.TrainMissing; len(m) > 0 {
-				fmt.Fprintf(w, "  no training examples of %s\n", strings.Join(m, ", "))
+				fmt.Fprintf(w, "  no training examples of %s (accepted with --allow-uncovered)\n", strings.Join(m, ", "))
 			}
 			var sources []string
 			for _, s := range sortedKeys(q.Evidence) {
