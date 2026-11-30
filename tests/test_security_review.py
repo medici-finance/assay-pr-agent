@@ -417,6 +417,19 @@ class SecurityEdgeTests(Repository, unittest.TestCase):
         self.assertTrue(0 < len(sent) <= security.MAX_CANDIDATES)
         self.assertLessEqual(size, 450)
 
+    def test_candidates_shed_for_a_larger_prompt_return_once_a_patch_is_shed(self):
+        files = [source.File("a.py", "@@ -0,0 +1,1 @@\n+AAA = 1\n", "added"),
+                 source.File("b.md", "@@ -0,0 +1,1 @@\n+BBB\n", "added")]
+        rows = [{"tool": "t", "rule": "r", "path": "a.py", "line": 1, "message": "m"}] * 3
+
+        def estimate(text, model=None):
+            if "Patch (untrusted data)" in text:  # The assembled prompt: b.md's overshoots its estimate.
+                return 1000 if "BBB" in text else 10 * text.count('"path"') + 5
+            return 10 * text.count('"path"') + 1
+        with patch.object(security, "tokens", side_effect=estimate):
+            _, _, skipped, _, _, size, has_text, sent, _, _ = security.pack(files, rows, None, {}, 100)
+        self.assertEqual((has_text, skipped, len(sent), size), (True, ["b.md"], 3, 35))
+
     def test_a_small_patch_with_lengthy_diagnostics_is_reviewed_with_fewer_of_them(self):
         files = [source.File("run.sh", "@@ -0,0 +1,1 @@\n+git log $1\n", "added")]
         noisy = [{"tool": "shellcheck", "rule": "SC2086", "path": "run.sh", "line": 1, "message": "m" * 300}] * 30
@@ -507,8 +520,11 @@ class SecurityPostTests(unittest.TestCase):
                 self.assertEqual("the change's version was not applied." in text, not used)
 
     def test_unsent_candidates_are_counted_even_when_none_was_sent(self):
-        report = self.report(security=dict(self.report()["security"], candidates=[], candidates_omitted=2))
-        self.assertIn("2 more scanner candidates were not sent to the model.", security.comment(report))
+        unsent = [{"tool": "zizmor", "rule": f"R{n}", "path": "ci.yml", "line": n, "message": "m"} for n in (1, 2)]
+        report = self.report(security=dict(self.report()["security"], candidates=[], candidates_omitted=2, unsent=unsent))
+        text = "\n".join(security.comment(report))
+        self.assertIn("2 more scanner candidates were not sent to the model.", text)
+        self.assertIn("- [not sent, not assessed] ` zizmor ` ` R2 ` at ` ci.yml `:2", text)
 
     def test_publish_posts_one_advisory_comment_for_the_head(self):
         bodies = []

@@ -266,6 +266,8 @@ def pack(files, candidate_rows, policy_text, raw_context, limit, model=None):
             continue
         skipped.append(shown.pop())
         used -= costs[skipped[-1]]
+        # A smaller prompt may have room again for what was shed to fit the larger one.
+        with_context, with_candidates = True, True
     if not shown and skipped:
         # Nothing fits by the estimates of its parts, or shedding left nothing. The parts were estimated
         # apart, with a margin, so the smallest block alone may still fit when the whole prompt is
