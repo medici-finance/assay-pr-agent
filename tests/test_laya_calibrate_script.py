@@ -62,7 +62,8 @@ class CalibrateScriptTests(unittest.TestCase):
             for name, text in files:
                 (tmp / name).write_text(text)
             if record_blocked:
-                (tmp / "calibration-job").mkdir()  # a directory where the record would go
+                # A directory where the record would go, closed so the record cannot be moved into it.
+                (tmp / "calibration-job").mkdir(mode=0o500)
             base = {k: v for k, v in os.environ.items() if k != "LAYA_NAMESPACE"}
             done = subprocess.run(
                 ["sh", str(SCRIPT), *args], cwd=tmp, capture_output=True, text=True, timeout=30,
@@ -75,6 +76,9 @@ class CalibrateScriptTests(unittest.TestCase):
             calls = (tmp / "calls").read_text().splitlines() if (tmp / "calls").exists() else []
             left = {p.name: (p.read_text(), stat.S_IMODE(p.stat().st_mode)) for p in tmp.iterdir() if p.is_file()
                     and p.name not in ("calls", "calls.created")}
+            if record_blocked:
+                (tmp / "calibration-job").chmod(0o700)
+                self.assertEqual([p.name for p in tmp.glob("calibration-job.*")], [], "a temporary record is left")
             return calls, done, left
 
     @staticmethod
@@ -192,7 +196,10 @@ class CalibrateScriptTests(unittest.TestCase):
             self.assertEqual(left["examples.jsonl"][0], '{"text": "t"}\n', after)
 
     def test_a_record_that_cannot_be_written_releases_nothing(self):
-        calls, done, _ = self.run_script("start", code=1, record_blocked=True)
+        calls, done, left = self.run_script("start", code=1, record_blocked=True,
+                                            files=[("examples.jsonl", "earlier\n")])
+        # The earlier export stays: it is not replaced by one no Job ran on.
+        self.assertEqual(left["examples.jsonl"][0], "earlier\n")
         self.assertFalse(self.has(calls, '"suspend":false'))
         # The held Job is given back by its UID.
         self.assertTrue([c for c in calls if c.startswith("-n pr-agent delete --raw")])

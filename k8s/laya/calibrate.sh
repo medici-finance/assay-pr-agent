@@ -179,14 +179,19 @@ start() {
 	k delete pod "$HELPER" --wait
 	# Released before the patch, so a signal after it cannot have the cleanup delete a running
 	# fit; a patch that fails gives the name back here instead.
-	mv -f "$TMP" examples.jsonl
-	TMP=""
-	# The record first: a fit that runs must be fetchable. If it cannot be written, nothing is
-	# released, and the cleanup gives the name back.
-	if ! printf '%s %s\n' "$NS" "$uid" >calibration-job; then
+	# The record first, through a temporary file renamed into place: a fit that runs must be
+	# fetchable, and a failed write leaves the earlier record and examples as they were. If it
+	# cannot be written, nothing is released, and the cleanup gives the name back. The examples
+	# follow, so they are this record's.
+	record=""
+	if ! record=$(mktemp ./calibration-job.XXXXXX) || ! printf '%s %s\n' "$NS" "$uid" >"$record" ||
+		! mv -f "$record" calibration-job; then
+		rm -f "${record:-}"
 		echo "could not write ./calibration-job: $JOB ($uid) not started" >&2
 		exit 1
 	fi
+	mv -f "$TMP" examples.jsonl
+	TMP=""
 	HELD=""
 	RELEASING=$uid
 	# The UID in the patch is a precondition: it releases this start's Job and no other.
