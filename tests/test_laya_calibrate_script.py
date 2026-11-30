@@ -134,6 +134,25 @@ class CalibrateScriptTests(unittest.TestCase):
         # The unfinished-job lookup is by job condition: a job between retries has no live pod.
         self.assertIn("get jobs -l app.kubernetes.io/name=laya-calibrate", SCRIPT.read_text())
 
+    def test_finished_jobs_do_not_block_and_an_unfinished_one_does(self):
+        finished = "laya-calibrate-a Complete,\nlaya-calibrate-b Failed,\n"
+        calls, _, _ = self.run_script("start", running=finished)
+        self.assertTrue([c for c in calls if "create job" in c])
+        calls, _, _ = self.run_script("start", code=1, running=finished + "laya-calibrate-c \n")
+        self.assertFalse([c for c in calls if "cursor-review-laya-examples" in c])
+
+    def test_the_copy_to_the_volume_is_private_checked_and_atomic(self):
+        calls, _, _ = self.run_script("start")
+        copy = calls[self.index(calls, f"exec -i {self.helper(calls)}")]
+        for part in ("umask 077", "cat > /data/examples.jsonl.tmp", "wc -c < /data/examples.jsonl.tmp",
+                     "mv -f /data/examples.jsonl.tmp /data/examples.jsonl"):
+            self.assertIn(part, copy)
+        self.assertLess(copy.index("wc -c"), copy.index("mv -f"))
+
+    def test_a_fetch_that_fails_at_the_end_records_nothing(self):
+        calls, _, left = self.run_script("fetch", code=1, files=self.MINE, fail="--wait")
+        self.assertNotIn("calibration.json.job", left)
+
     def test_a_live_calibration_pod_counts_as_in_progress(self):
         # A job made before the manifest labelled its jobs is found by its pods, which always were.
         calls, _, _ = self.run_script("start", code=1, pods="pod/laya-calibrate-old-abcde")

@@ -133,10 +133,11 @@ fetch() {
 	test -s "$TMP"
 	got=$(wc -c <"$TMP")
 	test "$((got))" -eq "$n"
+	k delete pod "$HELPER" --wait
+	# The result and its record last: a fetch that fails before here leaves nothing to install.
 	mv -f "$TMP" calibration.json
 	TMP=""
 	printf '%s\n' "$job" >calibration.json.job
-	k delete pod "$HELPER" --wait
 }
 
 install() {
