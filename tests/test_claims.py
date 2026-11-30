@@ -99,7 +99,8 @@ class TestsClaimedTests(unittest.TestCase):
                      "Fixes the retry. <del>I have added tests that prove my fix.</del>",
                      "[x] Docs updated\n[ ] Added regression tests for the parser",
                      "Fix timeout with integration tests.", "Fixes a race exposed by the newly added tests.",
-                     "Split out of the PR that added tests.", "Fixes the retry. ~Added unit tests for the parser~"):
+                     "Split out of the PR that added tests.", "Fixes the retry. ~Added unit tests for the parser~",
+                     "Tests were added for ~/.a (in #12) and ~/.b"):
             with self.subTest(text=text):
                 result = claims.check([added("src/app/cache.py", "x = 1")], "Fix cache", text, "author")
                 self.assertEqual(checks(result, "tests-claimed"), [])
@@ -285,6 +286,19 @@ class StubTests(unittest.TestCase):
                  "+def to_json(value) -> str:\n+    raise NotImplementedError\n")
         self.assertEqual(stub_kinds(source.File("app/a.py", patch, "modified")), [])
 
+    def test_a_renamed_short_name_marks_its_call_sites_in_scope(self):
+        files = [added("storage/io.py", "def read(): pass"),
+                 source.File("cli/main.py", "@@ -1 +1 @@\n-from store.io import load\n+from store.io import read\n",
+                             "modified")]
+        result = claims.check(files, "Rename load to read", "Storage module.", "author")
+        self.assertEqual(checks(result, "scope"), [])
+
+    def test_a_long_label_check_is_linear(self):
+        description = "Fixes the retry " + "tests " * 20000
+        start = time.monotonic()
+        claims.check([added("src/app/cache.py", "x = 1")], "Fix cache", description, "author")
+        self.assertLess(time.monotonic() - start, 5)
+
     def test_a_long_patch_beyond_the_bound_counts_as_in_scope(self):
         lines = [f"value_{n} = compute_{n}()" for n in range(3000)] + ["x = load_user()"]
         files = [added("src/users/store.py", "x"), added("src/jobs/sync.py", *lines)]
@@ -340,6 +354,16 @@ class StubTests(unittest.TestCase):
         old = source.File("app/old.go", '@@ -1 +0,0 @@\n-\tpanic("not implemented")\n', "removed")
         new = added("app/new.go", "func F() {", '\tpanic("not implemented")', "}")
         self.assertEqual(stub_kinds(moved, old, new), [])
+
+    def test_code_moved_out_of_an_unread_file_is_not_reported(self):
+        gone = source.File("app/big.py", "", "removed", absent=True)
+        result = claims.check([gone, added("app/new.py", "x = load()  # TODO: implement caching")], "", "", "history")
+        self.assertEqual((checks(result, "stub"), result["stubs_unchecked"]), ([], ["app/big.py"]))
+
+    def test_a_triple_quote_inside_a_string_stops_the_reading(self):
+        patch = ("@@ -1,3 +1,5 @@\n PATTERN = re.compile(r'\"\"\"')\n def f():\n     \"\"\"\n"
+                 "+    # TODO: implement parsing\n+    raise ValueError('TODO')\n")
+        self.assertEqual(stub_kinds(source.File("app/doc.py", patch, "modified")), [])
 
     def test_a_deep_decorator_does_not_fail_the_checks(self):
         deep = "@" + "+".join(["a"] * 3000)
@@ -439,7 +463,7 @@ class ReviewIntegrationTests(unittest.TestCase):
         self.assertEqual(sarif.log(report), sarif.log(dict(report, change_claims={})))
         body = post.call_args.args[3]
         self.assertIn("Change claim advisories", body)
-        self.assertIn("- Tests claimed:", body)
+        self.assertIn("- Tests claimed: the title or description says", body)
         self.assertIn("- Scope: 1 changed file outside the areas the title and description name: "
                       "` src/billing/charge.py `.", body)
         self.assertIn("- Placeholder code at ` src/app/cache.py `:1 — a new function whose whole body is pass.", body)

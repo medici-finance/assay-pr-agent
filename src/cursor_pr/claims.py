@@ -157,12 +157,14 @@ def sentences(text):
     label about tests ("Tests added: no", "### Tests"), whose answer can sit in another sentence."""
     # An unticked box drops its own text, up to the next box or the end of the block, and so does text struck
     # with GitHub's single tilde, which CommonMark's strikethrough does not know.
-    kept = [(kind, re.sub(r"(?<!~)~(?!~)[^~\n]+(?<!~)~(?!~)", " ", re.sub(r"\[\s\][^\[]*", " ", block)))
+    kept = [(kind, re.sub(r"(?<![~\w])~(?![~\s/])[^~\n]+(?<![~\s])~(?![~\w/])", " ", re.sub(r"\[\s\][^\[]*", " ", block)))
             for kind, block in prose(text)]
     kept = [(kind, block) for kind, block in kept if block.strip()]
-    if any(re.search(r"\btests?\b", block, re.IGNORECASE) and (kind == "heading" or re.search(r"\btests?\b[^\n]*[:?]", block, re.IGNORECASE))
-           for kind, block in kept):
-        return None
+    for kind, block in kept:
+        mention = re.search(r"\btests?\b", block, re.IGNORECASE)
+        # A label is a mention of tests followed somewhere by a colon or a question mark; found in linear time.
+        if mention and (kind == "heading" or mention.start() < max(block.rfind(":"), block.rfind("?"))):
+            return None
     return [part.strip() for _, block in kept for part in re.split(r"[.!?;:]+(?:\s|$)|\n", block) if part.strip()]
 
 
@@ -240,7 +242,8 @@ def touches(file, mentioned):
     as a call site of a renamed function does."""
     if not file.patch or file.patch_unavailable:
         return True  # Lines nobody read cannot show the file is out of scope.
-    wanted = stem_index({word for word in mentioned if len(word) >= 5})
+    # Every mentioned word, short ones included: a renamed `load` has call sites that say only `load`.
+    wanted = stem_index(mentioned)
     changed = "\n".join(line[1:] for line in (file.patch or "").splitlines() if line[:1] in "+-" and line[:3] not in ("+++", "---"))
     if len(changed) > TOUCH_CHARS:
         return True  # Only part of it would be read, and the unread part could use the word.
@@ -407,25 +410,42 @@ def python_run(rows, start, end, whole_file):
     return [(line_of[line], kind) for line, kind in sorted(results.items()) if line in line_of]
 
 
+def quoted_elsewhere(value):
+    """Whether a row holds a triple quote anywhere but where a docstring or string opens or closes: inside an
+    ordinary string or a comment it would upset the count, so the rows after it are not read."""
+    text = value.strip()
+    for mark in ('"""', "\'\'\'"):
+        at = text.find(mark)
+        while at >= 0:
+            opens_or_closes = at == 0 or at + 3 == len(text) or text[:at].rstrip().endswith(("=", "(", ",", "return"))
+            if not opens_or_closes:
+                return True
+            at = text.find(mark, at + 3)
+    return False
+
+
 def python_stubs(file):
     found = []
     for hunk in hunks(file):
         rows = list(hunk)
         whole_file = file.status == "added" or (hunk.source_start == 0 and hunk.source_length == 0)
-        index, quotes = 0, 0
+        index, quotes, ambiguous = 0, 0, False
         while index < len(rows):
             if not rows[index].is_added:
                 if not rows[index].is_removed:
                     quotes += rows[index].value.count('"""') + rows[index].value.count("\'\'\'")
+                    ambiguous = ambiguous or quoted_elsewhere(rows[index].value)
                 index += 1
                 continue
             start = index
             while index < len(rows) and rows[index].is_added:
                 quotes += rows[index].value.count('"""') + rows[index].value.count("\'\'\'")
                 index += 1
+            ambiguous_before = ambiguous
+            ambiguous = ambiguous or any(quoted_elsewhere(row.value) for row in rows[start:index])
             # A run the hunk shows inside an open triple-quoted string is text, such as a code template.
             opened = (quotes - sum(row.value.count('"""') + row.value.count("\'\'\'") for row in rows[start:index])) % 2
-            if not opened:
+            if not opened and not ambiguous_before:
                 found.extend(python_run(rows, start, index, whole_file))
     return [{"check": "stub", "path": file.path, "line": line, "kind": kind} for line, kind in found]
 
@@ -536,6 +556,9 @@ def stubs(files):
     """(advisories, paths whose patch could not be read, advisories left out by the bound)."""
     found, unread = [], []
     moved = removed_lines(files)
+    # Code can move out of a file whose patch was not supplied; then no added line can be told from a moved one.
+    # A removed file's patch counts too: its lines are where moved code comes from.
+    blind = sorted(f.path for f in files if f.absent and not f.known_no_text and not MANIFEST.search(f.path))
     for file in files:
         if (is_test(file.path) or DOC_PATH.search(file.path) or VENDORED.search(file.path) or TEMPLATES.search(file.path)
                 or MANIFEST.search(file.path)):
@@ -554,6 +577,8 @@ def stubs(files):
             found.extend(rows)
         except (ReviewError, UnidiffParseError, RecursionError):
             unread.append(file.path)
+    if blind:
+        return [], sorted(set(unread) | set(blind)), 0
     return found[:STUB_ROWS], sorted(unread), max(0, len(found) - STUB_ROWS)
 
 
@@ -578,7 +603,7 @@ def check(files, title, description, kind):
         if claim is not None and not any(is_test(f.path) or INLINE_TEST.search(f.patch or "") or f.patch_unavailable
                                          for f in present):
             advisories.append({"check": "tests-claimed", "claim": claim[:CLAIM_CHARS],
-                               "detail": "The description says tests were added or updated, "
+                               "detail": "The title or description says tests were added or updated, "
                                          "and no changed path looks like a test."})
         advisory, reason = scope(files, title, description)
         result["scope"] = "checked" if reason is None else "skipped"
@@ -623,7 +648,7 @@ def summary(result):
     stub_rows = []
     for item in advisories:
         if item["check"] == "tests-claimed":
-            rows.append("- Tests claimed: the description says tests were added or updated, "
+            rows.append("- Tests claimed: the title or description says tests were added or updated, "
                         "and no changed path looks like a test.")
         elif item["check"] == "scope":
             listed = ", ".join(shown(path, 120) for path in item["paths"][:COMMENT_SCOPE_PATHS])
