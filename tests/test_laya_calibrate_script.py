@@ -27,9 +27,10 @@ case "$*" in
   *"cursor-review-laya-examples"*) printf '%s' "$STUB_EXPORT";;
   *"cat /data/"*"/calibration.json"*) printf '%s' "${STUB_FILE%"$STUB_CUT"}";;
   *"wc -c < /data/"*"/calibration.json"*) printf '%s' "$STUB_FILE" | wc -c;;
+  *"get job laya-calibrate-now -o jsonpath={.metadata.uid} {.spec.suspend}"*) printf '%s' "$STUB_AFTER_PATCH";;
   *"get job laya-calibrate-now --ignore-not-found"*)
     # Gone once deleted; before that, STUB_OLD (or STUB_AFTER_CREATE once a create was tried).
-    if [ -e "$CALLS.body" ]; then :; elif [ -e "$CALLS.created" ]; then printf '%s' "$STUB_AFTER_CREATE"; else printf '%s' "$STUB_OLD"; fi;;
+    if [ -e "$CALLS.body" ]; then [ "$STUB_LOOKUP_FAILS_AFTER_DELETE" = 1 ] && exit 1; :; elif [ -e "$CALLS.created" ]; then printf '%s' "$STUB_AFTER_CREATE"; else printf '%s' "$STUB_OLD"; fi;;
   *"get jobs -l app.kubernetes.io/name=laya-calibrate"*) printf '%s' "$STUB_UNFINISHED";;
   *"get pods -l app.kubernetes.io/name=laya-calibrate"*) printf '%s' "$STUB_PODS";;
   *"create job laya-calibrate-now --from=cronjob/laya-calibrate --dry-run=client -o json"*) echo '{"kind":"Job"}';;
@@ -49,7 +50,7 @@ FETCHED = MINE + [("calibration.json", "{}"), ("calibration.json.job", "pr-agent
 class CalibrateScriptTests(unittest.TestCase):
     def run_script(self, *args, code=0, fail="no-such-call", old="", taken="", new="uid-new", unfinished="",
                    pods="", export='{"text": "t"}\n', cm="present", file='{"format": "laya-service-calibration/v1"}',
-                   cut="", files=(), env=None, after_create=""):
+                   cut="", files=(), env=None, after_create="", after_patch="uid-new true"):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             stub = tmp / "bin" / "kubectl"
@@ -64,7 +65,8 @@ class CalibrateScriptTests(unittest.TestCase):
                 env={**base, "PATH": f"{stub.parent}:{os.environ['PATH']}", "CALLS": str(tmp / "calls"),
                      "STUB_FAIL": fail, "STUB_OLD": old, "STUB_TAKEN": taken, "STUB_NEW": new,
                      "STUB_UNFINISHED": unfinished, "STUB_PODS": pods, "STUB_EXPORT": export, "STUB_CM": cm,
-                     "STUB_FILE": file, "STUB_CUT": cut, "STUB_AFTER_CREATE": after_create, **(env or {})})
+                     "STUB_FILE": file, "STUB_CUT": cut, "STUB_AFTER_CREATE": after_create,
+                     "STUB_AFTER_PATCH": after_patch, **(env or {})})
             self.assertEqual(done.returncode, code, done.stderr)
             calls = (tmp / "calls").read_text().splitlines() if (tmp / "calls").exists() else []
             left = {p.name: (p.read_text(), stat.S_IMODE(p.stat().st_mode)) for p in tmp.iterdir() if p.is_file()
@@ -171,6 +173,17 @@ class CalibrateScriptTests(unittest.TestCase):
         self.assertFalse(self.has(calls, "wait --for=delete"))
         self.assertTrue(self.has(calls, "rm -rf /data/uid-old"))
 
+    def test_an_unsuspend_that_reports_failure_but_was_applied_keeps_the_fit(self):
+        calls, done, _ = self.run_script("start", code=1, fail='"suspend":false', after_patch="uid-new false")
+        self.assertFalse([c for c in calls if c.startswith("-n pr-agent delete --raw")])
+        self.assertIn("running", done.stderr)
+
+    def test_a_failed_lookup_does_not_end_the_wait_for_a_deletion(self):
+        # The wait's lookup is a statement: a failure stops the script, rather than reading as gone.
+        calls, _, _ = self.run_script("start", code=1, old="uid-old Complete,",
+                                      env={"STUB_LOOKUP_FAILS_AFTER_DELETE": "1"})
+        self.assertFalse(self.has(calls, "create -f ./job.json"))
+
     def test_a_failed_render_leaves_no_files(self):
         for step in ("--dry-run=client -o json", "patch --local"):
             _, _, left = self.run_script("start", code=1, fail=step)
@@ -214,12 +227,19 @@ class CalibrateScriptTests(unittest.TestCase):
 
     # install
 
+    def test_install_requires_the_recorded_job_in_this_cluster(self):
+        # Same namespace name, another cluster (another kube context): the UID is not there.
+        for old in ("", "uid-other Complete,"):
+            calls, done, _ = self.run_script("install", code=1, files=FETCHED, old=old)
+            self.assertFalse(self.has(calls, "patch configmap") or self.has(calls, "rollout"), old)
+            self.assertIn("this cluster", done.stderr)
+
     def test_install_patches_the_data_key_and_keeps_the_configmaps_metadata(self):
-        calls, _, _ = self.run_script("install", files=FETCHED)
+        calls, _, _ = self.run_script("install", files=FETCHED, old="uid-new Complete,")
         self.assertTrue(self.has(calls, "patch configmap laya-calibration --type merge"))
         self.assertFalse(self.has(calls, "replace") or self.has(calls, "delete configmap") or self.has(calls, "apply"))
         self.assertIn("rollout restart deploy/laya", calls[-1])
-        calls, _, _ = self.run_script("install", files=FETCHED, cm="absent")
+        calls, _, _ = self.run_script("install", files=FETCHED, cm="absent", old="uid-new Complete,")
         self.assertTrue([c for c in calls if c.startswith("-n pr-agent create -f")])
         self.assertFalse(self.has(calls, "patch"))
 
@@ -233,7 +253,7 @@ class CalibrateScriptTests(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertIn("namespace", done.stderr)
         for step in ("--dry-run=client", "get configmap", "patch configmap"):
-            calls, _, _ = self.run_script("install", code=1, fail=step, files=FETCHED)
+            calls, _, _ = self.run_script("install", code=1, fail=step, files=FETCHED, old="uid-new Complete,")
             self.assertFalse(self.has(calls, "rollout restart"), step)
 
     # the script as a whole

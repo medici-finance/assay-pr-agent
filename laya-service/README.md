@@ -393,8 +393,10 @@ and changes nothing after it:
   is still the Job `calibration-job` names, and has completed. It keeps the copy only when its
   byte count matches the file on the volume, and records the namespace and UID it came from in
   `calibration.json.job`.
-- `install` refuses a `calibration.json` that is not from the Job `calibration-job` names, or a
-  record from another namespace than the one it would install into. It patches the
+- `install` refuses a `calibration.json` that is not from the Job `calibration-job` names, a
+  record from another namespace than the one it would install into, or one whose Job is not in
+  the current cluster (a namespace of the same name under another kube context, or a Job already
+  removed: install within the week). It patches the
   `calibration.json` key of the `laya-calibration` ConfigMap in place (creating the ConfigMap on a
   first install), so its labels and annotations stay and no last-applied copy of the file is
   stored, then restarts laya, which reads the file only at start.

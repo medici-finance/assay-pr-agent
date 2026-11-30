@@ -30,6 +30,7 @@ TMP=""
 RENDERED=""
 HELPER_STARTED=""
 HELD=""  # the UID of a Job this start created suspended and has not released yet
+RELEASING=""  # the UID of the Job being unsuspended, while the patch is in flight
 
 k() { kubectl -n "$NS" "$@"; }
 
@@ -44,8 +45,12 @@ delete_job() {
 		return 1
 	fi
 	# Gone, by its UID: a new Job of the name (another start's) ends the wait too.
+	# The lookup is a statement of its own, where set -e stops on a failure; in the loop's
+	# condition a failure would read as "gone".
 	tries=60
-	while cur=$(job_now) && [ "${cur%% *}" = "$1" ]; do
+	while :; do
+		cur=$(job_now)
+		[ "${cur%% *}" = "$1" ] || break
 		tries=$((tries - 1))
 		[ "$tries" -gt 0 ] || { echo "$JOB ($1) was not deleted within two minutes" >&2; return 1; }
 		sleep 2
@@ -56,6 +61,8 @@ cleanup() {
 	[ -z "$HELPER_STARTED" ] || k delete pod "$HELPER" --ignore-not-found >/dev/null 2>&1 || true
 	# A start that failed after taking the name gives it back.
 	[ -z "$HELD" ] || delete_job "$HELD" >/dev/null 2>&1 || true
+	# Stopped while releasing: whether the Job runs is not known here.
+	[ -z "$RELEASING" ] || echo "stopped while starting $JOB ($RELEASING): if it is still Suspended, delete it by hand" >&2
 	[ -z "$TMP" ] || rm -f "$TMP"
 	[ -z "$RENDERED" ] || rm -f "$RENDERED" "$RENDERED.suspended"
 }
@@ -146,11 +153,21 @@ start() {
 	# Released before the patch, so a signal after it cannot have the cleanup delete a running
 	# fit; a patch that fails gives the name back here instead.
 	HELD=""
+	RELEASING=$uid
 	# The UID in the patch is a precondition: it releases this start's Job and no other.
 	if ! k patch job "$JOB" --type merge -p "{\"metadata\":{\"uid\":\"$uid\"},\"spec\":{\"suspend\":false}}"; then
-		delete_job "$uid" || echo "could not delete the suspended $JOB ($uid): delete it by hand" >&2
+		# A failed answer does not mean a failed patch: delete only a Job still suspended.
+		state=$(k get job "$JOB" -o jsonpath='{.metadata.uid} {.spec.suspend}') || state=""
+		RELEASING=""
+		if [ "$state" = "$uid true" ]; then
+			delete_job "$uid" || echo "could not delete the suspended $JOB ($uid): delete it by hand" >&2
+		else
+			echo "$JOB ($uid) may be running ($state); see its log, and fetch when it completes" >&2
+			printf '%s %s\n' "$NS" "$uid" >calibration-job
+		fi
 		exit 1
 	fi
+	RELEASING=""
 	mv -f "$TMP" examples.jsonl
 	TMP=""
 	printf '%s %s\n' "$NS" "$uid" >calibration-job
@@ -204,6 +221,13 @@ install() {
 	fetched=$(recorded calibration.json.job) || fetched=""
 	if [ -z "$started" ] || [ "$started" != "$fetched" ]; then
 		echo "./calibration.json is not the result of the last fit started here (run fetch)" >&2
+		exit 1
+	fi
+	# A namespace of the same name in another cluster (another kube context) has no Job of that
+	# UID: install where the fit ran, and before its Job is removed.
+	now=$(job_now)
+	if [ "${now%% *}" != "$started" ]; then
+		echo "$JOB ($started) is not in this cluster's namespace $NS: switch to the context it ran in" >&2
 		exit 1
 	fi
 	TMP=$(mktemp ./calibration-configmap.json.XXXXXX)
