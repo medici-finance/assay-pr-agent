@@ -150,6 +150,31 @@ class HandoffTests(unittest.TestCase):
         self.assertFalse(self.worker.finish(self.job, "ready", reason="ready", head=self.head))
         self.assertEqual(self.queue.active(), [(self.other, 73, 11)])
 
+    def test_open_policy_finding_blocks_ready(self):
+        governance = [{"path": ".assay-review.md", "line": 1, "end_line": 1, "title": "Review policy changed",
+                       "message": "A review-policy file changed.", "severity": "high"}]
+        clean = dict(head=self.head, state="reviewed", findings=[], checks=[])
+        self.assertNotIn("policy_findings", private_result(json.dumps(clean), self.head))
+        result = private_result(json.dumps(clean | {"policy_findings": governance}), self.head)
+        self.assertEqual(result["policy_findings"], 1)
+        self.assertTrue(self.worker.request_review(self.job, self.head))
+        self.assertTrue(self.queue.start_review(self.job, self.head, 5, 12))
+        self.queue.reviewed(self.job, self.head, result)
+        self.assertFalse(self.worker.finish(self.job, "ready", reason="ready", head=self.head))
+
+    def test_open_policy_finding_blocks_repair_funding_beside_a_corroborated_finding(self):
+        raw = dict(head=self.head, state="reviewed", findings=[], checks=[
+            dict(tool="python-syntax", state="complete", source="local", preimage=self.base,
+                 grammar=PYTHON_GRAMMAR, findings=[dict(path="app.py", line=1, rule="python-syntax",
+                                                        message="expected ':'")])],
+                   policy_findings=[{"path": ".github/workflows/ci.yml", "line": 1, "end_line": 1,
+                                     "title": "CI policy changed", "message": "A CI file changed."}])
+        self.assertTrue(self.worker.request_review(self.job, self.head))
+        self.assertTrue(self.queue.start_review(self.job, self.head, 5, 12))
+        self.queue.reviewed(self.job, self.head, private_result(json.dumps(raw), self.head))
+        self.assertFalse(self.reserve())
+        self.assertEqual(self.worker.usage(self.job), [0, 5])
+
     def test_targeted_behavior_reaches_the_remote_terminal_receipt(self):
         runtime = self.runtime()
         self.verdict()

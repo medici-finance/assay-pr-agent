@@ -190,6 +190,9 @@ was read. They do not prove the pull request was isolated from its producer or a
 CI diagnostics and summaries remain advisory for repair admission. Standalone forge comments,
 local report files and older records without provenance also remain advisory. Unresolved advice
 goes to a maintainer before the worker spends a repair attempt or marks the change ready.
+So does a policy-file finding, such as a change to review, CI, ownership or scanner policy:
+while one is open, the worker hands off and the handoff service refuses both readiness and a
+repair reservation.
 The current model finding format carries no machine-check identifier. A finding with similar text
 or a nearby location cannot dismiss an advisory as a duplicate of a parser diagnostic.
 An allowlisted human's verified `/shepherd` command starts the adoption and is recorded separately

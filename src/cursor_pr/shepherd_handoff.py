@@ -13,7 +13,7 @@ import ssl
 
 from .config import DEFAULT_MAX_INPUT_TOKENS, parse_projects
 from .shepherd_client import NOT_COMMITTED, recovery_receipt
-from .shepherd_evidence import complete_review, corroborated_review
+from .shepherd_evidence import complete_review, corroborated_review, open_policy_findings
 from .shepherd_queue import ShepherdQueue
 from .shepherd_settings import locked_settings
 from .shepherd_tls_server import Server
@@ -171,7 +171,7 @@ class Service:
                 return review
             if action == "finish":
                 if body["status"] == "ready" and (not complete_review(review, head) or review["findings"]
-                                                   or not q.can_finish_head(job, head)):
+                                                   or open_policy_findings(review) or not q.can_finish_head(job, head)):
                     return False
                 return q.finish(job, body["status"], reason=body["reason"], head=head)
             spent_attempts, spent_tokens = q.usage(job)
