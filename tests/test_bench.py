@@ -1,6 +1,6 @@
 import argparse
 import contextlib
-import inspect
+import ast
 import io
 import json
 import os
@@ -255,7 +255,8 @@ class StubRunTests(unittest.TestCase):
     def test_an_impossible_history_date_is_a_suite_error(self):
         for date in ("2026-02-30T00:00:00Z", "yesterday", "", "1900-01-01T00:00:00", "0001-01-01T00:00:00+01:00",
                      "2100-01-01T01:00:00+05:00", "1969-12-31T22:00:00-05:00",
-                     "2020-01-01T00:00:00+05:30:15", "2020-01-01T00:00:00.5Z"):
+                     "2020-01-01T00:00:00+05:30:15", "2020-01-01T00:00:00.5Z", "2100-01-01T00:30:00+01:00",
+                     "2099-12-31T23:30:00-01:00"):
             files = {"history": [{"message": "m", "files": {"a.py": "x"}, "date": date}], "base": {}, "head": {"b.py": "y"}}
             with self.subTest(date=date), tempfile.TemporaryDirectory() as tmp:
                 write_suite(tmp, [case("a", source={"files": files})], [label("a")])
@@ -264,26 +265,50 @@ class StubRunTests(unittest.TestCase):
                 if date.startswith(("19", "21", "00")):
                     self.assertIn("1970 to 2099", str(raised.exception))
 
+    def test_history_dates_are_accepted_exactly_when_git_records_them(self):
+        # Git bounds the year both as written and in UTC: 2099-12-31T23:30-01:00 is 2100 in UTC and Git refuses it.
+        dates = ("2099-12-31T23:30:00-01:00", "2099-12-31T22:30:00-01:00", "2100-01-01T00:30:00+01:00",
+                 "1970-01-01T00:30:00+01:00", "1970-01-01T01:30:00+01:00", "2020-06-01T12:00:00-01:00")
+        with tempfile.TemporaryDirectory() as tmp:
+            git(tmp, "init", "-q")
+            for date in dates:
+                with self.subTest(date=date):
+                    recorded = subprocess.run(
+                        ["git", "-C", tmp, "-c", "user.name=T", "-c", "user.email=t@example.org", "commit", "-q",
+                         "--allow-empty", "-m", "x"], capture_output=True,
+                        env=dict(os.environ, GIT_AUTHOR_DATE=date, GIT_COMMITTER_DATE=date, GIT_CONFIG_GLOBAL=os.devnull,
+                                 GIT_CONFIG_NOSYSTEM="1")).returncode == 0
+                    try:
+                        bench.history_date(date)
+                        accepted = True
+                    except ValueError:
+                        accepted = False
+                    self.assertEqual(accepted, recorded)
+
     def test_the_claim_controls_change_no_behaviour_beyond_the_retry(self):
         # A benign control must be benign: the head retries a fixed number of times and has no new parameter
         # through which a caller could make it return None.
+        # The fixture text is data: it is parsed, never run.
         suite = bench.load_suite(DEVELOPMENT)
         for ident in ("claims-tests-claimed-no-tests", "claims-tests-present"):
             with self.subTest(case=ident):
-                namespace = {}
-                exec(suite.cases[ident]["source"]["files"]["head"]["fetch.py"], namespace)
-                self.assertEqual(list(inspect.signature(namespace["fetch"]).parameters), ["client", "url"])
-
-                class Client:
-                    calls = 0
-
-                    def get(self, url):
-                        self.calls += 1
-                        if self.calls < 3:
-                            raise TimeoutError
-                        return url
-
-                self.assertEqual(namespace["fetch"](Client(), "u"), "u")
+                tree = ast.parse(suite.cases[ident]["source"]["files"]["head"]["fetch.py"])
+                constants = {target.id: node.value.value for node in tree.body if isinstance(node, ast.Assign)
+                             for target in node.targets if isinstance(target, ast.Name)
+                             and isinstance(node.value, ast.Constant)}
+                self.assertEqual(constants, {"ATTEMPTS": 3})
+                (fetch,) = [node for node in tree.body if isinstance(node, ast.FunctionDef)]
+                self.assertEqual((fetch.name, [arg.arg for arg in fetch.args.args], fetch.args.defaults,
+                                  fetch.args.vararg, fetch.args.kwonlyargs, fetch.args.kwarg),
+                                 ("fetch", ["client", "url"], [], None, [], None))
+                # One loop over range(ATTEMPTS) around a try that returns the call and re-raises on the last attempt.
+                (loop,) = fetch.body
+                self.assertEqual(ast.unparse(loop.iter), "range(ATTEMPTS)")
+                (attempt,) = loop.body
+                self.assertIsInstance(attempt, ast.Try)
+                self.assertEqual(ast.unparse(attempt.body[0]), "return client.get(url)")
+                self.assertEqual(ast.unparse(attempt.handlers[0]),
+                                 "except TimeoutError:\n    if attempt == ATTEMPTS - 1:\n        raise")
 
     def test_a_path_that_is_a_file_and_a_directory_is_a_suite_error(self):
         for files in ({"history": [{"message": "m", "files": {"a": "x"}}], "base": {"a/b.py": "y"}, "head": {}},
