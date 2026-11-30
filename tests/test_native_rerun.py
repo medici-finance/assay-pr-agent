@@ -385,6 +385,30 @@ class NativeRerunTests(unittest.TestCase):
         with sqlite3.connect(self.jobs.path) as db:
             self.assertEqual(db.execute("SELECT status, fallback_status FROM requests").fetchone(), ("started", "reviewed"))
 
+    def test_a_failed_rerun_check_yields_to_a_passing_check_that_lands_during_its_post(self):
+        # Review of d47fb03 (medium, Check race): an operator's direct --post run is not under the poller's
+        # lock, so a passing check can land between the lookup and the post.
+        from cursor_pr import poll
+        native_rerun.enqueue(self.state, self.request())
+        listings = [[(82, "failure")], [(82, "failure"), (95, "success"), (96, "failure")]]
+        with poll.instance_lock(self.state), patch.object(native_rerun, "current_repository_id", return_value=43), \
+             patch.object(native_rerun, "check_runs", side_effect=lambda *args: listings.pop(0)), \
+             patch.object(native_rerun, "post_check", return_value=96), \
+             patch.object(native_rerun, "update_check") as update:
+            self.assertTrue(native_rerun.notify_failure(self.jobs.path, self.project, self.job))
+        update.assert_called_once()
+        project, check, body, repository = update.call_args.args
+        self.assertEqual((check, body["conclusion"], repository), (96, "neutral", 43))
+        self.assertIn("superseded by a later review", body["output"]["summary"])
+        # Without a later passing check, the failed check stands.
+        listings = [[(82, "failure")], [(82, "failure"), (96, "failure")]]
+        with poll.instance_lock(self.state), patch.object(native_rerun, "current_repository_id", return_value=43), \
+             patch.object(native_rerun, "check_runs", side_effect=lambda *args: listings.pop(0)), \
+             patch.object(native_rerun, "post_check", return_value=96), \
+             patch.object(native_rerun, "update_check") as update:
+            self.assertTrue(native_rerun.notify_failure(self.jobs.path, self.project, self.job))
+        update.assert_not_called()
+
     def test_a_failed_rerun_posts_a_failed_check_on_its_signed_head(self):
         from cursor_pr import poll
         native_rerun.enqueue(self.state, self.request())

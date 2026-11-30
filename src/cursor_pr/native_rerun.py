@@ -177,16 +177,37 @@ def failure_check(project, number, head):
                                   "Comment /review on the pull request to request a fresh review."}}
 
 
-def latest_check_id(project, head, repository_id):
-    """The newest check run of this reviewer's check on the head, or None when there is none."""
+def check_runs(project, head, repository_id):
+    """Every run of this reviewer's check on the head, as (id, conclusion). All of them, not only the
+    newest: a passing check created just before ours would otherwise be hidden behind it."""
     token = reviewer_token("github", project.slug, project.checkout)
     response = httpx.get(by_id(repository_id, f"/commits/{head}/check-runs"),
-                         params={"check_name": CHECK_NAME, "filter": "latest", "per_page": 100},
+                         params={"check_name": CHECK_NAME, "filter": "all", "per_page": 100},
                          headers={"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json"},
                          follow_redirects=False, timeout=10)
     response.raise_for_status()
-    ids = [run["id"] for run in response.json()["check_runs"] if positive(run.get("id"))]
+    return [(run["id"], run.get("conclusion")) for run in response.json()["check_runs"] if positive(run.get("id"))]
+
+
+def latest_check_id(project, head, repository_id):
+    """The newest check run of this reviewer's check on the head, or None when there is none."""
+    ids = [check for check, _ in check_runs(project, head, repository_id)]
     return max(ids) if ids else None
+
+
+def superseded_check(head):
+    return {"conclusion": "neutral",
+            "output": {"title": "Rerun superseded",
+                       "summary": f"The requested rerun of the review of {head} did not complete, and was "
+                                  "superseded by a later review of this head."}}
+
+
+def update_check(project, check, body, repository_id):
+    token = reviewer_token("github", project.slug, project.checkout)
+    response = httpx.patch(by_id(repository_id, f"/check-runs/{check}"), json=body,
+                           headers={"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json"},
+                           follow_redirects=False, timeout=10)
+    response.raise_for_status()
 
 
 def post_check(project, number, head, body, repository_id):
@@ -195,6 +216,11 @@ def post_check(project, number, head, body, repository_id):
                           headers={"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json"},
                           follow_redirects=False, timeout=10)
     response.raise_for_status()
+    try:
+        created = response.json().get("id")
+    except (ValueError, AttributeError):
+        return None
+    return created if positive(created) else None
 
 
 def notify_failure(database, project, job):
@@ -221,12 +247,28 @@ def notify_failure(database, project, job):
             log.warning("Native check rerun %d for %s #%d failed after a newer check of its head; none was posted",
                         -comment, project.key, number)
             return False
-        post_check(project, number, head, failure_check(project, number, head), expected)
+        ours = post_check(project, number, head, failure_check(project, number, head), expected)
+        reconcile(project, head, expected, ours, max(latest or 0, -comment), job)
         return True
     except Exception:  # A notice is best effort: it must never end the child's report or the poller's cycle.
         log.warning("Native check rerun %d for %s #%d failed and its failed check could not be posted",
                     -comment, project.key, number)
         return False
+
+
+def reconcile(project, head, repository_id, ours, seen, job):
+    """A backstop for reviews outside this instance's lock, such as an operator's direct --post run: if a
+    passing check of this head was created after the lookup, ours yields to it as neutral."""
+    _, number, comment = job
+    if ours is None:
+        return
+    try:
+        if any(check > seen and check != ours and conclusion == "success"
+               for check, conclusion in check_runs(project, head, repository_id)):
+            update_check(project, ours, superseded_check(head), repository_id)
+    except Exception:  # Best effort, like the notice it corrects.
+        log.warning("Native check rerun %d for %s #%d: its failed check could not be reconciled with later "
+                    "checks of its head", -comment, project.key, number)
 
 
 def still_authorized(database, project, job):
