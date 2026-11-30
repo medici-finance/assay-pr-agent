@@ -572,11 +572,23 @@ Use `--retry-interrupted` on a standalone CLI review to allow a single automatic
 
 The JSON pass record shows the retry outcome, the tokens reserved for each attempt that started a provider call, and whether each provider attempt returned usage. Cached results use zero new calls. A retry reserves its own attempt against any monthly input allowance. Poller jobs, private shepherd reviews, and deeper or visual reviews keep their existing pass plans.
 
-### Pre-existing scanner advisories
+### Pre-existing advisories
 
-Set `REVIEW_PRE_EXISTING_ADVISORIES=1` in the poller, or use `--pre-existing-advisories` for a command-line review. ShellCheck and actionlint can report an unchanged diagnostic as a separate advisory when the same finding and exact source range are present on the immutable base and head. The JSON includes both locations and the identical excerpt. The forge summary shows the locations and scanner rule without adding source snippets to the comment.
+Set `REVIEW_PRE_EXISTING_ADVISORIES=1` in the poller, or use `--pre-existing-advisories` for a command-line review. The option adds two advisory sections to the review, one for scanner diagnostics and one for defects the model identifies. Neither is attributed to the change. Both leave patch findings, status conclusions, and shepherd readiness unchanged.
 
-The separate regular, mid, and max advisory caps are 3, 4 and 6. An unavailable comparison, exhausted scanner time limit, or oversized exact excerpt is disclosed in the advisory section. These checks use zero additional model tokens and leave patch findings, status conclusions, and shepherd readiness unchanged.
+#### Scanner diagnostics
+
+ShellCheck and actionlint can report an unchanged diagnostic as a separate advisory when the same finding and exact source range are present on the immutable base and head. The JSON includes both locations and the identical excerpt. The forge summary shows the locations and scanner rule without adding source snippets to the comment.
+
+The separate regular, mid, and max advisory caps are 3, 4 and 6. An unavailable comparison, exhausted scanner time limit, or oversized exact excerpt is disclosed in the advisory section. These checks use zero additional model tokens.
+
+#### Model-identified defects
+
+The first review pass also asks the model for defects that the change did not introduce, listed apart from its findings. Each one must cite unchanged lines in the shown hunks and quote them exactly. The reviewer then reads the immutable base and head. It keeps an advisory only when the cited head lines map to the same number of contiguous base lines with identical bytes. The JSON field `pre_existing_model_advisories` includes both commit locations and the exact excerpt. The forge summary shows its own count and limit, and the title, message and both line numbers of each advisory.
+
+The regular, mid and max caps are 2, 3 and 4, separate from the finding cap and the scanner advisory cap. An advisory is omitted with its reason when it cites a line the change adds, lacks an exact quote, overlaps a patch finding, has no identical base evidence, exceeds the excerpt limit or exceeds the cap. A malformed advisory list is omitted the same way and does not affect the findings.
+
+The request adds a few dozen input tokens to the first pass and stays within the tier budget. It is added after every other prompt is planned, and only when the room left still covers the verification reserve and, for mid and max, the smallest verification the passes could need. A regular CLI review that could retry an interrupted pass keeps that retry. When the budget has no room, the prompt is unchanged and the section states the token shortfall. The deep pass and verification never carry the request. The model reads the request in the same prompt as the patch, so its findings may differ from a review without it, but the reviewer validates, caps and ranks those findings exactly as before.
 
 ### Monthly input allowances
 
