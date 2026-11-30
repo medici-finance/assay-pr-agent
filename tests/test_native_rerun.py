@@ -565,18 +565,48 @@ class NativeRerunTests(unittest.TestCase):
                     cycle(self.projects, self.state, self.jobs, since)
                 self.assertEqual(post.called, posted)
 
-    def test_our_check_lookup_is_by_repository_id_and_app(self):
+    def test_our_check_lookup_matches_only_this_reruns_external_id(self):
+        # Review of d5193ac (medium, Unrelated check): a separate /review run of the same check on the head
+        # is not this rerun's replacement, so the notice is still posted.
+        from cursor_pr import forge_status
+        ours = forge_status.rerun_external_id(82, self.head)
+        self.assertEqual(ours, forge_status.rerun_external_id(82, self.head))
+        self.assertNotEqual(ours, forge_status.rerun_external_id(83, self.head))
+        self.assertNotEqual(ours, forge_status.rerun_external_id(82, "b"*40))
         request = httpx.Request("GET", "https://api.github.com/repositories/43/commits/x/check-runs")
-        runs = {"check_runs": [{"id": 90, "app": {"id": 99}}, {"id": 70, "app": {"id": 16}}]}
+        review = {"id": 90, "app": {"id": 16}, "external_id": None}
+        runs = {"check_runs": [review, {"id": 91, "app": {"id": 99}, "external_id": ours}]}
         scope = {native_rerun.APP_ID: "16", native_rerun.INSTALL_ID: "17"}
         with patch.dict(os.environ, scope), patch.object(native_rerun, "reviewer_token", return_value="fixture"), \
              patch.object(native_rerun.httpx, "get",
                           side_effect=lambda *a, **k: httpx.Response(200, json=runs, request=request)) as get:
-            # Another App's newer run and our older one do not count.
+            # A /review run and another App's run with our ID do not count.
             self.assertFalse(native_rerun.our_check_exists(self.project, self.head, 43, 82))
-            runs["check_runs"].append({"id": 91, "app": {"id": 16}})
+            runs["check_runs"].append({"id": 92, "app": {"id": 16}, "external_id": ours})
             self.assertTrue(native_rerun.our_check_exists(self.project, self.head, 43, 82))
         self.assertTrue(get.call_args.args[0].startswith("https://api.github.com/repositories/43/commits/"))
+        # The notice is posted when the only newer run is the /review one.
+        native_rerun.enqueue(self.state, self.request())
+        runs["check_runs"] = [review]
+        with patch.dict(os.environ, scope), patch.object(native_rerun, "reviewer_token", return_value="fixture"), \
+             patch.object(native_rerun.httpx, "get",
+                          side_effect=lambda *a, **k: httpx.Response(200, json=runs, request=request)), \
+             patch.object(native_rerun, "current_repository_id", return_value=43), \
+             patch.object(native_rerun, "post_comment") as post:
+            self.assertTrue(native_rerun.notify_failure(self.jobs.path, self.project, self.job, "check", verify=True))
+        post.assert_called_once()
+
+    def test_a_rerun_check_carries_its_external_id(self):
+        from cursor_pr import forge_status
+        value = dict(state="reviewed", source=self.project.change_url(3), head=self.head, findings=[])
+        body = forge_status.github(value, value["source"], "t", "d", self.head, external_id="x")
+        self.assertEqual(body["external_id"], "x")
+        self.assertNotIn("external_id", forge_status.github(value, value["source"], "t", "d", self.head))
+        args = cli.parser().parse_args(["--change", "acme/repo#3", "--post", "--forge-status", "--request",
+                                        self.project.key, "3", "-82"])
+        self.assertEqual(forge_status.request_external_id(args, self.head), forge_status.rerun_external_id(82, self.head))
+        comment = cli.parser().parse_args(["--change", "acme/repo#3", "--post", "--request", self.project.key, "3", "91"])
+        self.assertIsNone(forge_status.request_external_id(comment, self.head))
 
     def test_a_repository_pin_requires_a_change(self):
         # Review of 3a81fa9 (low, Ignored pin): a local review would ignore it.

@@ -15,7 +15,7 @@ import logging
 
 from .config import load_config
 from .credentials import APP_ID, INSTALL_ID
-from .forge_status import NAME as CHECK_NAME
+from .forge_status import NAME as CHECK_NAME, rerun_external_id
 from .requester_access import ALLOWLIST
 from .setup import apply_saved_setup, state_dir
 from .source import ReviewError, reviewer_token, valid_sha
@@ -184,8 +184,8 @@ def release_notice(database, job, head):
 
 
 def our_check_exists(project, head, repository_id, after):
-    """Whether this App published a run of its check on the head after the rerequested one. Read by
-    repository ID, and only this App's runs count: another App may use the same name."""
+    """Whether this rerun's own replacement check exists: a run of this App's check whose external ID names
+    this rerun and head. Read by repository ID; another review's run of the same check does not count."""
     app, _ = configured_scope()
     token = reviewer_token("github", project.slug, project.checkout)
     response = httpx.get(by_id(repository_id, f"/commits/{head}/check-runs"),
@@ -193,7 +193,8 @@ def our_check_exists(project, head, repository_id, after):
                          headers={"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json"},
                          follow_redirects=False, timeout=10)
     response.raise_for_status()
-    return any(positive(run.get("id")) and run["id"] > after and (run.get("app") or {}).get("id") == app
+    ours = rerun_external_id(after, head)
+    return any(run.get("external_id") == ours and (run.get("app") or {}).get("id") == app
                for run in response.json()["check_runs"])
 
 

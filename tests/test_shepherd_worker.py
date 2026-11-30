@@ -999,6 +999,12 @@ class ForgeTests(unittest.TestCase):
         with self.assertRaises(Pending):
             forge.targeted_get("/jobs/21/artifacts/assay-regression.json", clock.monotonic() + 0.2)
         self.assertEqual(len(clients), forge.MAX_ABANDONED)
+        # Review of d5193ac (medium, Evidence starvation): a read stuck for longer than the bound no longer
+        # holds a slot; it keeps only its own client.
+        later = clock.monotonic() + forge.ABANDON_SECONDS + 1
+        with patch("cursor_pr.shepherd_forge.time.monotonic", return_value=later), self.assertRaises(Pending):
+            forge.targeted_get("/jobs/21/artifacts/assay-regression.json", later + 0.2)
+        self.assertEqual(len(clients), forge.MAX_ABANDONED + 1)
         release.set()
 
     def test_a_trickling_targeted_body_cannot_outlast_the_snapshot_deadline(self):
@@ -1024,6 +1030,11 @@ class ForgeTests(unittest.TestCase):
             forge.targeted_get("/jobs/21/artifacts/assay-regression.json", started + 0.4)
         self.assertLess(clock.monotonic() - started, 1.0)
         self.assertEqual(len(served), 1)  # The trickling body was really read, not a connection failure.
+        # The abandoned read itself ends soon after the deadline: it checks the deadline on every piece
+        # received, not only after a full buffer.
+        for thread, _ in forge.abandoned:
+            thread.join(1.0)
+            self.assertFalse(thread.is_alive())
 
     def gitlab_targeted(self, producers=("focus",)):
         project = Project("gitlab", "https://gitlab.example/g/r", "g/r", Path("/tmp"), frozenset({1}))

@@ -159,6 +159,9 @@ class Forge:
         self.abandoned = []  # Targeted read threads left behind at a deadline, each with its own client.
 
     MAX_ABANDONED = 4  # Abandoned targeted reads allowed to linger; beyond it a read reports pending at once.
+    # httpx has no total timeout, so a read whose headers trickle in can outlive any budget. One older than
+    # this no longer holds a slot: it keeps only its own client, and its daemon thread ends with the process.
+    ABANDON_SECONDS = 300
 
     def targeted_client(self):
         """A client of its own for one targeted read, so a read abandoned at the deadline, even one still
@@ -170,7 +173,9 @@ class Forge:
             return self.read(self.client, url, timeout=timeout, **body)
         # A wall-clock bound: no read, however slowly its headers or body arrive, holds the snapshot past
         # the deadline. A read left behind keeps only its own client, closed when its thread ends.
-        self.abandoned = [thread for thread in self.abandoned if thread.is_alive()]
+        now = time.monotonic()
+        self.abandoned = [(thread, since) for thread, since in self.abandoned
+                          if thread.is_alive() and now - since < self.ABANDON_SECONDS]
         if len(self.abandoned) >= self.MAX_ABANDONED:
             raise Pending
         client, result = self.targeted_client(), {}
@@ -187,7 +192,7 @@ class Forge:
         worker.start()
         worker.join(max(0.0, deadline - time.monotonic()))
         if worker.is_alive():
-            self.abandoned.append(worker)
+            self.abandoned.append((worker, time.monotonic()))
             raise Pending
         if "error" in result:
             raise result["error"]
@@ -200,7 +205,8 @@ class Forge:
             if 'rel="next"' in response.headers.get("link", "") or response.headers.get("x-next-page"):
                 raise Handoff("Forge results exceed the supported page size.")
             raw = bytearray()
-            for chunk in response.iter_bytes(65536):
+            # Each piece as it arrives, so a body sent a byte at a time meets the deadline check at once.
+            for chunk in response.iter_bytes():
                 raw.extend(chunk)
                 if len(raw) > 2_000_000:
                     raise Handoff("Forge response exceeds the supported size.")

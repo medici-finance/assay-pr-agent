@@ -96,11 +96,27 @@ def annotations(value, *, withheld=()):
     return rows + annotation_rows(value.get("policy_findings", []), withheld)[:spare]
 
 
-def github(value, url, title, detail, head, *, withheld=()):
-    return {"name": NAME, "head_sha": head, "status": "completed",
+def rerun_external_id(check, head):
+    """The external ID of a native rerun's replacement check: the rerequested check and the head it reviews."""
+    return f"assay-rerun/{int(check)}/{head}"
+
+
+def request_external_id(args, head):
+    """A native rerun's request (a negative internal ID, minus the rerequested check) names its check."""
+    request = getattr(args, "request", None)
+    if not request or int(request[2]) >= 0:
+        return None
+    return rerun_external_id(-int(request[2]), head)
+
+
+def github(value, url, title, detail, head, *, withheld=(), external_id=None):
+    body = {"name": NAME, "head_sha": head, "status": "completed",
             "conclusion": "success" if value["state"] in COMPLETE else "failure", "details_url": url,
             "output": {"title": title, "summary": f"Assay PR Agent review of {head}\n\n{detail}",
                        "annotations": annotations(value, withheld=withheld)}}
+    if external_id is not None:
+        body["external_id"] = external_id  # Lets a failed rerun tell its own check from another review's.
+    return body
 
 
 def gitlab(value, url, title, detail, *, withheld=()):
@@ -170,7 +186,7 @@ def check_runs_endpoint(slug, repository=None):
     return f"https://api.github.com/repos/{slug}/check-runs"
 
 
-def post(address, value, project, *, before_post=None, repository=None):
+def post(address, value, project, *, before_post=None, repository=None, args=None):
     """Apply the comment publication policy before creating a status on the reviewed head."""
     number = int(address.rsplit("#", 1)[1])
     url = value["source"]
@@ -181,7 +197,8 @@ def post(address, value, project, *, before_post=None, repository=None):
     title, detail, head = facts(value, withheld=withheld)
     if provider == "github":
         endpoint = check_runs_endpoint(slug, repository)
-        body = github(value, url, title, detail, head, withheld=withheld)
+        body = github(value, url, title, detail, head, withheld=withheld,
+                      external_id=request_external_id(args, head) if args is not None else None)
         output = body["output"]
         checked = [output["title"], output["summary"]]
         for row in output["annotations"]:
@@ -214,7 +231,7 @@ def outcome(args, value, *, before_post=None):
         return "skipped"
     try:
         post(args.change, value, getattr(args, "forge_project", None), before_post=before_post,
-             repository=getattr(args, "expected_repository_id", None))
+             repository=getattr(args, "expected_repository_id", None), args=args)
     # Optional output must not fail a review, whatever the transport or the forge answer was.
     except Exception as error:
         reason = str(error) if isinstance(error, ReviewError) else (
