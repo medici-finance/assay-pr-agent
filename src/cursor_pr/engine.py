@@ -328,7 +328,8 @@ def with_pre_existing(prompt, cap):
 
 
 def pre_existing_candidates(answer, anchors):
-    """Advisory candidates from the optional list, each citing unchanged lines it quotes exactly.
+    """Advisory candidates from the optional list, each citing unchanged lines it quotes exactly, or None
+    when the answer holds no list at all: an explicit empty list is an answer, a missing one is not.
 
     The findings are read separately and never depend on this list: whatever it holds, malformed or
     not, only changes what the advisory lane shows and why it left entries out.
@@ -340,7 +341,7 @@ def pre_existing_candidates(answer, anchors):
         document = answer_mapping(loader.get_single_node(), mappings, loader)
         listed = answer_mapping(document.get("review"), mappings, loader).get(PRE_EXISTING_KEY)
         if listed is None or (isinstance(listed, yaml.ScalarNode) and listed.tag == YAML_TAG + "null"):
-            return {"candidates": [], "omitted": {}}
+            return None
         if not isinstance(listed, yaml.SequenceNode) or listed.tag != YAML_TAG + "seq":
             return {"candidates": [], "omitted": {"malformed advisory list": 1}}
         scalars, budget, seen = {}, EvidenceBudget(), set()

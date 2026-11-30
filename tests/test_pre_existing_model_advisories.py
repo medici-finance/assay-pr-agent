@@ -142,6 +142,59 @@ class ModelAdvisoryLaneTest(unittest.TestCase):
         self.assertEqual(report["pre_existing_model_advisories"]["omitted"],
                          {"cites lines this change adds": 12, "entries past the first 12 not read": 1})
 
+    def test_a_missing_list_is_disclosed_and_an_empty_one_is_an_answer(self):
+        for listed, cache, expected in ((None, "missing", ("omitted", "the answer holds no advisory list")),
+                                        ([], "empty", ("complete", None))):
+            with self.subTest(listed=listed):
+                self.answer(pre_existing=listed)
+                if listed is None:
+                    self.assertNotIn("pre_existing_defects", (self.root / "cursor-agent").read_text())
+                _, report = self.check("--pre-existing-advisories", cache=cache)
+                lane = report["pre_existing_model_advisories"]
+                self.assertEqual((lane["state"], lane.get("reason")), expected)
+                self.assertEqual(lane["items"], [])
+                body = self.body(report)
+                if listed is None:
+                    self.assertIn("Pre-existing model advisories omitted: the answer holds no advisory list.", body)
+                else:
+                    self.assertIn("Pre-existing model advisories: 0 (limit 2).", body)
+
+    def test_advisories_never_shorten_a_patch_finding_in_the_comment(self):
+        _, report = self.check("--pre-existing-advisories")
+        regression, = report["findings"]
+        lane = report["pre_existing_model_advisories"]
+        item = lane["items"][0]
+        scanner = {"cap": 3, "omitted": {}, "items": [
+            {"path": "stats.py", "rule": "SC2086", "message": "Quote.", "base": item["base"], "head": item["head"],
+             "exact_source": item["exact_source"]}] * 3}
+        plain = dict(report, pre_existing_model_advisories=None, pre_existing_advisories=None)
+        # Add patch findings while the plain comment still shows every one in full: the last one that fits
+        # leaves less room than the advisory sections need.
+        findings = []
+        while True:
+            message = f"Finding {len(findings)}: " + "detail " * 60
+            candidate = [*findings, dict(regression, line=8, message=message)]
+            if "shortened" in self.body(dict(plain, findings=candidate)):
+                break
+            findings = candidate
+        self.assertGreater(len(findings), 3)
+        slack = cli.FORGE_COMMENT_BYTES - len(self.body(dict(plain, findings=findings)).encode())
+        self.assertLess(slack, 1000)
+        many = [dict(item, message="m" * 300, title=f"Advisory {index}") for index in range(4)]
+        heavy = dict(report, findings=findings, pre_existing_advisories=scanner,
+                     pre_existing_model_advisories=dict(lane, items=many, cap=4))
+        body = self.body(heavy)
+        self.assertLessEqual(len(body.encode()), cli.FORGE_COMMENT_BYTES)
+        self.assertNotIn("shortened", body)
+        for issue in findings:
+            self.assertIn(issue["message"], body)
+        self.assertNotIn("Advisory 3", body)
+        # With a little more room the section shows what fits and counts the rest.
+        lighter = self.body(dict(heavy, findings=findings[:-3]))
+        self.assertNotIn("shortened", lighter)
+        self.assertIn("Pre-existing scanner advisories: 3 (limit 3).", lighter)
+        self.assertIn("pre-existing advisory rows omitted from this comment.", lighter)
+
     def test_a_malformed_advisory_list_leaves_the_findings_alone(self):
         _, plain = self.check(cache="plain")
         self.answer(pre_existing="not a list")

@@ -1094,26 +1094,28 @@ def publish(address, head, report, *, project=None, state=None, recovery=None):
             body.append(f"- {fence(item['path'])}:{item['line']} — {detail}")
     if summarized:
         body.append(f"Scanner diagnostics also reported on the base: {summarized}.")
+    # Advisories are not about the change: they take only the bytes the decisive comment leaves.
+    pre_existing = []
     if advisory := report.get("pre_existing_advisories"):
-        body.append(f"Pre-existing scanner advisories: {len(advisory['items'])} (limit {advisory['cap']}).")
+        pre_existing.append(f"Pre-existing scanner advisories: {len(advisory['items'])} (limit {advisory['cap']}).")
         for item in advisory["items"]:
-            body.append(f"- {fence(item['path'], 120)}: {fence(item['rule'], 32)} at "
-                        f"base line {item['base']['line']} and head line {item['head']['line']}.")
+            pre_existing.append(f"- {fence(item['path'], 120)}: {fence(item['rule'], 32)} at "
+                                f"base line {item['base']['line']} and head line {item['head']['line']}.")
         for reason, count in sorted(advisory["omitted"].items()):
-            body.append(f"- Omitted due to {reason}: {count}.")
+            pre_existing.append(f"- Omitted due to {reason}: {count}.")
     if lane := report.get("pre_existing_model_advisories"):
         if lane["state"] == "omitted":
-            body.append(f"Pre-existing model advisories omitted: {lane['reason']}.")
+            pre_existing.append(f"Pre-existing model advisories omitted: {lane['reason']}.")
         else:
-            body.append(f"Pre-existing model advisories: {len(lane['items'])} (limit {lane['cap']}). "
+            pre_existing.append(f"Pre-existing model advisories: {len(lane['items'])} (limit {lane['cap']}). "
                         "The model judged these to predate the change. Their cited lines are unchanged, "
                         "which does not rule out that the change made them reachable.")
             for item in lane["items"]:
-                body.append(f"- {fence(item['path'], 120)}: {severity.label(item, withheld=withheld)}"
-                            f"{fence(item['title'], 60)} at base line {item['base']['line']} and head line "
-                            f"{item['head']['line']}. {fence(item['message'], 300)}")
+                pre_existing.append(f"- {fence(item['path'], 120)}: {severity.label(item, withheld=withheld)}"
+                                    f"{fence(item['title'], 60)} at base line {item['base']['line']} and head line "
+                                    f"{item['head']['line']}. {fence(item['message'], 300)}")
             for reason, count in sorted(lane["omitted"].items()):
-                body.append(f"- Omitted due to {reason}: {count}.")
+                pre_existing.append(f"- Omitted due to {reason}: {count}.")
     if report.get("static_checks"):
         body.extend(["", *scanners.summary(report["static_checks"]), ""])
     if "qualgen" in report:
@@ -1153,6 +1155,11 @@ def publish(address, head, report, *, project=None, state=None, recovery=None):
         ending = comment_text(footer)
         if verification and spare >= size_of(omission_notice(len(verification), label)):
             text = text.removesuffix(ending) + fit_comment_rows(verification, spare, label) + ending
+        # Pre-existing advisories come next, from what is left: they never shorten a finding or verification row.
+        spare = FORGE_COMMENT_BYTES - size_of(text)
+        label = "pre-existing advisory rows"
+        if pre_existing and spare >= size_of(omission_notice(len(pre_existing), label)):
+            text = text.removesuffix(ending) + fit_comment_rows(pre_existing, spare, label) + ending
         # The advisory section takes only what the decisive comment leaves.
         advisory = proposed_section(report.get("proposed_guidance"), FORGE_COMMENT_BYTES - size_of(text), withheld,
                                     receipt.advisory_line(report.get("receipt") or {}))
@@ -2016,7 +2023,7 @@ def execute_review(args, verification_resources):
                   for row in dropped_findings if row.get("reason") == engine.OVER_LIMIT and row.get("line")]
         if lane_answer is None:
             lane.update(state="omitted", reason="the first review pass did not complete")
-        elif "pre_existing" not in lane_answer:
+        elif lane_answer.get("pre_existing") is None:
             lane.update(state="omitted", reason="the answer holds no advisory list")
         else:
             # Read beside the findings, never into them: the conclusion and readiness see none of it.
