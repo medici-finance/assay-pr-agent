@@ -1256,7 +1256,8 @@ def retarget_request(args, previous, head, *, summary_posted=False):
     """Use the request's remaining attempt to replace its head and discard its prepared report."""
     try:
         with open_queue(args) as db, db:
-            updated = db.execute("""UPDATE requests SET head=?, prepared=NULL, attempts=attempts+1
+            # The superseded head marks the row as a replacement, which recovery may replay once on its own head.
+            updated = db.execute("""UPDATE requests SET head=?, prepared=NULL, attempts=attempts+1, replaced_head=head
                 WHERE project=? AND number=? AND comment=? AND status='started' AND head=? AND attempts=1
                 AND (NOT ? OR (fallback_head=head AND fallback_status IS NOT NULL))""",
                                  (head, *request_row(args), previous, summary_posted))
@@ -2293,11 +2294,14 @@ def finish_request(args, report, code, *, replacement=False, diagnostic_only=Fal
                             publication_failure_stage="forge" if isinstance(err, ForgeCommentError) else "summary"), 2
         report["publication"] = "posted-or-already-present"
         if args.request and not diagnostic_only:
-            # A prepared first attempt can replay optional work without reposting its confirmed summary.
+            # A prepared report can replay optional work without reposting its confirmed summary.
             # For a replacement, try this checkpoint even when the receipt is readable.
             recorded = remember_published_summary(args, report["head"], report["state"])
             if recover_replacement and not recorded and receipt_state(args.replacement_receipt) != report["state"]:
-                return dict(report, forge_status="skipped", inline_publication="skipped"), code
+                # The forge confirmed the summary, so its remaining writes still follow on this SHA. Only a
+                # stop before this process settles loses the replacement: recovery then has no local record of it.
+                print("cursor-review: the replacement summary was posted but its confirmation was not recorded; "
+                      "finishing its remaining writes now", file=sys.stderr)
         if outcome_plan is not None:
             # Read after the post, so the comment never shows the counts or the accept rate.
             accepted = {}
