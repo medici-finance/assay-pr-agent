@@ -814,6 +814,70 @@ class QueueRestartTests(unittest.TestCase):
             self.assertTrue(db.in_transaction)
             db.rollback()
 
+    def test_a_replay_the_queue_silently_ignores_keeps_the_receipt_that_confirms_the_replacement(self):
+        original, replacement = "a" * 40, "b" * 40
+        for comment, ending in ((81, "restart"), (82, "timeout")):
+            with self.subTest(ending=ending):
+                # Only the receipt confirms the replacement: the queue refused its own confirmation.
+                jobs, job, args, calls, run = self.replace_with_failed_confirmation(
+                    comment, receipt_fails=False, queue_fails=True, stop_writes=1)
+                with self.assertRaises(cli.Stopped):
+                    run(original)
+                self.sql(f"DROP TRIGGER refuse_confirmation_{comment}")
+                self.sql(f"""CREATE TRIGGER ignore_replay_{comment} BEFORE UPDATE OF status ON requests
+                    WHEN NEW.comment={comment} AND NEW.status='queued' BEGIN SELECT RAISE(IGNORE); END""")
+                if ending == "restart":
+                    jobs, logged = self.restart()
+                else:
+                    with self.assertLogs("cursor_pr.poll", level="WARNING") as recorded:
+                        self.assertEqual(jobs.finish(job, "interrupted"), "partial")
+                    logged = recorded.output
+                self.assertIn("the queue changed no row", logged[0])
+                self.assertIn(f"kept its published summary at {replacement}", logged[1])
+                self.assertEqual(self.sql("SELECT status, head, prepared FROM requests WHERE comment=?", comment),
+                                 [("partial", replacement, None)])
+                self.assertIsNone(jobs.next())
+
+    def test_a_restart_the_queue_silently_ignores_leaves_the_replacement_and_its_receipt_for_later(self):
+        replacement = "b" * 40
+        jobs, job, args, calls, run = self.replace_with_failed_confirmation(
+            81, receipt_fails=False, queue_fails=True, stop_writes=1)
+        with self.assertRaises(cli.Stopped):
+            run("a" * 40)
+        self.sql("DROP TRIGGER refuse_confirmation_81")
+        self.sql("""CREATE TRIGGER ignore_all BEFORE UPDATE OF status ON requests
+            WHEN NEW.comment=81 BEGIN SELECT RAISE(IGNORE); END""")
+        jobs, logged = self.restart()
+        self.assertIn("stays started until the next restart", logged[-1])
+        self.assertEqual(self.sql("SELECT status FROM requests"), [("started",)])
+        self.assertTrue(source.replacement_receipt(self.state, job, replacement).is_symlink())
+        self.sql("DROP TRIGGER ignore_all")
+        jobs, logged = self.restart()
+        self.assertIn("queued again to finish the writes of its replacement summary", logged[0])
+        self.assertEqual(self.sql("SELECT status, head, fallback_head FROM requests"),
+                         [("queued", replacement, replacement)])
+
+    def test_a_confirmed_summary_the_queue_silently_keeps_from_settling_is_not_failed_instead(self):
+        replacement = "b" * 40
+        jobs, job, args, calls, run = self.replace_with_failed_confirmation(
+            81, receipt_fails=False, queue_fails=True, stop_writes=1)
+        with self.assertRaises(cli.Stopped):
+            run("a" * 40)
+        self.sql("DROP TRIGGER refuse_confirmation_81")
+        # The queue ignores the replay and the settlement to the confirmed summary, but would accept a failure.
+        self.sql("""CREATE TRIGGER ignore_settlement BEFORE UPDATE OF status ON requests
+            WHEN NEW.comment=81 AND NEW.status IN ('queued', 'partial') BEGIN SELECT RAISE(IGNORE); END""")
+        jobs, logged = self.restart()
+        self.assertIn("stays started until the next restart", logged[-1])
+        self.assertEqual(self.sql("SELECT status, prepared IS NOT NULL FROM requests"), [("started", 1)])
+        self.assertTrue(source.replacement_receipt(self.state, job, replacement).is_symlink())
+        # A worker timeout neither settles it to the earlier summary nor fails it.
+        with self.assertLogs("cursor_pr.poll", level="WARNING") as logged:
+            self.assertEqual(jobs.finish(job, "interrupted"), "started")
+        self.assertIn("stays started until the next restart", logged.output[-1])
+        self.assertEqual(self.sql("SELECT status, head FROM requests"), [("started", replacement)])
+        self.assertTrue(source.replacement_receipt(self.state, job, replacement).is_symlink())
+
     def test_an_interrupted_replacement_replay_keeps_the_confirmed_result_and_leaves_a_new_head_alone(self):
         original, replacement, newest = "a" * 40, "b" * 40, "c" * 40
         for comment, ending in ((81, "restart"), (82, "timeout"), (83, "moved")):
