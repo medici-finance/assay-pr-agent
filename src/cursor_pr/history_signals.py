@@ -30,6 +30,8 @@ MAX_NAMED = 3
 REVERTED = re.compile(r"\s*(revert|hot-?fix)\b", re.IGNORECASE)
 CHURN, REVERT = "churn-hotspot", "revert-history"
 SUMMARY_ROWS = 20
+# The last second a date can be written for (9999-12-31). A later committer time is unreadable history.
+LAST_SECOND = 253402300799
 
 
 def _git(repo, deadline, *args):
@@ -50,7 +52,7 @@ def commits(output):
     while index < len(fields):
         if fields[index] == "" and index + 4 < len(fields) and valid_sha(fields[index + 1]):
             sha, stamp, author, subject = fields[index + 1:index + 5]
-            if not stamp.isdigit():
+            if not stamp.isdigit() or int(stamp) > LAST_SECOND:
                 raise ValueError("invalid committer time")
             index += 5
             paths = []
@@ -86,9 +88,10 @@ def screen(repo, base, paths):
             return dict(result, reason="shallow checkout")
         cutoff = _git(repo, deadline, "show", "-s", "--format=%H%x00%ct", "--end-of-options",
                       base + "^{commit}").decode().strip().split("\0")
-        if len(cutoff) != 2 or cutoff[0] != base or not cutoff[1].isdigit():
+        if len(cutoff) != 2 or cutoff[0] != base or not cutoff[1].isdigit() or int(cutoff[1]) > LAST_SECOND:
             raise ValueError("unreadable base commit")
         since = int(cutoff[1]) - WINDOW_DAYS * 86400
+        start = day(since)
         # One commit over the limit tells a window that was cut short from one that held exactly the limit.
         rows = commits(_git(repo, deadline, "log", f"--max-count={MAX_COMMITS + 1}", f"--since=@{since}",
                             "--no-merges", "--no-renames", "--name-only", "-z",
@@ -122,7 +125,7 @@ def screen(repo, base, paths):
             churn_rows.append({"path": path, "kind": CHURN, "detail":
                                f"{least}{count} commit(s) by {authors} author(s) touched this file {span}."})
     # Reverts are rarer and more specific than churn, so they come first when the prompt has little room.
-    result.update(state="complete", advisories=revert_rows + churn_rows, history_head=base, since=day(since),
+    result.update(state="complete", advisories=revert_rows + churn_rows, history_head=base, since=start,
                   commits_read=len(rows), truncated=truncated, unscreened=sorted(set(paths) - set(screened)))
     return result
 

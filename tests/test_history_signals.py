@@ -147,6 +147,20 @@ class ScreenTests(unittest.TestCase):
         self.assertEqual((result["state"], result["reason"]), ("unavailable", "shallow checkout"))
         self.assertEqual(history_signals.screen(self.repo.root, base, {"x.txt"})["state"], "complete")
 
+    def test_a_date_past_the_year_9999_leaves_signals_unavailable_and_does_not_fail_the_review(self):
+        base = self.repo.commit("x.txt", "base", days_before=0)
+        far = history_signals.LAST_SECOND + 1
+        output = f"\0{base}\0{far}\0x@example.org\0Revert it\0\nx.txt\0".encode()
+        real = history_signals.git
+        with patch.object(history_signals, "git", side_effect=lambda repo, *args, **kw:
+                          output if "log" in args else real(repo, *args, **kw)):
+            self.assertEqual(history_signals.screen(self.repo.root, base, {"x.txt"})["reason"],
+                             "history could not be read")
+        with patch.object(history_signals, "git", side_effect=lambda repo, *args, **kw:
+                          f"{base}\0{far}".encode() if "show" in args else real(repo, *args, **kw)):
+            self.assertEqual(history_signals.screen(self.repo.root, base, {"x.txt"})["reason"],
+                             "history could not be read")
+
     def test_a_slow_read_ends_at_the_deadline(self):
         base = self.repo.commit("x.txt", "base", days_before=0)
         with patch.object(history_signals, "DEADLINE", 0):
@@ -162,7 +176,8 @@ class ParseTests(unittest.TestCase):
             (a, BASE_TIME, "x@example.org", "", ["lib/one.py", "two.py"]),
             (b, BASE_TIME, "y@example.org", "subject", ["three.py"])])
         self.assertEqual(history_signals.commits(""), [])
-        for broken in ("junk\0", f"\0{a}\0soon\0x\0s\0\nf\0", f"\0{a}\0{BASE_TIME}\0"):
+        for broken in ("junk\0", f"\0{a}\0soon\0x\0s\0\nf\0", f"\0{a}\0{BASE_TIME}\0",
+                       f"\0{a}\0{history_signals.LAST_SECOND + 1}\0x\0Revert\0\nf\0"):
             with self.subTest(output=broken), self.assertRaises(ValueError):
                 history_signals.commits(broken)
 
