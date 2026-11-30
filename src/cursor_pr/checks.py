@@ -16,6 +16,8 @@ from unidiff.errors import UnidiffParseError
 from .source import ReviewError, base_line, blob_entry, blob_prefix, coverage_git, hunks, child_env, git, valid_sha
 
 BASE_SCAN_SECONDS = 30
+# The largest blob a model advisory's evidence is read from, on each side: the scanner lane's blob limit.
+MODEL_SOURCE_BYTES = 1_000_000
 RELATED_LOCATION = re.compile(r"(at line:)([0-9]+)(?=,col:[0-9]+)")
 
 
@@ -172,6 +174,19 @@ def baseline_matches(file, rows, head, base, tool, args, deadline, *, locations=
     return matched
 
 
+def exact_excerpt(lines, first, end):
+    """The cited source lines as text for an advisory, or None and the reason it cannot be shown."""
+    if end - first + 1 > 8:
+        return None, "evidence limit"
+    excerpt = b"\n".join(lines[first - 1:end])
+    if len(excerpt) > 640 or b"\x00" in excerpt:
+        return None, "evidence limit"
+    try:
+        return excerpt.decode("utf-8"), None
+    except UnicodeDecodeError:
+        return None, "non-UTF-8 evidence"
+
+
 def baseline_proofs(report, findings, rows, locations, source, base, head):
     lines = source.split(b"\n")
     for index, old in locations.items():
@@ -182,21 +197,82 @@ def baseline_proofs(report, findings, rows, locations, source, base, head):
         if len(report["items"]) >= report["cap"]:
             report["omitted"]["advisory limit"] += 1
             continue
-        if count > 8:
-            report["omitted"]["evidence limit"] += 1
-            continue
-        excerpt = b"\n".join(lines[first - 1:end])
-        if len(excerpt) > 640 or b"\x00" in excerpt:
-            report["omitted"]["evidence limit"] += 1
-            continue
-        try:
-            text = excerpt.decode("utf-8")
-        except UnicodeDecodeError:
-            report["omitted"]["non-UTF-8 evidence"] += 1
+        text, reason = exact_excerpt(lines, first, end)
+        if reason:
+            report["omitted"][reason] += 1
             continue
         report["items"].append(dict(path=finding["path"], rule=finding["rule"], message=finding["message"],
                                     base=dict(commit=base, line=old, end_line=old + count - 1),
                                     head=dict(commit=head, line=first, end_line=end), exact_source=text))
+
+
+def cited_lines(content, first, end):
+    """Lines first to end of a blob, or None when the blob is missing or shorter than that."""
+    if content is None:
+        return None
+    lines = content.split(b"\n", end)[first - 1:end]
+    return lines if len(lines) == end - first + 1 else None
+
+
+def model_proofs(report, answer, files, findings, root, head, *, base_root=None, base=""):
+    """Keep the model's pre-existing candidates whose cited lines are byte-identical on the base and head.
+
+    A candidate has already been checked against the shown hunks: it cites unchanged lines and quotes
+    them exactly. Here the immutable blobs decide. The cited head lines must map to as many contiguous
+    base lines, and both sides must hold the same bytes. Anything else is left out with its reason.
+    """
+    omitted = report["omitted"]
+    for reason, count in (answer or {}).get("omitted", {}).items():
+        omitted[reason] += count
+    by_path = {file.path: file for file in files}
+    taken = [(item["path"], item["line"], item["end_line"]) for item in findings]
+    for item in (answer or {}).get("candidates", []):
+        path, first, end = item["path"], item["line"], item["end_line"]
+        if any(other == path and start <= end and first <= stop for other, start, stop in taken):
+            omitted["overlaps a patch finding"] += 1
+            continue
+        if len(report["items"]) >= report["cap"]:
+            omitted["advisory limit"] += 1
+            continue
+        file = by_path.get(path)
+        if not base:
+            omitted["unavailable base revision"] += 1
+            continue
+        try:
+            patch = hunks(file)
+            old, old_end = base_line(patch, first), base_line(patch, end)
+        except (AttributeError, LookupError, ReviewError, UnidiffParseError, ValueError, TypeError):
+            omitted["unavailable patch"] += 1
+            continue
+        if old is None or old_end is None or old_end - old != end - first:
+            omitted["no contiguous base lines"] += 1
+            continue
+        # Each side is read within the size limit, and only its cited lines are kept: at most one
+        # bounded blob is held at a time, whatever the number of files or candidates.
+        current = cited_lines(blob(root, head, path, MODEL_SOURCE_BYTES), first, end)
+        if current is None:
+            omitted["head source unavailable or over the size limit"] += 1
+            continue
+        previous = blob(base_root if base_root is not None else root, base, file.previous or path, MODEL_SOURCE_BYTES)
+        if previous is None and base_root is not None and base_root != root:
+            previous = blob(root, base, file.previous or path, MODEL_SOURCE_BYTES)
+        previous = cited_lines(previous, old, old_end)
+        if previous is None:
+            omitted["base source unavailable or over the size limit"] += 1
+            continue
+        if current != previous:
+            omitted["base and head differ"] += 1
+            continue
+        text, reason = exact_excerpt(current, 1, end - first + 1)
+        if reason:
+            omitted[reason] += 1
+            continue
+        advisory = dict(path=path, title=item["title"], message=item["message"],
+                        base=dict(commit=base, line=old, end_line=old_end),
+                        head=dict(commit=head, line=first, end_line=end), exact_source=text)
+        if "severity" in item:
+            advisory["severity"] = item["severity"]
+        report["items"].append(advisory)
 
 
 def scan_files(root, head, files, *, base_root=None, base="", advisories=None):
