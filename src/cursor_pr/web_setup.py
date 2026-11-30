@@ -222,6 +222,14 @@ def setup_port():
     return int(raw)
 
 
+def allowed_hosts(port):
+    """The Host values of a page served on this loopback port. A browser leaves out the default port 80."""
+    hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+    if port == 80:
+        hosts |= {"127.0.0.1", "localhost", "[::1]"}
+    return hosts
+
+
 def serve(state, *, force_login=False):
     session = Session()
     # Random per wizard session. The installer console is the only place it is
@@ -363,7 +371,7 @@ def serve(state, *, force_login=False):
     bind = os.getenv("REVIEW_SETUP_BIND", "127.0.0.1")
     with Server((bind, port), Handler) as server:
         port = server.server_address[1]
-        hosts.update({f"127.0.0.1:{port}", f"localhost:{port}"})
+        hosts.update(allowed_hosts(port))
         session.callback_url = f"http://127.0.0.1:{port}/github/callback"
         try:
             # A saved setup opens on its settings; the wizard stays one click away.

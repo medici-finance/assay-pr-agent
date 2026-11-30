@@ -1028,6 +1028,7 @@ with patch("cursor_pr.cli.ExitStack", side_effect=resources), \\
 class SupervisorTests(unittest.TestCase):
     """The process between the poller and a review, run as the poller runs it, with real processes."""
     ENDED = -signal.SIGKILL  # The supervisor ends with its group, whatever the review did.
+    SAY = 30  # Time enough to write the stop diagnostic on a loaded machine; ending the review never waits on it.
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -1088,14 +1089,13 @@ class SupervisorTests(unittest.TestCase):
     def busy(self, name):
         return [sys.executable, "-c", BUSY, str(self.state / name)]
 
-    def stopped(self, process, reason, said=False):
-        out, err = process.communicate(timeout=20)
-        self.assertEqual((process.returncode, out), (self.ENDED, ""))
-        line = f"cursor-review: the review was stopped: {reason}\n"
+    def stopped(self, process, reason):
         # The diagnostic is best effort by design: the supervisor waits at most SAY_SECONDS for it before it
-        # ends its group, so a loaded machine may end the group first. A test that gives it time (said=True)
-        # requires it; the others require only that what is written is this line.
-        self.assertIn(err, (line,) if said else ("", line))
+        # ends its group. Each stop is therefore started with SAY (30s), so a loaded machine still writes it,
+        # and a missing or different line fails.
+        out, err = process.communicate(timeout=60)
+        self.assertEqual((process.returncode, out, err),
+                         (self.ENDED, "", f"cursor-review: the review was stopped: {reason}\n"))
 
     def test_review_that_ends_has_its_output_passed_on(self):
         for code in (0, 2):
@@ -1104,10 +1104,10 @@ class SupervisorTests(unittest.TestCase):
                 self.assertEqual((process.communicate(timeout=20), process.returncode), (("report\n", ""), self.ENDED))
 
     def test_review_is_ended_when_its_poller_is_gone(self):
-        process, hold = self.supervise(self.busy("review"), say=30)  # Time enough to write the diagnostic.
+        process, hold = self.supervise(self.busy("review"), say=self.SAY)
         started(self.state / "review")
         self.let_go(hold)  # All a poller that was killed does.
-        self.stopped(process, "the poller that started it is gone", said=True)
+        self.stopped(process, "the poller that started it is gone")
         self.assertTrue(gone(self.state / "review"))
 
     def test_lifeline_may_have_any_descriptor_number(self):
@@ -1117,7 +1117,7 @@ class SupervisorTests(unittest.TestCase):
             self.skipTest("cannot open a descriptor numbered above 1024 here")
         resource.setrlimit(resource.RLIMIT_NOFILE, (2048, hard))
         self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, (soft, hard))
-        process, hold = self.supervise(self.busy("review"), number=1500)
+        process, hold = self.supervise(self.busy("review"), number=1500, say=self.SAY)
         started(self.state / "review")
         self.assertIsNone(process.poll())  # Still watching, not ended by a wait that refuses the number.
         self.let_go(hold)
@@ -1154,14 +1154,14 @@ class SupervisorTests(unittest.TestCase):
         self.assertNotEqual(process.pid, os.getpgrp())  # A signal to the poller's group reaches neither.
 
     def test_review_is_ended_when_its_time_is_up(self):
-        process, _ = self.supervise(self.busy("review"), seconds=0.5)
+        process, _ = self.supervise(self.busy("review"), seconds=0.5, say=self.SAY)
         self.stopped(process, "it was still running after 0.5 seconds")
         self.assertTrue(gone(self.state / "review"))
 
     def test_review_is_ended_when_its_supervisor_is_told_to_stop(self):
         for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT):
             with self.subTest(signal=number.name):
-                process, _ = self.supervise(self.busy(number.name))
+                process, _ = self.supervise(self.busy(number.name), say=self.SAY)
                 started(self.state / number.name)
                 process.send_signal(number)
                 self.stopped(process, "its supervisor was told to stop")
@@ -1173,7 +1173,7 @@ class SupervisorTests(unittest.TestCase):
             with self.subTest(signal=number.name):
                 before = signal.signal(number, signal.SIG_IGN)
                 try:
-                    process, hold = self.supervise(self.busy(number.name), inherit_ignored=True)
+                    process, hold = self.supervise(self.busy(number.name), inherit_ignored=True, say=self.SAY)
                 finally:
                     signal.signal(number, before)
                 started(self.state / number.name)

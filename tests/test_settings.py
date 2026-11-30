@@ -908,6 +908,15 @@ class SettingsSessionTests(unittest.TestCase):
                  self.assertRaisesRegex(ValueError, "REVIEW_SETUP_PORT"):
                 web_setup.setup_port()
 
+    def test_the_allowed_hosts_are_the_bound_port_and_bare_names_only_on_port_80(self):
+        self.assertEqual(web_setup.allowed_hosts(8765), {"127.0.0.1:8765", "localhost:8765"})
+        # A browser sends no port for 80, the scheme's default, so the bare names are the page's own there.
+        self.assertEqual(web_setup.allowed_hosts(80),
+                         {"127.0.0.1:80", "localhost:80", "127.0.0.1", "localhost", "[::1]"})
+        for host in ("127.0.0.1", "localhost", "[::1]", "other.invalid", "127.0.0.1:80"):
+            with self.subTest(host=host):
+                self.assertNotIn(host, web_setup.allowed_hosts(9000))
+
     def test_the_settings_route_reports_a_committed_save_whose_page_cannot_be_read(self):
         key, real, calls = "fixture-setup-key", settings.view, []
 
