@@ -43,26 +43,33 @@ PATH = 160
 # function, interface, struct, enum, trait, type, and a constant or variable at the start of a line.
 # What follows a defined name in code and not in prose ("type annotations are", "let the caller"), so a
 # changed docstring or comment line defines nothing.
-CODE = r"(?=\s*(?:[(:={<\[;,]|$|struct\b|interface\b|extends\b|implements\b|where\b))"
+CODE = r"(?=\s*(?:[(:={<\[;]|$|struct\b|interface\b|extends\b|implements\b|where\b))"
 DEFINITION = re.compile(
     r"^\s*(?:(?:export|public|private|protected|internal|static|pub(?:\([^)]*\))?|async|abstract|final|default)\s+)*"
     r"(?:def|class|func|fn|function|interface|struct|enum|trait|type)\s+"
     r"(?:\([^)]*\)\s*)?([A-Za-z_$][\w$]*)" + CODE +
-    r"|^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)" + CODE +
-    r"|^([A-Z][A-Z0-9_]{2,})\s*(?::[^=]*)?=")
+    # Only at the top level: an indented const/let/var is a local.
+    r"|^(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)" + CODE +
+    # A constant, with at most a type annotation (`TIMEOUT: int = 30`), never a note (`NOTE: the x = y`).
+    r"|^([A-Z][A-Z0-9_]{2,})\s*(?::\s*[\w.\[\]]+(?:\s*[|,]\s*[\w.\[\]]+)*)?\s*=(?!=)")
 # A table or view a changed SQL line creates is a definition the code that queries it uses.
 DDL = re.compile(r"^\s*create\s+(?:or\s+replace\s+)?(?:temp(?:orary)?\s+)?(?:materialized\s+)?(?:table|view)\s+"
-                 r"(?:if\s+not\s+exists\s+)?(?:[\w\"`\[\]]+\.)?[\"`\[]?([A-Za-z_]\w*)", re.I)
+                 r"(?:if\s+not\s+exists\s+)?(?:[\w\"`\[\]]+\.)?[\"`\[]?([A-Za-z_]\w*)[\"`\]]?"
+                 # What follows a created name in SQL and not in prose ("create table for each tenant").
+                 r"(?=\s*(?:\(|;|$|as\b))", re.I)
 IDENTIFIER = re.compile(r"[A-Za-z_$][\w$]*")
 # An import names a module, which is no use of a changed file's definitions: only the names it binds are.
 PY_IMPORT = re.compile(r"^\s*import\s+(.*)")
 PY_FROM = re.compile(r"^\s*from\s+\S+\s+import\s+(.*)")
-OTHER_IMPORT = re.compile(r"^\s*(?:import|export|use|using|#include|@import|package)\b|\brequire\s*\(|\bimport\s*\(")
+OTHER_IMPORT = re.compile(r"^\s*(?:import|export|use|using|#include|@import|package)\b|\brequire\s*\(|\bimport\s*\("
+                          # The closing line of a multi-line import, and a Go import block's lines.
+                          r"|\bfrom\s*[\"']|^\s*(?:[A-Za-z_]\w*\s+)?\"[^\"]*\"\s*$")
 STRING = re.compile(r"\"[^\"]*\"|'[^']*'|`[^`]*`|<[\w./-]+>")
 # Names too common to say that one file uses another.
 COMMON = frozenset("""main init __init__ __main__ self this cls new get set run call test setUp tearDown setup
 teardown value values data name type args kwargs options config result error index item items key keys len
-str int list dict string object none None True False null true false undefined""".split())
+str int list dict string object none None True False null true false undefined
+NOTE TODO FIXME HACK XXX WARNING""".split())
 
 
 def atom_id(path, hunk):
@@ -100,11 +107,20 @@ def used(text):
     """The part of a line whose names can be uses: an import line keeps only the names it binds."""
     if match := PY_FROM.match(text):
         return match.group(1)
+    if not OTHER_IMPORT.search(text):
+        return text
+    # Module paths written as strings (JavaScript, Go, C) are no uses.
+    text = STRING.sub(" ", text)
+    if match := re.match(r"^\s*(?:pub\s+)?use\s+(.*)", text):
+        # Rust `use a::b::c;` and `use a::{b, c};` bind what follows the last `::`.
+        return match.group(1).rsplit("::", 1)[-1]
+    if match := re.match(r"^\s*(?:import|using)\s+(?:static\s+)?([\w.]+)\s*;\s*$", text):
+        # Java, Kotlin and C# bind the last segment of the path.
+        return match.group(1).rsplit(".", 1)[-1]
     if match := PY_IMPORT.match(text):
-        # `import a.b as c` binds c; `import a.b` binds only the module.
-        return " ".join(re.findall(r"\bas\s+([A-Za-z_]\w*)", match.group(1)))
-    if OTHER_IMPORT.search(text):
-        return STRING.sub(" ", text)
+        if not re.search(r"[{}*]|\bfrom\b", match.group(1)):
+            # Python `import a.b as c` binds c; `import a.b` binds only the module.
+            return " ".join(re.findall(r"\bas\s+([A-Za-z_]\w*)", match.group(1)))
     return text
 
 
@@ -117,7 +133,8 @@ def symbols(lines):
             continue
         if match := DEFINITION.match(text):
             name = next(group for group in match.groups() if group)
-            if len(name) >= 3 and name not in COMMON and not name.lower().startswith("test"):
+            # A test function or class is not something other files use; `Testimonial` or `TESTNET_URL` is.
+            if len(name) >= 3 and name not in COMMON and not re.match(r"test_|test[A-Z]|Test[A-Z_]|test$", name):
                 names.add(name)
     return names
 

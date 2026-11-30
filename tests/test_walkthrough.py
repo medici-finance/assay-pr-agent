@@ -182,6 +182,45 @@ class PlanTests(unittest.TestCase):
         self.assertTrue(plan["meaningful"])
         self.assertTrue(walkthrough.decide("auto", plan, None, HEAD))
 
+    def test_an_import_line_uses_the_names_it_binds_and_not_its_module_path(self):
+        cases = {
+            "import { parseInvoice } from \"../src/invoice\";": {"parseInvoice"},
+            "import Foo from './foo'": {"Foo"},
+            "} from \"../logging\";": set(),
+            "    \"log\"": set(),
+            "    ledger \"github.com/acme/ledger\"": {"ledger"},
+            "import com.acme.InvoiceService;": {"InvoiceService"},
+            "import static com.acme.Util.helperFn;": {"helperFn"},
+            "use crate::metrics::record;": {"record"},
+            "using System.Text;": {"Text"},
+            "import logging": set(),
+            "import a.b as alias_name": {"alias_name"},
+            "from app.store import save_record, other_name": {"save_record", "other_name"},
+            # Strings in ordinary code stay uses: code names a table in a query string.
+            "x = load('config.json')": {"x", "load", "config", "json"},
+        }
+        for line, names in cases.items():
+            with self.subTest(line=line):
+                found = set(walkthrough.IDENTIFIER.findall(walkthrough.used(line)))
+                found -= {"import", "from", "use", "using", "static", "as"}
+                self.assertEqual(found, names)
+
+    def test_prose_and_locals_define_nothing(self):
+        for line in ("    Create table for each tenant.", "Create view models from rows", "    type hints, defaults",
+                     "    function calls, retries", "NOTE: the default timeout = 30s", "TODO: x = y",
+                     "    const response = await fetch(url)", "  let total = 0;"):
+            with self.subTest(line=line):
+                self.assertEqual(walkthrough.symbols([line]), set())
+        for line, name in (("CREATE TABLE orders (", "orders"), ("create view totals as select 1", "totals"),
+                           ("create table ledger_rows;", "ledger_rows"), ("class Testimonial:", "Testimonial"),
+                           ("TESTNET_RPC_URL = 'x'", "TESTNET_RPC_URL"), ("TIMEOUT: int = 30", "TIMEOUT"),
+                           ("const response = 1", "response"), ("export let total = 0;", "total")):
+            with self.subTest(line=line):
+                self.assertEqual(walkthrough.symbols([line]), {name})
+        for line in ("def test_save():", "class TestStore:", "def testThing():"):
+            with self.subTest(line=line):
+                self.assertEqual(walkthrough.symbols([line]), set())
+
     def test_a_cycle_that_waits_on_another_cycle_is_broken_after_it(self):
         def logic(name, defines, uses):
             body = f"+def {defines}():\n" + "".join(f"+    {use}()\n" for use in uses)
