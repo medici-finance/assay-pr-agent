@@ -752,20 +752,23 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
     if ack is not None:
         ack.mark(projects)
     revalidations = []
-    for key, number, comment, author in jobs.queued():
-        project = projects.get(key)
-        job = key, number, comment
-        if comment < 0:
-            # A native rerun is authorized by the numeric requester list, never by a forge role read.
-            allowed = project is not None and project.requester_policy == requester_access.ALLOWLIST
-            if dispatch_review(project, state, jobs, job, runner, ack, allowed=allowed) == "revalidate":
-                revalidations.append(job)
-        elif project is None or project.requester_policy != requester_access.FORGE_WRITE:
-            allowed = project is not None and project.requester_policy == requester_access.ALLOWLIST and (
-                author is None or author in project.requesters)
-            dispatch_review(project, state, jobs, job, runner, ack, allowed=allowed)
-    if revalidations:
-        jobs.retry_native_validation(revalidations)
+    try:
+        for key, number, comment, author in jobs.queued():
+            project = projects.get(key)
+            job = key, number, comment
+            if comment < 0:
+                # A native rerun is authorized by the numeric requester list, never by a forge role read.
+                allowed = project is not None and project.requester_policy == requester_access.ALLOWLIST
+                if dispatch_review(project, state, jobs, job, runner, ack, allowed=allowed) == "revalidate":
+                    revalidations.append(job)
+            elif project is None or project.requester_policy != requester_access.FORGE_WRITE:
+                allowed = project is not None and project.requester_policy == requester_access.ALLOWLIST and (
+                    author is None or author in project.requesters)
+                dispatch_review(project, state, jobs, job, runner, ack, allowed=allowed)
+    finally:
+        # Even if a later request fails the loop, a started row must not wait for a restart.
+        if revalidations:
+            jobs.retry_native_validation(revalidations)
     if queue is not None:
         try:
             # No private review runs between cycles. A temporary database outage may have

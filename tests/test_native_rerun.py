@@ -104,6 +104,26 @@ class NativeRerunTests(unittest.TestCase):
         Jobs(self.state)  # A restart finds the row still started.
         self.assertIn("use /review", native_rerun.enqueue(self.state, item))
 
+    def test_a_row_awaiting_revalidation_is_queued_again_when_a_later_dispatch_raises(self):
+        import sqlite3
+        native_rerun.enqueue(self.state, self.request())
+        later = dict(self.payload(), check_run=dict(self.payload()["check_run"], id=83))
+        native_rerun.enqueue(self.state, self.request(later))
+        since = {self.project.key: datetime(2026, 1, 1, tzinfo=timezone.utc)}
+
+        def dispatch(project, state, jobs, job, *args, **kwargs):
+            if job == self.job:
+                jobs.next(job)
+                return "revalidate"
+            raise sqlite3.OperationalError("database is locked")
+
+        with patch("cursor_pr.poll.poll_project"), patch("cursor_pr.poll.dispatch_review", side_effect=dispatch), \
+             self.assertRaises(sqlite3.OperationalError):
+            cycle(self.projects, self.state, self.jobs, since)
+        with sqlite3.connect(self.jobs.path) as db:
+            status = db.execute("SELECT status FROM requests WHERE comment=?", (self.job[2],)).fetchone()[0]
+        self.assertEqual(status, "queued")
+
     def test_dispatch_rechecks_sender_and_does_not_mark_a_forge_comment(self):
         native_rerun.enqueue(self.state, self.request())
         project = replace(self.project, requesters=frozenset({27}))
