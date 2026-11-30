@@ -126,3 +126,55 @@ class ShepherdBehaviorTests(unittest.TestCase):
             behavior.settings({"42/check": "exact-case"}, True, {"43/check"})
         self.assertEqual(behavior.settings({"42/check": "exact-case"}, True, {"42/check"}),
                          {"42/check": "exact-case"})
+
+    def test_long_case_names_are_truncated_with_a_marker_not_dropped(self):
+        # Follow-up from #104 (low): names over 512 bytes left the receipt without any case.
+        cases = [(f"42/{'p' * 110}{index}", "é" * 120) for index in range(8)]
+        record = {"behavior_parent": dict(head=self.parent, base=self.base, candidate=self.candidate,
+                                          checks=[(*case, "failure") for case in cases])}
+        receipt = behavior.evidence(record, replace(self.snap, behavior=tuple((*case, "success") for case in cases)))
+        self.assertIn("Behavior evidence: 8 targeted checks", receipt)
+        self.assertIn("Matching checks: ", receipt)
+        self.assertIn("p" * 50, receipt)
+        self.assertIn("more (truncated)", receipt)
+        listed = receipt.split("Matching checks: ", 1)[1]
+        self.assertLessEqual(len(listed.encode("utf-8")), 600)
+        self.assertEqual(listed.count("`") % 2, 0)  # Every code span is closed.
+
+    def test_pending_or_untrusted_targeted_results_give_no_verdict(self):
+        case = ("test/focus", '["loader", "reject"]')
+        record = {"behavior_parent": dict(head=self.parent, base=self.base, candidate=self.candidate,
+                                          checks=[(*case, "failure")])}
+        after = replace(self.snap, behavior=((*case, "success"),))
+        self.assertIn("Behavior evidence:", behavior.evidence(record, after))
+        for status, text in (("pending", "pending"), ("untrusted", "target branch")):
+            with self.subTest(candidate=status):
+                receipt = behavior.evidence(record, replace(after, behavior_status=status))
+                self.assertNotIn("Behavior evidence:", receipt)
+                self.assertIn(text, receipt)
+            with self.subTest(parent=status):
+                stale = {"behavior_parent": dict(record["behavior_parent"], status=status)}
+                receipt = behavior.evidence(stale, after)
+                self.assertNotIn("Behavior evidence:", receipt)
+                self.assertIn(text, receipt)
+
+    def test_files_defining_targeted_checks_are_protected_from_repairs(self):
+        declared = behavior.evidence_paths(["src/loader_cases.py", "spec/regression/"], {"42/c": "x"},
+                                           ["src/service.py"])
+        for path in ("src/loader_cases.py", "spec/regression/data.py", ".github/workflows/ci.yml",
+                     ".github/actions/run/action.yml", ".gitlab-ci.yml", ".gitlab/ci/test.yml"):
+            with self.subTest(path=path):
+                self.assertTrue(behavior.protected(path, declared))
+        self.assertFalse(behavior.protected("src/service.py", declared))
+        self.assertFalse(behavior.protected("src/loader_cases.pyc", declared))
+        # Targeted checks need the files that define them, and a repair may not be allowed to edit them.
+        with self.assertRaisesRegex(ValueError, "SHEPHERD_TARGETED_PATHS"):
+            behavior.evidence_paths([], {"42/c": "x"}, ["src/service.py"])
+        with self.assertRaisesRegex(ValueError, "SHEPHERD_REPAIR_PATHS"):
+            behavior.evidence_paths(["src/service.py"], {"42/c": "x"}, ["src/service.py"])
+        with self.assertRaisesRegex(ValueError, "SHEPHERD_REPAIR_PATHS"):
+            behavior.evidence_paths(["src/"], {"42/c": "x"}, ["src/service.py"])
+        for invalid in (["/etc/passwd"], ["../x.py"], ["a//b"], "src/x.py", [""]):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                behavior.evidence_paths(invalid, {"42/c": "x"}, [])
+        self.assertEqual(behavior.evidence_paths([], {}, ["src/service.py"]), frozenset())

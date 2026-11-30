@@ -8,6 +8,8 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+import httpx
+
 from cursor_pr.checks import PYTHON_GRAMMAR
 from cursor_pr.config import Project
 from cursor_pr.poll import private_result
@@ -24,8 +26,9 @@ class WorkerTests(unittest.TestCase):
         self.root = Path(root.name)
         self.queue = ShepherdQueue(self.root)
         self.project = Project("github", "https://github.com/org/repo", "org/repo", self.root, frozenset({27}), go_analysis="go-lint")
-        self.forge = Mock(project=self.project, targeted={})
+        self.forge = Mock(project=self.project, targeted={}, targeted_paths=frozenset())
         self.repo = Mock()
+        self.repo.changed_paths.return_value = ("src/service.py",)
         self.job = (self.project.key, 12, 32)
         self.queue.commands(*self.job[:2], [(32, 27, "/shepherd")])
         self.snap = Snapshot("a"*40, "b"*40, "work/x", "main", False, (), False)
@@ -149,6 +152,34 @@ class WorkerTests(unittest.TestCase):
                                       "checks": [(*kept, "failure"), (*dropped, "success")]}}
         self.worker.finish(self.job, record, "ready", "Ready.", replace(self.snap, behavior=((*kept, "success"),)))
         self.assertIn("Behavior evidence:", self.record()["reason"])
+
+    def repair_changing(self, propose, changed):
+        check = ("42/targeted", "loader/reject_missing_key")
+        self.forge.targeted = {check[0]: check[1]}
+        self.forge.targeted_paths = frozenset({"src/loader_cases.py"})
+        self.snap = replace(self.snap, behavior=((*check, "failure"),))
+        self.forge.snapshot.return_value = self.snap
+        self.reviewed(self.snap.head, [self.diagnostic(self.snap.head)])
+        self.repo.repair_commit.return_value = "c"*40
+        self.repo.changed_paths.return_value = changed
+        propose.return_value = Mock(status="proposed", patch=b"patch")
+        self.worker.process(self.job)
+        self.repo.changed_paths.assert_called_once_with(self.snap.head, "c"*40)
+        return self.record()
+
+    @patch("cursor_pr.shepherd_worker.propose")
+    def test_repair_that_changes_a_declared_targeted_check_file_is_handed_off(self, propose):
+        record = self.repair_changing(propose, ("src/service.py", "src/loader_cases.py"))
+        self.assertEqual(record["state"], "blocked")
+        self.assertIn("defines a targeted check", record["reason"])
+        self.repo.push.assert_not_called()
+
+    @patch("cursor_pr.shepherd_worker.propose")
+    def test_repair_that_changes_a_ci_definition_is_handed_off(self, propose):
+        record = self.repair_changing(propose, (".github/workflows/ci.yml",))
+        self.assertEqual(record["state"], "blocked")
+        self.assertIn("defines a targeted check", record["reason"])
+        self.repo.push.assert_not_called()
 
     def test_disabling_targeted_behavior_omits_old_journal_evidence(self):
         record = {"behavior_parent": {"head": "d"*40, "base": self.snap.base,
@@ -711,21 +742,100 @@ class ForgeTests(unittest.TestCase):
                 "/pipelines/9/jobs?per_page=100": [job],
                 path: dict(schema=1, job_id=21, pipeline_id=9, head=head, target=base,
                            selector=["loader", "reject"], outcome="success")}
-        forge.get = Mock(side_effect=rows.__getitem__)
-        evidence = forge.gitlab_snapshot(1, {"id": 3}).behavior
+        forge.get = Mock(side_effect=lambda path, **_: rows[path])
+        trusted = {"id": 3, "path_with_namespace": "g/r", "ci_config_path": ".gitlab-ci.yml@g/r:main"}
+        evidence = forge.gitlab_snapshot(1, trusted).behavior
         self.assertEqual(evidence, (("test/focus", '["loader", "reject"]', "success"),))
         self.assertIn(path, [call.args[0] for call in forge.get.call_args_list])
         self.assertFalse(any("test_report" in call.args[0] for call in forge.get.call_args_list))
 
         forge.get.reset_mock()
         rows["/pipelines/9/jobs?per_page=100"].append(dict(job, id=22, status="running"))
-        self.assertEqual(forge.gitlab_snapshot(1, {"id": 3}).behavior, ())
+        self.assertEqual(forge.gitlab_snapshot(1, trusted).behavior, ())
         self.assertNotIn(path, [call.args[0] for call in forge.get.call_args_list])
 
         forge.get.reset_mock()
         pipeline["project_id"] = 4
-        self.assertEqual(forge.gitlab_snapshot(1, {"id": 3}).behavior, ())
+        self.assertEqual(forge.gitlab_snapshot(1, trusted).behavior, ())
         self.assertNotIn("/pipelines/9/jobs?per_page=100", [call.args[0] for call in forge.get.call_args_list])
+
+    def gitlab_targeted(self, producers=("focus",)):
+        project = Project("gitlab", "https://gitlab.example/g/r", "g/r", Path("/tmp"), frozenset({1}))
+        forge = Forge(project, "unused", True, "work/", set(),
+                      targeted={f"test/{name}": ["loader", name] for name in producers})
+        self.addCleanup(forge.client.close)
+        head, base = "a"*40, "b"*40
+        pipeline = dict(sha=head, id=9, project_id=3, status="success")
+        jobs = [dict(id=21 + index, name=name, stage="test", pipeline={"id": 9}, commit={"id": head},
+                     status="success", allow_failure=False) for index, name in enumerate(producers)]
+        rows = {"/merge_requests/1": dict(iid=1, state="opened", source_project_id=3, target_project_id=3,
+                sha=head, target_branch="main", source_branch="work/x", head_pipeline=pipeline),
+                "/repository/branches/main": dict(commit={"id": base}),
+                "/merge_requests/1/discussions?per_page=100": [],
+                "/merge_requests/1/reviewers?per_page=100": [],
+                "/pipelines/9/jobs?per_page=100": jobs}
+        for job in jobs:
+            rows[f"/jobs/{job['id']}/artifacts/assay-regression.json"] = dict(
+                schema=1, job_id=job["id"], pipeline_id=9, head=head, target=base,
+                selector=["loader", job["name"]], outcome="success")
+        project_row = {"id": 3, "path_with_namespace": "g/r", "ci_config_path": ".gitlab-ci.yml@g/r:main"}
+        return forge, rows, project_row
+
+    def test_gitlab_targeted_evidence_requires_the_target_branch_ci_configuration(self):
+        forge, rows, project = self.gitlab_targeted()
+        forge.get = Mock(side_effect=lambda path, **_: rows[path])
+        self.assertEqual(len(forge.gitlab_snapshot(1, project).behavior), 1)
+        # The default, a source-branch ref, another project, or an unreadable setting is not the target branch.
+        for config in (None, "", ".gitlab-ci.yml", ".gitlab-ci.yml@g/r:work/x", ".gitlab-ci.yml@g/other:main",
+                       ".gitlab-ci.yml@g/r", 7):
+            with self.subTest(config=config):
+                forge.get.reset_mock()
+                snapshot = forge.gitlab_snapshot(1, dict(project, ci_config_path=config))
+                self.assertEqual((snapshot.behavior, snapshot.behavior_status), ((), "untrusted"))
+                self.assertFalse(any("artifacts" in call.args[0] for call in forge.get.call_args_list))
+
+    def test_gitlab_targeted_reads_share_one_deadline_and_report_pending(self):
+        # Follow-up from #104 (medium, Polling Delays): one stalled artifact read after another held a snapshot.
+        forge, rows, project = self.gitlab_targeted(("first", "second"))
+        clock = [100.0]
+        timeouts = []
+
+        def get(path, timeout=None, **_):
+            if "artifacts" in path:
+                timeouts.append(timeout)
+                clock[0] += 30
+                raise httpx.ReadTimeout("stalled")
+            return rows[path]
+
+        forge.get = Mock(side_effect=get)
+        with patch("cursor_pr.shepherd_forge.time.monotonic", side_effect=lambda: clock[0]):
+            snapshot = forge.gitlab_snapshot(1, project)
+        self.assertEqual((snapshot.behavior, snapshot.behavior_status), ((), "pending"))
+        self.assertEqual(len(timeouts), 1)  # The second artifact is not read once the budget is spent.
+        self.assertLessEqual(timeouts[0], forge.TARGETED_SECONDS)
+
+    def test_a_transient_targeted_read_is_retried_once(self):
+        forge, rows, project = self.gitlab_targeted()
+        path = "/jobs/21/artifacts/assay-regression.json"
+        request = httpx.Request("GET", "https://gitlab.example" + path)
+        for failure, retried in ((httpx.ConnectError("reset", request=request), True),
+                                 (httpx.HTTPStatusError("busy", request=request,
+                                                        response=httpx.Response(503, request=request)), True),
+                                 (httpx.HTTPStatusError("gone", request=request,
+                                                        response=httpx.Response(404, request=request)), False)):
+            with self.subTest(failure=type(failure).__name__):
+                failures = [failure]
+
+                def get(path_, **_):
+                    if path_ == path and failures:
+                        raise failures.pop()
+                    return rows[path_]
+
+                forge.get = Mock(side_effect=get)
+                snapshot = forge.gitlab_snapshot(1, project)
+                reads = [call.args[0] for call in forge.get.call_args_list].count(path)
+                self.assertEqual(reads, 2 if retried else 1)
+                self.assertEqual(len(snapshot.behavior), 1 if retried else 0)
 
     def test_distinct_failed_pipeline_jobs_keep_their_run_identity(self):
         project = Project("gitlab", "https://gitlab.example/g/r", "g/r", Path("/tmp"), frozenset({1}))
@@ -913,6 +1023,23 @@ class GitTests(unittest.TestCase):
             subprocess.run(["git", "-C", str(remote), "update-ref", "refs/heads/work/fix", base], check=True)
             with self.assertRaises(Handoff):
                 work.push(snap, new)
+
+    def test_changed_paths_lists_every_path_a_candidate_touches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)/"objects"
+            repo.mkdir()
+            work = Workspace(repo, "unused", "unused", True)
+
+            def commit(files, parent=None):
+                rows = b"".join(b"100644 blob " + work.git("hash-object", "-w", "--stdin", data=body).encode()
+                                + b"\t" + name.encode() + b"\n" for name, body in sorted(files.items()))
+                tree = work.git("mktree", data=rows)
+                return work.git("commit-tree", tree, *(("-p", parent) if parent else ()), "-m", "c")
+
+            head = commit({"a.py": b"a\n", "old.py": b"same\n", "keep.py": b"k\n"})
+            # A rename is listed under both names, so moving a protected file away cannot hide it.
+            candidate = commit({"a.py": b"b\n", "new.py": b"same\n", "keep.py": b"k\n"}, head)
+            self.assertEqual(sorted(work.changed_paths(head, candidate)), ["a.py", "new.py", "old.py"])
 
     def test_merge_attribute_on_a_changed_path_hands_off(self):
         # merge=union resolves conflicting lines by keeping both, so merge-tree reports a clean

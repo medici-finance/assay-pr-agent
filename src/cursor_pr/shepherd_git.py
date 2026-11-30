@@ -91,6 +91,11 @@ class Workspace:
         return self.git("commit-tree", tree, "-p", snapshot.head, "-p", snapshot.base,
                         "-m", "Merge target branch for shepherded change")
 
+    def changed_paths(self, head, commit):
+        """Every path the commit changes relative to head, including renames' old and new names."""
+        listing = self.git("diff-tree", "-r", "-z", "--no-renames", "--name-only", head, commit, raw=True)
+        return [path.decode("utf-8", "surrogateescape") for path in listing.split(b"\0") if path]
+
     def repair_commit(self, head, patch):
         self.git("read-tree", head)
         self.git("apply", "--cached", "--whitespace=nowarn", "-", data=patch)

@@ -66,7 +66,7 @@ class Worker:
         if self.authorized_actor(job) is None:
             raise Handoff("Adoption has stopped or the requester lost access.")
         live = self.forge.snapshot(job[1])
-        if replace(live, behavior=()) != replace(snapshot, behavior=()):
+        if replace(live, behavior=(), behavior_status="") != replace(snapshot, behavior=(), behavior_status=""):
             raise Handoff("The change or its evidence moved during this operation.")
         return live
 
@@ -233,6 +233,11 @@ class Worker:
                         record.pop("inference_head", None)
                         self.save(job, record)
                     commit = repo.repair_commit(snap.head, result.patch)
+                    if self.forge.targeted and any(shepherd_behavior.protected(path, self.forge.targeted_paths)
+                                                   for path in repo.changed_paths(snap.head, commit)):
+                        # The evidence would no longer be independent of the change it judges.
+                        raise Handoff("The repair changes a file that defines a targeted check. "
+                                      "A maintainer must make this edit.")
                     kind = "repair"
                     resolved = resolved_groups(groups, repo.repo, snap.head, commit, result.path)
                     update = {"repaired_feedback": feedback_keys,
@@ -245,7 +250,8 @@ class Worker:
                         update["behavior_parent"] = dict(earlier, candidate=commit)
                     else:
                         update["behavior_parent"] = {"head": verified.head, "base": verified.base,
-                                                     "candidate": commit, "checks": list(verified.behavior)}
+                                                     "candidate": commit, "checks": list(verified.behavior),
+                                                     "status": verified.behavior_status}
                 prepared = dict(record, candidate=commit, kind=kind, unprepared=record, **update)
                 prepared.pop("inference_head", None)
                 if isinstance(self.queue, RemoteQueue):
@@ -527,6 +533,8 @@ def main():
     paths = json.loads(os.getenv("SHEPHERD_REPAIR_PATHS", "[]"))
     if not isinstance(paths, list) or any(not isinstance(path, str) or not path for path in paths):
         raise ValueError("SHEPHERD_REPAIR_PATHS must be a JSON list of approved source paths")
+    evidence_paths = shepherd_behavior.evidence_paths(
+        json.loads(os.getenv(shepherd_behavior.PATHS_CONFIG, "[]")), targeted, paths)
     token_path = Path(os.environ["SHEPHERD_TOKEN_FILE"])
     token = validate_token(token_path.read_text().strip())
     with ExitStack() as stack:
@@ -550,7 +558,7 @@ def main():
                 from urllib.parse import urlsplit
                 url = relay["REVIEW_GITLAB_LOCAL_ORIGIN"] + urlsplit(url).path
                 ca = relay["REVIEW_GITLAB_LOCAL_CA"]
-        forge = Forge(project, token, verify, prefix, set(required), targeted=targeted)
+        forge = Forge(project, token, verify, prefix, set(required), targeted=targeted, targeted_paths=evidence_paths)
         stack.callback(forge.client.close)
         worker = Worker(queue, forge, directory, lambda path: Workspace(path, url, token, forge.github, ca),
                         budget, total, attempts, frozenset(paths))

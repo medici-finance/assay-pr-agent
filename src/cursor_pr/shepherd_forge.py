@@ -1,6 +1,7 @@
 """Read a bounded snapshot of one adopted change, using only the configured forge host."""
 from dataclasses import dataclass
 import json
+import time
 from urllib.parse import quote
 
 import httpx
@@ -27,6 +28,23 @@ class Snapshot:
     human: bool
     ci_identities: tuple = ()
     behavior: tuple = ()
+    behavior_status: str = ""  # "pending" or "untrusted" when targeted results give no verdict.
+
+
+class Pending(Exception):
+    """The targeted results could not all be read within the snapshot's time budget."""
+
+
+def target_config(project, target_branch):
+    """Whether GitLab reads this project's CI definition from its own target branch, not the source branch."""
+    value = project.get("ci_config_path")
+    if not isinstance(value, str):
+        return False
+    path, at, location = value.rpartition("@")
+    owner, colon, ref = location.partition(":")
+    name = project.get("path_with_namespace")
+    return bool(path and at and colon and isinstance(name, str)) and owner.casefold() == name.casefold() \
+        and ref == target_branch
 
 
 THREADS = """
@@ -47,8 +65,11 @@ query($owner:String!, $repo:String!, $number:Int!) {
 
 
 class Forge:
-    def __init__(self, project, token, verify, prefix, checks, *, targeted=None):
+    TARGETED_SECONDS = 20  # Every targeted read of one snapshot shares this budget.
+
+    def __init__(self, project, token, verify, prefix, checks, *, targeted=None, targeted_paths=frozenset()):
         self.project = project
+        self.targeted_paths = frozenset(targeted_paths)
         self.github = project.provider == "github"
         self.prefix = prefix
         self.checks = checks
@@ -63,8 +84,9 @@ class Forge:
             headers = {"PRIVATE-TOKEN": token}
         self.client = httpx.Client(headers=headers, verify=verify, trust_env=False, timeout=20)
 
-    def request(self, url, **body):
-        with self.client.stream("POST" if body else "GET", url, json=body or None) as response:
+    def request(self, url, *, timeout=None, deadline=None, **body):
+        with self.client.stream("POST" if body else "GET", url, json=body or None,
+                                timeout=httpx.USE_CLIENT_DEFAULT if timeout is None else timeout) as response:
             response.raise_for_status()
             if 'rel="next"' in response.headers.get("link", "") or response.headers.get("x-next-page"):
                 raise Handoff("Forge results exceed the supported page size.")
@@ -73,10 +95,30 @@ class Forge:
                 raw.extend(chunk)
                 if len(raw) > 2_000_000:
                     raise Handoff("Forge response exceeds the supported size.")
+                if deadline is not None and time.monotonic() > deadline:
+                    raise Pending  # A slow body cannot outlast the budget one chunk at a time.
             return json.loads(raw)
 
-    def get(self, path):
-        return self.request(self.root + path)
+    def get(self, path, *, timeout=None, deadline=None):
+        return self.request(self.root + path, timeout=timeout, deadline=deadline)
+
+    def targeted_get(self, path, deadline):
+        """One optional targeted read within the shared deadline, retried once on a transient failure."""
+        for attempt in (1, 2):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise Pending
+            try:
+                return self.get(path, timeout=min(remaining, self.TARGETED_SECONDS), deadline=deadline)
+            except httpx.TransportError:
+                if time.monotonic() >= deadline:
+                    raise Pending from None
+                if attempt == 2:
+                    raise
+            except httpx.HTTPStatusError as error:
+                status = error.response.status_code
+                if attempt == 2 or not (status == 429 or status >= 500):
+                    raise
 
     def visible_project(self):
         project = self.get("")
@@ -247,25 +289,32 @@ class Forge:
                         evidence.append(json.dumps({"discussion": discussion["id"], "note": note["id"],
                                                     "path": pos.get("new_path"), "line": pos.get("new_line"),
                                                     "body": note["body"][:1200]}, sort_keys=True))
-        behavior = ()
+        behavior, status = (), ""
         pipeline_id = pipeline.get("id")
-        if (self.targeted and type(pipeline_id) is int and pipeline_id > 0
+        if self.targeted and not target_config(project, mr["target_branch"]):
+            # A source branch's CI definition could write any artifact: only the target branch's counts.
+            status = "untrusted"
+        elif (self.targeted and type(pipeline_id) is int and pipeline_id > 0
                 and pipeline.get("project_id") == project["id"] and pipeline.get("sha") == head
                 and pipeline.get("status") in ("success", "failed")):
+            deadline = time.monotonic() + self.TARGETED_SECONDS
             try:
-                jobs = self.get(f"/pipelines/{pipeline_id}/jobs?per_page=100")
+                jobs = self.targeted_get(f"/pipelines/{pipeline_id}/jobs?per_page=100", deadline)
                 if not isinstance(jobs, list) or len(jobs) >= 100:
                     raise Handoff("The complete set of CI jobs could not be read.")
                 behavior = shepherd_behavior.gitlab_checks(jobs, pipeline_id, head, target["commit"]["id"],
-                                                           self.targeted, self.targeted_artifact)
+                                                           self.targeted,
+                                                           lambda job_id: self.targeted_artifact(job_id, deadline))
+            except Pending:
+                status = "pending"  # Return the snapshot now; the results can be read on a later one.
             except (Handoff, httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
                 pass  # An unavailable optional targeted result cannot become evidence.
         return Snapshot(head, target["commit"]["id"], mr["source_branch"], mr["target_branch"],
-                        pending, tuple(sorted(evidence)), human, tuple(sorted(ci_keys)), behavior)
+                        pending, tuple(sorted(evidence)), human, tuple(sorted(ci_keys)), behavior, status)
 
-    def targeted_artifact(self, job_id):
+    def targeted_artifact(self, job_id, deadline):
         try:
-            return self.get(f"/jobs/{job_id}/artifacts/{shepherd_behavior.GITLAB_ARTIFACT}")
+            return self.targeted_get(f"/jobs/{job_id}/artifacts/{shepherd_behavior.GITLAB_ARTIFACT}", deadline)
         except (Handoff, httpx.HTTPError, ValueError, RecursionError):
             return None
 
