@@ -5,6 +5,7 @@ from contextlib import closing, redirect_stderr, redirect_stdout
 from pathlib import Path
 import sqlite3
 import stat
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -393,6 +394,35 @@ class LayaExamplesTests(unittest.TestCase):
 
 
 class ReadmeTests(unittest.TestCase):
+    def run_block(self, failing):
+        """Run the README's copy-and-fit block under sh with a stub kubectl; return its calls."""
+        readme = (Path(__file__).resolve().parent.parent / "laya-service" / "README.md").read_text()
+        start = readme.index("```sh\nkubectl apply -n pr-agent -f k8s/laya/calibration-job.yaml")
+        block = readme[start + len("```sh\n"):readme.index("```", start + 5)]
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = Path(tmp) / "kubectl"
+            stub.write_text(f"""#!/bin/sh
+echo "$*" >> {tmp}/calls
+case "$*" in *{failing}*) exit 1;; esac
+exit 0
+""")
+            stub.chmod(0o755)
+            subprocess.run(["sh", "-c", block], cwd=tmp, env={**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}"},
+                           capture_output=True, timeout=30)
+            return (Path(tmp) / "calls").read_text()
+
+    def test_the_job_starts_only_after_every_copy_step_succeeded(self):
+        self.assertIn("create job --from=cronjob/laya-calibrate", self.run_block(failing="no-such-step"))
+        for step in ("cursor-review-laya-examples", "wait --for=condition=Ready", "exec -i laya-calibration-files"):
+            calls = self.run_block(failing=step)
+            self.assertNotIn("create job", calls, step)
+            self.assertNotIn("rollout restart", calls, step)
+            if "run laya-calibration-files" in calls:
+                # The trap removes the helper pod after the step that failed.
+                self.assertIn("delete pod laya-calibration-files --ignore-not-found",
+                              calls[calls.index("run laya-calibration-files"):], step)
+
+
     def test_the_copy_to_the_volume_is_private_and_replaces_atomically(self):
         readme = (Path(__file__).resolve().parent.parent / "laya-service" / "README.md").read_text()
         (line,) = [l for l in readme.splitlines() if "/data/examples.jsonl" in l and "kubectl" in l and "exec -i" in l]
@@ -407,9 +437,7 @@ class ReadmeTests(unittest.TestCase):
         self.assertIn("set -e", block)
         self.assertIn("trap 'kubectl -n pr-agent delete pod laya-calibration-files --ignore-not-found' EXIT", block)
         self.assertNotIn("\nset -e", block)  # in the subshell only, never the reader's own shell
-        # The job runs only after the copy succeeded, never on examples a failed copy left behind.
-        (job,) = [l for l in readme.splitlines() if "create job --from=cronjob/laya-calibrate" in l]
-        self.assertTrue(job.lstrip().startswith(") &&"), job)
+
 
 
 if __name__ == "__main__":
