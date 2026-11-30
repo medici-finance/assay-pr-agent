@@ -684,6 +684,12 @@ class Jobs:
             # Parent-side rejection can also end an unstarted row.
             if not queued and fallback:
                 recovered = self.recover_published(db, job, confirmed=(published_head, status))
+                if recovered is False:
+                    # The queue ignored the settlement to a confirmed summary. Settling to anything else
+                    # could lose it: the row stays started, with its receipt, for the next restart.
+                    log.warning("Review of %s #%d comment %d stays started until the next restart "
+                                "(the queue changed no row)", *job)
+                    return "started"
             db.execute("""UPDATE requests SET status=CASE WHEN ? THEN COALESCE(fallback_status, ?) ELSE ? END,
                 head=CASE WHEN ? THEN COALESCE(fallback_head, head) ELSE head END,
                 prepared=NULL, fallback_head=NULL, fallback_status=NULL
@@ -1186,7 +1192,8 @@ def dispatch_review(project, state, jobs, job, runner, ack, *, allowed):
         status = jobs.finish(job, status, published_head=published_head)
     else:
         return
-    if status != "queued" and ack is not None and project is not None and not native:
+    # A row the queue kept started has not finished: the next restart settles it.
+    if status not in ("queued", "started") and ack is not None and project is not None and not native:
         ack.finished(project, number, comment, status)
     if native and status == "failed" and outcome.get("check_posted") is False:
         # The child reported that it posted no check. A refused rerun, or a child that ended without a

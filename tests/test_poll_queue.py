@@ -871,6 +871,12 @@ class QueueRestartTests(unittest.TestCase):
         self.assertIn("stays started until the next restart", logged[-1])
         self.assertEqual(self.sql("SELECT status, prepared IS NOT NULL FROM requests"), [("started", 1)])
         self.assertTrue(source.replacement_receipt(self.state, job, replacement).is_symlink())
+        # A worker timeout neither settles it to the earlier summary nor fails it.
+        with self.assertLogs("cursor_pr.poll", level="WARNING") as logged:
+            self.assertEqual(jobs.finish(job, "interrupted"), "started")
+        self.assertIn("stays started until the next restart", logged.output[-1])
+        self.assertEqual(self.sql("SELECT status, head FROM requests"), [("started", replacement)])
+        self.assertTrue(source.replacement_receipt(self.state, job, replacement).is_symlink())
 
     def test_an_interrupted_replacement_replay_keeps_the_confirmed_result_and_leaves_a_new_head_alone(self):
         original, replacement, newest = "a" * 40, "b" * 40, "c" * 40
