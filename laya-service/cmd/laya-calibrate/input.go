@@ -13,6 +13,7 @@ import (
 	"math"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -131,6 +132,10 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 	for _, in := range []string{o.examples, o.questions} {
 		if sameFile(o.out, in) {
 			return o, fmt.Errorf("--out %s is the input %s; the run removes and replaces --out", o.out, in)
+		}
+		// The origin sidecar the run writes beside --out, when it writes one.
+		if o.writesOrigin() && sameFile(originPath(o.out), in) {
+			return o, fmt.Errorf("the origin file %s beside --out is the input %s; the run would overwrite it", originPath(o.out), in)
 		}
 	}
 	return o, nil
@@ -318,3 +323,10 @@ func readExamples(path string, questions map[string]calibration.QuestionSpec, ma
 	}
 	return out, hex.EncodeToString(h.Sum(nil)), nil
 }
+
+// writesOrigin reports whether the run records its origin beside the result: only when asked
+// for, or when retention, which reads it, is on.
+func (o options) writesOrigin() bool { return o.origin != "" || o.keepResults > 0 }
+
+// originPath is the origin sidecar beside out.
+func originPath(out string) string { return filepath.Join(filepath.Dir(out), "origin") }

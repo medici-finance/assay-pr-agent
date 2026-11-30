@@ -381,7 +381,9 @@ written its result, it keeps the three newest results of each origin, its own co
 and removes older ones (`--keep-results=3`): a scheduled run never pushes out a manual result nor
 the reverse, and neither kind grows without bound. The job cannot ask the API which Jobs still
 exist, so a result's age stands in. A run that fails to write removes nothing, and directories
-without a result or an origin are left alone. Each action stops at its first failed step
+without a result or an origin, or holding one of the run's inputs, are left alone. The origin
+file is written only with `--origin` or `--keep-results`, and a run refuses (exit 3) when that
+file would be its examples or questions file. Each action stops at its first failed step
 and changes nothing after it:
 
 - `start` applies the manifest and refuses while the CronJob is not suspended. It stops,

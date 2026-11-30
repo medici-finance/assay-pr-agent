@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -127,13 +128,15 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, e env) in
 	}
 	// Which kind of run wrote this result, recorded first: a run stopped after writing the
 	// result must not leave one without an origin, which nothing would prune.
-	origin := opts.origin
-	if origin == "" {
-		origin = "scheduled"
-	}
-	if err := os.WriteFile(filepath.Join(filepath.Dir(opts.out), "origin"), []byte(origin+"\n"), 0o600); err != nil {
-		fmt.Fprintf(stderr, "laya-calibrate: recording the origin: %v\n", err)
-		return exitInvalid
+	if opts.writesOrigin() {
+		origin := opts.origin
+		if origin == "" {
+			origin = "scheduled"
+		}
+		if err := os.WriteFile(originPath(opts.out), []byte(origin+"\n"), 0o600); err != nil {
+			fmt.Fprintf(stderr, "laya-calibrate: recording the origin: %v\n", err)
+			return exitInvalid
+		}
 	}
 	if err := writeFileFn(opts.out, cal); err != nil {
 		fmt.Fprintf(stderr, "laya-calibrate: writing %s: %v\n", opts.out, err)
@@ -141,7 +144,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, e env) in
 	}
 	// Only once this run's result is in place: a run that failed to write removes nothing.
 	if opts.keepResults > 0 {
-		pruneResults(filepath.Dir(opts.out), opts.keepResults, stderr)
+		pruneResults(filepath.Dir(opts.out), opts.keepResults, stderr, opts.examples, opts.questions)
 	}
 	fmt.Fprintf(stderr, "laya-calibrate: wrote %s (version %s)\n", opts.out, cal.Version)
 	return exitOK
@@ -177,7 +180,7 @@ var writeFileFn = writeFile
 // ask which Jobs still exist, so age stands in. It does nothing unless own is itself UID-named,
 // leaves directories without a result or an origin alone, and only warns on an error:
 // housekeeping must not stop a calibration.
-func pruneResults(own string, keep int, stderr io.Writer) {
+func pruneResults(own string, keep int, stderr io.Writer, inputs ...string) {
 	root, self := filepath.Dir(own), filepath.Base(own)
 	if !uidDir.MatchString(self) {
 		fmt.Fprintf(stderr, "laya-calibrate: --keep-results: %s is not a run's directory; nothing pruned\n", own)
@@ -216,8 +219,8 @@ func pruneResults(own string, keep int, stderr io.Writer) {
 			return results[i].at.After(results[j].at)
 		})
 		for i, r := range results {
-			if i < keep || r.name == self {
-				continue
+			if i < keep || r.name == self || holdsAny(filepath.Join(root, r.name), inputs) {
+				continue // kept, or holding one of this run's inputs
 			}
 			if err := os.RemoveAll(filepath.Join(root, r.name)); err != nil {
 				fmt.Fprintf(stderr, "laya-calibrate: --keep-results: %v\n", err)
@@ -226,4 +229,22 @@ func pruneResults(own string, keep int, stderr io.Writer) {
 			fmt.Fprintf(stderr, "laya-calibrate: removed the older result %s\n", r.name)
 		}
 	}
+}
+
+// holdsAny reports whether any of paths lies inside dir.
+func holdsAny(dir string, paths []string) bool {
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return true // unsure: keep it
+	}
+	for _, p := range paths {
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			return true // unsure: keep it
+		}
+		if rel, err := filepath.Rel(dir, abs); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
 }

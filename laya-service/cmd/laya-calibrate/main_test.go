@@ -1328,7 +1328,7 @@ func TestTheOriginIsWrittenBeforeTheResult(t *testing.T) {
 		return write(path, cal)
 	}
 	defer func() { writeFileFn = write }()
-	if code, _, stderr := h.run(t, "--min-per-label", "10"); code != exitOK {
+	if code, _, stderr := h.run(t, "--min-per-label", "10", "--origin", "scheduled"); code != exitOK {
 		t.Fatalf("exit %d: %s", code, stderr)
 	}
 }
@@ -1337,12 +1337,69 @@ func TestARunRecordsItsOrigin(t *testing.T) {
 	for origin, want := range map[string]string{"manual": "manual\n", "": "scheduled\n"} {
 		h := newHarness(t, 400)
 		h.out = filepath.Join(h.dir, "00000000-0000-0000-0000-000000000099", "calibration.json")
-		if code, _, stderr := h.run(t, "--min-per-label", "10", "--origin", origin); code != exitOK {
+		// The CronJob passes --keep-results too, which records an empty origin as scheduled.
+		if code, _, stderr := h.run(t, "--min-per-label", "10", "--origin", origin, "--keep-results", "3"); code != exitOK {
 			t.Fatalf("%q: exit %d: %s", origin, code, stderr)
 		}
 		got, _ := os.ReadFile(filepath.Join(filepath.Dir(h.out), "origin"))
 		if string(got) != want {
 			t.Errorf("--origin %q recorded %q, want %q", origin, got, want)
 		}
+	}
+}
+
+func TestTheOriginSidecarMayNotBeAnInput(t *testing.T) {
+	h := newHarness(t, 50)
+	for _, input := range []*string{&h.examples, &h.questions} {
+		// An input named "origin" beside --out would be the sidecar the run writes.
+		sidecar := filepath.Join(filepath.Dir(h.out), "origin")
+		data, _ := os.ReadFile(*input)
+		_ = os.WriteFile(sidecar, data, 0o600)
+		was := *input
+		*input = sidecar
+		code, _, stderr := h.run(t, "--origin", "manual")
+		if code != exitInvalid || !strings.Contains(stderr, "origin") {
+			t.Errorf("exit %d: %s", code, stderr)
+		}
+		if got, _ := os.ReadFile(sidecar); string(got) != string(data) {
+			t.Error("the input was overwritten")
+		}
+		*input = was
+		_ = os.Remove(sidecar)
+	}
+	if n := h.fake.calls.Load(); n != 0 {
+		t.Errorf("%d requests before the refusal", n)
+	}
+}
+
+func TestNoOriginIsWrittenUnlessAskedFor(t *testing.T) {
+	h := newHarness(t, 400)
+	if code, _, stderr := h.run(t, "--min-per-label", "10"); code != exitOK {
+		t.Fatalf("exit %d: %s", code, stderr)
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(h.out), "origin")); !os.IsNotExist(err) {
+		t.Errorf("an origin was written without --origin or --keep-results: %v", err)
+	}
+}
+
+func TestPruningSparesADirectoryHoldingAnInput(t *testing.T) {
+	root := t.TempDir()
+	uid := func(i int) string { return fmt.Sprintf("00000000-0000-0000-0000-%012d", i) }
+	for i := 1; i <= 3; i++ {
+		dir := filepath.Join(root, uid(i))
+		_ = os.MkdirAll(dir, 0o700)
+		_ = os.WriteFile(filepath.Join(dir, "calibration.json"), []byte("{}"), 0o600)
+		_ = os.WriteFile(filepath.Join(dir, "origin"), []byte("scheduled\n"), 0o600)
+		at := time.Now().Add(time.Duration(i-10) * time.Hour)
+		_ = os.Chtimes(filepath.Join(dir, "calibration.json"), at, at)
+	}
+	input := filepath.Join(root, uid(1), "examples.jsonl")
+	_ = os.WriteFile(input, []byte("x"), 0o600)
+	pruneResults(filepath.Join(root, uid(3)), 1, io.Discard, input)
+	if _, err := os.Stat(input); err != nil {
+		t.Errorf("pruning removed an input: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, uid(2))); !os.IsNotExist(err) {
+		t.Errorf("an older result holding no input was kept: %v", err)
 	}
 }
