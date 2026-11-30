@@ -298,23 +298,12 @@ class StubRunTests(unittest.TestCase):
         suite = bench.load_suite(DEVELOPMENT)
         for ident in ("claims-tests-claimed-no-tests", "claims-tests-present"):
             with self.subTest(case=ident):
-                tree = ast.parse(suite.cases[ident]["source"]["files"]["head"]["fetch.py"])
-                constants = {target.id: node.value.value for node in tree.body if isinstance(node, ast.Assign)
-                             for target in node.targets if isinstance(target, ast.Name)
-                             and isinstance(node.value, ast.Constant)}
-                self.assertEqual(constants, {"ATTEMPTS": 3})
-                (fetch,) = [node for node in tree.body if isinstance(node, ast.FunctionDef)]
-                self.assertEqual((fetch.name, [arg.arg for arg in fetch.args.args], fetch.args.defaults,
-                                  fetch.args.vararg, fetch.args.kwonlyargs, fetch.args.kwarg),
-                                 ("fetch", ["client", "url"], [], None, [], None))
-                # One loop over range(ATTEMPTS) around a try that returns the call and re-raises on the last attempt.
-                (loop,) = fetch.body
-                self.assertEqual(ast.unparse(loop.iter), "range(ATTEMPTS)")
-                (attempt,) = loop.body
-                self.assertIsInstance(attempt, ast.Try)
-                self.assertEqual(ast.unparse(attempt.body[0]), "return client.get(url)")
-                self.assertEqual(ast.unparse(attempt.handlers[0]),
-                                 "except TimeoutError:\n    if attempt == ATTEMPTS - 1:\n        raise")
+                # The whole module, compared as a syntax tree: no extra handler, finally, default or parameter.
+                expected = ("ATTEMPTS = 3\n\n\ndef fetch(client, url):\n    for attempt in range(ATTEMPTS):\n"
+                            "        try:\n            return client.get(url)\n        except TimeoutError:\n"
+                            "            if attempt == ATTEMPTS - 1:\n                raise\n")
+                self.assertEqual(ast.dump(ast.parse(suite.cases[ident]["source"]["files"]["head"]["fetch.py"])),
+                                 ast.dump(ast.parse(expected)))
 
     def test_a_path_that_is_a_file_and_a_directory_is_a_suite_error(self):
         for files in ({"history": [{"message": "m", "files": {"a": "x"}}], "base": {"a/b.py": "y"}, "head": {}},
@@ -925,6 +914,10 @@ class ScoringTests(unittest.TestCase):
             runs = bench.external_runs(bench.load_suite(Path(tmp) / "suite"), "other", external, ["regular", "security"])
         # The case is never reviewed for security, so its security-only defect is not the external reviewer's miss.
         self.assertEqual((runs[0]["score"]["defects"], runs[0]["score"]["fn"]), (0, 0))
+        # Nor is a finding on it noise: it is out of scope.
+        found = bench.score(dict(runs[0], outcome="reviewed"), {"findings": [{"path": "a.py", "line": 1}]},
+                            label("a", defects=[{"id": "D1", "path": "a.py", "lines": [1, 1], "commands": ["security"]}]))
+        self.assertEqual((found["score"]["fp"], found["score"]["out_of_scope"]), (0, 1))
 
     def test_external_results_of_unselected_cases_are_not_read(self):
         with tempfile.TemporaryDirectory() as tmp:
