@@ -353,7 +353,10 @@ def note_models(args, row, answer, failure=None):
             if name and name not in names:
                 names.append(name)
         # Usage counts only when it spent tokens: a CLI that refuses its credentials can still print zeroed usage.
-        spent = any(receipt.usage_totals(getattr(failure, "usage", None)).values())
+        try:
+            spent = any(receipt.usage_totals(getattr(failure, "usage", None)).values())
+        except Exception:
+            spent = False  # Unreadable usage is no evidence either way; reported names still count.
         inferred = answer is not None or bool(names) or spent or getattr(failure, "answered", False) is True
         if not inferred:
             row["models"] = []

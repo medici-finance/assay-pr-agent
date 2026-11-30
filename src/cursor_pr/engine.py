@@ -1407,6 +1407,9 @@ def failure_usage(output):
     return usage if isinstance(usage, dict) else None
 
 
+# The per-model counters of tokens a call spent, in Claude Code's `modelUsage` and the API's own names.
+SPENT_COUNTERS = {"inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens",
+                  "input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"}
 # A bound on what one result is read for, far above any real call. The footer lists four and counts the rest.
 MAX_REPORTED_MODELS = 32
 
@@ -1442,8 +1445,9 @@ def reported_models(raw, backend="claude"):
         usage = json.loads(raw).get("modelUsage")
         found = []
         for name, spent in usage.items() if isinstance(usage, dict) else ():
-            # Token counts only: an entry also carries constants such as `contextWindow` and a cost.
-            counts = ([count for key, count in spent.items() if "token" in str(key).lower() and type(count) in (int, float)]
+            # Spent counters only: an entry also carries constants such as `contextWindow`, `maxOutputTokens`
+            # and a cost.
+            counts = ([count for key, count in spent.items() if str(key) in SPENT_COUNTERS and type(count) in (int, float)]
                       if isinstance(spent, dict) else [])
             if counts and not any(counts):
                 continue  # Listed with no tokens spent: no evidence that this model ran.

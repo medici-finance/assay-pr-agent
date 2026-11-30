@@ -25,14 +25,15 @@ BEDROCK = re.compile(r"(?:[A-Za-z0-9_-]+/)?arn:aws[a-z-]*:bedrock:[a-z0-9-]*:[0-
 # An AWS account ID: twelve digits on their own.
 ACCOUNT = re.compile(r"(?<![0-9])[0-9]{12}(?![0-9])")
 # The only shape a published name may have, as a grammar: a model ID (letters, digits and `._+-`), then at
-# most one of a tag (`:0` in Bedrock's `…-v1:0`, `:8b` in an Ollama-style `llama3:8b`) or a version
-# (`@20250929` in Vertex AI's `claude-sonnet-4-5@20250929`), never both, so `user:token@host` cannot be
-# spelled. A tag of two or more digits alone is a port, not a tag. Optionally one namespace segment of the
-# same shape (`team-a/reviewer`), and Claude Code's bracketed long-context suffix (`claude-opus-4-6[1m]`).
+# most one of a tag (`:0` in Bedrock's `…-v1:0`, `:8b` in an Ollama-style `llama3:8b`) or a numeric version
+# (`@20250929` in Vertex AI's `claude-sonnet-4-5@20250929`, `@001`), never both, so neither `user:token@host`
+# nor `user@host` can be spelled. A tag of two or more digits alone is a port, not a tag. Optionally one
+# namespace segment before it, of letters, digits and `_+-` only (`team-a/reviewer`, `meta-llama/…`), so a
+# dotted host cannot be one, and Claude Code's bracketed long-context suffix (`claude-opus-4-6[1m]`).
 BASE = r"[A-Za-z0-9][A-Za-z0-9._+-]{0,63}"
 TAG = r"(?![0-9]{2,}(?![A-Za-z0-9._-]))[A-Za-z0-9._-]{1,32}"
-SEGMENT = rf"{BASE}(?::{TAG}|@[A-Za-z0-9._-]{{1,32}})?"
-PUBLIC = re.compile(rf"(?:{SEGMENT}/)?{SEGMENT}(?:\[[0-9a-z]{{1,8}}\])?")
+NAMESPACE = r"[A-Za-z0-9][A-Za-z0-9_+-]{0,63}"
+PUBLIC = re.compile(rf"(?:{NAMESPACE}/)?{BASE}(?::{TAG}|@[0-9]{{3,8}})?(?:\[[0-9a-z]{{1,8}}\])?")
 # What the grammar can still spell that names a place or an organization rather than a model: an IPv4
 # address, a dotted host name ending a segment or before a port, and an OpenAI fine-tune (`ft:<base>:...`
 # or the legacy `<base>:ft-<org>-...`), which names its organization.

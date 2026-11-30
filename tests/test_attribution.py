@@ -143,6 +143,7 @@ class ReportedModelTests(unittest.TestCase):
             "team-b/reviewer": "team-b/reviewer",
             "anthropic/claude-sonnet-5-5": "anthropic/claude-sonnet-5-5",
             "claude-opus-4-6[1m]": "claude-opus-4-6[1m]",
+            "gemini-1.5-pro@001": "gemini-1.5-pro@001", "meta-llama/Llama-3.1-8B": "meta-llama/Llama-3.1-8B",
             "claude-sonnet-4-5@20250929": "claude-sonnet-4-5@20250929",
             "gpt-5.1-codex": "gpt-5.1-codex",
             "llama3.2": "llama3.2", "qwen2.5-coder": "qwen2.5-coder", "llama3:8b": "llama3:8b",
@@ -183,6 +184,8 @@ class ReportedModelTests(unittest.TestCase):
             "ft:gpt-4o-mini-2024-07-18:acme-corp::9AbCdEf1", "curie:ft-acme-corp-2023-01-01-00-00-00", "ft:gpt-4o",
             "user:token@gateway/claude", "alice:s3cret@gateway", "localhost:11434/llama3", "ollama:11434",
             "gateway:4000/claude", "a:b:c", "x@y@z",
+            "sk-abc123@gateway/claude", "alice@gateway/claude", "alice@gateway", "claude@latest",
+            "ollama.k8s/llama3", "gw.corp1/claude", "llm.prod-cluster/claude", "team:x/claude",
         ]
         for name in withheld:
             with self.subTest(name=name):
@@ -312,15 +315,22 @@ class InvokeTests(unittest.TestCase):
 
     def test_recording_never_fails_a_review(self):
         args, row = SimpleNamespace(model=None, models_used=[]), {"model_invocations": 1, "state": "called"}
-        with patch.object(cli.receipt, "usage_totals", side_effect=RuntimeError("boom")):
+        with patch.object(cli.providers, "public_model", side_effect=RuntimeError("boom")):
             cli.note_models(args, row, {"models": ["x"]})
         self.assertEqual((row["models"], args.models_used), ([providers.CUSTOM], [providers.CUSTOM]))
         # Without an answer, an error while recording never claims that a model ran.
         args, row = SimpleNamespace(model=None, models_used=[]), {"model_invocations": 1, "state": "failed"}
-        with patch.object(cli.receipt, "usage_totals", side_effect=RuntimeError("boom")):
-            cli.note_models(args, row, None, failure=engine.ModelFailure("x", {"input_tokens": "?"}))
+        with patch.object(cli.providers, "public_model", side_effect=RuntimeError("boom")):
+            cli.note_models(args, row, None, failure=engine.ModelFailure("x", models=["x"]))
         self.assertEqual((row["models"], row["model_call_incomplete"]), ([], True))
         self.assertTrue(receipt.models_record(args.models_used)["model_call_incomplete"])
+
+    def test_reported_names_count_even_when_usage_cannot_be_read(self):
+        args, row = SimpleNamespace(model=None, models_used=[]), {"model_invocations": 1, "state": "failed"}
+        failure = engine.ModelFailure("x", {"input_tokens": 1}, models=["claude-sonnet-5-5"])
+        with patch.object(cli.receipt, "usage_totals", side_effect=RuntimeError("boom")):
+            cli.note_models(args, row, None, failure=failure)
+        self.assertEqual((row["models"], row.get("model_call_incomplete")), (["claude-sonnet-5-5"], None))
 
     def test_a_name_cached_by_an_earlier_build_is_vetted_again(self):
         args, row = SimpleNamespace(model=None, models_used=[]), {"model_invocations": 0, "state": "cached"}
@@ -329,7 +339,8 @@ class InvokeTests(unittest.TestCase):
 
     def test_a_model_listed_with_no_tokens_spent_is_not_reported(self):
         raw = json.dumps({"type": "result", "modelUsage": {
-            "claude-sonnet-5-5": {"inputTokens": 0, "outputTokens": 0, "costUSD": 0, "contextWindow": 200000},
+            "claude-sonnet-5-5": {"inputTokens": 0, "outputTokens": 0, "costUSD": 0, "contextWindow": 200000,
+                                  "maxOutputTokens": 32000},
             "claude-haiku-4-5": {"inputTokens": 9, "contextWindow": 200000}}})
         self.assertEqual(engine.reported_models(raw, "claude"), ["claude-haiku-4-5"])
 
