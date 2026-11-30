@@ -1218,3 +1218,44 @@ func TestOlderResultDirectoriesArePrunedToTheNewestN(t *testing.T) {
 		t.Errorf("left %v, want %v", left, want)
 	}
 }
+
+func TestAFailedRunPrunesNothing(t *testing.T) {
+	h := newHarness(t, 60)
+	root := filepath.Join(h.dir, "data")
+	old := filepath.Join(root, "00000000-0000-0000-0000-000000000001")
+	_ = os.MkdirAll(old, 0o700)
+	_ = os.WriteFile(filepath.Join(old, "calibration.json"), []byte("{}"), 0o600)
+	h.out = filepath.Join(root, "00000000-0000-0000-0000-000000000099", "calibration.json")
+	if code, _, _ := h.run(t, "--min-per-label", "40", "--keep-results", "1"); code != exitRefused {
+		t.Fatalf("exit %d", code)
+	}
+	if _, err := os.Stat(old); err != nil {
+		t.Errorf("a refused run removed an earlier result: %v", err)
+	}
+}
+
+func TestPruningOnlyCountsResultsAndOnlyBesideAUIDDirectory(t *testing.T) {
+	root := t.TempDir()
+	mk := func(name string, result bool, age time.Duration) {
+		dir := filepath.Join(root, name)
+		_ = os.MkdirAll(dir, 0o700)
+		if result {
+			_ = os.WriteFile(filepath.Join(dir, "calibration.json"), []byte("{}"), 0o600)
+		}
+		at := time.Now().Add(-age)
+		_ = os.Chtimes(dir, at, at)
+	}
+	uid := func(i int) string { return fmt.Sprintf("00000000-0000-0000-0000-%012d", i) }
+	mk(uid(1), true, 3*time.Hour)
+	mk(uid(2), false, time.Hour) // a failed run: no result, not counted, left alone
+	mk(uid(9), false, 0)
+	pruneResults(filepath.Join(root, uid(9)), 2, io.Discard)
+	if _, err := os.Stat(filepath.Join(root, uid(1))); err != nil {
+		t.Errorf("the newest other result went: %v", err)
+	}
+	// Not a UID-named --out directory: nothing beside it is touched.
+	pruneResults(filepath.Join(root, "flat"), 1, io.Discard)
+	if _, err := os.Stat(filepath.Join(root, uid(1))); err != nil {
+		t.Errorf("pruned beside a directory that is not a run's: %v", err)
+	}
+}

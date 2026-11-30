@@ -75,12 +75,6 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, e env) in
 		fmt.Fprintf(stderr, "laya-calibrate: --out %s cannot be written: %v\n", opts.out, err)
 		return exitInvalid
 	}
-	if opts.keepResults > 0 {
-		if err := pruneResults(filepath.Dir(opts.out), opts.keepResults, stderr); err != nil {
-			fmt.Fprintf(stderr, "laya-calibrate: pruning older results: %v\n", err)
-			return exitInvalid
-		}
-	}
 	if info, err := os.Stat(opts.out); err == nil && info.IsDir() {
 		fmt.Fprintf(stderr, "laya-calibrate: --out %s is a directory\n", opts.out)
 		return exitInvalid
@@ -131,6 +125,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, e env) in
 		fmt.Fprintf(stderr, "laya-calibrate: refused; no calibration written\n")
 		return exitRefused
 	}
+	// Only a run with a result to write prunes, just before writing it: a failed run removes
+	// nothing.
+	if opts.keepResults > 0 {
+		pruneResults(filepath.Dir(opts.out), opts.keepResults, stderr)
+	}
 	if err := writeFile(opts.out, cal); err != nil {
 		fmt.Fprintf(stderr, "laya-calibrate: writing %s: %v\n", opts.out, err)
 		return exitInvalid // a retry would collect everything again to fail the same way
@@ -158,15 +157,21 @@ func checkInputSize(o options) error {
 // uidDir matches a Job UID, the name of one run's result directory.
 var uidDir = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
-// pruneResults keeps own and the newest keep-1 other result directories beside it, by
-// modification time, and removes the rest. The job has no API access to ask which Jobs still
-// exist, so age stands in: fetch reads only the newest run's result. Only UID-named directories
-// are touched.
-func pruneResults(own string, keep int, stderr io.Writer) error {
+// pruneResults keeps own and the newest keep-1 other result directories beside it (UID-named
+// directories holding a calibration.json), by modification time, and removes the rest. The job
+// has no API access to ask which Jobs still exist, so age stands in. It does nothing unless own
+// is itself UID-named, leaves directories without a result (failed runs) alone, and only warns
+// on an error: housekeeping must not stop a calibration.
+func pruneResults(own string, keep int, stderr io.Writer) {
 	root, self := filepath.Dir(own), filepath.Base(own)
+	if !uidDir.MatchString(self) {
+		fmt.Fprintf(stderr, "laya-calibrate: --keep-results: %s is not a run's directory; nothing pruned\n", own)
+		return
+	}
 	entries, err := os.ReadDir(root)
 	if err != nil {
-		return err
+		fmt.Fprintf(stderr, "laya-calibrate: --keep-results: %v\n", err)
+		return
 	}
 	type dir struct {
 		name string
@@ -177,9 +182,12 @@ func pruneResults(own string, keep int, stderr io.Writer) error {
 		if !e.IsDir() || e.Name() == self || !uidDir.MatchString(e.Name()) {
 			continue
 		}
+		if _, err := os.Stat(filepath.Join(root, e.Name(), "calibration.json")); err != nil {
+			continue
+		}
 		info, err := e.Info()
 		if err != nil {
-			return err
+			continue
 		}
 		others = append(others, dir{e.Name(), info.ModTime()})
 	}
@@ -189,9 +197,9 @@ func pruneResults(own string, keep int, stderr io.Writer) error {
 			continue
 		}
 		if err := os.RemoveAll(filepath.Join(root, d.name)); err != nil {
-			return err
+			fmt.Fprintf(stderr, "laya-calibrate: --keep-results: %v\n", err)
+			continue
 		}
 		fmt.Fprintf(stderr, "laya-calibrate: removed the older result %s\n", d.name)
 	}
-	return nil
 }
