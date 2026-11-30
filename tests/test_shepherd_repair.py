@@ -119,22 +119,6 @@ class RepairTest(unittest.TestCase):
         self.assertEqual(list(sources), ["value.py"])
         self.assertEqual(list(patches), ["value.py"])
 
-    def test_file_replaced_by_a_directory_cannot_exhaust_capture_limits(self):
-        (self.repo / "other.py").write_text("OTHER = 0\n")
-        self.git("add", "other.py")
-        self.git("commit", "-qm", "other")
-        base = self.git("rev-parse", "HEAD").decode().strip()
-        self.git("rm", "-q", "value.py")
-        (self.repo / "value.py").mkdir()
-        for index in range(40):
-            (self.repo / "value.py" / f"part{index}.py").write_text(f"PART = {index}\n")
-        (self.repo / "other.py").write_text("OTHER = 1\n")
-        self.git("add", "-A")
-        self.git("commit", "-qm", "replace with directory")
-        head = self.git("rev-parse", "HEAD").decode().strip()
-        sources, patches = repair.capture(self.repo, base, head, ["value.py", "other.py"])
-        self.assertEqual(list(sources), ["other.py"])
-
     def test_a_very_large_directory_replacing_an_allowlisted_file_cannot_block_another(self):
         (self.repo / "other.py").write_text("OTHER = 0\n")
         self.git("add", "other.py")

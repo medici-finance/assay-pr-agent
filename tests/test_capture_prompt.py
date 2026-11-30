@@ -110,8 +110,10 @@ class CapturePromptTest(unittest.TestCase):
         self.assertFalse(self.started.exists())
 
     def test_a_run_that_fails_leaves_no_directory_and_each_that_succeeds_has_its_own(self):
-        # However it fails: over budget, an option this script refuses, one the parser refuses, an output path.
-        for options, code in ((("--max-input-tokens", "1"), 1), (("--tier", "mid"), 1), (("--estimate",), 1),
+        # However it fails: an option this script refuses, one the parser refuses, an output path. Over budget and
+        # --tier are covered with the same left() check by test_fails_when_the_review_stops_before_the_model and
+        # test_only_a_local_change_against_a_base_is_captured.
+        for options, code in ((("--estimate",), 1),
                               (("--no-such-option",), 1), (("--max-input-tokens", "many"), 2)):
             with self.subTest(options=options):
                 self.assertEqual(self.capture(*options).returncode, code)
@@ -359,12 +361,6 @@ class CapturePromptTest(unittest.TestCase):
         result = self.capture()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("capture-prompt: warning: 1 uncommitted or untracked path(s)", result.stderr)
-
-    def test_refuses_other_tiers(self):
-        result = self.capture("--tier", "mid")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("--tier is not supported", result.stderr)
-        self.assertFalse(self.started.exists())
 
     def test_fails_when_the_patched_name_is_gone(self):
         module = self.script("capture_prompt")

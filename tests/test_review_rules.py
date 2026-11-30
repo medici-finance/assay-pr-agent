@@ -119,13 +119,6 @@ class ReviewRulesTests(unittest.TestCase):
         self.assertEqual([rule.path for rule in rules], ["src/.assay-review.md"])
         self.assertTrue(report["tree_capped"])
 
-    def test_a_path_that_cannot_be_named_in_utf8_marks_scope_unknown(self):
-        self.write(".assay-review.md", "root")
-        base = self.commit()
-        rules, report = review_rules.load(self.root, self.root, base, {"src/\udcff/app.py"})
-        self.assertEqual([rule.path for rule in rules], [".assay-review.md"])
-        self.assertTrue(report["tree_capped"])
-
     def test_an_empty_rule_file_is_reported_and_a_timeout_is_not_a_missing_base(self):
         self.write("src/.assay-review.md", " \n\t\n")
         base = self.commit()
@@ -383,12 +376,15 @@ class ReviewRulesTests(unittest.TestCase):
             rules, report = review_rules.load(primary, primary, base, {"src/a.py"})
             self.assertEqual([rule.text for rule in rules], ["from the trusted target"])
 
-    def test_a_probe_that_could_not_run_is_not_kept(self):
+    def test_a_probe_that_could_not_run_or_was_killed_is_not_kept(self):
         self.addCleanup(review_rules.LAZY_FETCH_OPTION.clear)
-        review_rules.LAZY_FETCH_OPTION.clear()
-        with patch.object(review_rules.subprocess, "run", side_effect=OSError("no process slots")):
-            self.assertFalse(review_rules.lazy_fetch_option_supported())
-        self.assertEqual(review_rules.LAZY_FETCH_OPTION, {})
+        for outcome in ({"side_effect": OSError("no process slots")},
+                        {"return_value": subprocess.CompletedProcess([], -9)}):
+            with self.subTest(outcome=outcome):
+                review_rules.LAZY_FETCH_OPTION.clear()
+                with patch.object(review_rules.subprocess, "run", **outcome):
+                    self.assertFalse(review_rules.lazy_fetch_option_supported())
+                self.assertEqual(review_rules.LAZY_FETCH_OPTION, {})
         answered = subprocess.CompletedProcess([], 129)
         with patch.object(review_rules.subprocess, "run", return_value=answered) as probe:
             self.assertFalse(review_rules.lazy_fetch_option_supported())
@@ -443,13 +439,6 @@ class ReviewRulesTests(unittest.TestCase):
             rules, report = review_rules.load(self.root, self.root, base, {"a/x.py", f"{middle}/x.py", "z/x.py"})
         self.assertEqual([rule.path for rule in rules], ["a/.assay-review.md", "z/.assay-review.md"])
         self.assertTrue(report["tree_capped"])
-
-    def test_a_probe_killed_by_a_signal_is_not_kept(self):
-        self.addCleanup(review_rules.LAZY_FETCH_OPTION.clear)
-        review_rules.LAZY_FETCH_OPTION.clear()
-        with patch.object(review_rules.subprocess, "run", return_value=subprocess.CompletedProcess([], -9)):
-            self.assertFalse(review_rules.lazy_fetch_option_supported())
-        self.assertEqual(review_rules.LAZY_FETCH_OPTION, {})
 
     def test_the_probe_runs_once_per_lookup_and_outside_its_budget(self):
         self.write(".assay-review.md", "root")

@@ -6,6 +6,7 @@ import json
 import os
 import re
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -53,7 +54,8 @@ def service(answer, ready=200):
             self.reply(200, answer)
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    # A short poll interval: shutdown() waits for the serving loop to notice, 0.5s per service by default.
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     try:
         yield "http://127.0.0.1:%d" % server.server_address[1]
@@ -98,8 +100,14 @@ class SmokeTests(unittest.TestCase):
                 self.run_smoke(body)
 
     def test_never_ready_fails(self):
-        with self.assertRaises(SystemExit):
-            self.run_smoke(GOOD, ready=503)
+        # The readiness loop retries every 2s; shorten the wait and the deadline, not the loop.
+        real_sleep = time.sleep
+        with service(GOOD, 503) as url:
+            smoke = load_smoke(url)
+            with mock.patch.object(smoke.time, "sleep", side_effect=lambda _: real_sleep(0.05)) as pause, \
+                 self.assertRaisesRegex(SystemExit, "/readyz did not return 200 in time"):
+                smoke.main(ready_seconds=0.3)
+        self.assertGreater(pause.call_count, 1)
 
 
 class PublishOrderTests(unittest.TestCase):

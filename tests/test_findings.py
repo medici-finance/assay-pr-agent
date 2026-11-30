@@ -22,12 +22,6 @@ def envelope(issues):
 
 
 class ParseAnswerTests(unittest.TestCase):
-    def test_one_bad_finding_does_not_cost_the_others(self):
-        parsed = engine.parse_answer(envelope([issue(), issue("a.py", 9)]), ANCHORS)
-        self.assertEqual([f["path"] for f in parsed["findings"]], ["a.py"])
-        self.assertEqual(parsed["dropped"], [{"path": "a.py", "line": 9, "reason": "cited line outside the reviewed patch"}])
-        self.assertIsNone(parsed["model_usage"])
-
     def test_every_reason_and_the_finding_limit(self):
         issues = [issue(), "text", {"relevant_file": "a.py", "start_line": True, "end_line": 2}, issue("a.py", 4, 2),
                   issue(header=" "), issue(header="xxxxx"), issue(header="Third"),
@@ -37,6 +31,8 @@ class ParseAnswerTests(unittest.TestCase):
         self.assertEqual(sorted(d["reason"] for d in parsed["dropped"]),
                          ["cited line outside the reviewed patch", "empty finding", "malformed finding",
                           "malformed finding", "over the finding limit", "over the finding limit"])
+        self.assertIn({"path": "a.py", "line": 4, "reason": "cited line outside the reviewed patch"}, parsed["dropped"])
+        self.assertIsNone(parsed["model_usage"])
 
     def test_duplicate_verifier_rows_still_invalidate_the_verdict(self):
         original = engine.parse_answer(envelope([issue()]), ANCHORS)["findings"]
@@ -51,8 +47,10 @@ class ParseAnswerTests(unittest.TestCase):
                                              {"path": "a.py", "line": 2, "reason": "empty finding"}])
 
     def test_a_dropped_record_holds_only_a_path_a_line_and_a_fixed_reason(self):
-        for dropped in engine.parse_answer(envelope(["junk", issue("a.py", 50)]), ANCHORS)["dropped"]:
-            self.assertEqual(set(dropped), {"path", "line", "reason"})
+        dropped = engine.parse_answer(envelope(["junk", issue("a.py", 50)]), ANCHORS)["dropped"]
+        self.assertEqual(len(dropped), 2)
+        for record in dropped:
+            self.assertEqual(set(record), {"path", "line", "reason"})
 
     def test_rejection_details_identify_copied_diff_markers_without_including_the_quote(self):
         anchors = {"a.py": {2: "    start()", 3: "    build()", 4: "    finish()"}}
@@ -90,27 +88,32 @@ class ParseAnswerTests(unittest.TestCase):
                 self.assertEqual(parsed["findings"], [])
                 self.assertTrue(parsed["dropped"][0]["diff_markers"])
 
-    def test_diff_marker_hint_detects_source_rows_mixed_with_diff_rows(self):
-        anchors = {"a.py": {2: "+value", 3: "next()"}}
-        raw = envelope([dict(issue(end=3), relevant_code="+value\n+next()")])
-        parsed = engine.parse_answer(raw, anchors, explain_dropped=True)
-        self.assertEqual(parsed["findings"], [])
-        self.assertTrue(parsed["dropped"][0]["diff_markers"])
-
-    def test_diff_marker_hint_compares_rows_in_place_when_a_literal_plus_repeats(self):
-        # The source's own '+value' is kept on its row; the copied marker on the next two rows is not.
-        anchors = {"a.py": {2: "+value", 3: "value", 4: "next()"}}
-        copied = envelope([dict(issue(end=4), relevant_code="+value\n+value\n+next()")])
-        wrong = envelope([dict(issue(end=4), relevant_code="+value\n+value\n+other()")])
-        self.assertTrue(engine.parse_answer(copied, anchors, explain_dropped=True)["dropped"][0]["diff_markers"])
-        self.assertFalse(engine.parse_answer(wrong, anchors, explain_dropped=True)["dropped"][0]["diff_markers"])
-
-    def test_diff_marker_hint_ignores_the_line_break_after_the_last_row_and_a_fence(self):
-        anchors = {"a.py": {2: "+value", 3: "value", 4: "next()"}}
-        for quote in ("+value\n+value\n+next()\n", "```python\n+value\n+value\n+next()\n```"):
-            with self.subTest(quote=quote):
-                raw = envelope([dict(issue(end=4), relevant_code=quote)])
-                self.assertTrue(engine.parse_answer(raw, anchors, explain_dropped=True)["dropped"][0]["diff_markers"])
+    def test_diff_marker_hint_compares_quote_rows_with_source_rows(self):
+        repeated = {2: "+value", 3: "value", 4: "next()"}
+        # (source rows, quote, cited end, diff_markers, unmatched_quote_row or None to leave unchecked)
+        cases = (
+            # Source rows mixed with diff rows.
+            ({2: "+value", 3: "next()"}, "+value\n+next()", 3, True, None),
+            # A literal '+value' in the source is kept on its row; the copied marker on the next two rows is not.
+            (repeated, "+value\n+value\n+next()", 4, True, None),
+            (repeated, "+value\n+value\n+other()", 4, False, None),
+            # The line break after the last row, and a fence, are ignored.
+            (repeated, "+value\n+value\n+next()\n", 4, True, None),
+            (repeated, "```python\n+value\n+value\n+next()\n```", 4, True, None),
+            # So is a trailing whitespace row.
+            ({2: "+v", 3: "v", 4: "n()"}, "+v\n+v\n+n()\n  ", 4, True, None),
+            # The last row matches the bare `total` first, so only aligning from the end keeps its literal plus.
+            ({2: "+value", 3: "value", 4: "skip()", 5: "total", 6: "+total"}, "+value\n+value\n...\n+total", 6,
+             True, 2),
+        )
+        for rows, quote, end, markers, unmatched in cases:
+            with self.subTest(quote=quote, rows=rows):
+                raw = envelope([dict(issue(end=end), relevant_code=quote)])
+                parsed = engine.parse_answer(raw, {"a.py": rows}, explain_dropped=True)
+                self.assertEqual(parsed["findings"], [])
+                self.assertEqual(parsed["dropped"][0]["diff_markers"], markers)
+                if unmatched is not None:
+                    self.assertEqual(parsed["dropped"][0]["unmatched_quote_row"], unmatched)
 
     def test_diff_marker_hint_drops_only_the_copied_markers_around_an_elision(self):
         anchors = {"a.py": {2: "+value", 3: "value", 4: "skip1()", 5: "skip2()", 6: "next()"}}
@@ -130,18 +133,6 @@ class ParseAnswerTests(unittest.TestCase):
                 parsed = engine.parse_answer(raw, anchors, explain_dropped=True)
                 self.assertEqual(len(parsed["findings"]), 1)
                 self.assertEqual(parsed["dropped"][0]["unmatched_quote_row"], 1)
-
-    def test_diff_marker_hint_ignores_a_trailing_whitespace_row(self):
-        anchors = {"a.py": {2: "+v", 3: "v", 4: "n()"}}
-        raw = envelope([dict(issue(end=4), relevant_code="+v\n+v\n+n()\n  ")])
-        self.assertTrue(engine.parse_answer(raw, anchors, explain_dropped=True)["dropped"][0]["diff_markers"])
-
-    def test_diff_marker_hint_ends_the_quote_on_the_last_cited_line_after_an_elision(self):
-        # The last row matches the bare `total` first, so only aligning from the end keeps its literal plus.
-        anchors = {"a.py": {2: "+value", 3: "value", 4: "skip()", 5: "total", 6: "+total"}}
-        raw = envelope([dict(issue(end=6), relevant_code="+value\n+value\n...\n+total")])
-        dropped = engine.parse_answer(raw, anchors, explain_dropped=True)["dropped"][0]
-        self.assertEqual((dropped["unmatched_quote_row"], dropped["diff_markers"]), (2, True))
 
     def test_a_finding_repeated_as_separate_entries_is_explained_once(self):
         # Six copies of one rejection, not aliases: each is decoded on its own. They share one explanation
@@ -313,21 +304,16 @@ review:
         [finding] = engine.parse_answer(json.dumps(raw), ANCHORS)["findings"]
         self.assertEqual((finding["line"], finding["end_line"], finding["title"]), (2, 2, "Explicit Header"))
 
-    def test_bad_yaml_merge_in_the_envelope_is_rejected(self):
+    def test_bad_yaml_merge_or_key_in_the_envelope_is_rejected(self):
         raw = json.loads(envelope([]))
         for document in ("<<: invalid\nreview: {key_issues_to_review: []}",
+                         "!!bool invalid: metadata\nreview: {key_issues_to_review: []}",
                          "review: {<<: 0, key_issues_to_review: []}",
                          "review: {<<: [{key_issues_to_review: []}, null], key_issues_to_review: []}"):
             with self.subTest(document=document):
                 raw["result"] = document
                 with self.assertRaises(source.ReviewError):
                     engine.parse_answer(json.dumps(raw), ANCHORS)
-
-    def test_invalid_yaml_key_in_the_envelope_is_rejected(self):
-        raw = json.loads(envelope([]))
-        raw["result"] = "!!bool invalid: metadata\nreview: {key_issues_to_review: []}"
-        with self.assertRaises(source.ReviewError):
-            engine.parse_answer(json.dumps(raw), ANCHORS)
 
     def test_bad_yaml_merge_in_one_finding_leaves_valid_siblings(self):
         raw = json.loads(envelope([]))
@@ -887,17 +873,27 @@ class QuotedEvidenceTests(unittest.TestCase):
                 self.assertEqual(wrong["findings"], [])
                 self.assertEqual(wrong["dropped"][0]["reason"], "quoted code does not match the cited lines")
 
-    def test_wrapped_quote_can_cover_code_outside_a_literal_fence(self):
-        quote = "```python\n...\nsend()\n...\n```"
-        raw = envelope([dict(issue(start=1, end=5), relevant_code=quote)])
-        parsed = engine.parse_answer(raw, shown("Before.", "```python", "send()", "```", "After."))
-        self.assertEqual(parsed["findings"][0]["evidence"], "verified")
-
-    def test_explicit_quote_can_include_literal_source_fences(self):
-        quote = "```text\nvalue\n```"
-        raw = envelope([dict(issue(start=1, end=3), relevant_code=quote)])
-        parsed = engine.parse_answer(raw, shown("```text", "value", "```"))
-        self.assertEqual(parsed["findings"][0]["evidence"], "verified")
+    def test_fenced_quotes_that_match_their_source_are_verified(self):
+        # (where the quote is, its text, the cited source lines)
+        cases = (
+            # A wrapped explicit quote can cover code outside a literal fence, or include the source's own fences.
+            ("relevant_code", "```python\n...\nsend()\n...\n```", ("Before.", "```python", "send()", "```", "After.")),
+            ("relevant_code", "```text\nvalue\n```", ("```text", "value", "```")),
+            # A fence in the message can hold a shorter backtick run, sit in a blockquote or an ordered list,
+            # or end without a closing fence.
+            ("body", '````js\nconst fence = "```";\n````', ('const fence = "```";',)),
+            ("body", "> ```python\n> send()\n> ```", ("send()",)),
+            ("body", "> > ~~~~\n> > > result\n> > ~~~~", ("> result",)),
+            ("body", "10. Code:\n    ```python\n    send()\n    ```", ("send()",)),
+            ("body", "> ```python\n> send()\nDiscussion outside the quote.", ("send()",)),
+            ("body", "```python\nsend()", ("send()",)),
+        )
+        for where, text, lines in cases:
+            with self.subTest(where=where, text=text):
+                cited = dict(start=1, end=len(lines))
+                row = dict(issue(**cited), relevant_code=text) if where == "relevant_code" else issue(**cited, body=text)
+                parsed = engine.parse_answer(envelope([row]), shown(*lines))
+                self.assertEqual([finding["evidence"] for finding in parsed["findings"]], ["verified"])
 
     def test_a_fenced_block_counts_as_the_quote_and_inline_spans_do_not(self):
         fenced = issue(start=4, end=4, body="It adds up.\n```\ntotal += item\n```\n")
@@ -911,12 +907,6 @@ class QuotedEvidenceTests(unittest.TestCase):
         parsed = self.parse(fix)
         self.assertEqual(([f["evidence"] for f in parsed["findings"]], parsed["dropped"]), (["unverified"], []))
 
-    def test_a_fenced_quote_can_contain_a_shorter_backtick_run(self):
-        source_line = 'const fence = "```";'
-        body = "````js\n" + source_line + "\n````"
-        [finding] = engine.parse_answer(envelope([issue(start=1, end=1, body=body)]), shown(source_line))["findings"]
-        self.assertEqual(finding["evidence"], "verified")
-
     def test_tilde_fences_and_first_block_fallback(self):
         exact = "~~~~py\nresult = 1\n~~~~"
         anchors = shown("result = 1")
@@ -924,13 +914,6 @@ class QuotedEvidenceTests(unittest.TestCase):
         self.assertEqual(first["findings"][0]["evidence"], "verified")
         later = engine.parse_answer(envelope([issue(start=1, end=1, body="~~~\nresult = 2\n~~~\n" + exact)]), anchors)
         self.assertEqual(later["findings"][0]["evidence"], "unverified")
-
-    def test_fenced_quote_inside_a_blockquote_matches_source(self):
-        for body, source in (("> ```python\n> send()\n> ```", "send()"),
-                             ("> > ~~~~\n> > > result\n> > ~~~~", "> result")):
-            with self.subTest(body=body):
-                parsed = engine.parse_answer(envelope([issue(start=1, end=1, body=body)]), shown(source))
-                self.assertEqual(parsed["findings"][0]["evidence"], "verified")
 
     def test_fence_indentation_matches_the_report_and_verifier_message(self):
         body = "  ```python\nif ready:\n      send()\n  ```"
@@ -980,17 +963,6 @@ class QuotedEvidenceTests(unittest.TestCase):
         parsed = engine.parse_answer(envelope([issue(start=1, end=1, body=body)]), shown("value = '\ufffd'"))
         self.assertEqual([row["evidence"] for row in parsed["findings"]], ["unverified"])
         self.assertEqual(parsed["dropped"], [])
-
-    def test_fenced_quote_in_an_ordered_list(self):
-        body = "10. Code:\n    ```python\n    send()\n    ```"
-        parsed = engine.parse_answer(envelope([issue(start=1, end=1, body=body)]), shown("send()"))
-        self.assertEqual(parsed["findings"][0]["evidence"], "verified")
-
-    def test_fenced_quote_can_end_without_a_closing_fence(self):
-        for body in ("> ```python\n> send()\nDiscussion outside the quote.", "```python\nsend()"):
-            with self.subTest(body=body):
-                parsed = engine.parse_answer(envelope([issue(start=1, end=1, body=body)]), shown("send()"))
-                self.assertEqual(parsed["findings"][0]["evidence"], "verified")
 
     def test_pack_records_the_text_of_every_shown_head_line(self):
         patch = "@@ -1,2 +1,2 @@\n first()\n-old\n+  third( x )\n"

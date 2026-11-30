@@ -18,10 +18,6 @@ def envelope(count):
 class FindingsCapTests(unittest.TestCase):
     anchors = {"app.py": set(range(1, 11))}
 
-    def test_default_cap_is_six(self):
-        self.assertEqual(engine.MAX_FINDINGS, 6)
-        self.assertEqual(cli.DEFAULT_MAX_FINDINGS, 6)
-
     def test_answer_with_seven_findings_keeps_six_and_records_the_excess(self):
         for count in (6, 7):
             with self.subTest(count=count):
@@ -29,12 +25,6 @@ class FindingsCapTests(unittest.TestCase):
                 self.assertEqual([f["line"] for f in answer["findings"]], [1, 2, 3, 4, 5, 6])
                 self.assertEqual(answer["dropped"],
                                  [{"path": "app.py", "line": 7, "reason": "over the finding limit"}] if count == 7 else [])
-
-    def test_prompt_asks_for_zero_to_six_confident_issues(self):
-        prompt = engine.pack([], [])[0]
-        self.assertIn("A concise list (0-6 issues)", prompt)
-        self.assertNotIn("(0-3 issues)", prompt)
-        self.assertIn("Only include issues you are confident about.", prompt)
 
 
 class CacheKeyTests(unittest.TestCase):

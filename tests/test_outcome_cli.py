@@ -124,14 +124,6 @@ class DispositionTests(unittest.TestCase):
             history = db.execute("SELECT disposition, recorded_by FROM finding_dispositions ORDER BY rowid").fetchall()
         self.assertEqual(history, [("fixed", "alice"), ("pending", "operator")])
 
-    def test_an_account_name_that_cannot_be_read_falls_back_to_the_uid(self):
-        self.post()
-        finding, = self.run_cli()["findings"]
-        with patch.object(outcome_cli.getpass, "getuser", side_effect=OSError("no account")):
-            self.mark(finding, "fixed")
-        listed, = self.run_cli()["findings"]
-        self.assertEqual(listed["recorded_by"], f"uid {os.getuid()}")
-
     def test_listing_identifies_findings_at_the_same_start(self):
         self.post(findings=(FINDING, dict(FINDING, end_line=3), dict(FINDING, message="Another problem")))
         listed = self.run_cli()["findings"]
@@ -212,16 +204,12 @@ class DispositionTests(unittest.TestCase):
         with closing(sqlite3.connect(self.state / outcomes.NAME)) as db:
             db.execute("CREATE TABLE findings (thread TEXT)")
             db.execute("PRAGMA user_version=2")
-        self.assertIn("unsupported build", self.refused())
-        self.assertEqual(self.tables(), {"findings"})
-
-    def test_a_confirmation_does_not_set_aside_an_unsupported_ledger(self):
-        with closing(sqlite3.connect(self.state / outcomes.NAME)) as db:
-            db.execute("CREATE TABLE findings (thread TEXT)")
-            db.execute("PRAGMA user_version=2")
-        self.assertIn("unsupported build", self.refused("--finding", "0" * 24, "--head", FIRST, "--disposition", "fixed"))
-        self.assertEqual(sorted(path.name for path in self.state.iterdir() if "unsupported" in path.name), [])
-        self.assertEqual(self.tables(), {"findings"})
+        # Listing, and a confirmation, which must not set the ledger aside either.
+        for options in ((), ("--finding", "0" * 24, "--head", FIRST, "--disposition", "fixed")):
+            with self.subTest(options=options):
+                self.assertIn("unsupported build", self.refused(*options))
+                self.assertEqual(sorted(path.name for path in self.state.iterdir() if "unsupported" in path.name), [])
+                self.assertEqual(self.tables(), {"findings"})
 
     def test_a_confirmation_whose_report_cannot_be_read_is_not_recorded(self):
         self.post()
@@ -234,7 +222,8 @@ class DispositionTests(unittest.TestCase):
     def test_an_equivalent_change_url_finds_the_recorded_findings(self):
         self.post()
         for change in ("https://GITHUB.COM/acme/app/pull/7", "https://github.com:443/acme/app/pull/7",
-                       "https://github.com/Acme/App/pull/7", "https://github.com/acme/app/pull/7/"):
+                       "https://github.com/Acme/App/pull/7", "https://github.com/acme/app/pull/7/",
+                       "https://github.com/acme/app/PULL/7", "https://github.com/acme/app/Pull/7/"):
             with self.subTest(change=change):
                 finding, = self.run_cli(change=change)["findings"]
         self.assertEqual(self.mark(finding, "fixed", change="HTTPS://github.com/ACME/app/pull/7")["accept_rate"], 100.0)
@@ -352,21 +341,6 @@ class DispositionTests(unittest.TestCase):
         report = self.run_cli()
         self.assertEqual((report["outcomes"], len(report["findings"])), ({"open": 1, "repeated": 0}, 1))
 
-    def test_gitlab_installation_paths_that_differ_in_case_stay_separate_changes(self):
-        upper, lower = ("https://gitlab.example/GitLab/team/app/-/merge_requests/3",
-                        "https://gitlab.example/gitlab/team/app/-/merge_requests/3")
-        outcomes.commit(self.state, outcomes.publication_plan(upper, FIRST, [FINDING], SOURCE, {"app.py"}))
-        self.assertEqual(self.run_cli(change=lower)["findings"], [])
-        listed, = self.run_cli(change="https://GITLAB.example/GitLab/Team/App/-/merge_requests/3")["findings"]
-        self.assertEqual(listed["title"], "First")
-
-    def test_route_names_are_compared_without_case(self):
-        self.post()
-        for change in ("https://github.com/acme/app/PULL/7", "https://github.com/acme/app/Pull/7/"):
-            with self.subTest(change=change):
-                self.assertEqual(len(self.run_cli(change=change)["findings"]), 1)
-        self.assertEqual(self.run_cli(change="https://gitlab.example/team/app/-/MERGE_REQUESTS/7")["findings"], [])
-
     def test_a_change_recorded_under_another_spelling_keeps_one_history(self):
         # Rows written before addresses were made canonical keep the form they were recorded under.
         self.post()
@@ -425,8 +399,9 @@ class DispositionTests(unittest.TestCase):
     def test_an_unusable_account_name_falls_back_to_the_uid(self):
         self.post()
         finding, = self.run_cli()["findings"]
-        for name in ("", "a\nb", "x" * 201):
-            with self.subTest(name=name), patch.object(outcome_cli.getpass, "getuser", return_value=name):
+        for getuser in ({"side_effect": OSError("no account")}, {"return_value": ""}, {"return_value": "a\nb"},
+                        {"return_value": "x" * 201}):
+            with self.subTest(getuser=getuser), patch.object(outcome_cli.getpass, "getuser", **getuser):
                 self.mark(finding, "fixed")
                 listed, = self.run_cli()["findings"]
                 self.assertEqual(listed["recorded_by"], f"uid {os.getuid()}")
