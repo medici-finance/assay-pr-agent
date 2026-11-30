@@ -117,6 +117,29 @@ class TestsClaimedTests(unittest.TestCase):
         self.assertEqual(stub_kinds(source.File("app/c.py", prefixed, "modified")),
                          [("app/c.py", 2, "a new function whose whole body is pass")])
 
+    def test_follow_ups_from_176_string_context_cases(self):
+        D = '"' * 3
+
+        def hunk(*rows):
+            body = "".join(rows)
+            return f"@@ -1,{sum(not r.startswith('+') for r in rows)} +1,{sum(not r.startswith('-') for r in rows)} @@\n" + body
+
+        cases = {
+            # A bare quote under a def header opens its docstring: the added lines below are text.
+            "opener": hunk(" def parse(text):\n", f"     {D}\n", "+    # TODO: implement streaming\n",
+                           "+    def f() -> int:\n", "+        pass\n"),
+            # The hunk starts inside a template and shows its closer: the added lines above it are text.
+            "closer": hunk(" SQL = 1\n", "+def handler() -> int:\n", "+    pass\n", f" {D})\n", " X = 2\n"),
+            # A closing line whose prose ends in a keyword-like word still closes.
+            "keyword": hunk("+def handler() -> int:\n", "+    pass\n", f"     Raises on error{D}\n", " X = 2\n"),
+            # An even count: the hunk starts inside one string, closes it and opens another.
+            "even": hunk("+def handler() -> int:\n", "+    pass\n", f"     the end.{D}\n", f" HELP = {D}\n",
+                         "     more\n"),
+        }
+        for name, patch_text in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual(stub_kinds(source.File("app/a.py", patch_text, "modified")), [])
+
     def test_follow_ups_from_164_mixed_triple_quotes_leave_the_hunk_unread(self):
         patch_text = ('@@ -10,4 +10,6 @@\n     Example:\n+    # TODO: implement parsing\n     """\n'
                       "     x = " + "'" * 3 + "\n+    # TODO: implement more\n     \n")

@@ -414,18 +414,26 @@ def python_run(rows, start, end, whole_file):
 
 
 TRIPLES = ('"""', "'''")
-# What can stand right before a string that opens on this line, once a string prefix (r, b, f, u, rb, br, fr,
-# rf, in any case) is set aside.
-OPENS_AFTER = ("=", "(", "[", "{", ",", ":", "return", "yield", "+", "%", "in", "and", "or", "not", "lambda")
+STRING_PREFIX = re.compile(r"(?i)(?:^|(?<=\W))(?:rb|br|fr|rf|[rbfu])$")
+OPENER_BEFORE = re.compile(r"(?:[=(\[{,:+%]|(?:^|\W)(?:return|yield|in|and|or|not|lambda|else))$")
+HEADER = re.compile(r"^\s*(?:async\s+)?(?:def|class)\b.*:\s*(?:#.*)?$")
 
 
-def opens_here(text, at):
-    """Whether the triple quote at text[at] plainly opens a string: it starts the line with text after it, as a
-    docstring does, or follows an operator or keyword, a string prefix aside."""
-    before = re.sub(r"(?i)(?:^|(?<=[^\w]))(?:rb|br|fr|rf|[rbfu])$", "", text[:at]).rstrip()
-    if not before:
-        return bool(text[at + 3:].strip())
-    return before.endswith(OPENS_AFTER)
+def quote_role(text, at, previous):
+    """What the triple quote at text[at] does: "open", "close", or None when the row alone cannot say.
+
+    It opens after an operator or keyword (a string prefix such as r or rb aside), or as a docstring right
+    under a def or class header. It closes after prose on its line, or at the start of a line when a bracket,
+    comma, dot or operator follows. A bare quote anywhere else could do either, so it is None."""
+    before = STRING_PREFIX.sub("", text[:at]).rstrip()
+    rest = text[at + 3:].lstrip()
+    if before:
+        if OPENER_BEFORE.search(before):
+            return "open"
+        return None if before[-1] in "\"'`" else "close"
+    if rest[:1] and rest[0] in ")]},.%+":
+        return "close"
+    return "open" if HEADER.match(previous) else None
 
 
 def quoted_elsewhere(value):
@@ -437,20 +445,24 @@ def quoted_elsewhere(value):
         while at >= 0:
             closes = at + 3 == len(text) or not text[at + 3:].strip() or text[at + 3:].lstrip().startswith(
                 (")", "]", "}", ",", ".", "%", "+", "#"))
-            if not (opens_here(text, at) or closes):
+            if not (OPENER_BEFORE.search(STRING_PREFIX.sub("", text[:at]).rstrip()) or at == 0 or closes):
                 return True
             at = text.find(mark, at + 3)
     return False
 
 
 def starts_inside(kept, mark):
-    """Whether a hunk whose rows hold an odd number of `mark` begins inside such a string: its first one does
-    not plainly open a string, so it is taken to close one opened above the hunk."""
+    """True when the hunk begins inside a `mark` string, False when it begins outside, None when its first such
+    quote cannot say which, whatever the count of quotes."""
+    previous = ""
     for value in kept:
         text = value.strip()
         at = text.find(mark)
         if at >= 0:
-            return not opens_here(text, at)
+            role = quote_role(text, at, previous)
+            return None if role is None else role == "close"
+        if text:
+            previous = value
     return False
 
 
@@ -472,10 +484,11 @@ def python_stubs(file):
                     index += 1
             continue
         kept = [row.value for row in rows if not row.is_removed]
-        # A kind of triple quote that the hunk holds an odd number of times starts or ends a string the hunk
-        # does not show whole. When its first one does not plainly open a string, the hunk starts inside one.
-        inside = {mark: sum(value.count(mark) for value in kept) % 2 == 1 and starts_inside(kept, mark)
-                  for mark in TRIPLES}
+        # The first triple quote of each kind tells whether the hunk starts inside such a string: a closing one
+        # means it does, an opening one that it does not; one that could be either leaves the hunk unread.
+        inside = {mark: starts_inside(kept, mark) for mark in TRIPLES}
+        if None in inside.values():
+            continue  # The first triple quote could open or close a string: no run in the hunk can be placed.
         index, ambiguous = 0, False
         while index < len(rows):
             row = rows[index]
