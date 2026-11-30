@@ -55,7 +55,7 @@ FIELDS = (
      "kind": "choice", "default": "1", "choices": (("1", "On"), ("0", "Off"))},
     {"name": "REVIEW_HISTORY_SIGNALS", "section": "Timing and limits", "label": "Churn, revert and broke-before history signals",
      "help": "Experimental. Adds advisories about changed files with many recent commits or authors, or with recent "
-             "revert or hot-fix commits, or with recent commits that the next commit to the file fixed or reverted, "
+             "revert or hot-fix commits, or with recent commits that the next commit to the file fixed, "
              "read from at most 90 days of local Git history up to the change's base. "
              "They share the history advisories' room in the prompt.",
      "kind": "choice", "default": "0", "choices": (("0", "Off"), ("1", "Add history signals"))},

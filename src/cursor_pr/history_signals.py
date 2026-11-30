@@ -37,7 +37,7 @@ REVERTED = re.compile(r"\s*(revert(s|ed|ing)?|hot-?fix(es|ed|ing)?)" + ENDS, re.
 # A fix: a subject that starts with the word fix or bugfix in any form (`Fix the parser`, `fix:`, `fix(api):`,
 # `Fixes #12`, `bugfix:`), under the same ending rule. `fixup!`, `prefix` and `fix-ups` do not count.
 FIXED = re.compile(r"\s*(bug-?)?fix(es|ed|ing)?" + ENDS, re.IGNORECASE)
-# A commit to a file whose next commit to that file is a fix or a revert, within this many days, broke before.
+# A commit to a file whose next commit to that file is a fix, within this many days, broke before.
 FOLLOW_DAYS = 14
 # Pairs of commit IDs named in one broke-before advisory, so its detail stays within the prompt's 300 characters.
 MAX_PAIRS = 2
@@ -155,10 +155,12 @@ def advise(result, base, paths, screened, rows, since, until, start):
         if not since <= stamp <= until:
             continue
         reverted = REVERTED.match(subject)
-        mended = reverted or FIXED.match(subject)
+        # A revert or hot fix is named by the revert-history signal already: only other fixes count here, so the
+        # same commit does not take two of the prompt's history entries.
+        mended = bool(FIXED.match(subject))
         # Of two commits with the same time, the one git lists first is taken as the later: true for a child
         # and its parent, an arbitrary pick for commits on different branches.
-        made = (stamp, -index, sha, bool(mended))
+        made = (stamp, -index, sha, mended)
         for path in set(touched) & churn.keys():
             churn[path][0] += 1
             churn[path][1].add(author.lower())
@@ -180,7 +182,7 @@ def advise(result, base, paths, screened, rows, since, until, start):
             more = f" and {len(broke) - MAX_PAIRS} more" if len(broke) > MAX_PAIRS else ""
             broke_rows.append({"path": path, "kind": BROKE, "detail":
                                f"{least}{len(broke)} commit(s) to this file were followed, as the next commit to it and "
-                               f"within {FOLLOW_DAYS} days, by a fix or revert {span}: {named}{more}."})
+                               f"within {FOLLOW_DAYS} days, by a fix {span}: {named}{more}."})
         count, authors = churn[path][0], len(churn[path][1])
         if count >= CHURN_COMMITS or authors >= CHURN_AUTHORS:
             churn_rows.append({"path": path, "kind": CHURN, "detail":
@@ -193,9 +195,9 @@ def advise(result, base, paths, screened, rows, since, until, start):
 
 
 def followed(touches):
-    """[(commit, the fix or revert after it)], newest first: each commit to a file whose next commit to that
-    file, by committer time, fixes or reverts and comes within FOLLOW_DAYS. Each commit is a (time,
-    -position in git's listing, sha, whether it fixes or reverts). Only the next commit counts, so a fix
+    """[(commit, the fix after it)], newest first: each commit to a file whose next commit to that file, by
+    committer time, is a fix and comes within FOLLOW_DAYS. Each commit is a (time, -position in git's
+    listing, sha, whether it is a fix). Only the next commit counts, so a fix
     is not laid on every commit of the days before it. The order is by time, not ancestry: on parallel
     branches the commit just before a fix can be one the fix does not descend from."""
     ordered = sorted(touches, reverse=True)
