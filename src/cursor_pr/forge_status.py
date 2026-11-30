@@ -211,3 +211,11 @@ def outcome(args, value):
         log.warning("Forge status for %s was not posted (%s)", args.change, reason)
         return "failed"
     return "posted"
+
+
+def review_outcome(report, *, require_check=False):
+    """Settle comment requests on their summary and native reruns on their replacement check."""
+    if (report.get("publication") != "posted-or-already-present"
+            or (require_check and report.get("forge_status") != "posted")):
+        return "failed"
+    return report["state"]

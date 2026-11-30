@@ -1,0 +1,323 @@
+from dataclasses import replace
+from datetime import datetime, timezone
+import hashlib
+import hmac
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+import httpx
+
+from cursor_pr import cli, native_rerun
+from cursor_pr.config import project_from
+from cursor_pr.poll import Jobs, cycle
+
+
+class NativeRerunTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.state = Path(temp.name)
+        self.project = project_from(dict(provider="github", url="https://github.com/acme/repo",
+                                         requester_ids=[42], checkout=temp.name))
+        self.projects = {self.project.key: self.project}
+        self.job = self.project.key, 3, -82
+        self.head = "a"*40
+        self.jobs = Jobs(self.state)
+
+    def payload(self):
+        return dict(action="rerequested", repository={"full_name": self.project.slug, "id": 43}, installation={"id": 17},
+                    sender={"id": 42, "type": "User", "login": "writer"},
+                    check_run=dict(id=82, name=native_rerun.CHECK_NAME, head_sha=self.head,
+                                   details_url=self.project.change_url(3), app={"id": 16}))
+
+    def request(self, payload=None):
+        return native_rerun.request(payload or self.payload(), self.projects, 16, 17)
+
+    def test_signed_delivery_queues_once_and_stale_head_cannot_reach_model(self):
+        payload = self.payload()
+        body = json.dumps(payload).encode()
+        secret = b"fixture webhook secret"
+        signature = "sha256=" + hmac.new(secret, body, hashlib.sha256).hexdigest()
+        with self.assertRaises(ValueError):
+            native_rerun.authenticate(body + b" ", signature, secret)
+        request = self.request(native_rerun.authenticate(body, signature, secret))
+        self.assertEqual(native_rerun.enqueue(self.state, request), "queued")
+        self.assertIn("recorded rerun", native_rerun.enqueue(self.state, request))
+        self.assertEqual(self.jobs.next(), self.job)
+        args = cli.parser().parse_args(["--change", "acme/repo#3", "--queue", str(self.jobs.path), "--request",
+                                        self.project.key, "3", "-82"])
+        args.own_row = True
+        with self.assertRaisesRegex(cli.ReviewError, "interrupted start"):
+            cli.claim_head(args, "b"*40)
+        self.assertIsNone(cli.claim_head(args, self.head))
+
+    def test_rejects_ghost_unlisted_sender_wrong_check_and_wrong_installation(self):
+        for fields in (dict(sender={"id": 42, "type": "User", "login": "ghost"}),
+                       dict(sender={"id": 17, "type": "User", "login": "outsider"}),
+                       dict(installation={"id": 18}),
+                       dict(check_run=dict(self.payload()["check_run"], details_url="https://github.com/other/repo/pull/3"))):
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                self.request(dict(self.payload(), **fields))
+
+    def test_forge_write_project_neither_accepts_nor_dispatches_a_native_rerun(self):
+        # Reruns are authorized by the numeric requester list, which forge write access does not use.
+        native_rerun.enqueue(self.state, self.request())
+        writer = replace(self.project, requester_policy="forge-write")
+        with self.assertRaises(ValueError):
+            native_rerun.request(self.payload(), {writer.key: writer}, 16, 17)
+        with patch.dict(os.environ, {native_rerun.APP_ID: "16", native_rerun.INSTALL_ID: "17"}), \
+             patch.object(native_rerun, "current_repository_id", return_value=43):
+            self.assertFalse(native_rerun.still_authorized(self.jobs.path, writer, self.job))
+        since = {writer.key: datetime(2026, 1, 1, tzinfo=timezone.utc)}
+        with patch("cursor_pr.poll.poll_project"), patch("cursor_pr.poll.run_review") as review, \
+             patch("cursor_pr.poll.writer_reads") as reads:
+            cycle({writer.key: writer}, self.state, self.jobs, since)
+        review.assert_not_called()
+        reads.assert_not_called()
+        self.assertIn("use /review", native_rerun.enqueue(self.state, self.request()))
+
+    def test_a_published_summary_alone_does_not_settle_a_native_rerun(self):
+        # A summary kept for recovery stands for a comment request, but a native rerun also needs its check.
+        import sqlite3
+        item = self.request()
+
+        def started_with_summary():
+            native_rerun.enqueue(self.state, item)
+            self.assertEqual(self.jobs.next(), self.job)
+            with sqlite3.connect(self.jobs.path) as db:
+                db.execute("""UPDATE requests SET head=?, fallback_head=?, fallback_status='reviewed'
+                    WHERE project=? AND number=? AND comment=?""", (self.head, self.head, *self.job))
+
+        started_with_summary()
+        self.assertEqual(self.jobs.finish(self.job, "failed"), "failed")
+        with sqlite3.connect(self.jobs.path) as db:
+            db.execute("DELETE FROM requests")
+            db.execute("DELETE FROM native_reruns")
+        started_with_summary()
+        with sqlite3.connect(self.jobs.path) as db:
+            db.execute("UPDATE requests SET attempts=2")
+        Jobs(self.state)  # A restart finds the row still started.
+        self.assertIn("use /review", native_rerun.enqueue(self.state, item))
+
+    def test_a_row_awaiting_revalidation_is_queued_again_when_a_later_dispatch_raises(self):
+        import sqlite3
+        native_rerun.enqueue(self.state, self.request())
+        later = dict(self.payload(), check_run=dict(self.payload()["check_run"], id=83))
+        native_rerun.enqueue(self.state, self.request(later))
+        since = {self.project.key: datetime(2026, 1, 1, tzinfo=timezone.utc)}
+
+        def dispatch(project, state, jobs, job, *args, **kwargs):
+            if job == self.job:
+                jobs.next(job)
+                return "revalidate"
+            raise sqlite3.OperationalError("database is locked")
+
+        with patch("cursor_pr.poll.poll_project"), patch("cursor_pr.poll.dispatch_review", side_effect=dispatch), \
+             self.assertRaises(sqlite3.OperationalError):
+            cycle(self.projects, self.state, self.jobs, since)
+        with sqlite3.connect(self.jobs.path) as db:
+            status = db.execute("SELECT status FROM requests WHERE comment=?", (self.job[2],)).fetchone()[0]
+        self.assertEqual(status, "queued")
+
+    def test_dispatch_rechecks_sender_and_does_not_mark_a_forge_comment(self):
+        native_rerun.enqueue(self.state, self.request())
+        project = replace(self.project, requesters=frozenset({27}))
+        runner, ack = Mock(), Mock()
+        since = {project.key: datetime(2026, 1, 1, tzinfo=timezone.utc)}
+        with patch("cursor_pr.poll.poll_project"), patch("cursor_pr.poll.run_review") as review:
+            cycle({project.key: project}, self.state, self.jobs, since, runner, ack)
+        runner.assert_not_called()
+        review.assert_not_called()
+        ack.starting.assert_not_called()
+        ack.finished.assert_not_called()
+
+    def test_failed_check_rerun_dispatches_through_the_normal_head_bound_runner(self):
+        item = self.request(dict(self.payload(), check_run=dict(self.payload()["check_run"], conclusion="failure")))
+        self.assertEqual(native_rerun.enqueue(self.state, item), "queued")
+        ack = Mock()
+        since = {self.project.key: datetime(2026, 1, 1, tzinfo=timezone.utc)}
+        outcome = json.dumps(dict(state="reviewed", publication="posted-or-already-present", forge_status="posted")).encode()
+
+        runner = Mock()
+        with patch.dict(os.environ, {native_rerun.APP_ID: "016", native_rerun.INSTALL_ID: " 17 "}), \
+             patch("cursor_pr.poll.poll_project"), patch.object(native_rerun, "current_repository_id", return_value=43), \
+             patch("cursor_pr.poll.supervised", return_value=outcome) as child:
+            self.assertTrue(native_rerun.still_authorized(self.jobs.path, self.project, self.job))
+            cycle(self.projects, self.state, self.jobs, since, runner=runner, ack=ack)
+        runner.assert_not_called()
+        child.assert_called_once()
+        argv = child.call_args.args[0]
+        self.assertIn("--forge-status", argv)
+        self.assertIn("-82", argv)
+        ack.starting.assert_not_called()
+        ack.finished.assert_not_called()
+        self.assertIn("recorded rerun", native_rerun.enqueue(self.state, item))
+
+    def test_native_rerun_is_pinned_to_its_signed_head_without_a_new_head_retry(self):
+        # Review of 61f53cb (medium, Head drift): with inline comments on, a moved head could get a second
+        # review of the new SHA and a check for it. The rerun reviews only the signed head or ends failed.
+        native_rerun.enqueue(self.state, self.request())
+        self.jobs.enqueue(self.project.key, 3, 91)
+        report = dict(state="reviewed", publication="posted-or-already-present", forge_status="posted",
+                      head=self.head)
+        since = {self.project.key: datetime(2026, 1, 1, tzinfo=timezone.utc)}
+        with patch("cursor_pr.poll.poll_project"), patch.object(native_rerun, "still_authorized", return_value=True), \
+             patch("cursor_pr.poll.supervised", return_value=json.dumps(report).encode()) as child:
+            cycle(self.projects, self.state, self.jobs, since)
+        calls = {call.args[0][call.args[0].index("--request") + 3]: call.args[0] for call in child.call_args_list}
+        native, comment = calls["-82"], calls["91"]
+        self.assertEqual(native[native.index("--expected-head") + 1], self.head)
+        self.assertNotIn("--expected-head", comment)
+        with patch.dict(os.environ, {"REVIEW_INLINE_COMMENTS": "1"}):
+            self.assertFalse(cli.replacement_allowed(cli.parser().parse_args(native[4:])))
+            self.assertTrue(cli.replacement_allowed(cli.parser().parse_args(comment[4:])))
+
+    def test_signed_head_read_of_a_busy_queue_is_retried_not_failed(self):
+        import sqlite3
+        native_rerun.enqueue(self.state, self.request())
+        with patch.object(native_rerun.sqlite3, "connect", side_effect=sqlite3.OperationalError("database is locked")), \
+             self.assertRaises(native_rerun.RevalidationUnavailable):
+            native_rerun.signed_head(self.jobs.path, self.job)
+
+    def test_a_pending_rerun_is_not_answered_as_consumed(self):
+        item = self.request()
+        native_rerun.enqueue(self.state, item)
+        message = native_rerun.enqueue(self.state, item)
+        self.assertIn("pending", message)
+        self.assertNotIn("/review", message)
+
+    def test_a_comment_request_keeps_the_published_head_whatever_its_state(self):
+        from cursor_pr import poll
+        report = dict(state="failed", publication="posted-or-already-present", head=self.head)
+        with patch("cursor_pr.poll.supervised", return_value=json.dumps(report).encode()):
+            self.assertEqual(poll.run_review(self.project, 3, self.state, "regular", 91, with_head=True),
+                             ("failed", self.head))
+
+    def test_parent_requires_the_replacement_check_even_if_the_summary_posted(self):
+        item = self.request()
+        native_rerun.enqueue(self.state, item)
+        report = dict(state="reviewed", publication="posted-or-already-present", forge_status="failed")
+        since = {self.project.key: datetime(2026, 1, 1, tzinfo=timezone.utc)}
+        with patch("cursor_pr.poll.poll_project"), patch.object(native_rerun, "still_authorized", return_value=True), \
+             patch("cursor_pr.poll.supervised", return_value=json.dumps(report).encode()):
+            cycle(self.projects, self.state, self.jobs, since)
+        self.assertIn("use /review", native_rerun.enqueue(self.state, item))
+
+    def test_child_keeps_failed_check_outcome_before_returning_its_report(self):
+        item = self.request()
+        native_rerun.enqueue(self.state, item)
+        self.assertEqual(self.jobs.next(), self.job)
+        project = dict(provider="github", url=self.project.url, requester_ids=[42], checkout=str(self.state))
+        env = dict(CURSOR_REVIEW_POLLER_CHILD="1", REVIEW_STATE_DIR=str(self.state),
+                   REVIEW_FORGE_PROJECT=json.dumps(project), REVIEW_FORGE_STATUS="0")
+        argv = ["cursor-review", "--repo", str(self.state), "--change", "acme/repo#3", "--post",
+                "--forge-status", "--max-input-tokens", "6000", "--queue", str(self.jobs.path),
+                "--request", self.project.key, "3", "-82"]
+        report = dict(state="reviewed", head=self.head, provider="cursor", cursor_invocations=1, cursor_usage=None)
+        with patch.dict(os.environ, env, clear=True), patch("sys.argv", argv), \
+             patch("sys.stdout", new_callable=io.StringIO) as output, \
+             patch.object(cli, "execute", return_value=(report, 0)), patch.object(cli, "publish") as publish, \
+             patch.object(cli.receipt, "build", return_value={}), patch.object(cli.inline, "outcome", return_value={}), \
+             patch.object(cli.forge_status, "post", side_effect=OSError), self.assertLogs(cli.forge_status.log):
+            self.assertEqual(cli.main(), 2)
+        publish.assert_called_once()
+        self.assertEqual(json.loads(output.getvalue())["forge_status"], "failed")
+        self.assertIn("use /review", native_rerun.enqueue(self.state, item))
+        self.assertIsNone(self.jobs.next())
+
+    def test_repo_identity_and_configured_check_url_allow_forge_equivalent_case(self):
+        payload = self.payload()
+        payload["repository"]["full_name"] = "Acme/Repo"
+        payload["check_run"]["details_url"] = "https://github.com/Acme/Repo/pull/3"
+        self.assertEqual(self.request(payload)[:2], (self.project.key, 3))
+
+    def test_failed_rerun_is_distinguished_without_reopening_a_signed_delivery(self):
+        item = self.request()
+        self.assertEqual(native_rerun.enqueue(self.state, item), "queued")
+        self.assertEqual(self.jobs.next(), self.job)
+        self.jobs.finish(self.job, "failed")
+        self.assertIn("use /review", native_rerun.enqueue(self.state, item))
+        self.assertIsNone(self.jobs.next())
+
+    def test_transient_lookup_and_queue_faults_are_retried_not_denied(self):
+        import sqlite3
+        native_rerun.enqueue(self.state, self.request())
+        request = httpx.Request("GET", "https://api.github.com/repos/acme/repo")
+        secondary = httpx.Response(403, request=request,
+                                   json={"message": "You have exceeded a secondary rate limit. Please wait."})
+        proxy_page = httpx.Response(200, text="<html>Bad gateway</html>", request=request)
+        scope = {native_rerun.APP_ID: "16", native_rerun.INSTALL_ID: "17"}
+        with patch.dict(os.environ, scope), patch.object(native_rerun, "reviewer_token", return_value="fixture"):
+            for response in (secondary, proxy_page):
+                with self.subTest(status=response.status_code), \
+                     patch.object(native_rerun.httpx, "get", return_value=response), \
+                     self.assertRaises(native_rerun.RevalidationUnavailable):
+                    native_rerun.still_authorized(self.jobs.path, self.project, self.job)
+            # A plain refusal is still a denial.
+            denied = httpx.Response(403, request=request, json={"message": "Resource not accessible by integration"})
+            with patch.object(native_rerun.httpx, "get", return_value=denied):
+                self.assertFalse(native_rerun.still_authorized(self.jobs.path, self.project, self.job))
+            with patch.object(native_rerun.sqlite3, "connect", side_effect=sqlite3.OperationalError("database is locked")), \
+                 self.assertRaises(native_rerun.RevalidationUnavailable):
+                native_rerun.still_authorized(self.jobs.path, self.project, self.job)
+
+    def test_a_consumed_rerun_points_the_caller_at_review(self):
+        import sqlite3
+        item = self.request()
+        native_rerun.enqueue(self.state, item)
+        with sqlite3.connect(self.jobs.path) as db:
+            db.execute("UPDATE requests SET status='reviewed'")
+        message = native_rerun.enqueue(self.state, item)
+        self.assertIn("recorded rerun", message)
+        self.assertIn("/review", message)
+
+    def test_temporary_repository_lookup_waits_for_next_cycle_without_starving_comments(self):
+        item = self.request()
+        native_rerun.enqueue(self.state, item)
+        self.jobs.enqueue(self.project.key, 3, 91)
+        runner = Mock(return_value="reviewed")
+        request = httpx.Request("GET", "https://api.github.com/repos/acme/repo")
+        unavailable = httpx.Response(503, request=request)
+        restored = httpx.Response(200, json={"id": 43}, request=request)
+        scope = {native_rerun.APP_ID: "16", native_rerun.INSTALL_ID: "17"}
+        report = dict(state="reviewed", publication="posted-or-already-present", forge_status="posted")
+        with patch.dict(os.environ, scope), patch("cursor_pr.poll.poll_project"), \
+             patch.object(native_rerun, "reviewer_token", return_value="fixture"), \
+             patch.object(native_rerun.httpx, "get", side_effect=[unavailable, restored]) as lookup, \
+             patch("cursor_pr.poll.supervised", return_value=json.dumps(report).encode()) as child:
+            cycle(self.projects, self.state, self.jobs, {self.project.key: None}, runner=runner)
+            self.assertEqual(lookup.call_count, 1)
+            self.assertIn("recorded rerun", native_rerun.enqueue(self.state, item))
+            runner.assert_called_once()
+            child.assert_not_called()
+            cycle(self.projects, self.state, self.jobs, {self.project.key: None}, runner=runner)
+        child.assert_called_once()
+        self.assertEqual(lookup.call_count, 2)
+        self.assertIsNone(self.jobs.next())
+
+    def test_repeated_lookup_timeout_offers_fallback_after_a_bounded_retry(self):
+        item = self.request()
+        native_rerun.enqueue(self.state, item)
+        scope = {native_rerun.APP_ID: "16", native_rerun.INSTALL_ID: "17"}
+        with patch.dict(os.environ, scope), patch("cursor_pr.poll.poll_project"), \
+             patch.object(native_rerun, "reviewer_token", return_value="fixture"), \
+             patch.object(native_rerun.httpx, "get", side_effect=httpx.ReadTimeout("fixture")) as lookup, \
+             patch("cursor_pr.poll.supervised") as child, self.assertLogs("cursor_pr.poll", "WARNING") as logs:
+            for _ in range(3):
+                cycle(self.projects, self.state, self.jobs, {self.project.key: None})
+        child.assert_not_called()
+        self.assertEqual(lookup.call_count, 2)
+        # The operator can tell the rerun was abandoned, not only that a lookup failed.
+        self.assertTrue(any("gave up" in line and "/review" in line for line in logs.output), logs.output)
+        self.assertIn("use /review", native_rerun.enqueue(self.state, item))
+
+    def test_replacement_repository_cannot_dispatch_the_original_signed_request(self):
+        self.assertEqual(native_rerun.enqueue(self.state, self.request()), "queued")
+        with patch.dict(os.environ, {native_rerun.APP_ID: "16", native_rerun.INSTALL_ID: "17"}), \
+             patch.object(native_rerun, "current_repository_id", return_value=44):
+            self.assertFalse(native_rerun.still_authorized(self.jobs.path, self.project, self.job))

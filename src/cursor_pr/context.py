@@ -250,11 +250,14 @@ def description(change, root, head_repo, fork):
 
 
 @guarded
-def overlap(root, drifted):
-    """What the base changed, since the branch point, in files this change also touches."""
-    if drifted.get("state") != "complete" or drifted.get("comparison") == "default branch":
+def overlap(root, drifted, default_target=False):
+    """What the base changed, since the branch point, in files this change also touches.
+
+    A default-branch comparison stands in for the base only when the change targets the default branch.
+    """
+    if drifted.get("state") != "complete" or (drifted.get("comparison") == "default branch" and not default_target):
         raise ReviewError("base drift unavailable")
-    if not drifted["both"]:
+    if not drifted["behind"] or not drifted["both"]:
         return ""
     return "".join(git_lines(root, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color",
                              "--unified=3", drifted["fork"], drifted["base"], "--", *drifted["both"])).strip()
@@ -324,13 +327,13 @@ def earlier_comments(notes):
     return "\n\n".join(f"## Comment {index}\n{body[:1500]}" for index, body in enumerate(rows[-10:], 1))
 
 
-def gather(tier, root, checkout, change, files, drifted, notes):
+def gather(tier, root, checkout, change, files, drifted, notes, *, default_target=False):
     """Raw context for a tier. Called while the head checkout is still available."""
     if tier == "regular":
         return {}
     fork = drifted.get("fork", "")
     raw = {"change description": description(change, root, checkout, fork),
-           "overlap with the base": overlap(root, drifted),
+           "overlap with the base": overlap(root, drifted, default_target),
            "surrounding code": surrounding(checkout, change.head, files),
            "call sites": call_sites(checkout, change.head, files)}
     if tier == "max":
