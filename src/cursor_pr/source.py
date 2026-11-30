@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -14,11 +15,17 @@ import time
 
 from unidiff import PatchSet
 
-from .credentials import SECRET_INPUTS, private_file, validate_token
+from .credentials import SECRET_INPUTS, durable_private_file, private_file, validate_token
 from .providers import KEYS
+
+log = logging.getLogger(__name__)
 
 class ReviewError(Exception):
     pass
+
+
+class ForgeCommentError(ReviewError):
+    """The forge comment operation failed before confirming publication."""
 
 
 def child_env(env=None):
@@ -57,7 +64,20 @@ def run(args, *, cwd=None, timeout=45, data=None, env=None):
     return result.stdout
 
 
-def reviewer_token_file(provider, slug, checkout):
+def lock_token_file(lock, deadline):
+    if deadline is None:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            time.sleep(min(0.025, remaining))
+    raise TimeoutError("Reviewer credential lock timed out")
+
+
+def reviewer_token_file(provider, slug, checkout, *, deadline=None):
     directory = os.getenv("REVIEW_FORGE_DIR")
     if not directory:
         raise ReviewError("Configure reviewer credentials before using the forge")
@@ -70,7 +90,7 @@ def reviewer_token_file(provider, slug, checkout):
     path = runtime / (key + ".token")
     expiry = runtime / (key + ".expires")
     with (runtime / (key + ".lock")).open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        lock_token_file(lock, deadline)
         if path.exists() and expiry.exists():
             until = datetime.fromisoformat(expiry.read_text().strip())
             if until > datetime.now(timezone.utc) + timedelta(minutes=5):
@@ -79,14 +99,21 @@ def reviewer_token_file(provider, slug, checkout):
                        InstallationID=os.environ["REVIEW_FORGE_INSTALL_ID"],
                        Repository=slug.split("/", 1)[1],
                        PrivateKey=(runtime / "github.pem").read_text())
-        minted = json.loads(run(["pr-agent-forge", "mint"], data=json.dumps(request).encode()))
+        remaining = 45 if deadline is None else min(45, deadline - time.monotonic())
+        if remaining <= 0:
+            raise TimeoutError("Reviewer credential exchange timed out")
+        minted = json.loads(run(["pr-agent-forge", "mint"], data=json.dumps(request).encode(), timeout=remaining))
         private_file(path, validate_token(minted["token"]))
         private_file(expiry, minted["expires_at"])
     return path
 
 
-def reviewer_token(provider, slug, checkout):
-    return validate_token(reviewer_token_file(provider, slug, checkout).read_text().strip())
+def reviewer_token(provider, slug, checkout, *, deadline=None):
+    if deadline is None:
+        path = reviewer_token_file(provider, slug, checkout)
+    else:
+        path = reviewer_token_file(provider, slug, checkout, deadline=deadline)
+    return validate_token(path.read_text().strip())
 
 
 def run_forge(verb, project, *, numbers=(), publication=None, review=None, receipts=None, audit_file=None, timeout=45):
@@ -127,7 +154,64 @@ def check_publication(project, number, head, body):
     run_forge("check-publication", project, publication=publication(project, number, head, body))
 
 
-def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy_dedupe_body=None):
+def replacement_receipt(state, request, head):
+    key = hashlib.sha256(json.dumps([*request, head]).encode()).hexdigest()
+    return state / "publications" / (key + ".replacement")
+
+
+def receipt_state(path):
+    try:
+        content = path.read_text(encoding="utf-8").strip()
+        if path.is_symlink():
+            # The linked deduplication marker must confirm this specific request.
+            record = json.loads(content)
+            if isinstance(record, dict) and record.get("request") == path.stem:
+                return record["state"]
+            return None
+        return content or None
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def link_replacement_receipt(path, primary):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    marker_path = primary.resolve()
+    target = Path(os.path.relpath(marker_path, path.parent.resolve()))
+    try:
+        path.symlink_to(target)
+    except FileExistsError:
+        if not path.is_symlink() or path.readlink() not in (target, marker_path):
+            raise ReviewError("The replacement receipt already points to a different publication") from None
+    # The queue and marker may live on different volumes. Persist the link and its directory
+    # before the forge can acknowledge the post.
+    for directory in (path.parent, path.parent.parent):
+        descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+
+
+def posted_marker(path, fitted_key, marker_key):
+    """Check the fitted key and identify markers that confirm their own path."""
+    if not path.is_file():
+        return False, False
+    saved = path.read_text()
+    if saved == "posted\n":
+        return True, True
+    if not saved.startswith("{"):
+        return saved == fitted_key + "\n", saved == marker_key + "\n"
+    try:
+        record = json.loads(saved)
+    except ValueError:
+        return False, False
+    if not isinstance(record.get("state"), str) or "request" not in record:
+        return False, False
+    # Older JSON receipts were stored at the exact fitted path and didn't record the key.
+    return record.get("fitted_key", marker_key) == fitted_key, True
+
+
+def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy_dedupe_body=None, recovery=None):
     if project is None:
         raise ReviewError("Use a --change address from the configured review projects")
     directory = state / "publications"
@@ -143,16 +227,58 @@ def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy
         for key in sorted(set(keys)):
             lock = locks.enter_context((directory / (key + ".lock")).open("a"))
             fcntl.flock(lock, fcntl.LOCK_EX)
-        fitted_posted = primary.is_file()
+        fitted_posted, _ = posted_marker(primary, keys[0], keys[0])
         posted = fitted_posted
-        if not posted and legacy is not None and legacy.is_file():
-            posted = legacy.read_text() in ("posted\n", keys[0] + "\n")
-        run_forge("comment", project, publication=publication(project, number, head, body, posted))
-        if not posted:
-            private_file(primary, "posted")
-        if legacy is not None and (not posted or (fitted_posted and not legacy.is_file())):
-            # Older workers check for the file. New workers also verify which fitted body it records.
-            private_file(legacy, keys[0])
+        legacy_owned = False
+        if not posted and legacy is not None:
+            posted, legacy_owned = posted_marker(legacy, keys[0], keys[1])
+        marker = None
+        if recovery is not None and not posted:
+            path, outcome = recovery
+            marker = json.dumps({"request": path.stem if path is not None else None, "state": outcome,
+                                 "fitted_key": keys[0]})
+            if path is not None:
+                # Link the queue to the exact deduplication marker before the only possible new post.
+                try:
+                    link_replacement_receipt(path, primary)
+                except (OSError, RuntimeError) as err:
+                    log.warning("Could not link the replacement receipt (%s)", type(err).__name__)
+
+        try:
+            run_forge("comment", project, publication=publication(project, number, head, body, posted))
+        except (ReviewError, subprocess.TimeoutExpired, json.JSONDecodeError) as err:
+            raise ForgeCommentError(str(err) or type(err).__name__) from err
+        if marker is not None:
+            try:
+                # One atomic marker both confirms this request and deduplicates the exact summary.
+                durable_private_file(primary, marker)
+            except OSError:
+                try:
+                    private_file(primary, marker)
+                except OSError as err:
+                    log.warning("Could not record the confirmed replacement summary (%s)", type(err).__name__)
+                    return
+        elif recovery is not None and recovery[0] is not None:
+            # The forge only checked a previously posted summary. Keep that shared marker intact.
+            path, outcome = recovery
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                durable_private_file(path, outcome)
+            except OSError as err:
+                log.warning("Could not record the checked replacement summary (%s)", type(err).__name__)
+
+        try:
+            if not posted and marker is None:
+                # Keep the sentinel for older single-key callers. Replacing an alias must
+                # name the fitted key so the alias can't confirm a different rendering again.
+                primary_value = "posted" if legacy is None and not primary.is_file() else keys[0]
+                private_file(primary, primary_value)
+            if legacy is not None and not legacy_owned and (not posted or (fitted_posted and not legacy.is_file())):
+                # Older workers check for the file. New workers also verify which fitted body it records.
+                private_file(legacy, keys[0])
+        except OSError as err:
+            log.warning("Summary is confirmed, but a deduplication marker could not be saved (%s)",
+                        type(err).__name__)
 
 
 def valid_sha(value):
@@ -395,7 +521,7 @@ def classify_absent(root, head, files, *, base_root, base, supplied_base=False):
 
 
 def local_change(root, base, head):
-    from pr_agent.algo.git_patch_processing import to_hunk_only_patch
+    from .vendor.patch import to_hunk_only_patch
     head = commit(root, head)
     tip = commit(root, base)
     base = git(root, "merge-base", tip, head).decode().strip()

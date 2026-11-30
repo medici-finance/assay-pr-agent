@@ -16,6 +16,7 @@ import time
 import httpx
 
 from . import gitlab_tls
+from .setting_references import repeated_notice, resolved_groups
 from .config import load_config
 from .credentials import private_directory, durable_private_file, validate_token
 from .setup import max_input_tokens, state_dir
@@ -159,6 +160,12 @@ class Worker:
                         return
                     if review["head"] != snap.head or review["state"] not in ("reviewed", "empty"):
                         raise Handoff("Independent review is incomplete. Inspect its state and remaining budget.")
+                    groups = review.get("setting_groups", ())
+                    known_groups = set(record.get("repaired_setting_groups", ()))
+                    if repeated := [group for group in groups if group["id"] in known_groups]:
+                        self.check(job, snap)
+                        record["remaining_setting_groups"] = repeated
+                        raise Handoff(repeated_notice(repeated))
                     evidence = list(snap.evidence) + review["findings"]
                     if not evidence:
                         self.check(job, snap)
@@ -214,7 +221,9 @@ class Worker:
                         self.save(job, record)
                     commit = repo.repair_commit(snap.head, result.patch)
                     kind = "repair"
-                    update = {"repaired_feedback": feedback_keys}
+                    resolved = resolved_groups(groups, repo.repo, snap.head, commit, result.path)
+                    update = {"repaired_feedback": feedback_keys,
+                              "repaired_setting_groups": sorted(known_groups | resolved)}
                 self.check(job, snap)
                 prepared = dict(record, candidate=commit, kind=kind, unprepared=record, **update)
                 prepared.pop("inference_head", None)

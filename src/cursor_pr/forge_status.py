@@ -66,15 +66,17 @@ def facts(value, *, withheld=()):
               tally(sum(len(c["findings"]) for c in checks), "static and scanner finding"),
               tally(sum(c["state"] != "complete" for c in checks), "check that could not run"),
               tally(len(value["omitted"]), "path outside the review")]
+    if policy := value.get("policy_findings"):
+        counts.insert(1, tally(len(policy), "review policy finding"))
     sentence = SENTENCES.get(state, "See the change for the result.")
     # The severity sentence comes last: a GitLab description that cannot hold it leaves it out whole.
     detail = " ".join(filter(None, (sentence, " · ".join(counts), severity.summary(value, withheld=withheld))))
     return f"{state}: {counts[0]}", detail, head
 
 
-def annotations(value, *, withheld=()):
+def annotation_rows(findings, withheld):
     rows = []
-    for f in sorted(value["findings"], key=severity.rank):
+    for f in sorted(findings, key=severity.rank):
         line, end, title, message = f["line"], f.get("end_line"), f["title"], f["message"]
         if not (safe_path(f["path"]) and type(line) is int and line > 0
                 and isinstance(title, str) and title.strip() and isinstance(message, str) and message.strip()):
@@ -84,7 +86,14 @@ def annotations(value, *, withheld=()):
                      "annotation_level": ANNOTATION_LEVELS.get(severity.value(f), "warning"),
                      "message": f"{label}{fence(title, 255)}. {fence(message, 700)}"})
     # GitHub renders annotations as Markdown, so each untrusted value sits in its own code span.
-    return rows[:ANNOTATIONS]
+    return rows
+
+
+def annotations(value, *, withheld=()):
+    """Model annotations ranked and capped as they always were; policy findings take only the slots left over."""
+    rows = annotation_rows(value["findings"], withheld)[:ANNOTATIONS]
+    spare = ANNOTATIONS - len(rows)
+    return rows + annotation_rows(value.get("policy_findings", []), withheld)[:spare]
 
 
 def github(value, url, title, detail, head, *, withheld=()):

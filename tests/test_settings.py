@@ -609,6 +609,46 @@ class SettingsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unknown repository"):
             settings.save(self.state, {"project": "https://github.com/org/other", "name": "visibility", "value": "internal"})
 
+    def test_project_requester_policy_is_opt_in_and_round_trips(self):
+        self.seed()
+        url = "https://github.com/org/repo"
+        field = next(row for row in settings.view(self.state)["projects"][0]["settings"]
+                     if row["name"] == "requester_policy")
+        self.assertEqual(field["value"], "allowlist")
+        settings.save(self.state, {"project": url, "name": "requester_policy", "value": "forge-write"})
+        settings.save(self.state, {"project": url, "name": "requester_ids", "value": ""})
+        row = self.document()["projects"][0]
+        self.assertEqual((row["requester_policy"], row["requester_ids"]), ("forge-write", []))
+        with self.assertRaisesRegex(ValueError, "requester_policy"):
+            settings.save(self.state, {"project": url, "name": "requester_policy", "value": "allow-all"})
+        with self.assertRaisesRegex(ValueError, "requester_ids"):
+            settings.save(self.state, {"project": url, "name": "requester_policy", "value": "allowlist"})
+        self.assertEqual(self.document()["projects"][0], row)
+
+    def test_default_review_depth_is_saved_per_repository_and_environment_wins(self):
+        self.seed()
+        url = self.document()["projects"][0]["url"]
+
+        def field():
+            return next(item for item in settings.view(self.state)["projects"][0]["settings"]
+                        if item["name"] == "default_tier")
+
+        self.assertEqual(field()["value"], "regular")
+        self.assertEqual([value for value, _ in field()["choices"]], ["regular", "mid", "max"])
+        settings.save(self.state, {"project": url, "name": "default_tier", "value": "mid"})
+        self.assertEqual(self.document()["projects"][0]["default_tier"], "mid")
+        self.assertEqual(field()["value"], "mid")
+        with self.assertRaisesRegex(ValueError, "default_tier must be"):
+            settings.save(self.state, {"project": url, "name": "default_tier", "value": "deep"})
+        self.assertEqual(field()["value"], "mid")
+        projects = self.document()["projects"]
+        projects[0]["default_tier"] = "max"
+        with patch.dict(os.environ, {"REVIEW_PROJECTS": json.dumps(projects)}):
+            self.assertEqual((field()["value"], field()["locked"]), ("max", True))
+            with self.assertRaisesRegex(ValueError, "supplied by the container environment"):
+                settings.save(self.state, {"project": url, "name": "default_tier", "value": "regular"})
+        self.assertEqual(field()["value"], "mid")
+
     def test_findings_caps_are_edited_per_tier_within_the_bound(self):
         self.seed()
         view = settings.view(self.state)
