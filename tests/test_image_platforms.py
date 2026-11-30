@@ -2,7 +2,10 @@
 
 CI streams the two Dockerfiles next to the tests (ci/publish-image.sh).
 """
+import os
+import platform
 import re
+import shutil
 import unittest
 from pathlib import Path
 
@@ -92,6 +95,33 @@ class ReviewerImageTests(unittest.TestCase):
         for line, _ in self.stages:
             if "--platform=" in line:
                 self.assertIn("--platform=$BUILDPLATFORM", line)
+
+
+# ELF e_machine values: the architecture a binary was built for.
+ELF_MACHINE = {"x86_64": 0x3E, "aarch64": 0xB7}
+SHIPPED = ["git", "git-sync", "hadolint", "zizmor", "qualgen", "pr-agent-forge", "osv-scanner",
+           "actionlint", "node", "uv", "haproxy", "shellcheck"]
+
+
+class ShippedBinaryTests(unittest.TestCase):
+    """In the image: every shipped tool is built for the platform the image runs as.
+
+    Under QEMU an image of the wrong architecture's binaries would still run, so the suite on
+    each platform checks the ELF header rather than relying on the tools starting.
+    """
+
+    def test_every_shipped_binary_matches_the_running_architecture(self):
+        if not Path("/opt/reviewer/build-info.json").exists():
+            self.skipTest("runs inside the published image")
+        machine = ELF_MACHINE[platform.machine()]
+        for name in SHIPPED:
+            with self.subTest(name):
+                path = shutil.which(name)
+                self.assertIsNotNone(path, name + " is not on PATH")
+                with open(os.path.realpath(path), "rb") as f:
+                    header = f.read(20)
+                self.assertEqual(header[:4], b"\x7fELF")
+                self.assertEqual(int.from_bytes(header[18:20], "little"), machine)
 
 
 class LayaImageTests(unittest.TestCase):
