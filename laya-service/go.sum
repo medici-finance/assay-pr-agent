@@ -1,0 +1,6 @@
+github.com/NandhaKishorM/laya/laya-go v0.0.0-20261129083050-bc8b1011aee5 h1:vnoAgZlmgTOCvmW/kS/yJOqKV2kNcxgpNcmc+Eb0vJc=
+github.com/NandhaKishorM/laya/laya-go v0.0.0-20261129083050-bc8b1011aee5/go.mod h1:4jUKtsdYLm2VmuwHmCTAUR4N7UXQkubaiLkqGYSmKo4=
+github.com/NandhaKishorM/laya/laya-go/onnx v0.0.0-20261129083050-bc8b1011aee5 h1:dXWRIu99DpeeoYOaPlmhe5lBfY1Qpa85LbVHLwPuHOw=
+github.com/NandhaKishorM/laya/laya-go/onnx v0.0.0-20261129083050-bc8b1011aee5/go.mod h1:9xPZ2pFdh2p817rn7pGBPhg9fqhN0K5Or06lpK+JNG8=
+github.com/yalue/onnxruntime_go v1.36.0 h1:iH1Q++DcsyT9sWtN26KYimESlI5hhXpKaChHDS44oV4=
+github.com/yalue/onnxruntime_go v1.36.0/go.mod h1:b4X26A8pekNb1ACJ58wAXgNKeUCGEAQ9dmACut9Sm/4=

@@ -111,8 +111,9 @@ def record(db, project, number, comment, kind, actor, created, *, acknowledge=Fa
         undecided = boundary and comment <= boundary[0] and kind in ("auto-subscribe", "auto-unsubscribe")
         if undecided:
             kind = "auto-retry-" + kind.removeprefix("auto-")
-        if not db.execute("""INSERT OR IGNORE INTO requests (project, number, comment, status)
-            VALUES (?, ?, ?, 'queued')""", job).rowcount:
+        # The author is kept, so a requester removed before the answer is posted gets none.
+        if not db.execute("""INSERT OR IGNORE INTO requests (project, number, comment, status, requester)
+            VALUES (?, ?, ?, 'queued', ?)""", (*job, actor)).rowcount:
             return False
         db.execute("INSERT INTO tiers VALUES (?,?,?,?)", (*job, kind))
         db.execute("DELETE FROM automatic_review_unverified WHERE project=? AND number=? AND comment=?", job)

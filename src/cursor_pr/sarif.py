@@ -35,6 +35,9 @@ def findings(report):
     rows = [("model", "model-finding", f["path"], f["line"], f.get("end_line"),
              f"{f['title']}. {f['message']}", severity.value(f))
             for f in sorted(report["findings"], key=severity.rank)]
+    # Review policy findings come from the patch, not the model, under a rule of their own.
+    rows += [("review-policy", f["rule"], f["path"], f["line"], f.get("end_line"), f"{f['title']}. {f['message']}",
+              severity.value(f)) for f in report.get("policy_findings", [])]
     for check in report["checks"]:
         # A go-analysis row carries an analyzer and a disposition where the others carry a message.
         rows += [(check["tool"], f["rule"], f["path"], f["line"], None,
@@ -50,6 +53,9 @@ def describe(tool, name):
     # The rule name and description are limited to 255 and 1,024 characters on both forges.
     if tool == "model":
         return {"id": name, "name": "Model finding", "shortDescription": {"text": "A finding reported by the review model."}}
+    if tool == "review-policy":
+        return {"id": name, "name": "Review policy change",
+                "shortDescription": {"text": "A change to a file that governs how changes are checked."}}
     return {"id": name, "name": name[:255], "shortDescription": {"text": f"A finding reported by {tool}."}}
 
 
@@ -121,7 +127,7 @@ def log(report, source=None):
     results, rules, lines = [], {}, {}
     for tool, name, path, line, end, text, rating in rows:
         # Six scanners share one driver, so the message names the tool that reported the line.
-        text = text if tool == "model" else f"{tool}: {text}"
+        text = text if tool in ("model", "review-policy") else f"{tool}: {text}"
         # A URI reference: a '#' or '%' in a path must not read as a fragment or an escape.
         location = {"artifactLocation": {"uri": quote(path, safe="/")}}
         default_level = "warning" if tool in WARNINGS else "note"

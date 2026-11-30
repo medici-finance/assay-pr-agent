@@ -72,6 +72,8 @@ class InlineTests(unittest.TestCase):
         transport = httpx.MockTransport(self.respond)
         self.start(patch.object(forge_status.httpx, "Client", side_effect=lambda **opts: client(transport=transport, **opts)))
         self.start(patch.object(inline, "run_forge", side_effect=self.forge))
+        # The retry checks the live head separately from the immutable diff supplied by exercise().
+        self.start(patch.object(cli, "open_change", side_effect=lambda *args: ([7], {"headSha": self.head})))
         # No forge helper may run for real, whatever a later change to the mocks.
         self.start(patch("cursor_pr.source.subprocess.run", side_effect=AssertionError("a real forge helper was executed")))
 
@@ -155,7 +157,7 @@ class InlineTests(unittest.TestCase):
             args.automatic_review_snapshot = object()
         with patch.object(cli, "forge_change", return_value=change), \
              patch.object(cli, "post_comment", side_effect=desk_error or (lambda *call, **kw: self.events.append("summary"))) as desk, \
-             patch.object(engine, "invoke", return_value={"findings": findings, "cursor_usage": None}), \
+             patch.object(engine, "invoke", return_value={"findings": findings, "model_usage": None}), \
              (patch.object(cli, "review", side_effect=model) if model else contextlib.nullcontext()):
             report, code = cli.run_request(args)
         self.summary_body = desk.call_args.args[3] if desk.called else ""
@@ -512,7 +514,7 @@ class InlineTests(unittest.TestCase):
         self.error = None
         for options in (("--post",), ("--post", "--inline-comments")):
             with self.assertNoLogs(LOG, level="WARNING"):
-                report, code, posts = self.exercise("github", *options, model=engine.CursorFailure("Cursor CLI is not installed", 0))
+                report, code, posts = self.exercise("github", *options, model=engine.ModelFailure("Cursor CLI is not installed", 0))
             self.assertEqual((code, report["inline_publication"], report["publication"], posts),
                              (2, "skipped", "posted-or-already-present", 1))
 
