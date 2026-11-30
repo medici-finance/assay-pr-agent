@@ -187,8 +187,13 @@ class PlanTests(unittest.TestCase):
             "import { parseInvoice } from \"../src/invoice\";": {"parseInvoice"},
             "import Foo from './foo'": {"Foo"},
             "} from \"../logging\";": set(),
-            "    \"log\"": set(),
-            "    ledger \"github.com/acme/ledger\"": {"ledger"},
+            # Ordinary code that only holds a string keeps it as a use: a query names its table.
+            "    \"SELECT id FROM orders \"": {"SELECT", "id", "FROM", "orders"},
+            "export const q = \"select * from orders\"": {"export", "const", "q", "select", "orders"},
+            "using (var cmd = new SqlCommand(\"SELECT * FROM Orders\", conn))":
+                {"var", "cmd", "new", "SqlCommand", "SELECT", "FROM", "Orders", "conn"},
+            "import com.example.UserRepository": {"UserRepository"},
+            "import a.b.Repo; // note": {"Repo"},
             "import com.acme.InvoiceService;": {"InvoiceService"},
             "import static com.acme.Util.helperFn;": {"helperFn"},
             "use crate::metrics::record;": {"record"},

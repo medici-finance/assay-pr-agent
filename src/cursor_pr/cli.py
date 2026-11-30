@@ -2434,7 +2434,8 @@ def offer_walkthrough(args, report, files, change):
     args.walkthrough_first = False
     project = getattr(args, "forge_project", None)
     mode = getattr(project, "walkthrough", "off")
-    if (mode == "off" or not args.change or not args.post or args.estimate or args.explain_dropped
+    if (mode == "off" or not getattr(args, "change", None) or not getattr(args, "post", False)
+            or getattr(args, "estimate", False) or getattr(args, "explain_dropped", False)
             or report.get("tier") != "regular" or getattr(args, "shepherd_evidence", False)):
         return
     try:

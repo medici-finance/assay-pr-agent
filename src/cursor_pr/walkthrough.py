@@ -61,9 +61,10 @@ IDENTIFIER = re.compile(r"[A-Za-z_$][\w$]*")
 # An import names a module, which is no use of a changed file's definitions: only the names it binds are.
 PY_IMPORT = re.compile(r"^\s*import\s+(.*)")
 PY_FROM = re.compile(r"^\s*from\s+\S+\s+import\s+(.*)")
-OTHER_IMPORT = re.compile(r"^\s*(?:import|export|use|using|#include|@import|package)\b|\brequire\s*\(|\bimport\s*\("
-                          # The closing line of a multi-line import, and a Go import block's lines.
-                          r"|\bfrom\s*[\"']|^\s*(?:[A-Za-z_]\w*\s+)?\"[^\"]*\"\s*$")
+# Only lines that are imports in their own shape: ordinary code that holds a string keeps it as a use.
+OTHER_IMPORT = re.compile(r"^\s*(?:import|#include|@import)\b|^\s*(?:pub\s+)?use\s+[\w:{]|^\s*using\s+[\w.]+\s*;"
+                          # A dynamic import, a require, and the closing `} from "x"` of a multi-line import.
+                          r"|\brequire\s*\(|\bimport\s*\(|\bfrom\s*[\"']")
 STRING = re.compile(r"\"[^\"]*\"|'[^']*'|`[^`]*`|<[\w./-]+>")
 # Names too common to say that one file uses another.
 COMMON = frozenset("""main init __init__ __main__ self this cls new get set run call test setUp tearDown setup
@@ -114,9 +115,12 @@ def used(text):
     if match := re.match(r"^\s*(?:pub\s+)?use\s+(.*)", text):
         # Rust `use a::b::c;` and `use a::{b, c};` bind what follows the last `::`.
         return match.group(1).rsplit("::", 1)[-1]
-    if match := re.match(r"^\s*(?:import|using)\s+(?:static\s+)?([\w.]+)\s*;\s*$", text):
-        # Java, Kotlin and C# bind the last segment of the path.
-        return match.group(1).rsplit(".", 1)[-1]
+    if match := re.match(r"^\s*(?:import|using)\s+(?:static\s+)?([\w.]+)\s*(;)?\s*(?://.*)?$", text):
+        # Java and C# (with `;`) and Kotlin, Scala or Swift (a capitalized last segment) bind the last
+        # segment of the path. Python's `import a.b` binds only the module, so it falls through.
+        last = match.group(1).rsplit(".", 1)[-1]
+        if match.group(2) or ("." in match.group(1) and last[:1].isupper()):
+            return last
     if match := PY_IMPORT.match(text):
         if not re.search(r"[{}*]|\bfrom\b", match.group(1)):
             # Python `import a.b as c` binds c; `import a.b` binds only the module.
