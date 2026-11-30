@@ -21,6 +21,7 @@ import hashlib
 import io
 import json
 import os
+import re
 from pathlib import Path
 import shlex
 import shutil
@@ -305,6 +306,9 @@ def materialize(case, directory, repositories, hidden=None, secrets=()):
         origin = repositories.get(spec["repository"])
         if origin is None:
             raise Unavailable(f"repository {spec['repository']!r} is not available: map it with --repository NAME=PATH")
+        if not all(re.fullmatch(r"[0-9a-f]{40}", spec[key]) for key in ("base", "head")):
+            # The schema says so too; checked again here, as these reach git's command line.
+            raise Unavailable("a Git case names its base and head by full commit ID")
         # Fetched by ID from the source's own upload-pack, which then serves an unadvertised commit too.
         git(repo, "fetch", "-q", "--no-tags", "--no-write-fetch-head",
             "--upload-pack", "git -c uploadpack.allowAnySHA1InWant=true upload-pack",
@@ -536,6 +540,8 @@ def run_case(case, label, stub, command, options, workdir, allowance):
         try:
             state = report.get("state")
             record.update(outcome=state if isinstance(state, str) and state else "failed", **observed(report))
+            if calls and record["estimated_input_tokens"] is None:
+                record["estimated_input_tokens"] = sum(call["estimated_input_tokens"] for call in calls)
             if len(calls) > record["model_invocations"]:
                 # A report that left out some of its calls still spent every one this replay saw.
                 record["model_invocations"] = len(calls)
@@ -1122,7 +1128,7 @@ def run_suite(args):
             "options": {"commands": wanted, "cases": args.cases or None, "history_signals": args.history_signals,
                         "pre_existing_advisories": args.pre_existing_advisories, "token_cap": args.token_cap,
                         "monthly_allowance": monthly, "cache": "reused" if args.cache_dir else "fresh",
-                        "max_input_tokens": args.max_input_tokens,
+                        "max_input_tokens": args.max_input_tokens, "price": args.price,
                         # The settings a real review took from the operator, which change what it checks and sends.
                         # The withheld identifiers are said to be set, never written out.
                         "settings": ({name: ("(set)" if name == "REVIEW_WITHHELD_IDENTIFIERS" else os.environ[name])
@@ -1186,7 +1192,8 @@ def compared(baseline, candidate, allow_partial=False):
     if replayed[0] != replayed[1]:
         # Only the replays both made are compared, scored again: a smaller selection is not a change in quality.
         shared = replayed[0] & replayed[1]
-        cards = [scorecard([run for run in results["runs"] if (run["case"], run["command"]) in shared])
+        cards = [scorecard([run for run in results["runs"] if (run["case"], run["command"]) in shared],
+                           tuple(results.get("options", {}).get("price") or ()) or None)
                  for results in (baseline, candidate)]
     rows = {}
     for name in sorted(set(cards[0]) | set(cards[1])):

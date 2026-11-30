@@ -208,6 +208,11 @@ class StubRunTests(unittest.TestCase):
                                     suite.stubs["regular-off-by-one"], "regular", options(), tmp, bench.Allowance(None))
         self.assertEqual(record["model_invocations"], 1)
         self.assertGreater(record["estimated_input_tokens"], 0)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+                bench, "observed", side_effect=lambda report: dict(real_observed(report), estimated_input_tokens=None)):
+            record = bench.run_case(suite.cases["regular-off-by-one"], suite.labels["regular-off-by-one"],
+                                    suite.stubs["regular-off-by-one"], "regular", options(), tmp, bench.Allowance(None))
+        self.assertGreater(record["estimated_input_tokens"], 0)
 
     def test_the_token_cap_skips_calls_and_says_so(self):
         suite = bench.load_suite(DEVELOPMENT)
@@ -536,6 +541,11 @@ class IsolationTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual([r["outcome"] for r in results["runs"]], ["failed", "reviewed", "reviewed"])
 
+    def test_a_git_case_names_its_commits_by_full_id(self):
+        row = case("x", source={"git": {"repository": "src", "base": "--upload-pack=touch /tmp/x", "head": "a" * 40}})
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(bench.Unavailable, "full commit ID"):
+            bench.materialize(row, tmp, {"src": Path(tmp)})
+
     def test_a_hook_environment_cannot_point_the_build_at_another_repository(self):
         with tempfile.TemporaryDirectory() as tmp:
             source, base, head, _ = self.source_repository(tmp)
@@ -780,6 +790,11 @@ class ScoringTests(unittest.TestCase):
         compared = bench.compare(whole, cut, allow_partial=True)
         # Only the replay both made is compared, so a smaller selection shows no change at all.
         self.assertEqual((compared["partial"], compared["shared_runs"], compared["changes"]["regular"]), (True, 1, {}))
+        priced = dict(whole, options={"price": [1.0, 2.0]})
+        priced_cut = dict(cut, options={"price": [1.0, 2.0]})
+        self.assertIn("estimated_usd_per_review",
+                      bench.compared(priced, dict(priced_cut, runs=[dict(run_of("a", 1), estimated_input_tokens=10)]),
+                                     True)["changes"]["regular"])
         subset = dict(results("x", 1), runs=[run_of("a", 1)])
         subset["scorecard"] = bench.scorecard(subset["runs"])
         self.assertTrue(bench.compare(whole, subset, allow_partial=True)["partial"])
