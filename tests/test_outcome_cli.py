@@ -418,9 +418,12 @@ class DispositionTests(unittest.TestCase):
     def test_an_unusable_account_name_falls_back_to_the_uid(self):
         self.post()
         finding, = self.run_cli()["findings"]
-        # The empty name comes first, on the fresh finding.
+        # The empty name comes first, on the fresh finding. Before each later row, another account's record
+        # replaces the previous row's, so no row can pass on the uid an earlier one recorded.
         for getuser in ({"return_value": ""}, {"return_value": "a\nb"}, {"return_value": "x" * 201}):
             with self.subTest(getuser=getuser), patch.object(outcome_cli.getpass, "getuser", **getuser):
+                self.mark(finding, "pending", "--by", "alice")
+                self.assertEqual(self.run_cli()["findings"][0]["recorded_by"], "alice")
                 self.mark(finding, "fixed")
                 listed, = self.run_cli()["findings"]
                 self.assertEqual(listed["recorded_by"], f"uid {os.getuid()}")

@@ -84,16 +84,19 @@ def say(message):
     # Cut on a character boundary, so that a long line still decodes.
     data = message.encode("utf-8", "replace")[:511].decode("utf-8", "ignore").encode("utf-8") + b"\n"
     try:
+        # Through the descriptor sys.stderr holds: none when this process was started with it closed, and
+        # then descriptor 2 may since have been reused for something else.
+        descriptor = sys.stderr.fileno()
         with selectors.DefaultSelector() as waiting:
             try:
-                waiting.register(2, selectors.EVENT_WRITE)
+                waiting.register(descriptor, selectors.EVENT_WRITE)
             except OSError:  # A regular file cannot be waited on, and never makes a write wait.
                 ready = True
             else:
                 ready = bool(waiting.select(SAY_SECONDS))
         if ready:
-            os.write(2, data)
-    except (OSError, ValueError):
+            os.write(descriptor, data)
+    except (AttributeError, OSError, ValueError):
         pass
 
 

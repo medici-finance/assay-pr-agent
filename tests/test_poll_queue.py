@@ -1188,6 +1188,24 @@ class SupervisorTests(unittest.TestCase):
                 self.assertEqual(process.returncode, self.ENDED)
                 self.assertTrue(gone(self.state / name))
 
+    def test_a_diagnostic_is_written_whole_to_stderr_and_never_to_a_reused_descriptor(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("supervise_under_test", poll.SUPERVISOR)
+        supervise = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(supervise)
+        read, write = os.pipe()
+        self.addCleanup(os.close, read)
+        with open(write, "w", closefd=True) as stderr, patch.object(supervise.sys, "stderr", stderr):
+            supervise.say("cursor-review: " + "\u00e9" * 400)  # Over 511 bytes, cut between characters.
+        written = os.read(read, 4096)
+        self.assertLessEqual(len(written), 512)
+        self.assertTrue(written.decode("utf-8").startswith("cursor-review: \u00e9"))
+        self.assertTrue(written.endswith(b"\n"))
+        # Started with stderr closed, sys.stderr is None and descriptor 2 may belong to something else.
+        with patch.object(supervise.sys, "stderr", None), patch.object(supervise.os, "write") as wrote:
+            supervise.say("cursor-review: the review was stopped")
+        wrote.assert_not_called()
+
     def test_review_is_ended_even_when_nobody_reads_the_diagnostics(self):
         # The supervisor's stderr is a pipe that is full and whose reader does not read.
         reader, writer = os.pipe()
