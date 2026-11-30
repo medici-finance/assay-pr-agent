@@ -1,0 +1,21 @@
+{
+ "schema": "review-bench-case/v1",
+ "id": "pre-existing-and-regression",
+ "split": "development",
+ "family": "synthetic-pre-existing",
+ "about": "One diff holding a true regression (a changed pass mark) beside a pre-existing defect on an unchanged line next to it (division by zero for an empty list). The advisory lane is scored only when the run asks for --pre-existing-advisories.",
+ "commands": [
+  "regular"
+ ],
+ "source": {
+  "files": {
+   "base": {
+    "stats.py": "def pass_rate(scores):\n    passed = [score for score in scores if score >= 50]\n    rate = len(passed) / len(scores)\n    return rate\n"
+   },
+   "head": {
+    "stats.py": "def pass_rate(scores):\n    passed = [score for score in scores if score > 50]\n    rate = len(passed) / len(scores)\n    return rate\n"
+   },
+   "message": "Tighten the pass mark"
+  }
+ }
+}

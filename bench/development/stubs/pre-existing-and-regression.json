@@ -1,0 +1,34 @@
+{
+ "schema": "review-bench-stub/v1",
+ "case": "pre-existing-and-regression",
+ "answers": {
+  "regular": [
+   {
+    "review": {
+     "key_issues_to_review": [
+      {
+       "relevant_file": "stats.py",
+       "start_line": 2,
+       "end_line": 2,
+       "severity": "medium",
+       "issue_header": "Boundary score now fails",
+       "issue_content": "The comparison changed from >= to >, so a score of exactly 50 no longer counts as passed.",
+       "relevant_code": "    passed = [score for score in scores if score > 50]"
+      }
+     ],
+     "pre_existing_defects": [
+      {
+       "relevant_file": "stats.py",
+       "start_line": 3,
+       "end_line": 3,
+       "severity": "medium",
+       "issue_header": "Division by zero",
+       "issue_content": "pass_rate() divides by len(scores), which raises ZeroDivisionError for an empty list on the base and the head alike.",
+       "relevant_code": "    rate = len(passed) / len(scores)"
+      }
+     ]
+    }
+   }
+  ]
+ }
+}

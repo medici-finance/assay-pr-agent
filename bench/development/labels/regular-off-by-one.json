@@ -1,0 +1,19 @@
+{
+ "schema": "review-bench-label/v1",
+ "case": "regular-off-by-one",
+ "defects": [
+  {
+   "id": "D1",
+   "path": "app.py",
+   "lines": [
+    3,
+    4
+   ],
+   "severity": "high",
+   "note": "items[len(items)] raises IndexError on every call."
+  }
+ ],
+ "later_fix": {
+  "note": "Synthetic: the fix restores the bound."
+ }
+}

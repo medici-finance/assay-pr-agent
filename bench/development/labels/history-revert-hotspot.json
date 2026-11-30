@@ -1,0 +1,13 @@
+{
+ "schema": "review-bench-label/v1",
+ "case": "history-revert-hotspot",
+ "defects": [],
+ "advisories": {
+  "history-signals": [
+   {
+    "path": "limits.py",
+    "kind": "revert-history"
+   }
+  ]
+ }
+}

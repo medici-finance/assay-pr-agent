@@ -1,0 +1,24 @@
+{
+ "schema": "review-bench-case/v1",
+ "id": "pr-163-follow-up",
+ "split": "development",
+ "family": "assay-pr-agent#163",
+ "about": "Head of merged pull request #163 of this repository, whose deployed review raised a finding fixed later. The title is the one the change carried; its description is left out because it was edited after review.",
+ "commands": [
+  "regular",
+  "mid",
+  "max"
+ ],
+ "source": {
+  "git": {
+   "repository": "self",
+   "base": "da2150982699e1bbf8e77c33db64365b89dc3874",
+   "head": "85b393b708c36d2548dc46315f10df5e0bc54e2c"
+  }
+ },
+ "context": {
+  "title": "Show model-identified pre-existing defects in the opt-in advisory lane",
+  "target_is_default_branch": true
+ },
+ "history_cutoff": "85b393b708c36d2548dc46315f10df5e0bc54e2c"
+}
