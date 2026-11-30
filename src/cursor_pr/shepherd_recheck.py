@@ -38,6 +38,8 @@ def policy(project, settings, state=None):
         "shepherd-recheck/v2", project.key, project.visibility, sorted(project.requesters),
         project.go_analysis, project.scanner_ci, bool(history.interval()), review_parameters(state, settings),
         engine.RUBRIC_ID, hashlib.sha256(governance.RUBRIC.encode()).hexdigest(),
+        # The opt-in history signals change the prompt. Off, the fingerprint is the one it was before them.
+        *(["history-signals"] if os.getenv("REVIEW_HISTORY_SIGNALS") == "1" else []),
     ], sort_keys=True).encode()).hexdigest()
 
 
