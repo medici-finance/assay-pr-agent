@@ -413,17 +413,44 @@ def python_run(rows, start, end, whole_file):
     return [(line_of[line], kind) for line, kind in sorted(results.items()) if line in line_of]
 
 
+TRIPLES = ('"""', "'''")
+# What can stand right before a string that opens on this line, once a string prefix (r, b, f, u, rb, br, fr,
+# rf, in any case) is set aside.
+OPENS_AFTER = ("=", "(", "[", "{", ",", ":", "return", "yield", "+", "%", "in", "and", "or", "not", "lambda")
+
+
+def opens_here(text, at):
+    """Whether the triple quote at text[at] plainly opens a string: it starts the line with text after it, as a
+    docstring does, or follows an operator or keyword, a string prefix aside."""
+    before = re.sub(r"(?i)(?:^|(?<=[^\w]))(?:rb|br|fr|rf|[rbfu])$", "", text[:at]).rstrip()
+    if not before:
+        return bool(text[at + 3:].strip())
+    return before.endswith(OPENS_AFTER)
+
+
 def quoted_elsewhere(value):
-    """Whether a row holds a triple quote anywhere but where a docstring or string opens or closes: inside an
-    ordinary string or a comment it would upset the count, so the rows after it are not read."""
+    """Whether a row holds a triple quote anywhere but where a string opens or closes: inside an ordinary string
+    or a comment it would upset the count, so the rows from it onward are not read."""
     text = value.strip()
-    for mark in ('"""', "\'\'\'"):
+    for mark in TRIPLES:
         at = text.find(mark)
         while at >= 0:
-            opens_or_closes = at == 0 or at + 3 == len(text) or text[:at].rstrip().endswith(("=", "(", ",", "return"))
-            if not opens_or_closes:
+            closes = at + 3 == len(text) or not text[at + 3:].strip() or text[at + 3:].lstrip().startswith(
+                (")", "]", "}", ",", ".", "%", "+", "#"))
+            if not (opens_here(text, at) or closes):
                 return True
             at = text.find(mark, at + 3)
+    return False
+
+
+def starts_inside(kept, mark):
+    """Whether a hunk whose rows hold an odd number of `mark` begins inside such a string: its first one does
+    not plainly open a string, so it is taken to close one opened above the hunk."""
+    for value in kept:
+        text = value.strip()
+        at = text.find(mark)
+        if at >= 0:
+            return not opens_here(text, at)
     return False
 
 
@@ -432,30 +459,44 @@ def python_stubs(file):
     for hunk in hunks(file):
         rows = list(hunk)
         whole_file = file.status == "added" or (hunk.source_start == 0 and hunk.source_length == 0)
-        # An odd number of triple quotes in the rows the hunk keeps means it starts or ends inside a string it
-        # does not show whole, such as a docstring opened above it: no run in it can be placed, so none is read.
-        kept = [row.value for row in rows if not row.is_removed]
-        if (sum(value.count('"""') for value in kept) % 2 or sum(value.count("\'\'\'") for value in kept) % 2
-                or any(quoted_elsewhere(value) for value in kept)):
+        if whole_file:
+            # The whole content is visible, so each run's string context is the parser's to judge.
+            index = 0
+            while index < len(rows):
+                start = index
+                while index < len(rows) and rows[index].is_added:
+                    index += 1
+                if index > start:
+                    found.extend(python_run(rows, start, index, True))
+                else:
+                    index += 1
             continue
-        index, quotes, ambiguous = 0, 0, False
+        kept = [row.value for row in rows if not row.is_removed]
+        # A kind of triple quote that the hunk holds an odd number of times starts or ends a string the hunk
+        # does not show whole. When its first one does not plainly open a string, the hunk starts inside one.
+        inside = {mark: sum(value.count(mark) for value in kept) % 2 == 1 and starts_inside(kept, mark)
+                  for mark in TRIPLES}
+        index, ambiguous = 0, False
         while index < len(rows):
-            if not rows[index].is_added:
-                if not rows[index].is_removed:
-                    quotes += rows[index].value.count('"""') + rows[index].value.count("\'\'\'")
-                    ambiguous = ambiguous or quoted_elsewhere(rows[index].value)
+            row = rows[index]
+            if not row.is_added:
+                if not row.is_removed:
+                    ambiguous = ambiguous or quoted_elsewhere(row.value)
+                    for mark in TRIPLES:
+                        inside[mark] ^= row.value.count(mark) % 2 == 1
                 index += 1
                 continue
             start = index
             while index < len(rows) and rows[index].is_added:
-                quotes += rows[index].value.count('"""') + rows[index].value.count("\'\'\'")
                 index += 1
-            ambiguous_before = ambiguous
-            ambiguous = ambiguous or any(quoted_elsewhere(row.value) for row in rows[start:index])
-            # A run the hunk shows inside an open triple-quoted string is text, such as a code template.
-            opened = (quotes - sum(row.value.count('"""') + row.value.count("\'\'\'") for row in rows[start:index])) % 2
-            if not opened and not ambiguous_before:
-                found.extend(python_run(rows, start, index, whole_file))
+            # Read a run only when the string context before it is known and outside every string; from the
+            # first ambiguous triple quote on, nothing more in the hunk is read.
+            if not ambiguous and not any(inside.values()):
+                found.extend(python_run(rows, start, index, False))
+            for value in (item.value for item in rows[start:index]):
+                ambiguous = ambiguous or quoted_elsewhere(value)
+                for mark in TRIPLES:
+                    inside[mark] ^= value.count(mark) % 2 == 1
     return [{"check": "stub", "path": file.path, "line": line, "kind": kind} for line, kind in found]
 
 
@@ -607,10 +648,10 @@ def check(files, title, description, kind):
         result["description"] = kind
     else:
         claim = tests_claim(title, description)
-        # A deleted test file is not evidence that tests were added or updated, but any file whose patch is
-        # missing, a removed one included, could hold the tests: then nothing shows they are absent.
+        # A deleted test file is not evidence that tests were added or updated.
         present = [f for f in files if f.status not in ("removed", "deleted", "D")]
-        unread = any(f.absent and not f.known_no_text for f in files)
+        # A removed file's patch can only show removals: only a surviving file without one leaves doubt.
+        unread = any(f.patch_unavailable for f in present)
         if claim is not None and not unread and not any(is_test(f.path) or INLINE_TEST.search(f.patch or "")
                                                         for f in present):
             advisories.append({"check": "tests-claimed", "claim": claim[:CLAIM_CHARS],

@@ -71,10 +71,14 @@ class TestsClaimedTests(unittest.TestCase):
         result = claims.check(files, 'Revert "Add tests for the parser"', "Reverts owner/repo#123", "author")
         self.assertEqual(checks(result, "tests-claimed"), [])
 
-    def test_follow_ups_from_164_a_removed_file_without_a_patch_blocks_the_claim(self):
-        files = [added("src/app/cache.py", "x = 1"), source.File("src/app/old.py", "", "removed", absent=True)]
-        result = claims.check(files, "Fix cache", "Adds regression tests.", "author")
-        self.assertEqual(checks(result, "tests-claimed"), [])
+    def test_follow_ups_from_164_only_a_surviving_file_without_a_patch_blocks_the_claim(self):
+        # A removed file's patch can only show removals, so its absence leaves no doubt about added tests.
+        removed = [added("src/app/cache.py", "x = 1"), source.File("src/app/old.py", "", "removed", absent=True)]
+        self.assertEqual(len(checks(claims.check(removed, "Fix cache", "Adds regression tests.", "author"),
+                                    "tests-claimed")), 1)
+        kept = [added("src/app/cache.py", "x = 1"), source.File("src/app/big.py", "", "modified", absent=True)]
+        self.assertEqual(checks(claims.check(kept, "Fix cache", "Adds regression tests.", "author"),
+                                "tests-claimed"), [])
 
     def test_follow_ups_from_164_only_a_test_files_own_name_or_a_source_file_anchors_scope(self):
         for title, description, files in (
@@ -97,6 +101,21 @@ class TestsClaimedTests(unittest.TestCase):
             with self.subTest(title=title):
                 result = claims.check(files, title, description, "author")
                 self.assertEqual(checks(result, "scope"), [])
+
+    def test_follow_ups_from_176_runs_before_a_known_string_opening_are_read(self):
+        # The hunk ends inside a string its last visible row opens: the run above it is known code.
+        patch_text = ("@@ -5,2 +5,4 @@\n+def total(items) -> int:\n+    pass\n" + ' HELP = """\n'
+                      + "     Usage: total ITEMS\n")
+        self.assertEqual(stub_kinds(source.File("app/a.py", patch_text, "modified")),
+                         [("app/a.py", 5, "a new function whose whole body is pass")])
+
+    def test_follow_ups_from_176_a_new_file_with_a_prefixed_string_is_read(self):
+        new = added("app/b.py", 'PATTERN = r"""', "  [a-z]+", '"""', "", "def total(items) -> int:", "    pass")
+        self.assertEqual(stub_kinds(new), [("app/b.py", 5, "a new function whose whole body is pass")])
+        prefixed = ("@@ -1,2 +1,4 @@\n" + ' PATTERN = rb"""x"""\n' + "+def total(items) -> int:\n+    pass\n"
+                    + " X = 1\n")
+        self.assertEqual(stub_kinds(source.File("app/c.py", prefixed, "modified")),
+                         [("app/c.py", 2, "a new function whose whole body is pass")])
 
     def test_follow_ups_from_164_mixed_triple_quotes_leave_the_hunk_unread(self):
         patch_text = ('@@ -10,4 +10,6 @@\n     Example:\n+    # TODO: implement parsing\n     """\n'
