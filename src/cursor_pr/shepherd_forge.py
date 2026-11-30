@@ -52,6 +52,20 @@ class Budget:
         return self.until
 
 
+def run_bounded(coroutine):
+    """Run one coroutine in a loop of its own and close it without waiting for its executor. asyncio.run
+    would wait there for name resolution, which runs in that executor and outlives a cancelled read; the
+    lookup thread holds no connection and ends at the resolver's own timeout."""
+    loop = asyncio.new_event_loop()
+    try:
+        return loop.run_until_complete(coroutine)
+    finally:
+        try:
+            loop.run_until_complete(loop.shutdown_asyncgens())
+        finally:
+            loop.close()  # Shuts the default executor down without waiting.
+
+
 class Pending(Exception):
     """The targeted results could not all be read within the snapshot's time budget."""
 
@@ -159,7 +173,10 @@ class Forge:
 
     def targeted_client(self, timeout):
         """A client of its own for one targeted read, in that read's own event loop."""
-        return httpx.AsyncClient(**dict(self.client_options, timeout=timeout))
+        options = dict(self.client_options)
+        if timeout is not None:
+            options["timeout"] = timeout
+        return httpx.AsyncClient(**options)
 
     def request(self, url, *, timeout=None, deadline=None, **body):
         if deadline is None:
@@ -167,7 +184,7 @@ class Forge:
         # A targeted read runs as one task in a short-lived event loop, bounded by the deadline. Cancelling
         # it at the deadline closes its connection inside that loop, whether its headers or its body were
         # still arriving: nothing outlives the read.
-        return asyncio.run(self.read_until(url, deadline, timeout, body))
+        return run_bounded(self.read_until(url, deadline, timeout, body))
 
     async def read_until(self, url, deadline, timeout, body):
         remaining = deadline - time.monotonic()
@@ -175,7 +192,7 @@ class Forge:
             raise Pending
         try:
             async with asyncio.timeout(remaining):
-                async with self.targeted_client(httpx.USE_CLIENT_DEFAULT if timeout is None else timeout) as client:
+                async with self.targeted_client(timeout) as client:
                     async with client.stream("POST" if body else "GET", url, json=body or None) as response:
                         response.raise_for_status()
                         if 'rel="next"' in response.headers.get("link", "") or response.headers.get("x-next-page"):

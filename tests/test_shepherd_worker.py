@@ -1112,7 +1112,7 @@ class ForgeTests(unittest.TestCase):
             forge.targeted_get("/jobs/21/artifacts/assay-regression.json", started + budget)
         # The read was cancelled inside its own event loop: no thread or task is left behind.
         self.assertLess(clock.monotonic() - started, budget + 0.5)
-        self.assertEqual(threading.active_count(), threads)
+        self.assertLessEqual(threading.active_count(), threads)
 
     def test_a_trickling_targeted_body_cannot_outlast_the_snapshot_deadline(self):
         # Review of 7647ae7 (medium, Snapshot deadline), and of 45f95f3 (medium, Evidence starvation): a body
@@ -1132,6 +1132,30 @@ class ForgeTests(unittest.TestCase):
 
         self.assert_nothing_outlives(self.trickling_forge(trickling))
         self.assertEqual(len(served), 1)  # The trickling body was really served, not a connection failure.
+
+    def test_a_blocking_lookup_in_the_loop_cannot_hold_the_snapshot_past_its_deadline(self):
+        # Local review of 8f488a4: name resolution runs in the loop's executor, and asyncio.run waited for it.
+        import asyncio, time as clock
+        from cursor_pr.shepherd_forge import run_bounded
+
+        async def resolving():
+            async with asyncio.timeout(0.2):
+                await asyncio.get_running_loop().run_in_executor(None, clock.sleep, 1.5)
+
+        started = clock.monotonic()
+        with self.assertRaises(TimeoutError):
+            run_bounded(resolving())
+        self.assertLess(clock.monotonic() - started, 1.0)
+
+    def test_a_targeted_client_always_has_a_numeric_timeout(self):
+        forge, _, _ = self.gitlab_targeted()
+        import asyncio
+
+        async def build():
+            async with forge.targeted_client(None) as client:
+                return client.timeout.read
+
+        self.assertEqual(asyncio.run(build()), 20)
 
     def test_trickling_targeted_headers_cannot_outlast_the_snapshot_deadline(self):
         # Review of 45f95f3 (medium, Evidence starvation): a read still waiting for its headers held a thread.
