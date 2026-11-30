@@ -230,6 +230,7 @@ class ShepherdIntakeTests(unittest.TestCase):
         command.assert_called_once()
         argv = command.call_args.args[0]
         self.assertNotIn("--post", argv)
+        self.assertIn("--shepherd-evidence", argv)
         self.assertEqual(argv[argv.index("--expected-head") + 1], self.head)
         self.assertEqual(argv[argv.index("--max-input-tokens") + 1], "123")
         self.assertEqual(command.call_args.kwargs["env"]["REVIEW_FORGE_STATUS"], "0")
@@ -242,9 +243,27 @@ class ShepherdIntakeTests(unittest.TestCase):
             dict(path="demo", findings=[evidence])])
         def receipt(**overrides):
             return private_result(json.dumps(result | overrides), self.head)
-        self.assertEqual(receipt()["findings"][0]["title"], "lint")
+        finding, = receipt()["findings"]
+        self.assertEqual(finding["title"], "lint")
+        self.assertEqual(finding["provenance"]["source"], "scanner")
         self.assertEqual(receipt(dropped=[{"reason": "unverified"}])["state"], "partial")
         self.assertEqual(receipt(head="c"*40)["state"], "failed")
+
+    def test_model_quote_cannot_claim_the_independent_verifier_result(self):
+        from cursor_pr.shepherd_evidence import corroborated
+        finding = dict(path="src/service.go", line=8, end_line=8, title="nil", message="check nil",
+                       evidence="verified", verification_status="confirmed")
+        report = dict(head=self.head, state="reviewed", findings=[finding], checks=[])
+        def found(**overrides):
+            return private_result(json.dumps(report | overrides), self.head)["findings"][0]
+        quote = found()
+        self.assertEqual(quote["provenance"]["quote_match"], "verified")
+        self.assertNotIn("verification", quote["provenance"])
+        self.assertFalse(corroborated(quote, self.head, ""))
+        self.assertFalse(corroborated(found(verification={"state": "filtered"}), self.head, ""))
+        confirmation = found(verification={"state": "filtered"}, passes=[{"name": "verification", "state": "called"}])
+        self.assertTrue(corroborated(confirmation, self.head, ""))
+        self.assertFalse(corroborated(confirmation, "d" * 40, ""))
 
     def test_refuses_world_accessible_or_symlinked_queue(self):
         loose = self.path / "loose"
@@ -298,7 +317,8 @@ class ShepherdIntakeTests(unittest.TestCase):
         rows = [dict(path="x", line=i,end_line=i,title="issue",message="reason") for i in range(1, 102)]
         result = private_result(json.dumps(dict(head=self.head, state="reviewed", checks=[], findings=rows)), self.head)
         self.assertEqual(result["state"], "partial")
-        self.assertEqual(result["findings"], rows[:100])
+        provenance = {"source": "model", "head": self.head}
+        self.assertEqual(result["findings"], [dict(item, provenance=provenance) for item in rows[:100]])
         self.assertEqual(result["omitted_findings"], 1)
 
     def test_timeout_keeps_interrupted_receipt(self):
@@ -308,7 +328,8 @@ class ShepherdIntakeTests(unittest.TestCase):
         rows = [dict(path="x", line=1,end_line=1,title="issue",message="x" * 140000)]
         rows.extend(dict(path="x", line=i,end_line=i,title="issue", message="reason") for i in range(2, 102))
         result = private_result(json.dumps(dict(head=self.head, state="reviewed", checks=[], findings=rows)), self.head)
-        self.assertEqual(result["findings"], rows[1:])
+        provenance = {"source": "model", "head": self.head}
+        self.assertEqual(result["findings"], [dict(item, provenance=provenance) for item in rows[1:]])
         self.assertEqual(result["omitted_findings"], 1)
 
     def test_handoff_cannot_expose_reviewer_state_by_mounting_its_parent(self):
