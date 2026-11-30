@@ -1409,10 +1409,11 @@ MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/+-]{0,63}(?:\[[0-9a-z]{1,8}\]
 MAX_REPORTED_MODELS = 4
 
 
-def reported_models(raw, backend="cursor"):
+def reported_models(raw, backend="cursor", model=None):
     """The model names one successful provider result reports, if any: Claude Code's `modelUsage` keys and the
     Cursor CLI's `Auto routed to` notice. Codex reports none. Each name must look like a model ID. The notice
-    sits in the answer text, so it is read only from the Cursor CLI, which writes it there."""
+    sits in the answer text, so it is read only from the Cursor CLI in Auto mode (no model, or `auto`), the only
+    case in which the CLI writes it there."""
     try:
         value = json.loads(raw)
         text = value.get("result")
@@ -1420,7 +1421,8 @@ def reported_models(raw, backend="cursor"):
     except (ValueError, AttributeError, RecursionError):
         return []
     names = list(usage) if isinstance(usage, dict) else []
-    if backend == "cursor" and isinstance(text, str) and (routed := re.match(r"^> Auto routed to ([^\r\n]+)\r?\n", text.strip())):
+    auto = not model or model.strip().lower() == "auto"
+    if backend == "cursor" and auto and isinstance(text, str) and (routed := re.match(r"^> Auto routed to ([^\r\n]+)\r?\n", text.strip())):
         names.append(routed.group(1).strip())
     found = []
     for name in names:
@@ -1530,7 +1532,7 @@ def invoke(prompt, model, anchors, limit=MAX_FINDINGS, timeout=120, *, verificat
     except (ReviewError, ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError) as err:
         raise ModelFailure(f"{label} returned an invalid review: " + type(err).__name__,
                             failure_usage(response.stdout)) from err
-    if isinstance(result, dict) and (reported := reported_models(response.stdout, backend)):
+    if isinstance(result, dict) and (reported := reported_models(response.stdout, backend, model)):
         # Cached with the answer, so a cache hit names the model that wrote it.
         result["models"] = reported
     return result

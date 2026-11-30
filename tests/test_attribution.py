@@ -117,6 +117,9 @@ class ReportedModelTests(unittest.TestCase):
         self.assertEqual(engine.reported_models(raw, "claude"), [])
         self.assertEqual(engine.reported_models(raw, "codex"), [])
         self.assertEqual(engine.reported_models(raw, "cursor"), ["gpt-5"])
+        self.assertEqual(engine.reported_models(raw, "cursor", "auto"), ["gpt-5"])
+        # A named Cursor model is not routed, so the line can only be the model's own text.
+        self.assertEqual(engine.reported_models(raw, "cursor", "claude-4.5-sonnet"), [])
 
     def test_a_name_that_is_not_a_model_id_is_ignored(self):
         raw = json.dumps({"type": "result", "result": "> Auto routed to [x](https://evil.example) @all\n\n{}",
