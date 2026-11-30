@@ -546,9 +546,12 @@ class AutomaticPreferenceTests(unittest.TestCase):
         self.tick([self.note("/review unsubscribe", 1)], project=project)
         self.assertEqual(("stopped", 9), self.jobs.auto_preference(project, 3))
         for state in (False, None):  # The change's own read says open, or cannot be made.
+            self.change_closed.reset_mock()
             self.change_closed.return_value = state
+            self.jobs.confirmed_open.clear()  # Each case gets its own read, past the back-off.
             with patch("cursor_pr.discovery.open_changes", return_value=([], True)):
                 poll_project(project, self.jobs, self.since[project.key])
+            self.change_closed.assert_called_once()
             self.assertEqual(("stopped", 9), self.jobs.auto_preference(project, 3))
             with closing(sqlite3.connect(self.jobs.path)) as db:
                 self.assertFalse(auto_preferences.boundary_pending(db, project, 3))
