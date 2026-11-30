@@ -42,10 +42,24 @@ if [ "$mode" = promote ]; then
     unshallow=
     [ "$(git rev-parse --is-shallow-repository)" = true ] && unshallow=--unshallow
     deadline=$(( $(date +%s) + ${PROMOTE_WAIT_SECONDS:-7200} ))
+    # Every registry request is bounded, so one hung connection cannot use up the deadline.
+    curl_limits="--connect-timeout 10 --max-time 60"
+    # FETCH_TOKEN (the job's read token) goes to git as a header for these fetches only;
+    # nothing is written to the repository's config.
+    fetch_auth=
+    if [ -n "${FETCH_TOKEN:-}" ]; then
+        fetch_auth="http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$FETCH_TOKEN" | base64 | tr -d '\n')"
+    fi
     # Fetch main and the one tag (three tries: a passing network error is not a verdict).
     fetch_refs() {
         for attempt in 1 2 3; do
-            git fetch --quiet --no-tags $unshallow origin "+refs/heads/main:refs/remotes/origin/main" \
+            if [ -n "$fetch_auth" ]; then
+                set -- -c "$fetch_auth"
+            else
+                set --
+            fi
+            # shellcheck disable=SC2086  # $unshallow is empty or one flag
+            git "$@" fetch --quiet --no-tags $unshallow origin "+refs/heads/main:refs/remotes/origin/main" \
                 "+refs/tags/$REF_NAME:refs/promote/tag" && { unshallow=; return 0; }
             [ "$attempt" = 3 ] || sleep "${PROMOTE_POLL_SECONDS:-30}"
         done
@@ -78,7 +92,8 @@ if [ "$mode" = promote ]; then
     # Registry tokens are short-lived and the wait can be long: a fresh one for each request.
     # An empty token (a passing token-endpoint error) is retried like a 5xx below.
     fresh_token() {
-        token=$(curl -fsS -u "$REGISTRY_USER:$REGISTRY_TOKEN" \
+        # shellcheck disable=SC2086  # $curl_limits is two fixed options
+        token=$(curl $curl_limits -fsS -u "$REGISTRY_USER:$REGISTRY_TOKEN" \
             "$registry/token?service=$host&scope=repository:$path:pull,push" 2>/dev/null |
             sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p') || token=
     }
@@ -94,7 +109,8 @@ if [ "$mode" = promote ]; then
     while :; do
         fresh_token
         if [ -n "$token" ]; then
-            status=$(curl -sS -H "Authorization: Bearer $token" -H "Accept: $accept" -D "$work/headers" \
+            # shellcheck disable=SC2086
+            status=$(curl $curl_limits -sS -H "Authorization: Bearer $token" -H "Accept: $accept" -D "$work/headers" \
                 -o "$work/manifest" -w '%{http_code}' "$registry/v2/$path/manifests/sha-$COMMIT_SHA") || status=000
         else
             status=000
@@ -112,8 +128,11 @@ if [ "$mode" = promote ]; then
             exit 1
         fi
         if [ "$(date +%s)" -ge "$deadline" ]; then
-            echo "$IMAGE_REPOSITORY:sha-$COMMIT_SHA was not published by main in time (main builds only" >&2
-            echo "the newest of several quick pushes); nothing promoted" >&2
+            echo "$IMAGE_REPOSITORY:sha-$COMMIT_SHA was not published by main in time; nothing promoted." >&2
+            echo "Recovery: if $COMMIT_SHA is main's head, run the image's publish workflow on main" >&2
+            echo "(workflow_dispatch: 'Publish review container' or 'Publish Laya service container')," >&2
+            echo "then re-run this promotion. Otherwise main skipped this commit; tag one whose" >&2
+            echo "sha-<commit> image exists." >&2
             exit 1
         fi
         sleep "${PROMOTE_POLL_SECONDS:-30}"
@@ -130,7 +149,8 @@ if [ "$mode" = promote ]; then
     fresh_token
     [ -n "$token" ] || { echo "no registry token" >&2; exit 1; }
     # The same bytes under the alias: the digest cannot change.
-    curl -fsS -X PUT -H "Authorization: Bearer $token" -H "Content-Type: $kind" \
+    # shellcheck disable=SC2086
+    curl $curl_limits -fsS -X PUT -H "Authorization: Bearer $token" -H "Content-Type: $kind" \
         --data-binary "@$work/manifest" -D "$work/put" -o /dev/null "$registry/v2/$path/manifests/$alias"
     stored=$(tr -d '\r' < "$work/put" | sed -n 's/^[Dd]ocker-[Cc]ontent-[Dd]igest:[[:space:]]*//p')
     if [ "$stored" != "$digest" ]; then

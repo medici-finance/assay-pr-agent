@@ -256,6 +256,36 @@ class PromotionTests(unittest.TestCase):
         self.assertNotEqual(run.returncode, 0)
         self.assertEqual(self.registry.puts, [])
 
+    def test_the_fetch_token_is_sent_only_with_the_fetch(self):
+        # FETCH_TOKEN reaches git as a per-command extraheader on the fetches, and on no other
+        # git command; nothing is written to the repository's config.
+        import base64
+        self.publish_sha(self.on_main)
+        bin_dir = os.path.join(self.tmp.name, "bin")
+        os.mkdir(bin_dir)
+        log = os.path.join(self.tmp.name, "git-calls")
+        real = shutil.which("git")
+        with open(os.path.join(bin_dir, "git"), "w") as wrapper:
+            wrapper.write('#!/bin/sh\nprintf "%%s\\n" "$*" >> %s\nexec %s "$@"\n' % (log, real))
+        os.chmod(os.path.join(bin_dir, "git"), 0o755)
+        run = self.promote("v1.2.3", self.on_main, FETCH_TOKEN="read-token",
+                           PATH=bin_dir + os.pathsep + os.environ["PATH"])
+        self.assertEqual(run.returncode, 0, run.stderr)
+        header = "http.extraheader=AUTHORIZATION: basic " + base64.b64encode(b"x-access-token:read-token").decode()
+        calls = open(log).read().splitlines()
+        fetches = [c for c in calls if " fetch " in c]
+        self.assertTrue(fetches)
+        for call in calls:
+            self.assertEqual(header in call, call in fetches, call)
+        config = subprocess.run(["git", "-C", self.work, "config", "--list"], capture_output=True, text=True).stdout
+        self.assertNotIn("extraheader", config)
+
+    def test_a_timeout_names_the_recovery(self):
+        run = self.promote("v1.2.3", self.on_main)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("workflow_dispatch", run.stderr)
+        self.assertIn("re-run", run.stderr)
+
     def test_a_tag_off_main_is_refused(self):
         self.publish_sha(self.off_main)
         run = self.promote("v9.9.9", self.off_main)
@@ -306,30 +336,44 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(promote[True], {"workflow_run": {"workflows": ["Release tag pushed"],
                                                           "types": ["completed"]}})
         self.assertEqual(promote["permissions"], {"contents": "read"})
-        [job] = promote["jobs"].values()
-        condition = re.sub(r"\s+", " ", job["if"])
-        self.assertIn("github.event.workflow_run.event == 'push'", condition)
-        self.assertIn("github.event.workflow_run.conclusion == 'success'", condition)
-        self.assertEqual(job["permissions"], {"contents": "read", "packages": "write"})
-        checkout = job["steps"][0]
-        self.assertTrue(checkout["uses"].startswith("actions/checkout@"))
-        self.assertEqual(checkout["with"]["fetch-depth"], 0, "the ancestry check walks main's history")
-        self.assertLessEqual(job["timeout-minutes"], 300)
-        self.assertNotIn("ref", checkout.get("with", {}), "check out the default branch, never the tag")
-        self.assertFalse(checkout["with"]["persist-credentials"])
-        steps = [s for s in job["steps"] if "ci/publish-image.sh" in s.get("run", "")]
-        # One step per image, the second running even if the first failed: a missing build of
-        # one image does not stop the other's promotion.
-        self.assertEqual([s["env"]["IMAGE_SUFFIX"] for s in steps], ["", "-laya"])
-        self.assertEqual(steps[1]["if"], "${{ !cancelled() }}")
-        for step in steps:
-            self.assertEqual(step["env"]["PUBLISH_MODE"], "promote")
-            self.assertEqual(step["env"]["REF_NAME"], "${{ github.event.workflow_run.head_branch }}")
-            self.assertEqual(step["env"]["COMMIT_SHA"], "${{ github.event.workflow_run.head_sha }}")
-            # Payload values reach the shell only through env, never interpolated into the script.
-            self.assertNotIn("${{", step["run"])
-            self.assertIn('IMAGE_REPOSITORY="ghcr.io/${GITHUB_REPOSITORY,,}${IMAGE_SUFFIX}" ci/publish-image.sh',
-                          step["run"])
+        # One job per image, each with its own timeout: a hang on one cannot starve the other.
+        self.assertEqual(sorted(promote["jobs"]), ["laya", "reviewer"])
+        for name, suffix in (("reviewer", ""), ("laya", "-laya")):
+            with self.subTest(name):
+                job = promote["jobs"][name]
+                condition = re.sub(r"\s+", " ", job["if"])
+                self.assertIn("github.event.workflow_run.event == 'push'", condition)
+                self.assertIn("github.event.workflow_run.conclusion == 'success'", condition)
+                self.assertEqual(job["permissions"], {"contents": "read", "packages": "write"})
+                self.assertLessEqual(job["timeout-minutes"], 150)
+                self.assertNotIn("needs", job)
+                checkout = job["steps"][0]
+                self.assertTrue(checkout["uses"].startswith("actions/checkout@"))
+                self.assertNotIn("ref", checkout["with"], "check out the default branch, never the tag")
+                self.assertFalse(checkout["with"]["persist-credentials"])
+                self.assertEqual(checkout["with"]["fetch-depth"], 0, "the ancestry check walks main's history")
+                [step] = [s for s in job["steps"] if "ci/publish-image.sh" in s.get("run", "")]
+                env = step["env"]
+                self.assertEqual(env["IMAGE_SUFFIX"], suffix)
+                self.assertEqual(env["PUBLISH_MODE"], "promote")
+                self.assertEqual(env["REF_NAME"], "${{ github.event.workflow_run.head_branch }}")
+                self.assertEqual(env["COMMIT_SHA"], "${{ github.event.workflow_run.head_sha }}")
+                # The read token for the script's own fetches, never persisted in the checkout.
+                self.assertEqual(env["FETCH_TOKEN"], "${{ github.token }}")
+                # Payload values reach the shell only through env, never interpolated into the script.
+                self.assertNotIn("${{", step["run"])
+                self.assertIn('IMAGE_REPOSITORY="ghcr.io/${GITHUB_REPOSITORY,,}${IMAGE_SUFFIX}" ci/publish-image.sh',
+                              step["run"])
+
+    def test_every_registry_request_has_a_timeout(self):
+        script = SCRIPT.read_text()
+        promote = script[script.index('if [ "$mode" = promote ]'):script.index(': "${SOURCE_URL:?}"')]
+        calls = re.findall(r"curl [^\n]*", promote)
+        self.assertGreaterEqual(len(calls), 3)
+        for call in calls:
+            self.assertIn("$curl_limits", call)
+        self.assertIn("--connect-timeout", promote)
+        self.assertIn("--max-time", promote)
 
     def test_ci_streams_the_workflow_files_these_tests_read(self):
         script = SCRIPT.read_text()

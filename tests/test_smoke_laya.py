@@ -120,18 +120,21 @@ class PublishOrderTests(unittest.TestCase):
         laya, reviewer = self.workflows()
         self.assertEqual(laya[True]["push"], reviewer[True]["push"])
         self.assertEqual(laya[True]["push"], {"branches": ["main"]})
-        self.assertNotIn("workflow_dispatch", laya[True])
 
-    def test_only_pushes_to_main_reach_the_publishing_job(self):
-        # The workflow's push trigger is main only, so gating the job on the push
-        # event keeps every pull request (and, with no dispatch trigger, every other branch)
-        # away from packages: write and the publishing runner.
-        laya, _ = self.workflows()
-        publish = laya["jobs"]["publish"]
-        self.assertEqual(publish["if"], "github.event_name == 'push'")
-        self.assertEqual(publish["permissions"], {"contents": "read", "packages": "write"})
-        self.assertEqual(laya["permissions"], {"contents": "read"})
-        self.assertEqual(set(laya[True]), {"push", "pull_request"})
+    def test_only_main_reaches_the_publishing_job(self):
+        # A push (main only, by the trigger) or a manual run on main, the recovery for a build
+        # that was skipped: no pull request and no other branch gets packages: write.
+        laya, reviewer = self.workflows()
+        for workflow in (laya, reviewer):
+            publish = workflow["jobs"]["publish"]
+            self.assertEqual(re.sub(r"\s+", " ", publish["if"]).strip(),
+                             "github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && "
+                             "github.ref == 'refs/heads/main')")
+            self.assertEqual(publish["permissions"], {"contents": "read", "packages": "write"})
+            self.assertEqual(workflow["permissions"], {"contents": "read"})
+            self.assertIn("workflow_dispatch", workflow[True])
+        self.assertEqual(set(laya[True]), {"push", "pull_request", "workflow_dispatch"})
+        self.assertEqual(set(reviewer[True]), {"push", "workflow_dispatch"})
 
     def test_laya_goes_through_publish_image_sh_like_the_reviewer(self):
         laya, reviewer = self.workflows()
@@ -145,8 +148,10 @@ class PublishOrderTests(unittest.TestCase):
     def test_publish_runs_queue_rather_than_cancel(self):
         # A run cancelled inside publish-image.sh's tag/push loop would leave the aliases
         # pointing at different images; Laya's builds are long enough for that to matter.
-        laya, _ = self.workflows()
-        self.assertFalse(laya["concurrency"]["cancel-in-progress"])
+        # Both images queue: a cancelled main build never gets sha-<commit>, so its release tag
+        # could not be promoted.
+        for workflow in self.workflows():
+            self.assertFalse(workflow["concurrency"]["cancel-in-progress"])
 
     def test_the_pull_request_job_has_no_write_token_or_secret(self):
         text = (ROOT / ".github" / "workflows" / "laya-container.yml").read_text()

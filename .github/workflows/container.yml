@@ -5,18 +5,31 @@ name: Publish review container
 on:
   push:
     branches: [main]
+  # Recovery: rebuild main's head when its push build was lost (a failed or cancelled run),
+  # so a release tag on it can be promoted. Accepted from main only (see the job's if:).
+  workflow_dispatch:
 
 permissions:
   contents: read
-  packages: write
 
+# Queued, not cancelled: a cancelled main build never publishes sha-<commit>, and a release
+# tag on that commit could then not be promoted. A run cancelled inside publish-image.sh's
+# tag/push loop would also leave main/latest pointing at different images.
 concurrency:
   group: publish-container-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   publish:
+    # A push (main only, see on:) or a manual run on main: no pull request and no other
+    # branch reaches packages: write or the publishing runner.
+    if: >-
+      github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     runs-on: ${{ vars.CONTAINER_RUNNER || 'ubuntu-latest' }}
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

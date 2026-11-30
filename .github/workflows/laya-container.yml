@@ -6,6 +6,9 @@ name: Publish Laya service container
 on:
   push:
     branches: [main]
+  # Recovery: rebuild main's head when its push build was lost, so a release tag on it can
+  # be promoted. Accepted from main only (see the publish job's if:).
+  workflow_dispatch:
   # A pull request that touches the service builds it (its Go tests run in the build) and
   # smoke-tests it, without pushing, so a broken service does not first fail on main.
   pull_request:
@@ -43,9 +46,11 @@ jobs:
           ci/smoke-laya.sh laya-service:pr
 
   publish:
-    # Pushes only reach this workflow for main (see on: above); no pull request gets
-    # packages: write or the publishing runner.
-    if: github.event_name == 'push'
+    # A push (main only, see on:) or a manual run on main: no pull request and no other
+    # branch reaches packages: write or the publishing runner.
+    if: >-
+      github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     runs-on: ${{ vars.CONTAINER_RUNNER || 'ubuntu-latest' }}
     permissions:
       contents: read
