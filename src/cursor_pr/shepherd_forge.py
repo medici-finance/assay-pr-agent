@@ -155,36 +155,47 @@ class Forge:
             self.root = project.url.removesuffix("/" + project.slug) + "/api/v4/projects/" + quote(project.slug, safe="")
             headers = {"PRIVATE-TOKEN": token}
         self.client = httpx.Client(headers=headers, verify=verify, trust_env=False, timeout=20)
+        self.client_options = dict(headers=headers, verify=verify, trust_env=False, timeout=20)
+        self.abandoned = []  # Targeted read threads left behind at a deadline, each with its own client.
+
+    MAX_ABANDONED = 4  # Abandoned targeted reads allowed to linger; beyond it a read reports pending at once.
+
+    def targeted_client(self):
+        """A client of its own for one targeted read, so a read abandoned at the deadline, even one still
+        waiting for its headers, holds no connection that later forge reads need."""
+        return httpx.Client(**self.client_options)
 
     def request(self, url, *, timeout=None, deadline=None, **body):
         if deadline is None:
-            return self.read(url, timeout=timeout, **body)
-        # A wall-clock bound: no read, however slowly its body arrives, outlasts the deadline.
-        # A read left behind is closed and ends at its own per-read timeout, itself within the budget.
-        result, holder = {}, {}
+            return self.read(self.client, url, timeout=timeout, **body)
+        # A wall-clock bound: no read, however slowly its headers or body arrive, holds the snapshot past
+        # the deadline. A read left behind keeps only its own client, closed when its thread ends.
+        self.abandoned = [thread for thread in self.abandoned if thread.is_alive()]
+        if len(self.abandoned) >= self.MAX_ABANDONED:
+            raise Pending
+        client, result = self.targeted_client(), {}
 
         def run():
             try:
-                result["value"] = self.read(url, timeout=timeout, deadline=deadline, holder=holder, **body)
+                result["value"] = self.read(client, url, timeout=timeout, deadline=deadline, **body)
             except BaseException as error:  # Handed to the waiting thread.
                 result["error"] = error
+            finally:
+                client.close()
 
         worker = threading.Thread(target=run, daemon=True)
         worker.start()
         worker.join(max(0.0, deadline - time.monotonic()))
         if worker.is_alive():
-            if (response := holder.get("response")) is not None:
-                response.close()
+            self.abandoned.append(worker)
             raise Pending
         if "error" in result:
             raise result["error"]
         return result["value"]
 
-    def read(self, url, *, timeout=None, deadline=None, holder=None, **body):
-        with self.client.stream("POST" if body else "GET", url, json=body or None,
-                                timeout=httpx.USE_CLIENT_DEFAULT if timeout is None else timeout) as response:
-            if holder is not None:
-                holder["response"] = response
+    def read(self, client, url, *, timeout=None, deadline=None, **body):
+        with client.stream("POST" if body else "GET", url, json=body or None,
+                           timeout=httpx.USE_CLIENT_DEFAULT if timeout is None else timeout) as response:
             response.raise_for_status()
             if 'rel="next"' in response.headers.get("link", "") or response.headers.get("x-next-page"):
                 raise Handoff("Forge results exceed the supported page size.")

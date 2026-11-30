@@ -965,6 +965,42 @@ class ForgeTests(unittest.TestCase):
         forge.gitlab_snapshot(1, loose)
         self.assertFalse(forge.trust_record.exists())
 
+    def test_abandoned_targeted_reads_neither_hold_the_shared_pool_nor_pile_up(self):
+        # Review of 52a0ea2 (medium, Leaked reads): a read stalled before its headers kept a connection of the
+        # shared client, and every snapshot could leave another behind.
+        import threading, time as clock
+        release = threading.Event()
+        self.addCleanup(release.set)
+        stalled = []
+
+        def stall(request):
+            stalled.append(request)
+            release.wait(5)  # Headers that never arrive while the test runs.
+            return httpx.Response(200, json={})
+
+        forge, rows, project = self.gitlab_targeted()
+        shared = forge.client
+        clients = []
+
+        def targeted_client():
+            client = httpx.Client(transport=httpx.MockTransport(stall))
+            clients.append(client)
+            return client
+
+        forge.targeted_client = targeted_client
+        for _ in range(forge.MAX_ABANDONED):
+            started = clock.monotonic()
+            with self.assertRaises(Pending):
+                forge.targeted_get("/jobs/21/artifacts/assay-regression.json", started + 0.2)
+            self.assertLess(clock.monotonic() - started, 1.0)
+        self.assertEqual(len(clients), forge.MAX_ABANDONED)
+        self.assertNotIn(shared, clients)  # Each targeted read has its own client, never the shared one.
+        # Beyond the cap no further read starts: the evidence is pending at once.
+        with self.assertRaises(Pending):
+            forge.targeted_get("/jobs/21/artifacts/assay-regression.json", clock.monotonic() + 0.2)
+        self.assertEqual(len(clients), forge.MAX_ABANDONED)
+        release.set()
+
     def test_a_trickling_targeted_body_cannot_outlast_the_snapshot_deadline(self):
         # Review of 7647ae7 (medium, Snapshot deadline): a body sent a few bytes at a time kept each read alive.
         import time as clock
@@ -976,12 +1012,18 @@ class ForgeTests(unittest.TestCase):
                     yield b" "
 
         forge, rows, project = self.gitlab_targeted()
-        forge.client = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, stream=Trickle())))
-        self.addCleanup(forge.client.close)
+        served = []
+
+        def trickling(request):
+            served.append(request)
+            return httpx.Response(200, stream=Trickle())
+
+        forge.targeted_client = lambda: httpx.Client(transport=httpx.MockTransport(trickling))
         started = clock.monotonic()
         with self.assertRaises(Pending):
             forge.targeted_get("/jobs/21/artifacts/assay-regression.json", started + 0.4)
         self.assertLess(clock.monotonic() - started, 1.0)
+        self.assertEqual(len(served), 1)  # The trickling body was really read, not a connection failure.
 
     def gitlab_targeted(self, producers=("focus",)):
         project = Project("gitlab", "https://gitlab.example/g/r", "g/r", Path("/tmp"), frozenset({1}))
