@@ -53,8 +53,11 @@ const (
 	defaultMaxInputBytes = 64 << 20
 	// maxRetryAfter caps a server's Retry-After, so a bad header cannot park the job for hours.
 	maxRetryAfter = 60 * time.Second
-	// maxEvidenceBytes bounds one example's evidence, which the calibration file counts by value.
-	maxEvidenceBytes = 64
+	// maxEvidenceBytes bounds one example's evidence, which the calibration file counts by value,
+	// and maxEvidenceValues the distinct values per question, so the counts stay a small part of
+	// the 1 MiB file (the exporter writes a handful).
+	maxEvidenceBytes  = 64
+	maxEvidenceValues = 100
 	// maxStateBytes is the service's default state limit.
 	maxStateBytes = 64 << 10
 )
@@ -289,6 +292,16 @@ func readExamples(path string, questions map[string]calibration.QuestionSpec, ma
 	}
 	if len(out) == 0 {
 		return nil, "", errors.New("no examples")
+	}
+	evidence := map[string]map[string]bool{}
+	for _, ex := range out {
+		if evidence[ex.Question] == nil {
+			evidence[ex.Question] = map[string]bool{}
+		}
+		evidence[ex.Question][ex.Evidence] = true
+		if len(evidence[ex.Question]) > maxEvidenceValues {
+			return nil, "", fmt.Errorf("question %q has more than %d distinct evidence values; evidence names how a label was reached, not an example", ex.Question, maxEvidenceValues)
+		}
 	}
 	return out, hex.EncodeToString(h.Sum(nil)), nil
 }

@@ -189,8 +189,8 @@ JSONL, one example per line:
 
 `text` is the state the model reads, `question` an id from the questions file, `label` one of its
 options, `source` where the example came from (kept for tracing, not sent to the model),
-`evidence` how the label was reached (optional, at most 64 bytes, counted per question in the
-calibration file, not fitted on). Unknown fields are refused, as is a line naming an unknown question or label or
+`evidence` how the label was reached (optional, at most 64 bytes and 100 distinct values per
+question, counted per question in the calibration file, not fitted on). Unknown fields are refused, as is a line naming an unknown question or label or
 holding more than one JSON value (and anything after the questions file's array): a fit on
 silently dropped data would not be the fit the file describes.
 
@@ -349,7 +349,7 @@ kubectl apply -n pr-agent -f k8s/laya/calibration-job.yaml
 # its options.
 (
   set -e
-  trap 'kubectl -n pr-agent delete pod laya-calibration-files --ignore-not-found' EXIT
+  trap 'kubectl -n pr-agent delete pod laya-calibration-files --ignore-not-found' EXIT INT TERM
   kubectl -n pr-agent delete pod laya-calibration-files --ignore-not-found
   kubectl -n pr-agent delete job laya-calibrate-now --ignore-not-found  # its report would read as this run's
   umask 077
@@ -358,6 +358,8 @@ kubectl apply -n pr-agent -f k8s/laya/calibration-job.yaml
     --overrides='{"spec":{"securityContext":{"runAsNonRoot":true,"runAsUser":65532,"fsGroup":65532,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"files","image":"busybox:1.37","command":["sleep","3600"],"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}},"volumeMounts":[{"name":"data","mountPath":"/data"}]}],"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"laya-calibration"}}]}}'
   kubectl -n pr-agent wait --for=condition=Ready pod/laya-calibration-files --timeout=120s
   n=$(wc -c < examples.jsonl); kubectl -n pr-agent exec -i laya-calibration-files -- sh -c "umask 077 && cat > /data/examples.jsonl.tmp && test \$(wc -c < /data/examples.jsonl.tmp) -eq $n && mv -f /data/examples.jsonl.tmp /data/examples.jsonl" < examples.jsonl
+  # Let go of the volume before the job mounts it: a ReadWriteOnce claim attaches to one node.
+  kubectl -n pr-agent delete pod laya-calibration-files --wait
   kubectl -n pr-agent create job --from=cronjob/laya-calibrate laya-calibrate-now
   kubectl -n pr-agent logs -f --pod-running-timeout=5m job/laya-calibrate-now
 )

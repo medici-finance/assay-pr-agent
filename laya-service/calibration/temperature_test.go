@@ -237,10 +237,14 @@ func TestTheBaselineJudgesTheRawAverageAndItsPick(t *testing.T) {
 	// renormalising each order would put b first. The uncalibrated baseline is the raw average.
 	orders := [][]float64{{0.9, 0.05, 0.0501}, {0.0249, 0.8748, 0.1002}}
 	ex := Example{P: []float64{0.46245, 0.4624, 0.07515}, Orders: orders, Label: 0, Answer: 0, Answered: true}
-	if m := Measure([]Example{ex}, 1); m.Accuracy != 1 {
+	if m := Baseline([]Example{ex}); m.Accuracy != 1 {
 		t.Errorf("before accuracy %v; the raw average and the service's answer pick a, the right option", m.Accuracy)
 	}
-	if got, want := Measure([]Example{ex}, 1).NLL, -math.Log(Apply(ex.P, 1)[0]); math.Abs(got-want) > 1e-12 {
+	if got, want := Baseline([]Example{ex}).NLL, -math.Log(Apply(ex.P, 1)[0]); math.Abs(got-want) > 1e-12 {
 		t.Errorf("before NLL %v, want the raw average's %v", got, want)
+	}
+	// A loaded calibration of exactly T = 1 is still applied to each order, as a caller does.
+	if m := Measure([]Example{ex}, 1); m.Accuracy != 0 {
+		t.Errorf("Measure at T=1 judged %v; with a calibration loaded the per-order average picks b", m.Accuracy)
 	}
 }

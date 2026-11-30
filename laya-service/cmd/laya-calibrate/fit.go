@@ -230,8 +230,8 @@ func fit(examples []*example, questions map[string]calibration.QuestionSpec, o o
 			AtBound:  calibration.AtBound(t),
 			Examples: calibration.Split{Train: len(train), Holdout: len(holdout), PerLabel: perLabel},
 			Evidence: evidence,
-			Train:    calibration.Comparison{Before: calibration.Measure(tr, 1), After: calibration.Measure(tr, t)},
-			Holdout:  calibration.Comparison{Before: calibration.Measure(ho, 1), After: calibration.Measure(ho, t)},
+			Train:    calibration.Comparison{Before: calibration.Baseline(tr), After: calibration.Measure(tr, t)},
+			Holdout:  calibration.Comparison{Before: calibration.Baseline(ho), After: calibration.Measure(ho, t)},
 		}
 		before, after := qc.Holdout.Before.NLL, qc.Holdout.After.NLL
 		if after > before-o.minNLLGain {

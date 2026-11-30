@@ -62,11 +62,11 @@ type Example struct {
 	Orders [][]float64
 }
 
-// Calibrated is e's probabilities at temperature t, as a caller computes them. At t = 1, with no
-// calibration loaded, a caller averages the service's raw answers: that is P, not the average of
-// each order renormalised, which rounding can put in a different order.
+// Calibrated is e's probabilities at temperature t, as a caller with a loaded calibration
+// computes them: each order calibrated, then averaged. Baseline is what a caller reads without
+// one.
 func (e Example) Calibrated(t float64) []float64 {
-	if len(e.Orders) == 0 || t == 1 {
+	if len(e.Orders) == 0 {
 		return Apply(e.P, t)
 	}
 	out := make([]float64, len(e.P))
@@ -117,6 +117,16 @@ const ECEBins = 15
 // Measure computes the metrics of examples after Apply at temperature t (1 leaves them as the
 // service returned them, apart from the floor). It returns zero metrics for no examples.
 func Measure(examples []Example, t float64) Metrics {
+	return measure(examples, func(e Example) []float64 { return e.Calibrated(t) }, false)
+}
+
+// Baseline is the metrics with no calibration loaded: the raw average P that a caller reads (not
+// each order renormalised, which rounding can reorder), judged on the service's recorded answer.
+func Baseline(examples []Example) Metrics {
+	return measure(examples, func(e Example) []float64 { return Apply(e.P, 1) }, true)
+}
+
+func measure(examples []Example, probs func(Example) []float64, raw bool) Metrics {
 	m := Metrics{N: len(examples)}
 	if len(examples) == 0 {
 		return m
@@ -124,7 +134,7 @@ func Measure(examples []Example, t float64) Metrics {
 	var binConf, binAcc [ECEBins]float64
 	var binN [ECEBins]int
 	for _, e := range examples {
-		q := e.Calibrated(t)
+		q := probs(e)
 		m.NLL -= math.Log(math.Max(q[e.Label], math.SmallestNonzeroFloat64))
 		best := 0
 		for i, v := range q {
@@ -139,8 +149,8 @@ func Measure(examples []Example, t float64) Metrics {
 			// option of the calibrated average, and the answer given only breaks a tie.
 			// A raw tie moves by up to the rounding of each order once each is renormalised,
 			// so on a tie of the raw average the answer given wins within that.
-			// At t = 1 the pick is the service's recorded answer on the raw average.
-			if len(e.Orders) == 0 || t == 1 || q[e.Answer] >= q[best] || (rawTie(e) && q[e.Answer] >= q[best]-tieTolerance) {
+			// On the raw average the pick is the service's recorded answer.
+			if len(e.Orders) == 0 || raw || q[e.Answer] >= q[best] || (rawTie(e) && q[e.Answer] >= q[best]-tieTolerance) {
 				best = e.Answer
 			}
 		}

@@ -879,3 +879,21 @@ func TestALongEvidenceIsRefused(t *testing.T) {
 		t.Errorf("exit %d: %s", code, stderr)
 	}
 }
+
+func TestTooManyDistinctEvidenceValuesAreRefusedBeforeAnyRequest(t *testing.T) {
+	h := newHarness(t, 10)
+	var b strings.Builder
+	for i := range maxEvidenceValues + 1 {
+		text := fmt.Sprint("text ", i)
+		h.fake.pReal[text] = 0.5
+		line, _ := json.Marshal(record{Text: text, Question: "real", Label: "real", Source: "s", Evidence: fmt.Sprint("e", i)})
+		b.Write(append(line, '\n'))
+	}
+	_ = os.WriteFile(h.examples, []byte(b.String()), 0o600)
+	if code, _, stderr := h.run(t); code != exitInvalid || !strings.Contains(stderr, "distinct evidence") {
+		t.Errorf("exit %d: %s", code, stderr)
+	}
+	if n := h.fake.calls.Load(); n != 0 {
+		t.Errorf("%d requests before the refusal", n)
+	}
+}

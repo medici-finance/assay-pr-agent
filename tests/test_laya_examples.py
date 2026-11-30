@@ -418,6 +418,10 @@ exit 0
         self.assertLess(calls.index("delete job laya-calibrate-now --ignore-not-found"),
                         calls.index("exec -i laya-calibration-files"))
         self.assertLess(calls.index("create job"), calls.index("logs -f"))
+        # The helper pod lets go of the volume before the job needs it (a ReadWriteOnce claim
+        # cannot attach to two nodes).
+        helper_gone = calls.index("delete pod laya-calibration-files", calls.index("exec -i laya-calibration-files"))
+        self.assertLess(helper_gone, calls.index("create job"))
         for step in ("cursor-review-laya-examples", "wait --for=condition=Ready", "exec -i laya-calibration-files",
                      "create job"):
             calls = self.run_block(failing=step)
@@ -446,7 +450,7 @@ exit 0
         # A failed or cut-off export must stop the steps after it, so it never replaces good examples.
         block = readme[readme.rindex("```sh", 0, readme.index(line)):readme.index(line)]
         self.assertIn("set -e", block)
-        self.assertIn("trap 'kubectl -n pr-agent delete pod laya-calibration-files --ignore-not-found' EXIT", block)
+        self.assertIn("trap 'kubectl -n pr-agent delete pod laya-calibration-files --ignore-not-found' EXIT INT TERM", block)
         self.assertNotIn("\nset -e", block)  # in the subshell only, never the reader's own shell
 
 
