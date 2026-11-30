@@ -34,6 +34,8 @@ MAX_SIBLINGS = 6
 MAX_FILES = 24
 MAX_REFS = 8
 MAX_RESPONSE = 256 * 1024
+# A change listing repeats each description and both repository objects; only the numbers are read.
+MAX_LISTING = 4 * 1024 * 1024
 MAX_SCHEMA_NODES = 1024
 MAX_NAME = 80
 DEADLINE = 15
@@ -255,7 +257,7 @@ class Forge:
             if type(self.project_id) is not int or self.project_id < 1:
                 raise Unavailable("GitLab did not identify the project")
 
-    async def get(self, path, *, params=None, raw=False, missing=False):
+    async def get(self, path, *, params=None, raw=False, missing=False, limit=MAX_RESPONSE):
         headers = {"Accept": "application/vnd.github.raw+json"} if raw and self.github else None
         async with self.client.stream("GET", self.root + path, params=params, headers=headers,
                                       timeout=3) as response:
@@ -266,7 +268,7 @@ class Forge:
                 raise Unavailable("forge did not return an uncompressed response")
             body = bytearray()
             async for chunk in response.aiter_bytes():
-                if len(body) + len(chunk) > MAX_RESPONSE:
+                if len(body) + len(chunk) > limit:
                     raise Capped("forge response exceeded comparison limits")
                 body.extend(chunk)
             more = bool(response.headers.get("x-next-page")) or 'rel="next"' in response.headers.get("link", "")
@@ -297,10 +299,10 @@ class Forge:
         return Snapshot(number, head, branch, base, count)
 
     async def target_tip(self, snapshot):
-        if self.github:
-            return snapshot.base
-        branch, _ = await self.get("/repository/branches/" + quote(snapshot.target, safe=""))
-        tip = branch["commit"]["id"]
+        # GitHub's base SHA records the target at the change's last push, not the live target.
+        branch, _ = await self.get(("/branches/" if self.github else "/repository/branches/")
+                                   + quote(snapshot.target, safe=""))
+        tip = branch["commit"]["sha" if self.github else "id"]
         if branch.get("name") != snapshot.target or not valid_sha(tip):
             raise Unavailable("forge did not identify the target tip")
         return tip
@@ -309,7 +311,7 @@ class Forge:
         params = {"state": "open", "base": current.target} if self.github else {
             "state": "opened", "target_branch": current.target, "scope": "all",
         }
-        rows, more = await self.get(self.changes, params={**params, "per_page": MAX_SIBLINGS + 2})
+        rows, more = await self.get(self.changes, params={**params, "per_page": MAX_SIBLINGS + 2}, limit=MAX_LISTING)
         field = "number" if self.github else "iid"
         numbers = list(dict.fromkeys(row[field] for row in rows))
         if any(type(number) is not int or number < 1 for number in numbers):
@@ -354,7 +356,8 @@ class Forge:
 
     async def common_base(self, left, right):
         if self.github:
-            result, _ = await self.get(f"/compare/{left}...{right}", params={"per_page": 1})
+            # Only the first page carries every changed file and its patch; later pages keep the merge base.
+            result, _ = await self.get(f"/compare/{left}...{right}", params={"per_page": 1, "page": 2})
             base = result["merge_base_commit"]["sha"]
         else:
             result, _ = await self.get("/repository/merge_base", params=[("refs[]", left), ("refs[]", right)])
@@ -424,6 +427,13 @@ async def contract(forge, snapshot, paths, baseline, original_keys, coverage, *,
 FAILURES = (httpx.HTTPError, ReviewError, OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError)
 
 
+async def current_with(forge, snapshot, tip):
+    if forge.github:
+        # The recorded base can lag the target, so ask whether the head already contains the live tip.
+        return await forge.common_base(tip, snapshot.head) == tip
+    return snapshot.base == tip
+
+
 async def compare(forge, number, head, selected, result):
     label = "#" if forge.github else "!"
     result["change_prefix"] = label
@@ -435,7 +445,7 @@ async def compare(forge, number, head, selected, result):
         result["stale"] += 1
         return
     tip = await forge.target_tip(current)
-    if current.base != tip or (forge.github and await forge.common_base(tip, current.head) != tip):
+    if not await current_with(forge, current, tip):
         result["stale"] += 1
         return
     current_paths = await forge.paths(current)
@@ -469,7 +479,7 @@ async def compare(forge, number, head, selected, result):
             sibling = await forge.snapshot(number)
             if sibling is None or sibling.target != current.target:
                 continue
-            if sibling.base != tip or (forge.github and await forge.common_base(tip, sibling.head) != tip):
+            if not await current_with(forge, sibling, tip):
                 result["stale"] += 1
                 continue
             paths = await forge.paths(sibling)

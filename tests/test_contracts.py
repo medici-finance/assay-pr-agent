@@ -25,7 +25,7 @@ class TestSiblingContracts(unittest.TestCase):
     def compare(self, *, use=None, head_reads=None, common=BASE, sibling_repo=None, producer=1,
                 sibling_branches=None, many=False, gitlab=False, extra=None, statuses=None,
                 inventory_count=None, consumer_path=USE, producer_paths=None, selected=(),
-                preimages=None):
+                preimages=None, tip=BASE, listing_body=""):
         provider = "gitlab" if gitlab else "github"
         origin = "https://gitlab.example/prefix" if gitlab else "https://github.com"
         project = Project(provider, origin + "/org/repo", "org/repo", Path("."), frozenset({1}))
@@ -44,7 +44,7 @@ class TestSiblingContracts(unittest.TestCase):
         for number, status in (statuses or {}).items():
             for path in paths[number]:
                 paths[number][path] = status
-        calls, reads = [], {}
+        calls, reads, pages = [], {}, []
         prefix = "/prefix/api/v4/projects/org/repo" if gitlab else "/repos/org/repo"
         collection = "/merge_requests" if gitlab else "/pulls"
         repo = project.slug if sibling_repo is None else sibling_repo
@@ -58,7 +58,8 @@ class TestSiblingContracts(unittest.TestCase):
             if path == "":
                 result = {"id": 7}
             elif path == collection:
-                result = [{"iid" if gitlab else "number": n} for n in (1, 2)]
+                result = [{"iid" if gitlab else "number": n, "description" if gitlab else "body": listing_body}
+                          for n in (1, 2)]
                 if many:
                     headers = {"X-Next-Page": "2"}
             elif path in (collection + "/1", collection + "/2"):
@@ -89,6 +90,8 @@ class TestSiblingContracts(unittest.TestCase):
             elif path.startswith("/repository/files/"):
                 name = path.removeprefix("/repository/files/").removesuffix("/raw")
                 result = documents.get((request.url.params["ref"], name))
+            elif path == "/branches/main" and not gitlab:
+                result = {"name": TARGET, "commit": {"sha": tip}}
             elif path == "/repository/branches/main":
                 result = {"name": TARGET, "commit": {"id": BASE}}
             elif path == "/repository/merge_base":
@@ -96,11 +99,15 @@ class TestSiblingContracts(unittest.TestCase):
                 result = {"id": common}
             elif path.startswith("/compare/"):
                 left, right = path.removeprefix("/compare/").split("...")
-                if left == BASE:
+                pages.append(request.url.params.get("page"))
+                if left in (BASE, tip):
                     result = {"merge_base_commit": {"sha": (preimages or {}).get(right, BASE)}}
                 else:
                     self.assertEqual({left, right}, {PRODUCER, CONSUMER})
                     result = {"merge_base_commit": {"sha": common}}
+                if request.url.params.get("page") in (None, "1"):
+                    # The first page lists every changed file with its patch.
+                    result["files"] = [{"filename": "uv.lock", "patch": "+" * contracts.MAX_RESPONSE}]
             if result is None:
                 return httpx.Response(404)
             return httpx.Response(200, content=json.dumps(result), headers=headers)
@@ -117,7 +124,29 @@ class TestSiblingContracts(unittest.TestCase):
                 report["capped"] = True
             except contracts.Unavailable:
                 report["unavailable"] += 1
+        self.pages = pages
         return report, calls
+
+    def test_github_reads_the_live_target_tip_not_the_recorded_base(self):
+        # Both changes record BASE, but the target has since moved to MOVED and neither head contains it.
+        report, calls = self.compare(tip=MOVED)
+        self.assertIn("/branches/main", calls)
+        self.assertEqual(report["advisories"], [])
+        self.assertGreaterEqual(report["stale"], 1)
+
+    def test_github_merge_base_reads_skip_the_first_page_of_file_patches(self):
+        report, _ = self.compare()
+        self.assertEqual(len(report["advisories"]), 1, report)
+        self.assertFalse(report["capped"])
+        self.assertTrue(self.pages)
+        self.assertEqual(set(self.pages), {"2"})
+
+    def test_long_change_descriptions_do_not_cap_the_sibling_listing(self):
+        for gitlab in (False, True):
+            with self.subTest(gitlab=gitlab):
+                report, _ = self.compare(gitlab=gitlab, listing_body="d" * (contracts.MAX_RESPONSE // 2))
+                self.assertEqual(len(report["advisories"]), 1, report)
+                self.assertFalse(report["capped"])
 
     def test_reports_both_heads_and_locations_from_either_side_on_both_forges(self):
         for gitlab in (False, True):

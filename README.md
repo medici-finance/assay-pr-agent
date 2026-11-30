@@ -568,7 +568,8 @@ meta-schemas within bounded document size and depth. Alternate base URIs, schema
 indirection through other subschemas, and nested reference sites are outside its scope. A site with
 prior unresolved or nested references does not establish a new dependency. The reviewer refetches both
 diff inventories and checks up to six open changes from the same repository and target using the
-current target as their common preimage. Forks and existing commit stacks are excluded. Each
+current target as their common preimage. The target tip is read live from the branch, and a
+change whose head does not contain it counts as diverged. Forks and existing commit stacks are excluded. Each
 forge request is time-limited, and the sibling API check has a 15-second deadline after the existing
 reviewer credential is available. The JSON `sibling_contracts` field and the advisory give both head
 SHAs and exact JSON pointers. Diverged or moved snapshots, unavailable reads and reached limits
