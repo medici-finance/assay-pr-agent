@@ -212,7 +212,20 @@ class HandoffTests(unittest.TestCase):
                              (3, "needs-human"))
 
 
-    def pending_external_check(self, *, review_state="reviewed", allow=True, exhaust=False, confirmed=True, expire=True):
+    def corroborated_repair_of(self, parent, tokens):
+        # A repair needs a corroborated review of its parent before reserve and admission.
+        raw = dict(head=parent, state="reviewed", findings=[], checks=[
+            dict(tool="python-syntax", state="complete", source="local", preimage=self.base,
+                 grammar=PYTHON_GRAMMAR, findings=[dict(path="app.py", line=1, rule="python-syntax",
+                                                        message="expected ':'")])])
+        self.assertTrue(self.worker.request_review(self.job, parent))
+        self.assertTrue(self.queue.start_review(self.job, parent, 5, 12))
+        self.queue.reviewed(self.job, parent, private_result(json.dumps(raw), parent))
+        self.assertTrue(self.reserve(head=parent, tokens=tokens))
+        self.assertTrue(self.worker.admit_push(self.job, parent, self.head, kind="repair"))
+
+    def pending_external_check(self, *, review_state="reviewed", allow=True, exhaust=False, confirmed=True, expire=True,
+                               first="merge"):
         project = Project("github", "https://github.com/org/demo", "org/demo", self.root, frozenset({17}))
         self.projects[self.project] = project
         pinned = "3" * 64
@@ -220,7 +233,10 @@ class HandoffTests(unittest.TestCase):
         app = ("724/app-check", 91, "external-app", "in_progress", None)
         snap = Snapshot(self.head, "e" * 40, "work/demo", "main", True, (), False, app_check=app)
         if confirmed:
-            self.assertTrue(self.worker.admit_push(self.job, "d" * 40, self.head, kind="merge"))
+            if first == "repair":
+                self.corroborated_repair_of("d" * 40, 2 if exhaust else 1)
+            else:
+                self.assertTrue(self.worker.admit_push(self.job, "d" * 40, self.head, kind="merge"))
             self.assertTrue(self.worker.landed(self.job, self.head))
         else:
             self.assertTrue(self.worker.request_review(self.job, self.head))
@@ -228,8 +244,6 @@ class HandoffTests(unittest.TestCase):
         result = {"state": review_state, "head": self.head, "findings": [],
                   "recheck_binding": {"base": snap.base, "revision": self.settings.identity, "policy": pinned}}
         self.queue.reviewed(self.job, self.head, result)
-        if exhaust:
-            self.assertTrue(self.reserve(tokens=7))
         self.forge = Mock(project=project, checks={app[0]})
         self.forge.get.side_effect = lambda path: ([] if path.startswith("/issues/") else {
             "number": 73, "state": "open", "head": {"sha": snap.head, "ref": snap.branch, "repo": {"full_name": project.slug}},
@@ -299,23 +313,22 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(self.evidence_only(runtime), "passed")
 
     def test_recheck_uses_newer_confirmed_candidate_without_extending_the_allowance(self):
-        runtime, first = self.pending_external_check(expire=False)
+        runtime, first = self.pending_external_check(expire=False, first="repair")
         with sqlite3.connect(self.queue.path) as db:
             original = db.execute("SELECT watermark,revision,policy,state,expires FROM handoff_evidence").fetchone()
         self.assertTrue(self.worker.hold_check(self.job, missing_check(first)))
         self.assertFalse(self.worker.hold_check(self.job, missing_check(first) | {"run": 900}))
         later = replace(first, head=self.next, app_check=("724/app-check", 92, "external-app", "in_progress", None))
         obligation = missing_check(later)
-        self.assertTrue(self.reserve(tokens=1))
-        self.assertTrue(self.worker.admit_push(self.job, self.head, self.next, kind="repair"))
+        self.assertTrue(self.worker.admit_push(self.job, self.head, self.next, kind="merge"))
         self.assertFalse(self.worker.hold_check(self.job, obligation))
         self.assertTrue(self.worker.landed(self.job, self.next))
-        self.assertTrue(self.queue.start_review(self.job, self.next, 5, 12))
+        self.assertTrue(self.queue.start_review(self.job, self.next, 5, 20))
         self.queue.reviewed(self.job, self.next, {"state": "reviewed", "head": self.next, "findings": [],
                             "recheck_binding": {"base": later.base, "revision": self.settings.identity, "policy": "3" * 64}})
         record = runtime.read_journal(self.job)
         record["candidate"] = self.next
-        runtime.remember_push(self.job, record, self.next, "repair")
+        runtime.remember_push(self.job, record, self.next, "merge")
         self.forge.snapshot.return_value = later
         with patch("cursor_pr.shepherd_worker.read_settings", return_value=self.settings), \
              patch("cursor_pr.shepherd_worker.ensure_current"):
@@ -342,19 +355,18 @@ class HandoffTests(unittest.TestCase):
         replay = self.worker.take_recheck(self.job)
         self.assertEqual((replay["result"], replay["historical_result"]), ("historical", "passed"))
         self.assertEqual(replay["obligation"], obligation)
-        self.assertEqual(self.worker.usage(self.job), [1, 11])
+        self.assertEqual(self.worker.usage(self.job), [1, 16])
         self.assertEqual(self.worker.active(), [])
 
     def test_policy_change_during_adoption_lets_a_later_bound_head_be_observed(self):
-        runtime, first = self.pending_external_check(expire=False)
+        runtime, first = self.pending_external_check(expire=False, first="repair")
         self.queue.publish_recheck_policies(self.settings.identity, {self.project: "4" * 64})
         with sqlite3.connect(self.queue.path) as db:
             self.assertEqual(db.execute("SELECT state FROM handoff_evidence").fetchone(), ("revoked",))
         later = replace(first, head=self.next, app_check=("724/app-check", 92, "external-app", "in_progress", None))
-        self.assertTrue(self.reserve(tokens=1))
-        self.assertTrue(self.worker.admit_push(self.job, self.head, self.next, kind="repair"))
+        self.assertTrue(self.worker.admit_push(self.job, self.head, self.next, kind="merge"))
         self.assertTrue(self.worker.landed(self.job, self.next))
-        self.assertTrue(self.queue.start_review(self.job, self.next, 5, 12))
+        self.assertTrue(self.queue.start_review(self.job, self.next, 5, 20))
         self.queue.reviewed(self.job, self.next, {"state": "reviewed", "head": self.next, "findings": [],
                             "recheck_binding": {"base": later.base, "revision": self.settings.identity, "policy": "4" * 64}})
         self.assertTrue(self.worker.hold_check(self.job, missing_check(later)))
@@ -507,7 +519,8 @@ class HandoffTests(unittest.TestCase):
         self.forge.get.assert_not_called()
 
     def test_recheck_leaves_an_exhausted_repair_budget_spent(self):
-        runtime, snap = self.pending_external_check(exhaust=True)
+        runtime, snap = self.pending_external_check(exhaust=True, first="repair")
+        self.assertEqual(self.worker.usage(self.job), [1, 12])
         self.forge.snapshot.return_value = Snapshot(snap.head, snap.base, snap.branch, snap.target, False, (), False,
                                                     app_check=(*snap.app_check[:3], "completed", "success"))
         self.assertEqual(self.evidence_only(runtime), "passed")
