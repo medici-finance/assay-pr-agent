@@ -158,6 +158,20 @@ class PlatformTests(unittest.TestCase):
                 self.assertEqual(calls, [])
 
 
+    def test_an_unreachable_daemon_is_not_reported_as_the_classic_store(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = os.path.join(tmp, "docker")
+            with open(stub, "w") as f:
+                f.write('#!/bin/sh\necho "Cannot connect to the Docker daemon" >&2\nexit 1\n')
+            os.chmod(stub, 0o755)
+            env = {"PATH": tmp + os.pathsep + os.environ["PATH"], "IMAGE_REPOSITORY": REPO,
+                   "SOURCE_URL": "https://example", "COMMIT_SHA": COMMIT, "REF_KIND": "branch",
+                   "REF_NAME": "main", **BOTH}
+            run = subprocess.run(["sh", str(SCRIPT)], cwd=tmp, capture_output=True, text=True, env=env)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("Cannot connect", run.stderr)
+        self.assertNotIn("containerd image store", run.stderr)
+
     def test_several_platforms_on_the_classic_image_store_stop_before_the_build(self):
         run, calls = publish("branch", "main", env_extra={**BOTH, "STUB_CLASSIC_STORE": "1"}, check=False)
         self.assertNotEqual(run.returncode, 0)
@@ -232,6 +246,11 @@ class WorkflowTests(unittest.TestCase):
                 self.assertLess(emulation, build)
                 # The privileged emulation step runs before the registry login, without the token.
                 self.assertNotIn("env", publish["steps"][emulation])
+
+    def test_the_scripts_the_workflows_run_directly_are_executable(self):
+        for script in ("publish-image.sh", "install-emulation.sh", "smoke-laya.sh"):
+            with self.subTest(script):
+                self.assertTrue(os.access(ROOT / "ci" / script, os.X_OK))
 
     def test_laya_pull_requests_are_also_built_and_smoke_tested_natively_on_arm64(self):
         workflow = self.load("laya-container.yml")

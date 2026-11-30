@@ -27,7 +27,9 @@ build_platforms=$(printf '%s' "$platforms" | tr ' ' ',')
 # Say why up front rather than leave it to the build's own refusal.
 case "$build_platforms" in
     *,*)
-        if ! docker info --format '{{json .DriverStatus}}' | grep -q 'io.containerd.snapshotter'; then
+        # A separate step, so an unreachable daemon fails here (set -e) with its own error.
+        driver_status=$(docker info --format '{{json .DriverStatus}}')
+        if ! printf '%s\n' "$driver_status" | grep -q 'io.containerd.snapshotter'; then
             echo "Building $build_platforms needs the Docker daemon's containerd image store" \
                 "(https://docs.docker.com/engine/storage/containerd/); set PLATFORMS to one platform" \
                 "to build without it." >&2

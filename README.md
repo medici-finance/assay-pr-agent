@@ -355,7 +355,7 @@ Post a new comment containing just `/help`. The reviewer answers with one commen
 
 ### Docker setup
 
-The image includes all three provider CLIs, git-sync, Qualgen, the Go forge helper, ShellCheck, actionlint, Hadolint, zizmor and OSV-Scanner, on **linux/amd64** and **linux/arm64** alike: every one of them has an arm64 build, so the arm64 image leaves nothing out. Docker builds and pulls the host's own architecture, so an Apple silicon or Graviton host runs it natively; add `--platform linux/amd64` or `--platform linux/arm64` to build or run the other one under emulation. Compose builds for the host too. To build from source:
+The image includes all three provider CLIs, git-sync, Qualgen, the Go forge helper, ShellCheck, actionlint, Hadolint, zizmor and OSV-Scanner, on **linux/amd64** and **linux/arm64** alike: every one of them has an arm64 build, so the arm64 image leaves nothing out. Docker builds and pulls the host's own architecture, so an Apple silicon or Graviton host runs it natively; add `--platform linux/amd64` or `--platform linux/arm64` to build or run the other one under emulation. Compose builds for the host too. Images published before arm64 publishing began are amd64-only: to run one of those on an arm64 host, set `DOCKER_DEFAULT_PLATFORM=linux/amd64` for Compose or pass `--platform linux/amd64` to `docker run`. To build from source:
 
 ```sh
 docker build -t assay-pr-agent .
