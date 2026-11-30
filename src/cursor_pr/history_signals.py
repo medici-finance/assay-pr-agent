@@ -156,7 +156,8 @@ def advise(result, base, paths, screened, rows, since, until, start):
             continue
         reverted = REVERTED.match(subject)
         mended = reverted or FIXED.match(subject)
-        # git lists newer commits first: of two with the same time, the one listed first is the later.
+        # Of two commits with the same time, the one git lists first is taken as the later: true for a child
+        # and its parent, an arbitrary pick for commits on different branches.
         made = (stamp, -index, sha, bool(mended))
         for path in set(touched) & churn.keys():
             churn[path][0] += 1
@@ -195,7 +196,8 @@ def followed(touches):
     """[(commit, the fix or revert after it)], newest first: each commit to a file whose next commit to that
     file, by committer time, fixes or reverts and comes within FOLLOW_DAYS. Each commit is a (time,
     -position in git's listing, sha, whether it fixes or reverts). Only the next commit counts, so a fix
-    is not laid on every commit of the days before it, such as one on another branch."""
+    is not laid on every commit of the days before it. The order is by time, not ancestry: on parallel
+    branches the commit just before a fix can be one the fix does not descend from."""
     ordered = sorted(touches, reverse=True)
     return [(made, after) for after, made in zip(ordered, ordered[1:])
             if after[3] and after[0] - made[0] <= FOLLOW_DAYS * 86400]
