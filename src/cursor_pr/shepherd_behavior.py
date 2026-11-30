@@ -8,6 +8,48 @@ CONFIG = "SHEPHERD_TARGETED_CHECKS"
 EXTERNAL_ID_PREFIX = "assay-regression/v1/"
 RESULT_PREFIX = "assay-regression-result/v1/"
 GITLAB_ARTIFACT = "assay-regression.json"
+PATHS_CONFIG = "SHEPHERD_TARGETED_PATHS"
+# CI definitions a repair may never change while targeted checks are on. A directory ends in "/".
+CI_DEFINITIONS = (".github/workflows/", ".github/actions/", ".gitlab-ci.yml", ".gitlab/")
+NAMES_LIMIT = 512  # Bytes of case names in one receipt sentence.
+NAME_LIMIT = 120  # Bytes of one producer or selector name.
+STATUS = {
+    "pending": "Behavior evidence pending: the targeted CI results on {side} could not all be read in time.",
+    "untrusted-config": ("Behavior evidence unavailable: GitLab results on {side} count only from jobs that the "
+                         "target branch's CI configuration defines."),
+    "untrusted-variables": ("Behavior evidence unavailable: GitLab results on {side} count only when the project "
+                            "lets nobody set pipeline variables."),
+    "untrusted-age": ("Behavior evidence unavailable: GitLab results on {side} count only from a pipeline "
+                      "created after the worker first saw the trusted CI settings."),
+    "untrusted-target": ("Behavior evidence unavailable: GitLab results on {side} count only for a merge request "
+                         "whose target branch is the one the CI configuration names."),
+    "untrusted-source": ("Behavior evidence unavailable: GitLab results on {side} count only from a pipeline that "
+                         "a push or a merge request event started."),
+}
+
+
+def protected(path, declared):
+    """Whether a repository path defines a targeted check: a declared file or directory, or a CI definition."""
+    # An entry also covers what is under it, so a directory named without its slash is still protected.
+    return any(path == entry.rstrip("/") or path.startswith(entry.rstrip("/") + "/")
+               for entry in (*CI_DEFINITIONS, *declared))
+
+
+def evidence_paths(rows, targeted, repair_paths):
+    """The files that define the targeted checks. They are required with the checks, and no
+    approved repair path may fall among them: a repair must not edit its own evidence."""
+    if not targeted:
+        return frozenset()
+    if (not isinstance(rows, list) or not 0 < len(rows) <= 64
+            or any(not isinstance(row, str) or len(row) > 240 or not row.isprintable() or "\\" in row
+                   or "*" in row or "?" in row  # A pattern would match no path git reports.
+                   or any(part in ("", ".", "..") for part in row.rstrip("/").split("/")) for row in rows)):
+        raise ValueError(f"{PATHS_CONFIG} must list the repository files or directories (ending in /) "
+                         f"that define the {CONFIG} cases")
+    declared = frozenset(rows)
+    if any(protected(path, declared) for path in repair_paths):
+        raise ValueError(f"SHEPHERD_REPAIR_PATHS must not include a file that defines a targeted check")
+    return declared
 
 
 def settings(rows, github, required):
@@ -93,9 +135,28 @@ def plural(checks):
     return f"{len(checks)} targeted {'check' if len(checks) == 1 else 'checks'}"
 
 
+def clip(name):
+    raw = name.encode("utf-8")
+    return name if len(raw) <= NAME_LIMIT else raw[:NAME_LIMIT - 3].decode("utf-8", "ignore") + "..."
+
+
 def summary(checks, sentence):
-    matches = ", ".join(f"{fence(producer)} / {fence(selector)}" for producer, selector in checks)
-    return f" {sentence}" + (f" Matching checks: {matches}." if len(matches.encode("utf-8")) <= 512 else "")
+    """Name as many cases as fit, each clipped, and say how many more were left out."""
+    if not checks:
+        return f" {sentence}"
+    names, size = [], 0
+    for producer, selector in checks:
+        name = f"{fence(clip(producer))} / {fence(clip(selector))}"
+        size += len(name.encode("utf-8")) + (2 if names else 0)
+        if size > NAMES_LIMIT:
+            break
+        names.append(name)
+    rest = len(checks) - len(names)
+    if not names:
+        listed = f"{rest} not shown (truncated)"
+    else:
+        listed = ", ".join(names) + (f", and {rest} more (truncated)" if rest else "")
+    return f" {sentence} Matching checks: {listed}."
 
 
 def selected(configured):
@@ -115,6 +176,11 @@ def evidence(record, snapshot, configured=None):
     if baseline is None:
         return ""
     if snapshot is not None and snapshot.head == baseline["candidate"] and snapshot.base == baseline["base"]:
+        # Results that were not read in time, or that untrusted CI produced, give no verdict.
+        for status, side in ((baseline.get("status"), f"parent `{baseline['head']}`"),
+                             (getattr(snapshot, "behavior_status", ""), f"candidate `{snapshot.head}`")):
+            if status:
+                return " " + STATUS.get(status, STATUS["pending"]).format(side=side)
         before = unique(baseline["checks"])
         after = unique(snapshot.behavior)
         keys = sorted(selected(configured) if configured is not None else {*before, *after})

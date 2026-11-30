@@ -22,7 +22,7 @@ from .config import load_config
 from .credentials import private_directory, durable_private_file, validate_token
 from .setup import max_input_tokens, state_dir
 from .shepherd_evidence import FIELDS, complete_review, corroborated, open_policy_findings
-from .shepherd_forge import Forge, Handoff
+from .shepherd_forge import Budget, Forge, Handoff
 from .shepherd_git import Workspace
 from .shepherd_journal import journal_name, parse_journal
 from .shepherd_client import NotGranted, RECOVERY_RECEIPTS, RemoteQueue, Unavailable
@@ -63,11 +63,11 @@ class Worker:
     def path(self, job):
         return self.directory / journal_name(job)
 
-    def check(self, job, snapshot):
+    def check(self, job, snapshot, deadline=None):
         if self.authorized_actor(job) is None:
             raise Handoff("Adoption has stopped or the requester lost access.")
-        live = self.forge.snapshot(job[1])
-        if replace(live, behavior=()) != replace(snapshot, behavior=()):
+        live = self.forge.snapshot(job[1]) if deadline is None else self.forge.snapshot(job[1], targeted_deadline=deadline)
+        if replace(live, behavior=(), behavior_status="") != replace(snapshot, behavior=(), behavior_status=""):
             raise Handoff("The change or its evidence moved during this operation.")
         return live
 
@@ -243,19 +243,32 @@ class Worker:
                         record.pop("inference_head", None)
                         self.save(job, record)
                     commit = repo.repair_commit(snap.head, result.patch)
+                    if self.forge.targeted and any(shepherd_behavior.protected(path, self.forge.targeted_paths)
+                                                   for path in repo.changed_paths(snap.head, commit)):
+                        # The evidence would no longer be independent of the change it judges.
+                        raise Handoff("The repair changes a file that defines a targeted check. "
+                                      "A maintainer must make this edit.")
                     kind = "repair"
                     resolved = resolved_groups(groups, repo.repo, snap.head, commit, result.path)
                     update = {"repaired_feedback": feedback_keys,
                               "repaired_setting_groups": sorted(known_groups | resolved)}
-                verified = self.check(job, snap)
+                # Each parent read has its own bounded budget, which starts after its required reads.
+                parent_deadline = Budget(Forge.TARGETED_SECONDS) if self.forge.targeted else None
+                verified = self.check(job, snap, parent_deadline)
+                earlier = record.get("behavior_parent")
+                keep = bool(earlier) and earlier["candidate"] == verified.head and earlier["base"] == verified.base
+                if kind == "repair" and self.forge.targeted and not keep and verified.behavior_status == "pending":
+                    # The parent is never read again once the candidate is pushed: give its results one more read,
+                    # once, with a fresh budget, since the first usually went pending by spending its own.
+                    verified = self.check(job, snap, Budget(Forge.TARGETED_SECONDS))
                 if kind == "repair" and self.forge.targeted:
-                    earlier = record.get("behavior_parent")
-                    if earlier and earlier["candidate"] == verified.head and earlier["base"] == verified.base:
+                    if keep:
                         # A further repair of our own candidate keeps the original parent as the baseline.
                         update["behavior_parent"] = dict(earlier, candidate=commit)
                     else:
                         update["behavior_parent"] = {"head": verified.head, "base": verified.base,
-                                                     "candidate": commit, "checks": list(verified.behavior)}
+                                                     "candidate": commit, "checks": list(verified.behavior),
+                                                     "status": verified.behavior_status}
                 prepared = dict(record, candidate=commit, kind=kind, unprepared=record, **update)
                 prepared.pop("inference_head", None)
                 if isinstance(self.queue, RemoteQueue):
@@ -557,6 +570,8 @@ def main():
     paths = json.loads(os.getenv("SHEPHERD_REPAIR_PATHS", "[]"))
     if not isinstance(paths, list) or any(not isinstance(path, str) or not path for path in paths):
         raise ValueError("SHEPHERD_REPAIR_PATHS must be a JSON list of approved source paths")
+    evidence_paths = shepherd_behavior.evidence_paths(
+        json.loads(os.getenv(shepherd_behavior.PATHS_CONFIG, "[]")), targeted, paths)
     token_path = Path(os.environ["SHEPHERD_TOKEN_FILE"])
     token = validate_token(token_path.read_text().strip())
     with ExitStack() as stack:
@@ -584,7 +599,8 @@ def main():
                 from urllib.parse import urlsplit
                 url = relay["REVIEW_GITLAB_LOCAL_ORIGIN"] + urlsplit(url).path
                 ca = relay["REVIEW_GITLAB_LOCAL_CA"]
-        forge = Forge(project, token, verify, prefix, set(required), targeted=targeted)
+        forge = Forge(project, token, verify, prefix, set(required), targeted=targeted, targeted_paths=evidence_paths,
+                      trust_record=directory / (hashlib.sha256(project.key.encode()).hexdigest() + ".gitlab-trust"))
         stack.callback(forge.client.close)
         worker = Worker(queue, forge, directory, lambda path: Workspace(path, url, token, forge.github, ca),
                         budget, total, attempts, frozenset(paths))

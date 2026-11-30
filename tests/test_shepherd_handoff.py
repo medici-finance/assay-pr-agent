@@ -1033,6 +1033,7 @@ class HandoffTests(unittest.TestCase):
         self.worker.bind_settings(None)
         self.forge, self.repo = Mock(), Mock()
         self.forge.project.key, self.forge.project.requesters = self.project, {17}
+        self.forge.targeted, self.forge.targeted_paths = {}, frozenset()
         self.snap = Snapshot(self.head, self.base, "work/demo", "main", False, (), False)
         self.forge.snapshot.return_value = self.snap
         self.repo.fetch.return_value = self.snap.base

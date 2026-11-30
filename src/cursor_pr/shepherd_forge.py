@@ -1,11 +1,15 @@
 """Read a bounded snapshot of one adopted change, using only the configured forge host."""
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 import json
+import threading
+import time
 from urllib.parse import quote
 
 import httpx
 
 from . import shepherd_behavior
+from .credentials import durable_private_file
 from .shepherd_recheck import app_evidence
 from .source import valid_sha
 
@@ -28,7 +32,88 @@ class Snapshot:
     human: bool
     ci_identities: tuple = ()
     behavior: tuple = ()
+    behavior_status: str = ""  # "pending" or "untrusted-<cause>" when targeted results give no verdict.
     app_check: tuple = ()
+
+
+TRUSTED_SOURCES = ("push", "merge_request_event")  # Pipelines GitLab starts itself, without user variables.
+
+
+class Budget:
+    """A targeted-read budget that starts at its first targeted read, after a snapshot's required reads,
+    and that later reads of the same head share."""
+
+    def __init__(self, seconds):
+        self.seconds, self.until = seconds, None
+
+    def start(self):
+        if self.until is None:
+            self.until = time.monotonic() + self.seconds
+        return self.until
+
+
+class Pending(Exception):
+    """The targeted results could not all be read within the snapshot's time budget."""
+
+
+def observed_settings(project):
+    """The project settings a trust observation depends on."""
+    return [project.get("ci_config_path"), project.get("ci_pipeline_variables_minimum_override_role"),
+            project.get("restrict_user_defined_variables")]
+
+
+def settings_trusted(project):
+    """The project-wide part of the trust: its own branch's CI definition and no pipeline variables."""
+    return pinned_ref(project) is not None and variables_restricted(project)
+
+
+def variables_restricted(project):
+    # git push -o ci.variable=... still gives a push pipeline. Some GitLab releases apply the
+    # role only while user-defined variables are restricted, so both settings must say so.
+    return (project.get("ci_pipeline_variables_minimum_override_role") == "no_one_allowed"
+            and project.get("restrict_user_defined_variables") is True)
+
+TRUST_MARGIN = timedelta(seconds=60)  # Allows for skew between the worker's clock and GitLab's.
+
+
+def untrusted(project, target_branch, source):
+    """Why GitLab results of this pipeline cannot count, or "" when they can."""
+    ref = pinned_ref(project)
+    if ref is None:
+        return "untrusted-config"
+    if ref != target_branch:
+        return "untrusted-target"  # This merge request targets a branch the configuration does not name.
+    if not variables_restricted(project):
+        return "untrusted-variables"
+    return "" if source in TRUSTED_SOURCES else "untrusted-source"
+
+
+def created_after(created, since):
+    if since is None or not isinstance(created, str):
+        return False
+    try:
+        moment = datetime.fromisoformat(created.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return moment.tzinfo is not None and moment > since + TRUST_MARGIN
+
+
+def pinned_ref(project):
+    """The branch of this same project that GitLab reads every pipeline's CI definition from, if any."""
+    value = project.get("ci_config_path")
+    if not isinstance(value, str):
+        return None
+    path, at, location = value.rpartition("@")
+    owner, colon, ref = location.partition(":")
+    name = project.get("path_with_namespace")
+    if not (path and at and colon and ref and isinstance(name, str)) or owner.casefold() != name.casefold():
+        return None
+    return ref
+
+
+def target_config(project, target_branch):
+    """Whether GitLab reads this project's CI definition from its own target branch, not the source branch."""
+    return pinned_ref(project) == target_branch
 
 
 THREADS = """
@@ -49,8 +134,14 @@ query($owner:String!, $repo:String!, $number:Int!) {
 
 
 class Forge:
-    def __init__(self, project, token, verify, prefix, checks, *, targeted=None):
+    TARGETED_SECONDS = 20  # Every targeted read of one snapshot shares this budget.
+
+    def __init__(self, project, token, verify, prefix, checks, *, targeted=None, targeted_paths=frozenset(),
+                 trust_record=None):
         self.project = project
+        # When this worker first saw the project's GitLab settings trusted. Only later pipelines count.
+        self.trust_record = trust_record
+        self.targeted_paths = frozenset(targeted_paths)
         self.github = project.provider == "github"
         self.prefix = prefix
         self.checks = checks
@@ -65,8 +156,35 @@ class Forge:
             headers = {"PRIVATE-TOKEN": token}
         self.client = httpx.Client(headers=headers, verify=verify, trust_env=False, timeout=20)
 
-    def request(self, url, **body):
-        with self.client.stream("POST" if body else "GET", url, json=body or None) as response:
+    def request(self, url, *, timeout=None, deadline=None, **body):
+        if deadline is None:
+            return self.read(url, timeout=timeout, **body)
+        # A wall-clock bound: no read, however slowly its body arrives, outlasts the deadline.
+        # A read left behind is closed and ends at its own per-read timeout, itself within the budget.
+        result, holder = {}, {}
+
+        def run():
+            try:
+                result["value"] = self.read(url, timeout=timeout, deadline=deadline, holder=holder, **body)
+            except BaseException as error:  # Handed to the waiting thread.
+                result["error"] = error
+
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        worker.join(max(0.0, deadline - time.monotonic()))
+        if worker.is_alive():
+            if (response := holder.get("response")) is not None:
+                response.close()
+            raise Pending
+        if "error" in result:
+            raise result["error"]
+        return result["value"]
+
+    def read(self, url, *, timeout=None, deadline=None, holder=None, **body):
+        with self.client.stream("POST" if body else "GET", url, json=body or None,
+                                timeout=httpx.USE_CLIENT_DEFAULT if timeout is None else timeout) as response:
+            if holder is not None:
+                holder["response"] = response
             response.raise_for_status()
             if 'rel="next"' in response.headers.get("link", "") or response.headers.get("x-next-page"):
                 raise Handoff("Forge results exceed the supported page size.")
@@ -75,10 +193,30 @@ class Forge:
                 raw.extend(chunk)
                 if len(raw) > 2_000_000:
                     raise Handoff("Forge response exceeds the supported size.")
+                if deadline is not None and time.monotonic() > deadline:
+                    raise Pending  # A slow body cannot outlast the budget one chunk at a time.
             return json.loads(raw)
 
-    def get(self, path):
-        return self.request(self.root + path)
+    def get(self, path, *, timeout=None, deadline=None):
+        return self.request(self.root + path, timeout=timeout, deadline=deadline)
+
+    def targeted_get(self, path, deadline):
+        """One optional targeted read within the shared deadline, retried once on a transient failure."""
+        for attempt in (1, 2):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise Pending
+            try:
+                return self.get(path, timeout=min(remaining, self.TARGETED_SECONDS), deadline=deadline)
+            except httpx.TransportError:
+                if attempt == 2 or time.monotonic() >= deadline:
+                    raise Pending from None  # Still unavailable: a later read may succeed.
+            except httpx.HTTPStatusError as error:
+                status = error.response.status_code
+                if not (status == 429 or status >= 500):
+                    raise
+                if attempt == 2:
+                    raise Pending from None
 
     def visible_project(self):
         project = self.get("")
@@ -87,12 +225,13 @@ class Forge:
             raise Handoff("Project visibility exceeds the configured scope.")
         return project
 
-    def snapshot(self, number):
+    def snapshot(self, number, *, targeted_deadline=None):
+        """targeted_deadline lets several reads of one head share one budget for their targeted results."""
         project = self.visible_project()
         if self.github:
             snapshot = self.github_snapshot(number)
         else:
-            snapshot = self.gitlab_snapshot(number, project)
+            snapshot = self.gitlab_snapshot(number, project, targeted_deadline)
         if (not valid_sha(snapshot.head) or not valid_sha(snapshot.base)
                 or snapshot.branch in (snapshot.target, project["default_branch"])
                 or not snapshot.branch.startswith(self.prefix)):
@@ -188,7 +327,35 @@ class Forge:
                         pending or seen != self.checks, tuple(sorted(evidence)), human, app_check=app_check,
                         behavior=shepherd_behavior.github_checks(runs, head, base, self.targeted) if self.targeted else ())
 
-    def gitlab_snapshot(self, number, project):
+    def trusted_since(self, settings):
+        """When these trusted settings were first observed. The record keeps the settings it observed,
+        so any change in them, even to other trusted values, starts a new observation."""
+        if self.trust_record is None:
+            return None
+        try:
+            moment, recorded = self.trust_record.read_text().splitlines()[:2]
+            since = datetime.fromisoformat(moment)
+            if since.tzinfo is not None and json.loads(recorded) == settings:
+                return since
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError):
+            pass  # A damaged record is replaced by a new observation below.
+        try:
+            now = datetime.now(timezone.utc)
+            durable_private_file(self.trust_record, now.isoformat() + "\n" + json.dumps(settings))
+            return now
+        except OSError:
+            return None  # Unrecorded trust counts no pipeline.
+
+    def distrust(self):
+        if self.trust_record is not None:
+            try:
+                self.trust_record.unlink(missing_ok=True)
+            except OSError:
+                pass  # The record stays; the settings are untrusted for this read in any case.
+
+    def gitlab_snapshot(self, number, project, targeted_deadline=None):
         path = f"/merge_requests/{number}"
         mr = self.get(path)
         if (mr["iid"] != number or mr["state"] != "opened" or
@@ -251,25 +418,43 @@ class Forge:
                         evidence.append(json.dumps({"discussion": discussion["id"], "note": note["id"],
                                                     "path": pos.get("new_path"), "line": pos.get("new_line"),
                                                     "body": note["body"][:1200]}, sort_keys=True))
-        behavior = ()
+        behavior, status = (), ""
         pipeline_id = pipeline.get("id")
-        if (self.targeted and type(pipeline_id) is int and pipeline_id > 0
-                and pipeline.get("project_id") == project["id"] and pipeline.get("sha") == head
-                and pipeline.get("status") in ("success", "failed")):
+        completed = (type(pipeline_id) is int and pipeline_id > 0 and pipeline.get("project_id") == project["id"]
+                     and pipeline.get("sha") == head and pipeline.get("status") in ("success", "failed"))
+        since = None
+        if self.targeted:
+            # Seen on every snapshot, whatever its pipeline or target: a change the worker reads always counts.
+            if settings_trusted(project):
+                since = self.trusted_since(observed_settings(project))
+            else:
+                self.distrust()  # Trusting the settings again starts a new observation.
+        if self.targeted and completed:
+            # A source branch's CI definition, or a variable its job script reads, could write any artifact.
+            status = untrusted(project, mr["target_branch"], pipeline.get("source"))
+            if not status and not created_after(pipeline.get("created_at"), since):
+                # The pipeline may have run before the settings were trusted.
+                status = "untrusted-age"
+        if self.targeted and completed and not status:
+            # Started only now, after the required reads, so slow ones cannot spend the targeted budget.
+            deadline = (targeted_deadline or Budget(self.TARGETED_SECONDS)).start()
             try:
-                jobs = self.get(f"/pipelines/{pipeline_id}/jobs?per_page=100")
+                jobs = self.targeted_get(f"/pipelines/{pipeline_id}/jobs?per_page=100", deadline)
                 if not isinstance(jobs, list) or len(jobs) >= 100:
                     raise Handoff("The complete set of CI jobs could not be read.")
                 behavior = shepherd_behavior.gitlab_checks(jobs, pipeline_id, head, target["commit"]["id"],
-                                                           self.targeted, self.targeted_artifact)
+                                                           self.targeted,
+                                                           lambda job_id: self.targeted_artifact(job_id, deadline))
+            except Pending:
+                status = "pending"  # Return the snapshot now; the results can be read on a later one.
             except (Handoff, httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
                 pass  # An unavailable optional targeted result cannot become evidence.
         return Snapshot(head, target["commit"]["id"], mr["source_branch"], mr["target_branch"],
-                        pending, tuple(sorted(evidence)), human, tuple(sorted(ci_keys)), behavior)
+                        pending, tuple(sorted(evidence)), human, tuple(sorted(ci_keys)), behavior, status)
 
-    def targeted_artifact(self, job_id):
+    def targeted_artifact(self, job_id, deadline):
         try:
-            return self.get(f"/jobs/{job_id}/artifacts/{shepherd_behavior.GITLAB_ARTIFACT}")
+            return self.targeted_get(f"/jobs/{job_id}/artifacts/{shepherd_behavior.GITLAB_ARTIFACT}", deadline)
         except (Handoff, httpx.HTTPError, ValueError, RecursionError):
             return None
 
