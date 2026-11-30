@@ -283,7 +283,8 @@ def settled(report):
         return False
     return (report.get("state") in SETTLED_STATES and not report.get("timed_out")
             and not report.get("tree_capped") and not report.get("unread_matching_rules")
-            and not report.get("omitted")
+            # An empty rule file was read in full and holds no rules: it leaves nothing unapplied.
+            and all(isinstance(item, dict) and item.get("reason") == "empty" for item in report.get("omitted") or ())
             and all(isinstance(row, dict) and not row.get("omitted") and row.get("state") != "not sent"
                     for row in passes.values()))
 

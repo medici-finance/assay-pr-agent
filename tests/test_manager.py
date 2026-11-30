@@ -22,6 +22,7 @@ class ManagerTests(unittest.TestCase):
     def test_manifest_callback_is_single_use_and_bound_to_registration(self):
         session = Session()
         nonce, form = provision.manifest("acme", False)
+        self.assertEqual(form["manifest"]["redirect_url"], provision.CALLBACK)  # The published 8765 by default.
         self.assertEqual(form["manifest"]["hook_attributes"],
                          {"url": "https://github.com/medici-finance/assay-pr-agent", "active": False})
         self.assertIn("/organizations/acme/settings/apps/new", form["action"])
@@ -46,11 +47,13 @@ class ManagerTests(unittest.TestCase):
             session = Mock()
             session.choose.return_value = "organization"
             session.register.return_value = "fixture"
+            session.callback_url = "http://127.0.0.1:9123/github/callback"  # Where the setup server listens.
             repos = [project("github", "org/a"), project("github", "org/b")]
             with patch.object(provision, "request", side_effect=[dict(id=7, slug="example", pem=pem,
                     client_secret="discard-this"), {"id": 22}, {"id": 22}]) as api:
                 settings, pending = provision.github(session, state, repos, state/"app.pem")
             self.assertEqual([c.args[0] for c in api.call_args_list], ["POST", "GET", "GET"])
+            self.assertEqual(session.register.call_args.args[1]["manifest"]["redirect_url"], session.callback_url)
             self.assertEqual(settings[provision.INSTALL_ID], "22")
             self.assertNotIn("discard-this", pending.read_text())
             self.assertEqual(pending.stat().st_mode & 0o777, 0o600)
