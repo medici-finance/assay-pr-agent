@@ -1,6 +1,6 @@
 """One bounded Cursor request using the published PR-Agent review rubric."""
 from bisect import bisect_left, bisect_right
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 import fcntl
 import hashlib
 from itertools import islice, pairwise, product
@@ -41,6 +41,12 @@ VERIFICATION_QUOTE_LIMIT = 240
 VERIFICATION_QUOTE_CHOICES = 8
 LINE_ENDING = re.compile(r"\r\n?|\n")
 LF_LINE_ENDING = re.compile(r"\r?\n")
+# The opt-in list of defects the change did not introduce. It sits beside the findings and never feeds them.
+PRE_EXISTING_KEY = "pre_existing_defects"
+# The request goes after the last sentence of the fixed instructions, ahead of any untrusted data.
+PRE_EXISTING_ANCHOR = "Keep the displayed characters and indentation intact."
+# Entries read from one answer, so a long list cannot make the evidence work unbounded.
+PRE_EXISTING_CONSIDERED = 12
 LOCKS = {"package-lock.json", "pnpm-lock.yaml", "go.sum", "npm-shrinkwrap.json"}
 
 
@@ -305,6 +311,82 @@ def pack(files, checks, skip=frozenset(), title="", description="", *,
     return prompt, anchors, omitted, bool(sections)
 
 
+def with_pre_existing(prompt, cap):
+    """The prompt with the opt-in request for pre-existing defects, or None when the fixed instructions
+    are not where the request belongs. Nothing else in the prompt changes."""
+    at = prompt.find(PRE_EXISTING_ANCHOR)
+    data = prompt.find("(untrusted data)")
+    if at < 0 or 0 <= data < at:
+        return None
+    at += len(PRE_EXISTING_ANCHOR)
+    request = (f" Separately, `review` may also hold `{PRE_EXISTING_KEY}`: a list (0-{cap} issues) of clear defects "
+               "that already existed before this PR, in the same item format. Cite only unchanged lines, those shown "
+               "with a space marker under `__new hunk__`, and quote them exactly in `relevant_code`. These are "
+               "advisories, not findings: keep every issue this PR introduces or makes reachable in "
+               "`key_issues_to_review`, and never leave out a finding to make room for an advisory.")
+    return prompt[:at] + request + prompt[at:]
+
+
+def pre_existing_candidates(answer, anchors):
+    """Advisory candidates from the optional list, each citing unchanged lines it quotes exactly, or None
+    when the answer holds no list at all: an explicit empty list is an answer, a missing one is not.
+
+    The findings are read separately and never depend on this list: whatever it holds, malformed or
+    not, only changes what the advisory lane shows and why it left entries out.
+    """
+    candidates, omitted = [], Counter()
+    loader = yaml.SafeLoader(answer)
+    try:
+        mappings = {}
+        document = answer_mapping(loader.get_single_node(), mappings, loader)
+        listed = answer_mapping(document.get("review"), mappings, loader).get(PRE_EXISTING_KEY)
+        if listed is None or (isinstance(listed, yaml.ScalarNode) and listed.tag == YAML_TAG + "null"):
+            return None
+        if not isinstance(listed, yaml.SequenceNode) or listed.tag != YAML_TAG + "seq":
+            return {"candidates": [], "omitted": {"malformed advisory list": 1}}
+        scalars, budget, seen = {}, EvidenceBudget(), set()
+        for position, node in enumerate(listed.value):
+            if position >= PRE_EXISTING_CONSIDERED:
+                omitted["entries past the first 12 not read"] += len(listed.value) - position
+                break
+            try:
+                reason = pre_existing_candidate(node, mappings, loader, scalars, anchors, budget, seen, candidates)
+            except (ReviewError, *YAML_VALUE_ERRORS):
+                # One odd entry is left out on its own: the entries before and after it still count.
+                reason = "malformed advisory"
+            if reason:
+                omitted[reason] += 1
+        candidates.sort(key=severity.rank)
+    except (ReviewError, RecursionError, *YAML_VALUE_ERRORS):
+        return {"candidates": [], "omitted": {"malformed advisory list": 1}}
+    finally:
+        loader.dispose()
+    return {"candidates": candidates, "omitted": dict(omitted)}
+
+
+def pre_existing_candidate(node, mappings, loader, scalars, anchors, budget, seen, candidates):
+    """Add one entry of the list to the candidates, or return why it was left out."""
+    try:
+        item = answer_finding(answer_mapping(node, mappings, loader), loader, scalars)
+    except ReviewError:
+        item = None
+    valid, dropped = finding(item, anchors, normalized=True, evidence_budget=budget)
+    if dropped is not None:
+        return dropped["reason"]
+    lines = anchors[valid["path"]]
+    if any(line in getattr(lines, "added", ()) for line in range(valid["line"], valid["end_line"] + 1)):
+        return "cites lines this change adds"
+    if "relevant_code" not in item or valid["evidence"] != "verified":
+        return "no exact quote of the cited lines"
+    if finding_key(valid) in seen:
+        return "duplicate advisory"
+    seen.add(finding_key(valid))
+    valid.pop("evidence")
+    valid.pop("verification_status", None)
+    candidates.append(valid)
+    return None
+
+
 def removed_excerpt(prefix, suffix, total, width, note, *, before, after):
     """Render the edges next to cited rows and mark exactly where lines were omitted."""
     omitted = total - len(suffix)
@@ -512,7 +594,7 @@ YAML_TAG = "tag:yaml.org,2002:"
 YAML_VALUE_ERRORS = (ValueError, TypeError, LookupError, AttributeError, OverflowError, yaml.YAMLError)
 FINDING_TEXT_FIELDS = ("relevant_file", "issue_header", "issue_content", "relevant_code")
 FINDING_LINE_FIELDS = ("start_line", "end_line")
-ANSWER_FIELDS = frozenset(("review", "key_issues_to_review", "verification_status", "severity",
+ANSWER_FIELDS = frozenset(("review", "key_issues_to_review", PRE_EXISTING_KEY, "verification_status", "severity",
                            *FINDING_TEXT_FIELDS, *FINDING_LINE_FIELDS))
 
 
@@ -740,7 +822,7 @@ def cap_findings(rows, limit, first_pass_keys, *, explain_dropped):
 
 
 def parse_answer(raw, anchors, limit=MAX_FINDINGS, *, verification=False, explain_dropped=False,
-                 first_pass_keys=()):
+                 first_pass_keys=(), pre_existing=False):
     answer, usage = model_text(raw)
     if verification:
         # A verdict can remove original findings, so validate its entire YAML document.
@@ -759,7 +841,10 @@ def parse_answer(raw, anchors, limit=MAX_FINDINGS, *, verification=False, explai
     else:
         rows = list(answer_findings(answer, anchors, explain_dropped=explain_dropped))
         clean, dropped = cap_findings(rows, limit, first_pass_keys, explain_dropped=explain_dropped)
-    return {"findings": clean, "dropped": bounded_drops(dropped), "model_usage": usage}
+    result = {"findings": clean, "dropped": bounded_drops(dropped), "model_usage": usage}
+    if pre_existing and not verification:
+        result["pre_existing"] = pre_existing_candidates(answer, anchors)
+    return result
 
 
 def finding(issue, anchors, *, normalized=False, verification=False, evidence_budget=None):
@@ -1319,7 +1404,7 @@ def failure_usage(output):
 
 
 def invoke(prompt, model, anchors, limit=MAX_FINDINGS, timeout=120, *, verification=False, parse=None,
-           explain_dropped=False, first_pass_keys=()):
+           explain_dropped=False, first_pass_keys=(), pre_existing=False):
     """One call of the provider CLI. `parse` reads an answer that is not a list of findings."""
     global started
     backend = provider()
@@ -1411,15 +1496,17 @@ def invoke(prompt, model, anchors, limit=MAX_FINDINGS, timeout=120, *, verificat
     try:
         if parse is not None:
             return parse(response.stdout, anchors)
+        extra = {"pre_existing": True} if pre_existing else {}
         return parse_answer(response.stdout, anchors, limit, verification=verification, explain_dropped=explain_dropped,
-                            first_pass_keys=first_pass_keys)
+                            first_pass_keys=first_pass_keys, **extra)
     except (ReviewError, ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError) as err:
         raise ModelFailure(f"{label} returned an invalid review: " + type(err).__name__,
                             failure_usage(response.stdout)) from err
 
 
 def review(prompt, model, anchors, cache, source, *, limit=MAX_FINDINGS, timeout=120, originals=None,
-           parse=None, version=None, explain_dropped=False, first_pass_keys=(), reserve_input=None):
+           parse=None, version=None, explain_dropped=False, first_pass_keys=(), reserve_input=None,
+           pre_existing=False):
     """A cached model answer. A prompt with its own answer format passes its parser and its own
     cache version, so that neither format is ever read as the other."""
     # Visual reviews have their own rubric and can reuse replies made before vendoring.
@@ -1429,6 +1516,9 @@ def review(prompt, model, anchors, cache, source, *, limit=MAX_FINDINGS, timeout
         signature = json.dumps(["strict-verifier", signature])
     elif explain_dropped and parse is None:
         signature = json.dumps(["explain-dropped", signature])
+    if pre_existing and parse is None and originals is None:
+        # The answer then also holds the advisory candidates, which a plain review never reads.
+        signature = json.dumps(["pre-existing-advisories", signature])
     if first_pass_keys:
         # A deep result depends on which findings the first pass already selected.
         signature = json.dumps(["first-pass-findings", limit, sorted(first_pass_keys), signature])
@@ -1460,6 +1550,8 @@ def review(prompt, model, anchors, cache, source, *, limit=MAX_FINDINGS, timeout
             extra["parse"] = parse
         if first_pass_keys:
             extra["first_pass_keys"] = first_pass_keys
+        if pre_existing and parse is None and originals is None:
+            extra["pre_existing"] = True
         if reserve_input is not None:
             reserve_input()
         result = invoke(prompt, model, anchors, **extra)
