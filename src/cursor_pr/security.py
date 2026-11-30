@@ -220,16 +220,22 @@ def pack(files, candidate_rows, policy_text, raw_context, limit, model=None):
     def candidates_within(shown, room):
         # Candidates are evidence about the code sent, never a reason to leave it out: they get only the
         # room the blocks leave, in block order, up to MAX_CANDIDATES. One that does not fit ends the list.
-        rows, spent = [], 0
-        for row in (row for path in shown for row in by_path.get(path, ())):
-            if len(rows) == MAX_CANDIDATES:
-                break
-            size = tokens(json.dumps(dict(row, id=f"C{MAX_CANDIDATES}"), ensure_ascii=False), model) + 2
-            if spent + size > room:
-                break
-            rows.append(row)
-            spent += size
-        return rows, spent
+        # The list is measured whole, as the prompt holds it, so per-row margins never leave out rows
+        # that fit: the longest prefix whose numbered list fits the room, found by bisection.
+        pool = [row for path in shown for row in by_path.get(path, ())][:MAX_CANDIDATES]
+
+        def size(count):
+            listed = [{key: row[key] for key in ("id", "tool", "rule", "path", "line", "message")}
+                      for row in numbered(pool[:count])]
+            return tokens(json.dumps(listed, ensure_ascii=False), model) - tokens("[]", model)
+        low, high = 0, len(pool)
+        while low < high:
+            middle = (low + high + 1) // 2
+            if size(middle) <= room:
+                low = middle
+            else:
+                high = middle - 1
+        return pool[:low], size(low) if low else 0
 
     by_path = {}
     for row in candidate_rows:
@@ -512,16 +518,15 @@ def comment(report, *, receipt_lines=()):
             lines.append(safe(f"- {row['id']} [{mark}] {fence(row['tool'], 40)} {fence(row['rule'], 80)} at "
                               f"{fence(row['path'], 200)}:{row['line']}"
                               + (f" — {fence(verdict['reason'])}" if verdict else "")))
-        # Diagnostics left out of the prompt, for the budget or the cap, are still named: unassessed, and
-        # after every row the model saw, so the comment limit cuts them first. The JSON keeps them all.
-        for row in details.get("unsent", []):
-            lines.append(safe(f"- [not sent, not assessed] {fence(row['tool'], 40)} {fence(row['rule'], 80)} at "
-                              f"{fence(row['path'], 200)}:{row['line']}"))
         heading = ["", "**Scanner candidates**", ""]
         if details.get("candidates_omitted"):
             # In the heading, which is always kept, so the count survives when the rows are cut.
             heading.append(f"{details['candidates_omitted']} more scanner candidates were not sent to the model.")
         sections.append((heading, lines))
+    # Diagnostics left out of the prompt, for the budget or the cap, are still named, unassessed. They get
+    # only the room the findings, candidates, scanner outcomes and coverage rows leave. The JSON keeps them all.
+    unsent = [safe(f"- [not sent, not assessed] {fence(row['tool'], 40)} {fence(row['rule'], 80)} at "
+                   f"{fence(row['path'], 200)}:{row['line']}") for row in details.get("unsent", [])]
     scans, unsupported = details.get("scanners", []), details.get("unsupported", [])
     if scans or unsupported:
         lines = []
@@ -548,7 +553,9 @@ def comment(report, *, receipt_lines=()):
         return sum(len(line.encode("utf-8")) + 1 for line in lines)
     # Every heading first. A section that needs less than an equal share takes only what it needs, and
     # what it leaves goes to the others, so a long Findings section is cut only when the comment is full.
-    room = MAX_COMMENT_BYTES - size(body + footer) - sum(size(heading) for heading, _ in sections) - 8
+    last = (["", "**Diagnostics not sent to the model**", ""], unsent) if unsent else None
+    room = (MAX_COMMENT_BYTES - size(body + footer) - sum(size(heading) for heading, _ in sections)
+            - (size(last[0]) if last else 0) - 8)
     needs = [size([row for row in rows if row is not None]) + 120 for _, rows in sections]
     shares, pending = [0] * len(sections), set(range(len(sections)))
     while pending:
@@ -561,4 +568,6 @@ def comment(report, *, receipt_lines=()):
     out = list(body)
     for (heading, rows), share in zip(sections, shares):
         out += heading + rows_within(rows, share)
+    if last:
+        out += last[0] + rows_within(last[1], max(0, room))
     return out + footer

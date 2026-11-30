@@ -412,9 +412,9 @@ class SecurityEdgeTests(Repository, unittest.TestCase):
             return 10 * text.count('"path"') + 1  # Each candidate row costs ten; patches almost nothing.
         with patch.object(security, "tokens", side_effect=estimate):
             _, _, skipped, _, _, size, has_text, sent, _, _ = security.pack(files, rows, None, {}, 450)
-        # Candidates take only the room the patches leave: both patches are sent, and as many rows as fit.
-        self.assertEqual((skipped, has_text), ([], True))
-        self.assertTrue(0 < len(sent) <= security.MAX_CANDIDATES)
+        # Candidates take only the room the patches leave, and the list is measured whole: all 40 fit here,
+        # though forty rows measured one by one, each with its own margin, would not.
+        self.assertEqual((skipped, has_text, len(sent)), ([], True, security.MAX_CANDIDATES))
         self.assertLessEqual(size, 450)
 
     def test_candidates_shed_for_a_larger_prompt_return_once_a_patch_is_shed(self):
@@ -572,6 +572,23 @@ class SecurityPostTests(unittest.TestCase):
         self.assertEqual(security.rows_within(["a" * 200, None], 250),
                          ["1 rows left out: they held text the forge does not publish.",
                           "1 additional rows omitted to fit the comment limit."])
+
+    def test_unsent_diagnostics_get_only_the_room_coverage_leaves(self):
+        unsent = [{"tool": "zizmor", "rule": "r" * 80, "path": "u" * 200, "line": n, "message": "m"} for n in range(300)]
+        scanners = [{"tool": "hadolint", "path": f"Dockerfile.{n}", "state": "could-not-check", "reason": "scanner failed"}
+                    for n in range(20)]
+        report = self.report(security=dict(self.report()["security"], unsent=unsent, candidates_omitted=300,
+                                           scanners=scanners, skipped=[f"skipped/{n}.py" for n in range(20)]))
+        text = "\n".join(security.comment(report))
+        self.assertLessEqual(len(text.encode("utf-8")), security.MAX_COMMENT_BYTES)
+        # Every scanner that failed and every file left out is named; the unsent rows take what is left.
+        for n in range(20):
+            self.assertIn(f"` Dockerfile.{n} `: ` could not check (scanner failed) `", text)
+            self.assertIn(f"- Not reviewed (token limit): ` skipped/{n}.py `", text)
+        self.assertIn("300 more scanner candidates were not sent to the model.", text)
+        self.assertIn("[not sent, not assessed]", text)
+        self.assertRegex(text, r"\d+ additional rows omitted to fit the comment limit\.")
+        self.assertLess(text.index("skipped/19.py"), text.index("[not sent, not assessed]"))
 
     def test_rows_holding_text_the_forge_refuses_are_left_out_not_the_comment(self):
         issue = {"path": "app.py", "line": 1, "end_line": 1, "severity": "low", "title": "Mail ops@example.org",
