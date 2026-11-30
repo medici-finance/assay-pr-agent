@@ -55,7 +55,7 @@ func execute(verb string, in request) (any, error) {
 	}
 	var capture *forgeCapture
 	visibility := make(commentVisibility)
-	if verb == "change" || verb == "change-with-description" || (verb == "context-comments" && in.Forge == "github") {
+	if verb == "change" || verb == "change-with-description" || verb == "automatic-review-context" || (verb == "context-comments" && in.Forge == "github") {
 		if transport == nil {
 			transport = &http.Client{Transport: http.DefaultTransport}
 		}
@@ -128,7 +128,7 @@ func execute(verb string, in request) (any, error) {
 			return nil, errors.New("all change comment reads failed")
 		}
 		return out, nil
-	case "change", "change-with-description", "change-files":
+	case "change", "change-with-description", "change-files", "automatic-review-context":
 		if len(in.Numbers) != 1 {
 			return nil, errors.New("expected one change number")
 		}
@@ -136,6 +136,9 @@ func execute(verb string, in request) (any, error) {
 			change, err := client.Change(in.Numbers[0])
 			if err != nil || capture == nil {
 				return change, err
+			}
+			if verb == "automatic-review-context" {
+				return capture.automaticContext(change, in.Forge), nil
 			}
 			described := capture.describe(change, in.Forge)
 			if verb == "change" {

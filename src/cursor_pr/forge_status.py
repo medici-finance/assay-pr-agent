@@ -163,7 +163,7 @@ def gitlab_source_ref(client, headers, base, slug, number, head):
     return {"ref": ref}
 
 
-def post(address, value, project):
+def post(address, value, project, *, before_post=None):
     """Apply the comment publication policy before creating a status on the reviewed head."""
     number = int(address.rsplit("#", 1)[1])
     url = value["source"]
@@ -190,6 +190,8 @@ def post(address, value, project):
         # GitLab answers 409 while another status for this commit and ref is being written, as when
         # CI reports at the same moment. That passes: asked again after one second, then after two.
         for pause in (*CONFLICT_PAUSES, None):
+            if before_post is not None:
+                before_post()
             response = client.post(endpoint, headers=headers, json=body)
             if provider != "gitlab" or response.status_code != 409 or pause is None:
                 break
@@ -197,13 +199,13 @@ def post(address, value, project):
         response.raise_for_status()
 
 
-def outcome(args, value):
+def outcome(args, value, *, before_post=None):
     """'posted', 'failed' or 'skipped'. A refusal never changes the review's own result or exit code."""
     if not (args.change and not args.estimate
             and (getattr(args, "forge_status", False) or os.getenv("REVIEW_FORGE_STATUS") == "1")):
         return "skipped"
     try:
-        post(args.change, value, getattr(args, "forge_project", None))
+        post(args.change, value, getattr(args, "forge_project", None), before_post=before_post)
     # Optional output must not fail a review, whatever the transport or the forge answer was.
     except Exception as error:
         reason = str(error) if isinstance(error, ReviewError) else (
@@ -211,3 +213,11 @@ def outcome(args, value):
         log.warning("Forge status for %s was not posted (%s)", args.change, reason)
         return "failed"
     return "posted"
+
+
+def review_outcome(report, *, require_check=False):
+    """Settle comment requests on their summary and native reruns on their replacement check."""
+    if (report.get("publication") != "posted-or-already-present"
+            or (require_check and report.get("forge_status") != "posted")):
+        return "failed"
+    return report["state"]

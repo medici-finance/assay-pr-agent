@@ -15,6 +15,7 @@ import logging
 import os
 import re
 import subprocess
+import time
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -165,9 +166,10 @@ def keep(outcomes, held, receipts, progress):
     landed = {o["key"] for o in outcomes if o["result"] in ("posted", "already-present")}
     if landed - held:
         private_file(receipts, "\n".join(sorted(held | landed)))
+        held.update(landed)
 
 
-def post(address, value, project, state, rows, progress):
+def post(address, value, project, state, rows, progress, *, before_post=None):
     head, url = value["head"], value["source"]
     if not isinstance(head, str) or not SHA.fullmatch(head):
         raise ReviewError("The reviewed head is not a commit SHA")
@@ -196,53 +198,71 @@ def post(address, value, project, state, rows, progress):
         audit = directory / (key + ".audit.jsonl")
         held = set(receipts.read_text().split()) if receipts.is_file() else set()
         policy = publication(project, number, head, "")
-        while True:
-            review = dict(Number=number, Head=head, MaxVisibility=policy["MaxVisibility"], AuthorID=author,
-                          HumanLogins=policy["HumanLogins"], PrivateRepositories=policy["PrivateRepositories"],
-                          WithheldIdentifiers=policy["WithheldIdentifiers"],
-                          Comments=[dict(Path=path, Line=line, Body=body,
-                                         **({"DisplayPrefix": prefix} if prefix else {}))
-                                    for path, line, body, prefix in rows])
-            # The helper appends each audit record as the library makes it, so a helper stopped
-            # partway, by the timeout or otherwise, still leaves the records of what it wrote.
-            offset = audit.stat().st_size if audit.exists() else 0
-            try:
-                answer = run_forge("review-comments", project, review=review, receipts=sorted(held),
-                                   audit_file=audit, timeout=TIMEOUT)
-            except Exception:
-                # A helper stopped without an answer, by the timeout or otherwise, still appended a
-                # record of each comment it settled. Those are counted and given receipts; the
-                # helper's own failure stays the one reported.
+        def publish_batch(batch, deadline):
+            while batch:
+                review = dict(Number=number, Head=head, MaxVisibility=policy["MaxVisibility"], AuthorID=author,
+                              HumanLogins=policy["HumanLogins"], PrivateRepositories=policy["PrivateRepositories"],
+                              WithheldIdentifiers=policy["WithheldIdentifiers"],
+                              Comments=[dict(Path=path, Line=line, Body=body,
+                                             **({"DisplayPrefix": prefix} if prefix else {}))
+                                        for path, line, body, prefix in batch])
+                offset = audit.stat().st_size if audit.exists() else 0
+                timeout = TIMEOUT
+                if before_post is not None:
+                    try:
+                        before_post()
+                    except ReviewError as error:
+                        raise Stale(str(error)) from error
+                    timeout = deadline - time.monotonic()
+                    if timeout <= 0:
+                        raise ReviewError("Automatic inline publication exceeded its time limit")
                 try:
-                    keep([r for r in appended(audit, offset, slug, number, head) if r["result"] in RESULTS], held, receipts, progress)
-                except OSError as error:
-                    log.warning("Inline comment receipts for %s were not saved (%s)", address, type(error).__name__)
-                raise
-            # The library refuses the whole call, before any write, for one comment it will not
-            # send, and names it. That finding is left out, so it costs only itself, and the rest
-            # are sent again. The summary may have carried less of its text than the comment does.
-            refused = REFUSED.match(str(answer.get("error") or "")) if isinstance(answer, dict) else None
-            if not (refused and answer.get("outcomes") == [] and 1 <= int(refused[1]) <= len(rows)):
-                break
-            log.warning("Inline comment %s for %s was refused by the library's checks and left out", refused[1], address)
-            rows = rows[:int(refused[1]) - 1] + rows[int(refused[1]):]
-            progress.refused += 1
-            if not rows:
-                break
-        outcomes = settled(answer, rows)
-        keep(outcomes, held, receipts, progress)
-    error = answer.get("error")
-    if error:
-        try:
-            current = run_forge("change", project, numbers=[number]).get("headSha")
-        except Exception:
-            current = None
-        if valid_sha(current) and current != head:
-            raise Stale("the change moved on since the review")
-        raise ReviewError(str(error))
+                    answer = run_forge("review-comments", project, review=review, receipts=sorted(held),
+                                       audit_file=audit, timeout=timeout)
+                except Exception:
+                    # The helper writes the audit record as it settles each comment, even if no
+                    # answer comes back. Record what landed and keep the original failure.
+                    try:
+                        logged = appended(audit, offset, slug, number, head)
+                        keep([row for row in logged if row["result"] in RESULTS], held, receipts, progress)
+                    except OSError as error:
+                        log.warning("Inline comment receipts for %s were not saved (%s)", address, type(error).__name__)
+                    raise
+                # The library identifies a row it refused before any writes. Leave it out and
+                # retry the remaining rows because the summary may have shortened their text.
+                refused = REFUSED.match(str(answer.get("error") or "")) if isinstance(answer, dict) else None
+                if not (refused and answer.get("outcomes") == [] and 1 <= int(refused[1]) <= len(batch)):
+                    break
+                log.warning("Inline comment %s for %s was refused by the library's checks and left out", refused[1], address)
+                batch = batch[:int(refused[1]) - 1] + batch[int(refused[1]):]
+                progress.refused += 1
+            if not batch:
+                return None  # Every row was refused and counted; nothing of it was sent.
+            outcomes = settled(answer, batch)
+            keep(outcomes, held, receipts, progress)
+            if error := answer.get("error"):
+                try:
+                    current = run_forge("change", project, numbers=[number]).get("headSha")
+                except Exception:
+                    current = None
+                if valid_sha(current) and current != head:
+                    raise Stale("the change moved on since the review")
+                raise ReviewError(str(error))
+            return len(outcomes) == len(batch) and all(o["result"] == "already-present" for o in outcomes)
+
+        # The helper itself checks the exact source head before each write. Automatic reviews
+        # additionally recheck authorization before every individual helper write.
+        batches = ([row] for row in rows) if before_post is not None else (rows,)
+        deadline = time.monotonic() + TIMEOUT
+        # A run is already present only when something was sent and all of it was there.
+        results = []
+        for batch in batches:
+            if (result := publish_batch(batch, deadline)) is not None:
+                results.append(result)
+        all_present = bool(results) and all(results)
     if progress.posted:
         return "posted"
-    return "already-present" if len(outcomes) == len(rows) and all(o["result"] == "already-present" for o in outcomes) else "failed"
+    return "already-present" if all_present else "failed"
 
 
 def requested(args):
@@ -250,7 +270,7 @@ def requested(args):
             and (getattr(args, "inline_comments", False) or os.getenv("REVIEW_INLINE_COMMENTS") == "1"))
 
 
-def outcome(args, value):
+def outcome(args, value, *, before_post=None):
     """Keys for the report. Inline comments never change the review's own result or exit code."""
     if not requested(args) or value.get("publication") != "posted-or-already-present":
         return {"inline_publication": "skipped"}
@@ -263,7 +283,8 @@ def outcome(args, value):
         result = "failed" if progress.refused else "skipped"
         if rows:
             state = getattr(args, "forge_state", None) or state_dir()
-            result = post(args.change, value, project, state, rows, progress)
+            result = post(args.change, value, project, state, rows, progress,
+                          before_post=before_post)
     except Stale as error:
         log.warning("Inline comments for %s were not posted (%s)", args.change, error)
         result = "stale"
