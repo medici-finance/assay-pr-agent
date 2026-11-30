@@ -141,7 +141,7 @@ class LayaManifestTests(unittest.TestCase):
     def test_the_service_mounts_an_optional_calibration(self):
         pod = self.deployment["spec"]["template"]["spec"]
         (container,) = pod["containers"]
-        env = {e["name"]: e["value"] for e in container["env"]}
+        env = {e["name"]: e.get("value") for e in container["env"]}
         (mount,) = container["volumeMounts"]
         self.assertTrue(mount["readOnly"])
         self.assertEqual(env["LAYA_CALIBRATION"], mount["mountPath"] + "/calibration.json")
@@ -161,7 +161,7 @@ class LayaManifestTests(unittest.TestCase):
         spec = pod["spec"]
         self.assertTrue(spec["enableServiceLinks"])
         (container,) = spec["containers"]
-        env = {e["name"]: e["value"] for e in container["env"]}
+        env = {e["name"]: e.get("value") for e in container["env"]}
         self.assertEqual(env["LAYA_ENDPOINT"], "http://$(LAYA_SERVICE_HOST):$(LAYA_SERVICE_PORT)")
         self.assertEqual(self.service["metadata"]["name"], "laya")
 
@@ -188,7 +188,12 @@ class LayaManifestTests(unittest.TestCase):
         mounts = {m["name"]: m for m in container["volumeMounts"]}
         args = dict(a.split("=", 1) for a in container["args"])
         self.assertTrue(args["--examples"].startswith(mounts["data"]["mountPath"] + "/"))
-        self.assertTrue(args["--out"].startswith(mounts["data"]["mountPath"] + "/"))
+        # Each job writes under a directory named by its own UID, so a fetch reads exactly its result.
+        self.assertEqual(args["--out"], mounts["data"]["mountPath"] + "/$(JOB_UID)/calibration.json")
+        (uid,) = [e for e in container["env"] if e["name"] == "JOB_UID"]
+        self.assertEqual(uid["valueFrom"]["fieldRef"]["fieldPath"],
+                         "metadata.labels['batch.kubernetes.io/controller-uid']")
+
         self.assertTrue(args["--questions"].startswith(mounts["questions"]["mountPath"] + "/"))
 
     def test_pods_land_on_amd64_nodes_only(self):

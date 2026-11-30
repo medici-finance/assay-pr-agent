@@ -516,7 +516,7 @@ func TestARepeatedTextDoesNotSwallowTheHoldout(t *testing.T) {
 	}
 }
 
-func TestAnOptionWithoutAHoldoutIsReportedNotRefused(t *testing.T) {
+func TestAnOptionWithoutAHoldoutIsRefusedUnlessAllowed(t *testing.T) {
 	h := newHarness(t, 300)
 	// Every nit example has the same text, so it cannot be split.
 	data, _ := os.ReadFile(h.examples)
@@ -532,9 +532,17 @@ func TestAnOptionWithoutAHoldoutIsReportedNotRefused(t *testing.T) {
 	}
 	h.fake.pReal["the one nit"] = 0.3
 	_ = os.WriteFile(h.examples, []byte(b.String()), 0o600)
-	code, stdout, stderr := h.run(t, "--min-per-label", "10")
+	// Full coverage is the default gate: refused, and the report says why and how to accept it.
+	code, stdout, _ := h.run(t, "--min-per-label", "10")
+	if code != exitRefused || !strings.Contains(stdout, "no held-out examples of nit") || !strings.Contains(stdout, "--allow-uncovered") {
+		t.Fatalf("exit %d: %s", code, stdout)
+	}
+	code, stdout, stderr := h.run(t, "--min-per-label", "10", "--allow-uncovered")
 	if code != exitOK {
 		t.Fatalf("exit %d: %s%s", code, stdout, stderr)
+	}
+	if !strings.Contains(stdout, "accepted with --allow-uncovered") {
+		t.Errorf("the report does not say the fit was accepted uncovered: %s", stdout)
 	}
 	if !strings.Contains(stdout, "no held-out examples of nit") {
 		t.Errorf("the report does not say so: %s", stdout)
@@ -635,14 +643,35 @@ func TestTheFileCountsEachLabelSource(t *testing.T) {
 }
 
 func TestAnUnwritableOutStopsBeforeAnyRequest(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission bits do not stop root")
+	}
 	h := newHarness(t, 50)
-	h.out = filepath.Join(h.dir, "missing", "calibration.json")
+	locked := filepath.Join(h.dir, "locked")
+	if err := os.Mkdir(locked, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	h.out = filepath.Join(locked, "run", "calibration.json")
 	if code, _, stderr := h.run(t); code != exitInvalid || !strings.Contains(stderr, "--out") {
 		t.Errorf("exit %d: %s", code, stderr)
 	}
 	if n := h.fake.calls.Load(); n != 0 {
 		t.Errorf("%d requests before the refusal", n)
 	}
+}
+
+func TestOutsDirectoryIsCreated(t *testing.T) {
+	// The job writes under a directory named by its own Job UID, which does not exist yet.
+	h := newHarness(t, 400)
+	h.out = filepath.Join(h.dir, "0f3c-uid", "calibration.json")
+	if code, _, stderr := h.run(t, "--min-per-label", "10"); code != exitOK {
+		t.Fatalf("exit %d: %s", code, stderr)
+	}
+	info, err := os.Stat(filepath.Dir(h.out))
+	if err != nil || info.Mode().Perm() != 0o700 {
+		t.Errorf("directory %v, %v; want mode 0700", info, err)
+	}
+	readOut(t, h.out)
 }
 
 func TestAnOutThatIsADirectoryStopsBeforeAnyRequest(t *testing.T) {
@@ -929,7 +958,7 @@ func TestALabelWithoutOneSideDoesNotRefuseTheFit(t *testing.T) {
 	add(w, 2, 1)
 	add(z, 2, 1)
 	q := calibration.QuestionSpec{ID: "q", Type: "choice", Instructions: "?", Options: labels}
-	o := options{holdout: 0.3, seed: 1, minPerLabel: 2, minNLLGain: math.Inf(-1)}
+	o := options{holdout: 0.3, seed: 1, minPerLabel: 2, minNLLGain: math.Inf(-1), allowUncovered: true}
 	cal, problems := fit(xs, map[string]calibration.QuestionSpec{"q": q}, o, calibration.Model{Name: "m", Revision: "r"},
 		strings.Repeat("0", 64), strings.Repeat("0", 64), time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC))
 	if len(problems) != 0 || cal == nil {
@@ -1089,7 +1118,7 @@ func TestTheWrittenFileDecodesUnderTheFirstReleasesFields(t *testing.T) {
 	}
 	h.fake.pReal["the one nit"] = 0.3
 	_ = os.WriteFile(h.examples, []byte(b.String()), 0o600)
-	if code, stdout, stderr := h.run(t, "--min-per-label", "10"); code != exitOK {
+	if code, stdout, stderr := h.run(t, "--min-per-label", "10", "--allow-uncovered"); code != exitOK {
 		t.Fatalf("exit %d: %s%s", code, stdout, stderr)
 	}
 	raw, err := os.ReadFile(h.out)
@@ -1119,5 +1148,42 @@ func TestTheSplitSortsOnlyWhenARepairIsNeeded(t *testing.T) {
 	split(xs, 3, 0.3, 1)
 	if repairSorts == 0 {
 		t.Error("the repair path did not run")
+	}
+}
+
+func TestEmptyEvidenceIsNotADistinctValue(t *testing.T) {
+	h := newHarness(t, 10)
+	var b strings.Builder
+	for i := range maxEvidenceValues + 5 {
+		text := fmt.Sprint("text ", i)
+		h.fake.pReal[text] = 0.5
+		ev := ""
+		if i < maxEvidenceValues {
+			ev = fmt.Sprint("e", i)
+		}
+		line, _ := json.Marshal(record{Text: text, Question: "real", Label: "real", Source: "s", Evidence: ev})
+		b.Write(append(line, '\n'))
+	}
+	_ = os.WriteFile(h.examples, []byte(b.String()), 0o600)
+	qs, _, _ := readQuestions(h.questions)
+	if _, _, err := readExamples(h.examples, qs, 1000, 1<<30); err != nil {
+		t.Errorf("%d named values and some lines without evidence were refused: %v", maxEvidenceValues, err)
+	}
+}
+
+func TestTheCoverageGateCoversBothSides(t *testing.T) {
+	for name, split := range map[string]calibration.Split{
+		"held-out": {HoldoutMissing: []string{"b"}},
+		"training": {TrainMissing: []string{"b"}},
+	} {
+		if p := coverageProblem("q", split, false); !strings.Contains(p, "--allow-uncovered") || !strings.Contains(p, "b") {
+			t.Errorf("%s: problem %q", name, p)
+		}
+		if p := coverageProblem("q", split, true); p != "" {
+			t.Errorf("%s with the flag: problem %q", name, p)
+		}
+	}
+	if p := coverageProblem("q", calibration.Split{}, false); p != "" {
+		t.Errorf("a covered split: problem %q", p)
 	}
 }

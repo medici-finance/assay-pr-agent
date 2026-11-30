@@ -1750,6 +1750,8 @@ def execute_review(args, verification_resources):
               "drift": drifted, "passes": passes, "context": list(context_fates.values()),
               "verification": {"state": "not-needed"}, "delivered": planned_tier, "max_findings": caps[tier],
               "severity_counts": None}
+    if expected_head is not None and valid_sha(change.base) and valid_sha(patch_base):
+        report["review_revisions"] = {"base": change.base, "preimage": patch_base}
     # Made from the patch alone, ahead of any model call: no model, verifier, cap or guidance can drop them.
     # Every changed file is checked, including those outside --path: a narrower scope cannot hide one.
     report["policy_findings"] = policy.findings(all_files)
@@ -1871,6 +1873,14 @@ def execute_review(args, verification_resources):
                 report["verification"] = {"state": "filtered", "before": before, "after": len(findings)}
         if report["verification"]["state"] == "unavailable":
             findings = [dict(finding, verification_status="unverified") for finding in findings]
+    # Recorded once every pass has settled what guidance it sent, so the digest names only rules
+    # each completed pass actually carried.
+    if "review_revisions" in report and review_rules.settled(rule_report):
+        # The default branch decides whether guidance applies at all, so it is part of the record.
+        default_branch = guidance_target.forge_default_branch(getattr(args, "forge_project", None))
+        if default_branch is not None:
+            report["review_revisions"].update(default_branch=default_branch, guidance=review_rules.digest(
+                guidance, rule_report, default_branch))
     if completed and not all_findings_dropped:
         report["severity_counts"] = severity.counts(findings)
     findings.sort(key=severity.rank)

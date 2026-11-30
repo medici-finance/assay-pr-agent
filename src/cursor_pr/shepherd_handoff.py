@@ -13,8 +13,9 @@ import ssl
 
 from .config import DEFAULT_MAX_INPUT_TOKENS, parse_projects
 from .shepherd_client import NOT_COMMITTED, recovery_receipt
-from .shepherd_evidence import complete_review, corroborated_review
+from .shepherd_evidence import complete_review, corroborated_review, open_policy_findings
 from .shepherd_queue import ShepherdQueue
+from .shepherd_recheck import RESULTS, valid_obligation
 from .shepherd_settings import locked_settings
 from .shepherd_tls_server import Server
 from .source import valid_sha
@@ -28,6 +29,7 @@ VERBS = {
     "receipts": (), "recovery-receipts": (), "take-receipt": ("operation", "event"), "delivered": ("event",),
     "receipt-current": ("operation", "event"), "landed": ("candidate",),
     "settle": ("candidate",), "probe": ("candidate",), "finish": ("status", "reason", "head"),
+    "hold-check": ("obligation",), "take-recheck": (), "complete-recheck": ("result",),
 }
 
 
@@ -96,6 +98,10 @@ class Service:
         for field in ("head", "candidate"):
             if field in body and not (action == "finish" and body[field] is None) and not valid_sha(body[field]):
                 raise Rejected(400)
+        if action == "hold-check" and not valid_obligation(body["obligation"]):
+            raise Rejected(400)
+        if action == "complete-recheck" and body["result"] not in RESULTS:
+            raise Rejected(400)
         if action == "admit" and body["kind"] not in ("merge", "repair"):
             raise Rejected(400)
         if action == "reserve" and not positive(body["tokens"]):
@@ -153,6 +159,17 @@ class Service:
                 return q.landed(job, body["candidate"], self.authorized(project, actor, settings))
             if action == "settle":
                 return q.settle_absent(job, body["candidate"])
+            if action in ("hold-check", "take-recheck", "complete-recheck"):
+                configured = self.projects[project]
+                if settings is None or configured.provider != "github":
+                    return None
+                pinned = q.recheck_policy(project, settings.identity)
+                if not pinned:
+                    return None
+                if action == "hold-check":
+                    return self.authorized(project, actor, settings) and q.hold_check(
+                        job, body["obligation"], settings.identity, pinned)
+                return q.recheck(job, configured, settings, pinned, result=body.get("result"))
             if not self.authorized(project, actor, settings):
                 return None if action == "review" else False
             head = body["head"]
@@ -171,7 +188,7 @@ class Service:
                 return review
             if action == "finish":
                 if body["status"] == "ready" and (not complete_review(review, head) or review["findings"]
-                                                   or not q.can_finish_head(job, head)):
+                                                   or open_policy_findings(review) or not q.can_finish_head(job, head)):
                     return False
                 return q.finish(job, body["status"], reason=body["reason"], head=head)
             spent_attempts, spent_tokens = q.usage(job)

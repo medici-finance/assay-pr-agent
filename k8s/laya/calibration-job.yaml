@@ -63,8 +63,8 @@ metadata:
   labels:
     app.kubernetes.io/name: laya-calibrate
 spec:
-  # Suspended until there are examples to fit. Run it once by hand with
-  #   kubectl -n pr-agent create job --from=cronjob/laya-calibrate laya-calibrate-now
+  # Suspended until there are examples to fit. Run it by hand with
+  #   k8s/laya/calibrate.sh start   (then fetch, install: laya-service/README.md)
   # and set suspend: false for a weekly refit. Each run fits whatever
   # /data/examples.jsonl holds: a refit learns something new only after a fresh
   # export has been copied there (laya-service/README.md, Calibration).
@@ -74,6 +74,10 @@ spec:
   successfulJobsHistoryLimit: 3
   failedJobsHistoryLimit: 3
   jobTemplate:
+    metadata:
+      # calibrate.sh finds unfinished runs, scheduled or by hand, by this label.
+      labels:
+        app.kubernetes.io/name: laya-calibrate
     spec:
       # One retry. The deadline is the Job's, retries included, and a retry starts the
       # collection again: one request at a time, each asking a choice in both orders
@@ -123,11 +127,19 @@ spec:
               args:
                 - --examples=/data/examples.jsonl
                 - --questions=/etc/laya-calibrate/questions.json
-                - --out=/data/calibration.json
+                # Under a directory named by this Job's UID, so calibrate.sh fetch reads
+                # exactly the result of the job it names (Kubernetes 1.27 or later labels
+                # the pod with it). A scheduled run's result stays at /data/<its UID>/;
+                # calibrate.sh fetches only laya-calibrate-now's.
+                - --out=/data/$(JOB_UID)/calibration.json
                 # One request at a time: the service runs one forward pass at once
                 # (LAYA_MAX_CONCURRENT=1) and the reviewer may be using it too.
                 - --concurrency=1
               env:
+                - name: JOB_UID
+                  valueFrom:
+                    fieldRef:
+                      fieldPath: metadata.labels['batch.kubernetes.io/controller-uid']
                 - name: LAYA_ENDPOINT
                   value: "http://$(LAYA_SERVICE_HOST):$(LAYA_SERVICE_PORT)"
               resources:
