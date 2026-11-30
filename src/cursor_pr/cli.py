@@ -36,8 +36,8 @@ from .forge_status import review_outcome
 from .discovery import COMMANDS, DROPPED_COMMANDS, context_comments, help_text
 from .engine import (MAX_FINDINGS, ModelFailure, fit_verification, merge_findings, pack, prompt_advisories, rank,
                      render_sections, review, token_counts, tokens, visible_advisories)
-from .source import (ForgeCommentError, ReviewError, automatic_git_change, automatic_snapshot, ci_refs, classify_absent,
-                     commit, forge_change, local_change, open_change, post_comment, receipt_state, replacement_receipt,
+from .source import (AutomaticIneligible, ForgeCommentError, ReviewError, automatic_git_change, automatic_snapshot,
+                     ci_refs, classify_absent, commit, forge_change, local_change, open_change, post_comment, receipt_state, replacement_receipt,
                      valid_sha, withheld_identifiers)
 from . import guidance_target, visual
 
@@ -1431,7 +1431,13 @@ def confirm_automatic_snapshot(args, snapshot):
     first, _ = snapshot
     # The review stays bound to the target commit it compared against. A later commit on the same
     # target branch changes no eligibility; a retarget, new author or other repository does.
-    current, _ = automatic_snapshot(args.change, args.expected_change_url, args.forge_project, args.expected_head)
+    try:
+        current, _ = automatic_snapshot(args.change, args.expected_change_url, args.forge_project, args.expected_head)
+    except AutomaticIneligible:
+        raise
+    except (ReviewError, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired, httpx.HTTPError):
+        # A failed read says nothing about eligibility: read once more before treating it as lost.
+        current, _ = automatic_snapshot(args.change, args.expected_change_url, args.forge_project, args.expected_head)
     if any(first.get(key) != current.get(key) for key in ("baseRef", "authorId", "sourceRepoId", "targetRepoId")):
         raise ReviewError("Automatic review eligibility changed")
 

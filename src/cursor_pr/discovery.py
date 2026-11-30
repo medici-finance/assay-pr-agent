@@ -463,6 +463,9 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
     """
     numbers, listing_complete = open_changes(project)
     opened = numbers
+    if automatic_numbers is not None and project.auto_review.mode != "manual":
+        # Automatic discovery needs only the open changes: a failed comment read or intake does not hold it up.
+        automatic_numbers[project.key] = opened
     waiting = (jobs.waiting(project.key, numbers, time.time(), idle[1], listing_complete)
                if idle is not None else set())
     review_numbers = set(review_numbers)
@@ -526,8 +529,6 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
             jobs.observed(project.key, [(number, *signature(notes), number in active)
                                         for number, notes in threads.items() if complete or number in active],
                           time.time(), *idle)
-    if automatic_numbers is not None and project.auto_review.mode != "manual":
-        automatic_numbers[project.key] = opened
     if project.requester_policy == requester_access.FORGE_WRITE:
         intake = project, candidates, listed, set(opened) if listing_complete else None
         if writer_intake is None:

@@ -4,6 +4,7 @@ import json
 from dataclasses import replace
 from pathlib import Path
 import os
+import sqlite3
 import subprocess
 import time
 from tempfile import TemporaryDirectory
@@ -53,6 +54,13 @@ class AutomaticReviewTests(unittest.TestCase):
             self.assertEqual(load_config(self.state), {self.project.key: self.project})
             (self.state / "hooks.json").unlink()
             self.assertEqual(load_config(self.state), {self.project.key: self.project})
+
+    def test_an_invalid_auto_review_value_is_named_for_what_it_must_be(self):
+        # Every field is optional, so the message names the shape and the allowed keys, not required ones.
+        for invalid in (None, [], {"contribute": [7]}):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(
+                    ValueError, r"^auto_review must be an object with only mode, contributors and target_branches$"):
+                project_from(self.row | {"auto_review": invalid})
 
     def test_policy_denies_forks_drafts_unknown_metadata_and_other_repositories(self):
         gitlab = project_from(self.row | dict(provider="gitlab", url="https://gitlab.com/acme/api"))
@@ -301,6 +309,44 @@ class AutomaticReviewTests(unittest.TestCase):
         self.assertTrue(files[binary.name].patch_unavailable)
         self.assertFalse(files[binary.name].known_no_text)
 
+    def commit_with_raw_path(self, raw_path, content):
+        """Commit a file whose name is raw bytes, through Git's index: some filesystems refuse such names."""
+        blob = subprocess.run(["git", "-C", str(self.state), "hash-object", "-w", "--stdin"], input=content,
+                              capture_output=True, check=True).stdout.strip()
+        subprocess.run([b"git", b"-C", os.fsencode(self.state), b"update-index", b"--add", b"--cacheinfo",
+                        b"100644," + blob + b"," + raw_path], check=True)
+        self.git("commit", "-qm", "raw path")
+        return self.git("rev-parse", "HEAD")
+
+    def test_a_filename_that_is_not_utf8_is_reported_without_blocking_the_other_files(self):
+        self.history()
+        base = self.git("rev-parse", "HEAD")
+        (self.state / "code.py").write_text("changed = 1\n")
+        self.git("add", "code.py")
+        self.git("commit", "-qm", "add code")
+        head = self.commit_with_raw_path(b"caf\xe9.txt", b"text\n")
+        change = automatic_git_change(self.state, self.state, self.detail(headSha=head), base)
+        files = {file.path: file for file in change.files}
+        self.assertEqual(set(files), {"code.py", "caf\\xe9.txt"})
+        self.assertIn("+changed = 1", files["code.py"].patch)
+        unnamed = files["caf\\xe9.txt"]
+        self.assertEqual((unnamed.patch, unnamed.patch_unavailable), ("", True))
+
+    def test_an_automatic_review_with_a_non_utf8_filename_reviews_the_rest_and_reports_partial(self):
+        base, _, _ = self.history()
+        (self.state / "code.py").write_text("changed = 1\n")
+        self.git("add", "code.py")
+        self.git("commit", "-qm", "add code")
+        head = self.commit_with_raw_path(b"caf\xe9.txt", b"text\n")
+        detail = self.detail(headSha=head, baseSha=base)
+        self.discover(head)
+        with patch.object(engine, "invoke", return_value={"findings": [], "cursor_usage": None}) as provider:
+            output, failure = self.cli_dispatch(detail, detail, self.project, inference=detail)
+        report = json.loads(output)
+        self.assertEqual((report["state"], report["publication"]), ("partial", "posted-or-already-present"), failure)
+        provider.assert_called()
+        self.assertTrue(self.jobs.automatic_spent(self.project.key, 3))
+
     def test_a_binary_blob_is_binary_even_where_its_changed_hunk_has_no_nul(self):
         # Git calls a file binary for a NUL anywhere in its first 8000 bytes, not only in the changed lines.
         self.history()
@@ -455,6 +501,56 @@ class AutomaticReviewTests(unittest.TestCase):
                 run_automatic(projects, {key: [3] for key in projects}, self.state, self.jobs, lambda: False)
         # The first scan reads only the first project; the second scan starts at the other one.
         self.assertEqual(read[:2], [self.project.key, other.key])
+
+    def test_a_failed_comment_intake_still_hands_the_open_changes_to_automatic_discovery(self):
+        # The open-change list is enough for automatic discovery, whatever happens to the comment reads.
+        for failure in ("comments", "schedule"):
+            automatic = {}
+            with self.subTest(failure=failure), \
+                 patch("cursor_pr.discovery.open_changes", return_value=([3, 4], True)), \
+                 patch("cursor_pr.discovery.comment_threads",
+                       side_effect=ReviewError("forbidden") if failure == "comments" else None,
+                       return_value=({3: [], 4: []}, True)), \
+                 patch.object(self.jobs, "observed", side_effect=sqlite3.OperationalError("database is locked")):
+                try:
+                    poll_project(self.project, self.jobs, self.since[self.project.key], idle=(120, 900),
+                                 automatic_numbers=automatic)
+                except sqlite3.Error:
+                    pass
+                self.assertEqual(automatic, {self.project.key: [3, 4]})
+
+    def test_a_head_that_keeps_failing_before_its_attempt_is_retried_a_bounded_number_of_times(self):
+        # An oversized patch fails the same way every time and records no attempt.
+        projects = {self.project.key: self.project}
+        with patch("cursor_pr.poll.run_review", return_value="failed") as child, \
+             self.assertLogs("cursor_pr.poll", level="WARNING") as logs:
+            for _ in range(5):
+                self.jobs.enqueue_automatic(self.project.key, 3, HEAD, once=False)
+                run_automatic(projects, {}, self.state, self.jobs, lambda: False)
+        self.assertEqual(child.call_count, 3)
+        self.assertIn("failed 3 times and is not retried at this head", logs.output[-1])
+        self.assertFalse(self.jobs.automatic_spent(self.project.key, 3))
+        # A new head has its own count.
+        self.jobs.enqueue_automatic(self.project.key, 3, NEXT, once=False)
+        self.assertEqual(self.jobs.automatic_pin(self.jobs.next(automatic=True)), NEXT)
+
+    def test_a_failed_eligibility_read_is_tried_once_more_before_eligibility_counts_as_lost(self):
+        context = self.detail()
+        args = SimpleNamespace(change="acme/api#3", expected_change_url=context["url"], forge_project=self.project,
+                               expected_head=HEAD)
+        snapshot = (context, NEXT)
+        with patch.object(cli, "automatic_snapshot", side_effect=[ReviewError("forge helper timed out"), snapshot]) as read:
+            cli.confirm_automatic_snapshot(args, snapshot)
+            self.assertEqual(read.call_count, 2)
+        with patch.object(cli, "automatic_snapshot", side_effect=[OSError("reset"), ReviewError("still down")]) as read, \
+             self.assertRaisesRegex(ReviewError, "still down"):
+            cli.confirm_automatic_snapshot(args, snapshot)
+        with patch.object(cli, "automatic_snapshot",
+                          side_effect=[source.AutomaticIneligible("Automatic review eligibility or source head changed"),
+                                       snapshot]) as read, \
+             self.assertRaisesRegex(ReviewError, "eligibility or source head changed"):
+            cli.confirm_automatic_snapshot(args, snapshot)
+        self.assertEqual(read.call_count, 1)
 
     def test_discovery_rotates_and_manual_jobs_have_priority(self):
         with patch("cursor_pr.discovery.automatic_head", return_value=HEAD) as eligible:

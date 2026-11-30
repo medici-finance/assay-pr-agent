@@ -103,6 +103,11 @@ class Jobs:
             db.execute("""CREATE TABLE IF NOT EXISTS automatic_review_attempts (
                 project TEXT NOT NULL, number INTEGER NOT NULL, head TEXT NOT NULL,
                 PRIMARY KEY(project, number, head))""")
+            # Automatic reviews of a head that ended failed before recording an attempt. Such a head is
+            # queued again only AUTOMATIC_FAILURE_LIMIT times; a new head starts its own count.
+            db.execute("""CREATE TABLE IF NOT EXISTS automatic_review_failures (
+                project TEXT NOT NULL, number INTEGER NOT NULL, head TEXT NOT NULL, failures INTEGER NOT NULL,
+                PRIMARY KEY(project, number, head))""")
             # End an interrupted automatic dispatch. Discovery may queue it again only if it
             # never recorded a potential model call or summary write in the attempt history.
             db.execute("""UPDATE requests SET status='failed', prepared=NULL
@@ -190,21 +195,40 @@ class Jobs:
                               (project, number)).fetchone() is not None
 
     def enqueue_automatic(self, project, number, head, *, once):
-        # Zero identifies the automatic slot; comment requests are positive forge comment IDs.
-        # Preserve waiting rows, but give an eligible retry a new place at the tail. A waiting row
+        # Zero identifies the automatic slot; comment requests are positive forge comment IDs and
+        # native check reruns negative. A head that failed AUTOMATIC_FAILURE_LIMIT times before
+        # recording an attempt is not queued again. Preserve waiting rows, but give an eligible retry a new place at the tail. A waiting row
         # takes a new head in place, so a change pushed again keeps its turn.
         with closing(sqlite3.connect(self.path)) as db, db:
             moved = db.execute("""UPDATE requests SET head=?3, attempts=0, prepared=NULL, fallback_head=NULL,
                 fallback_status=NULL WHERE project=?1 AND number=?2 AND comment=0 AND status='queued' AND head!=?3
                 AND NOT EXISTS(SELECT 1 FROM automatic_review_attempts WHERE project=?1 AND number=?2
-                    AND (?4 OR head=?3))""", (project, number, head, once))
+                    AND (?4 OR head=?3))
+                AND NOT EXISTS(SELECT 1 FROM automatic_review_failures WHERE project=?1 AND number=?2
+                    AND head=?3 AND failures>=?5)""", (project, number, head, once, AUTOMATIC_FAILURE_LIMIT))
             if moved.rowcount:
                 return
             db.execute("""INSERT OR REPLACE INTO requests(project, number, comment, status, head)
                 SELECT ?1, ?2, 0, 'queued', ?3 WHERE NOT EXISTS(
                     SELECT 1 FROM automatic_review_attempts WHERE project=?1 AND number=?2 AND (?4 OR head=?3))
+                AND NOT EXISTS(SELECT 1 FROM automatic_review_failures WHERE project=?1 AND number=?2
+                    AND head=?3 AND failures>=?5)
                 AND NOT EXISTS(SELECT 1 FROM requests WHERE project=?1 AND number=?2 AND comment=0
-                    AND (status='started' OR (status='queued' AND head=?3)))""", (project, number, head, once))
+                    AND (status='started' OR (status='queued' AND head=?3)))""",
+                       (project, number, head, once, AUTOMATIC_FAILURE_LIMIT))
+
+    def automatic_failed(self, project, number, head):
+        """Count a failure of an automatic review that recorded no attempt; return the count."""
+        with closing(sqlite3.connect(self.path)) as db, db:
+            if db.execute("SELECT 1 FROM automatic_review_attempts WHERE project=? AND number=? AND head=?",
+                          (project, number, head)).fetchone():
+                return 0  # The attempt already keeps this head from being queued again.
+            # Only the change's current head is worth a count: the older ones are never queued again.
+            db.execute("DELETE FROM automatic_review_failures WHERE project=? AND number=? AND head!=?",
+                       (project, number, head))
+            return db.execute("""INSERT INTO automatic_review_failures VALUES (?,?,?,1)
+                ON CONFLICT(project, number, head) DO UPDATE SET failures=failures+1
+                RETURNING failures""", (project, number, head)).fetchone()[0]
 
     def automatic_pin(self, job):
         with closing(sqlite3.connect(self.path)) as db:
@@ -721,6 +745,10 @@ def read_all(descriptor, seconds):
     return None
 
 
+# Failures of an automatic review before it records an attempt, after which that head is not queued again.
+AUTOMATIC_FAILURE_LIMIT = 3
+
+
 def run_automatic(projects, automatic_numbers, state, jobs, setup_changed):
     # The scan has one time budget across projects, then the next cycle starts after the last
     # project that got a read. A project left without time starts the next scan. A large roster
@@ -741,15 +769,22 @@ def run_automatic(projects, automatic_numbers, state, jobs, setup_changed):
         return
     key, number, comment = job
     status = "ignored"
+    head = jobs.automatic_pin(job)
     try:
         project = projects.get(key)
         if project is not None and project.auto_review.mode != "manual" and not setup_changed():
             tier = project.default_tier
-            status = run_review(project, number, state, tier, comment, automatic_pin=jobs.automatic_pin(job))
+            status = run_review(project, number, state, tier, comment, automatic_pin=head)
     except Exception:
         status = "failed"
         log.exception("Automatic review failed for %s #%d", key, number)
-    jobs.finish(job, status)
+    if jobs.finish(job, status) == "failed":
+        # A failure before the attempt keeps the head retryable, but only so often: a refusal that
+        # repeats, such as an oversized patch, must not take the automatic slot every cycle.
+        failures = jobs.automatic_failed(key, number, head)
+        if failures >= AUTOMATIC_FAILURE_LIMIT:
+            log.warning("Automatic review of %s #%d at %s failed %d times and is not retried at this head; "
+                        "a new push or a /review comment reviews the change", key, number, head, failures)
 
 
 def dispatch_review(project, state, jobs, job, runner, ack, *, allowed):

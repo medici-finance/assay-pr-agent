@@ -34,7 +34,7 @@ class AutoReview:
 
 def auto_review_config(value):
     if not isinstance(value, dict) or set(value) - {"mode", "contributors", "target_branches"}:
-        raise ValueError("auto_review must provide mode, contributors and target_branches")
+        raise ValueError("auto_review must be an object with only mode, contributors and target_branches")
     mode = value.get("mode", "manual")
     if mode not in ("manual", "once-when-ready", "on-push"):
         raise ValueError("auto_review mode must be manual, once-when-ready or on-push")

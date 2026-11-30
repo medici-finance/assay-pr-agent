@@ -27,6 +27,10 @@ class ReviewError(Exception):
     pass
 
 
+class AutomaticIneligible(ReviewError):
+    """The forge's answer shows the change is not eligible for automatic review: not a failed read."""
+
+
 class ForgeCommentError(ReviewError):
     """The forge comment operation failed before confirming publication."""
 
@@ -412,7 +416,7 @@ def open_change(address, expected_url, project, *, automatic=False):
 def automatic_snapshot(address, expected_url, project, expected_head):
     numbers, context = open_change(address, expected_url, project, automatic=True)
     if context["headSha"] != expected_head or not eligible_automatic_context(project, numbers[0], context):
-        raise ReviewError("Automatic review eligibility or source head changed")
+        raise AutomaticIneligible("Automatic review eligibility or source head changed")
     target = context.get("baseSha")
     if project.provider == "gitlab":
         base = os.getenv("GITLAB_API_BASE", "").rstrip("/")
@@ -435,7 +439,7 @@ def automatic_snapshot(address, expected_url, project, expected_head):
         if (not eligible_automatic_context(project, numbers[0], current)
                 or any(context.get(key) != current.get(key) for key in
                        ("headSha", "baseRef", "authorId", "sourceRepoId", "targetRepoId"))):
-            raise ReviewError("Automatic review eligibility changed during the target lookup")
+            raise AutomaticIneligible("Automatic review eligibility changed during the target lookup")
     if not valid_sha(target):
         raise ReviewError("Automatic review target has no immutable revision")
     return context, target
@@ -580,8 +584,15 @@ def read_local_patches(read_git, base, head, *, inspect_blob=None, pathspecs=Non
     flags = ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color"]
     if force_text:
         flags.extend(("--text", "--ignore-submodules=none", "--submodule=short"))
-    names = read_git(*flags, "--name-status", "-z", base, head, "--").decode().split("\0")
-    changes = list(zip(names[0:-1:2], names[1::2], strict=True))
+    names = read_git(*flags, "--name-status", "-z", base, head, "--").split(b"\0")
+    changes, unnamed = [], []
+    for status, raw_path in zip(names[0:-1:2], names[1::2], strict=True):
+        try:
+            changes.append((status.decode(), raw_path.decode("utf8")))
+        except UnicodeDecodeError:
+            # Git allows any bytes but NUL in a filename. One that is not UTF-8 cannot be named in the
+            # review, so it is reported as a file without coverage under an escaped name and never read.
+            unnamed.append((status.decode("ascii", "replace"), raw_path.decode("utf8", "backslashreplace")))
     binary = set()
     if inspect_blob is not None:
         for status, path in changes:
@@ -610,6 +621,7 @@ def read_local_patches(read_git, base, head, *, inspect_blob=None, pathspecs=Non
             # A textual diff in another encoding is incomplete coverage.
             patch = ""
         files.append(File(path, patch, status, not bool(patch), known_no_text=known_no_text))
+    files.extend(File(path, "", status, True) for status, path in unnamed)
     return files
 
 
