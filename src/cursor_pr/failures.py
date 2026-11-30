@@ -233,6 +233,12 @@ def response_text(response):
         return ""  # A streamed body that was not read: no evidence.
 
 
+def fetch_verb(cmd):
+    """The git verb of a command that reads a remote, if `cmd` is one: its options come before it."""
+    words = cmd if isinstance(cmd, (list, tuple)) else ()
+    return next((word for word in map(str, words) if word in ("fetch", "clone", "ls-remote", "pull")), None)
+
+
 def command_name(cmd):
     first = cmd[0] if isinstance(cmd, (list, tuple)) and cmd else str(cmd or "").split(" ", 1)[0]
     return Path(str(first)).name
@@ -271,6 +277,9 @@ def classify(err):
         return (FORGE_UNREACHABLE if isinstance(err, reached) else INTERNAL), detail
     if isinstance(err, subprocess.TimeoutExpired):
         name = token(command_name(err.cmd)) or "a command"
+        fetching = name == "git" and fetch_verb(err.cmd)
+        if fetching:
+            return REPOSITORY_UNAVAILABLE, f"git {fetching} exceeded its time limit"
         detail = (f"{name} exceeded its {err.timeout:g}-second limit" if isinstance(err.timeout, (int, float))
                   else f"{name} exceeded its time limit")
         if name == "pr-agent-forge":
@@ -280,6 +289,9 @@ def classify(err):
         return INTERNAL, detail
     if isinstance(err, subprocess.CalledProcessError):
         name = token(command_name(err.cmd)) or "a command"
+        fetching = name == "git" and fetch_verb(err.cmd)
+        if fetching:
+            return REPOSITORY_UNAVAILABLE, f"git {fetching} exited {err.returncode}"
         detail = f"{name} exited {err.returncode}"
         return (REPOSITORY_UNAVAILABLE if name == "git-sync" else INTERNAL), detail
     if isinstance(err, OSError) and isinstance(err.errno, int) and err.errno in errno.errorcode:

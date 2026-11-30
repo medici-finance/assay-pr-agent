@@ -2573,11 +2573,13 @@ def review_and_publish(args, *, replacement=False, keep_original=False):
     args.outcome_evidence = args.outcome_seen = None
     args.models_used, args.prepared_replay = [], False
     args.failure = None  # The first named provider or budget failure of this review's passes.
+    args.review_failure = None  # Why the review was left without an answer, once that is known.
     report, code = execute(args)
     if report.get("state") == "model-unavailable" and "failure" not in report:
         # The first named failure of its passes: the one that left the review without an answer.
         # Without one, a fixed phrase: the report's `error` can hold text the detail never may.
         report["failure"] = failures.record(*(args.failure or (failures.INTERNAL, "no failure was recorded")))
+        args.review_failure = report["failure"]["category"], report["failure"]["detail"]
         say_failure(args, report["failure"], report.get("provider"))
     # Counts come only from this run's ledger commit after the post.
     report.pop("outcomes", None)
@@ -2824,13 +2826,17 @@ def main():
             # Something failed while leaving because the supervisor asked. That is still an interrupted
             # review, whose row stays started, not one that ran and failed.
             raise Stopped(f"cursor-review: stopped by its supervisor ({err})") from err
-        # A review whose model step already failed for a named reason keeps it: that is why it was not completed.
-        failure = failures.record(*failures.first(getattr(args, "failure", None), failures.classify(err)))
+        # A review left without an answer for a named reason keeps it: that is why it was not completed. A pass
+        # that failed in a review that went on is not: what ended the request is this error.
+        reviewed = getattr(args, "review_failure", None)
+        cause = failures.first(reviewed, failures.classify(err))
+        failure = failures.record(*cause)
         if args.request:
             # Before the diagnostic, which fails when nobody reads it any more.
             settle_failure(args, err, failure["category"])
         print(f"cursor-review: {err}", file=sys.stderr)
-        say_failure(args, failure)
+        if cause is not reviewed:
+            say_failure(args, failure)  # The review's own failure was said when it was known.
         return 2
     finally:
         if args.request:

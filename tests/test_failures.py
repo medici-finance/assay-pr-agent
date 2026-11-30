@@ -229,6 +229,10 @@ class ForgeAndRepositoryClassificationTests(unittest.TestCase):
             (ReviewError("git fetch exited 128: fatal: unable to access 'https://github.com/a/b/': "
                          "Could not resolve host: github.com"), failures.REPOSITORY_UNAVAILABLE),
             (ReviewError("Automatic review target could not be fetched"), failures.REPOSITORY_UNAVAILABLE),
+            (subprocess.TimeoutExpired(["git", "--literal-pathspecs", "-C", "/r", "fetch", "origin"], 45),
+             failures.REPOSITORY_UNAVAILABLE),
+            (subprocess.CalledProcessError(128, ["git", "-C", "/r", "clone", "x"]), failures.REPOSITORY_UNAVAILABLE),
+            (subprocess.CalledProcessError(128, ["git", "-C", "/r", "cat-file", "-e", "x"]), failures.INTERNAL),
             (ReviewError("git cat-file exited 128: fatal: Not a valid object name"), failures.INTERNAL),
             (ValueError("bad"), failures.INTERNAL),
             (monthly_budget.Exhausted("Monthly input-token allowance is exhausted"), failures.MONTHLY_ALLOWANCE),
@@ -492,11 +496,18 @@ class CommandLineTests(unittest.TestCase):
 
     def test_a_named_model_failure_outlives_a_later_error(self):
         def later(args):
-            args.failure = (failures.PROVIDER_AUTH, "Claude exited 1; matched authentication message")
+            args.review_failure = (failures.PROVIDER_AUTH, "Claude exited 1; matched authentication message")
             raise KeyError("prepared")
         stdout, stderr = self.run_child(later)
-        self.assertIn("review failed: provider-auth", stderr)
         self.assertEqual(self.jobs.failure((self.key, 3, 81)), failures.PROVIDER_AUTH)
+        self.assertNotIn("review failed: internal", stderr)  # The review's line was said when it failed.
+
+    def test_a_pass_the_review_survived_does_not_name_a_later_error(self):
+        def later(args):
+            args.failure = (failures.PROVIDER_RATE_LIMITED, "Codex exited 1; matched rate-limit message")
+            raise ReviewError("pr-agent-forge comment exited 1: GET https://api.github.com/x: 401 Bad credentials")
+        stdout, stderr = self.run_child(later)
+        self.assertEqual(self.jobs.failure((self.key, 3, 81)), failures.FORGE_AUTH)
 
     def test_an_unnamed_failure_records_internal(self):
         stdout, stderr = self.run_child(ValueError("odd"))
