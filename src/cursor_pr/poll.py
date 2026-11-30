@@ -175,34 +175,78 @@ class Jobs:
             # that lock until it exits and settles its own row before it does. So a row still started
             # belongs to a review that was cut off. It runs once more, held to the head in its row if
             # it had resolved one. A request that keeps killing the poller must not loop.
+            deferred = []
             for *job, attempts, attempted_head, prepared in db.execute("""SELECT project, number, comment,
                     attempts, head, prepared IS NOT NULL FROM requests WHERE status='started'""").fetchall():
-                # A confirmed replacement also gets one replay of its outstanding writes on its own head.
-                if (resumed := self.resume_replacement(db, job)) is not None:
-                    receipts.append(resumed)
-                    settled.append((job, "queued", "queued again to finish the writes of its replacement summary"))
+                job = tuple(job)
+                if self.resumable_replacement(db, job) is not None:
+                    # Queued for its replay after this transaction, in one of its own, so that a queue
+                    # refusing that write can neither undo the schema nor block the other requests.
+                    deferred.append(job)
                     continue
-                # Give the first prepared review a chance to finish its outstanding writes on the same head.
-                # A native rerun is not complete on its summary alone: it runs again or fails.
-                if (job[2] > 0 and (attempts >= 2 or not prepared)
-                        and (recovered := self.recover_published(db, job))):
-                    status, head, receipt = recovered
-                    receipts.append(receipt)
-                    settled.append((job, status, f"kept its published summary at {head}"))
-                    continue
-                settled.append((job, "failed", GIVEN_UP) if attempts >= 2 else (job, "queued", "queued again"))
-                if attempts >= 2:
-                    receipts.append(replacement_receipt(self.path.parent, job, attempted_head))
-                db.execute("""UPDATE requests SET status=?, prepared=CASE WHEN ?='failed' THEN NULL ELSE prepared END
-                    WHERE project=? AND number=? AND comment=?""", (settled[-1][1], settled[-1][1], *job))
-            db.executemany("INSERT OR IGNORE INTO acknowledgements (project, number, comment) VALUES (?,?,?)",
-                           [job for job, status, _ in settled if status == "failed" and job[2] > 0])
+                self.restart_row(db, job, attempts, attempted_head, prepared, settled, receipts)
+        for job in deferred:
+            self.restart_replacement(job, settled, receipts)
         for receipt in receipts:
             self.clear_receipt(receipt)
         for job, status, reason in settled:
             if status == "failed":
                 reason += f", a new {retry_command(self.tier(job))} retries it"
             log.warning("Review of %s #%d comment %d was interrupted by a restart; %s", *job, reason)
+
+    def restart_row(self, db, job, attempts, attempted_head, prepared, settled, receipts, *, replay=True):
+        """Settle or requeue one request that a restart found started."""
+        # A confirmed replacement also gets one replay of its outstanding writes on its own head.
+        if replay and (resumed := self.resume_replacement(db, job)) is not None:
+            receipts.append(resumed)
+            settled.append((job, "queued", "queued again to finish the writes of its replacement summary"))
+            return
+        # Give the first prepared review a chance to finish its outstanding writes on the same head.
+        # A native rerun is not complete on its summary alone: it runs again or fails.
+        if (job[2] > 0 and (attempts >= 2 or not prepared)
+                and (recovered := self.recover_published(db, job))):
+            status, head, receipt = recovered
+            receipts.append(receipt)
+            settled.append((job, status, f"kept its published summary at {head}"))
+            return
+        settled.append((job, "failed", GIVEN_UP) if attempts >= 2 else (job, "queued", "queued again"))
+        if attempts >= 2:
+            receipts.append(replacement_receipt(self.path.parent, job, attempted_head))
+        db.execute("""UPDATE requests SET status=?, prepared=CASE WHEN ?='failed' THEN NULL ELSE prepared END
+            WHERE project=? AND number=? AND comment=?""", (settled[-1][1], settled[-1][1], *job))
+        if settled[-1][1] == "failed" and job[2] > 0:
+            db.execute("INSERT OR IGNORE INTO acknowledgements (project, number, comment) VALUES (?,?,?)", job)
+
+    def restart_replacement(self, job, settled, receipts):
+        """Recover a confirmed replacement after the restart's own transaction: replay it once, else settle
+        it from its confirmed summary as without a replay, else fail it. A queue that refuses all three
+        leaves it started for the next restart and never stops the poller."""
+        for replay in (True, False):
+            done, cleared = [], []
+            try:
+                with closing(sqlite3.connect(self.path)) as db, db:
+                    db.execute("BEGIN IMMEDIATE")
+                    row = db.execute("""SELECT attempts, head, prepared IS NOT NULL FROM requests
+                        WHERE project=? AND number=? AND comment=? AND status='started'""", job).fetchone()
+                    if row is not None:
+                        # A refused replay settles in the same call, as a restart did without one.
+                        self.restart_row(db, job, *row, done, cleared, replay=replay)
+            except sqlite3.Error as err:
+                log.warning("Review of %s #%d comment %d could not be recovered %s (%s)", *job,
+                            "with its replay" if replay else "from its confirmed summary", type(err).__name__)
+                continue
+            settled.extend(done)
+            receipts.extend(cleared)
+            return
+        try:
+            with closing(sqlite3.connect(self.path)) as db, db:
+                if db.execute("""UPDATE requests SET status='failed', prepared=NULL
+                        WHERE project=? AND number=? AND comment=? AND status='started'""", job).rowcount:
+                    db.execute("INSERT OR IGNORE INTO acknowledgements (project, number, comment) VALUES (?,?,?)", job)
+                    settled.append((job, "failed", GIVEN_UP))
+        except sqlite3.Error as err:
+            log.warning("Review of %s #%d comment %d stays started until the next restart (%s)", *job,
+                        type(err).__name__)
 
     def activated(self, project):
         with closing(sqlite3.connect(self.path)) as db, db:
@@ -552,6 +596,27 @@ class Jobs:
         The replay posts no summary and calls no model: the confirmation moves into the row, which the
         replay reads as its posted summary. It is held to the replacement's head, so a head that moved
         since keeps this confirmed result and is not reviewed. Returns the receipt the row now replaces."""
+        if (resumable := self.resumable_replacement(db, job)) is None:
+            return None
+        state, receipt = resumable
+        # The replay is optional. A queue that refuses its checkpoint must not stop recovery: the caller
+        # settles as before. Callers change nothing before it in the same transaction.
+        db.execute("SAVEPOINT resume_replacement")
+        try:
+            db.execute("""UPDATE requests SET status='queued', fallback_head=head, fallback_status=?
+                WHERE project=? AND number=? AND comment=? AND status='started'""", (state, *job))
+        except sqlite3.Error as err:
+            if db.in_transaction:  # Otherwise SQLite already rolled the whole transaction back.
+                db.execute("ROLLBACK TO resume_replacement")
+                db.execute("RELEASE resume_replacement")
+            log.warning("Review of %s #%d comment %d could not be queued to finish its replacement's writes (%s)",
+                        *job, type(err).__name__)
+            return None
+        db.execute("RELEASE resume_replacement")
+        return receipt
+
+    def resumable_replacement(self, db, job):
+        """The confirmed state and receipt of a started replacement whose writes a replay could finish."""
         row = db.execute("""SELECT head, fallback_head, fallback_status FROM requests
             WHERE project=? AND number=? AND comment=? AND comment>0 AND status='started' AND attempts=2
             AND prepared IS NOT NULL AND replaced_head IS NOT NULL AND replaced_head!=head""", job).fetchone()
@@ -560,23 +625,7 @@ class Jobs:
         head, confirmed_head, confirmed_state = row
         receipt = replacement_receipt(self.path.parent, job, head)
         state = confirmed_state if confirmed_head == head else receipt_state(receipt)
-        if state is None:
-            return None
-        # The replay is optional. A queue that refuses its checkpoint must not stop recovery: settle as before.
-        db.execute("SAVEPOINT resume_replacement")
-        try:
-            db.execute("""UPDATE requests SET status='queued', fallback_head=head, fallback_status=?
-                WHERE project=? AND number=? AND comment=? AND status='started'""", (state, *job))
-        except sqlite3.Error as err:
-            if not db.in_transaction:
-                raise  # SQLite ended the whole transaction: no earlier write in it stands to settle from.
-            db.execute("ROLLBACK TO resume_replacement")
-            db.execute("RELEASE resume_replacement")
-            log.warning("Review of %s #%d comment %d could not be queued to finish its replacement's writes (%s)",
-                        *job, type(err).__name__)
-            return None
-        db.execute("RELEASE resume_replacement")
-        return receipt
+        return None if state is None else (state, receipt)
 
     @staticmethod
     def clear_receipt(receipt):

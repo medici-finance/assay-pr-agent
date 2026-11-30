@@ -733,16 +733,58 @@ class QueueRestartTests(unittest.TestCase):
                 self.assertFalse(source.replacement_receipt(self.state, job, replacement).is_symlink())
                 self.assertIsNone(jobs.next())
 
-    def test_a_replay_checkpoint_that_ends_the_transaction_reports_the_queue_error_itself(self):
+    def test_a_replay_checkpoint_that_rolls_back_the_transaction_never_blocks_recovery(self):
+        replacement = "b" * 40
+        for ending in ("restart", "timeout"):
+            with self.subTest(ending=ending):
+                comment = 81 if ending == "restart" else 83
+                jobs, job, args, calls, run = self.replace_with_failed_confirmation(
+                    comment, receipt_fails=False, queue_fails=False, stop_writes=1)
+                with self.assertRaises(cli.Stopped):
+                    run("a" * 40)
+                healthy = (self.gh.key, 3, comment + 1)
+                jobs.enqueue(*healthy)
+                self.assertEqual(jobs.next(healthy), healthy)
+                # A queue fault that ends the whole transaction whenever this request is queued again.
+                self.sql(f"""CREATE TRIGGER end_transaction_{comment} BEFORE UPDATE OF status ON requests
+                    WHEN NEW.comment={comment} AND NEW.status='queued'
+                    BEGIN SELECT RAISE(ROLLBACK, 'queue fault'); END""")
+                if ending == "restart":
+                    jobs, logged = self.restart()
+                    self.assertTrue(any("could not be queued to finish its replacement's writes" in line
+                                        for line in logged))
+                    # The healthy request still recovers, and the faulty one keeps its confirmed summary.
+                    self.assertEqual(self.sql("SELECT comment, status, head FROM requests ORDER BY comment"),
+                                     [(81, "partial", replacement), (82, "queued", "")])
+                    self.assertEqual(jobs.next(healthy), healthy)
+                    cli.settle(child_of(self.state, healthy), "reviewed")
+                    Jobs(self.state)  # The fault persists and the queue still opens.
+                else:
+                    with self.assertLogs("cursor_pr.poll", level="WARNING") as logged:
+                        self.assertEqual(jobs.finish(job, "interrupted"), "partial")
+                    self.assertIn("could not be queued to finish its replacement's writes", logged.output[0])
+                    cli.settle(child_of(self.state, healthy), "reviewed")
+                self.assertEqual(self.sql("SELECT status, head, prepared, fallback_head FROM requests WHERE comment=?",
+                                          comment), [("partial", replacement, None, None)])
+                self.assertFalse(source.replacement_receipt(self.state, job, replacement).is_symlink())
+
+    def test_a_replacement_the_queue_cannot_settle_at_all_stays_started_without_blocking_the_restart(self):
         jobs, job, args, calls, run = self.replace_with_failed_confirmation(
             81, receipt_fails=False, queue_fails=False, stop_writes=1)
         with self.assertRaises(cli.Stopped):
             run("a" * 40)
-        self.sql("""CREATE TRIGGER end_transaction BEFORE UPDATE OF status ON requests WHEN NEW.status='queued'
+        healthy = (self.gh.key, 3, 82)
+        jobs.enqueue(*healthy)
+        self.assertEqual(jobs.next(healthy), healthy)
+        self.sql("""CREATE TRIGGER end_transaction BEFORE UPDATE OF status ON requests WHEN NEW.comment=81
             BEGIN SELECT RAISE(ROLLBACK, 'queue fault'); END""")
-        with self.assertRaisesRegex(sqlite3.IntegrityError, "queue fault"):
-            jobs.finish(job, "interrupted")
-        self.assertEqual(self.sql("SELECT status FROM requests"), [("started",)])
+        jobs, logged = self.restart()
+        self.assertTrue(any("stays started until the next restart" in line for line in logged))
+        self.assertEqual(self.sql("SELECT comment, status FROM requests ORDER BY comment"),
+                         [(81, "started"), (82, "queued")])
+        self.sql("DROP TRIGGER end_transaction")  # Once the fault passes, the next restart recovers it.
+        jobs, logged = self.restart()
+        self.assertIn("queued again to finish the writes of its replacement summary", logged[0])
 
     def test_an_interrupted_replacement_replay_keeps_the_confirmed_result_and_leaves_a_new_head_alone(self):
         original, replacement, newest = "a" * 40, "b" * 40, "c" * 40
