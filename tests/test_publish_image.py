@@ -234,18 +234,42 @@ class WorkflowTests(unittest.TestCase):
                 publish = workflow["jobs"]["publish"]
                 self.assertEqual(publish["permissions"], {"contents": "read", "packages": "write"})
 
-    def test_both_publish_jobs_build_both_platforms_after_registering_emulation(self):
+    def test_both_publish_jobs_default_to_amd64_and_take_the_platforms_from_the_variable(self):
+        # Unset, IMAGE_PLATFORMS leaves the publish amd64-only, which a classic-store runner can
+        # build; the owner opts into arm64 once the runner has the containerd image store.
         for name in ("container.yml", "laya-container.yml"):
             with self.subTest(name):
                 publish = self.load(name)["jobs"]["publish"]
-                self.assertEqual(publish["env"]["PLATFORMS"],
-                                 "${{ vars.IMAGE_PLATFORMS || 'linux/amd64,linux/arm64' }}")
+                self.assertEqual(publish["env"]["PLATFORMS"], "${{ vars.IMAGE_PLATFORMS || 'linux/amd64' }}")
                 runs = [step.get("run", "") for step in publish["steps"]]
                 emulation = next(i for i, r in enumerate(runs) if r.strip() == "ci/install-emulation.sh")
                 build = next(i for i, r in enumerate(runs) if "ci/publish-image.sh" in r)
                 self.assertLess(emulation, build)
                 # The privileged emulation step runs before the registry login, without the token.
                 self.assertNotIn("env", publish["steps"][emulation])
+
+    def test_the_default_platform_publishes_on_a_classic_store_runner(self):
+        # What the workflows pass with IMAGE_PLATFORMS unset: no store check, as before arm64.
+        calls = []
+        pushed = publish("branch", "main", calls, env_extra={"PLATFORMS": "linux/amd64", "STUB_CLASSIC_STORE": "1"})
+        self.assertEqual(pushed, [REPO + ":sha-" + COMMIT, REPO + ":main", REPO + ":latest"])
+        [build] = [c for c in calls if c.startswith("build ")]
+        self.assertEqual(option(build, "--platform"), "linux/amd64")
+        self.assertEqual([c for c in calls if c.startswith("info ")], [])
+
+    def test_the_variable_turns_on_both_platforms_and_needs_the_containerd_store(self):
+        # The README's opt-in value, as the workflows pass it through.
+        value = "linux/amd64,linux/arm64"
+        self.assertIn("`IMAGE_PLATFORMS` to `%s`" % value, (ROOT / "README.md").read_text())
+        calls = []
+        publish("branch", "main", calls, env_extra={"PLATFORMS": value})
+        [build] = [c for c in calls if c.startswith("build ")]
+        self.assertEqual(option(build, "--platform"), value)
+        # Set without the store: the guard's error, and nothing built or pushed.
+        run, calls = publish("tag", "v1", env_extra={"PLATFORMS": value, "STUB_CLASSIC_STORE": "1"}, check=False)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("containerd image store", run.stderr)
+        self.assertEqual([c for c in calls if c.split()[0] in ("build", "push", "tag")], [])
 
     def test_the_scripts_the_workflows_run_directly_are_executable(self):
         for script in ("publish-image.sh", "install-emulation.sh", "smoke-laya.sh"):

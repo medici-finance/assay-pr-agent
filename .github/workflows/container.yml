@@ -1,7 +1,7 @@
 name: Publish review container
-# Every push to main and every tag, through ci/publish-image.sh, for linux/amd64 and
-# linux/arm64: the suite runs inside the image on each platform, and each name is pushed as one
-# multi-platform index. A main build publishes sha-<commit>, main and latest; a tag build
+# Every push to main and every tag, through ci/publish-image.sh, for linux/amd64, and also for
+# linux/arm64 when the IMAGE_PLATFORMS variable lists it: the suite then runs inside the image on
+# each platform, and each name is pushed as one multi-platform index. A main build publishes sha-<commit>, main and latest; a tag build
 # publishes only the tag's own alias (vX.Y.Z, or git-ref-<hash> for a name the registry cannot
 # take), so main is the only publisher of sha-<commit>. Who may create tags is limited by the
 # repository's tag ruleset (README).
@@ -27,9 +27,10 @@ jobs:
       contents: read
       packages: write # push the image to GHCR
     env:
-      # One multi-platform image per name. The runner's Docker must use the containerd image
-      # store (README). Setting the IMAGE_PLATFORMS variable to linux/amd64 publishes amd64 only.
-      PLATFORMS: ${{ vars.IMAGE_PLATFORMS || 'linux/amd64,linux/arm64' }}
+      # linux/amd64 unless the IMAGE_PLATFORMS repository variable says otherwise. Set it to
+      # linux/amd64,linux/arm64 only once the runner's Docker uses the containerd image store
+      # (README): without the store the build stops before anything is pushed.
+      PLATFORMS: ${{ vars.IMAGE_PLATFORMS || 'linux/amd64' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

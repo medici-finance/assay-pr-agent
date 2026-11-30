@@ -61,12 +61,12 @@ kubectl exec -n pr-agent deploy/pr-agent -c setup -- touch /state/.reauth
 
 ## Notes
 
-- Image: `ghcr.io/medici-finance/assay-pr-agent:main` (linux/amd64 and linux/arm64);
+- Image: `ghcr.io/medici-finance/assay-pr-agent:main` (linux/amd64; also linux/arm64
+  once the `IMAGE_PLATFORMS` repository variable turns arm64 on, see the main README);
   `latest` is an alias of `main`. Pin a digest or `sha-<commit>` tag for reproducible
-  deployments. A digest published since arm64 publishing began is a multi-platform
-  index: each node pulls the image for its own architecture, so one pin works on amd64
-  and arm64 nodes. An older digest or `sha-<commit>` is amd64-only; keep such a pin on
-  amd64 nodes.
+  deployments. A digest published with arm64 on is a multi-platform index: each node
+  pulls the image for its own architecture, so one pin works on amd64 and arm64 nodes.
+  Any other digest is amd64-only; keep such a pin on amd64 nodes.
 - If the GHCR package is private, uncomment `imagePullSecrets` and create the
   pull secret.
 - The three PVCs are `ReadWriteOnce`; the Deployment uses one replica and the
@@ -125,7 +125,7 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
 ```
 
 - Image: `ghcr.io/medici-finance/assay-pr-agent-laya` (public; linux/amd64 and
-  linux/arm64 since arm64 publishing began, amd64 only before), published by
+  linux/arm64 once `IMAGE_PLATFORMS` turns arm64 on, amd64 only otherwise), published by
   `.github/workflows/laya-container.yml` the same way as the reviewer image:
   every push to `main` (`main`, `latest`, `sha-<commit>`) and every Git tag
   (the tag's own name only, never `sha-<commit>`). The weights, ONNX Runtime and the
