@@ -318,6 +318,24 @@ class AutomaticReviewTests(unittest.TestCase):
         [changed] = change.files
         self.assertEqual((changed.patch, changed.patch_unavailable, changed.known_no_text), ("", True, False))
 
+    def test_binary_probes_do_not_count_against_the_patch_total(self):
+        # Probes keep only whether a NUL appeared, so many changed files fit when their patches do.
+        self.history()
+        paths = [self.state / f"file-{i}.txt" for i in range(3)]
+        for path in paths:
+            path.write_text("line\n" * 1200 + "old\n")
+        self.git("add", *(path.name for path in paths))
+        self.git("commit", "-qm", "before")
+        base = self.git("rev-parse", "HEAD")
+        for path in paths:
+            path.write_text("line\n" * 1200 + "new\n")
+        self.git("add", *(path.name for path in paths))
+        self.git("commit", "-qm", "after")
+        context = self.detail(headSha=self.git("rev-parse", "HEAD"))
+        with patch.object(source, "AUTOMATIC_GIT_TOTAL_BYTES", 20000):
+            change = automatic_git_change(self.state, self.state, context, base)
+        self.assertEqual([("+new" in file.patch) for file in change.files], [True] * 3)
+
     def test_gitlab_resolves_the_allowed_target_by_exact_branch_api(self):
         row = self.row | dict(provider="gitlab", url="https://gitlab.com/acme/api")
         row["auto_review"] = row["auto_review"] | {"target_branches": ["release/stable"]}

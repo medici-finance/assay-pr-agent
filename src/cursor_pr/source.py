@@ -650,11 +650,9 @@ def automatic_git_change(root, checkout, context, target):
         limit = min(AUTOMATIC_GIT_READ_BYTES, remaining_bytes)
         wanted = limit + 1
         if prefix is not None:
-            # Only the first bytes are wanted, and the rest is never read. A shortened probe could miss
-            # what it looks for, so a probe that does not fit the remaining total is refused.
+            # Only the first bytes are wanted, and the rest is never read. A probe keeps no bytes,
+            # only its answer, so it is bounded on its own and not charged to the patch total.
             limit = wanted = min(prefix, AUTOMATIC_GIT_READ_BYTES)
-            if limit > remaining_bytes:
-                raise ReviewError("Automatic review patch read exceeded its byte limit")
         options = ["--literal-pathspecs"] if literal else []
         output = command_prefix(
             ["git", *options, "-C", str(checkout), "--no-replace-objects", *args],
@@ -663,7 +661,8 @@ def automatic_git_change(root, checkout, context, target):
             raise ReviewError("Automatic review patch read failed")
         if len(output) > limit:
             raise ReviewError("Automatic review patch read exceeded its byte limit")
-        remaining_bytes -= len(output)
+        if prefix is None:
+            remaining_bytes -= len(output)
         return output
 
     def inspect_blob(revision, path):
