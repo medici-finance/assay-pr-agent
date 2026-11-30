@@ -250,6 +250,20 @@ class SecurityReviewTests(Repository, unittest.TestCase):
         self.assertEqual(report["security"]["assessments"], [{"id": "C1", "verdict": "dismissed", "reason": "Shown."}])
         self.assertIn("1 more scanner candidates were not sent to the model.", security.comment(report))
 
+    def test_a_quote_must_be_every_cited_line_exactly(self):
+        rows = engine.render_sections(source.local_change(self.root, self.base, self.head).files)
+        anchors = {path: lines for path, (_, lines) in rows.items()}
+        whole = dict(SHELL, line=1, end_line=4,
+                     relevant_code="import subprocess\n\ndef log(ref):\n    subprocess.run(\"git log \" + ref, shell=True)\n")
+        for name, code, kept in (("exact", whole["relevant_code"], True),
+                                 ("elided", "import subprocess\n...\n    subprocess.run(\"git log \" + ref, shell=True)", False),
+                                 ("reindented", "import subprocess\n\ndef log(ref):\nsubprocess.run(\"git log \" + ref, shell=True)",
+                                  False),
+                                 ("partial", "    subprocess.run(\"git log \" + ref, shell=True)", False)):
+            with self.subTest(name=name):
+                result = security.parse_answer(envelope(answer([dict(whole, relevant_code=code)])), anchors)
+                self.assertEqual(len(result["findings"]), int(kept))
+
     def test_refuses_options_it_has_no_use_for(self):
         for options, refusal in ((["--tier", "mid"], "neither --tier nor --max-findings"),
                                  (["--max-findings", "3"], "neither --tier nor --max-findings"),
@@ -298,6 +312,20 @@ class SecurityEdgeTests(Repository, unittest.TestCase):
             security.parse_answer(envelope(json.dumps({"security": []})), anchors)
         with self.assertRaises(source.ReviewError):
             security.parse_answer(envelope(json.dumps({"findings": [], "candidates": []})), anchors)
+
+    def test_patches_are_charged_only_for_candidates_the_cap_lets_through(self):
+        files = [source.File("a.py", "@@ -0,0 +1,1 @@\n+a = 1\n", "added"),
+                 source.File("b.py", "@@ -0,0 +1,1 @@\n+b = 1\n", "added")]
+        rows = ([{"tool": "t", "rule": "r", "path": "a.py", "line": 1, "message": "m"}] * security.MAX_CANDIDATES
+                + [{"tool": "t", "rule": "r", "path": "b.py", "line": 1, "message": "m"}] * 5)
+
+        def estimate(text, model=None):
+            return 10 * text.count('"path"') + 1  # Each candidate row costs ten; patches almost nothing.
+        with patch.object(security, "tokens", side_effect=estimate):
+            _, _, skipped, _, _, size, has_text, sent = security.pack(files, rows, None, {}, 450)
+        # b.py's rows are past the cap and never sent, so they must not keep its patch out.
+        self.assertEqual((skipped, len(sent), has_text), ([], security.MAX_CANDIDATES, True))
+        self.assertLessEqual(size, 450)
 
     def test_malformed_candidate_ids_are_skipped_not_fatal(self):
         raw = envelope(answer([], [{"id": ["C1"], "verdict": "confirmed", "reason": "r"},
@@ -353,6 +381,20 @@ class SecurityPostTests(unittest.TestCase):
                               "unseen": []}}
         value.update(changes)
         return value
+
+    def test_the_policy_is_said_to_be_used_only_when_it_was(self):
+        edited = dict(self.report()["security"], policy_edited=True)
+        for policy, answered, used in (({"state": "absent"}, True, False), ({"state": "withheld"}, True, False),
+                                       ({"state": "available", "base": "b" * 40}, False, False),
+                                       ({"state": "available", "base": "b" * 40}, True, True)):
+            with self.subTest(policy=policy["state"], answered=answered):
+                text = "\n".join(security.comment(self.report(security=dict(edited, policy=policy, answered=answered))))
+                self.assertEqual("the target's version was used" in text, used)
+                self.assertEqual("the change's version was not applied." in text, not used)
+
+    def test_unsent_candidates_are_counted_even_when_none_was_sent(self):
+        report = self.report(security=dict(self.report()["security"], candidates=[], candidates_omitted=2))
+        self.assertIn("2 more scanner candidates were not sent to the model.", security.comment(report))
 
     def test_publish_posts_one_advisory_comment_for_the_head(self):
         bodies = []

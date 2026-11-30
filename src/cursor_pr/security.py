@@ -173,9 +173,10 @@ def pack(files, candidate_rows, policy_text, raw_context, limit, model=None):
                           + json.dumps([{key: row[key] for key in ("id", "tool", "rule", "path", "line", "message")}
                                         for row in rows], ensure_ascii=False))
 
-    def cost(path):
-        # A patch costs its text and its own candidate rows, measured with the largest id they could get.
-        rows = [dict(row, id=f"C{MAX_CANDIDATES}") for row in by_path.get(path, ())][:MAX_CANDIDATES]
+    def cost(path, left):
+        # A patch costs its text and those of its candidate rows the global cap still lets through,
+        # measured with the largest id they could get. numbered() sends the same rows in the same order.
+        rows = [dict(row, id=f"C{MAX_CANDIDATES}") for row in by_path.get(path, ())][:max(0, left)]
         return tokens(rendered[path][0], model) + 2 + (tokens(json.dumps(rows, ensure_ascii=False), model) if rows else 0)
 
     by_path = {}
@@ -185,12 +186,13 @@ def pack(files, candidate_rows, policy_text, raw_context, limit, model=None):
     unseen = sorted(path for path, (text, _) in rendered.items() if text is None)
     order = sorted((path for path, (text, _) in rendered.items() if text is not None),
                    key=lambda path: (-engine.rank(path), path))
-    shown, skipped, costs = [], [], {}
+    shown, skipped, costs, charged = [], [], {}, 0
     for path in order:
-        costs[path] = cost(path)
+        costs[path] = cost(path, MAX_CANDIDATES - charged)
         if used + costs[path] <= limit:
             shown.append(path)
             used += costs[path]
+            charged += min(len(by_path.get(path, ())), MAX_CANDIDATES - charged)
         else:
             skipped.append(path)
     dropped = [{"name": name, "state": "dropped"} for name in CONTEXT]
@@ -237,6 +239,23 @@ def bounded(value, name):
     return text[:LIMITS[name]] if text else None
 
 
+def exact_quote(code, lines, start, end):
+    """Whether the quote is every cited head line as displayed, in order, with nothing elided. Only
+    trailing whitespace and blank edges are forgiven; indentation and every line must match."""
+    if not isinstance(code, str):
+        return False
+    quoted = [line.rstrip() for line in engine.LINE_ENDING.split(code)]
+    while quoted and not quoted[0]:
+        quoted.pop(0)
+    while quoted and not quoted[-1]:
+        quoted.pop()
+
+    def shown(number):
+        value = lines.source_line(number) if hasattr(lines, "source_line") else engine.without_line_ending(lines[number])
+        return value.rstrip()
+    return quoted == [shown(number) for number in range(start, end + 1)]
+
+
 def parse_answer(raw, anchors, *, candidate_ids=()):
     """Check the answer against the change before any of it is trusted. A finding that cites no
     shown head line, quotes code the patch does not hold, or lacks its rule or reasoning is dropped."""
@@ -264,7 +283,8 @@ def parse_answer(raw, anchors, *, candidate_ids=()):
             rule, uncertain = bounded(row.get("rule"), "rule"), bounded(row.get("uncertain"), "uncertain")
             if rule is None or uncertain is None:
                 why = {"path": valid["path"], "line": valid["line"], "reason": "missing security rule or uncertainty"}
-            elif valid["evidence"] != "verified":
+            elif valid["evidence"] != "verified" or not exact_quote(row.get("relevant_code"), anchors[valid["path"]],
+                                                                   valid["line"], valid["end_line"]):
                 # A security finding must rest on code the patch holds, quoted exactly.
                 why = {"path": valid["path"], "line": valid["line"], "reason": "quoted code does not match the cited lines"}
             else:
@@ -356,7 +376,10 @@ def comment(report, *, receipt_lines=()):
             "Advisory: this review does not gate merging and posts no check. Findings are AI-generated from the "
             "patch: check each against the code.", "", policy_line(details.get("policy", {}))]
     if details.get("policy_edited"):
-        body.append(f"This change edits {fence(POLICY_FILE)}: the target's version was used, never the change's.")
+        # Only a review that answered with the target's file in its prompt used that version.
+        used = details.get("policy", {}).get("state") == "available" and details.get("answered")
+        body.append(f"This change edits {fence(POLICY_FILE)}: " + ("the target's version was used, never the change's."
+                    if used else "the change's version was not applied."))
     state = report["state"]
     if state == "over-budget":
         body.append(f"Skipped {label}. Estimated prompt {report['estimated_input_tokens']} tokens exceeds the "
@@ -377,7 +400,8 @@ def comment(report, *, receipt_lines=()):
         sections.append((["", "**Findings**", ""], (findings or [
             "No security findings in the reviewed scope. This is not a clean bill of health."]) + [
             f"Dropped {count} model finding{'s' if count > 1 else ''}: {reason}." for reason, count in sorted(drops.items())]))
-    if rows := details.get("candidates", []):
+    rows = details.get("candidates", [])
+    if rows or details.get("candidates_omitted"):
         verdicts = {row["id"]: row for row in details.get("assessments", [])}
         lines = []
         for row in rows:
