@@ -564,7 +564,7 @@ def guidance_rows(rule_report):
             continue
         if details.get("state") == "reclaimed":
             body.append(f"Repository guidance, {name}: none; verification took back the finding passes' guidance "
-                        "tokens to fit its findings.")
+                        f"tokens to fit its findings. Applicable rule files left out: {len(details.get('omitted', []))}.")
             continue
         names = ", ".join(fence(path, 96) for path in details["applied"][:3])
         remaining = max(0, len(details["applied"]) - 3)
