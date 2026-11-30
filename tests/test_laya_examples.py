@@ -455,10 +455,10 @@ exit 0
         # A failed lookup is not "no earlier job": the block stops.
         calls = self.run_block(failing="get job laya-calibrate-now --ignore-not-found", code=1)
         self.assertNotIn("cursor-review-laya-examples", calls)
-        # The block's status is the fit's: a job that ends Failed (a refusal, or every retry) fails it.
-        self.run_block(failing="no-such-step", result="Failed", code=1)
         calls = self.run_block(failing="no-such-step")
-        self.assertLess(calls.index("create job"), calls.index("logs -f"))
+        # Starting the fit is the last step; only the trap's cleanup follows it.
+        self.assertEqual(calls.splitlines()[-2:], ["-n pr-agent create job --from=cronjob/laya-calibrate laya-calibrate-now",
+                                                   "-n pr-agent delete pod laya-calibration-files --ignore-not-found"])
         # The helper pod lets go of the volume before the job needs it (a ReadWriteOnce claim
         # cannot attach to two nodes).
         helper_gone = calls.index("delete pod laya-calibration-files", calls.index("exec -i laya-calibration-files"))

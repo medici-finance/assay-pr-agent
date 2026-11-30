@@ -381,21 +381,25 @@ kubectl apply -n pr-agent -f k8s/laya/calibration-job.yaml
   # Let go of the volume before the job mounts it: a ReadWriteOnce claim attaches to one node.
   kubectl -n pr-agent delete pod laya-calibration-files --wait
   kubectl -n pr-agent create job --from=cronjob/laya-calibrate laya-calibrate-now
-  kubectl -n pr-agent logs -f --pod-running-timeout=5m job/laya-calibrate-now
-  # The log ends with one pod; the job may retry. Wait for its last word, and end with it.
-  until result="$(kubectl -n pr-agent get job laya-calibrate-now \
-      -o jsonpath='{.status.conditions[?(@.status=="True")].type}')" &&
-    case "$result" in *Complete*|*Failed*) true ;; *) false ;; esac; do sleep 30; done
-  case "$result" in *Complete*) ;; *) echo "laya-calibrate-now failed: no calibration to install" >&2; exit 1 ;; esac
 )
+```
+
+The block only starts the fit; keep the CronJob suspended while you run it by hand. Follow the
+job and read its report, and install only after the job shows `Complete`:
+
+```sh
+kubectl -n pr-agent logs -f --pod-running-timeout=5m job/laya-calibrate-now
+kubectl -n pr-agent get job laya-calibrate-now   # COMPLETIONS 1/1; a refusal or a failure is not
 ```
 
 Read the report. If the fit is good, fetch `/data/calibration.json` through the same kind of pod,
 then install it:
 
 ```sh
-kubectl -n pr-agent create configmap laya-calibration --from-file=calibration.json \
-  --dry-run=client -o yaml | kubectl apply --server-side --force-conflicts -f -  # no 256 KiB annotation
+# Replace rather than apply: no last-applied annotation, whose 256 KiB limit a large file passes.
+# The service reads the file only at start, so the moment without it changes nothing.
+kubectl -n pr-agent delete configmap laya-calibration --ignore-not-found
+kubectl -n pr-agent create configmap laya-calibration --from-file=calibration.json
 kubectl -n pr-agent rollout restart deploy/laya
 ```
 
