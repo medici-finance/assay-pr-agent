@@ -553,9 +553,7 @@ def comment(report, *, receipt_lines=()):
         return sum(len(line.encode("utf-8")) + 1 for line in lines)
     # Every heading first. A section that needs less than an equal share takes only what it needs, and
     # what it leaves goes to the others, so a long Findings section is cut only when the comment is full.
-    last = (["", "**Diagnostics not sent to the model**", ""], unsent) if unsent else None
-    room = (MAX_COMMENT_BYTES - size(body + footer) - sum(size(heading) for heading, _ in sections)
-            - (size(last[0]) if last else 0) - 8)
+    room = MAX_COMMENT_BYTES - size(body + footer) - sum(size(heading) for heading, _ in sections) - 8
     needs = [size([row for row in rows if row is not None]) + 120 for _, rows in sections]
     shares, pending = [0] * len(sections), set(range(len(sections)))
     while pending:
@@ -568,6 +566,10 @@ def comment(report, *, receipt_lines=()):
     out = list(body)
     for (heading, rows), share in zip(sections, shares):
         out += heading + rows_within(rows, share)
-    if last:
-        out += last[0] + rows_within(last[1], max(0, room))
+    # The unsent diagnostics come last and only when what is left holds their heading and one row: their
+    # count is already in the candidates heading, so leaving them out never costs a finding or coverage row.
+    heading = ["", "**Diagnostics not sent to the model**", ""]
+    first = next((row for row in unsent if row is not None), None)
+    if first is not None and room - size(heading) - 120 >= size([first]):
+        out += heading + rows_within(unsent, room - size(heading))
     return out + footer

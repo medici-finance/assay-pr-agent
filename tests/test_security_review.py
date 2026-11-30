@@ -590,6 +590,29 @@ class SecurityPostTests(unittest.TestCase):
         self.assertRegex(text, r"\d+ additional rows omitted to fit the comment limit\.")
         self.assertLess(text.index("skipped/19.py"), text.index("[not sent, not assessed]"))
 
+    def test_unsent_diagnostics_never_take_room_from_a_full_comment(self):
+        def findings(length):
+            return [{"path": "app.py", "line": n, "end_line": n, "severity": "high", "title": "t", "rule": "r",
+                     "message": "m" * length, "uncertain": "u"} for n in range(1, security.MAX_FINDINGS + 1)]
+        def report(length, unsent=()):
+            return self.report(findings=findings(length), security=dict(
+                self.report()["security"], unsent=list(unsent), candidates_omitted=1))
+
+        def fits(length):
+            return "omitted to fit" not in "\n".join(security.comment(report(length)))
+        # The longest findings that all fit when the unsent rows are only counted, found by bisection.
+        low, high = 1, 4000
+        while low < high:
+            middle = (low + high + 1) // 2
+            low, high = (middle, high) if fits(middle) else (low, middle - 1)
+        unsent = [{"tool": "zizmor", "rule": "r", "path": "ci.yml", "line": 1, "message": "m"}]
+        report = report(low, unsent)
+        text = "\n".join(security.comment(report))
+        self.assertEqual(len(re.findall(r"^- \[High\]", text, re.M)), security.MAX_FINDINGS)
+        self.assertNotIn("Diagnostics not sent to the model", text)
+        self.assertIn("1 more scanner candidates were not sent to the model.", text)
+        self.assertLessEqual(len(text.encode("utf-8")), security.MAX_COMMENT_BYTES)
+
     def test_rows_holding_text_the_forge_refuses_are_left_out_not_the_comment(self):
         issue = {"path": "app.py", "line": 1, "end_line": 1, "severity": "low", "title": "Mail ops@example.org",
                  "rule": "r", "message": "m", "uncertain": "none"}
