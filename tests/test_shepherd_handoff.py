@@ -564,6 +564,26 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(branch_reads, 2)
         self.forge.notice.assert_not_called()
 
+    def test_push_during_the_final_branch_lookup_is_moved(self):
+        runtime, snap = self.pending_external_check()
+        self.forge.snapshot.return_value = replace(
+            snap, pending=False, app_check=(*snap.app_check[:3], "completed", "success"))
+        previous = self.forge.get.side_effect
+        branch_reads = 0
+
+        def pushed_during_final_branch_read(path):
+            nonlocal branch_reads
+            if path == "":
+                branch_reads += 1
+            response = previous(path)
+            if branch_reads >= 2 and path == "/pulls/73":
+                response["head"]["sha"] = self.next  # A push landed while the branch was being read.
+            return response
+
+        self.forge.get.side_effect = pushed_during_final_branch_read
+        self.assertEqual(self.evidence_only(runtime), "moved")
+        self.assertEqual(branch_reads, 2)
+
     def test_final_ledger_fence_honors_a_concurrent_accepted_stop(self):
         runtime, snap = self.pending_external_check()
         self.forge.snapshot.return_value = Snapshot(snap.head, snap.base, snap.branch, snap.target, False, (), False,
