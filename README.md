@@ -822,6 +822,22 @@ The JSON report gives `inline_publication` as `posted`, `already-present`, `stal
 
 The draft still needs a check against a live GitLab instance before enablement, and on GitHub against a pull request from a fork. [GitHub review API](https://docs.github.com/en/rest/pulls/reviews#create-a-review-for-a-pull-request) · [GitLab merge request discussions](https://docs.gitlab.com/api/discussions/#create-a-merge-request-thread)
 
+### Reconcile inline threads
+
+Set `"reconcile_threads": true` in a project's entry in `REVIEW_PROJECTS` or `projects.json` to let the reviewer follow up on, and resolve, the inline threads it opened on earlier heads. It is off by default and has no setting on the setup page yet. It needs `REVIEW_STATE_DIR`, because it reads the finding ledger, and it runs only after a re-review of a new head posted its summary and recorded its findings, with the state `reviewed` or `partial` and no findings cut by the cap. Inline comments need not be enabled for the new head.
+
+The reviewer reads the change's review threads (GitHub) or resolvable discussions (GitLab) and keeps only those whose first comment is its own inline comment, by its account and with the library's marker. Each is matched to its finding in the ledger by head, file, line and the finding's quoted title and message; a thread that does not match is left alone. Its finding's latest sighting then decides what the new head shows:
+
+- `fixed`: the re-review did not raise it again, anywhere, in the same words; the file's whole patch was reviewed; the citation was unique and complete; and the quoted lines appear neither in the file at the new head, read from the forge, nor in another file the patch shows.
+- `raised-again`: the re-review linked it to a finding at this head.
+- `moved`, `out-of-scope`, `unchanged` or `ambiguous`: the same words at another place or the quote in another file; the file outside this review or gone; the quoted lines still in the file; or evidence too weak to tell.
+
+Only a `fixed` thread with no visible human reply is resolved, after one follow-up that says what the head shows. A `fixed` thread with a reply gets the same follow-up, saying it is left open for its participants, and is not resolved; a `raised-again` thread with a reply is told so. Every other thread is left without a write. Replies are read as the forge shows them: a minimized GitHub comment and a GitLab system note are not counted as replies. A resolved thread is left alone whoever resolved it, and no comment is edited or deleted. A thread gets at most one follow-up per head, and none that repeats the state it was last told. The follow-up ends with a `<!-- assay:thread-followup head=… state=… -->` marker, and the state volume keeps a receipt per change, head and thread under `thread-reconciliation/`, so a restart posts nothing twice. Each write is checked first, like the summary, against the change's current head and the publication policy, and an automatic review rechecks its eligibility before each write.
+
+The JSON report gives `thread_reconciliation` as `done`, `stale`, `failed` or `skipped`, with `threads_resolved`, `threads_followed_up`, `threads_resolve_refused` and `thread_states`, a count per state. A failure never changes the review's result or exit code.
+
+Permissions: on GitHub the follow-up is a reply to the review comment and the resolution uses GraphQL `resolveReviewThread`, both under the pull request write permission setup already requests; the file at the head is read with the contents read permission. On GitLab, replying to a discussion works with the Reporter token setup creates, but resolving a thread takes the Developer role. A credential that is refused (any 4xx) keeps the follow-up, counts the thread in `threads_resolve_refused` and leaves it open; a later head tries again without a second follow-up. Neither forge has been exercised live with this feature yet. [GitHub resolveReviewThread](https://docs.github.com/en/graphql/reference/mutations#resolvereviewthread) · [GitLab resolve a merge request thread](https://docs.gitlab.com/api/discussions/#resolve-a-merge-request-thread)
+
 ## Verification
 
 ```sh

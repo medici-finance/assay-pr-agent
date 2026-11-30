@@ -1,0 +1,402 @@
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import httpx
+
+from cursor_pr import cli, engine, forge_status, outcomes, source, threads
+from cursor_pr.config import project_from
+from cursor_pr.scanners import fence
+
+OLD, NEW, NEWER = "a" * 40, "b" * 40, "c" * 40
+SLUG = "org/project"
+ADDRESS = SLUG + "#7"
+ME, HUMAN = 42, 13
+SITES = {"github": "https://github.com/" + SLUG + "/pull/7",
+         "gitlab": "https://gitlab.example/" + SLUG + "/-/merge_requests/7"}
+FINDING = {"path": "demo.py", "line": 2, "end_line": 2, "title": "Evaluates input", "message": "Parse it instead."}
+OLD_PATCH = "@@ -0,0 +1,3 @@\n+a = 1\n+b = unsafe(x)\n+c = 3\n"
+NEW_PATCH = "@@ -0,0 +1,3 @@\n+a = 1\n+b = int(x)\n+c = 3\n"
+NEW_FILE = "a = 1\nb = int(x)\nc = 3\n"
+GITLAB_API = "https://gitlab.example/api/v4"
+GITLAB_PROJECT = GITLAB_API + "/projects/org%2Fproject"
+
+
+def marker(head, key="d" * 24):
+    return f"\n\n<!-- assay:inline-comment key={key} head={head} -->"
+
+
+def inline_body(finding=FINDING, head=OLD, prefix="[High] "):
+    return prefix + fence(finding["title"], 255) + "\n\n" + fence(finding["message"], 2000) + marker(head)
+
+
+class Forge:
+    """A stub forge holding one change's review threads, answering GitHub's and GitLab's APIs."""
+
+    def __init__(self, test, provider):
+        self.test, self.provider = test, provider
+        self.threads, self.files, self.requests, self.writes = [], {"demo.py": NEW_FILE}, [], []
+        self.head, self.resolve_status = NEW, 200
+
+    def thread(self, *, body=None, author=ME, resolved=False, replies=(), line=2, path="demo.py"):
+        replies = [dict(id=500 + i, author=r[0], body=r[1], hidden=r[2] if len(r) > 2 else False)
+                   for i, r in enumerate(replies)]
+        row = dict(id=f"T{len(self.threads) + 1}", resolved=resolved, path=path, line=line,
+                   notes=[dict(id=100 + len(self.threads), author=author, body=body or inline_body(), hidden=False), *replies])
+        self.threads.append(row)
+        return row
+
+    def respond(self, request):
+        self.requests.append(request)
+        url, method = str(request.url), request.method
+        if self.provider == "github":
+            return self.github(request, url, method)
+        return self.gitlab(request, url, method)
+
+    def write(self, kind, thread, body=None):
+        self.writes.append((kind, thread["id"], body))
+
+    def find(self, key, value):
+        return next(t for t in self.threads if t[key] == value)
+
+    def github(self, request, url, method):
+        if url.startswith("https://api.github.com/repos/org/project/issues/7/comments"):
+            return httpx.Response(200, json=[{"user": {"id": ME, "type": "Bot"}, "performed_via_github_app": {"id": 85},
+                                              "body": f"Cursor review of {self.head}\nreviewed"}])
+        if url.startswith("https://api.github.com/repos/org/project/contents/"):
+            path = url.split("/contents/", 1)[1].split("?")[0]
+            self.test.assertEqual(request.url.params["ref"], self.head)
+            self.test.assertEqual(request.headers["Accept"], "application/vnd.github.raw+json")
+            if path not in self.files:
+                return httpx.Response(404, json={})
+            return httpx.Response(200, content=self.files[path].encode())
+        if method == "POST" and url.endswith("/replies"):
+            comment = int(url.split("/comments/")[1].split("/")[0])
+            thread = next(t for t in self.threads if t["notes"][0]["id"] == comment)
+            body = json.loads(request.content)["body"]
+            self.write("reply", thread, body)
+            thread["notes"].append(dict(id=900, author=ME, body=body, hidden=False))
+            return httpx.Response(201, json={})
+        self.test.assertEqual((method, url), ("POST", "https://api.github.com/graphql"))
+        payload = json.loads(request.content)
+        if payload["query"].startswith("mutation"):
+            thread = self.find("id", payload["variables"]["id"])
+            if self.resolve_status != 200:
+                return httpx.Response(self.resolve_status, json={})
+            self.write("resolve", thread)
+            thread["resolved"] = True
+            return httpx.Response(200, json={"data": {"resolveReviewThread": {"thread": {"id": thread["id"], "isResolved": True}}}})
+        self.test.assertEqual(payload["variables"]["number"], 7)
+        nodes = [{"id": t["id"], "isResolved": t["resolved"], "path": t["path"], "comments": {
+            "totalCount": len(t["notes"]),
+            "nodes": [{"databaseId": n["id"], "body": n["body"], "isMinimized": n["hidden"], "originalLine": t["line"],
+                       "path": t["path"], "author": {"__typename": "Bot" if n["author"] == ME else "User",
+                                                     "login": "x", "databaseId": n["author"]}}
+                      for n in t["notes"]]}} for t in self.threads]
+        return httpx.Response(200, json={"data": {"repository": {"pullRequest": {"reviewThreads": {
+            "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": nodes}}}}})
+
+    def gitlab(self, request, url, method):
+        self.test.assertEqual(request.headers["PRIVATE-TOKEN"], "fixture")
+        if url == GITLAB_API + "/user":
+            return httpx.Response(200, json={"id": ME})
+        if url.startswith(GITLAB_PROJECT + "/repository/files/"):
+            path = url.split("/files/", 1)[1].split("/raw")[0].replace("%2F", "/")
+            self.test.assertEqual(request.url.params["ref"], self.head)
+            if path not in self.files:
+                return httpx.Response(404, json={})
+            return httpx.Response(200, content=self.files[path].encode())
+        discussions = GITLAB_PROJECT + "/merge_requests/7/discussions"
+        if method == "GET" and url.startswith(discussions + "?"):
+            rows = [{"id": t["id"].lower().replace("t", "f") * 8, "notes": [
+                {"id": n["id"], "body": n["body"], "system": n["hidden"], "author": {"id": n["author"]},
+                 "resolvable": True, "resolved": t["resolved"], "type": "DiffNote",
+                 "position": {"new_path": t["path"], "new_line": t["line"]}} for n in t["notes"]]}
+                    for t in self.threads] if request.url.params["page"] == "1" else []
+            return httpx.Response(200, json=rows)
+        discussion = url.removeprefix(discussions + "/").split("/")[0].split("?")[0]
+        thread = next(t for t in self.threads if t["id"].lower().replace("t", "f") * 8 == discussion)
+        if method == "POST" and url.endswith("/notes"):
+            body = json.loads(request.content)["body"]
+            self.write("reply", thread, body)
+            thread["notes"].append(dict(id=900, author=ME, body=body, hidden=False))
+            return httpx.Response(201, json={})
+        self.test.assertEqual((method, request.url.params["resolved"]), ("PUT", "true"))
+        if self.resolve_status != 200:
+            return httpx.Response(self.resolve_status, json={})
+        self.write("resolve", thread)
+        thread["resolved"] = True
+        return httpx.Response(200, json={})
+
+
+class Harness(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.state = self.root / "state"
+        self.state.mkdir()
+        self.start(patch.dict(os.environ, {"GITLAB_API_BASE": GITLAB_API, "REVIEW_FORGE_APP_ID": "85",
+                                           "REVIEW_STATE_DIR": str(self.state)}))
+        self.start(patch.object(forge_status, "reviewer_token", return_value="fixture"))
+        self.checks = []
+        self.start(patch.object(threads, "check_publication",
+                                side_effect=lambda project, number, head, body: self.checks.append((number, head, body))))
+        client = httpx.Client
+        self.forge = None
+        transport = httpx.MockTransport(lambda request: self.forge.respond(request))
+        self.start(patch.object(forge_status.httpx, "Client", side_effect=lambda **opts: client(transport=transport, **opts)))
+        self.start(patch("cursor_pr.source.subprocess.run", side_effect=AssertionError("a real forge helper was executed")))
+
+    def start(self, patcher):
+        self.addCleanup(patcher.stop)
+        return patcher.start()
+
+    def setup_forge(self, provider, *, reconcile=True):
+        self.forge = Forge(self, provider)
+        site = SITES[provider].removesuffix("/pull/7" if provider == "github" else "/-/merge_requests/7")
+        self.project = project_from(dict(provider=provider, url=site, checkout=str(self.root), requester_ids=[7],
+                                         reconcile_threads=reconcile))
+        return self.forge
+
+    def record(self, provider, head, findings, patch_text, *, seen):
+        """Record a review of head in the ledger, as a posted review does."""
+        lines = [line[1:] for line in patch_text.splitlines() if line.startswith("+")]
+        shown = {"demo.py": {n: line + "\n" for n, line in enumerate(lines, 1)}}
+        plan = outcomes.publication_plan(SITES[provider], head, findings, shown, {"demo.py"}, seen=seen)
+        outcomes.commit(self.state, plan)
+        return plan, (SITES[provider], head, findings, shown, {"demo.py"})
+
+    def run_twice(self, provider, *, second=(), second_patch=NEW_PATCH, report_state="reviewed"):
+        self.record(provider, OLD, [FINDING], OLD_PATCH, seen=1.0)
+        plan, evidence = self.record(provider, NEW, list(second), second_patch, seen=2.0)
+        return self.reconcile(provider, plan, evidence, report_state=report_state)
+
+    def reconcile(self, provider, plan, evidence, *, report_state="reviewed", before_post=None):
+        args = cli.parser().parse_args(["--change", ADDRESS, "--repo", str(self.root), "--post"])
+        args.forge_project, args.outcome_evidence = self.project, evidence
+        report = {"publication": "posted-or-already-present", "outcomes": {}, "state": report_state,
+                  "head": evidence[1], "source": SITES[provider], "provider": "cursor"}
+        return threads.outcome(args, report, plan, before_post=before_post)
+
+class ReconcileTests(Harness):
+    def test_ledger_evidence_shape(self):
+        # The fixture's shown lines read as the CLI records them: head line number to source text.
+        _, evidence = self.record("github", OLD, [FINDING], OLD_PATCH, seen=1.0)
+        self.assertEqual(evidence[3], {"demo.py": {1: "a = 1\n", 2: "b = unsafe(x)\n", 3: "c = 3\n"}})
+
+    def test_a_fixed_github_thread_gets_one_follow_up_and_is_resolved(self):
+        forge = self.setup_forge("github")
+        thread = forge.thread()
+        other = forge.thread(author=HUMAN, body="A human's own comment" + marker(OLD))
+        report = self.run_twice("github")
+        self.assertEqual((report["thread_reconciliation"], report["threads_resolved"], report["threads_followed_up"]),
+                         ("done", 1, 1))
+        [(kind, tid, body), resolve] = forge.writes
+        self.assertEqual((kind, tid, resolve), ("reply", thread["id"], ("resolve", thread["id"], None)))
+        self.assertIn(f"The review of `{NEW}` did not raise this finding again", body)
+        self.assertTrue(body.endswith(f"<!-- assay:thread-followup head={NEW} state=fixed -->"))
+        self.assertNotIn("participants", body)
+        self.assertFalse(other["resolved"])
+        # Every write was checked against the current head and the publication policy first.
+        self.assertEqual([check[:2] for check in self.checks], [(7, NEW), (7, NEW)])
+        self.assertEqual(self.checks[0][2], body)
+
+    def test_a_rerun_and_a_restart_post_nothing_twice(self):
+        forge = self.setup_forge("github")
+        thread = forge.thread()
+        self.record("github", OLD, [FINDING], OLD_PATCH, seen=1.0)
+        plan, evidence = self.record("github", NEW, [], NEW_PATCH, seen=2.0)
+        self.reconcile("github", plan, evidence)
+        self.assertEqual(len(forge.writes), 2)
+        # A human reopens the thread: the reviewer does not resolve it again or follow up again at this head.
+        thread["resolved"] = False
+        again = self.reconcile("github", plan, evidence)
+        self.assertEqual((len(forge.writes), again["threads_followed_up"]), (3, 0))
+        self.assertEqual(forge.writes[-1][0], "resolve")
+        # Without the receipts (a new state volume), the marker on the forge still stops a second follow-up.
+        thread["resolved"] = False
+        for receipt in (self.state / "thread-reconciliation").glob("*.receipts"):
+            receipt.unlink()
+        self.reconcile("github", plan, evidence)
+        self.assertEqual([w[0] for w in forge.writes].count("reply"), 1)
+
+    def test_human_replies_keep_the_thread_open_with_one_follow_up(self):
+        forge = self.setup_forge("github")
+        thread = forge.thread(replies=[(HUMAN, "I don't think this is a bug.")])
+        report = self.run_twice("github")
+        self.assertEqual((report["threads_resolved"], report["threads_followed_up"]), (0, 1))
+        [(kind, _, body)] = forge.writes
+        self.assertEqual(kind, "reply")
+        self.assertIn("left open for its participants to resolve", body)
+        self.assertFalse(thread["resolved"])
+        # The human's reply is untouched, and the next head does not repeat the same follow-up.
+        self.assertEqual(thread["notes"][1]["body"], "I don't think this is a bug.")
+        plan, evidence = self.record("github", NEWER, [], NEW_PATCH, seen=3.0)
+        forge.head = NEWER
+        self.reconcile("github", plan, evidence)
+        self.assertEqual(len(forge.writes), 1)
+
+    def test_a_minimized_reply_is_not_read(self):
+        forge = self.setup_forge("github")
+        forge.thread(replies=[(HUMAN, "spam", True)])
+        self.assertEqual(self.run_twice("github")["threads_resolved"], 1)
+
+    def test_a_resolved_thread_is_left_as_it_is(self):
+        forge = self.setup_forge("github")
+        forge.thread(resolved=True, replies=[(HUMAN, "Won't fix.")])
+        report = self.run_twice("github")
+        self.assertEqual((forge.writes, report["thread_states"]), ([], {"already-resolved": 1}))
+
+    def test_a_finding_raised_again_stays_open(self):
+        forge = self.setup_forge("github")
+        forge.thread()
+        replied = forge.thread(replies=[(HUMAN, "Fixed now.")])
+        moved = dict(FINDING, line=2)
+        report = self.run_twice("github", second=[moved], second_patch=OLD_PATCH)
+        self.assertEqual(report["threads_resolved"], 0)
+        # Only the thread a human replied on is told the finding is still there.
+        [(kind, tid, body)] = forge.writes
+        self.assertEqual((kind, tid), ("reply", replied["id"]))
+        self.assertIn("raised this finding again", body)
+
+    def test_unchanged_moved_and_out_of_scope_code_stays_open(self):
+        cases = {
+            # The quoted line is still in the file; the review only did not repeat the finding.
+            "unchanged": dict(files={"demo.py": "a = 1\nb = unsafe(x)\nc = 3\nd = 4\n"}),
+            # The quoted line now shows in another file of the patch.
+            "moved": dict(patch_other=True),
+            # The file is gone at the head.
+            "out-of-scope": dict(files={}),
+        }
+        for expected, case in cases.items():
+            with self.subTest(expected):
+                forge = self.setup_forge("github")
+                forge.thread()
+                if "files" in case:
+                    forge.files = case["files"]
+                self.state = self.root / ("state-" + expected)
+                self.state.mkdir()
+                self.record("github", OLD, [FINDING], OLD_PATCH, seen=1.0)
+                plan, evidence = self.record("github", NEW, [], NEW_PATCH, seen=2.0)
+                if case.get("patch_other"):
+                    evidence[3]["other.py"] = {7: "b = unsafe(x)\n"}
+                with patch.dict(os.environ, {"REVIEW_STATE_DIR": str(self.state)}):
+                    report = self.reconcile("github", plan, evidence)
+                self.assertEqual((report["thread_states"], forge.writes), ({expected: 1}, []))
+
+    def test_a_partly_reviewed_file_or_a_new_finding_with_the_same_words_stays_open(self):
+        forge = self.setup_forge("github")
+        forge.thread()
+        self.record("github", OLD, [FINDING], OLD_PATCH, seen=1.0)
+        plan, evidence = self.record("github", NEW, [], NEW_PATCH, seen=2.0)
+        partial = (*evidence[:4], set())
+        self.assertEqual(self.reconcile("github", plan, partial)["thread_states"], {"ambiguous": 1})
+        elsewhere = (*evidence[:2], [dict(FINDING, line=3, end_line=3)], *evidence[3:])
+        self.assertEqual(self.reconcile("github", plan, elsewhere)["thread_states"], {"moved": 1})
+        self.assertEqual(forge.writes, [])
+
+    def test_a_thread_that_does_not_match_its_finding_is_left_alone(self):
+        forge = self.setup_forge("github")
+        forge.thread(body=inline_body(dict(FINDING, message="Something else.")))
+        forge.thread(line=3)
+        report = self.run_twice("github")
+        self.assertEqual((report["thread_states"], forge.writes), ({"unmatched": 2}, []))
+
+    def test_an_incomplete_review_or_a_project_that_did_not_opt_in_does_nothing(self):
+        forge = self.setup_forge("github", reconcile=False)
+        forge.thread()
+        self.assertEqual(self.run_twice("github"), {"thread_reconciliation": "skipped"})
+        forge = self.setup_forge("github")
+        forge.thread()
+        self.state = self.root / "state-degraded"
+        self.state.mkdir()
+        with patch.dict(os.environ, {"REVIEW_STATE_DIR": str(self.state)}):
+            self.assertEqual(self.run_twice("github", report_state="degraded"), {"thread_reconciliation": "skipped"})
+        self.assertEqual((forge.requests, forge.writes), ([], []))
+
+    def test_a_moved_head_stops_before_any_write(self):
+        forge = self.setup_forge("github")
+        forge.thread()
+        self.record("github", OLD, [FINDING], OLD_PATCH, seen=1.0)
+        plan, evidence = self.record("github", NEW, [], NEW_PATCH, seen=2.0)
+
+        def moved():
+            raise source.ReviewError("Automatic review eligibility or source head changed")
+        with self.assertLogs("cursor_pr.threads", level="WARNING"):
+            report = self.reconcile("github", plan, evidence, before_post=moved)
+        self.assertEqual((report["thread_reconciliation"], forge.writes), ("stale", []))
+
+    def test_gitlab_discussions_are_reconciled_the_same_way(self):
+        forge = self.setup_forge("gitlab")
+        fixed = forge.thread()
+        replied = forge.thread(replies=[(HUMAN, "Disagree."), (HUMAN, "added a commit", True)])
+        report = self.run_twice("gitlab")
+        self.assertEqual((report["thread_reconciliation"], report["threads_resolved"], report["threads_followed_up"]),
+                         ("done", 1, 2))
+        self.assertEqual([(w[0], w[1]) for w in forge.writes],
+                         [("reply", fixed["id"]), ("resolve", fixed["id"]), ("reply", replied["id"])])
+        self.assertFalse(replied["resolved"])
+        # A rerun at the same head writes nothing more.
+        plan, evidence = self.record("gitlab", NEW, [], NEW_PATCH, seen=2.0)
+        self.reconcile("gitlab", plan, evidence)
+        self.assertEqual(len(forge.writes), 3)
+
+    def test_a_credential_that_cannot_resolve_keeps_the_follow_up_and_goes_on(self):
+        forge = self.setup_forge("gitlab")
+        forge.resolve_status = 403
+        first, second = forge.thread(), forge.thread()
+        with self.assertLogs("cursor_pr.threads", level="WARNING"):
+            report = self.run_twice("gitlab")
+        self.assertEqual((report["thread_reconciliation"], report["threads_resolve_refused"], report["threads_followed_up"]),
+                         ("done", 2, 2))
+        self.assertEqual([w[0] for w in forge.writes], ["reply", "reply"])
+        # Once allowed, the next head resolves without a second follow-up of the same state.
+        forge.resolve_status, forge.head = 200, NEWER
+        plan, evidence = self.record("gitlab", NEWER, [], NEW_PATCH, seen=3.0)
+        self.reconcile("gitlab", plan, evidence)
+        self.assertEqual([w[0] for w in forge.writes], ["reply", "reply", "resolve", "resolve"])
+        self.assertTrue(first["resolved"] and second["resolved"])
+
+
+class ReviewRunTests(Harness):
+    """The whole review: a re-review posts its summary, records its findings, then reconciles."""
+
+    def review(self, head, patch_text, findings):
+        change = source.Change(head, [source.File("demo.py", patch_text, "added")], SITES["github"])
+        args = cli.parser().parse_args(["--change", ADDRESS, "--repo", str(self.root), "--post",
+                                         "--cache-dir", str(self.root / "cache"), "--max-input-tokens", "6000"])
+        args.forge_project = self.project
+        self.forge.head = head
+        with patch.object(cli, "forge_change", return_value=change), \
+             patch.object(cli, "post_comment"), patch.object(cli, "scan_files", return_value=[]), \
+             patch.object(engine, "invoke", return_value={"findings": findings, "model_usage": None}):
+            return cli.run_request(args)
+
+    def test_a_re_review_resolves_the_thread_its_head_fixed(self):
+        forge = self.setup_forge("github")
+        thread = forge.thread()
+        first, _ = self.review(OLD, OLD_PATCH, [FINDING])
+        # The first review's own thread is not reconciled by it.
+        self.assertEqual((first["thread_reconciliation"], forge.writes), ("done", []))
+        report, code = self.review(NEW, NEW_PATCH, [])
+        self.assertEqual((code, report["thread_reconciliation"], report["threads_resolved"]), (0, "done", 1))
+        self.assertEqual([w[0] for w in forge.writes], ["reply", "resolve"])
+        self.assertTrue(thread["resolved"])
+
+
+class ConfigTests(unittest.TestCase):
+    def test_reconcile_threads_is_off_by_default_and_must_be_a_boolean(self):
+        with tempfile.TemporaryDirectory() as root:
+            row = dict(provider="github", url="https://github.com/org/project", checkout=root, requester_ids=[7])
+            self.assertFalse(project_from(row).reconcile_threads)
+            self.assertTrue(project_from(dict(row, reconcile_threads=True)).reconcile_threads)
+            with self.assertRaisesRegex(ValueError, "reconcile_threads must be true or false"):
+                project_from(dict(row, reconcile_threads="yes"))
+
+
+if __name__ == "__main__":
+    unittest.main()

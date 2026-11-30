@@ -65,6 +65,7 @@ class Project:
     auto_review: AutoReview = AutoReview()
     requester_policy: str = "allowlist"
     default_tier: str = "regular"
+    reconcile_threads: bool = False
 
     @property
     def key(self):
@@ -150,9 +151,12 @@ def project_from(row):
     default_tier = row.get("default_tier", "regular")
     if not isinstance(default_tier, str) or default_tier not in FINDINGS_SETTINGS:
         raise ValueError("default_tier must be regular, mid or max")
+    reconcile = row.get("reconcile_threads", False)
+    if type(reconcile) is not bool:
+        raise ValueError("reconcile_threads must be true or false")
     return Project(row["provider"], url, slug, checkout, frozenset(ids), visibility, producer, managed, settings,
                    monthly_input_tokens=allocation, auto_review=auto_review_config(row.get("auto_review", {})),
-                   requester_policy=policy, default_tier=default_tier)
+                   requester_policy=policy, default_tier=default_tier, reconcile_threads=reconcile)
 
 
 def prompt_config(*, visibility=False, default_gitlab=None):
@@ -226,7 +230,7 @@ def load_config(state):
     if save:
         stored_fields = ("provider", "url", "checkout", "requester_ids", "visibility", "go_analysis", "managed",
                          "scanner_ci", "gitlab_base", "monthly_input_tokens", "requester_policy",
-                         "default_tier", "auto_review")
+                         "default_tier", "auto_review", "reconcile_threads")
         with tempfile.NamedTemporaryFile(mode="w", dir=state, delete=False) as temp:
             json.dump({"projects": [{key: row[key] for key in stored_fields if key in row} for row in rows]}, temp)
         os.replace(temp.name, path)

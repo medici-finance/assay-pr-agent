@@ -31,7 +31,7 @@ from .credentials import forge_credentials
 from .artifacts import forge_go_report
 from .checks import blob, go_report, python_syntax_checks, scan_files
 from .sync import scan_checkout, target_checkout
-from . import forge_status, inline
+from . import forge_status, inline, threads
 from .forge_status import review_outcome
 from .discovery import COMMANDS, DROPPED_COMMANDS, context_comments, help_text, refresh_auto_preferences
 from .engine import (MAX_FINDINGS, ModelFailure, fit_verification, merge_findings, pack, prompt_advisories, rank,
@@ -2319,6 +2319,7 @@ def finish_request(args, report, code, *, replacement=False, diagnostic_only=Fal
     if report["forge_status"] == "failed":
         report["forge_status_certain"] = bool(getattr(args, "forge_status_certain", False))
     report.update(inline.outcome(args, report, **automatic_writes))
+    report.update(threads.outcome(args, report, outcome_plan, **automatic_writes))
     if args.request and request_row(args)[2] < 0 and report["forge_status"] != "posted":
         return report, 2
     return report, code
