@@ -1,5 +1,6 @@
 """Run a single project-scoped shepherd worker. Its private journal survives process restarts."""
 from contextlib import ExitStack
+from dataclasses import replace
 import argparse
 import fcntl
 import hashlib
@@ -15,7 +16,7 @@ import time
 
 import httpx
 
-from . import gitlab_tls
+from . import gitlab_tls, shepherd_behavior
 from .setting_references import repeated_notice, resolved_groups
 from .config import load_config
 from .credentials import private_directory, durable_private_file, validate_token
@@ -65,8 +66,9 @@ class Worker:
         if self.authorized_actor(job) is None:
             raise Handoff("Adoption has stopped or the requester lost access.")
         live = self.forge.snapshot(job[1])
-        if live != snapshot:
+        if replace(live, behavior=()) != replace(snapshot, behavior=()):
             raise Handoff("The change or its evidence moved during this operation.")
+        return live
 
     def process(self, job):
         self.settings = read_settings()
@@ -173,8 +175,8 @@ class Worker:
                     if snap.evidence or any(not corroborated(item, snap.head, common) for item in evidence):
                         raise Handoff("Unresolved advisory feedback lacks trusted corroboration. A maintainer must inspect it.")
                     if not evidence:
-                        self.check(job, snap)
-                        self.finish(job, record, "ready", "Ready for maintainer review.", snap)
+                        verified = self.check(job, snap)
+                        self.finish(job, record, "ready", "Ready for maintainer review.", verified)
                         return
                     trigger_paths = {item["path"] for item in evidence if item["path"] in self.paths
                                      and eligible(item["path"])}
@@ -235,7 +237,15 @@ class Worker:
                     resolved = resolved_groups(groups, repo.repo, snap.head, commit, result.path)
                     update = {"repaired_feedback": feedback_keys,
                               "repaired_setting_groups": sorted(known_groups | resolved)}
-                self.check(job, snap)
+                verified = self.check(job, snap)
+                if kind == "repair" and self.forge.targeted:
+                    earlier = record.get("behavior_parent")
+                    if earlier and earlier["candidate"] == verified.head and earlier["base"] == verified.base:
+                        # A further repair of our own candidate keeps the original parent as the baseline.
+                        update["behavior_parent"] = dict(earlier, candidate=commit)
+                    else:
+                        update["behavior_parent"] = {"head": verified.head, "base": verified.base,
+                                                     "candidate": commit, "checks": list(verified.behavior)}
                 prepared = dict(record, candidate=commit, kind=kind, unprepared=record, **update)
                 prepared.pop("inference_head", None)
                 if isinstance(self.queue, RemoteQueue):
@@ -442,6 +452,8 @@ class Worker:
                 self.queue.delivered(job, event)
 
     def finish(self, job, record, state, reason, snap):
+        if self.forge.targeted:
+            reason += shepherd_behavior.evidence(record, snap, self.forge.targeted)
         if isinstance(self.queue, RemoteQueue):
             record["diagnosis"] = reason
             try:
@@ -504,6 +516,9 @@ def main():
     required = json.loads(os.getenv("SHEPHERD_REQUIRED_CHECKS", "[]"))
     if not isinstance(required, list) or any(not isinstance(c, str) or not c for c in required):
         raise ValueError("SHEPHERD_REQUIRED_CHECKS must be a JSON list of app-ID/check names")
+    targeted = json.loads(os.getenv(shepherd_behavior.CONFIG, "{}"))
+    if targeted is None:
+        raise ValueError(f"{shepherd_behavior.CONFIG} must be a JSON object")
     budget = max_input_tokens(state)
     total = int(os.getenv("SHEPHERD_MAX_INPUT_TOKENS", budget * 5))
     attempts = int(os.getenv("SHEPHERD_MAX_ATTEMPTS", "2"))
@@ -535,7 +550,7 @@ def main():
                 from urllib.parse import urlsplit
                 url = relay["REVIEW_GITLAB_LOCAL_ORIGIN"] + urlsplit(url).path
                 ca = relay["REVIEW_GITLAB_LOCAL_CA"]
-        forge = Forge(project, token, verify, prefix, set(required))
+        forge = Forge(project, token, verify, prefix, set(required), targeted=targeted)
         stack.callback(forge.client.close)
         worker = Worker(queue, forge, directory, lambda path: Workspace(path, url, token, forge.github, ca),
                         budget, total, attempts, frozenset(paths))

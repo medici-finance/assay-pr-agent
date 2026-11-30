@@ -150,6 +150,23 @@ class HandoffTests(unittest.TestCase):
         self.assertFalse(self.worker.finish(self.job, "ready", reason="ready", head=self.head))
         self.assertEqual(self.queue.active(), [(self.other, 73, 11)])
 
+    def test_targeted_behavior_reaches_the_remote_terminal_receipt(self):
+        runtime = self.runtime()
+        self.verdict()
+        producer, selector, parent = "42/test", "loader/reject", "d"*40
+        base = "e"*40
+        self.forge.targeted = {producer: selector}
+        snapshot = Snapshot(self.head, base, "work/demo", "main", False, (), False,
+                            behavior=((producer, selector, "success"),))
+        recorded = {"behavior_parent": {"head": parent, "base": base, "candidate": self.head,
+                                        "checks": [[producer, selector, "failure"]]}}
+        runtime.finish(self.job, recorded, "ready", "Ready for maintainer review.", snapshot)
+        self.forge.notice.assert_called_once()
+        receipt = self.forge.notice.call_args.args[1]
+        self.assertIn(f"failed on parent `{parent}` and passed on candidate `{self.head}`", receipt)
+        self.assertIn(f"Observed head `{self.head}`", receipt)
+        self.assertEqual(json.loads(runtime.path(self.job).read_text())["state"], "ready")
+
     def test_server_ceiling_controls_final_admission_even_if_worker_has_more(self):
         self.repair_verdict()
         self.assertFalse(self.reserve(tokens=8))  # Prior reviewer debit of five persists.

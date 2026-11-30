@@ -331,6 +331,36 @@ class ReviewTest(unittest.TestCase):
                                     for call in read.call_args_list))
                 self.assertEqual(post.call_args.args[:3], (project, 1, self.head))
 
+    def test_forge_summary_includes_sibling_contract_evidence_without_model_context(self):
+        project, (first, files, last) = self.forge_fixture("github")
+        config = cli.contracts.CONFIG
+        files["files"].append({"filename": config, "patchAbsent": False, "status": "added",
+                               "patch": '@@ -0,0 +1 @@\n+{"properties": {}}\n'})
+        for row in (first, files, last):
+            row["changedFiles"] = 2
+        sibling_head = "b" * 40
+        consumer_path = "service.schema.json"
+        contracts_result = {
+            "advisories": [{"producer": 1, "producer_head": self.head, "consumer": 2, "consumer_head": sibling_head,
+                            "key": "region", "consumer_path": consumer_path, "consumer_pointer": "/$ref"}],
+            "stale": 0, "unavailable": 0, "capped": False,
+        }
+        with patch.object(cli, "load_config", return_value={project.key: project}), \
+             patch.object(cli, "forge_credentials"), \
+             patch.object(source, "run_forge", side_effect=[first, files, last]), \
+             patch.object(cli.contracts, "check", return_value=contracts_result) as compare, \
+             patch.object(engine, "invoke", return_value={"findings": [], "cursor_usage": None}) as invoke, \
+             patch.object(cli, "post_comment") as post:
+            code, report = self.check("--change", "org/repo#1", "--post")
+        self.assertEqual(code, 0, report)
+        self.assertEqual(report["sibling_contracts"], contracts_result)
+        self.assertEqual(report["state"], "reviewed")
+        compare.assert_called_once_with(project, 1, self.head, [])
+        invoke.assert_called_once()
+        self.assertNotIn(consumer_path, invoke.call_args.args[0])
+        self.assertIn(consumer_path, post.call_args.args[3])
+        self.assertIn(sibling_head, post.call_args.args[3])
+
     def test_forge_read_rejects_missing_or_mismatched_file_head(self):
         project, (first, files, last) = self.forge_fixture("github")
         for file_head in ("b" * 40, None):
