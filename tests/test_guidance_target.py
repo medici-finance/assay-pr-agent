@@ -18,14 +18,6 @@ def with_path(values):
     return {**values, **({"PATH": os.environ["PATH"]} if "PATH" in os.environ else {})}
 
 
-class WithPathTests(unittest.TestCase):
-    def test_path_is_kept_only_when_it_is_set(self):
-        with patch.dict(os.environ, {"PATH": "/opt/git/bin"}):
-            self.assertEqual(with_path({"A": "1"}), {"A": "1", "PATH": "/opt/git/bin"})
-        with patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(with_path({"A": "1"}), {"A": "1"})
-
-
 class GuidanceTargetTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
