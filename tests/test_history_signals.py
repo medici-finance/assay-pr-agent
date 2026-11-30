@@ -17,11 +17,16 @@ BASE_TIME = 1_750_000_000
 
 
 def takes_since_as_filter():
-    """Whether this Git takes --since-as-filter (2.37 and later). An older one leaves signals unavailable."""
-    with tempfile.TemporaryDirectory() as tmp:
-        subprocess.run(["git", "init", "-q", tmp], check=True)
-        return subprocess.run(["git", "-C", tmp, "rev-list", "--all", "--since-as-filter=2000-01-01 00:00:00 +0000"],
-                              capture_output=True).returncode == 0
+    """Whether this Git takes --since-as-filter (2.37 and later). An older one leaves signals unavailable,
+    and no Git at all skips only the tests that need one."""
+    env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run(["git", "init", "-q", tmp], check=True, env=env, capture_output=True)
+            return subprocess.run(["git", "-C", tmp, "rev-list", "--all", "--since-as-filter=2000-01-01 00:00:00 +0000"],
+                                  capture_output=True, env=env).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 class Repo:
