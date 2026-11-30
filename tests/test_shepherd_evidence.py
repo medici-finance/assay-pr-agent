@@ -91,6 +91,27 @@ class PythonSyntaxEvidenceTests(unittest.TestCase):
                 with self.assertRaisesRegex(ReviewError, "unpublished"):
                     run("--post", "--shepherd-evidence")
 
+    def test_private_review_seals_the_default_branch_that_decided_its_guidance(self):
+        (self.root / ".assay-review.md").write_text("Flag unchecked retries.\n")
+        base = self.commit("value = True\n")
+        head = self.commit("if value\n    pass\n")
+        url = "https://github.com/example/repo/pull/7"
+        change = replace(local_change(self.root, base, head), identity=url, base_ref="main")
+        args = cli.parser().parse_args([
+            "--repo", str(self.root), "--change", "example/repo#7", "--expected-change-url", url,
+            "--expected-head", head, "--max-input-tokens", "6000", "--shepherd-evidence",
+            "--cache-dir", str(self.root / "cache")])
+        # The branch is renamed while the review runs: only the value read for guidance may be sealed.
+        with patch.object(cli, "forge_change", return_value=change), \
+             patch.object(cli.guidance_target, "forge_default_branch", side_effect=["main", "trunk"]) as default, \
+             patch.object(cli.forge_status, "outcome", return_value="skipped"), \
+             patch.object(engine, "invoke", return_value={"findings": [], "cursor_usage": None}), \
+             patch.dict(os.environ, {"CURSOR_REVIEW_POLLER_CHILD": "1"}):
+            report = cli.run_request(args)[0]
+        self.assertEqual(report["review_rules"]["files"], [".assay-review.md"])
+        self.assertEqual(report["review_revisions"]["default_branch"], "main")
+        self.assertEqual(default.call_count, 1)
+
     def test_new_error_requires_the_exact_preimage_to_parse(self):
         valid = self.commit("raise RuntimeError('source must not execute')\n", executable=True)
         broken = self.commit("if value\n    pass\n", executable=True)

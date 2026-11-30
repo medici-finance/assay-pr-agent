@@ -76,6 +76,10 @@ class ShepherdQueue:
                         'head',head,'findings',json_array())
                     WHERE project=NEW.project AND number=NEW.number AND comment=NEW.comment AND status!='done';
                 END;
+                CREATE TABLE IF NOT EXISTS ledger_marks(name TEXT PRIMARY KEY, value INTEGER NOT NULL);
+                -- Reviews stored before the policy-finding count was kept: the first open of this
+                -- version records the highest existing review, once.
+                INSERT OR IGNORE INTO ledger_marks SELECT 'policy_counted_after', COALESCE(MAX(rowid), 0) FROM reviews;
             """)
 
     @contextmanager
@@ -539,9 +543,16 @@ class ShepherdQueue:
 
     def review_result(self, job, head):
         with self._db() as db:
-            row = db.execute("SELECT result FROM reviews WHERE project=? AND number=? AND comment=? AND head=?",
-                             (*job, head)).fetchone()
-            return json.loads(row[0]) if row and row[0] else None
+            row = db.execute("""SELECT r.rowid, r.result, m.value FROM reviews r
+                LEFT JOIN ledger_marks m ON m.name='policy_counted_after'
+                WHERE r.project=? AND r.number=? AND r.comment=? AND r.head=?""", (*job, head)).fetchone()
+            if not row or not row[1]:
+                return None
+            result = json.loads(row[1])
+            # A review stored before the count was kept cannot show it had no policy finding.
+            if isinstance(result, dict) and "policy_findings" not in result and row[0] <= (row[2] or 0):
+                result["policy_findings"] = "unrecorded"
+            return result
 
     def pending_reviews(self):
         """Queued reviews of active jobs, oldest first. The poller runs at most one per cycle: the

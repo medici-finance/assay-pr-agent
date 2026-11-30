@@ -235,7 +235,8 @@ class ShepherdIntakeTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("--max-input-tokens") + 1], "123")
         self.assertEqual(command.call_args.kwargs["env"]["REVIEW_FORGE_STATUS"], "0")
         self.assertEqual(self.queue.usage(self.job), (0, 123))
-        self.assertEqual(self.queue.review_result(self.job, self.head), dict(head=self.head, state="reviewed", findings=[]))
+        self.assertEqual(self.queue.review_result(self.job, self.head),
+                         dict(head=self.head, state="reviewed", findings=[], policy_findings=0))
 
     def test_receipt_retains_scanner_evidence_and_partial_coverage(self):
         evidence = dict(line=8, rule="lint", message="diagnostic")
