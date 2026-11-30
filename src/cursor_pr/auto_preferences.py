@@ -20,7 +20,7 @@ CLOSURES = """CREATE TABLE IF NOT EXISTS automatic_review_conversations (
     PRIMARY KEY(project, number))"""
 UNVERIFIED = """CREATE TABLE IF NOT EXISTS automatic_review_unverified (
     project TEXT NOT NULL, number INTEGER NOT NULL, comment INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0,
-    listed REAL, PRIMARY KEY(project, number, comment))"""
+    listed REAL, status INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(project, number, comment))"""
 # Failed verifications after which a status command, which changes no setting, gets no reply.
 STATUS_TRIES = 3
 
@@ -105,9 +105,10 @@ def unverified(db, job, *, status=False, counted=True, listed=None):
     listed is its creation time as the conversation list gives it, kept so a closure can tell whether
     the stored setting has already superseded it."""
     with db:
-        tries = db.execute("""INSERT INTO automatic_review_unverified (project, number, comment, tries, listed)
-            VALUES (?, ?, ?, ?, ?) ON CONFLICT(project, number, comment) DO UPDATE SET tries=tries+excluded.tries,
-            listed=COALESCE(excluded.listed, listed) RETURNING tries""", (*job, int(counted), listed)).fetchone()[0]
+        tries = db.execute("""INSERT INTO automatic_review_unverified (project, number, comment, tries, listed, status)
+            VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(project, number, comment) DO UPDATE SET tries=tries+excluded.tries,
+            listed=COALESCE(excluded.listed, listed), status=excluded.status
+            RETURNING tries""", (*job, int(counted), listed, int(status))).fetchone()[0]
     if status and tries >= STATUS_TRIES:
         with db:
             ignore(db, job)
@@ -185,9 +186,13 @@ def close_changes(db, project, numbers):
     still = {row[0] for row in db.execute("""SELECT number FROM automatic_review_conversations
                                              WHERE project=? AND is_open=1""", (project.key,))}
     closed = [(project.key, number) for number in sorted(set(numbers) & still)]
-    # A command still to verify that the stored setting already supersedes can never win: drop it, or
-    # it would come back as an undecided stop after a reopening.
+    # A status request still to verify asked about the closed conversation: it is not answered after a
+    # reopening. A command still to verify that the stored setting already supersedes can never win:
+    # drop it, or it would come back as an undecided stop after a reopening.
     for key, number in closed:
+        for (comment,) in db.execute("""SELECT comment FROM automatic_review_unverified
+                WHERE project=? AND number=? AND status=1""", (key, number)).fetchall():
+            ignore(db, (key, number, comment))
         for comment, listed in db.execute("""SELECT comment, listed FROM automatic_review_unverified
                 WHERE project=? AND number=? AND listed IS NOT NULL""", (key, number)).fetchall():
             if supersedes(db, project, number, comment, listed):

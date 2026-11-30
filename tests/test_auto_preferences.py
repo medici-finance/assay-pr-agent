@@ -861,7 +861,25 @@ class AutomaticPreferenceTests(unittest.TestCase):
             db.execute("INSERT INTO automatic_review_unverified VALUES ('p', 3, 1, 0)")
         Jobs(self.state)
         with closing(sqlite3.connect(self.jobs.path)) as db:
-            self.assertEqual([("p", 3, 1, 0, None)], db.execute("SELECT * FROM automatic_review_unverified").fetchall())
+            self.assertEqual([("p", 3, 1, 0, None, 0)], db.execute("SELECT * FROM automatic_review_unverified").fetchall())
+
+    def test_pending_status_request_is_discarded_at_closure(self):
+        project = project_from(dict(provider="gitlab", url="https://gitlab.com/acme/api", checkout=str(self.state),
+            requester_ids=[9], auto_review=dict(mode="manual", contributors=[7], target_branches=["main"])))
+        since = self.since[project.key] = self.jobs.activated(project.key)
+        status = self.note("/review status", 1, project=project)
+        stop = self.note("/review unsubscribe", 2, project=project)
+        with closing(sqlite3.connect(self.jobs.path)) as db:
+            auto_preferences.reconcile_open(db, project, {3}, True)
+            with patch("cursor_pr.discovery.exact_gitlab_time", side_effect=ReviewError("note read failed")), \
+                    self.assertLogs("cursor_pr.discovery", level="ERROR"):
+                auto_preference_commands(project, 3, [status, stop], db, since)
+            auto_preferences.reconcile_open(db, project, set(), True)  # Confirmed closed.
+            pending = db.execute("""SELECT comment FROM automatic_review_unverified
+                                    WHERE project=? AND number=3""", (project.key,)).fetchall()
+        self.assertEqual([(2,)], pending)  # The unresolved stop stays; the status request is answered never.
+        self.assertTrue(self.jobs.recorded(project.key, 3, 1))
+        self.assertFalse(self.jobs.recorded(project.key, 3, 2))
 
     def test_retarget_during_prepublication_command_refresh(self):
         # A later commit on the same target branch is no reason to refuse (the review stays bound to the
