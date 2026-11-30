@@ -65,6 +65,12 @@ class TestsClaimedTests(unittest.TestCase):
                               "Fixes the retry.\n~~~\nAdds regression tests.\n~~~", "author")
         self.assertEqual(checks(result, "tests-claimed"), [])
 
+    def test_a_revert_of_a_change_that_added_tests_is_not_a_claim(self):
+        files = [added("src/app/parser.py", "x = 1"),
+                 source.File("tests/test_parser.py", "@@ -1 +0,0 @@\n-def test_parser(): pass\n", "removed")]
+        result = claims.check(files, 'Revert "Add tests for the parser"', "Reverts owner/repo#123", "author")
+        self.assertEqual(checks(result, "tests-claimed"), [])
+
     def test_the_title_can_make_the_claim(self):
         result = claims.check([added("src/app/cache.py", "x = 1")], "Add tests for the cache", "Small fix.", "author")
         self.assertEqual(len(checks(result, "tests-claimed")), 1)
@@ -90,7 +96,8 @@ class TestsClaimedTests(unittest.TestCase):
                      "Added tests for it in the previous PR.", "I haven't\nadded tests for this yet.",
                      "Bump numpy so the build works with the new tests.", "Updated test and staging hosts.",
                      "Fixes the retry.\n\n- [x] ~~I have added tests that prove my fix~~",
-                     "Fixes the retry. <del>I have added tests that prove my fix.</del>"):
+                     "Fixes the retry. <del>I have added tests that prove my fix.</del>",
+                     "[x] Docs updated\n[ ] Added regression tests for the parser"):
             with self.subTest(text=text):
                 result = claims.check([added("src/app/cache.py", "x = 1")], "Fix cache", text, "author")
                 self.assertEqual(checks(result, "tests-claimed"), [])
@@ -324,6 +331,19 @@ class StubTests(unittest.TestCase):
         self.assertEqual(stub_kinds(added("app/c.py", "def default_filter(record) -> Optional[Reply]:", "    pass"),
                                     added("app/d.py", "def hook(x) -> str | None:", "    pass"),
                                     added("app/e.py", "def hook(x) -> 'Reply':", "    pass")), [])
+
+    def test_lines_the_change_moves_or_reindents_are_not_new_placeholders(self):
+        moved = source.File("app/a.py", "@@ -1,2 +1,3 @@\n-x = load()  # TODO: implement caching\n-y = 1\n"
+                                        "+with lock:\n+    x = load()  # TODO: implement caching\n+    y = 1\n", "modified")
+        old = source.File("app/old.go", '@@ -1 +0,0 @@\n-\tpanic("not implemented")\n', "removed")
+        new = added("app/new.go", "func F() {", '\tpanic("not implemented")', "}")
+        self.assertEqual(stub_kinds(moved, old, new), [])
+
+    def test_a_deep_decorator_does_not_fail_the_checks(self):
+        deep = "@" + "+".join(["a"] * 3000)
+        result = claims.check([added("app/a.py", deep, "def f() -> int:", "    pass"),
+                               added("app/b.py", "x = 1  # TODO: implement")], "", "", "history")
+        self.assertEqual(result["state"], "checked")
 
     def test_stem_matching_compares_only_words_that_share_a_start(self):
         calls = []

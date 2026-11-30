@@ -110,7 +110,7 @@ FEATURE_TESTS = re.compile(r"\b(?:a/?b|split|speed|load|smoke|stress|canary|usab
                            re.IGNORECASE)
 HEDGES = re.compile(r"\b(?:ci|pipeline|no|not|none|without|never|n't|cannot|can't|untested|skip|skipped|todo|tbd|follow-?up|"
                     r"later|missing|existing|future|will|would|should|could|need|needs|needed|please|may|might|"
-                    r"if|unless|whether|planned|previous|previously|earlier|upstream|another|separate|remaining)\b|n't\b|#\d+",
+                    r"if|unless|whether|planned|revert|reverts|reverted|reverting|previous|previously|earlier|upstream|another|separate|remaining)\b|n't\b|#\d+",
                     re.IGNORECASE)
 
 
@@ -153,7 +153,9 @@ def prose(text):
 def sentences(text):
     """The description's prose split into sentences, without unticked boxes, or None when it holds a template
     label about tests ("Tests added: no", "### Tests"), whose answer can sit in another sentence."""
-    kept = [(kind, block) for kind, block in prose(text) if not re.match(r"\s*\[\s\]", block) and block.strip()]
+    # An unticked box drops its own text, up to the next box or the end of the block.
+    kept = [(kind, re.sub(r"\[\s\][^\[]*", " ", block)) for kind, block in prose(text)]
+    kept = [(kind, block) for kind, block in kept if block.strip()]
     if any(re.search(r"\btests?\b", block, re.IGNORECASE) and (kind == "heading" or re.search(r"\btests?\b[^\n]*[:?]", block, re.IGNORECASE))
            for kind, block in kept):
         return None
@@ -363,10 +365,6 @@ def placeholder_body(node, comments, outer_abstract):
 def python_run(rows, start, end, whole_file):
     """Placeholder rows in one run of added Python rows, rows[start:end]."""
     run = rows[start:end]
-    # A run the hunk shows inside an open triple-quoted string is text, such as a code template.
-    before = "".join(row.value for row in rows[:start] if not row.is_removed)
-    if (before.count('"""') + before.count("\'\'\'")) % 2:
-        return []
     found = parsed("".join(row.value if row.value.endswith("\n") else row.value + "\n" for row in run))
     if found is None:
         return []
@@ -387,7 +385,10 @@ def python_run(rows, start, end, whole_file):
             if position == len(tree.body) - 1 and not body_ends(rows, end, whole_file):
                 continue  # The body may go on past the rows the patch adds.
             # Decorators kept above the run belong to its first definition.
-            kind = placeholder_body(node, comments, outer_abstract and position == 0)
+            try:
+                kind = placeholder_body(node, comments, outer_abstract and position == 0)
+            except RecursionError:  # An expression too deep to print back is not worth a guess.
+                kind = None
             if kind:
                 results[node.lineno] = kind
     for node in ast.walk(tree):
@@ -407,15 +408,21 @@ def python_stubs(file):
     for hunk in hunks(file):
         rows = list(hunk)
         whole_file = file.status == "added" or (hunk.source_start == 0 and hunk.source_length == 0)
-        index = 0
+        index, quotes = 0, 0
         while index < len(rows):
             if not rows[index].is_added:
+                if not rows[index].is_removed:
+                    quotes += rows[index].value.count('"""') + rows[index].value.count("\'\'\'")
                 index += 1
                 continue
             start = index
             while index < len(rows) and rows[index].is_added:
+                quotes += rows[index].value.count('"""') + rows[index].value.count("\'\'\'")
                 index += 1
-            found.extend(python_run(rows, start, index, whole_file))
+            # A run the hunk shows inside an open triple-quoted string is text, such as a code template.
+            opened = (quotes - sum(row.value.count('"""') + row.value.count("\'\'\'") for row in rows[start:index])) % 2
+            if not opened:
+                found.extend(python_run(rows, start, index, whole_file))
     return [{"check": "stub", "path": file.path, "line": line, "kind": kind} for line, kind in found]
 
 
@@ -500,9 +507,31 @@ def file_stubs(file):
     return rows_found
 
 
+def removed_lines(files):
+    """The stripped text of every line the change removes, in any file: a line it adds back unchanged, as a
+    reindented block or a moved function does, is not new code."""
+    lines = set()
+    for file in files:
+        for line in (file.patch or "").splitlines():
+            if line.startswith("-") and not line.startswith("---") and line[1:].strip():
+                lines.add(line[1:].strip())
+    return lines
+
+
+def added_text(file):
+    """The stripped text of each added head line of a file, by line number."""
+    text = {}
+    for hunk in hunks(file):
+        for row in hunk:
+            if row.is_added and row.target_line_no is not None:
+                text[row.target_line_no] = row.value.strip()
+    return text
+
+
 def stubs(files):
     """(advisories, paths whose patch could not be read, advisories left out by the bound)."""
     found, unread = [], []
+    moved = removed_lines(files)
     for file in files:
         if (is_test(file.path) or DOC_PATH.search(file.path) or VENDORED.search(file.path) or TEMPLATES.search(file.path)
                 or MANIFEST.search(file.path)):
@@ -514,8 +543,12 @@ def stubs(files):
                 unread.append(file.path)
             continue
         try:
-            found.extend(file_stubs(file))
-        except (ReviewError, UnidiffParseError):
+            rows = file_stubs(file)
+            if rows and moved:
+                text = added_text(file)
+                rows = [row for row in rows if text.get(row["line"]) not in moved]
+            found.extend(rows)
+        except (ReviewError, UnidiffParseError, RecursionError):
             unread.append(file.path)
     return found[:STUB_ROWS], sorted(unread), max(0, len(found) - STUB_ROWS)
 
