@@ -29,7 +29,7 @@ from .config import (DEFAULT_MAX_FINDINGS, DEFAULT_MAX_INPUT_TOKENS, DEFAULT_VIS
                      MAX_FINDINGS_LIMIT, load_config, project_from)
 from .credentials import forge_credentials
 from .artifacts import forge_go_report
-from .checks import blob, go_report, python_syntax_checks, scan_files
+from .checks import blob, go_report, model_proofs, python_syntax_checks, scan_files
 from .sync import scan_checkout, target_checkout
 from . import forge_status, history_signals, inline
 from .forge_status import review_outcome
@@ -51,6 +51,9 @@ REQUEST_ERRORS = (ReviewError, OSError, ValueError, TypeError, KeyError, Attribu
 # Each tier's whole budget is this multiple of the configured input-token limit.
 TIERS = {"regular": 1, "mid": 2, "max": 10}
 TIMEOUTS = {"regular": 120, "mid": 240, "max": 480}
+# Separate caps for the opt-in pre-existing advisories: scanner diagnostics and model-identified defects.
+SCANNER_ADVISORY_CAPS = {"regular": 3, "mid": 4, "max": 6}
+MODEL_ADVISORY_CAPS = {"regular": 2, "mid": 3, "max": 4}
 DEEP_FOCUS = ("Look for what only this wider view shows: a caller the change breaks, behaviour the existing "
               "tests do not cover, and earlier discussion that points to a concrete defect in the shown patch.")
 USED = ("included", "truncated")
@@ -519,6 +522,34 @@ def fit_comment_rows(rows, allowance, label, *, already_omitted=0):
     return "".join(included) + omission_notice(omitted, label)
 
 
+def lines_notice(count, label):
+    """An omission notice whose label is a plural that starts with "lines": one omitted row reads "1 line"."""
+    return omission_notice(count, label.replace("lines", "line", 1) if count == 1 else label)
+
+
+def fit_leading_rows(rows, allowance, label):
+    """Fit the leading rows that fit, in order, and count the rest: a later row never shows without those before it."""
+    def notice(count):
+        return lines_notice(count, label)
+
+    rendered = [comment_text([row]) for row in rows]
+    if sum(size_of(row) for row in rendered) <= allowance:
+        return "".join(rendered)
+    included = []
+    for row in rendered:
+        if size_of("".join(included) + row + notice(len(rows) - len(included) - 1)) > allowance:
+            break
+        included.append(row)
+    return "".join(included) + notice(len(rows) - len(included))
+
+
+def fit_section(rows, allowance, label):
+    """The section's text within the allowance: all of it when it fits, otherwise its leading rows and a
+    count of the rest, or nothing when not even that count fits."""
+    fitted = fit_leading_rows(rows, allowance, label) if rows else ""
+    return fitted if size_of(fitted) <= allowance else ""
+
+
 def fit_tier_comment(header, findings, coverage, extra_coverage, outside, details, footer, *, coverage_label, withheld):
     """Keep finding summaries and coverage before spending space on optional evidence."""
     body = comment_text(header + ["Some review details were shortened to fit the forge comment."])
@@ -577,6 +608,45 @@ def verification_floor(plans, files, cap, model):
 
 
 VERIFICATION_FLOOR_TEXT = 600
+
+
+def plan_model_advisories(plans, files, tier, budget, limit, reserve, spent, args, cap):
+    """Add the request for pre-existing defects to the first review pass when the tier's budget has room.
+
+    The room is what the planned prompts leave after the verification reserve, or the smallest
+    verification the passes could need if that is more. A regular review that could retry an
+    interrupted pass keeps that retry. Otherwise the lane is omitted with the reason, and no prompt changes.
+    """
+    lane = dict(cap=MODEL_ADVISORY_CAPS[tier], items=[], omitted=Counter(), state="planned")
+    index = next((i for i, (row, *_) in enumerate(plans) if row["name"] == "review"), None)
+    if index is None:
+        return dict(lane, state="omitted", reason="no first review pass was planned"), None
+    row, prompt, locations, blocks = plans[index]
+    candidate = engine.with_pre_existing(prompt, lane["cap"])
+    if candidate is None:
+        return dict(lane, state="omitted", reason="the review prompt has no place for the request"), None
+    # Only the request's own tokens are added to whatever the pass's estimate already holds.
+    added = tokens(candidate, args.model) - tokens(prompt, args.model)
+    size = row["estimated_input_tokens"] + added
+    if tier != "regular":
+        reserve = max(reserve, verification_floor(plans, files, cap, args.model))
+    retry = (tier == "regular" and args.retry_interrupted and not args.request
+             and getattr(args, "expected_head", None) is None and 2 * spent <= budget)
+    room = budget - reserve - spent
+    if size > limit:
+        reason = f"token budget: the first prompt would be {size} input tokens, over its limit of {limit}"
+    elif added > room:
+        reason = f"token budget: the request needs {added} input tokens and the tier leaves {max(0, room)}"
+    elif retry and 2 * (spent + added) > budget:
+        reason = f"token budget: the request's {added} input tokens would leave no room to retry an interrupted pass"
+    else:
+        reason = None
+    if reason:
+        return dict(lane, state="omitted", reason=reason), None
+    row["estimated_input_tokens"] = size
+    plans[index] = row, candidate, locations, blocks
+    lane["estimated_input_tokens"] = added
+    return lane, row
 
 def guidance_rows(rule_report):
     """Summary rows for repository guidance. A pass that failed before an answer did not apply its rules."""
@@ -1054,13 +1124,31 @@ def publish(address, head, report, *, project=None, state=None, recovery=None):
             body.append(f"- {fence(item['path'])}:{item['line']} — {detail}")
     if summarized:
         body.append(f"Scanner diagnostics also reported on the base: {summarized}.")
+    # Advisories are not about the change: they take only the bytes the decisive comment leaves.
+    pre_existing = scanner_advisories = []
     if advisory := report.get("pre_existing_advisories"):
-        body.append(f"Pre-existing scanner advisories: {len(advisory['items'])} (limit {advisory['cap']}).")
+        pre_existing.append(f"Pre-existing scanner advisories: {len(advisory['items'])} (limit {advisory['cap']}).")
         for item in advisory["items"]:
-            body.append(f"- {fence(item['path'], 120)}: {fence(item['rule'], 32)} at "
-                        f"base line {item['base']['line']} and head line {item['head']['line']}.")
+            pre_existing.append(f"- {fence(item['path'], 120)}: {fence(item['rule'], 32)} at "
+                                f"base line {item['base']['line']} and head line {item['head']['line']}.")
         for reason, count in sorted(advisory["omitted"].items()):
-            body.append(f"- Omitted due to {reason}: {count}.")
+            pre_existing.append(f"- Omitted due to {reason}: {count}.")
+    pre_existing = model_advisories = []
+    if lane := report.get("pre_existing_model_advisories"):
+        if lane["state"] == "omitted":
+            pre_existing.append(f"Pre-existing model advisories omitted: {lane['reason']}.")
+        elif lane["state"] != "complete":
+            pre_existing.append("Pre-existing model advisories were not evaluated.")
+        else:
+            pre_existing.append(f"Pre-existing model advisories: {len(lane['items'])} (limit {lane['cap']}). "
+                        "The model judged these to predate the change. Their cited lines are unchanged, "
+                        "which does not rule out that the change made them reachable.")
+            for item in lane["items"]:
+                pre_existing.append(f"- {fence(item['path'], 120)}: {severity.label(item, withheld=withheld)}"
+                                    f"{fence(item['title'], 60)} at base line {item['base']['line']} and head line "
+                                    f"{item['head']['line']}. {fence(item['message'], 300)}")
+            for reason, count in sorted(lane["omitted"].items()):
+                pre_existing.append(f"- Omitted due to {reason}: {count}.")
     if report.get("static_checks"):
         body.extend(["", *scanners.summary(report["static_checks"]), ""])
     if "qualgen" in report:
@@ -1104,6 +1192,13 @@ def publish(address, head, report, *, project=None, state=None, recovery=None):
         ending = comment_text(footer)
         if verification and spare >= size_of(omission_notice(len(verification), label)):
             text = text.removesuffix(ending) + fit_comment_rows(verification, spare, label) + ending
+        # Pre-existing advisories come next, from what is left: they never shorten a finding or verification row.
+        # Each section keeps its order, so an item never shows without the heading that qualifies it.
+        # The count is of lines (heading, items and omission reasons), not of advisories.
+        for rows, label in ((scanner_advisories, "lines of the pre-existing scanner advisory section"),
+                            (model_advisories, "lines of the pre-existing model advisory section")):
+            section = fit_section(rows, FORGE_COMMENT_BYTES - size_of(text), label)
+            text = text.removesuffix(ending) + section + ending
         # The advisory section takes only what the decisive comment leaves.
         advisory = proposed_section(report.get("proposed_guidance"), FORGE_COMMENT_BYTES - size_of(text), withheld,
                                     receipt.advisory_line(report.get("receipt") or {}))
@@ -1465,7 +1560,7 @@ def parser():
     p.add_argument("--retry-interrupted", action="store_true",
                    help="Permit one transient standalone retry when both regular attempts fit the original input budget")
     p.add_argument("--pre-existing-advisories", action="store_true",
-                   help="Show bounded pre-existing scanner advisories with exact base/head evidence")
+                   help="Show bounded pre-existing scanner and model advisories with exact base/head evidence")
     p.add_argument("--proposed-guidance-pass", action="store_true",
                    help="When the change edits an applicable .assay-review.md, run one more, advisory pass with the "
                         "change's own rules and report how its findings differ; it never affects the result")
@@ -1683,7 +1778,7 @@ def execute_review(args, verification_resources):
         advisory = None
         proof = {}
         if args.pre_existing_advisories:
-            cap = {"regular": 3, "mid": 4, "max": 6}[args.tier]
+            cap = SCANNER_ADVISORY_CAPS[args.tier]
             advisory = dict(cap=cap, items=[], omitted=Counter())
             proof["advisories"] = advisory
         checks = scan_files(checkout, change.head, files, base_root=base_checkout, base=patch_base, **proof)
@@ -1918,6 +2013,16 @@ def execute_review(args, verification_resources):
             target_withheld=target_withheld)
     if advisory is not None:
         report["pre_existing_advisories"] = advisory
+    lane_row = None
+    if args.pre_existing_advisories:
+        # Planned last, from what every other planned prompt leaves: it never displaces one of them.
+        proposed = report.get("proposed_guidance") or {}
+        spent = report["estimated_input_tokens"] + (proposed.get("estimated_input_tokens", 0)
+                                                    if proposed.get("state") == "planned" else 0)
+        report["pre_existing_model_advisories"], lane_row = plan_model_advisories(
+            plans, files, tier, budget, limit, reserve, spent, args, caps[first_tier])
+        if lane_row is not None:
+            report["estimated_input_tokens"] += report["pre_existing_model_advisories"]["estimated_input_tokens"]
     if static:
         report["static_checks"] = [static[key] for key in sorted(static)]
     if settings is not None:
@@ -1940,6 +2045,7 @@ def execute_review(args, verification_resources):
 
     completed, coverage, findings, deep_findings, last_error = [], {}, [], [], None
     first_findings = None
+    lane_answer = None
     dropped_findings = []
     for row, pass_prompt, locations, blocks in plans:
         depth = "max" if row["name"] == "deep" else first_tier
@@ -1947,6 +2053,8 @@ def execute_review(args, verification_resources):
         if tier == "regular" and args.retry_interrupted and not args.request and args.expected_head is None:
             pass_options.update(retry_head=lambda: current_retry_head(args, change.head),
                                 remaining=budget - report["estimated_input_tokens"])
+        if row is lane_row:
+            pass_options["pre_existing"] = True
         old_size = row["estimated_input_tokens"]
         answer, error = run_pass(row, pass_prompt, locations, args, change.identity, cap=cap,
                                  timeout=TIMEOUTS[depth], **pass_options)
@@ -1955,6 +2063,8 @@ def execute_review(args, verification_resources):
             last_error = error
             continue
         completed.append((row["name"], blocks))
+        if row is lane_row:
+            lane_answer = answer
         if row is plans[0][0]:
             first_findings = answer["findings"]
         for path, lines in locations.items():
@@ -1966,6 +2076,27 @@ def execute_review(args, verification_resources):
         findings = merge_findings(findings, answer["findings"])
         dropped_findings.extend(answer.get("dropped", []))
     all_findings_dropped = bool(dropped_findings and not findings)
+    if lane_row is not None:
+        lane = report["pre_existing_model_advisories"]
+        # Findings the tier cap left out still belong to the change: an advisory on their lines is not shown.
+        capped = [dict(path=row["path"], line=row["line"], end_line=row.get("end_line", row["line"]))
+                  for row in dropped_findings if row.get("reason") == engine.OVER_LIMIT and row.get("line")]
+        if lane_answer is None:
+            lane.update(state="omitted", reason="the first review pass did not complete")
+        elif lane_answer.get("pre_existing") is None:
+            lane.update(state="omitted", reason="the answer holds no advisory list")
+        else:
+            # Read beside the findings, never into them: the conclusion and readiness see none of it.
+            try:
+                model_proofs(lane, lane_answer["pre_existing"], files, [*findings, *capped], checkout, change.head,
+                             base_root=base_checkout, base=patch_base)
+            except (ReviewError, OSError, ValueError, LookupError, TypeError, AttributeError,
+                    subprocess.SubprocessError, UnidiffParseError):
+                # Nothing of a partial evaluation stays: neither its items nor its counts.
+                lane.update(state="omitted", reason="the base and head evidence could not be read", items=[],
+                            omitted=Counter())
+            else:
+                lane["state"] = "complete"
     for check in checks:
         for item in check["findings"]:
             if item.get("baseline_match") and item["line"] in coverage.get(item["path"], ()):
