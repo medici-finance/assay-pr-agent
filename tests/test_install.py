@@ -32,17 +32,17 @@ def printed_port(line):
 
 
 class InstallTests(unittest.TestCase):
-    def until(self, request, headers, status):
-        """The view once it reaches the given status, failing with the last view after STEP_SECONDS."""
+    def until(self, request, headers, status, after=None):
+        """The view once it reaches the given status (and is not the view `after`), failing with the last view."""
         deadline, view = time.monotonic() + STEP_SECONDS, None
         while time.monotonic() < deadline:
             reply = request(headers=headers)
             self.assertEqual(reply[0], 200, reply)
             view = json.loads(reply[1])
-            if view["status"] == status:
+            if view["status"] == status and (after is None or view["id"] != after["id"]):
                 return view
             time.sleep(0.02)
-        self.fail(f"the page did not reach {status!r} within {STEP_SECONDS}s; last view: {view}")
+        self.fail(f"the page did not reach a new {status!r} within {STEP_SECONDS}s; last view: {view}")
 
     def test_membership_selection_and_verification(self):
         teams = [{"id": i, "name": n, "isSelectable": True, "isActive": i == 1}
@@ -162,8 +162,7 @@ else:
                 self.assertEqual(request("POST", "/step", {**headers, "Origin": "http://other.invalid"}, answer)[0], 403)
                 self.assertEqual(request("POST", "/step", headers, answer)[0], 200)
                 self.assertEqual(request("POST", "/step", headers, answer)[0], 409)
-                current = self.until(request, auth, "question")
-                self.assertNotEqual(current["id"], view["id"], "the answered question is still shown")
+                current = self.until(request, auth, "question", after=view)  # The next question, not the answered one.
                 quit_step = json.dumps({"action": "quit", "id": current["id"]})
                 self.assertEqual(request("POST", "/step", headers, json.dumps({"action": "quit", "id": view["id"]}))[0], 409)
                 self.assertEqual(request("POST", "/step", headers, quit_step)[0], 200)

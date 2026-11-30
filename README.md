@@ -102,6 +102,8 @@ docker attach review-setup
 
 Use the same state and checkout volumes for the sync and reviewer containers. Compose manages all three services for you. The attachable manager is available when building this checkout.
 
+The setup page listens on port 8765. To use another, set `REVIEW_SETUP_PORT` in the container and publish that port instead; a GitHub App registered from the page is sent back to the port it listens on.
+
 ### Connect a forge
 
 - **GitHub** — Choose **create** and register the private App under the personal or organization account that owns the repositories. Approve the permissions on GitHub, return to setup, and install the App on the selected repositories. The installer exchanges the single-use manifest code for the App ID and private key and verifies the installation ID against each repository. It requests contents and Actions read access and pull request write access. Review discovery still uses polling. Choose **existing** to import an existing App. [GitHub manifest flow](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest)

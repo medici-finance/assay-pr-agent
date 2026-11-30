@@ -903,7 +903,7 @@ class SettingsSessionTests(unittest.TestCase):
                 if value is None:
                     os.environ.pop("REVIEW_SETUP_PORT", None)
                 self.assertEqual(web_setup.setup_port(), port)
-        for value in ("", "-1", "65536", "80a", " 80"):
+        for value in ("", "-1", "65536", "80a", " 80", "\u0668\u0667\u0666\u0665", "\u00b2"):
             with self.subTest(value=value), patch.dict(os.environ, {"REVIEW_SETUP_PORT": value}), \
                  self.assertRaisesRegex(ValueError, "REVIEW_SETUP_PORT"):
                 web_setup.setup_port()
@@ -923,10 +923,16 @@ class SettingsSessionTests(unittest.TestCase):
             except dialog.QuitSetup:
                 pass
 
-        console = io.StringIO()
+        console, sessions = io.StringIO(), []
+
+        class Recorded(web_setup.Session):
+            def __init__(self):
+                super().__init__()
+                sessions.append(self)
+
         # A free port, never the fixed 8765 another server (or another run of this suite) may hold.
         with patch.object(web_setup.secrets, "token_urlsafe", return_value=key), patch.object(settings, "view", side_effect=view), \
-             patch.dict(os.environ, {"REVIEW_SETUP_PORT": "0"}), \
+             patch.dict(os.environ, {"REVIEW_SETUP_PORT": "0"}), patch.object(web_setup, "Session", Recorded), \
              patch("sys.stdin", io.StringIO()), contextlib.redirect_stdout(console):
             server = threading.Thread(target=run, daemon=True)
             server.start()
@@ -937,6 +943,8 @@ class SettingsSessionTests(unittest.TestCase):
                 self.assertLess(time.monotonic(), deadline, "the settings server printed no address within 10s")
                 time.sleep(0.02)
             port = int(printed[1])
+            # A GitHub App registered from this page is sent back to the port it listens on.
+            self.assertEqual(sessions[0].callback_url, f"http://127.0.0.1:{port}/github/callback")
 
             def request(method="GET", path="/step", headers=None, body=None):
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)

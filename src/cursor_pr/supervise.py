@@ -81,9 +81,9 @@ def say(message):
     # long: with nobody reading the diagnostics, a write can block, and ending the review must not. So
     # the line is written only once stderr has room for it, which a pipe guarantees for a write of at
     # most 512 bytes (PIPE_BUF) and keeps whole; a stderr with no room for SAY_SECONDS goes without.
-    data = message.encode("utf-8", "replace")[:511] + b"\n"
+    # Cut on a character boundary, so that a long line still decodes.
+    data = message.encode("utf-8", "replace")[:511].decode("utf-8", "ignore").encode("utf-8") + b"\n"
     try:
-        sys.stderr.flush()
         with selectors.DefaultSelector() as waiting:
             try:
                 waiting.register(2, selectors.EVENT_WRITE)
