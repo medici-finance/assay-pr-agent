@@ -690,12 +690,22 @@ the reference, the comparison discloses that it omitted the possible interaction
 The check validates explicitly declared Draft 7, 2019-09 and 2020-12 documents against bundled
 meta-schemas within bounded document size and depth. Alternate base URIs, schema renames, local
 indirection through other subschemas, and nested reference sites are outside its scope. A site with
-prior unresolved or nested references does not establish a new dependency. The reviewer refetches both
+prior unresolved or nested references does not establish a new dependency. Only the keywords that hold subschemas in the
+document's declared dialect are searched for references and embedded identifiers (Draft 7 has `items`,
+`additionalItems`, `dependencies` and `definitions`; 2019-09 and 2020-12 have `$defs`, `dependentSchemas`
+and `unevaluated*`, and 2020-12 adds `prefixItems`). A nested schema that declares its own dialect is not
+compared. Examples, defaults, constants and unknown or extension keywords such as `x-*` are data. A file with an embedded `$id` that
+could name the configuration schema or the file itself is not compared; unrelated embedded identifiers
+are ignored. An advisory is withdrawn if its sibling moves before the final check. The reviewer refetches both
 diff inventories and checks up to six open changes from the same repository and target using the
 current target as their common preimage. The target tip is read live from the branch, and a
-change whose head does not contain it counts as diverged. Forks and existing commit stacks are excluded. Each
-forge request is time-limited, and the sibling API check has a 15-second deadline after the existing
-reviewer credential is available. The JSON `sibling_contracts` field and the advisory give both head
+change whose head does not contain it is skipped as not current with the target. A recorded GitLab diff
+base that lags the target is checked against the live tip the same way, and its files are then read
+from a comparison of that tip with the head. Forks and existing commit stacks are
+excluded. Each forge request is time-limited, and the sibling API check has a 15-second deadline after the
+existing reviewer credential is available. A run the deadline or a read error ends before its final read of the
+change and the target publishes no advisory. Its summary says the check did not finish, how many advisories it left out,
+and an upper bound of the sibling changes left unchecked. The JSON `sibling_contracts` field and the advisory give both head
 SHAs and exact JSON pointers. Diverged or moved snapshots, unavailable reads and reached limits
 are disclosed. This advisory uses no model tokens and does not affect the review verdict.
 
