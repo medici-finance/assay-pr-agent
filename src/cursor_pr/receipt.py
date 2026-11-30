@@ -60,14 +60,22 @@ def footer(lines=(), value=None):
     return ["", *lines, "", line] if lines else ["", line]
 
 
+# What a call that started a provider CLI with no evidence that a model ran records in place of a name.
+INCOMPLETE = False
+
+
 def models_record(used):
-    """`models` (distinct names in first-use order) and `provider_default_model` (some call used the provider's
-    default model, whose name was not reported) from the names of each call, None for such a default."""
+    """`models` (distinct names in first-use order), `provider_default_model` (some call used the provider's
+    default model, whose name was not reported) and `model_call_incomplete` (a provider CLI started, but nothing
+    shows that a model ran: no answer, no reported usage or model) from what each call records: a name, None
+    for such a default, or INCOMPLETE."""
+    used = list(used or ())
     names = []
-    for name in used or ():
-        if name is not None and name not in names:
+    for name in used:
+        if isinstance(name, str) and name not in names:
             names.append(name)
-    return {"models": names, "provider_default_model": None in (used or ())}
+    return {"models": names, "provider_default_model": any(name is None for name in used),
+            "model_call_incomplete": any(name is INCOMPLETE for name in used)}
 
 
 def attribution(value=None, lead="Review by"):
@@ -88,7 +96,12 @@ def attribution(value=None, lead="Review by"):
         shown.append(f"{len(names) - FOOTER_MODELS} more")
     if value.get("provider_default_model"):
         shown.append("provider default model")
-    models = f" {', '.join(shown)}" if names else (f", {shown[0]}" if shown else ", no model call")
+    if names or shown:
+        models = f" {', '.join(shown)}" if names else f", {shown[0]}"
+    elif value.get("model_call_incomplete"):
+        models = ", model call did not complete"
+    else:
+        models = ", no model call"
     return f"{lead}{ATTRIBUTION.removeprefix('Review by').removesuffix('.')} {version} · {agent}{models}."
 
 
@@ -143,7 +156,8 @@ def build(report):
         "advisory": advisory(report),
         # Which build and models produced the review, for the posted attribution line. Absent from a
         # report prepared before they were recorded.
-        **{key: report[key] for key in ("agent_version", "models", "provider_default_model") if key in report},
+        **{key: report[key] for key in ("agent_version", "models", "provider_default_model", "model_call_incomplete")
+           if key in report},
     }
 
 

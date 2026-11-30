@@ -161,12 +161,14 @@ started = 0
 
 
 class ModelFailure(ReviewError):
-    def __init__(self, message, usage=None, *, interrupted=False, models=()):
+    def __init__(self, message, usage=None, *, interrupted=False, models=(), answered=False):
         super().__init__(message)
         self.usage = usage
         self.interrupted = interrupted
         # The model names the provider reported for a call that ran and whose answer was then refused.
         self.models = list(models)
+        # A model completed an answer that was then refused: evidence that inference ran.
+        self.answered = answered
 
 
 class DiffAnchors(dict):
@@ -1535,7 +1537,7 @@ def invoke(prompt, model, anchors, limit=MAX_FINDINGS, timeout=120, *, verificat
     except (ReviewError, ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError) as err:
         raise ModelFailure(f"{label} returned an invalid review: " + type(err).__name__,
                             failure_usage(response.stdout),
-                            models=reported_models(response.stdout, backend)) from err
+                            models=reported_models(response.stdout, backend), answered=True) from err
     if isinstance(result, dict) and (reported := reported_models(response.stdout, backend)):
         # Cached with the answer, so a cache hit names the model that wrote it.
         result["models"] = reported
@@ -1604,7 +1606,7 @@ def review(prompt, model, anchors, cache, source, *, limit=MAX_FINDINGS, timeout
                 result["findings"] = kept(originals, result)
             except ReviewError as err:
                 raise ModelFailure(str(err), result.get("model_usage", result.get("cursor_usage")),
-                                   models=result.get("models") or ()) from err
+                                   models=result.get("models") or (), answered=True) from err
         if parse is None and result.get("dropped") and not result["findings"]:
             return result, False  # A later request can retry a reply that yielded no usable findings.
         with tempfile.NamedTemporaryFile(dir=cache, mode="w", delete=False) as file:

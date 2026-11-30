@@ -100,8 +100,11 @@ class LineTests(unittest.TestCase):
 
     def test_models_record(self):
         self.assertEqual(receipt.models_record(["a", None, "b", "a"]),
-                         {"models": ["a", "b"], "provider_default_model": True})
-        self.assertEqual(receipt.models_record([]), {"models": [], "provider_default_model": False})
+                         {"models": ["a", "b"], "provider_default_model": True, "model_call_incomplete": False})
+        self.assertEqual(receipt.models_record([]),
+                         {"models": [], "provider_default_model": False, "model_call_incomplete": False})
+        self.assertEqual(receipt.models_record([receipt.INCOMPLETE]),
+                         {"models": [], "provider_default_model": False, "model_call_incomplete": True})
 
 
 class ReportedModelTests(unittest.TestCase):
@@ -126,6 +129,22 @@ class ReportedModelTests(unittest.TestCase):
         line = receipt.attribution({"agent_version": "v0.11.0", "provider": "claude", "models": [path]})
         self.assertNotIn("acme-prod", line)
         self.assertNotIn("us-east5", line)
+
+    def test_a_gateway_name_is_kept_whole_so_two_models_stay_two(self):
+        self.assertEqual(providers.public_model("team-a/reviewer"), "team-a/reviewer")
+        self.assertEqual(receipt.models_record([providers.public_model("team-a/reviewer"),
+                                                providers.public_model("team-b/reviewer")])["models"],
+                         ["team-a/reviewer", "team-b/reviewer"])
+        self.assertEqual(providers.public_model("anthropic/claude-sonnet-5-5"), "anthropic/claude-sonnet-5-5")
+        self.assertEqual(providers.public_model("publishers/anthropic/models/claude-sonnet-4-5@20250929"),
+                         "claude-sonnet-4-5@20250929")
+
+    def test_an_unrecognized_arn_never_shows_an_account(self):
+        self.assertEqual(providers.public_model("arn:aws:sagemaker:us-east-1:123456789012:endpoint/my-model"),
+                         "my-model")
+        self.assertIsNone(providers.public_model("arn:aws:sagemaker:us-east-1:123456789012:endpoint/123456789012"))
+        self.assertIsNone(providers.public_model("arn:aws:bedrock:us-east-1:123456789012:no-resource"))
+        self.assertIsNone(providers.public_model("gateway/123456789012-reviewer"))
 
     def test_an_arn_from_the_setting_or_an_older_record_is_reduced_too(self):
         arn = "arn:aws:bedrock:eu-west-1:210987654321:application-inference-profile/abc123"
@@ -300,8 +319,46 @@ class ReviewTests(unittest.TestCase):
             cli.note_models(args, row, answer)
         self.assertEqual([row.get("models") for row in rows],
                          [["claude-sonnet-5-5"], ["claude-haiku-4-5"], ["claude-sonnet-5-5"], [], None])
+        # The failed call started the CLI with no evidence that a model ran: it names no model, not even the default.
+        self.assertEqual([row.get("model_call_incomplete") for row in rows], [None, None, None, True, None])
         self.assertEqual(receipt.models_record(args.models_used),
-                         {"models": ["claude-sonnet-5-5", "claude-haiku-4-5"], "provider_default_model": True})
+                         {"models": ["claude-sonnet-5-5", "claude-haiku-4-5"], "provider_default_model": False,
+                          "model_call_incomplete": True})
+
+    def failing_review(self, failure, *options):
+        args = cli.parser().parse_args(["--change", "org/repo#1", "--repo", str(self.tmp),
+                                        "--cache-dir", str(self.tmp / "cache"), "--max-input-tokens", "6000", *options])
+
+        def invoke(prompt, model, anchors, **kwargs):
+            engine.started += 1  # The CLI started, as the real invoke counts it.
+            raise failure
+        change = source.Change(HEAD, [APP], "org/repo#1")
+        with patch.object(cli, "forge_change", return_value=change), \
+             patch.object(cli, "scan_files", return_value=[]), patch.object(engine, "invoke", side_effect=invoke), \
+             patch.object(cli.drift, "forge", return_value=NO_DRIFT), \
+             patch.object(cli.buildinfo, "version", return_value="v0.11.0"), \
+             patch.dict("os.environ", {"REVIEW_PROVIDER": "claude"}), \
+             patch.object(cli, "post_comment", side_effect=lambda *args, **kwargs: self.posts.append(args[3])):
+            report, _ = cli.run_request(args)
+            cli.publish("org/repo#1", report["head"], report)
+        return report, self.posts[-1]
+
+    def test_a_cli_that_refuses_its_credentials_names_no_model(self):
+        failure = engine.ModelFailure("Claude exited 1: check the Claude credentials. No retry was made.")
+        report, body = self.failing_review(failure, "--model", "claude-opus-5-5")
+        self.assertEqual((report["state"], report["models"], report["provider_default_model"],
+                          report["model_call_incomplete"]), ("model-unavailable", [], False, True))
+        self.assertTrue(body.endswith(f"{LINK} ` v0.11.0 ` · Claude Code, model call did not complete.\n"), body)
+        self.assertNotIn("claude-opus-5-5", body)
+
+    def test_a_failure_with_evidence_of_inference_names_the_configured_model(self):
+        for failure in (engine.ModelFailure("Claude returned an invalid review: ReviewError", answered=True),
+                        engine.ModelFailure("Claude exceeded the 120-second limit", {"input_tokens": 9},
+                                            interrupted=True)):
+            with self.subTest(failure=str(failure)):
+                report, body = self.failing_review(failure, "--model", "claude-opus-5-5")
+                self.assertEqual((report["models"], report["model_call_incomplete"]), (["claude-opus-5-5"], False))
+                self.assertTrue(body.endswith("Claude Code ` claude-opus-5-5 `.\n"), body)
 
     def test_an_upgrade_does_not_repost_the_same_review(self):
         # The retry keys a summary is posted under do not change with the version or the models it names.
@@ -380,7 +437,8 @@ class ShepherdTests(unittest.TestCase):
              patch.dict("os.environ", {"REVIEW_PROVIDER": "claude", "REVIEW_MODEL": ""}):
             agent = shepherd_worker.repair_agent("c" * 40, result)
         self.assertEqual(agent, {"commit": "c" * 40, "agent_version": "v0.11.0", "provider": "claude",
-                                 "models": ["claude-sonnet-5-5"], "provider_default_model": False})
+                                 "models": ["claude-sonnet-5-5"], "provider_default_model": False,
+                                 "model_call_incomplete": False})
         line = shepherd_worker.repair_attribution({"repair_agent": agent}, "c" * 40, "repair")
         self.assertEqual(line, "Repair proposed by [Assay PR Agent](https://pr-agent.assay.guide/) ` v0.11.0 ` · "
                                "Claude Code ` claude-sonnet-5-5 `.")

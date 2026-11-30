@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -16,27 +17,31 @@ ATTRIBUTION = "Review by [Assay PR Agent](https://pr-agent.assay.guide/)."
 AGENTS = {"cursor": "Cursor Agent", "claude": "Claude Code", "codex": "Codex CLI"}
 # Bedrock's cross-region inference profiles prefix the model with a geography, as in `us.anthropic.…`.
 GEOGRAPHY = ("us.", "eu.", "apac.", "jp.", "au.", "ca.", "global.", "us-gov.")
+# Vertex AI's model resource names: `projects/<project>/locations/<region>/publishers/<publisher>/models/<id>`,
+# `publishers/<publisher>/models/<id>` and `projects/<project>/locations/<region>/models/<id>`.
+VERTEX = re.compile(r"(?:projects/[^/]+/locations/[^/]+/)?(?:publishers/[^/]+/)?models/(?P<id>[^/]+)")
+# An AWS account ID: twelve digits on their own.
+ACCOUNT = re.compile(r"(?<![0-9])[0-9]{12}(?![0-9])")
 
 
 def public_model(name):
-    """The part of a model name that may be published: the model identifier alone. A Bedrock ARN
-    (`arn:aws:bedrock:<region>:<account>:inference-profile/<id>`) names its region and AWS account, and a
-    resource path such as Vertex AI's `projects/<project>/locations/<region>/.../models/<id>` its project and
-    region, so only the last `/` segment is kept, an ARN's without its geography prefix. None when nothing
-    is left."""
+    """The part of a model name that may be published. A recognized cloud resource name is reduced to its
+    model identifier: a Bedrock ARN (`arn:aws:bedrock:<region>:<account>:inference-profile/<id>`) names its
+    region and AWS account, and a Vertex AI resource name its project and region. Any other name, such as a
+    gateway's `team-a/reviewer`, is kept whole, so two models never collapse into one. Any other ARN is
+    reduced to its resource's last segment, and a name that would still show an account ID is withheld.
+    None when nothing may be published."""
     if not isinstance(name, str):
         return None
     name = name.strip()
-    arn = name.lower().startswith("arn:")
-    if arn or "/" in name:
+    if name.lower().startswith("arn:"):
         _, slash, tail = name.rpartition("/")
         name = tail if slash else ""
-    if arn:
-        for prefix in GEOGRAPHY:
-            if name.startswith(prefix):
-                name = name.removeprefix(prefix)
-                break
-    return name or None
+        if name and name.split(".", 1)[0] + "." in GEOGRAPHY:
+            name = name.split(".", 1)[1]
+    elif vertex := VERTEX.fullmatch(name):
+        name = vertex["id"]
+    return name if name and not ACCOUNT.search(name) else None
 
 
 def provider(value=None):

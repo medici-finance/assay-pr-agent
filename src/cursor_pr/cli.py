@@ -314,7 +314,8 @@ def run_attempt(row, prompt, anchors, args, source, *, cap, timeout, originals=N
         row.update(state="failed", model_invocations=engine.started - before)
         if row["model_invocations"] and err.usage is not None:
             row["model_usage"] = err.usage
-        note_models(args, row, {"models": getattr(err, "models", ())})
+        reported = getattr(err, "models", ())
+        note_models(args, row, {"models": reported} if reported else None, failure=err)
         return None, str(err), err.interrupted
     except (ReviewError, OSError, ValueError, KeyError, TypeError, AttributeError,
             subprocess.TimeoutExpired, yaml.YAMLError) as err:
@@ -335,20 +336,31 @@ def configured_model(args):
     return model if model and model.lower() != "auto" else None
 
 
-def note_models(args, row, answer):
+def note_models(args, row, answer, failure=None):
     """Record the models an attempt used on its row and for the request: the names the provider reported for
     the answer (kept with a cached answer), else the configured model, else the provider's unnamed default.
-    An attempt that called no provider and reused no answer used no model."""
+    An attempt that called no provider and reused no answer used no model. A failed attempt names a model only
+    on evidence that one ran: names the provider reported, usage it reported or an answer that was refused.
+    One that started the CLI without such evidence, as when the CLI refuses its credentials, is recorded as a
+    model call that did not complete."""
     if not (row.get("model_invocations") or row.get("state") in ("called", "cached")):
         return
     names = [name for name in (answer or {}).get("models") or () if isinstance(name, str) and name]
-    if not names and (configured := configured_model(args)):
-        names = [configured]
-    row["models"] = names
+    inferred = answer is not None or bool(names) or (failure is not None and (
+        failure.answered or failure.usage is not None))
+    if not inferred:
+        row["models"] = []
+        row["model_call_incomplete"] = True
+        recorded = [receipt.INCOMPLETE]
+    else:
+        if not names and (configured := configured_model(args)):
+            names = [configured]
+        row["models"] = names
+        recorded = names or [None]
     used = getattr(args, "models_used", None)
     if used is None:
         used = args.models_used = []
-    used.extend(names or [None])
+    used.extend(recorded)
 
 
 def attempt_record(row):
@@ -2468,9 +2480,11 @@ def account_review_attempts(result, other):
     combined = dict(result, model_invocations=calls, model_usage=usage)
     if "agent_version" in result and "models" in other:
         # Request-wide, like the call totals: each posted comment names only its own head's models.
-        combined.update(receipt.models_record([*result.get("models", ()), *other["models"],
-                                       *([None] if result.get("provider_default_model")
-                                         or other.get("provider_default_model") else [])]))
+        combined.update(receipt.models_record([
+            *result.get("models", ()), *other["models"],
+            *([None] if result.get("provider_default_model") or other.get("provider_default_model") else []),
+            *([receipt.INCOMPLETE] if result.get("model_call_incomplete") or other.get("model_call_incomplete")
+              else [])]))
     if result["provider"] == "cursor":
         combined.update(cursor_invocations=calls, cursor_usage=usage)
     return combined
