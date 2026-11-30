@@ -1,0 +1,268 @@
+"""The attribution line every posted review ends with: the agent version and the provider and models used."""
+import json
+import re
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from cursor_pr import buildinfo, cli, engine, forge_status, providers, receipt, shepherd_worker, source
+
+APP = source.File("app.py", "@@ -0,0 +1 @@\n+x = 1\n", "added")
+HEAD = "a" * 40
+LINK = "Review by [Assay PR Agent](https://pr-agent.assay.guide/)"
+NO_DRIFT = {"state": "could-not-check", "behind": None, "both": [], "references": []}
+
+
+def outside_code_spans(text):
+    """Drop the spans Markdown renders as code; only what remains is live Markdown."""
+    return re.sub(r"(`+).*?\1", "", text, flags=re.S)
+
+
+class VersionTests(unittest.TestCase):
+    def test_a_tag_build_names_its_release(self):
+        build = buildinfo.Build("c9c6c72c7b8ec1caa2689bcfd8543b50cff028a2", ("v0.11.0",), "2026-11-25T18:42:10Z")
+        self.assertEqual(buildinfo.version(build), "v0.11.0")
+        self.assertEqual(buildinfo.version(buildinfo.Build("c9c6c72", ("v1.2.3-rc.1",), "")), "v1.2.3-rc.1")
+
+    def test_a_main_build_names_main_and_its_commit_never_a_release(self):
+        build = buildinfo.Build("c9c6c72c7b8ec1caa2689bcfd8543b50cff028a2", ("main", "latest"), "2026-11-25T18:42:10Z")
+        self.assertEqual(buildinfo.version(build), "main@c9c6c72")
+
+    def test_another_published_build_names_its_commit(self):
+        build = buildinfo.Build("c9c6c72c7b8ec1caa2689bcfd8543b50cff028a2", ("git-ref-" + "0" * 32,), "")
+        self.assertEqual(buildinfo.version(build), "sha-c9c6c72")
+
+    def test_a_local_run_or_local_image_is_dev(self):
+        with patch("cursor_pr.buildinfo.load", return_value=None):
+            self.assertEqual(buildinfo.version(), "dev")
+        # A local `docker build` records no commit and no tags.
+        self.assertEqual(buildinfo.version(buildinfo.Build("unknown", (), "2026-11-25T18:42:10Z")), "dev")
+
+    def test_the_version_is_read_from_the_image_build_record(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "build-info.json"
+            path.write_text(json.dumps({"sha": "0123456789abcdef0123456789abcdef01234567", "tags": "v0.12.0",
+                                        "built_at": "2026-11-30T00:00:00Z"}))
+            self.assertEqual(buildinfo.version(buildinfo.load(path)), "v0.12.0")
+
+
+class LineTests(unittest.TestCase):
+    def line(self, **value):
+        return receipt.attribution(dict({"agent_version": "v0.11.0", "provider": "claude", "models": [],
+                                         "provider_default_model": False}, **value))
+
+    def test_one_model(self):
+        self.assertEqual(self.line(models=["claude-sonnet-5-5"]),
+                         f"{LINK} v0.11.0 · Claude Code ` claude-sonnet-5-5 `.")
+
+    def test_several_models_are_each_named_once_in_order(self):
+        self.assertEqual(self.line(provider="cursor", models=["gpt-5", "claude-4.5-sonnet"]),
+                         f"{LINK} v0.11.0 · Cursor Agent ` gpt-5 `, ` claude-4.5-sonnet `.")
+        many = [f"model-{n}" for n in range(6)]
+        self.assertEqual(self.line(provider="codex", models=many, provider_default_model=True),
+                         f"{LINK} v0.11.0 · Codex CLI ` model-0 `, ` model-1 `, ` model-2 `, ` model-3 `, 2 more, "
+                         "provider default model.")
+
+    def test_an_unknown_model_is_called_the_provider_default(self):
+        self.assertEqual(self.line(provider="codex", provider_default_model=True),
+                         f"{LINK} v0.11.0 · Codex CLI, provider default model.")
+
+    def test_no_model_call_says_so(self):
+        self.assertEqual(self.line(agent_version="main@c9c6c72"), f"{LINK} main@c9c6c72 · Claude Code, no model call.")
+
+    def test_a_model_name_with_markdown_stays_literal(self):
+        hostile = "x`` @all [click](https://evil.example) <b>" + "y" * 200
+        line = self.line(models=[hostile])
+        self.assertTrue(line.startswith(f"{LINK} v0.11.0 · Claude Code ```"))
+        live = outside_code_spans(line.removeprefix(LINK))
+        for marker in ("@all", "evil.example", "<b>", "``", "y" * 10):
+            self.assertNotIn(marker, live)
+        self.assertNotIn("y" * 100, line)  # Clipped.
+        self.assertEqual(line.count("\n"), 0)
+
+    def test_an_unexpected_version_is_not_posted(self):
+        self.assertEqual(self.line(agent_version="v1 [x](https://evil.example)"),
+                         f"{LINK} unknown version · Claude Code, no model call.")
+
+    def test_a_receipt_saved_before_the_fields_keeps_the_plain_line(self):
+        self.assertEqual(receipt.attribution({"state": "reviewed"}), providers.ATTRIBUTION)
+        self.assertEqual(receipt.attribution(None), providers.ATTRIBUTION)
+        self.assertEqual(receipt.footer(["Receipt."]), ["", "Receipt.", "", providers.ATTRIBUTION])
+
+    def test_models_record(self):
+        self.assertEqual(receipt.models_record(["a", None, "b", "a"]),
+                         {"models": ["a", "b"], "provider_default_model": True})
+        self.assertEqual(receipt.models_record([]), {"models": [], "provider_default_model": False})
+
+
+class ReportedModelTests(unittest.TestCase):
+    def test_claude_code_model_usage_names_each_model(self):
+        raw = json.dumps({"type": "result", "result": "{}", "modelUsage": {
+            "claude-sonnet-5-5": {"inputTokens": 1}, "claude-haiku-4-5": {"inputTokens": 1}}})
+        self.assertEqual(engine.reported_models(raw), ["claude-sonnet-5-5", "claude-haiku-4-5"])
+
+    def test_cursor_auto_routing_names_the_model(self):
+        raw = json.dumps({"type": "result", "result": "> Auto routed to gpt-5.1-codex\n\nreview: {}"})
+        self.assertEqual(engine.reported_models(raw), ["gpt-5.1-codex"])
+
+    def test_a_name_that_is_not_a_model_id_is_ignored(self):
+        raw = json.dumps({"type": "result", "result": "> Auto routed to [x](https://evil.example) @all\n\n{}",
+                          "modelUsage": {"`bad`": {}, "": {}, "a" * 100: {}}})
+        self.assertEqual(engine.reported_models(raw), [])
+        self.assertEqual(engine.reported_models("not json"), [])
+        self.assertEqual(engine.reported_models(json.dumps({"type": "result", "result": "{}"})), [])
+
+
+class ReviewTests(unittest.TestCase):
+    """The models and version reach the JSON report, the receipt and the posted comment."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.calls = 0
+        self.posts = []
+
+    def run_review(self, *options, reported=(), version="v0.11.0"):
+        args = cli.parser().parse_args(["--change", "org/repo#1", "--repo", str(self.tmp),
+                                        "--cache-dir", str(self.tmp / "cache"), "--max-input-tokens", "6000", *options])
+
+        def invoke(prompt, model, anchors, **kwargs):
+            self.calls += 1
+            answer = {"findings": [], "dropped": [], "model_usage": {"input_tokens": 10, "output_tokens": 2}}
+            return dict(answer, models=list(reported)) if reported else answer
+        change = source.Change(HEAD, [APP], "org/repo#1")
+        with patch.object(cli, "forge_change", return_value=change), \
+             patch.object(cli, "scan_files", return_value=[]), patch.object(engine, "invoke", side_effect=invoke), \
+             patch.object(cli.drift, "forge", return_value=NO_DRIFT), \
+             patch.object(cli.buildinfo, "version", return_value=version), \
+             patch.dict("os.environ", {"REVIEW_PROVIDER": "claude"}), \
+             patch.object(cli, "post_comment", side_effect=lambda *args, **kwargs: self.posts.append(args[3])):
+            report, _ = cli.run_request(args)
+            cli.publish("org/repo#1", report["head"], report)
+        return report, self.posts[-1]
+
+    def test_a_reported_model_is_named_in_the_report_receipt_and_comment(self):
+        report, body = self.run_review(reported=["claude-sonnet-5-5"])
+        self.assertEqual((report["agent_version"], report["models"], report["provider_default_model"]),
+                         ("v0.11.0", ["claude-sonnet-5-5"], False))
+        self.assertEqual({key: report["receipt"][key] for key in ("agent_version", "models", "provider_default_model")},
+                         {"agent_version": "v0.11.0", "models": ["claude-sonnet-5-5"], "provider_default_model": False})
+        self.assertEqual(report["passes"][0]["models"], ["claude-sonnet-5-5"])
+        self.assertTrue(body.endswith(f"\n\n{LINK} v0.11.0 · Claude Code ` claude-sonnet-5-5 `.\n"), body)
+        self.assertEqual(body.count("pr-agent.assay.guide"), 1)
+
+    def test_a_main_build_and_the_configured_model_when_none_is_reported(self):
+        report, body = self.run_review("--model", "claude-opus-5-5", version="main@c9c6c72")
+        self.assertEqual(report["models"], ["claude-opus-5-5"])
+        self.assertTrue(body.endswith(f"{LINK} main@c9c6c72 · Claude Code ` claude-opus-5-5 `.\n"), body)
+
+    def test_an_unknown_default_model_is_not_guessed(self):
+        for options in ((), ("--model", "auto")):
+            with self.subTest(options=options):
+                report, body = self.run_review(*options, version="dev")
+                self.assertEqual((report["models"], report["provider_default_model"]), ([], True))
+                self.assertTrue(body.endswith(f"{LINK} dev · Claude Code, provider default model.\n"), body)
+
+    def test_a_cache_hit_names_the_model_of_the_cached_answer(self):
+        self.run_review(reported=["claude-sonnet-5-5"])
+        report, body = self.run_review()
+        self.assertEqual((self.calls, report["cache_hit"], report["models"]), (1, True, ["claude-sonnet-5-5"]))
+        self.assertTrue(body.endswith(f"{LINK} v0.11.0 · Claude Code ` claude-sonnet-5-5 `.\n"), body)
+
+    def test_a_review_without_a_model_call_says_so(self):
+        report, body = self.run_review("--max-input-tokens", "1", reported=["claude-sonnet-5-5"])
+        self.assertEqual((report["state"], self.calls, report["models"], report["provider_default_model"]),
+                         ("over-budget", 0, [], False))
+        self.assertTrue(body.endswith(f"{LINK} v0.11.0 · Claude Code, no model call.\n"), body)
+
+    def test_a_configured_model_with_markdown_is_quoted(self):
+        hostile = "m`` @all [x](https://evil.example)"
+        report, body = self.run_review("--model", hostile)
+        self.assertEqual(report["models"], [hostile])
+        last = body.rstrip("\n").rsplit("\n", 1)[1]
+        live = outside_code_spans(last.removeprefix(LINK))
+        for marker in ("@all", "evil.example", "``"):
+            self.assertNotIn(marker, live)
+
+    def test_each_attempt_names_its_models_and_the_request_lists_each_once(self):
+        args = SimpleNamespace(model=None, models_used=[])
+        rows = [{"model_invocations": 1, "state": "called"}, {"model_invocations": 0, "state": "cached"},
+                {"model_invocations": 1, "state": "called"}, {"model_invocations": 1, "state": "failed"},
+                {"model_invocations": 0, "state": "monthly-budget-skipped"}]
+        answers = [{"models": ["claude-sonnet-5-5"]}, {"models": ["claude-haiku-4-5"]},
+                   {"models": ["claude-sonnet-5-5"]}, None, None]
+        for row, answer in zip(rows, answers):
+            cli.note_models(args, row, answer)
+        self.assertEqual([row.get("models") for row in rows],
+                         [["claude-sonnet-5-5"], ["claude-haiku-4-5"], ["claude-sonnet-5-5"], [], None])
+        self.assertEqual(receipt.models_record(args.models_used),
+                         {"models": ["claude-sonnet-5-5", "claude-haiku-4-5"], "provider_default_model": True})
+
+    def test_a_replacement_review_reports_the_models_of_both_attempts(self):
+        first = {"agent_version": "v0.11.0", "model_invocations": 1, "model_usage": None, "provider": "claude",
+                 "models": ["a"], "provider_default_model": False}
+        second = dict(first, models=["b"], provider_default_model=True)
+        combined = cli.account_review_attempts(first, second)
+        self.assertEqual((combined["models"], combined["provider_default_model"]), (["a", "b"], True))
+
+
+class CheckRunTests(unittest.TestCase):
+    def value(self, **receipt_fields):
+        return {"provider": "claude", "state": "reviewed", "head": HEAD, "findings": [], "checks": [], "omitted": [],
+                "receipt": receipt_fields}
+
+    def test_the_check_run_summary_ends_with_the_attribution(self):
+        value = self.value(agent_version="v0.11.0", provider="claude", models=["claude-sonnet-5-5"])
+        title, detail, head = forge_status.facts(value)
+        run = forge_status.github(value, "https://github.com/o/r/pull/1", title, detail, head)
+        self.assertEqual(run["output"]["title"], "reviewed: 0 model findings")
+        self.assertTrue(run["output"]["summary"].endswith(f"\n\n{LINK} v0.11.0 · Claude Code ` claude-sonnet-5-5 `."))
+
+    def test_a_report_without_the_fields_keeps_the_summary_unchanged(self):
+        value = self.value(state="reviewed")
+        title, detail, head = forge_status.facts(value)
+        run = forge_status.github(value, "https://github.com/o/r/pull/1", title, detail, head)
+        self.assertEqual(run["output"]["summary"], f"Assay PR Agent review of {HEAD}\n\n{detail}")
+
+
+class ShepherdTests(unittest.TestCase):
+    def test_a_pushed_repair_names_the_model_that_proposed_it(self):
+        result = SimpleNamespace(models=("claude-sonnet-5-5",))
+        with patch.object(shepherd_worker.buildinfo, "version", return_value="v0.11.0"), \
+             patch.dict("os.environ", {"REVIEW_PROVIDER": "claude", "REVIEW_MODEL": ""}):
+            agent = shepherd_worker.repair_agent("c" * 40, result)
+        self.assertEqual(agent, {"commit": "c" * 40, "agent_version": "v0.11.0", "provider": "claude",
+                                 "models": ["claude-sonnet-5-5"], "provider_default_model": False})
+        line = shepherd_worker.repair_attribution({"repair_agent": agent}, "c" * 40, "repair")
+        self.assertEqual(line, "Repair proposed by [Assay PR Agent](https://pr-agent.assay.guide/) v0.11.0 · "
+                               "Claude Code ` claude-sonnet-5-5 `.")
+        # Only for the repair commit the proposal was recorded for, and never for a merge.
+        self.assertIsNone(shepherd_worker.repair_attribution({"repair_agent": agent}, "d" * 40, "repair"))
+        self.assertIsNone(shepherd_worker.repair_attribution({"repair_agent": agent}, "c" * 40, "merge"))
+        self.assertIsNone(shepherd_worker.repair_attribution({}, "c" * 40, "repair"))
+
+    def test_a_repair_without_a_reported_model_uses_the_setting_or_the_default(self):
+        with patch.object(shepherd_worker.buildinfo, "version", return_value="dev"), \
+             patch.dict("os.environ", {"REVIEW_PROVIDER": "codex", "REVIEW_MODEL": "gpt-5.1-codex"}):
+            agent = shepherd_worker.repair_agent("c" * 40, SimpleNamespace(models=()))
+        self.assertEqual((agent["models"], agent["provider_default_model"]), (["gpt-5.1-codex"], False))
+        with patch.dict("os.environ", {"REVIEW_PROVIDER": "codex", "REVIEW_MODEL": "auto"}):
+            agent = shepherd_worker.repair_agent("c" * 40, SimpleNamespace(models=()))
+        self.assertEqual((agent["models"], agent["provider_default_model"]), ([], True))
+
+    def test_the_notice_carries_the_line_last(self):
+        worker = shepherd_worker.Worker.__new__(shepherd_worker.Worker)
+        notices = []
+        worker.forge = SimpleNamespace(notice=lambda number, body: notices.append(body))
+        worker.queue = SimpleNamespace(usage=lambda job: (1, 100))
+        self.assertTrue(worker.notify(("p", 7, 1), "Pushed repair commit.", footer="Repair proposed by X."))
+        self.assertTrue(notices[0].endswith("Reserved input tokens: 100.\n\nRepair proposed by X."))
+        self.assertTrue(worker.notify(("p", 7, 1), "Stopped."))
+        self.assertTrue(notices[1].endswith("Reserved input tokens: 100."))
+
+
+if __name__ == "__main__":
+    unittest.main()

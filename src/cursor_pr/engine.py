@@ -1318,9 +1318,34 @@ def failure_usage(output):
     return usage if isinstance(usage, dict) else None
 
 
+# A model name as a provider CLI reports it. Anything else in that place is not taken as a name.
+MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/+-]{0,63}")
+MAX_REPORTED_MODELS = 4
+
+
+def reported_models(raw):
+    """The model names one successful provider result reports, if any: Claude Code's `modelUsage` keys and the
+    Cursor CLI's `Auto routed to` notice. Codex reports none. Each name must look like a model ID."""
+    try:
+        value = json.loads(raw)
+        text = value.get("result")
+        usage = value.get("modelUsage")
+    except (ValueError, AttributeError, RecursionError):
+        return []
+    names = list(usage) if isinstance(usage, dict) else []
+    if isinstance(text, str) and (routed := re.match(r"^> Auto routed to ([^\r\n]+)\r?\n", text.strip())):
+        names.append(routed.group(1).strip())
+    found = []
+    for name in names:
+        if isinstance(name, str) and MODEL_NAME.fullmatch(name) and name not in found:
+            found.append(name)
+    return found[:MAX_REPORTED_MODELS]
+
+
 def invoke(prompt, model, anchors, limit=MAX_FINDINGS, timeout=120, *, verification=False, parse=None,
            explain_dropped=False, first_pass_keys=()):
-    """One call of the provider CLI. `parse` reads an answer that is not a list of findings."""
+    """One call of the provider CLI. `parse` reads an answer that is not a list of findings. A dict answer
+    carries the model names the provider reported, if any, under `models`."""
     global started
     backend = provider()
     label = LABELS[backend]
@@ -1410,12 +1435,17 @@ def invoke(prompt, model, anchors, limit=MAX_FINDINGS, timeout=120, *, verificat
         raise ModelFailure(f"{label} exited {response.returncode}: {reason}. No retry was made.")
     try:
         if parse is not None:
-            return parse(response.stdout, anchors)
-        return parse_answer(response.stdout, anchors, limit, verification=verification, explain_dropped=explain_dropped,
-                            first_pass_keys=first_pass_keys)
+            result = parse(response.stdout, anchors)
+        else:
+            result = parse_answer(response.stdout, anchors, limit, verification=verification,
+                                  explain_dropped=explain_dropped, first_pass_keys=first_pass_keys)
     except (ReviewError, ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError) as err:
         raise ModelFailure(f"{label} returned an invalid review: " + type(err).__name__,
                             failure_usage(response.stdout)) from err
+    if isinstance(result, dict) and (reported := reported_models(response.stdout)):
+        # Cached with the answer, so a cache hit names the model that wrote it.
+        result["models"] = reported
+    return result
 
 
 def review(prompt, model, anchors, cache, source, *, limit=MAX_FINDINGS, timeout=120, originals=None,

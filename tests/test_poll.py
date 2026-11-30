@@ -1,6 +1,7 @@
 from contextlib import closing
 import json
 import os
+import re
 import sqlite3
 import subprocess
 from datetime import datetime, timezone
@@ -11,7 +12,7 @@ from unittest.mock import patch
 
 import httpx
 
-from cursor_pr import history
+from cursor_pr import buildinfo, history
 from cursor_pr.config import load_config, project_from
 from cursor_pr.discovery import is_request, public_gitlab_request
 from cursor_pr.poll import Jobs, cycle, run_review
@@ -267,5 +268,12 @@ print(json.dumps(dict(type='result',subtype='success',is_error=False,
         self.assertEqual(posts.read_text().count("Rejection details for request 82."), 2)
         self.assertEqual(posts.read_text().count("No findings failed the citation or quote checks in this rerun."), 2)
         self.assertEqual(posts.read_text().count("Skipped Cursor"),2)
-        self.assertEqual(posts.read_text().count("Review by [Assay PR Agent](https://pr-agent.assay.guide/)."), 8)
+        footers = [line for line in posts.read_text().splitlines() if "pr-agent.assay.guide" in line]
+        self.assertEqual(len(footers), 8)
+        # The image's build record names the version; the stub CLI reports no model and none is configured.
+        version = re.escape(buildinfo.version())
+        for line in footers:
+            self.assertRegex(line, rf"^Review by \[Assay PR Agent\]\(https://pr-agent\.assay\.guide/\) {version} · Cursor Agent, "
+                                   r"(provider default model|no model call)\.$")
+        self.assertEqual(sum(line.endswith(", no model call.") for line in footers), 2)
         self.assertNotIn("the-pr-agent", posts.read_text())

@@ -30,9 +30,10 @@ class RepairTest(unittest.TestCase):
         return subprocess.run(["git", "-C", str(self.repo), *args], check=True,
                               input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
 
-    def propose(self, edit=None, **kwargs):
+    def propose(self, edit=None, *, reported=None, **kwargs):
         raw = json.dumps(dict(type="result", subtype="success", is_error=False,
-                              result=json.dumps(self.edit if edit is None else edit), usage={"input_tokens": 99}))
+                              result=json.dumps(self.edit if edit is None else edit), usage={"input_tokens": 99},
+                              **({"modelUsage": reported} if reported else {})))
 
         def answer(prompt, model, anchors, *, timeout, parse):
             self.assertIn("return 1", prompt)
@@ -55,6 +56,12 @@ class RepairTest(unittest.TestCase):
         self.git("apply", "--check", "-", data=result.patch)
         self.assertEqual(b"", self.git("status", "--porcelain"))
         self.reserve.assert_called_once_with(200)
+
+    def test_a_proposal_names_the_models_the_provider_reported(self):
+        self.assertEqual(self.propose().models, ())
+        self.reserve.reset_mock()
+        result = self.propose(reported={"claude-sonnet-5-5": {"inputTokens": 99}, "`bad`": {}})
+        self.assertEqual((result.status, result.models), ("proposed", ("claude-sonnet-5-5",)))
 
     def test_excluded_trigger_cannot_fund_edit_to_captured_companion(self):
         self.git("config", "core.filemode", "true")

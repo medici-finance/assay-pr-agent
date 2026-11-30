@@ -39,7 +39,7 @@ from .engine import (MAX_FINDINGS, ModelFailure, fit_verification, merge_finding
 from .source import (AutomaticIneligible, ForgeCommentError, ReviewError, automatic_git_change, automatic_snapshot,
                      ci_refs, classify_absent, commit, forge_change, local_change, open_change, post_comment,
                      receipt_state, replacement_receipt, valid_sha, withheld_identifiers)
-from . import guidance_target, native_rerun, visual
+from . import buildinfo, guidance_target, native_rerun, visual
 
 
 MAX_DEGRADED_ROWS = 50
@@ -310,16 +310,41 @@ def run_attempt(row, prompt, anchors, args, source, *, cap, timeout, originals=N
         row.update(state="failed", model_invocations=engine.started - before)
         if row["model_invocations"] and err.usage is not None:
             row["model_usage"] = err.usage
+        note_models(args, row, None)
         return None, str(err), err.interrupted
     except (ReviewError, OSError, ValueError, KeyError, TypeError, AttributeError,
             subprocess.TimeoutExpired, yaml.YAMLError) as err:
         row.update(state="failed", model_invocations=engine.started - before)
+        note_models(args, row, None)
         return None, str(err) if isinstance(err, ReviewError) else type(err).__name__, False
     row.update(state="cached" if cached else "called", model_invocations=engine.started - before)
+    note_models(args, row, answer)
     usage = answer.get("model_usage", answer.get("cursor_usage"))
     if not cached and usage is not None:
         row["model_usage"] = usage
     return answer, None, False
+
+
+def configured_model(args):
+    """The model named in the settings, or None for the provider's default (`auto` included)."""
+    model = (getattr(args, "model", None) or "").strip()
+    return model if model and model.lower() != "auto" else None
+
+
+def note_models(args, row, answer):
+    """Record the models an attempt used on its row and for the request: the names the provider reported for
+    the answer (kept with a cached answer), else the configured model, else the provider's unnamed default.
+    An attempt that called no provider and reused no answer used no model."""
+    if not (row.get("model_invocations") or row.get("state") in ("called", "cached")):
+        return
+    names = [name for name in (answer or {}).get("models") or () if isinstance(name, str) and name]
+    if not names and (configured := configured_model(args)):
+        names = [configured]
+    row["models"] = names
+    used = getattr(args, "models_used", None)
+    if used is None:
+        used = args.models_used = []
+    used.extend(names or [None])
 
 
 def attempt_record(row):
@@ -923,11 +948,11 @@ def render_publication(format_summary, report, max_bytes):
         fitted_cost = cost
         text = format_summary([cost, coverage])
 
-    fitted_footer = comment_text(receipt.footer([fitted_cost, coverage]))
+    fitted_footer = comment_text(receipt.footer([fitted_cost, coverage], report["receipt"]))
     content = text.removesuffix(fitted_footer)
-    text = content + comment_text(receipt.footer([cost, coverage]))
+    text = content + comment_text(receipt.footer([cost, coverage], report["receipt"]))
     legacy_body = receipt.dedupe_body(format_summary([]), report)
-    visible = content + comment_text(receipt.footer([coverage]))
+    visible = content + comment_text(receipt.footer([coverage], report["receipt"]))
     return text, {"dedupe_body": visible, "legacy_dedupe_body": legacy_body}
 
 
@@ -1080,7 +1105,7 @@ def publish(address, head, report, *, project=None, state=None, recovery=None):
     extra_label = "Not reviewed" if failed_coverage else "Not reviewed (token limit)"
     extra = [f"- {extra_label}: {extra_coverage} more files"] if extra_coverage else []
     def format_comment(lines):
-        footer = receipt.footer(lines)
+        footer = receipt.footer(lines, report.get("receipt"))
         text = comment_text(intro + coverage + extra + header + findings + body + outside + footer)
         # The forge helper refuses a body over 16 KiB: shorten rather than lose the whole comment.
         if tier == "regular" and findings and size_of(text) > FORGE_COMMENT_BYTES:
@@ -1636,6 +1661,9 @@ def execute_review(args, verification_resources):
         prepared = claim_head(args, change.head, provider=providers.provider)
         if prepared is not None:
             report, code = json.loads(prepared)
+            # A replay keeps the version and models it was prepared with, or the plain footer of a report
+            # prepared before they were recorded: this process called no model for it.
+            args.prepared_replay = True
             return report, code
 
     # A visual review reports no findings, so a cap that is set wrongly is not its problem.
@@ -2114,7 +2142,8 @@ def visual_review(args, change, files, all_files, checks, static, qualgen, drift
             counts["failed"] = len(shown)
             return dict(report, state="model-unavailable", error=error), 2
         counts["reviewed"] = len(shown)
-        report.update({name: value for name, value in answer.items() if name not in ("model_usage", "cursor_usage")}, cache_hit=row["state"] == "cached")
+        report.update({name: value for name, value in answer.items() if name not in ("model_usage", "cursor_usage", "models")},
+                      cache_hit=row["state"] == "cached")
     incomplete = bool(omitted or any(c["state"] != "complete" for c in [*checks, *static.values()]))
     report["state"] = "partial" if incomplete else ("reviewed" if has_text else "empty")
     return report, 2 if incomplete else 0
@@ -2125,6 +2154,11 @@ def account_review_attempts(result, other):
     calls = result["model_invocations"] + other["model_invocations"]
     usage = total_usage(attempt for attempt in (result, other) if attempt.get("model_usage") is not None)
     combined = dict(result, model_invocations=calls, model_usage=usage)
+    if "agent_version" in result and "models" in other:
+        # Request-wide, like the call totals: each posted comment names only its own head's models.
+        combined.update(receipt.models_record([*result.get("models", ()), *other["models"],
+                                       *([None] if result.get("provider_default_model")
+                                         or other.get("provider_default_model") else [])]))
     if result["provider"] == "cursor":
         combined.update(cursor_invocations=calls, cursor_usage=usage)
     return combined
@@ -2200,6 +2234,7 @@ def run_request(args):
 
 def review_and_publish(args, *, replacement=False, keep_original=False):
     args.outcome_evidence = args.outcome_seen = None
+    args.models_used, args.prepared_replay = [], False
     report, code = execute(args)
     # Counts come only from this run's ledger commit after the post.
     report.pop("outcomes", None)
@@ -2237,6 +2272,10 @@ def finish_request(args, report, code, *, replacement=False, diagnostic_only=Fal
     # answer from a new worker can also have leaked its model_usage into that older report.
     if "model_invocations" not in report:
         report.update(model_invocations=report.get("cursor_invocations"), model_usage=report.get("cursor_usage"))
+    if "help" not in report and not getattr(args, "prepared_replay", False):
+        # Saved with a prepared publication, so a restart posts the same footer.
+        report.setdefault("agent_version", buildinfo.version())
+        report.update(receipt.models_record(getattr(args, "models_used", None)))
     preparation_error = None
     if args.post:
         confirm_publication(args, report, code)

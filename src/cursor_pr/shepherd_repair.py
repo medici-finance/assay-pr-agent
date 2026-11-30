@@ -1,5 +1,5 @@
 """Propose a small repair against immutable Git blobs for independent worker publication."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 from pathlib import Path
 import re
@@ -39,6 +39,8 @@ class Proposal:
     path: str = ""
     content: bytes = b""
     patch: bytes = b""
+    # The model names the provider reported for the call, if it reported any.
+    models: tuple = ()
 
 
 def eligible(path):
@@ -247,8 +249,13 @@ def propose(repo, *, base, head, evidence, model, max_input_tokens, reserve, all
     if cost > max_input_tokens or not reserve(cost):
         return Proposal("over-budget", cost)
     try:
+        reported = []
+
+        def reading(raw, anchors):
+            reported[:] = engine.reported_models(raw)
+            return parse(raw, anchors)
         with providers.cursor_account():
-            edit, usage = engine.invoke(prompt, model, {}, timeout=120, parse=parse)
+            edit, usage = engine.invoke(prompt, model, {}, timeout=120, parse=reading)
     except (ReviewError, ValueError, OSError, subprocess.SubprocessError) as error:
         return Proposal("unavailable", cost, getattr(error, "usage", None))
-    return render(edit, sources, cost, usage)
+    return replace(render(edit, sources, cost, usage), models=tuple(reported))

@@ -508,7 +508,7 @@ def comment(report, evidence=(), *, receipt_lines=()):
         body += ["", f"{label} could not complete the review."]
     else:
         body += ["", "No changed file has text the model can read."]
-    footer = receipt.footer(receipt_lines)
+    footer = receipt.footer(receipt_lines, report.get("receipt"))
     diff_map = report.get("map", {})
     # Each list names what was kept from the model or is named nowhere else: a file outside the
     # review, one its own header kept back, one sent without text and not known to be code, a
