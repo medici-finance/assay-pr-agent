@@ -1,0 +1,23 @@
+{
+ "schema": "review-bench-case/v1",
+ "id": "regular-off-by-one",
+ "split": "development",
+ "family": "synthetic-off-by-one",
+ "about": "A loop bound moved one past the end of the list: a true regression.",
+ "commands": [
+  "regular",
+  "mid",
+  "max"
+ ],
+ "source": {
+  "files": {
+   "base": {
+    "app.py": "def last_items(items, count):\n    result = []\n    for i in range(len(items) - count, len(items)):\n        result.append(items[i])\n    return result\n"
+   },
+   "head": {
+    "app.py": "def last_items(items, count):\n    result = []\n    for i in range(len(items) - count, len(items) + 1):\n        result.append(items[i])\n    return result\n"
+   },
+   "message": "Include the last item"
+  }
+ }
+}

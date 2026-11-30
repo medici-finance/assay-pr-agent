@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "review-bench-suite/v1",
+  "title": "review-bench suite",
+  "description": "One split of cases: cases/, labels/ and, for development only, stubs/ beside this file.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "split", "version"],
+  "properties": {
+    "schema": {"const": "review-bench-suite/v1"},
+    "split": {"enum": ["development", "holdout"]},
+    "version": {"type": "string", "minLength": 1, "maxLength": 80, "description": "Changes whenever a case is added, retired or relabelled. Scores are compared only within one version."},
+    "about": {"type": "string", "maxLength": 4000},
+    "imports": {
+      "type": "array",
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["path", "format"],
+        "properties": {
+          "path": {"type": "string", "minLength": 1},
+          "format": {"const": "security-fixture/v0"},
+          "family": {"type": "string"}
+        }
+      }
+    }
+  }
+}

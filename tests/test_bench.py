@@ -1,0 +1,372 @@
+import argparse
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from cursor_pr import bench, cli, monthly_budget
+
+ROOT = Path(__file__).resolve().parents[1]
+DEVELOPMENT = ROOT / "bench" / "development"
+SYNTHETIC = ["regular-off-by-one", "regular-benign-rename", "claims-tests-claimed-no-tests", "claims-tests-present",
+             "security-argument-injection-flagged-by-a-scanner", "security-scanner-false-alarm-dismissed"]
+CANARY = "LABEL-CANARY-7f3c"
+
+
+def git(repo, *args):
+    return subprocess.check_output(["git", "-C", str(repo), "-c", "user.name=T", "-c", "user.email=t@example.org",
+                                    "-c", "commit.gpgsign=false", *args], text=True).strip()
+
+
+def run(*argv):
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = bench.main(list(argv))
+    return code, out.getvalue(), err.getvalue()
+
+
+def options(**changes):
+    values = dict(mode="stub", model=None, max_input_tokens=None, history_signals=False, pre_existing_advisories=False,
+                  repositories={}, cache_dir=None)
+    values.update(changes)
+    return argparse.Namespace(**values)
+
+
+def write_suite(directory, cases, labels, stubs=(), split="development", version="1"):
+    directory = Path(directory)
+    for name in ("cases", "labels", "stubs"):
+        (directory / name).mkdir(parents=True, exist_ok=True)
+    (directory / "suite.json").write_text(json.dumps({"schema": bench.SUITE, "split": split, "version": version}))
+    for kind, rows, key in (("cases", cases, "id"), ("labels", labels, "case"), ("stubs", stubs, "case")):
+        for row in rows:
+            (directory / kind / f"{row[key]}.json").write_text(json.dumps(row))
+    return directory
+
+
+def case(ident, split="development", **changes):
+    row = {"schema": bench.CASE, "id": ident, "split": split, "commands": ["regular"],
+           "source": {"files": {"base": {"a.py": "x = 1\n"}, "head": {"a.py": "x = 2\n"}}}}
+    row.update(changes)
+    return row
+
+
+def label(ident, **changes):
+    return {"schema": bench.LABEL, "case": ident, "defects": [], **changes}
+
+
+class SuiteTests(unittest.TestCase):
+    def test_the_development_suite_is_valid_and_wholly_development(self):
+        suite = bench.load_suite(DEVELOPMENT)
+        self.assertEqual(suite.split, "development")
+        self.assertTrue({"security-argument-injection-flagged-by-a-scanner", "regular-off-by-one",
+                         "pr-117-follow-up", "pre-existing-and-regression"} <= suite.cases.keys())
+        for ident, row in suite.cases.items():
+            with self.subTest(case=ident):
+                self.assertEqual(row["split"], "development")
+                self.assertIn(ident, suite.labels)
+                # What only the scorer may read never sits in a case.
+                self.assertFalse({"defects", "expected", "labels", "later_fix", "stub_answer", "answers"} & row.keys())
+        self.assertEqual(suite.roster(), bench.load_suite(DEVELOPMENT).roster())
+
+    def test_the_schema_files_carry_the_versions_the_loader_checks(self):
+        for kind, name in (("case", bench.CASE), ("label", bench.LABEL), ("stub", bench.STUB), ("suite", bench.SUITE)):
+            self.assertEqual(bench.schema(kind)["$id"], name)
+
+    def test_a_case_with_a_label_field_or_an_unsafe_path_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write_suite(tmp, [case("a", defects=[])], [label("a")])
+            with self.assertRaisesRegex(bench.BenchError, "Additional properties"):
+                bench.load_suite(tmp)
+        for path in ("../escape.py", ".git/config", "/abs.py", "a/../b.py"):
+            with self.subTest(path=path), tempfile.TemporaryDirectory() as tmp:
+                write_suite(tmp, [case("a", source={"files": {"base": {}, "head": {path: "x"}}})], [label("a")])
+                with self.assertRaises(bench.BenchError):
+                    bench.load_suite(tmp)
+
+    def test_splits_labels_and_stubs_must_agree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write_suite(tmp, [case("a", split="holdout")], [label("a")])
+            with self.assertRaisesRegex(bench.BenchError, "marked holdout in a development suite"):
+                bench.load_suite(tmp)
+        with tempfile.TemporaryDirectory() as tmp:
+            write_suite(tmp, [case("a")], [])
+            with self.assertRaisesRegex(bench.BenchError, "has no label"):
+                bench.load_suite(tmp)
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = {"schema": bench.STUB, "case": "a", "answers": {"regular": ["x"]}}
+            write_suite(tmp, [case("a", split="holdout")], [label("a")], [stub], split="holdout")
+            with self.assertRaisesRegex(bench.BenchError, "holdout suite holds no stub"):
+                bench.load_suite(tmp)
+
+    def test_a_holdout_is_never_replayed_with_stubs_and_real_mode_needs_a_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write_suite(tmp, [case("a", split="holdout")], [label("a")], split="holdout")
+            code, _, err = run("run", "--suite", tmp)
+            self.assertEqual(code, 2)
+            self.assertIn("holdout suite is scored only with --real", err)
+            code, _, err = run("run", "--suite", tmp, "--real")
+            self.assertEqual(code, 2)
+            self.assertIn("--real requires --token-cap", err)
+
+
+class StubRunTests(unittest.TestCase):
+    def test_the_seeded_cases_score_as_their_stubs_answer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            argv = ["run", "--suite", str(DEVELOPMENT), "--stub", "--out", tmp]
+            for name in SYNTHETIC:
+                argv += ["--case", name]
+            code, out, _ = run(*argv)
+            self.assertEqual(code, 0, out)
+            results = json.loads((Path(tmp) / "results.json").read_text())
+            self.assertEqual((Path(tmp) / "scorecard.md").read_text(), out)
+        card = results["scorecard"]
+        self.assertEqual(results["mode"], "stub")
+        self.assertEqual((card["regular"]["tp"], card["regular"]["fp"], card["regular"]["fn"]), (1, 0, 0))
+        self.assertEqual((card["regular"]["benign_runs"], card["regular"]["benign_runs_with_findings"]), (3, 0))
+        self.assertEqual((card["mid"]["tp"], card["max"]["tp"]), (1, 1))
+        self.assertEqual((card["security"]["tp"], card["security"]["fp"]), (1, 0))
+        self.assertEqual(card["security"]["security_candidates"], {"agreed": 2, "labelled": 2})
+        self.assertEqual(card["visual"]["assertions"], {"passed": 4, "failed": 0})
+        self.assertEqual({k: card["advisory:claim-checks"][k] for k in ("tp", "fp", "fn", "benign_controls_flagged")},
+                         {"tp": 1, "fp": 0, "fn": 0, "benign_controls_flagged": 0})
+        for row in results["runs"]:
+            with self.subTest(case=row["case"], command=row["command"]):
+                self.assertEqual(row["outcome"], "reviewed")
+                self.assertEqual(row["cache"], "fresh")
+                self.assertEqual(row["scanners"], "frozen")
+                self.assertEqual(len(row["calls"]), row["model_invocations"])
+                self.assertTrue(row["reported_usage"]["input"] > 0)
+        self.assertEqual(card["regular"]["unmetered"], 0)
+
+    def test_advisories_off_by_default_are_shown_as_not_run_and_scored_when_asked(self):
+        argv = ["run", "--suite", str(DEVELOPMENT), "--case", "history-revert-hotspot", "--case",
+                "pre-existing-and-regression", "--command", "regular"]
+        with tempfile.TemporaryDirectory() as tmp:
+            run(*argv, "--out", tmp)
+            off = json.loads((Path(tmp) / "results.json").read_text())["scorecard"]
+        with tempfile.TemporaryDirectory() as tmp:
+            run(*argv, "--history-signals", "--pre-existing-advisories", "--out", tmp)
+            on = json.loads((Path(tmp) / "results.json").read_text())["scorecard"]
+        for kind in ("advisory:history-signals", "advisory:pre-existing-model"):
+            with self.subTest(kind=kind):
+                self.assertEqual((off[kind]["ran"], off[kind]["tp"], off[kind]["fn"]), (0, 0, 1))
+                self.assertEqual((on[kind]["ran"], on[kind]["tp"], on[kind]["fn"]), (1, 1, 0))
+        # The regression beside the pre-existing defect is still the review's finding.
+        self.assertEqual((on["regular"]["tp"], on["regular"]["fp"]), (1, 0))
+
+    def test_skipped_and_failed_runs_stay_in_the_denominators(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = case("unmapped", source={"git": {"repository": "elsewhere", "base": "a" * 40, "head": "b" * 40}})
+            write_suite(tmp, [missing, case("fine")],
+                        [label("unmapped", defects=[{"id": "D1", "path": "a.py", "lines": [1, 1]}]),
+                         label("fine", defects=[{"id": "D1", "path": "a.py", "lines": [1, 1]}])])
+            code, _, _ = run("run", "--suite", tmp, "--out", str(Path(tmp) / "out"))
+            results = json.loads((Path(tmp) / "out" / "results.json").read_text())
+        self.assertEqual(code, 0)
+        row = results["scorecard"]["regular"]
+        self.assertEqual(row["runs"], 2)
+        self.assertEqual(row["outcomes"], {"reviewed": 1, "skipped": 1})
+        self.assertEqual(row["completed"], 1)
+        self.assertEqual((row["defects"], row["tp"], row["fn"], row["recall"]), (2, 0, 2, 0.0))
+        skipped = next(r for r in results["runs"] if r["case"] == "unmapped")
+        self.assertIn("--repository NAME=PATH", skipped["reason"])
+
+    def test_the_token_cap_skips_calls_and_says_so(self):
+        suite = bench.load_suite(DEVELOPMENT)
+        allowance = bench.Allowance(10)
+        with tempfile.TemporaryDirectory() as tmp:
+            record = bench.run_case(suite.cases["regular-off-by-one"], suite.labels["regular-off-by-one"],
+                                    suite.stubs["regular-off-by-one"], "regular", options(), tmp, allowance)
+        self.assertEqual(record["outcome"], "model-unavailable")
+        self.assertEqual(record["calls"], [])
+        self.assertEqual(record["passes"], [{"name": "review", "state": "monthly-budget-skipped"}])
+        self.assertEqual((record["score"]["tp"], record["score"]["fn"]), (0, 1))
+        self.assertEqual(allowance.spent, 0)
+
+
+class IsolationTests(unittest.TestCase):
+    def source_repository(self, tmp):
+        source = Path(tmp) / "source"
+        source.mkdir()
+        git(source, "init", "-q", "-b", "main")
+        (source / "a.py").write_text("def f(x):\n    return x\n")
+        git(source, "add", ".")
+        git(source, "commit", "-qm", "base")
+        base = git(source, "rev-parse", "HEAD")
+        (source / "a.py").write_text("def f(x):\n    return x + 1\n")
+        git(source, "commit", "-qam", "change")
+        head = git(source, "rev-parse", "HEAD")
+        # The later fix, and what was learnt after the review, must stay out of the replay.
+        (source / "a.py").write_text(f"def f(x):\n    return x  # {CANARY}\n")
+        git(source, "commit", "-qam", f"Fix it {CANARY}")
+        git(source, "tag", "later-fix")
+        return source, base, head, git(source, "rev-parse", "HEAD")
+
+    def test_the_reviewer_sees_neither_labels_nor_anything_after_the_head(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source, base, head, fix = self.source_repository(tmp)
+            row = case("replay", source={"git": {"repository": "origin", "base": base, "head": head}},
+                       context={"target_is_default_branch": True}, commands=["regular", "max", "security", "visual"])
+            repo, got_base, got_head = bench.materialize(row, Path(tmp) / "replay", {"origin": source})
+            self.assertEqual((got_base, got_head), (base, head))
+            self.assertNotEqual(subprocess.run(["git", "-C", str(repo), "cat-file", "-e", fix], capture_output=True).returncode, 0)
+            self.assertEqual(git(repo, "for-each-ref", "--format=%(refname)"),
+                             "refs/remotes/origin/HEAD\nrefs/remotes/origin/main")
+            self.assertNotIn(CANARY, git(repo, "log", "--all", "--format=%B"))
+
+            suite = write_suite(Path(tmp) / "suite", [row], [label("replay", defects=[
+                {"id": "D1", "path": "a.py", "lines": [2, 2], "note": CANARY}], later_fix={"commit": fix, "why": CANARY})])
+            prompts = []
+            review = cli.review
+
+            def spy(prompt, *args, **kwargs):
+                prompts.append(prompt)
+                return review(prompt, *args, **kwargs)
+
+            with patch.object(cli, "review", side_effect=spy):
+                code, _, _ = run("run", "--suite", str(suite), "--repository", f"origin={source}",
+                                 "--command", "regular", "--command", "max", "--command", "security",
+                                 "--command", "visual")
+        self.assertEqual(code, 0)
+        self.assertGreaterEqual(len(prompts), 4)
+        for prompt in prompts:
+            self.assertNotIn(CANARY, prompt)
+            self.assertIn("return x + 1", prompt)
+
+    def test_no_forge_credential_or_setting_reaches_a_review(self):
+        operator = {"PATH": "/usr/bin", "HOME": "/home/x", "GITHUB_TOKEN": "t", "GH_TOKEN": "t", "GITLAB_TOKEN": "t",
+                    "REVIEW_PROJECTS": "[]", "REVIEW_FORGE_PROJECT": "{}", "REVIEW_GITLAB_TOKEN": "t",
+                    "REVIEW_GITHUB_PRIVATE_KEY": "k", "CURSOR_REVIEW_POLLER_CHILD": "1", "REVIEW_INLINE_COMMENTS": "1",
+                    "REVIEW_HISTORY_SIGNALS": "1", "CURSOR_API_KEY": "c", "ANTHROPIC_API_KEY_FILE": "/k",
+                    "REVIEW_PROVIDER": "claude", "REVIEW_MODEL": "m", "REVIEW_STATE_DIR": "/s"}
+        stub = bench.review_env("stub", operator, Path("/tmp/state"), Path("/tmp/shim"))
+        self.assertEqual(stub, {"PATH": "/tmp/shim" + os.pathsep + "/usr/bin", "HOME": "/home/x",
+                                "REVIEW_PROVIDER": "cursor", "REVIEW_STATE_DIR": "/tmp/state"})
+        real = bench.review_env("real", operator, Path("/tmp/state"), Path("/tmp/shim"))
+        self.assertEqual(real, {"PATH": "/usr/bin", "HOME": "/home/x", "CURSOR_API_KEY": "c", "ANTHROPIC_API_KEY_FILE": "/k",
+                                "REVIEW_PROVIDER": "claude", "REVIEW_MODEL": "m", "REVIEW_STATE_DIR": "/s"})
+
+    def test_a_forge_read_or_write_fails_the_run_instead_of_reaching_a_forge(self):
+        suite = bench.load_suite(DEVELOPMENT)
+
+        def execute(args):
+            cli.publish("org/repo#1", "a" * 40, {})
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(cli, "execute", side_effect=execute):
+            record = bench.run_case(suite.cases["regular-off-by-one"], suite.labels["regular-off-by-one"], None,
+                                    "regular", options(), tmp, bench.Allowance(None))
+        self.assertEqual(record["outcome"], "failed")
+        self.assertIn("never reads from or writes to a forge", record["reason"])
+
+
+class RealModeTests(unittest.TestCase):
+    """--real with a provider CLI that only records its prompts: the cap and the monthly allowance hold."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.calls = self.root / "calls"
+        shim = self.root / "bin" / "cursor-agent"
+        shim.parent.mkdir()
+        answer = json.dumps({"review": {"key_issues_to_review": []}})
+        shim.write_text("#!/usr/bin/env python3\nimport json,sys\n"
+                        f"open({str(self.calls)!r}, 'a').write(sys.stdin.read()[:20] + '\\n')\n"
+                        f"print(json.dumps(dict(type='result', subtype='success', is_error=False, result={answer!r})))\n")
+        shim.chmod(0o700)
+        self.state = self.root / "state"
+        self.state.mkdir()
+        env = patch.dict(os.environ, {"PATH": str(shim.parent) + os.pathsep + os.environ["PATH"],
+                                      "REVIEW_PROVIDER": "cursor", "REVIEW_STATE_DIR": str(self.state)})
+        env.start()
+        self.addCleanup(env.stop)
+        for name in ("CURSOR_API_KEY", "REVIEW_AUTH_MODE", "REVIEW_CURSOR_TEAM_ID", monthly_budget.ENV):
+            os.environ.pop(name, None)
+
+    def bench(self, *extra):
+        out = self.root / f"out{len(list(self.root.glob('out*')))}"
+        code, _, err = run("run", "--suite", str(DEVELOPMENT), "--real", "--case", "regular-off-by-one",
+                           "--case", "regular-benign-rename", "--command", "regular", "--out", str(out), *extra)
+        self.assertEqual(code, 0, err)
+        return json.loads((out / "results.json").read_text())
+
+    def calls_made(self):
+        return len(self.calls.read_text().splitlines()) if self.calls.exists() else 0
+
+    def test_the_cap_stops_calls_and_unmetered_runs_are_counted(self):
+        results = self.bench("--token-cap", "2000")
+        self.assertEqual(self.calls_made(), 1)
+        self.assertEqual(results["scorecard"]["regular"]["outcomes"], {"model-unavailable": 1, "reviewed": 1})
+        # The provider reported no usage: the run that called it is unmetered, not left out.
+        self.assertEqual(results["scorecard"]["regular"]["unmetered"], 1)
+        self.assertLessEqual(results["estimated_input_tokens_sent"], 2000)
+
+    def test_the_monthly_allowance_is_debited_and_respected(self):
+        os.environ[monthly_budget.ENV] = "2000"
+        self.bench("--token-cap", "100000")
+        self.assertEqual(self.calls_made(), 1)
+        self.assertTrue((self.state / monthly_budget.NAME).exists())
+        # The allowance is spent for the month: a second run makes no call at all.
+        results = self.bench("--token-cap", "100000")
+        self.assertEqual(self.calls_made(), 1)
+        self.assertEqual(results["scorecard"]["regular"]["outcomes"], {"model-unavailable": 2})
+
+
+class ScoringTests(unittest.TestCase):
+    def test_a_finding_counts_once_near_its_defect(self):
+        defects = [{"id": "D1", "path": "a.py", "lines": [10, 12]}, {"id": "D2", "path": "a.py", "lines": [40, 40]}]
+        findings = [{"path": "a.py", "line": 14, "end_line": 14}, {"path": "a.py", "line": 11},
+                    {"path": "b.py", "line": 40}, {"path": "a.py", "line": 50}]
+        pairs, extra, missed = bench.match(findings, defects)
+        self.assertEqual([(d["id"], f["line"]) for d, f in pairs], [("D1", 14)])
+        self.assertEqual(len(extra), 3)
+        self.assertEqual([d["id"] for d in missed], ["D2"])
+
+    def test_assertions_read_dotted_fields(self):
+        report = {"state": "reviewed", "map": {"files": [{"path": "a"}, {"path": "b"}]}, "coverage": {"reviewed": 2}}
+        self.assertTrue(bench.assertion(report, {"field": "map.files[*].path", "contains": "b"}))
+        self.assertFalse(bench.assertion(report, {"field": "map.files[*].path", "contains": "c"}))
+        self.assertTrue(bench.assertion(report, {"field": "coverage.reviewed", "at_least": 2}))
+        self.assertFalse(bench.assertion(report, {"field": "missing", "equals": None}))
+        self.assertFalse(bench.assertion(None, {"field": "state", "at_most": 1}))
+
+    def test_external_results_are_scored_and_a_missing_case_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write_suite(Path(tmp) / "suite", [case("a"), case("b")],
+                        [label("a", defects=[{"id": "D1", "path": "a.py", "lines": [1, 1]}]),
+                         label("b", defects=[{"id": "D1", "path": "a.py", "lines": [1, 1]}])])
+            external = Path(tmp) / "ext"
+            external.mkdir()
+            (external / "a.json").write_text(json.dumps({"findings": [{"path": "a.py", "line": 1}],
+                                                         "usage": {"input": 100, "output": 10}}))
+            suite = bench.load_suite(Path(tmp) / "suite")
+            runs = bench.external_runs(suite, "other", external, ["regular"])
+        card = bench.scorecard(runs)["external:other"]
+        self.assertEqual(card["outcomes"], {"missing": 1, "reviewed": 1})
+        self.assertEqual((card["tp"], card["fn"], card["recall"], card["reported_tokens_per_metered_review"]),
+                         (1, 1, 0.5, 110.0))
+
+    def test_compare_refuses_another_roster_and_reports_changes(self):
+        def results(digest, tp):
+            return {"schema": bench.RESULTS, "suite": {"digest": digest}, "mode": "real", "agent_version": "v",
+                    "scorecard": {"regular": {"tp": tp, "fp": 0, "outcomes": {"reviewed": 1}}}}
+        with self.assertRaisesRegex(bench.BenchError, "different rosters"):
+            bench.compare(results("x", 1), results("y", 1))
+        self.assertEqual(bench.compare(results("x", 1), results("x", 2))["changes"],
+                         {"regular": {"tp": {"baseline": 1, "candidate": 2}}})
+
+    def test_an_out_directory_with_files_is_refused_before_anything_runs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "results.json").write_text("{}")
+            code, _, err = run("run", "--suite", str(DEVELOPMENT), "--out", tmp)
+        self.assertEqual(code, 2)
+        self.assertIn("not an empty directory", err)
+
+
+if __name__ == "__main__":
+    unittest.main()

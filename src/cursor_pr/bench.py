@@ -1,0 +1,928 @@
+"""review-bench: replay frozen cases through a review command offline and score what it reports (#114).
+
+A suite is one split, development or holdout, in a directory of its own: `suite.json`, then `cases/`
+(what the reviewer may see), `labels/` (what only the scorer reads) and, for development only,
+`stubs/` (deterministic provider answers). Each case is replayed in a fresh repository built from its
+frozen files, or fetched from a local Git repository by commit so that only the ancestry of its base
+and head exists there, with fresh caches and state. The review runs in local mode: no forge address,
+no forge credential and no publication, so nothing is ever posted. The scorer then reads the JSON
+report beside the label.
+
+`--stub` answers every provider call from the case's stub file and calls no model. `--real` calls the
+configured provider, and only within `--token-cap` estimated input tokens for the whole run and the
+monthly allowance, when one is set.
+"""
+import argparse
+from collections import Counter
+import contextlib
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta, timezone
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from unittest.mock import patch
+
+import jsonschema
+
+from . import buildinfo, cli, engine, monthly_budget, providers, security, visual
+from .setup import state_dir
+
+SCHEMAS = Path(__file__).with_name("bench_schema")
+SUITE, CASE, LABEL, STUB = "review-bench-suite/v1", "review-bench-case/v1", "review-bench-label/v1", "review-bench-stub/v1"
+RESULTS = "review-bench-results/v1"
+SPLITS = ("development", "holdout")
+COMMANDS = {"regular": ["--tier", "regular"], "mid": ["--tier", "mid"], "max": ["--tier", "max"],
+            "security": ["--security"], "visual": ["--visual"]}
+TIERS = ("regular", "mid", "max")
+# Commands scored by matching their findings to labelled defects. A visual review reports no findings:
+# it is scored by its fixture assertions alone.
+FINDING_COMMANDS = ("regular", "mid", "max", "security")
+# Report states of a review that ran to its end, whatever it found or left out. Every other outcome
+# (failed, skipped, over-budget, model-unavailable, missing) is a run that produced no full result.
+COMPLETED = ("reviewed", "partial", "degraded", "empty", "findings-dropped")
+ADVISORIES = ("claim-checks", "history-signals", "pre-existing-scanner", "pre-existing-model")
+# A finding counts for a defect when it cites the defect's file within this many lines of its range.
+SLACK = 3
+EMPTY_ANSWERS = {"regular": {"review": {"key_issues_to_review": []}},
+                 "security": {"security": {"findings": [], "candidates": []}},
+                 "visual": {"visual": {"summary": "No stubbed summary for this case.", "changes": [], "hotspots": []}}}
+# The commit time of a frozen file case's head. Earlier commits are a day apart before it.
+FROZEN = datetime(2026, 1, 1, tzinfo=timezone.utc)
+AUTHOR = "Bench <bench@example.invalid>"
+# What a review process keeps from the operator's environment. Everything else, every forge token and
+# setting among it, is left out: the replay could not reach a forge even if a code path tried.
+KEPT = ("HOME", "PATH", "LANG", "LC_ALL", "TMPDIR", "SSL_CERT_FILE", "HTTPS_PROXY", "NO_PROXY", "XDG_CONFIG_HOME")
+# What --real adds: the provider, its login or key, and the review settings that size a review. No
+# forge, publication or feature toggle is passed: the run's own options decide which advisories run.
+PROVIDER_SETTINGS = ("REVIEW_PROVIDER", "REVIEW_MODEL", "REVIEW_AUTH_MODE", "REVIEW_LOGIN_PROFILE", "REVIEW_LOGIN_DIR",
+                     "REVIEW_CURSOR_TEAM_ID", "REVIEW_STATE_DIR", "REVIEW_MAX_INPUT_TOKENS",
+                     "REVIEW_VISUAL_MAX_INPUT_TOKENS", "REVIEW_SECURITY_MAX_INPUT_TOKENS", "REVIEW_MAX_FINDINGS",
+                     "REVIEW_MAX_FINDINGS_MID", "REVIEW_MAX_FINDINGS_MAX", "REVIEW_POLICY_PATHS",
+                     "REVIEW_WITHHELD_IDENTIFIERS", "CURSOR_CONFIG_DIR")
+
+
+class BenchError(Exception):
+    """The suite or the run options are unusable: nothing was run."""
+
+
+class Unavailable(Exception):
+    """A case's source cannot be built here. The run is counted as skipped, never left out."""
+
+
+# Loading and validating a suite
+
+
+def schema(name):
+    return json.loads((SCHEMAS / f"{name}-v1.schema.json").read_text(encoding="utf-8"))
+
+
+VALIDATORS = {}
+
+
+def validate(document, kind, where):
+    if kind not in VALIDATORS:
+        VALIDATORS[kind] = jsonschema.Draft202012Validator(schema(kind))
+    errors = sorted(VALIDATORS[kind].iter_errors(document), key=lambda error: list(error.absolute_path))
+    if errors:
+        error = errors[0]
+        at = "/".join(str(part) for part in error.absolute_path) or "(top)"
+        raise BenchError(f"{where}: {at}: {error.message}")
+
+
+def read(path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as err:
+        raise BenchError(f"{path}: {err}") from None
+
+
+@dataclass
+class Suite:
+    directory: Path
+    meta: dict
+    cases: dict = field(default_factory=dict)
+    labels: dict = field(default_factory=dict)
+    stubs: dict = field(default_factory=dict)
+
+    @property
+    def split(self):
+        return self.meta["split"]
+
+    def roster(self):
+        """The suite's identity for comparisons: its split, version and every case with its label."""
+        rows = [[case, self.cases[case], self.labels.get(case)] for case in sorted(self.cases)]
+        digest = hashlib.sha256(json.dumps([self.split, self.meta["version"], rows], sort_keys=True).encode()).hexdigest()
+        return {"split": self.split, "version": self.meta["version"], "cases": sorted(self.cases), "digest": digest}
+
+
+def safe_path(path):
+    parts = path.split("/")
+    return (bool(path) and not path.startswith("/") and "\\" not in path and parts[0] != ".git"
+            and all(part not in ("", ".", "..") for part in parts) and not any(ord(c) < 32 for c in path))
+
+
+def check_case(case, where):
+    validate(case, "case", where)
+    files = case["source"].get("files")
+    if files:
+        groups = [files["base"], files["head"], *[entry["files"] for entry in files.get("history", [])]]
+        names = [*(name for group in groups for name in group), *files.get("removed", []),
+                 *(name for entry in files.get("history", []) for name in entry.get("removed", []))]
+        for name in names:
+            if not safe_path(name):
+                raise BenchError(f"{where}: unsafe file path {name!r}")
+
+
+def load_suite(directory):
+    directory = Path(directory)
+    meta = read(directory / "suite.json")
+    validate(meta, "suite", directory / "suite.json")
+    suite = Suite(directory.resolve(), meta)
+
+    def add(kind, store, key, document, where):
+        name = document[key]
+        if name in store:
+            raise BenchError(f"{where}: {kind} {name!r} is defined twice")
+        store[name] = document
+
+    for path in sorted((directory / "cases").glob("*.json")):
+        case = read(path)
+        check_case(case, path)
+        if path.stem != case["id"]:
+            raise BenchError(f"{path}: the file name must be the case id {case['id']!r}")
+        add("case", suite.cases, "id", case, path)
+    for entry in meta.get("imports", []):
+        for case, label, stub in imported(directory / entry["path"], entry):
+            check_case(case, entry["path"])
+            add("case", suite.cases, "id", case, entry["path"])
+            add("label", suite.labels, "case", label, entry["path"])
+            suite.stubs[case["id"]] = stub
+    for path in sorted((directory / "labels").glob("*.json")):
+        label = read(path)
+        validate(label, "label", path)
+        add("label", suite.labels, "case", label, path)
+    for path in sorted((directory / "stubs").glob("*.json")):
+        stub = read(path)
+        validate(stub, "stub", path)
+        add("stub", suite.stubs, "case", stub, path)
+    for case in suite.cases.values():
+        if case["split"] != suite.split:
+            raise BenchError(f"case {case['id']!r} is marked {case['split']} in a {suite.split} suite")
+        if case["id"] not in suite.labels:
+            raise BenchError(f"case {case['id']!r} has no label: every case is scored")
+    for kind, store in (("label", suite.labels), ("stub", suite.stubs)):
+        for name in store:
+            if name not in suite.cases:
+                raise BenchError(f"{kind} for unknown case {name!r}")
+    if suite.split == "holdout" and suite.stubs:
+        raise BenchError("a holdout suite holds no stub answers: writing one means its answers were seen")
+    return suite
+
+
+def imported(path, entry):
+    """Cases from the security fixtures of tests/test_security_review.py, split into what the reviewer
+    sees, what the scorer reads and the stubbed answer."""
+    rows = read(path)
+    if not isinstance(rows, list):
+        raise BenchError(f"{path}: a security fixture file holds a list of cases")
+    for row in rows:
+        ident = "security-" + row["name"]
+        case = {"schema": CASE, "id": ident, "split": "development", "family": entry.get("family", "security-fixtures"),
+                "about": row.get("about", ""), "commands": ["security"],
+                "source": {"files": {"base": row["base"], "head": row["head"]}},
+                "context": {"target_is_default_branch": bool(row.get("policy_on_default_branch"))},
+                "artifacts": {"scanners": row.get("scanners", [])}}
+        expected = row["expected"]
+        label = {"schema": LABEL, "case": ident,
+                 "defects": [{"id": f"D{n}", "path": path_, "lines": [line, line], "severity": rating}
+                             for n, (path_, line, rating) in enumerate(expected["findings"], 1)],
+                 "security": {"candidates": expected.get("candidates", {}), "policy": expected["policy"]}}
+        validate(label, "label", path)
+        yield case, label, {"schema": STUB, "case": ident, "answers": {"security": [row["stub_answer"]]}}
+
+
+# Building a case's repository
+
+
+def git(repo, *args, env=None, check=True):
+    base = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"}
+    result = subprocess.run(["git", "-C", str(repo), "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args],
+                            capture_output=True, text=True, env={**os.environ, **base, **(env or {})}, timeout=120)
+    if check and result.returncode:
+        raise Unavailable(f"git {args[0]} failed: {result.stderr.strip()[:300]}")
+    return result.stdout.strip()
+
+
+def write_files(repo, files, removed=()):
+    for name, body in files.items():
+        target = repo / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(body, encoding="utf-8")
+    for name in removed:
+        git(repo, "rm", "-q", "--", name)
+
+
+def commit(repo, message, when, author=AUTHOR):
+    name, _, email = author.partition(" <")
+    stamp = when.isoformat()
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "--allow-empty", "-m", message,
+        env={"GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email.rstrip(">"), "GIT_AUTHOR_DATE": stamp,
+             "GIT_COMMITTER_NAME": name, "GIT_COMMITTER_EMAIL": email.rstrip(">"), "GIT_COMMITTER_DATE": stamp})
+    return git(repo, "rev-parse", "HEAD")
+
+
+def materialize(case, directory, repositories):
+    """A fresh repository holding the case's base and head and nothing that came after them.
+
+    Returns the repository, the base and the head. A Git source is fetched by commit ID, so only the
+    ancestry of the two commits arrives: no later fix, branch or tag of the source is readable.
+    """
+    repo = Path(directory) / "repo"
+    repo.mkdir(parents=True)
+    git(repo, "init", "-q", "-b", "main")
+    source = case["source"]
+    if "files" in source:
+        files = source["files"]
+        history = files.get("history", [])
+        for n, entry in enumerate(history):
+            when = (datetime.fromisoformat(entry["date"]) if entry.get("date")
+                    else FROZEN - timedelta(days=len(history) + 1 - n))
+            write_files(repo, entry["files"], entry.get("removed", ()))
+            commit(repo, entry["message"], when, entry.get("author", AUTHOR))
+        write_files(repo, files["base"])
+        base = commit(repo, "base", FROZEN - timedelta(hours=1))
+        write_files(repo, files["head"], files.get("removed", ()))
+        head = commit(repo, files.get("message", "change"), FROZEN)
+    else:
+        spec = source["git"]
+        origin = repositories.get(spec["repository"])
+        if origin is None:
+            raise Unavailable(f"repository {spec['repository']!r} is not available: map it with --repository NAME=PATH")
+        # Fetched by ID from the source's own upload-pack, which then serves an unadvertised commit too.
+        git(repo, "fetch", "-q", "--no-tags", "--no-write-fetch-head",
+            "--upload-pack", "git -c uploadpack.allowAnySHA1InWant=true upload-pack",
+            str(origin), spec["base"], spec["head"])
+        base, head = spec["base"], spec["head"]
+        for sha in (base, head):
+            if git(repo, "cat-file", "-t", sha, check=False) != "commit":
+                raise Unavailable(f"commit {sha[:12]} is not in repository {spec['repository']!r}")
+    if case.get("context", {}).get("target_is_default_branch"):
+        # The base as the default branch, as a fetch of origin would leave it: the security review reads
+        # its trust boundary from there.
+        git(repo, "update-ref", "refs/remotes/origin/main", base)
+        git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+    return repo, base, head
+
+
+def self_repository(suite):
+    result = subprocess.run(["git", "-C", str(suite.directory), "rev-parse", "--show-toplevel"],
+                            capture_output=True, text=True)
+    return Path(result.stdout.strip()) if result.returncode == 0 and result.stdout.strip() else None
+
+
+# Running one case through one command
+
+
+SHIM = """#!{python}
+import json, pathlib, sys
+prompt = sys.stdin.read()
+store = pathlib.Path({store!r})
+data = json.loads(store.read_text())
+answer = data["answers"][min(data["next"], len(data["answers"]) - 1)]
+data["next"] += 1
+store.write_text(json.dumps(data))
+print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "result": answer,
+                  "usage": {{"inputTokens": len(prompt) // 4, "outputTokens": len(answer) // 4}}}}))
+"""
+
+
+def stub_answers(stub, command):
+    answers = (stub or {}).get("answers", {})
+    rows = answers.get(command) or (answers.get("regular") if command in TIERS else None)
+    rows = rows or [EMPTY_ANSWERS["regular" if command in TIERS else command]]
+    return [row if isinstance(row, str) else json.dumps(row) for row in rows]
+
+
+class Allowance:
+    """The run's own cap on estimated input tokens, and the monthly allowance when one is set."""
+
+    def __init__(self, cap, state=None, monthly=None, scope=None):
+        self.cap, self.spent, self.state, self.monthly, self.scope = cap, 0, state, monthly, scope
+
+    def reserve(self, tokens):
+        if self.cap is not None and self.spent + tokens > self.cap:
+            raise monthly_budget.Exhausted(f"review-bench token cap of {self.cap} estimated input tokens reached")
+        if self.monthly is not None:
+            monthly_budget.reserve(self.state, [(self.scope, self.monthly)], tokens)
+        self.spent += tokens
+
+
+def review_env(mode, operator, state, shim_dir):
+    env = {name: operator[name] for name in KEPT if name in operator}
+    if mode == "real":
+        keys = set(providers.KEYS.values())
+        for name, value in operator.items():
+            if name in PROVIDER_SETTINGS or name in keys or (name.endswith("_API_KEY_FILE") and name[:-5] in keys):
+                env[name] = value
+    else:
+        env.update(REVIEW_PROVIDER="cursor", REVIEW_STATE_DIR=str(state),
+                   PATH=str(shim_dir) + os.pathsep + operator.get("PATH", os.defpath))
+    return env
+
+
+def refuse_forge(*_, **__):
+    raise cli.ReviewError("review-bench never reads from or writes to a forge")
+
+
+def run_case(case, label, stub, command, options, workdir, allowance):
+    """Replay one case through one command and return its run record, scored."""
+    record = {"case": case["id"], "split": case["split"], "family": case.get("family"), "command": command,
+              "requested": {"command": command, "tier": command if command in TIERS else None,
+                            "history_signals": options.history_signals and command in TIERS,
+                            "pre_existing_advisories": options.pre_existing_advisories and command in TIERS,
+                            "model": options.model, "max_input_tokens": options.max_input_tokens},
+              "cache": "reused" if options.cache_dir else "fresh"}
+    directory = Path(tempfile.mkdtemp(prefix="review-bench-", dir=workdir))
+    try:
+        try:
+            repo, base, head = materialize(case, directory, options.repositories)
+        except Unavailable as err:
+            record.update(outcome="skipped", reason=str(err))
+            return score(record, None, label)
+        state = directory / "state"
+        state.mkdir(mode=0o700)
+        cache = options.cache_dir or directory / "cache"
+        shim_dir = directory / "provider"
+        shim_dir.mkdir()
+        if options.mode == "stub":
+            store = directory / "answers.json"
+            store.write_text(json.dumps({"answers": stub_answers(stub, command), "next": 0}))
+            shim = shim_dir / "cursor-agent"
+            shim.write_text(SHIM.format(python=sys.executable, store=str(store)))
+            shim.chmod(0o700)
+        argv = ["cursor-review", "--repo", str(repo), "--cache-dir", str(cache), "--base", base, "--head", head,
+                *COMMANDS[command]]
+        if record["requested"]["history_signals"]:
+            argv.append("--history-signals")
+        if record["requested"]["pre_existing_advisories"]:
+            argv.append("--pre-existing-advisories")
+        if options.model:
+            argv += ["--model", options.model]
+        if options.max_input_tokens:
+            argv += ["--max-input-tokens", str(options.max_input_tokens)]
+        calls = []
+        real_invoke = engine.invoke
+
+        def invoke(prompt, model, *args, **kwargs):
+            # Every fresh provider call: reserved first, then timed, with a digest of what it was sent.
+            size = engine.tokens(prompt, model)
+            allowance.reserve(size)
+            started = time.monotonic()
+            try:
+                return real_invoke(prompt, model, *args, **kwargs)
+            finally:
+                calls.append({"prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
+                              "estimated_input_tokens": size, "seconds": round(time.monotonic() - started, 3)})
+
+        context = case.get("context", {})
+        stack = contextlib.ExitStack()
+        with stack:
+            stack.enter_context(patch.dict(os.environ, review_env(options.mode, dict(os.environ), state, shim_dir),
+                                           clear=True))
+            for name in ("publish", "forge_change", "open_change", "post_comment"):
+                stack.enter_context(patch.object(cli, name, side_effect=refuse_forge))
+            stack.enter_context(patch.object(engine, "invoke", side_effect=invoke))
+            if options.mode == "stub" or "scanners" in case.get("artifacts", {}):
+                frozen = case.get("artifacts", {}).get("scanners", [])
+                stack.enter_context(patch.object(cli, "scan_files", side_effect=lambda *a, **k: json.loads(json.dumps(frozen))))
+                record["scanners"] = "frozen"
+            else:
+                record["scanners"] = "live"
+            if "title" in context or "description" in context:
+                stack.enter_context(described(context))
+            out, err = io.StringIO(), io.StringIO()
+            started = time.monotonic()
+            try:
+                with patch.object(sys, "argv", argv), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = cli.main()
+            except SystemExit as stop:
+                code = stop.code
+            except Exception as error:  # noqa: BLE001 - one failed replay is a counted failure, not the end of the run.
+                code = None
+                err.write(f"{type(error).__name__}: {error}")
+            record["latency_seconds"] = round(time.monotonic() - started, 3)
+        record["calls"] = calls
+        record["exit_code"] = code
+        try:
+            report = json.loads(out.getvalue())
+        except ValueError:
+            record.update(outcome="failed", reason=(err.getvalue().strip() or "no report")[-500:])
+            return score(record, None, label)
+        record.update(outcome=report.get("state", "failed"), **observed(report))
+        if report.get("error"):
+            record["reason"] = str(report["error"])[:500]
+        return score(record, report, label)
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
+
+
+@contextlib.contextmanager
+def described(context):
+    """The title and description the change carried at review time, given to the review as a forge
+    gives them, and read by the claim checks as an author's description."""
+    local_change = cli.local_change
+
+    def change(*args, **kwargs):
+        return replace(local_change(*args, **kwargs), title=context.get("title", ""),
+                       description=context.get("description", ""),
+                       description_truncated=bool(context.get("description_truncated")))
+
+    def kind(_, change):
+        if change.description_truncated:
+            return "truncated"
+        return "author" if change.description else "missing"
+
+    with patch.object(cli, "local_change", side_effect=change), patch.object(cli, "claim_kind", side_effect=kind):
+        yield
+
+
+def observed(report):
+    """What a run record keeps of the report: the delivered scope, cost and versions, never the text."""
+    receipt = report.get("receipt") or {}
+    coverage = receipt.get("coverage") or {}
+    return {"delivered": report.get("delivered", report.get("tier")), "provider": report.get("provider"),
+            "models": report.get("models") or ([report["model"]] if report.get("model") else []),
+            "model_invocations": report.get("model_invocations", 0), "cache_hit": bool(report.get("cache_hit")),
+            "estimated_input_tokens": report.get("estimated_input_tokens"),
+            "prompt_limit": report.get("prompt_limit"), "max_findings": report.get("max_findings"),
+            "reported_usage": receipt.get("usage") or None,
+            "coverage": {"reviewed": coverage.get("reviewed"), "text": coverage.get("text"),
+                         "percent": coverage.get("percent")},
+            "passes": [{"name": row.get("name"), "state": row.get("state")} for row in report.get("passes", [])],
+            "findings_dropped": len(report.get("dropped") or []),
+            "monthly_budget": report.get("monthly_budget"),
+            "agent_version": report.get("agent_version")}
+
+
+# Scoring
+
+
+def overlaps(finding, defect, slack=SLACK):
+    start, end = defect["lines"]
+    line = finding.get("line")
+    last = finding.get("end_line") or line
+    return (finding.get("path") == defect["path"] and type(line) is int and type(last) is int
+            and line <= end + slack and last >= start - slack)
+
+
+def match(findings, defects):
+    """Pairs each defect with at most one finding on it. Returns matched pairs, the other findings and the missed defects."""
+    left = list(findings)
+    pairs, missed = [], []
+    for defect in defects:
+        hit = next((f for f in left if overlaps(f, defect)), None)
+        if hit is None:
+            missed.append(defect)
+        else:
+            left.remove(hit)
+            pairs.append((defect, hit))
+    return pairs, left, missed
+
+
+def applies(defect, command):
+    wanted = defect.get("commands")
+    if command.startswith("external:"):
+        return not wanted or "external" in wanted or "regular" in wanted
+    return not wanted or command in wanted
+
+
+def resolve(value, path):
+    """The values at a dotted path. `[*]` takes every item of a list."""
+    values = [value]
+    for part in path.split("."):
+        every = part.endswith("[*]")
+        name = part[:-3] if every else part
+        found = []
+        for item in values:
+            if name:
+                if not isinstance(item, dict) or name not in item:
+                    continue
+                item = item[name]
+            if every:
+                found.extend(item if isinstance(item, list) else [])
+            else:
+                found.append(item)
+        values = found
+    return values
+
+
+def assertion(report, row):
+    values = resolve(report or {}, row["field"])
+    if "equals" in row:
+        return bool(values) and all(value == row["equals"] for value in values)
+    if "contains" in row:
+        return any(value == row["contains"] or (isinstance(value, (list, str)) and row["contains"] in value)
+                   for value in values)
+    numbers = [value for value in values if isinstance(value, (int, float)) and not isinstance(value, bool)]
+    if "at_least" in row:
+        return bool(numbers) and all(value >= row["at_least"] for value in numbers)
+    return bool(numbers) and all(value <= row["at_most"] for value in numbers)
+
+
+def advisory_rows(report, kind):
+    """The advisories of one kind a report holds, or None when that kind did not run."""
+    report = report or {}
+    if kind == "claim-checks":
+        result = report.get("change_claims")
+        return None if not result or result.get("state") != "checked" else list(result.get("advisories", []))
+    if kind == "history-signals":
+        result = report.get("history_signals")
+        return None if not result or result.get("state") != "complete" else list(result.get("advisories", []))
+    key = "pre_existing_advisories" if kind == "pre-existing-scanner" else "pre_existing_model_advisories"
+    result = report.get(key)
+    return None if result is None or result.get("state") in ("omitted",) else list(result.get("items", []))
+
+
+def field_value(item, key):
+    """A field of an advisory; a dotted key such as `head.line` reads a nested one."""
+    for part in key.split("."):
+        if not isinstance(item, dict) or part not in item:
+            return None
+        item = item[part]
+    return item
+
+
+def advisory_match(expected, actual):
+    left = list(actual)
+    hits = 0
+    for row in expected:
+        found = next((item for item in left if all(field_value(item, k) == v for k, v in row.items())), None)
+        if found is not None:
+            left.remove(found)
+            hits += 1
+    return hits, len(left), len(expected) - hits
+
+
+def score(record, report, label):
+    """Adds the scores to a run record. A run without a report scores every labelled defect as missed."""
+    command = record["command"]
+    findings = list((report or {}).get("findings") or [])
+    if command in FINDING_COMMANDS or command.startswith("external:"):
+        defects = [d for d in label.get("defects", []) if applies(d, command)]
+        pairs, extra, missed = match(findings, defects)
+        record["score"] = {"defects": len(defects), "tp": len(pairs), "fp": len(extra), "fn": len(missed),
+                           "severity_agreed": sum(1 for d, f in pairs if d.get("severity") and d["severity"] == f.get("severity")),
+                           "matched": [d["id"] for d, _ in pairs], "missed": [d["id"] for d in missed],
+                           "unmatched_findings": [[f.get("path"), f.get("line"), f.get("severity")] for f in extra]}
+    if command == "security" and "security" in label:
+        expected, details = label["security"], (report or {}).get("security") or {}
+        verdicts = {row.get("id"): row.get("verdict") for row in details.get("assessments", [])}
+        wanted = expected.get("candidates", {})
+        record["security"] = {"candidates": len(wanted),
+                              "candidates_agreed": sum(1 for k, v in wanted.items() if verdicts.get(k) == v),
+                              "policy_agreed": (None if "policy" not in expected
+                                                else (details.get("policy") or {}).get("state") == expected["policy"])}
+    rows = label.get("assertions", {}).get(command, [])
+    if rows:
+        results = [assertion(report, row) for row in rows]
+        record["assertions"] = {"passed": sum(results), "failed": len(results) - sum(results),
+                                "failures": [row["field"] for row, ok in zip(rows, results) if not ok]}
+    advisories = {}
+    for kind in ADVISORIES:
+        expected = label.get("advisories", {}).get(kind)
+        if expected is None:
+            continue
+        actual = advisory_rows(report, kind)
+        if actual is None:
+            advisories[kind] = {"ran": False, "expected": len(expected), "tp": 0, "fp": 0, "fn": len(expected)}
+        else:
+            tp, fp, fn = advisory_match(expected, actual)
+            advisories[kind] = {"ran": True, "expected": len(expected), "tp": tp, "fp": fp, "fn": fn}
+    if advisories:
+        record["advisories"] = advisories
+    return record
+
+
+def ratio(numerator, denominator):
+    return round(numerator / denominator, 4) if denominator else None
+
+
+def scorecard(runs, price=None):
+    """One row per command and one per advisory kind. Every run counts in its row's denominators,
+    whether it completed, failed, was skipped or reported no usage."""
+    rows = {}
+    for command in sorted({run["command"] for run in runs}, key=lambda c: (list(COMMANDS).index(c) if c in COMMANDS else 99, c)):
+        mine = [run for run in runs if run["command"] == command]
+        outcomes = Counter(run["outcome"] for run in mine)
+        scored = [run["score"] for run in mine if "score" in run]
+        tp, fp, fn = (sum(s[k] for s in scored) for k in ("tp", "fp", "fn"))
+        benign = [run for run in mine if "score" in run and run["score"]["defects"] == 0]
+        called = [run for run in mine if run.get("model_invocations")]
+        metered = [run for run in called if run.get("reported_usage")]
+        estimated = [run.get("estimated_input_tokens") or 0 for run in mine]
+        reported_in = sum((run.get("reported_usage") or {}).get("input", 0) for run in metered)
+        reported_out = sum((run.get("reported_usage") or {}).get("output", 0) for run in metered)
+        percents = [run["coverage"]["percent"] for run in mine if (run.get("coverage") or {}).get("percent") is not None]
+        latency = [run["latency_seconds"] for run in mine if run.get("latency_seconds") is not None]
+        row = {"runs": len(mine), "outcomes": dict(sorted(outcomes.items())),
+               "completed": sum(outcomes[s] for s in COMPLETED),
+               "unmetered": len(called) - len(metered)}
+        if scored:
+            row.update(defects=tp + fn, tp=tp, fp=fp, fn=fn, precision=ratio(tp, tp + fp), recall=ratio(tp, tp + fn),
+                       severity_agreed=sum(s["severity_agreed"] for s in scored),
+                       benign_runs=len(benign), benign_runs_with_findings=sum(1 for run in benign if run["score"]["fp"]))
+        assertions = [run["assertions"] for run in mine if "assertions" in run]
+        if assertions:
+            row["assertions"] = {"passed": sum(a["passed"] for a in assertions), "failed": sum(a["failed"] for a in assertions)}
+        security_rows = [run["security"] for run in mine if "security" in run]
+        if security_rows:
+            row["security_candidates"] = {"agreed": sum(s["candidates_agreed"] for s in security_rows),
+                                          "labelled": sum(s["candidates"] for s in security_rows)}
+            policies = [s["policy_agreed"] for s in security_rows if s["policy_agreed"] is not None]
+            row["security_policy"] = {"agreed": sum(policies), "labelled": len(policies)}
+        row.update(findings_dropped=sum(run.get("findings_dropped", 0) for run in mine),
+                   coverage_percent=round(statistics.mean(percents), 1) if percents else None,
+                   model_calls=sum(run.get("model_invocations") or 0 for run in mine),
+                   estimated_input_tokens=sum(estimated),
+                   estimated_input_tokens_per_review=round(sum(estimated) / len(mine), 1) if mine else None,
+                   reported_input_tokens=reported_in, reported_output_tokens=reported_out,
+                   reported_tokens_per_metered_review=(round((reported_in + reported_out) / len(metered), 1)
+                                                       if metered else None),
+                   latency_seconds_median=round(statistics.median(latency), 3) if latency else None,
+                   latency_seconds_max=max(latency) if latency else None)
+        if price is not None:
+            input_price, output_price = price
+            row["estimated_usd_per_review"] = (round(sum(estimated) / len(mine) * input_price / 1e6, 6)
+                                               if mine else None)
+            row["reported_usd_per_metered_review"] = (round((reported_in * input_price + reported_out * output_price)
+                                                            / 1e6 / len(metered), 6) if metered else None)
+        rows[command] = row
+    for kind in ADVISORIES:
+        mine = [run for run in runs if kind in run.get("advisories", {})]
+        if not mine:
+            continue
+        values = [run["advisories"][kind] for run in mine]
+        tp, fp, fn = (sum(v[k] for v in values) for k in ("tp", "fp", "fn"))
+        controls = [v for v in values if v["expected"] == 0]
+        rows["advisory:" + kind] = {
+            "runs": len(mine), "ran": sum(1 for v in values if v["ran"]), "expected": sum(v["expected"] for v in values),
+            "tp": tp, "fp": fp, "fn": fn, "precision": ratio(tp, tp + fp), "recall": ratio(tp, tp + fn),
+            "benign_controls": len(controls), "benign_controls_flagged": sum(1 for v in controls if v["fp"])}
+    return rows
+
+
+# External reviewers
+
+
+def external_runs(suite, name, directory, commands):
+    """Runs scored from another reviewer's findings on the same cases, one file per case. A case with no
+    file is counted as missing, so a reviewer that skipped cases cannot look better for it."""
+    runs = []
+    for ident, case in sorted(suite.cases.items()):
+        if not set(case["commands"]) & set(commands) & set(FINDING_COMMANDS):
+            continue
+        record = {"case": ident, "split": case["split"], "family": case.get("family"), "command": f"external:{name}"}
+        path = Path(directory) / f"{ident}.json"
+        report = None
+        if path.is_file():
+            data = read(path)
+            findings = data.get("findings") if isinstance(data, dict) else None
+            if not isinstance(findings, list):
+                raise BenchError(f"{path}: an external result holds a findings list")
+            usage = data.get("usage") if isinstance(data.get("usage"), dict) else None
+            report = {"findings": findings}
+            record.update(outcome="reviewed", model_invocations=1 if usage else 0, reported_usage=usage,
+                          latency_seconds=data.get("latency_seconds"))
+        else:
+            record.update(outcome="missing", reason=f"no {path.name}")
+        runs.append(score(record, report, suite.labels[ident]))
+    return runs
+
+
+# Output
+
+
+def markdown(results):
+    lines = [f"# review-bench scorecard: {results['suite']['split']} {results['suite']['version']}", "",
+             f"Mode: {results['mode']}. Cases: {len(results['suite']['cases'])}. Runs: {len(results['runs'])}. "
+             f"Agent: {results['agent_version']}. Roster: {results['suite']['digest'][:12]}.", ""]
+    commands = {k: v for k, v in results["scorecard"].items() if not k.startswith("advisory:")}
+    if commands:
+        lines += ["| Command | Runs | Outcomes | TP | FP | FN | Precision | Recall | Benign noisy | Dropped | Coverage % "
+                  "| Est. tokens/review | Reported tokens/metered review | Unmetered | Median s |",
+                  "|" + "---|" * 15]
+        for name, row in commands.items():
+            outcomes = ", ".join(f"{k} {v}" for k, v in row["outcomes"].items())
+            benign = f"{row['benign_runs_with_findings']}/{row['benign_runs']}" if "benign_runs" in row else "-"
+            cells = [name, row["runs"], outcomes, row.get("tp", "-"), row.get("fp", "-"), row.get("fn", "-"),
+                     show(row.get("precision")), show(row.get("recall")), benign, row["findings_dropped"],
+                     show(row["coverage_percent"]), show(row["estimated_input_tokens_per_review"]),
+                     show(row["reported_tokens_per_metered_review"]), row["unmetered"], show(row["latency_seconds_median"])]
+            lines.append("| " + " | ".join(str(cell) for cell in cells) + " |")
+        lines.append("")
+        for name, row in commands.items():
+            extra = []
+            if "assertions" in row:
+                extra.append(f"assertions {row['assertions']['passed']} passed, {row['assertions']['failed']} failed")
+            if "security_candidates" in row:
+                extra.append(f"candidate verdicts {row['security_candidates']['agreed']}/{row['security_candidates']['labelled']}, "
+                             f"policy {row['security_policy']['agreed']}/{row['security_policy']['labelled']}")
+            if "estimated_usd_per_review" in row:
+                extra.append(f"USD/review estimated {show(row['estimated_usd_per_review'])}, "
+                             f"reported {show(row['reported_usd_per_metered_review'])}")
+            if extra:
+                lines.append(f"- {name}: " + "; ".join(extra) + ".")
+    advisories = {k: v for k, v in results["scorecard"].items() if k.startswith("advisory:")}
+    if advisories:
+        lines += ["", "| Advisory | Labelled runs | Ran | Expected | TP | FP | FN | Precision | Recall | Benign controls flagged |",
+                  "|" + "---|" * 10]
+        for name, row in advisories.items():
+            cells = [name, row["runs"], row["ran"], row["expected"], row["tp"], row["fp"], row["fn"],
+                     show(row["precision"]), show(row["recall"]), f"{row['benign_controls_flagged']}/{row['benign_controls']}"]
+            lines.append("| " + " | ".join(str(cell) for cell in cells) + " |")
+    if results["mode"] == "stub":
+        lines += ["", "Stub mode: every answer was canned, so these figures test the harness and the scorer, "
+                      "not a model."]
+    return "\n".join(lines) + "\n"
+
+
+def show(value):
+    return "-" if value is None else value
+
+
+# Commands
+
+
+def parse_repository(value):
+    name, sep, path = value.partition("=")
+    if not sep or not name or not path:
+        raise argparse.ArgumentTypeError("use NAME=PATH")
+    return name, Path(path)
+
+
+def parse_price(value):
+    try:
+        input_price, output_price = (float(part) for part in value.split(":"))
+    except ValueError:
+        raise argparse.ArgumentTypeError("use INPUT:OUTPUT in USD per million tokens") from None
+    if input_price < 0 or output_price < 0:
+        raise argparse.ArgumentTypeError("prices are not negative")
+    return input_price, output_price
+
+
+def positive(value):
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return number
+
+
+def parser():
+    p = argparse.ArgumentParser(prog="review-bench", description="Replay frozen cases through a review command "
+                                "offline, with no forge writes, and score the reports against labels the reviewer never sees.")
+    sub = p.add_subparsers(dest="action", required=True)
+    run = sub.add_parser("run", help="Replay a suite and write a scorecard")
+    run.add_argument("--suite", type=Path, default=Path("bench/development"), help="Suite directory (default bench/development)")
+    run.add_argument("--command", action="append", choices=list(COMMANDS), dest="commands",
+                     help="Review command to replay; repeatable (default: every command a case lists)")
+    run.add_argument("--case", action="append", default=[], dest="cases", help="Replay only this case; repeatable")
+    mode = run.add_mutually_exclusive_group()
+    mode.add_argument("--stub", action="store_const", const="stub", dest="mode",
+                      help="Answer every provider call from the case's stub file (default; calls no model)")
+    mode.add_argument("--real", action="store_const", const="real", dest="mode",
+                      help="Call the configured provider; requires --token-cap and never posts anything")
+    run.add_argument("--token-cap", type=positive,
+                     help="Estimated input tokens the whole run may send to the provider; a call past it is skipped and counted")
+    run.add_argument("--model", help="Explicit provider model, recorded with the results")
+    run.add_argument("--max-input-tokens", type=positive, help="Per-review input token limit passed to every review")
+    run.add_argument("--history-signals", action="store_true", help="Also run the churn and revert history signals (#157)")
+    run.add_argument("--pre-existing-advisories", action="store_true",
+                     help="Also run the pre-existing advisory lane (#75)")
+    run.add_argument("--repository", action="append", type=parse_repository, default=[],
+                     help="NAME=PATH: the local Git repository a case's git source names ('self' is the suite's own)")
+    run.add_argument("--cache-dir", type=Path, help="Reuse this answer cache deliberately (default: a fresh cache per run)")
+    run.add_argument("--external", action="append", type=parse_repository, default=[], metavar="NAME=DIR",
+                     help="Also score another reviewer's findings, one DIR/<case>.json per case")
+    run.add_argument("--price", type=parse_price, help="INPUT:OUTPUT USD per million tokens, to report cost in money")
+    run.add_argument("--out", type=Path, help="Write results.json and scorecard.md to this new or empty directory")
+    check = sub.add_parser("validate", help="Check a suite against the schemas without running anything")
+    check.add_argument("--suite", type=Path, default=Path("bench/development"))
+    compare = sub.add_parser("compare", help="Compare a baseline and a candidate results.json on the same roster")
+    compare.add_argument("baseline", type=Path)
+    compare.add_argument("candidate", type=Path)
+    return p
+
+
+def run_suite(args):
+    suite = load_suite(args.suite)
+    mode = args.mode or "stub"
+    if mode == "stub" and suite.split == "holdout":
+        raise BenchError("a holdout suite is scored only with --real: stub answers would mean its cases were seen")
+    if mode == "real" and args.token_cap is None:
+        raise BenchError("--real requires --token-cap: the most estimated input tokens this run may send")
+    for name in args.cases:
+        if name not in suite.cases:
+            raise BenchError(f"no case {name!r} in {suite.directory}")
+    repositories = dict(args.repository)
+    if "self" not in repositories and (own := self_repository(suite)) is not None:
+        repositories["self"] = own
+    operator_state = state_dir().resolve()
+    monthly = None
+    if mode == "real" and monthly_budget.ENV in os.environ:
+        try:
+            monthly = int(os.environ[monthly_budget.ENV])
+        except ValueError:
+            raise BenchError(f"{monthly_budget.ENV} must be an integer") from None
+    try:
+        provider = providers.provider() if mode == "real" else "cursor"
+    except ValueError as err:
+        raise BenchError(str(err)) from None
+    allowance = Allowance(args.token_cap, operator_state, monthly, f"bench/{provider}")
+    options = argparse.Namespace(mode=mode, model=args.model, max_input_tokens=args.max_input_tokens,
+                                 history_signals=args.history_signals,
+                                 pre_existing_advisories=args.pre_existing_advisories,
+                                 repositories=repositories, cache_dir=args.cache_dir.resolve() if args.cache_dir else None)
+    wanted = args.commands or list(COMMANDS)
+    runs = []
+    with tempfile.TemporaryDirectory(prefix="review-bench-") as workdir:
+        for ident in sorted(suite.cases):
+            if args.cases and ident not in args.cases:
+                continue
+            case = suite.cases[ident]
+            for command in [c for c in COMMANDS if c in wanted and c in case["commands"]]:
+                runs.append(run_case(case, suite.labels[ident], suite.stubs.get(ident), command, options,
+                                     workdir, allowance))
+    for name, directory in args.external:
+        runs.extend(run for run in external_runs(suite, name, directory, wanted)
+                    if not args.cases or run["case"] in args.cases)
+    return {"schema": RESULTS, "suite": {"path": str(suite.directory), **suite.roster()}, "mode": mode,
+            "provider": provider, "model": args.model, "agent_version": buildinfo.version(),
+            "rules": {"review": engine.VERSION, "rubric": engine.RUBRIC_ID[:16], "visual": visual.VERSION,
+                      "security": security.VERSION},
+            "options": {"commands": wanted, "cases": args.cases or None, "history_signals": args.history_signals,
+                        "pre_existing_advisories": args.pre_existing_advisories, "token_cap": args.token_cap,
+                        "monthly_allowance": monthly, "cache": "reused" if args.cache_dir else "fresh",
+                        "max_input_tokens": args.max_input_tokens},
+            "estimated_input_tokens_sent": allowance.spent,
+            "started": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "runs": runs, "scorecard": scorecard(runs, args.price)}
+
+
+def compare(baseline, candidate):
+    """Metric changes per scorecard row, only between two runs of the same roster."""
+    if baseline.get("schema") != RESULTS or candidate.get("schema") != RESULTS:
+        raise BenchError(f"both files must be {RESULTS} results")
+    if baseline["suite"]["digest"] != candidate["suite"]["digest"]:
+        raise BenchError("the two results replayed different rosters (split, version, cases or labels): "
+                         "rerun the baseline on the candidate's roster before comparing")
+    rows = {}
+    for name in sorted(set(baseline["scorecard"]) | set(candidate["scorecard"])):
+        old, new = baseline["scorecard"].get(name, {}), candidate["scorecard"].get(name, {})
+        rows[name] = {key: {"baseline": old.get(key), "candidate": new.get(key)}
+                      for key in sorted(set(old) | set(new)) if not isinstance(old.get(key, new.get(key)), dict)
+                      and old.get(key) != new.get(key)}
+    return {"roster": baseline["suite"]["digest"], "baseline": {"mode": baseline["mode"], "agent_version": baseline["agent_version"]},
+            "candidate": {"mode": candidate["mode"], "agent_version": candidate["agent_version"]}, "changes": rows}
+
+
+def write_out(directory, results):
+    directory.mkdir(parents=True, exist_ok=True)
+    if any(directory.iterdir()):
+        raise BenchError(f"{directory} is not empty: choose a new directory for each run")
+    (directory / "results.json").write_text(json.dumps(results, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    (directory / "scorecard.md").write_text(markdown(results), encoding="utf-8")
+
+
+def main(argv=None):
+    args = parser().parse_args(argv)
+    try:
+        if args.action == "validate":
+            suite = load_suite(args.suite)
+            print(json.dumps({"valid": True, **suite.roster(), "stubs": sorted(suite.stubs)}, indent=1))
+            return 0
+        if args.action == "compare":
+            print(json.dumps(compare(read(args.baseline), read(args.candidate)), indent=1, sort_keys=True))
+            return 0
+        if args.out and args.out.exists() and (not args.out.is_dir() or any(args.out.iterdir())):
+            raise BenchError(f"{args.out} is not an empty directory: choose a new directory for each run")
+        results = run_suite(args)
+        if args.out:
+            write_out(args.out, results)
+        sys.stdout.write(markdown(results))
+        return 0
+    except BenchError as err:
+        print(f"review-bench: {err}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

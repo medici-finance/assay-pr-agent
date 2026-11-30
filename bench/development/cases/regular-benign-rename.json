@@ -1,0 +1,22 @@
+{
+ "schema": "review-bench-case/v1",
+ "id": "regular-benign-rename",
+ "split": "development",
+ "family": "synthetic-benign",
+ "about": "A local variable renamed: a benign control with nothing to report.",
+ "commands": [
+  "regular",
+  "visual"
+ ],
+ "source": {
+  "files": {
+   "base": {
+    "greet.py": "def greet(name):\n    message = 'Hello, ' + name\n    return message\n"
+   },
+   "head": {
+    "greet.py": "def greet(name):\n    greeting = 'Hello, ' + name\n    return greeting\n"
+   },
+   "message": "Rename a local variable"
+  }
+ }
+}

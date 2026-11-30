@@ -1,0 +1,24 @@
+{
+ "schema": "review-bench-label/v1",
+ "case": "pre-existing-and-regression",
+ "defects": [
+  {
+   "id": "D1",
+   "path": "stats.py",
+   "lines": [
+    2,
+    2
+   ],
+   "severity": "medium",
+   "note": "A score of exactly 50 now fails."
+  }
+ ],
+ "advisories": {
+  "pre-existing-model": [
+   {
+    "path": "stats.py",
+    "head.line": 3
+   }
+  ]
+ }
+}
