@@ -27,12 +27,14 @@ case "$*" in
   *"cursor-review-laya-examples"*) printf '%s' "$STUB_EXPORT";;
   *"cat /data/"*"/calibration.json"*) printf '%s' "${STUB_FILE%"$STUB_CUT"}";;
   *"wc -c < /data/"*"/calibration.json"*) printf '%s' "$STUB_FILE" | wc -c;;
-  *"get job laya-calibrate-now --ignore-not-found"*) printf '%s' "$STUB_OLD";;
+  *"get job laya-calibrate-now --ignore-not-found"*)
+    # Gone once deleted; before that, STUB_OLD (or STUB_AFTER_CREATE once a create was tried).
+    if [ -e "$CALLS.body" ]; then :; elif [ -e "$CALLS.created" ]; then printf '%s' "$STUB_AFTER_CREATE"; else printf '%s' "$STUB_OLD"; fi;;
   *"get jobs -l app.kubernetes.io/name=laya-calibrate"*) printf '%s' "$STUB_UNFINISHED";;
   *"get pods -l app.kubernetes.io/name=laya-calibrate"*) printf '%s' "$STUB_PODS";;
   *"create job laya-calibrate-now --from=cronjob/laya-calibrate --dry-run=client -o json"*) echo '{"kind":"Job"}';;
   *"patch --local"*) echo '{"kind":"Job","spec":{"suspend":true}}';;
-  *"create -f ./job.json"*) [ "$STUB_TAKEN" = 1 ] && exit 1; printf '%s' "$STUB_NEW";;
+  *"create -f ./job.json"*) touch "$CALLS.created"; [ "$STUB_TAKEN" = 1 ] && exit 1; printf '%s' "$STUB_NEW";;
   *"delete --raw"*) for f; do :; done; cat "$f" > "$CALLS.body";;
   *"get configmap laya-calibration --ignore-not-found -o name"*) [ "$STUB_CM" = absent ] || echo configmap/laya-calibration;;
   *"--dry-run=client -o json"*) echo '{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"laya-calibration"},"data":{}}';;
@@ -47,7 +49,7 @@ FETCHED = MINE + [("calibration.json", "{}"), ("calibration.json.job", "pr-agent
 class CalibrateScriptTests(unittest.TestCase):
     def run_script(self, *args, code=0, fail="no-such-call", old="", taken="", new="uid-new", unfinished="",
                    pods="", export='{"text": "t"}\n', cm="present", file='{"format": "laya-service-calibration/v1"}',
-                   cut="", files=(), env=None):
+                   cut="", files=(), env=None, after_create=""):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             stub = tmp / "bin" / "kubectl"
@@ -62,11 +64,11 @@ class CalibrateScriptTests(unittest.TestCase):
                 env={**base, "PATH": f"{stub.parent}:{os.environ['PATH']}", "CALLS": str(tmp / "calls"),
                      "STUB_FAIL": fail, "STUB_OLD": old, "STUB_TAKEN": taken, "STUB_NEW": new,
                      "STUB_UNFINISHED": unfinished, "STUB_PODS": pods, "STUB_EXPORT": export, "STUB_CM": cm,
-                     "STUB_FILE": file, "STUB_CUT": cut, **(env or {})})
+                     "STUB_FILE": file, "STUB_CUT": cut, "STUB_AFTER_CREATE": after_create, **(env or {})})
             self.assertEqual(done.returncode, code, done.stderr)
             calls = (tmp / "calls").read_text().splitlines() if (tmp / "calls").exists() else []
             left = {p.name: (p.read_text(), stat.S_IMODE(p.stat().st_mode)) for p in tmp.iterdir() if p.is_file()
-                    and p.name not in ("calls",)}
+                    and p.name not in ("calls", "calls.created")}
             return calls, done, left
 
     @staticmethod
@@ -154,6 +156,20 @@ class CalibrateScriptTests(unittest.TestCase):
         # A create that answers no UID gives nothing to hold: refused.
         calls, _, _ = self.run_script("start", code=1, new="")
         self.assertFalse(self.has(calls, "exec -i"))
+
+    def test_the_unsuspend_names_the_held_job_by_uid(self):
+        calls, _, _ = self.run_script("start")
+        self.assertIn('"metadata":{"uid":"uid-new"}', calls[self.index(calls, '"suspend":false')])
+
+    def test_a_create_that_fails_says_what_holds_the_name(self):
+        _, done, _ = self.run_script("start", code=1, taken="1", after_create="uid-x Suspended,")
+        self.assertIn("uid-x", done.stderr)
+        self.assertIn("Suspended", done.stderr)
+
+    def test_a_deleted_job_is_awaited_by_its_uid_and_its_result_pruned(self):
+        calls, _, _ = self.run_script("start", old="uid-old Complete,")
+        self.assertFalse(self.has(calls, "wait --for=delete"))
+        self.assertTrue(self.has(calls, "rm -rf /data/uid-old"))
 
     def test_a_failed_render_leaves_no_files(self):
         for step in ("--dry-run=client -o json", "patch --local"):

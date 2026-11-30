@@ -43,7 +43,13 @@ delete_job() {
 		rm -f "$body"
 		return 1
 	fi
-	k wait --for=delete "job/$JOB" --timeout=120s
+	# Gone, by its UID: a new Job of the name (another start's) ends the wait too.
+	tries=60
+	while cur=$(job_now) && [ "${cur%% *}" = "$1" ]; do
+		tries=$((tries - 1))
+		[ "$tries" -gt 0 ] || { echo "$JOB ($1) was not deleted within two minutes" >&2; return 1; }
+		sleep 2
+	done
 }
 
 cleanup() {
@@ -104,7 +110,9 @@ start() {
 	test -s "$TMP"
 	# Only now, with new examples in hand, does a finished earlier Job go, and only the very
 	# object looked at above: the UID is the delete's precondition.
-	[ -z "$now" ] || delete_job "${now%% *}"
+	old=""
+	[ -z "$now" ] || old=${now%% *}
+	[ -z "$old" ] || delete_job "$old"
 	# Take the name: created suspended, the Job holds it while the examples are copied, and a
 	# second start fails here, before it changes anything.
 	# (Through files: a failed step in a pipeline would go unseen without pipefail.)
@@ -115,7 +123,9 @@ start() {
 	# what the cleanup gives back.
 	if ! HELD=$(k create -f "$RENDERED.suspended" -o jsonpath='{.metadata.uid}'); then
 		HELD=""
-		echo "could not create $JOB: another start may hold it" >&2
+		holder=$(job_now) || holder="(could not look it up)"
+		echo "could not create $JOB; it now is: ${holder:-absent}" >&2
+		echo "if it is Suspended and no start is running (one may have failed mid-way), delete it by hand" >&2
 		exit 1
 	fi
 	if [ -z "$HELD" ]; then
@@ -126,6 +136,8 @@ start() {
 	rm -f "$RENDERED" "$RENDERED.suspended"
 	RENDERED=""
 	helper_up
+	# The deleted Job's result can no longer be fetched: its directory goes with it.
+	[ -z "$old" ] || k exec "$HELPER" -- rm -rf "/data/$old"
 	n=$(wc -c <"$TMP")
 	n=$((n))
 	k exec -i "$HELPER" -- sh -c "umask 077 && cat > /data/examples.jsonl.tmp && test \$(wc -c < /data/examples.jsonl.tmp) -eq $n && mv -f /data/examples.jsonl.tmp /data/examples.jsonl" <"$TMP"
@@ -134,7 +146,8 @@ start() {
 	# Released before the patch, so a signal after it cannot have the cleanup delete a running
 	# fit; a patch that fails gives the name back here instead.
 	HELD=""
-	if ! k patch job "$JOB" --type merge -p '{"spec":{"suspend":false}}'; then
+	# The UID in the patch is a precondition: it releases this start's Job and no other.
+	if ! k patch job "$JOB" --type merge -p "{\"metadata\":{\"uid\":\"$uid\"},\"spec\":{\"suspend\":false}}"; then
 		delete_job "$uid" || echo "could not delete the suspended $JOB ($uid): delete it by hand" >&2
 		exit 1
 	fi
