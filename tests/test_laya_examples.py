@@ -393,10 +393,15 @@ class LayaExamplesTests(unittest.TestCase):
         self.assertEqual(laya_examples.KIND_QUESTION["options"], [laya_examples.DEFECT, laya_examples.STYLE])
 
 
+LAYA_README = Path(__file__).resolve().parent.parent / "laya-service" / "README.md"
+
+
+# CI runs the tests inside the reviewer image, which carries tests/ and k8s/ but not laya-service/.
+@unittest.skipUnless(LAYA_README.is_file(), "laya-service/ is not next to the tests")
 class ReadmeTests(unittest.TestCase):
     def run_block(self, failing):
         """Run the README's copy-and-fit block under sh with a stub kubectl; return its calls."""
-        readme = (Path(__file__).resolve().parent.parent / "laya-service" / "README.md").read_text()
+        readme = LAYA_README.read_text()
         start = readme.index("```sh\nkubectl apply -n pr-agent -f k8s/laya/calibration-job.yaml")
         block = readme[start + len("```sh\n"):readme.index("```", start + 5)]
         with tempfile.TemporaryDirectory() as tmp:
@@ -440,7 +445,7 @@ exit 0
 
 
     def test_the_copy_to_the_volume_is_private_and_replaces_atomically(self):
-        readme = (Path(__file__).resolve().parent.parent / "laya-service" / "README.md").read_text()
+        readme = LAYA_README.read_text()
         (line,) = [l for l in readme.splitlines() if "/data/examples.jsonl" in l and "kubectl" in l and "exec -i" in l]
         self.assertIn("umask 077", line)
         self.assertIn("examples.jsonl.tmp", line)
