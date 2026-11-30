@@ -205,6 +205,12 @@ class ProviderClassificationTests(unittest.TestCase):
         stdout = b'{"type":"error","error":{"code":"invalid_request_error"},"message":"x"}\n' \
                  b'{"type":"turn.failed","error":{"type":"x","code":"insufficient_quota"}}\n'
         self.assertEqual(failures.provider_code("codex", stdout), "insufficient_quota")
+        # The failing event's own code stands over a retry's code in the error text.
+        stdout = json.dumps({"type": "result", "is_error": True, "error": {"type": "invalid_request_error"},
+                             "result": 'earlier attempt: {"type":"server_error"}; then the request was refused'}).encode()
+        err = provider_failure("claude", stdout)
+        self.assertEqual((failures.provider_code("claude", stdout), err.category),
+                         ("invalid_request_error", failures.INTERNAL))
         # A code in an event that is not an error (a transcript item, a tool result) is no evidence.
         stdout = json.dumps({"type": "result", "subtype": "success", "is_error": False,
                              "error": {"type": "billing_error"}}).encode()

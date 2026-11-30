@@ -271,10 +271,11 @@ def provider_code(backend, stdout, stderr=b""):
                     unrecognized = code
                 elif code:
                     found.append(code)
-    # Then documented codes named inside the error text, such as Claude's `{"type":"authentication_error"}`.
-    found += MACHINE.findall(provider_evidence(backend, stdout, stderr))
-    # A code that names a category goes first: OpenAI puts `"type": "invalid_request_error"` beside the
-    # `"code": "invalid_api_key"` that says what was wrong.
+    # Only without an error event's own code, documented codes named inside the error text, such as
+    # Claude's `{"type":"authentication_error"}`: a code in the text may be a retry's, not the failure's.
+    found = found or MACHINE.findall(provider_evidence(backend, stdout, stderr))
+    # Within one source, a code that names a category goes first: OpenAI puts `"type": "invalid_request_error"`
+    # beside the `"code": "invalid_api_key"` that says what was wrong.
     return next((code for code in found if code in CODE_CATEGORIES), found[0] if found else unrecognized)
 
 
