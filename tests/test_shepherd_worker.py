@@ -91,6 +91,13 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.record()["adoption"], {"source": "authorized-human", "actor": 27, "comment": 32})
         self.repo.push.assert_not_called()
 
+    def test_open_policy_finding_hands_off_instead_of_ready(self):
+        self.reviewed(self.snap.head, policy_findings=1)
+        self.worker.process(self.job)
+        self.assertEqual(self.record()["state"], "blocked")
+        self.assertIn("review-policy", self.record()["reason"])
+        self.repo.push.assert_not_called()
+
     def test_partial_review_and_outstanding_human_do_not_establish_readiness(self):
         self.reviewed(self.snap.head, state="partial")
         self.worker.process(self.job)
