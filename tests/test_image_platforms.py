@@ -110,18 +110,37 @@ class ShippedBinaryTests(unittest.TestCase):
     each platform checks the ELF header rather than relying on the tools starting.
     """
 
-    def test_every_shipped_binary_matches_the_running_architecture(self):
+    def setUp(self):
         if not Path("/opt/reviewer/build-info.json").exists():
             self.skipTest("runs inside the published image")
-        machine = ELF_MACHINE[platform.machine()]
+        self.machine = ELF_MACHINE[platform.machine()]
+
+    def assertBuiltForThisMachine(self, path):
+        with open(os.path.realpath(path), "rb") as f:
+            header = f.read(20)
+        self.assertEqual(header[:4], b"\x7fELF", path)
+        self.assertEqual(int.from_bytes(header[18:20], "little"), self.machine, path)
+
+    def test_every_shipped_binary_matches_the_running_architecture(self):
         for name in SHIPPED:
             with self.subTest(name):
                 path = shutil.which(name)
                 self.assertIsNotNone(path, name + " is not on PATH")
-                with open(os.path.realpath(path), "rb") as f:
-                    header = f.read(20)
-                self.assertEqual(header[:4], b"\x7fELF")
-                self.assertEqual(int.from_bytes(header[18:20], "little"), machine)
+                self.assertBuiltForThisMachine(path)
+
+    def test_the_provider_clis_native_executables_match_too(self):
+        # Their commands are scripts or wrappers; check what they run. Some bundles also carry
+        # other platforms' prebuilds they never load, so this names the executables, not a scan.
+        claude = shutil.which("claude")
+        cursor = shutil.which("cursor-agent")
+        self.assertIsNotNone(claude)
+        self.assertIsNotNone(cursor)
+        codex = sorted(Path("/opt/model-clis/node_modules/@openai").glob("codex-linux-*/vendor/*/bin/codex"))
+        self.assertEqual(len(codex), 1, codex)
+        cursor_dir = Path(os.path.realpath(cursor)).parent
+        for path in (claude, codex[0], cursor_dir / "node", cursor_dir / "rg"):
+            with self.subTest(str(path)):
+                self.assertBuiltForThisMachine(path)
 
 
 class LayaImageTests(unittest.TestCase):
