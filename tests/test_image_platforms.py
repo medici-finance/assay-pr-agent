@@ -143,6 +143,19 @@ class ShippedBinaryTests(unittest.TestCase):
                 self.assertBuiltForThisMachine(path)
 
 
+class ComposePlatformTests(unittest.TestCase):
+    """Compose requests linux/amd64 unless REVIEW_PLATFORM says otherwise, so an arm64 host can
+    still pull an amd64-only REVIEW_IMAGE and run it under emulation."""
+
+    def test_every_compose_file_defaults_to_amd64_and_takes_review_platform(self):
+        for name in ("compose.yaml", "compose.shepherd.yaml"):
+            with self.subTest(name):
+                text = (ROOT / name).read_text()
+                platforms = re.findall(r"^\s*platform:\s*(.+?)\s*$", text, re.M)
+                self.assertTrue(platforms, "no platform: line")
+                self.assertEqual(set(platforms), {"${REVIEW_PLATFORM:-linux/amd64}"})
+
+
 class LayaImageTests(unittest.TestCase):
     def setUp(self):
         self.stages = {line.split()[-1]: (line, body) for line, body in stages(ROOT / "laya-service" / "Dockerfile")[:-1]}

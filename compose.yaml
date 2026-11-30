@@ -1,4 +1,7 @@
 x-reviewer: &reviewer
+  # linux/amd64 unless REVIEW_PLATFORM says otherwise (README); linux/arm64 for a native
+  # build or a multi-platform image on an arm64 host.
+  platform: ${REVIEW_PLATFORM:-linux/amd64}
   image: ${REVIEW_IMAGE:-assay-pr-agent:local}
   build: .
   # The image writes only to its volumes and /tmp; keep the rest of the rootfs read-only.
