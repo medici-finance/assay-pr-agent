@@ -13,6 +13,7 @@ import ssl
 
 from .config import DEFAULT_MAX_INPUT_TOKENS, parse_projects
 from .shepherd_client import NOT_COMMITTED, recovery_receipt
+from .shepherd_evidence import complete_review, corroborated_review
 from .shepherd_queue import ShepherdQueue
 from .shepherd_recheck import RESULTS, valid_obligation
 from .shepherd_settings import locked_settings
@@ -173,23 +174,25 @@ class Service:
                 return None if action == "review" else False
             head = body["head"]
             base, total, attempts = settings.limits(*self.site_limits) if settings else self.site_limits
+            if action == "request-review":
+                return q.can_request_head(job, head) and q.request_review(job, head)
+            review = q.review_result(job, head) if head else None
             if action == "admit":
+                if body["kind"] == "repair" and not corroborated_review(review, head):
+                    return False
                 spent_attempts, spent_tokens = q.usage(job)
                 return spent_attempts <= attempts and spent_tokens <= total and q.grant(
                     job, action, body["operation"], fingerprint,
                     lambda: q.admit_candidate(job, head, body["candidate"], body["kind"]))
-            if action == "request-review":
-                return q.can_request_head(job, head) and q.request_review(job, head)
-            review = q.review_result(job, head) if head else None
             if action == "review":
                 return review
-            complete = review and review.get("head") == head and review.get("state") in ("empty", "reviewed")
             if action == "finish":
-                if body["status"] == "ready" and (not complete or review.get("findings") != [] or not q.can_finish_head(job, head)):
+                if body["status"] == "ready" and (not complete_review(review, head) or review["findings"]
+                                                   or not q.can_finish_head(job, head)):
                     return False
                 return q.finish(job, body["status"], reason=body["reason"], head=head)
             spent_attempts, spent_tokens = q.usage(job)
-            return bool(complete and q.can_finish_head(job, head) and body["tokens"] <= base
+            return bool(corroborated_review(review, head) and q.can_finish_head(job, head) and body["tokens"] <= base
                         and spent_tokens <= total and spent_attempts <= attempts and q.grant(
                             job, action, body["operation"], fingerprint,
                             lambda: q.reserve_head(job, head, body["tokens"], token_limit=total, attempt_limit=attempts)))

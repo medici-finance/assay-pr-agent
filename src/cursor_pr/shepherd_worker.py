@@ -20,11 +20,12 @@ from .setting_references import repeated_notice, resolved_groups
 from .config import load_config
 from .credentials import private_directory, durable_private_file, validate_token
 from .setup import max_input_tokens, state_dir
-from .shepherd_forge import TEST_REPORT, Forge, Handoff
+from .shepherd_evidence import FIELDS, complete_review, corroborated
+from .shepherd_forge import Forge, Handoff
 from .shepherd_git import Workspace
 from .shepherd_journal import journal_name, parse_journal
 from .shepherd_client import NotGranted, RECOVERY_RECEIPTS, RemoteQueue, Unavailable
-from .shepherd_repair import MAX_DIFF, propose
+from .shepherd_repair import MAX_DIFF, eligible, propose
 from .shepherd_recheck import check_once, missing_check, positive
 from .source import valid_sha
 from .shepherd_settings import SettingsUnavailable, ensure_current, locked_settings, read_settings
@@ -45,10 +46,12 @@ class Worker:
         self.paths = paths
         self.settings = None
 
-    def authorized(self, job):
+    def authorized_actor(self, job):
         actor = self.queue.requester(job)
         ensure_current(self.settings)
-        return actor in self.forge.project.requesters and (self.settings is None or self.settings.permits(actor))
+        if actor in self.forge.project.requesters and (self.settings is None or self.settings.permits(actor)):
+            return actor
+        return None
 
     def save(self, job, record):
         durable_private_file(self.path(job), json.dumps(record))
@@ -60,7 +63,7 @@ class Worker:
         return self.directory / journal_name(job)
 
     def check(self, job, snapshot):
-        if not self.authorized(job):
+        if self.authorized_actor(job) is None:
             raise Handoff("Adoption has stopped or the requester lost access.")
         live = self.forge.snapshot(job[1])
         if live != snapshot:
@@ -78,7 +81,8 @@ class Worker:
             record = {"started": time.time(), "commits": []}
         snap = None
         try:
-            if not self.authorized(job):
+            actor = self.authorized_actor(job)
+            if actor is None:
                 raise Handoff("Adoption has stopped or the requester lost access.")
             if record.get("proposal") and not record.get("candidate"):
                 proposal = record["proposal"]
@@ -87,7 +91,8 @@ class Worker:
                               f"`{self.path(job).name}` under `proposal`. Check the current policy and head before using it.")
             snap = self.forge.snapshot(job[1])
             if "branch" not in record:
-                record.update(branch=snap.branch, target=snap.target, expected=snap.head)
+                record.update(branch=snap.branch, target=snap.target, expected=snap.head,
+                              adoption={"source": "authorized-human", "actor": actor, "comment": job[2]})
                 self.save(job, record)
             if (snap.branch, snap.target) != (record["branch"], record["target"]):
                 raise Handoff("The change was retargeted.")
@@ -143,6 +148,12 @@ class Worker:
                 repo = self.workspace(Path(directory))
                 common = repo.fetch(snap)
                 if common != snap.base:
+                    review = self.queue.review_result(job, snap.head)
+                    if review is not None and not complete_review(review, snap.head):
+                        raise Handoff("The previous review is incomplete. A maintainer must inspect it before source synchronization.")
+                    if snap.evidence or (review and any(not corroborated(item, snap.head, common)
+                                                         for item in review["findings"])):
+                        raise Handoff("Known advisory feedback needs a maintainer decision before synchronizing the source branch.")
                     if record.get("merged"):
                         raise Handoff("The target moved again. A maintainer must reconcile the branches.")
                     update = {"merged": True}
@@ -158,7 +169,7 @@ class Worker:
                     review = self.queue.review_result(job, snap.head)
                     if review is None:
                         return
-                    if review["head"] != snap.head or review["state"] not in ("reviewed", "empty"):
+                    if not complete_review(review, snap.head):
                         raise Handoff("Independent review is incomplete. Inspect its state and remaining budget.")
                     groups = review.get("setting_groups", ())
                     known_groups = set(record.get("repaired_setting_groups", ()))
@@ -166,22 +177,29 @@ class Worker:
                         self.check(job, snap)
                         record["remaining_setting_groups"] = repeated
                         raise Handoff(repeated_notice(repeated))
-                    evidence = list(snap.evidence) + review["findings"]
+                    evidence = review["findings"]
+                    if snap.evidence or any(not corroborated(item, snap.head, common) for item in evidence):
+                        raise Handoff("Unresolved advisory feedback lacks trusted corroboration. A maintainer must inspect it.")
                     if not evidence:
                         self.check(job, snap)
                         self.finish(job, record, "ready", "Ready for maintainer review.", snap)
                         return
+                    trigger_paths = {item["path"] for item in evidence if item["path"] in self.paths
+                                     and eligible(item["path"])}
+                    if not trigger_paths:
+                        raise Handoff("Corroborated findings are outside the permitted repair paths.")
                     blob = json.dumps(evidence, ensure_ascii=True)
-                    feedback_keys = [hashlib.sha256(json.dumps(item, sort_keys=True).encode()).hexdigest()
-                                     for item in evidence
-                                     if not (isinstance(item, str) and item.startswith(TEST_REPORT))]
-                    feedback_keys.extend(hashlib.sha256(key.encode()).hexdigest() for key in snap.ci_identities)
+                    # Provenance is tied to each head. Keep it out of the repeat identity so the
+                    # same unresolved finding after our push does not acquire another attempt.
+                    feedback_keys = [hashlib.sha256(json.dumps({field: item[field] for field in FIELDS},
+                                                              sort_keys=True).encode()).hexdigest()
+                                     for item in evidence]
                     if set(record.get("repaired_feedback", [])).intersection(feedback_keys):
                         raise Handoff("Remaining feedback matches a previous repair. A maintainer must check the unresolved cause.")
                     def reserve(tokens):
                         if isinstance(self.queue, RemoteQueue):
                             # The handoff server checks the revision inside its own admission lock.
-                            if not self.authorized(job):
+                            if self.authorized_actor(job) is None:
                                 return False
                             record["inference_head"] = snap.head
                             self.save(job, record)
@@ -203,9 +221,10 @@ class Worker:
                                 return False
                             return self.queue.reserve(job, tokens, head=snap.head, token_limit=total, attempt_limit=attempts)
 
+                    self.check(job, snap)
                     result = propose(Path(directory), base=common, head=snap.head, evidence=blob,
                                      model=os.getenv("REVIEW_MODEL"), max_input_tokens=budget, allowed_paths=self.paths,
-                                     reserve=reserve)
+                                     reserve=reserve, trigger_paths=trigger_paths)
                     if result.status != "proposed":
                         reason = {"over-budget": "The attempt or token budget is exhausted.",
                                   "needs-human": "The findings require a maintainer's edit.",

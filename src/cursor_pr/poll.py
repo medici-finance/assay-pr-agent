@@ -17,6 +17,7 @@ import threading
 import time
 
 from .config import FINDINGS_SETTINGS, load_config
+from .shepherd_evidence import diagnostic_finding, model_finding
 from .shepherd_recheck import policy as recheck_policy, review_parameters
 from .source import valid_sha
 from .shepherd_queue import ShepherdQueue
@@ -418,7 +419,7 @@ def run_review(project, number, state, tier="regular", comment=None, *, private_
     if private_head is None:
         argv.append("--post")
     else:
-        argv.extend(["--expected-head", private_head])
+        argv.extend(["--expected-head", private_head, "--shepherd-evidence"])
     if tier == "help":
         # Answered from the command table: no history, scanner, budget, cap or model is its concern.
         argv.append("--help-comment")
@@ -476,7 +477,7 @@ def run_review(project, number, state, tier="regular", comment=None, *, private_
 
 
 def private_result(stdout, head):
-    """Keep only actionable evidence for the worker. Incomplete evidence cannot establish readiness."""
+    """Keep bounded evidence and its provenance. Incomplete evidence cannot establish readiness."""
     failed = dict(head=head, state="failed", findings=[])
     if stdout is None:
         return dict(head=head, state="interrupted", findings=[])
@@ -485,14 +486,14 @@ def private_result(stdout, head):
         if report["head"] != head:
             return failed
         state = report["state"]
-        findings = [{key: item[key] for key in ("path", "line", "end_line", "title", "message")}
-                    for item in report["findings"]]
+        verified = (report.get("verification", {}).get("state") == "filtered"
+                    and any(row.get("name") == "verification" and row.get("state") in ("called", "cached")
+                            for row in report.get("passes", ())))
+        findings = [model_finding(item, head, verified) for item in report["findings"]]
         for check in [*report["checks"], *report.get("static_checks", [])]:
             for row in check["findings"]:
-                if row.get("baseline_match"):
-                    continue
-                findings.append(dict(path=row.get("path") or check["path"], line=row["line"], end_line=row["line"],
-                                     title=row["rule"], message=row.get("message", "")))
+                if not row.get("baseline_match"):
+                    findings.append(diagnostic_finding(check, row, head))
         # Incomplete coverage cannot establish readiness, but an outcome other than a completed
         # review (over-budget, model-unavailable, ...) is kept: it says why the review did not run.
         def incomplete(state):

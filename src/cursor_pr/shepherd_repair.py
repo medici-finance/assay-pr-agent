@@ -224,7 +224,7 @@ def render(edit, sources, cost, usage):
     return Proposal("proposed", cost, usage, path, updated, encoded_patch)
 
 
-def propose(repo, *, base, head, evidence, model, max_input_tokens, reserve, allowed_paths=()):
+def propose(repo, *, base, head, evidence, model, max_input_tokens, reserve, allowed_paths=(), trigger_paths=None):
     """Return one verified preimage replacement. Reserve charges one attempt and its estimated input."""
     if not isinstance(allowed_paths, (tuple, list, set, frozenset)) or not allowed_paths:
         return Proposal("needs-human")
@@ -238,6 +238,10 @@ def propose(repo, *, base, head, evidence, model, max_input_tokens, reserve, all
     if not snapshot or not snapshot[0]:
         return Proposal("needs-human")
     sources, patches = snapshot
+    # The proof must name a file in the actual immutable capture. A path string alone
+    # cannot authorize an edit when blob mode, size or coverage excluded that file.
+    if trigger_paths is not None and sources.keys().isdisjoint(trigger_paths):
+        return Proposal("needs-human")
     prompt = INSTRUCTION + json.dumps(dict(evidence=evidence, diff=patches), ensure_ascii=True)
     cost = engine.tokens(prompt)
     if cost > max_input_tokens or not reserve(cost):
