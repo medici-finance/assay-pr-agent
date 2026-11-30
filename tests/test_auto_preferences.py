@@ -919,6 +919,23 @@ class AutomaticPreferenceTests(unittest.TestCase):
         self.assertEqual(read, [1])
         self.assertNotIn((self.project.key, 2), self.jobs.confirmed_open)  # Not backed off: read next cycle.
 
+    def test_a_change_seen_in_a_partial_listing_starts_its_closure_check_afresh(self):
+        with closing(sqlite3.connect(self.jobs.path)) as db:
+            auto_preferences.reconcile_open(db, self.project, {3}, True)
+            auto_preferences.record(db, self.project, 3, 1, "auto-unsubscribe", 9, 1.0)
+        answers, read = [False, True], []
+
+        def state(number, **_):
+            read.append(number)
+            return answers.pop(0)
+
+        self.jobs.subscribed_changes(self.project, [], True, confirm=state)    # Missing, but its read says open.
+        self.jobs.subscribed_changes(self.project, [3], False, confirm=state)  # Seen again in a partial listing.
+        self.assertEqual({}, self.jobs.confirmed_open)
+        self.jobs.subscribed_changes(self.project, [], True, confirm=state)    # Missing again, within the back-off.
+        self.assertEqual(read, [3, 3])
+        self.assertIsNone(self.jobs.auto_preference(self.project, 3))
+
     def test_retarget_during_prepublication_command_refresh(self):
         # A later commit on the same target branch is no reason to refuse (the review stays bound to the
         # target commit it compared), but a retarget during the command read is.

@@ -256,6 +256,13 @@ class Jobs:
                 thread: comment for thread, comment in self.deferred_note_cursors.items()
                 if thread[0] != project.key or thread[1] in open_numbers
             }
+        if complete is not None:
+            # A change any listing shows is open: a later disappearance starts its closure check afresh.
+            for number in open_numbers:
+                self.confirmed_open.pop((project.key, number), None)
+            if project.key in self.closure_pending:
+                self.closure_pending[project.key] = [n for n in self.closure_pending[project.key]
+                                                     if n not in open_numbers]
         with closing(sqlite3.connect(self.path)) as db:
             if complete is not None:
                 confirmed = None
