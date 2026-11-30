@@ -250,16 +250,17 @@ class PlanTests(unittest.TestCase):
         uses = File("src/b.ts", "@@ -0,0 +1 @@\n+new Shadow()\n", "added")
         self.assertEqual([row["after"] for row in walkthrough.plan([block, uses], HEAD)["steps"]], [[], []])
         # Removed lines are read on the base side the same way.
-        removed = File("src/gone.py", "@@ -1,4 +1,1 @@\n x = 1\n-\"\"\"\n-class Invoice:\n-\"\"\"\n", "modified")
+        removed = File("src/gone.py", "@@ -1,4 +1,1 @@\n def f():\n-    \"\"\"\n-    class Invoice:\n-    \"\"\"\n", "modified")
         self.assertEqual([row["after"] for row in walkthrough.plan([removed, user], HEAD)["steps"]], [[], []])
 
     def test_code_lines_survive_hunks_cut_inside_brackets_and_docstrings(self):
         code = walkthrough.defining_lines
         # A hunk that opens inside a call and ends inside another still reads its definitions.
         self.assertEqual(code("a.py", ["    total=1,", ")", "class Ledger:", "    x = call(a,"]), [True, True, True, True])
-        # A hunk wholly inside a long docstring, with no quotes in view, is prose.
-        self.assertEqual(code("a.py", ["    Sum every line of the invoice and", "    class names are listed here",
-                                       "    for each tenant in the system."]), [False, False, False])
+        # A hunk wholly inside a long docstring, with no quotes in view, cannot be told from code; its prose
+        # still defines nothing, because a definition must be followed by code.
+        self.assertEqual(walkthrough.symbols(["    Sum every line of the invoice and", "    class names are listed here",
+                                              "    for each tenant in the system."]), set())
         # A hunk that closes one docstring and opens the next: the code between them is code.
         lines = ["    the end of a docstring for the first function.", '    """', "class Ledger:",
                  "    def total(self):", '        """Sum every line.', "        and more words here", '        """']
@@ -274,14 +275,31 @@ class PlanTests(unittest.TestCase):
 
     def test_comment_lines_and_string_literals_do_not_hide_definitions(self):
         code = walkthrough.defining_lines
-        # Prose comments above a short definition: the hunk is still read as code.
+        # Prose comments above a short definition: the comments are not code, the definition is.
         self.assertEqual(code("a.py", ["# Compute the tenant budget for each", "# region in the plan and", "# return totals",
-                                       "def budget(region):", "    return totals[region]"]), [True] * 5)
+                                       "def budget(region):", "    return totals[region]"]),
+                         [False, False, False, True, True])
         self.assertEqual(code("a.ts", ["// Compute the tenant budget for each", "// region in the plan and",
-                                       "// return totals", "function budget(region) {", "  return 1;"]), [True] * 5)
+                                       "// return totals", "function budget(region) {", "  return 1;"]),
+                         [False, False, False, True, True])
         # A comment opener or line-comment mark inside a string literal is no comment.
         self.assertEqual(code("a.ts", ['app.use("/api/*", handler);', "export function handler() {"]), [True, True])
         self.assertEqual(code("a.ts", ['const u = "http://x"; /* note', "class Hidden {", "*/"]), [True, False, False])
+
+    def test_docstring_sections_regex_literals_lifetimes_and_comment_lines(self):
+        code = walkthrough.defining_lines
+        # A Google-style docstring closing above a definition: the definition is code.
+        self.assertEqual(code("a.py", ["        path (str): the file to read.", "    Args:", '    """', "    def load(path):"]),
+                         [False, False, False, True])
+        # A regular expression holding `/*` opens no comment.
+        self.assertEqual(code("a.ts", ['const u = url.replace(/\\/*$/, "");', "export function load() {"]), [True, True])
+        self.assertEqual(code("a.ts", ['path.replace(/^\\/*/, "")', "class Router {"]), [True, True])
+        # A Rust lifetime is no string, so a comment after it is found.
+        self.assertEqual(code("a.rs", ["let s: &'a str = x; /* the 'static case", "fn old() {}", "*/", "fn new() {}"]),
+                         [True, False, False, True])
+        # A whole-line comment is never code.
+        self.assertEqual(code("a.py", ["# def old_handler(path):", "def handler(path):"]), [False, True])
+        self.assertEqual(code("a.ts", ["// export function legacyLoad() {", "export function load() {"]), [False, True])
 
     def test_a_cycle_that_waits_on_another_cycle_is_broken_after_it(self):
         def logic(name, defines, uses):

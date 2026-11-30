@@ -117,55 +117,50 @@ def code_lines(path, hunk):
     return out
 
 
-# Python statements that rarely open a line of prose; `for`, `if` or `class` often do ("for each tenant").
-STATEMENTS = frozenset("""return raise import from yield assert del global nonlocal pass break continue lambda
-await async elif else try except finally""".split())
-PROSE_WORD = re.compile(r"[A-Za-z][\w',.;!?-]*$")
+# A line that opens a Python block: a docstring's opening quotes follow one.
+HEADER = re.compile(r"^\s*(?:async\s+)?(?:def|class|if|elif|else|for|while|with|try|except|finally|match|case)\b.*:\s*$")
+QUOTES = ('"""', "\'\'\'")
+# The characters after which a JavaScript `/` starts a regular expression rather than dividing.
+REGEX_AFTER = set("(=,:[!&|?{};") | {""}
 
 
 def defining_lines(path, lines):
-    """For each line of one side of a hunk, whether it starts as code: not inside a string or a comment.
-
-    A hunk can open inside a docstring or a block comment, and nothing in it says so. Each possible
-    opening is read, and the reading that puts the fewest prose lines in code and the fewest code lines
-    in a string or comment wins; a tie keeps the hunk read as it stands. The scan never fails on a hunk
-    cut inside brackets.
-    """
+    """For each line of one side of a hunk, whether it starts as code: not inside a string or a comment,
+    and not a whole-line comment. A hunk cut inside brackets still reads: nothing here parses the code."""
     name = path.rsplit("/", 1)[-1].lower()
     extension = name.rsplit(".", 1)[-1] if "." in name else name
     if extension in ("py", "pyi", "pyx"):
-        marks, openings, scan = ("#",), (None, '"""', "\'\'\'"), python_scan
+        flags = python_scan(lines, python_opening(lines))
+        marks = ("#",)
     else:
         marks, pair = visual.SYNTAX.get(extension) or ((), None)
-        openings, scan = ((None, pair[1]) if pair else (None,)), lambda lines, state: block_scan(lines, state, marks, pair)
-    best = None
-    for opening in openings:
-        flags = scan(lines, opening)
-        # A whole-line comment is the same text under every reading, so it weighs on none of them.
-        cost = sum(prose(text) if code else shaped(text) for text, code in zip(lines, flags, strict=True)
-                   if not (marks and text.lstrip().startswith(tuple(marks))))
-        if best is None or cost < best[0]:
-            best = cost, flags
-    return best[1]
+        # Markup has no string syntax worth following; in Rust a lone quote is a lifetime.
+        quotes = "" if not marks else '"`' if extension == "rs" else '"`\''
+        regex = extension in ("js", "mjs", "cjs", "jsx", "ts", "tsx", "mts", "cts")
+        flags = block_scan(lines, None, marks, pair, quotes, regex) if pair else [True] * len(lines)
+        if pair and block_scan(lines, None, marks, pair, quotes, regex, stray=True):
+            # A closer before any opener: the hunk opens inside a block comment.
+            flags = block_scan(lines, pair[1], marks, pair, quotes, regex)
+    return [code and not (marks and text.lstrip().startswith(marks)) for text, code in zip(lines, flags, strict=True)]
 
 
-def prose(text):
-    """A line of words with no code in it: three or more bare words, no operator, bracket, quote or
-    closing colon, and no definition."""
-    stripped = text.strip()
-    words = stripped.lstrip("*#/ ").split()
-    return (len(words) >= 3 and words[0] not in STATEMENTS and not stripped.endswith(":")
-            and not re.search(r"[=()\[\]{}@\"'`<>]", stripped) and all(PROSE_WORD.match(word) for word in words)
-            and not DEFINITION.match(text) and not DDL.match(text))
-
-
-def shaped(text):
-    """A line that looks like code: a definition, a statement, an assignment, a call or a block opener."""
-    stripped = text.strip()
-    if not stripped or prose(text):
-        return False
-    return bool(DEFINITION.match(text) or DDL.match(text) or stripped.split()[0].rstrip(":") in STATEMENTS
-                or re.search(r"[=(){}\[\];]", stripped) or stripped.endswith(":"))
+def python_opening(lines):
+    """The string a Python hunk opens inside, or None. Read from the first triple quote in view: it opens
+    a string when a block header comes before it, when code precedes it on its line or when text
+    follows it there; it closes one when a definition or a decorator comes right after it."""
+    for index, text in enumerate(lines):
+        found = [(text.find(quote), quote) for quote in QUOTES if quote in text]
+        if not found:
+            continue
+        at, quote = min(found)
+        before = next((line for line in reversed(lines[:index]) if line.strip()), "")
+        after = next((line for line in lines[index + 1:] if line.strip()), "")
+        if HEADER.match(before) or text[:at].strip() or text[at + 3:].strip():
+            return None
+        if DEFINITION.match(after) or after.lstrip().startswith("@") or HEADER.match(after):
+            return quote
+        return None
+    return None
 
 
 def python_scan(lines, state):
@@ -195,13 +190,14 @@ def python_scan(lines, state):
     return flags
 
 
-def block_scan(lines, state, marks, pair):
-    """Whether each line starts outside a block comment, given the comment's closer if one is open."""
-    flags = []
+def block_scan(lines, state, marks, pair, quotes, regex, *, stray=False):
+    """Whether each line starts outside a block comment, given the comment's closer if one is open. With
+    `stray`, whether a closer comes before any opener instead."""
+    flags, opened = [], False
     for text in lines:
         flags.append(state is None)
         i = 0
-        while pair and i < len(text):
+        while i < len(text):
             if state:
                 end = text.find(pair[1], i)
                 if end < 0:
@@ -209,18 +205,27 @@ def block_scan(lines, state, marks, pair):
                 i, state = end + len(pair[1]), None
                 continue
             char = text[i]
-            if char in "\"`'":
-                # A string literal hides comment marks; a lone quote (a Rust lifetime, an apostrophe) is no string.
+            if char in quotes:
+                # A string literal hides comment marks; a quote that does not close on the line is no string.
                 end = text.find(char, i + 1)
                 i = end + 1 if end > i else i + 1
                 continue
+            if regex and char == "/" and text[i + 1:i + 2] not in ("/", "*") and text[:i].rstrip()[-1:] in REGEX_AFTER:
+                # A regular expression literal: `/\/*$/` holds no comment.
+                i += 1
+                while i < len(text) and text[i] != "/":
+                    i += 2 if text[i] == "\\" else 1
+                i += 1
+                continue
             if any(text.startswith(mark, i) for mark in marks):
                 break
+            if stray and not opened and text.startswith(pair[1], i):
+                return True
             if text.startswith(pair[0], i):
-                i, state = i + len(pair[0]), pair[1]
+                i, state, opened = i + len(pair[0]), pair[1], True
                 continue
             i += 1
-    return flags
+    return False if stray else flags
 
 
 def used(text):
