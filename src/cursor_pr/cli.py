@@ -1884,7 +1884,11 @@ def execute_review(args, verification_resources):
     # Every changed file is checked, including those outside --path: a narrower scope cannot hide one.
     report["policy_findings"] = policy.findings(all_files)
     # The change's own claims, checked the same way: from the diff and description alone, as advisories.
-    report["change_claims"] = claims.check(all_files, change.title, change.description, claim_kind(args, change))
+    try:
+        report["change_claims"] = claims.check(all_files, change.title, change.description, claim_kind(args, change))
+    except Exception as error:  # noqa: BLE001 - an advisory never decides whether the review itself runs.
+        report["change_claims"] = {"claims": "failed", "reason": f"the claim checks failed: {type(error).__name__}",
+                                   "advisories": []}
     report["review_rules"] = rule_report
     proposed_prompt = None
     if args.proposed_guidance_pass and not args.explain_dropped:

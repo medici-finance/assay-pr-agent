@@ -45,7 +45,9 @@ class TestsClaimedTests(unittest.TestCase):
                      "## Test plan\nRun the suite.", "- [ ] Added tests\n- [x] Updated docs",
                      "<!-- Did you add tests? -->\nFixes the retry.", "> Please add tests\nFixes the retry.",
                      "Fixes the retry.\n```\nadd tests here\n```", "Should we add tests for this?",
-                     "Adds a retry; tested manually.", "Update the test runner flags."):
+                     "Adds a retry; tested manually.", "Update the test runner flags.",
+                     "Update the lockfile so tests pass on CI.", "Add tests to the CI matrix.",
+                     "Adds a new test command to the CLI."):
             with self.subTest(text=text):
                 result = claims.check([added("src/app/cache.py", "x = 1")], "Fix cache", text, "author")
                 self.assertEqual(checks(result, "tests-claimed"), [])
@@ -94,6 +96,15 @@ class ScopeTests(unittest.TestCase):
                 result = claims.check(files, "Fix the cache", "Evicts stale keys; deploy note updated.", "author")
                 self.assertEqual(checks(result, "scope"), [])
 
+    def test_call_sites_and_neighbours_of_a_named_file_are_in_scope(self):
+        rename = [source.File("src/users/store.py", "@@ -1 +1 @@\n-def fetch_user():\n+def load_user():\n", "modified"),
+                  source.File("src/jobs/sync.py", "@@ -1 +1 @@\n-x = fetch_user()\n+x = load_user()\n", "modified")]
+        result = claims.check(rename, "Rename fetch_user to load_user", "In the users store.", "author")
+        self.assertEqual(checks(result, "scope"), [])
+        beside = [added("src/fetch/latest.py", "x"), added("src/fetch/http.py", "x"), added("src/ui/lookup_view.py", "x")]
+        result = claims.check(beside, "Fix latest lookup", "The lookup view showed stale data.", "author")
+        self.assertEqual(checks(result, "scope"), [])
+
     def test_a_description_naming_no_changed_file_skips_the_check(self):
         files = [added("src/app/cache.py", "x = 1"), added("k8s/deploy.yaml", "x")]
         result = claims.check(files, "Various fixes", "Assorted cleanups.", "author")
@@ -110,7 +121,7 @@ class StubTests(unittest.TestCase):
             added("app/d.py", "def load():", "    raise ValueError('TODO: read the file')"),
             added("app/e.py", "x = compute()  # TODO: implement caching"),
             added("app/f.rs", "fn load() -> u8 {", "    unimplemented!()", "}"),
-            added("app/g.ts", "export function load(): number {", "  throw new Error('Not implemented');", "}"),
+            added("app/g.py", "def total(items) -> int:  # stub", "    pass"),
             added("app/h.go", "func Load() int {", "\tpanic(\"not implemented\")", "}"),
             added("app/i.kt", "fun load(): Int = TODO()"),
             added("app/j.cs", "public int Load() { throw new NotImplementedException(); }"),
@@ -121,7 +132,7 @@ class StubTests(unittest.TestCase):
             ("app/d.py", 2, "an error raised as a placeholder"),
             ("app/e.py", 1, "a comment marking unfinished work"),
             ("app/f.rs", 2, "a Rust unimplemented or todo macro"),
-            ("app/g.ts", 2, "an error saying the code is not implemented"),
+            ("app/g.py", 1, "a new function whose whole body is pass"),
             ("app/h.go", 2, "an error saying the code is not implemented"),
             ("app/i.kt", 1, "a Kotlin TODO() call"),
             ("app/j.cs", 1, "an error saying the code is not implemented"),
@@ -155,6 +166,14 @@ class StubTests(unittest.TestCase):
             added("app/types.pyi", "def total(items) -> int: ..."),
             added("app/o.rs", "let s = \"todo!(\";"),
             added("app/p.py", 'x = "unimplemented!()"', 'y = "TODO()"'),
+            # A JavaScript abstract method, a 501 response and domain errors that start with a placeholder word.
+            added("app/q.ts", "class Shape {", "  area() { throw new Error('Not implemented'); }", "}"),
+            added("app/r.cs", 'throw new HttpError(501, "Not Implemented");'),
+            added("app/s.py", 'raise HTTPException(404, "todo not found")',
+                  'raise ValueError("placeholder count does not match")'),
+            # A hook documented as one, in an ordinary class.
+            added("app/t.py", "class Exporter:", "    def write(self):", '        """Subclasses must implement this."""',
+                  "        raise NotImplementedError"),
         ), [])
 
     def test_unreadable_patches_are_disclosed(self):
@@ -170,7 +189,7 @@ class StubTests(unittest.TestCase):
         self.assertEqual((len(result["advisories"]), result["stubs_omitted"]), (claims.STUB_ROWS, 10))
         rows = claims.summary(result)
         self.assertEqual(sum(row.startswith("- Placeholder") for row in rows), claims.COMMENT_STUBS)
-        self.assertIn("- 22 more placeholder rows are in the JSON report.", rows)
+        self.assertIn("- 22 more placeholder rows not shown; the JSON report lists 12 of them.", rows)
 
 
 class SummaryTests(unittest.TestCase):
@@ -246,6 +265,13 @@ class ReviewIntegrationTests(unittest.TestCase):
         self.assertEqual([row["check"] for row in result["advisories"]], ["stub"])
         self.assertIn("Claim checks skipped: the description is truncated", post.call_args.args[3])
         self.assertEqual(code, 0)
+
+    def test_a_failing_check_leaves_the_review_and_its_result_alone(self):
+        with patch.object(claims, "stubs", side_effect=RuntimeError("boom")):
+            report, code, _, post = self.review(self.change(), extra=["--post"])
+        self.assertEqual((report["state"], code), ("reviewed", 0))
+        self.assertEqual(report["change_claims"]["claims"], "failed")
+        self.assertIn("Claim checks did not finish", post.call_args.args[3])
 
     def test_an_estimate_reports_the_advisories_without_a_model_call(self):
         report, code, prompts, _ = self.review(self.change(), extra=["--estimate"])

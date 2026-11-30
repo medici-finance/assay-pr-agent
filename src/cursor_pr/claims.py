@@ -67,7 +67,9 @@ def accompanies(path):
 
 VERBS = r"(?:add|adds|added|adding|write|writes|wrote|written|writing|update|updates|updated|updating|extend|extends|" \
         r"extended|include|includes|included|including|introduce|introduces|introduced|new)"
-TESTS = r"(?:unit\s+|integration\s+|regression\s+|end-to-end\s+|e2e\s+)?tests?\b(?!\s*(?:plan|plans|run|runs|suite\s+pass))"
+TESTS = (r"(?:unit\s+|integration\s+|regression\s+|end-to-end\s+|e2e\s+)?tests?\b(?!\s*(?:plan|plans|run|runs|runner|suite|pass|passes|passing|command|commands|matrix|job|jobs|"
+         r"target|targets|script|scripts|workflow|workflows|harness|framework|infrastructure|config|configuration|"
+         r"environment|step|steps|stage|data|database|server|account|mode|flag|flags|to\s+the\s+ci))")
 CLAIMS = (
     re.compile(rf"\b{VERBS}\b[^.\n]{{0,40}}?\b{TESTS}", re.IGNORECASE),
     re.compile(r"\btests?\s+(?:are\s+|were\s+|have\s+been\s+|has\s+been\s+)?(?:added|updated|included|extended|written)\b",
@@ -75,7 +77,7 @@ CLAIMS = (
     re.compile(rf"\b(?:with|plus)\s+(?:new\s+)?{TESTS}", re.IGNORECASE),
 )
 # Words that turn a mention of tests into anything but a claim that this change adds them.
-HEDGES = re.compile(r"\b(?:no|not|none|without|never|n't|cannot|can't|untested|skip|skipped|todo|tbd|follow-?up|"
+HEDGES = re.compile(r"\b(?:ci|pipeline|no|not|none|without|never|n't|cannot|can't|untested|skip|skipped|todo|tbd|follow-?up|"
                     r"later|missing|existing|future|will|would|should|could|need|needs|needed|please|may|might|"
                     r"if|unless|whether|planned)\b|n't\b", re.IGNORECASE)
 
@@ -128,6 +130,14 @@ def area(path):
     return parts[0] if parts else ""
 
 
+def touches(file, mentioned):
+    """Whether the file's changed lines use a word of five letters or more from the title or description,
+    as a call site of a renamed function does."""
+    wanted = {word for word in mentioned if len(word) >= 5}
+    changed = "\n".join(line[1:] for line in (file.patch or "").splitlines() if line[:1] in "+-" and line[:3] not in ("+++", "---"))
+    return bool(wanted & words(changed))
+
+
 def scope(files, title, description):
     """(advisory or None, reason the check did not apply or None)."""
     mentioned = words(title) | words(description)
@@ -135,8 +145,11 @@ def scope(files, title, description):
     named_paths = [path for path in candidates if named(path, mentioned)]
     if not named_paths:
         return None, "the title and description name none of the changed source files"
-    areas = {area(path) for path in named_paths}
-    outside = [path for path in candidates if path not in named_paths and area(path) not in areas]
+    # Any named file below the root marks its area, a file the broad test match set aside included.
+    areas = {area(f.path) for f in files if "/" in f.path and named(f.path, mentioned)}
+    patches = {f.path: f for f in files}
+    outside = [path for path in candidates if path not in named_paths and area(path) not in areas
+               and not touches(patches[path], mentioned)]
     if not outside:
         return None, None
     return {"check": "scope", "paths": outside[:SCOPE_PATHS], "outside": len(outside),
@@ -153,12 +166,16 @@ LINE_STUBS = (
 )
 QUOTED = re.compile(r'"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'|`[^`]*`')
 # An error whose message starts by saying the code is a placeholder.
-RAISED = re.compile(r"\b(?:raise|throw|panic)\b[^\"'`]*[\"'`]\s*(?:todo|tbd|fixme|placeholder|not\s+yet\s+implemented)\b",
-                    re.IGNORECASE)
-# Elsewhere than Python, an unfinished body says so in its error type or message. Python's NotImplementedError
-# is also the idiom for an unsupported branch, so it counts there only as a new function's whole body.
-NOT_IMPLEMENTED = re.compile(r"\b(?:throw|panic)\b(?:[^\"'`]*\bNotImplemented(?:Exception|Error)\b|"
-                             r"[^\"'`]*[\"'`]\s*not[\s_-]?implemented\b)", re.IGNORECASE)
+# Only a message that is the placeholder word alone or followed by a colon, a dash or a stop: `TODO`,
+# `TODO: read the file`. "todo not found" or "placeholder count does not match" are domain errors.
+RAISED = re.compile(r"\b(?:raise|throw|panic)\b[^\"'`]*[\"'`]\s*(?:(?:todo|tbd|fixme|placeholder)\s*(?:[:.!-]|[\"'`])|"
+                    r"not\s+yet\s+implemented\b)", re.IGNORECASE)
+# Elsewhere than Python, an unfinished body says so in its error type, or in Go in a panic. A thrown
+# `Error("Not implemented")` is left alone: in JavaScript it is also how a base class declares an abstract
+# method, and a 501 response says "Not Implemented" on purpose. Python's NotImplementedError is also the
+# idiom for an unsupported branch, so it counts there only as a new function's whole body.
+NOT_IMPLEMENTED = re.compile(r"\bthrow\b[^\"'`]*\bNotImplementedException\b|"
+                             r"\bpanic\(\s*[\"'`]\s*not[\s_-]?implemented\b", re.IGNORECASE)
 TODO = re.compile(r"\b(?:todo|fixme)\b.{0,60}?\b(?:implement\w*|stub\w*|placeholder|fill\s+in|finish)\b",
                   re.IGNORECASE)
 DEF = re.compile(r"^(\s*)(?:async\s+)?def\s+(\w+)")
@@ -208,8 +225,8 @@ def python_body(rows, index):
             return None
         signature += rows[position].value.rstrip("\n")
     # A one-line body after the colon on the signature line.
-    inline = re.search(r"\)\s*(?:->[^:]*)?:\s*(\S.*)$", rows[position].value.rstrip("\n"))
-    body, todo = [], False
+    inline = re.search(r"\)\s*(?:->[^:]*)?:\s*(\S.*)$", split_comment(rows[position].value.rstrip("\n"))[0])
+    body, todo, notes = [], False, []
     if inline:
         body = [inline.group(1).strip()]
     else:
@@ -219,17 +236,21 @@ def python_body(rows, index):
                 return None
             text = row.value.strip()
             if in_docstring:
+                notes.append(text)
                 if in_docstring in text:
                     in_docstring = None
                 continue
             if not text:
                 continue
             if text.startswith("#"):
+                notes.append(text)
                 todo = todo or bool(re.search(r"\b(?:todo|fixme)\b", text, re.IGNORECASE))
                 continue
-            if text[:3] in ('"""', "'''"):
-                if text.count(text[:3]) < 2:
-                    in_docstring = text[:3]
+            opening = re.match(r"[rRuUbBfF]{0,2}(\"\"\"|''')", text)
+            if opening:
+                notes.append(text)
+                if text.count(opening.group(1)) < 2:
+                    in_docstring = opening.group(1)
                 continue
             body = [text]
             break
@@ -241,13 +262,18 @@ def python_body(rows, index):
         if RETURNS_VALUE.search(signature) or todo or re.search(r"#\s*(?:todo|fixme)\b", statement, re.IGNORECASE):
             return "a new function whose whole body is pass"
         return None
-    if re.match(r"raise\s+NotImplementedError\b", statement) and not OVERRIDE_HINT.search(statement):
+    if re.match(r"raise\s+NotImplementedError\b", statement) and not OVERRIDE_HINT.search(" ".join([*notes, statement])):
         return "a new function whose whole body raises NotImplementedError"
     return None
 
 
-def split_comment(text):
-    """(code, comment) of one line: the comment starts at the first `#`, `//` or `/*` outside a quoted string."""
+C_LIKE = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".rs", ".c", ".h", ".cc", ".cpp", ".hpp", ".cs", ".java",
+          ".kt", ".kts", ".go", ".swift", ".scala", ".dart", ".php")
+
+
+def split_comment(text, hash_comments=True):
+    """(code, comment) of one line: the comment starts at the first `#` (where the language uses it), `//` or
+    `/*` outside a quoted string."""
     stripped = text.lstrip()
     if stripped.startswith(("*", "<!--")):
         return "", stripped
@@ -261,7 +287,7 @@ def split_comment(text):
                 quote = None
         elif char in "\"'`":
             quote = char
-        elif char == "#" or text.startswith(("//", "/*"), index):
+        elif (char == "#" and hash_comments) or text.startswith(("//", "/*"), index):
             return text[:index], text[index:]
         index += 1
     return text, ""
@@ -276,7 +302,7 @@ def file_stubs(file):
             if not row.is_added or row.target_line_no is None:
                 continue
             text = row.value.rstrip("\n")
-            code, comment = split_comment(text)
+            code, comment = split_comment(text, hash_comments=not file.path.endswith(C_LIKE))
             kind = None
             if python and DEF.match(code):
                 kind = python_body(rows, index)
@@ -287,7 +313,7 @@ def file_stubs(file):
                         break
             if kind is None and RAISED.search(code):
                 kind = "an error raised as a placeholder"
-            if kind is None and not python and NOT_IMPLEMENTED.search(code):
+            if kind is None and not python and "501" not in code and NOT_IMPLEMENTED.search(code):
                 kind = "an error saying the code is not implemented"
             if kind is None and comment and TODO.search(comment):
                 kind = "a comment marking unfinished work"
@@ -362,11 +388,14 @@ def summary(result):
         return []
     advisories = result.get("advisories", [])
     truncated = result.get("description") == "truncated"
-    if not advisories and not truncated and not result.get("stubs_unchecked"):
+    failed = result.get("claims") == "failed"
+    if not advisories and not truncated and not failed and not result.get("stubs_unchecked"):
         return []
     rows = ["Change claim advisories, from the diff alone: no model tokens, and they do not affect the result."]
     if result.get("claims") == "skipped" and (advisories or truncated):
         rows.append(f"Claim checks skipped: {result['reason']}.")
+    if failed:
+        rows.append(f"Claim checks did not finish: {fence(result['reason'], 120)}.")
     stub_rows = []
     for item in advisories:
         if item["check"] == "tests-claimed":
@@ -381,9 +410,11 @@ def summary(result):
         else:
             stub_rows.append(f"- Placeholder code at {shown(item['path'], 120)}:{item['line']} — {item['kind']}.")
     rows.extend(stub_rows[:COMMENT_STUBS])
-    more = len(stub_rows) - COMMENT_STUBS + result.get("stubs_omitted", 0)
-    if more > 0:
-        rows.append(f"- {more} more placeholder rows are in the JSON report.")
+    shown_rows = min(len(stub_rows), COMMENT_STUBS)
+    in_json, beyond = len(stub_rows) - shown_rows, result.get("stubs_omitted", 0)
+    if in_json or beyond:
+        rows.append(f"- {in_json + beyond} more placeholder rows not shown"
+                    + (f"; the JSON report lists {in_json} of them." if beyond else "; they are in the JSON report."))
     if unread := result.get("stubs_unchecked"):
         rows.append(f"Placeholder check incomplete: {len(unread)} changed file patch"
                     f"{'es' if len(unread) != 1 else ''} could not be read.")
