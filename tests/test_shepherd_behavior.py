@@ -127,6 +127,14 @@ class ShepherdBehaviorTests(unittest.TestCase):
         self.assertEqual(behavior.settings({"42/check": "exact-case"}, True, {"42/check"}),
                          {"42/check": "exact-case"})
 
+    def test_targeted_paths_are_read_only_when_targeted_checks_are_on(self):
+        # Review of 52a0ea2 (low, Disabled configuration): a malformed value stopped a worker that does not use it.
+        self.assertEqual(behavior.evidence_paths_setting("not json", {}, ["src/service.py"]), frozenset())
+        with self.assertRaises(ValueError):
+            behavior.evidence_paths_setting("not json", {"42/c": "x"}, ["src/service.py"])
+        self.assertEqual(behavior.evidence_paths_setting('["tests/cases.py"]', {"42/c": "x"}, ["src/service.py"]),
+                         frozenset({"tests/cases.py"}))
+
     def test_long_case_names_are_truncated_with_a_marker_not_dropped(self):
         # Follow-up from #104 (low): names over 512 bytes left the receipt without any case.
         cases = [(f"42/{'p' * 110}{index}", "é" * 120) for index in range(8)]

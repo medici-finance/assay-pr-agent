@@ -35,6 +35,17 @@ def protected(path, declared):
                for entry in (*CI_DEFINITIONS, *declared))
 
 
+def evidence_paths_setting(raw, targeted, repair_paths):
+    """SHEPHERD_TARGETED_PATHS, read only when targeted checks are on: a worker without them ignores it."""
+    if not targeted:
+        return frozenset()
+    try:
+        rows = json.loads(raw)
+    except ValueError:
+        raise ValueError(f"{PATHS_CONFIG} must be a JSON list") from None
+    return evidence_paths(rows, targeted, repair_paths)
+
+
 def evidence_paths(rows, targeted, repair_paths):
     """The files that define the targeted checks. They are required with the checks, and no
     approved repair path may fall among them: a repair must not edit its own evidence."""

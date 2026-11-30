@@ -965,49 +965,6 @@ class ForgeTests(unittest.TestCase):
         forge.gitlab_snapshot(1, loose)
         self.assertFalse(forge.trust_record.exists())
 
-    def test_a_trickling_targeted_body_cannot_outlast_the_snapshot_deadline(self):
-        # Review of 7647ae7 (medium, Snapshot deadline): a body sent a few bytes at a time kept each read alive.
-        import time as clock
-
-        class Trickle(httpx.SyncByteStream):
-            def __iter__(self):
-                while True:
-                    clock.sleep(0.05)
-                    yield b" "
-
-        forge, rows, project = self.gitlab_targeted()
-        forge.client = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, stream=Trickle())))
-        self.addCleanup(forge.client.close)
-        started = clock.monotonic()
-        with self.assertRaises(Pending):
-            forge.targeted_get("/jobs/21/artifacts/assay-regression.json", started + 0.4)
-        self.assertLess(clock.monotonic() - started, 1.0)
-
-    def gitlab_targeted(self, producers=("focus",)):
-        project = Project("gitlab", "https://gitlab.example/g/r", "g/r", Path("/tmp"), frozenset({1}))
-        forge = Forge(project, "unused", True, "work/", set(),
-                      targeted={f"test/{name}": ["loader", name] for name in producers}, trust_record=self.trust_record())
-        self.addCleanup(forge.client.close)
-        head, base = "a"*40, "b"*40
-        pipeline = dict(sha=head, id=9, project_id=3, status="success", source="merge_request_event",
-                        created_at="2026-06-01T00:00:00.000Z")
-        jobs = [dict(id=21 + index, name=name, stage="test", pipeline={"id": 9}, commit={"id": head},
-                     status="success", allow_failure=False) for index, name in enumerate(producers)]
-        rows = {"/merge_requests/1": dict(iid=1, state="opened", source_project_id=3, target_project_id=3,
-                sha=head, target_branch="main", source_branch="work/x", head_pipeline=pipeline),
-                "/repository/branches/main": dict(commit={"id": base}),
-                "/merge_requests/1/discussions?per_page=100": [],
-                "/merge_requests/1/reviewers?per_page=100": [],
-                "/pipelines/9/jobs?per_page=100": jobs}
-        for job in jobs:
-            rows[f"/jobs/{job['id']}/artifacts/assay-regression.json"] = dict(
-                schema=1, job_id=job["id"], pipeline_id=9, head=head, target=base,
-                selector=["loader", job["name"]], outcome="success")
-        project_row = {"id": 3, "path_with_namespace": "g/r", "ci_config_path": ".gitlab-ci.yml@g/r:main",
-                       "ci_pipeline_variables_minimum_override_role": "no_one_allowed",
-                       "restrict_user_defined_variables": True}
-        return forge, rows, project_row
-
     def test_gitlab_targeted_evidence_requires_the_target_branch_ci_configuration(self):
         forge, rows, project = self.gitlab_targeted()
         forge.get = Mock(side_effect=lambda path, **_: rows[path])
@@ -1115,6 +1072,125 @@ class ForgeTests(unittest.TestCase):
                 reads = [call.args[0] for call in forge.get.call_args_list].count(path)
                 self.assertEqual(reads, 2 if retried else 1)
                 self.assertEqual(len(snapshot.behavior), 1 if retried else 0)
+
+    def gitlab_targeted(self, producers=("focus",)):
+        project = Project("gitlab", "https://gitlab.example/g/r", "g/r", Path("/tmp"), frozenset({1}))
+        forge = Forge(project, "unused", True, "work/", set(),
+                      targeted={f"test/{name}": ["loader", name] for name in producers}, trust_record=self.trust_record())
+        self.addCleanup(forge.client.close)
+        head, base = "a"*40, "b"*40
+        pipeline = dict(sha=head, id=9, project_id=3, status="success", source="merge_request_event",
+                        created_at="2026-06-01T00:00:00.000Z")
+        jobs = [dict(id=21 + index, name=name, stage="test", pipeline={"id": 9}, commit={"id": head},
+                     status="success", allow_failure=False) for index, name in enumerate(producers)]
+        rows = {"/merge_requests/1": dict(iid=1, state="opened", source_project_id=3, target_project_id=3,
+                sha=head, target_branch="main", source_branch="work/x", head_pipeline=pipeline),
+                "/repository/branches/main": dict(commit={"id": base}),
+                "/merge_requests/1/discussions?per_page=100": [],
+                "/merge_requests/1/reviewers?per_page=100": [],
+                "/pipelines/9/jobs?per_page=100": jobs}
+        for job in jobs:
+            rows[f"/jobs/{job['id']}/artifacts/assay-regression.json"] = dict(
+                schema=1, job_id=job["id"], pipeline_id=9, head=head, target=base,
+                selector=["loader", job["name"]], outcome="success")
+        project_row = {"id": 3, "path_with_namespace": "g/r", "ci_config_path": ".gitlab-ci.yml@g/r:main",
+                       "ci_pipeline_variables_minimum_override_role": "no_one_allowed",
+                       "restrict_user_defined_variables": True}
+        return forge, rows, project_row
+
+    def trickling_forge(self, handler):
+        """A forge whose targeted reads go to an async transport answering with handler."""
+        forge, rows, project = self.gitlab_targeted()
+        forge.targeted_client = lambda timeout: httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        return forge
+
+    def assert_nothing_outlives(self, forge, budget=0.4):
+        import threading, time as clock
+        threads = threading.active_count()
+        started = clock.monotonic()
+        with self.assertRaises(Pending):
+            forge.targeted_get("/jobs/21/artifacts/assay-regression.json", started + budget)
+        # The read was cancelled inside its own event loop: no thread or task is left behind.
+        self.assertLess(clock.monotonic() - started, budget + 0.5)
+        self.assertLessEqual(threading.active_count(), threads)
+
+    def test_a_trickling_targeted_body_cannot_outlast_the_snapshot_deadline(self):
+        # Review of 7647ae7 (medium, Snapshot deadline), and of 45f95f3 (medium, Evidence starvation): a body
+        # sent a byte at a time is cancelled at the deadline, not abandoned.
+        import asyncio
+        served = []
+
+        class Trickle(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                while True:
+                    await asyncio.sleep(0.05)
+                    yield b" "
+
+        async def trickling(request):
+            served.append(request)
+            return httpx.Response(200, stream=Trickle())
+
+        self.assert_nothing_outlives(self.trickling_forge(trickling))
+        self.assertEqual(len(served), 1)  # The trickling body was really served, not a connection failure.
+
+    def test_a_blocking_lookup_in_the_loop_cannot_hold_the_snapshot_past_its_deadline(self):
+        # Local review of 8f488a4: name resolution runs in the loop's executor, and asyncio.run waited for it.
+        import asyncio, time as clock
+        from cursor_pr.shepherd_forge import run_bounded
+
+        async def resolving():
+            async with asyncio.timeout(0.2):
+                await asyncio.get_running_loop().run_in_executor(None, clock.sleep, 1.5)
+
+        started = clock.monotonic()
+        with self.assertRaises(TimeoutError):
+            run_bounded(resolving())
+        self.assertLess(clock.monotonic() - started, 1.0)
+
+    def test_a_stalled_lookup_does_not_delay_interpreter_exit(self):
+        # Review of bc2888e (medium, Shutdown delay): the executor's worker thread was joined at exit.
+        import sys, time as clock
+        script = """
+import asyncio, socket, time
+from cursor_pr.bounded import run_bounded
+socket.getaddrinfo = lambda *args, **kwargs: time.sleep(60)
+async def resolve():
+    async with asyncio.timeout(0.2):
+        await asyncio.get_running_loop().getaddrinfo("forge.example", 443)
+try:
+    run_bounded(resolve())
+except TimeoutError:
+    print("pending", flush=True)
+"""
+        started = clock.monotonic()
+        result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.stdout.strip(), "pending", result.stderr)
+        self.assertLess(clock.monotonic() - started, 10)
+
+    def test_a_targeted_client_always_has_a_numeric_timeout(self):
+        forge, _, _ = self.gitlab_targeted()
+        import asyncio
+
+        async def build():
+            async with forge.targeted_client(None) as client:
+                return client.timeout.read
+
+        self.assertEqual(asyncio.run(build()), 20)
+
+    def test_trickling_targeted_headers_cannot_outlast_the_snapshot_deadline(self):
+        # Review of 45f95f3 (medium, Evidence starvation): a read still waiting for its headers held a thread.
+        import asyncio
+        served = []
+
+        async def stalling(request):
+            served.append(request)
+            await asyncio.sleep(30)  # Headers that do not arrive before the deadline.
+            return httpx.Response(200, json={})
+
+        forge = self.trickling_forge(stalling)
+        for _ in range(6):  # No cap is needed: every read ends at its own deadline.
+            self.assert_nothing_outlives(forge, budget=0.2)
+        self.assertEqual(len(served), 6)
 
     def test_distinct_failed_pipeline_jobs_keep_their_run_identity(self):
         project = Project("gitlab", "https://gitlab.example/g/r", "g/r", Path("/tmp"), frozenset({1}))

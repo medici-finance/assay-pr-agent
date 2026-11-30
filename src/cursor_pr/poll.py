@@ -709,6 +709,7 @@ def run_review(project, number, state, tier="regular", comment=None, *, private_
     if outcome is not None:
         outcome["check_posted"] = report.get("forge_status") == "posted"
         outcome["check_failed"] = report.get("forge_status") == "failed"
+        outcome["check_uncertain"] = outcome["check_failed"] and report.get("forge_status_certain") is not True
     status = review_outcome(report, require_check=native)
     # A published summary names its head, as before; a native rerun without its check settles nothing.
     head = report.get("head") if (status != "failed" if native else published) else None
@@ -1073,7 +1074,9 @@ def dispatch_review(project, state, jobs, job, runner, ack, *, allowed):
     if native and status == "failed" and outcome.get("check_posted") is False:
         # The child reported that it posted no check. A refused rerun, or a child that ended without a
         # report (it may have posted its check, or reported its own failure), changes nothing here.
-        native_rerun.notify_failure(jobs.path, project, job, "check" if outcome.get("check_failed") else "review")
+        # A timed-out or 5xx publication may have created the check: the notice then checks first.
+        native_rerun.notify_failure(jobs.path, project, job, "check" if outcome.get("check_failed") else "review",
+                                    verify=outcome.get("check_uncertain", False))
     return status
 
 

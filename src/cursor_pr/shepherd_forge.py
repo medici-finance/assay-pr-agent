@@ -1,14 +1,15 @@
 """Read a bounded snapshot of one adopted change, using only the configured forge host."""
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import asyncio
 import json
-import threading
 import time
 from urllib.parse import quote
 
 import httpx
 
 from . import shepherd_behavior
+from .bounded import run_bounded
 from .credentials import durable_private_file
 from .shepherd_recheck import app_evidence
 from .source import valid_sha
@@ -155,36 +156,46 @@ class Forge:
             self.root = project.url.removesuffix("/" + project.slug) + "/api/v4/projects/" + quote(project.slug, safe="")
             headers = {"PRIVATE-TOKEN": token}
         self.client = httpx.Client(headers=headers, verify=verify, trust_env=False, timeout=20)
+        self.client_options = dict(headers=headers, verify=verify, trust_env=False, timeout=20)
+
+    def targeted_client(self, timeout):
+        """A client of its own for one targeted read, in that read's own event loop."""
+        options = dict(self.client_options)
+        if timeout is not None:
+            options["timeout"] = timeout
+        return httpx.AsyncClient(**options)
 
     def request(self, url, *, timeout=None, deadline=None, **body):
         if deadline is None:
             return self.read(url, timeout=timeout, **body)
-        # A wall-clock bound: no read, however slowly its body arrives, outlasts the deadline.
-        # A read left behind is closed and ends at its own per-read timeout, itself within the budget.
-        result, holder = {}, {}
+        # A targeted read runs as one task in a short-lived event loop, bounded by the deadline. Cancelling
+        # it at the deadline closes its connection inside that loop, whether its headers or its body were
+        # still arriving: nothing outlives the read.
+        return run_bounded(self.read_until(url, deadline, timeout, body))
 
-        def run():
-            try:
-                result["value"] = self.read(url, timeout=timeout, deadline=deadline, holder=holder, **body)
-            except BaseException as error:  # Handed to the waiting thread.
-                result["error"] = error
-
-        worker = threading.Thread(target=run, daemon=True)
-        worker.start()
-        worker.join(max(0.0, deadline - time.monotonic()))
-        if worker.is_alive():
-            if (response := holder.get("response")) is not None:
-                response.close()
+    async def read_until(self, url, deadline, timeout, body):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             raise Pending
-        if "error" in result:
-            raise result["error"]
-        return result["value"]
+        try:
+            async with asyncio.timeout(remaining):
+                async with self.targeted_client(timeout) as client:
+                    async with client.stream("POST" if body else "GET", url, json=body or None) as response:
+                        response.raise_for_status()
+                        if 'rel="next"' in response.headers.get("link", "") or response.headers.get("x-next-page"):
+                            raise Handoff("Forge results exceed the supported page size.")
+                        raw = bytearray()
+                        async for chunk in response.aiter_bytes():
+                            raw.extend(chunk)
+                            if len(raw) > 2_000_000:
+                                raise Handoff("Forge response exceeds the supported size.")
+                        return json.loads(raw)
+        except TimeoutError:
+            raise Pending from None
 
-    def read(self, url, *, timeout=None, deadline=None, holder=None, **body):
+    def read(self, url, *, timeout=None, **body):
         with self.client.stream("POST" if body else "GET", url, json=body or None,
                                 timeout=httpx.USE_CLIENT_DEFAULT if timeout is None else timeout) as response:
-            if holder is not None:
-                holder["response"] = response
             response.raise_for_status()
             if 'rel="next"' in response.headers.get("link", "") or response.headers.get("x-next-page"):
                 raise Handoff("Forge results exceed the supported page size.")
@@ -193,8 +204,6 @@ class Forge:
                 raw.extend(chunk)
                 if len(raw) > 2_000_000:
                     raise Handoff("Forge response exceeds the supported size.")
-                if deadline is not None and time.monotonic() > deadline:
-                    raise Pending  # A slow body cannot outlast the budget one chunk at a time.
             return json.loads(raw)
 
     def get(self, path, *, timeout=None, deadline=None):

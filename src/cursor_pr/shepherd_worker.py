@@ -570,8 +570,8 @@ def main():
     paths = json.loads(os.getenv("SHEPHERD_REPAIR_PATHS", "[]"))
     if not isinstance(paths, list) or any(not isinstance(path, str) or not path for path in paths):
         raise ValueError("SHEPHERD_REPAIR_PATHS must be a JSON list of approved source paths")
-    evidence_paths = shepherd_behavior.evidence_paths(
-        json.loads(os.getenv(shepherd_behavior.PATHS_CONFIG, "[]")), targeted, paths)
+    evidence_paths = shepherd_behavior.evidence_paths_setting(
+        os.getenv(shepherd_behavior.PATHS_CONFIG, "[]"), targeted, paths)
     token_path = Path(os.environ["SHEPHERD_TOKEN_FILE"])
     token = validate_token(token_path.read_text().strip())
     with ExitStack() as stack:

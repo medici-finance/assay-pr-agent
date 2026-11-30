@@ -1,5 +1,6 @@
 """Queue authorized GitHub check reruns from signed App deliveries."""
 import argparse
+import asyncio
 from contextlib import closing
 import hashlib
 import hmac
@@ -13,9 +14,10 @@ import sys
 import httpx
 import logging
 
+from .bounded import run_bounded
 from .config import load_config
 from .credentials import APP_ID, INSTALL_ID
-from .forge_status import NAME as CHECK_NAME
+from .forge_status import NAME as CHECK_NAME, rerun_external_id
 from .requester_access import ALLOWLIST
 from .setup import apply_saved_setup, state_dir
 from .source import ReviewError, reviewer_token, valid_sha
@@ -183,7 +185,41 @@ def release_notice(database, job, head):
         db.execute("DELETE FROM native_notices WHERE project=? AND number=? AND comment=? AND head=?", (*job, head))
 
 
-def notify_failure(database, project, job, reason="review"):
+LOOKUP_SECONDS = 10  # A hard bound on the check lookup, whatever pace the forge answers at.
+
+
+def lookup_client():
+    return httpx.AsyncClient(follow_redirects=False, timeout=LOOKUP_SECONDS)
+
+
+async def fetch_runs(url, params, headers):
+    async with asyncio.timeout(LOOKUP_SECONDS):
+        async with lookup_client() as client:
+            async with client.stream("GET", url, params=params, headers=headers) as response:
+                response.raise_for_status()
+                raw = bytearray()
+                async for chunk in response.aiter_bytes():
+                    raw.extend(chunk)
+                    if len(raw) > 2_000_000:
+                        raise ValueError("The check listing exceeds the supported size")
+                return json.loads(raw)
+
+
+def our_check_exists(project, head, repository_id, after):
+    """Whether this rerun's own replacement check exists: a run of this App's check whose external ID names
+    this rerun and head. Read by repository ID, within a hard time bound: a lookup that runs out of time
+    raises, which counts as a failed read. Another review's run of the same check does not count."""
+    app, _ = configured_scope()
+    token = reviewer_token("github", project.slug, project.checkout)
+    runs = run_bounded(fetch_runs(by_id(repository_id, f"/commits/{head}/check-runs"),
+                                  {"check_name": CHECK_NAME, "app_id": app, "filter": "all", "per_page": 100},
+                                  {"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json"}))
+    ours = rerun_external_id(after, head)
+    return any(run.get("external_id") == ours and (run.get("app") or {}).get("id") == app
+               for run in runs["check_runs"])
+
+
+def notify_failure(database, project, job, reason="review", *, verify=False):
     """Tell the pull request that its signed rerun could not run, as one comment. A comment cannot satisfy or
     block a required check, so it races with no review. Only the signed repository receives it. Never raises."""
     _, number, comment = job
@@ -197,6 +233,9 @@ def notify_failure(database, project, job, reason="review"):
                         "notice was posted", -comment, project.key, number)
             return False
         head = signed_head(database, job)
+        if verify and our_check_exists(project, head, expected, -comment):
+            # The publication only seemed to fail: its check is on the head, so there is nothing to tell.
+            return False
         if not claim_notice(database, job, head):
             return False  # Already noticed.
         try:
