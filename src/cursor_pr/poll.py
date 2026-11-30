@@ -606,24 +606,26 @@ def review_options(project, state, tier, private_budget=None):
         argv.extend(["--scanner-ci", json.dumps(project.scanner_ci)])
     if project.go_analysis:
         argv.extend(["--go-analysis-producer", project.go_analysis])
-    # A visual review has a budget of its own and no findings to cap. The child resolves a saved
-    # value when the environment is silent.
-    visual = tier == "visual"
-    budget = "REVIEW_VISUAL_MAX_INPUT_TOKENS" if visual else "REVIEW_MAX_INPUT_TOKENS"
+    # A visual or security review has a budget of its own and no findings setting to cap. The child
+    # resolves a saved value when the environment is silent.
+    visual, secure = tier == "visual", tier == "security"
+    own = visual or secure
+    budget = ("REVIEW_VISUAL_MAX_INPUT_TOKENS" if visual else "REVIEW_SECURITY_MAX_INPUT_TOKENS" if secure
+              else "REVIEW_MAX_INPUT_TOKENS")
     if private_budget is not None:
         argv.extend(["--max-input-tokens", str(private_budget)])
     elif os.getenv(budget):
         argv.extend(["--max-input-tokens", os.environ[budget]])
-    if not visual and os.getenv(FINDINGS_SETTINGS[tier]):
+    if not own and os.getenv(FINDINGS_SETTINGS[tier]):
         argv.extend(["--max-findings", os.environ[FINDINGS_SETTINGS[tier]]])
     if os.getenv("REVIEW_MODEL"):
         argv.extend(["--model", os.environ["REVIEW_MODEL"]])
-    if not visual and os.getenv("REVIEW_PRE_EXISTING_ADVISORIES") == "1":
+    if not own and os.getenv("REVIEW_PRE_EXISTING_ADVISORIES") == "1":
         argv.append("--pre-existing-advisories")
-    if not visual and os.getenv("REVIEW_PROPOSED_GUIDANCE_PASS") == "1":
+    if not own and os.getenv("REVIEW_PROPOSED_GUIDANCE_PASS") == "1":
         argv.append("--proposed-guidance-pass")
-    if visual:
-        argv.append("--visual")
+    if own:
+        argv.append("--" + tier)
     else:
         argv.extend(["--tier", tier])
     return argv
@@ -673,7 +675,7 @@ def run_review(project, number, state, tier="regular", comment=None, *, private_
     env["REVIEW_FORGE_PROJECT"] = json.dumps(dict(provider=project.provider, url=project.url,
         managed=project.managed, checkout=str(project.checkout), requester_ids=sorted(project.requesters),
         visibility=project.visibility, monthly_input_tokens=project.monthly_input_tokens,
-        requester_policy=project.requester_policy,
+        requester_policy=project.requester_policy, security_review=project.security_review,
         gitlab_base=project.url.removesuffix("/" + project.slug),
         auto_review=dict(mode=policy.mode, contributors=sorted(policy.contributors),
                          target_branches=sorted(policy.target_branches))))
@@ -1241,7 +1243,7 @@ def container_main():
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Poll GitHub and GitLab for /review, /review-dropped, /visual-review and /help comments")
+    parser = argparse.ArgumentParser(description="Poll GitHub and GitLab for /review, /review-dropped, /visual-review, /security-review and /help comments")
     parser.add_argument("--state-dir", type=Path, default=setup.state_dir())
     parser.add_argument("--interval", type=int,
                         help="seconds to wait after each cycle (default 120)")
@@ -1287,6 +1289,7 @@ def main():
                     raise ValueError("SHEPHERD_MAX_INPUT_TOKENS must be a positive SQLite integer")
                 shepherd_directory = ShepherdQueue.directory(directory)
             setup.visual_max_input_tokens(state)
+            setup.security_max_input_tokens(state)
             setup.max_findings(state)
             mine_seconds = history.interval()
             projects = load_config(state)

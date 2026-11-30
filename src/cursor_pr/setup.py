@@ -15,7 +15,8 @@ import uuid
 
 from . import accounts, dialog, providers, provision, gitlab_tls
 from .login import auth_mode, ensure_session, login_directory, login_env
-from .config import (DEFAULT_MAX_FINDINGS, DEFAULT_MAX_INPUT_TOKENS, DEFAULT_VISUAL_MAX_INPUT_TOKENS, FINDINGS_SETTINGS,
+from .config import (DEFAULT_MAX_FINDINGS, DEFAULT_MAX_INPUT_TOKENS, DEFAULT_SECURITY_MAX_INPUT_TOKENS,
+                     DEFAULT_VISUAL_MAX_INPUT_TOKENS, FINDINGS_SETTINGS,
                      MAX_FINDINGS_LIMIT, parse_projects, project_base, prompt_config)
 from .credentials import APP_ID, INSTALL_ID, KEY, TOKEN, private_file, read_secret, validate_pem, validate_token
 
@@ -23,7 +24,7 @@ CURSOR = "CURSOR_API_KEY"
 SECRETS = {CURSOR: "cursor.key", "ANTHROPIC_API_KEY": "claude.key", "CODEX_API_KEY": "codex.key", KEY: "github.pem", TOKEN: "gitlab.token", **gitlab_tls.NAMES}
 # Carry saved settings that the wizard does not ask for into the next bundle.
 PRESERVED_SETTINGS = (*FINDINGS_SETTINGS.values(), "REVIEW_SYNC_SECONDS", "REVIEW_OSV_DOWNLOAD_DATABASES",
-                      "REVIEW_POLL_IDLE_MAX_SECONDS", "REVIEW_PROPOSED_GUIDANCE_PASS")
+                      "REVIEW_POLL_IDLE_MAX_SECONDS", "REVIEW_PROPOSED_GUIDANCE_PASS", "REVIEW_SECURITY_MAX_INPUT_TOKENS")
 SETTINGS = ("REVIEW_OPERATOR", APP_ID, INSTALL_ID, "REVIEW_MODEL", "REVIEW_MAX_INPUT_TOKENS",
             "REVIEW_VISUAL_MAX_INPUT_TOKENS", "REVIEW_POLL_SECONDS", "REVIEW_QUALGEN_INTERVAL_SECONDS", "REVIEW_PROVIDER",
             "REVIEW_CURSOR_TEAM_ID", "REVIEW_AUTH_MODE", "REVIEW_LOGIN_PROFILE", *PRESERVED_SETTINGS)
@@ -171,6 +172,11 @@ def max_input_tokens(state):
 def visual_max_input_tokens(state):
     """Effective prompt budget of a visual review, which is its own."""
     return saved_integer(state, "REVIEW_VISUAL_MAX_INPUT_TOKENS", DEFAULT_VISUAL_MAX_INPUT_TOKENS)
+
+
+def security_max_input_tokens(state):
+    """Effective prompt budget of a security review, which is its own."""
+    return saved_integer(state, "REVIEW_SECURITY_MAX_INPUT_TOKENS", DEFAULT_SECURITY_MAX_INPUT_TOKENS)
 
 
 def max_findings(state, *, tier=None, override=None):

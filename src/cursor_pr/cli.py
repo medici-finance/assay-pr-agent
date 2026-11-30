@@ -24,8 +24,9 @@ from . import (auto_preferences, context, contracts, drift, engine, history, mon
 from .scanners import fence
 from .login import auth_mode, login_directory
 from .setup import (locked, apply_saved_setup, load_provider_key, max_findings, max_input_tokens, state_dir,
-                    visual_max_input_tokens)
-from .config import (DEFAULT_MAX_FINDINGS, DEFAULT_MAX_INPUT_TOKENS, DEFAULT_VISUAL_MAX_INPUT_TOKENS, FINDINGS_SETTINGS,
+                    security_max_input_tokens, visual_max_input_tokens)
+from .config import (DEFAULT_MAX_FINDINGS, DEFAULT_MAX_INPUT_TOKENS, DEFAULT_SECURITY_MAX_INPUT_TOKENS,
+                     DEFAULT_VISUAL_MAX_INPUT_TOKENS, FINDINGS_SETTINGS,
                      MAX_FINDINGS_LIMIT, load_config, project_from)
 from .credentials import forge_credentials
 from .artifacts import forge_go_report
@@ -39,7 +40,7 @@ from .engine import (MAX_FINDINGS, ModelFailure, fit_verification, merge_finding
 from .source import (AutomaticIneligible, ForgeCommentError, ReviewError, automatic_git_change, automatic_snapshot,
                      ci_refs, classify_absent, commit, forge_change, local_change, open_change, post_comment,
                      receipt_state, replacement_receipt, valid_sha, withheld_identifiers)
-from . import guidance_target, native_rerun, visual
+from . import guidance_target, native_rerun, security, visual
 
 
 MAX_DEGRADED_ROWS = 50
@@ -949,6 +950,16 @@ def publish(address, head, report, *, project=None, state=None, recovery=None):
             raise ReviewError("Visual review exceeded the forge comment limit")
         post_comment(project, int(number), head, text, state, **options)
         return
+    if "security" in report:
+        # An advisory security review is a comment of its own shape, laid out and bounded by its module.
+        def format_security(lines):
+            return "\n".join(security.comment(report, receipt_lines=lines)) + "\n"
+
+        text, options = render_publication(format_security, report, security.MAX_COMMENT_BYTES)
+        if len(text.encode("utf-8")) > security.MAX_COMMENT_BYTES:
+            raise ReviewError("Security review exceeded the forge comment limit")
+        post_comment(project, int(number), head, text, state, **options)
+        return
     label = providers.LABELS[report.get("provider", "cursor")]
     body = [f"{label} review of {head}", report["state"]]
     degraded = report.get("degraded") or []
@@ -1433,6 +1444,9 @@ def parser():
     review_mode = p.add_mutually_exclusive_group()
     review_mode.add_argument("--visual", action="store_true",
                              help="Map where the diff is worth reading and explain the change, instead of hunting for issues")
+    review_mode.add_argument("--security", action="store_true",
+                             help="Run the advisory security review: its own prompt, budget, trust boundary from the "
+                                  "target commit and comment, never a merge gate")
     review_mode.add_argument("--explain-dropped", action="store_true",
                              help="Run a fresh review and report why findings failed validation")
     p.add_argument("--help-comment", action="store_true",
@@ -1445,7 +1459,8 @@ def parser():
     p.add_argument("--model", help="Explicit provider model (otherwise the CLI default)")
     p.add_argument("--max-input-tokens", type=int,
                    help=f"Preflight estimate limit (default {DEFAULT_MAX_INPUT_TOKENS}, or the saved REVIEW_MAX_INPUT_TOKENS setting; "
-                        f"{DEFAULT_VISUAL_MAX_INPUT_TOKENS} or REVIEW_VISUAL_MAX_INPUT_TOKENS with --visual)")
+                        f"{DEFAULT_VISUAL_MAX_INPUT_TOKENS} or REVIEW_VISUAL_MAX_INPUT_TOKENS with --visual; "
+                        f"{DEFAULT_SECURITY_MAX_INPUT_TOKENS} or REVIEW_SECURITY_MAX_INPUT_TOKENS with --security)")
     p.add_argument("--max-findings", type=findings_option,
                    help=f"Findings cap of the requested tier, 1 to {MAX_FINDINGS_LIMIT} (default {DEFAULT_MAX_FINDINGS}, or the "
                         "saved " + ", ".join(FINDINGS_SETTINGS.values()) + " setting for that tier)")
@@ -1487,7 +1502,8 @@ def execute(args):
 def help_answer(args):
     """The report of a /help request. Only the head is read from the forge, to bind the comment to it:
     no file, scanner, history, budget or provider takes part, and nothing of the change is reported."""
-    if (not args.change or not args.post or args.visual or args.explain_dropped or args.tier not in (None, "regular")
+    if (not args.change or not args.post or args.visual or args.security or args.explain_dropped
+            or args.tier not in (None, "regular")
             or args.max_findings is not None
             or args.sarif or args.estimate or args.path or args.head or args.go_report or args.go_analysis_producer
             or args.qualgen_store or args.max_input_tokens is not None or getattr(args, "forge_status", False)
@@ -1564,7 +1580,7 @@ def execute_review(args, verification_resources):
     shepherd_evidence = getattr(args, "shepherd_evidence", False)
     if shepherd_evidence and (os.getenv("CURSOR_REVIEW_POLLER_CHILD") != "1"
                               or not args.change or not getattr(args, "expected_head", None)
-                              or args.request or args.post or args.sarif or args.visual
+                              or args.request or args.post or args.sarif or args.visual or args.security
                               or args.help_comment or args.forge_status or args.inline_comments):
         raise ReviewError("--shepherd-evidence requires an unpublished, head-pinned private poller review")
     if args.help_comment:
@@ -1581,9 +1597,20 @@ def execute_review(args, verification_resources):
         raise ReviewError("--visual reports no findings, so it shows no --pre-existing-advisories")
     if args.visual and args.proposed_guidance_pass:
         raise ReviewError("--visual reports no findings, so it has no --proposed-guidance-pass to compare")
+    if args.security:
+        # Its own prompt, budget and answer: none of a review's tier, cap or advisory options apply.
+        if args.tier not in (None, "regular") or args.max_findings is not None:
+            raise ReviewError("--security has no tiers and its own findings limit: it takes neither --tier nor --max-findings")
+        if args.sarif or args.pre_existing_advisories or args.proposed_guidance_pass or args.inline_comments:
+            raise ReviewError("--security posts one advisory comment: it takes no --sarif, --pre-existing-advisories, "
+                              "--proposed-guidance-pass or --inline-comments")
+        project = getattr(args, "forge_project", None)
+        if args.change and not getattr(project, "security_review", False):
+            raise ReviewError("Security review is not enabled for this project: set security_review in its entry")
     if args.tier is None:
         project = getattr(args, "forge_project", None)
-        args.tier = project.default_tier if args.change and project and not args.visual else "regular"
+        args.tier = (project.default_tier if args.change and project and not args.visual and not args.security
+                     else "regular")
     root = args.repo.resolve()
     expected_head = getattr(args, "expected_head", None)
     if expected_head is not None and (not args.change or not valid_sha(expected_head)):
@@ -1639,7 +1666,7 @@ def execute_review(args, verification_resources):
             return report, code
 
     # A visual review reports no findings, so a cap that is set wrongly is not its problem.
-    caps = {} if args.visual else max_findings(state_dir().resolve(), tier=args.tier, override=args.max_findings)
+    caps = {} if args.visual or args.security else max_findings(state_dir().resolve(), tier=args.tier, override=args.max_findings)
     paths = {f.path for f in change.files}
     selected = set(args.path) if args.path else paths
     if not selected <= paths:
@@ -1675,7 +1702,7 @@ def execute_review(args, verification_resources):
         checks = scan_files(checkout, change.head, files, base_root=base_checkout, base=patch_base, **proof)
         if shepherd_evidence:
             checks.extend(python_syntax_checks(checkout, change.head, files, base_root=base_checkout, base=patch_base))
-        settings = (None if args.visual or args.path else
+        settings = (None if args.visual or args.security or args.path else
                     setting_references.scan(checkout, change.head, files, base_root=base_checkout, base=patch_base))
         deadline = time.monotonic() + 180
         for tool, path in missing:
@@ -1708,7 +1735,13 @@ def execute_review(args, verification_resources):
                           and drifted.get("comparison") == "default branch" and bool(change.base_ref)
                           and bool(change.base) and drifted.get("base") == change.base
                           and guidance_target.forge_default_branch(getattr(args, "forge_project", None)) == change.base_ref)
-        raw = context.gather(args.tier, base_checkout, checkout, change, files, drifted, notes, default_target=default_target)
+        if args.security:
+            # Unchanged guards and callers at the head, read while the checkout is still open.
+            raw = {"surrounding code": context.surrounding(checkout, change.head, files),
+                   "call sites": context.call_sites(checkout, change.head, files)}
+        else:
+            raw = context.gather(args.tier, base_checkout, checkout, change, files, drifted, notes,
+                                 default_target=default_target)
     go = None
     if args.go_report:
         go = go_report(args.go_report, change.head)
@@ -1725,6 +1758,9 @@ def execute_review(args, verification_resources):
 
     if args.visual:
         return visual_review(args, change, files, all_files, checks, static, qualgen, drifted)
+    if args.security:
+        return security_review(args, change, files, all_files, checks, static, qualgen, drifted, raw,
+                               root, base_checkout, checkout)
 
     tier, base = args.tier, args.max_input_tokens
     budget = base * TIERS[tier]
@@ -2120,6 +2156,78 @@ def visual_review(args, change, files, all_files, checks, static, qualgen, drift
     return report, 2 if incomplete else 0
 
 
+def security_review(args, change, files, all_files, checks, static, qualgen, drifted, raw, root, base_checkout,
+                    checkout):
+    """One advisory security prompt of its own: the patch, scanner candidates, code context and the
+    trust boundary from the trusted target commit. Its findings never reach a check, an inline comment,
+    SARIF or the outcome ledger."""
+    policy_text, policy_report = security.read_policy(base_checkout, checkout, change.base)
+    if policy_text is not None:
+        # Only the default branch may supply it, as with review guidance: anyone who can push a branch
+        # could write one there and target a change at it.
+        reason = guidance_target.withheld(args, change, root)
+        if reason:
+            policy_text = None
+            policy_report = dict(policy_report, state="withheld", reason=reason)
+    rendered = render_sections(files)
+    anchors_all = {path: lines for path, (_, lines) in rendered.items()}
+    candidate_rows, candidates_omitted = security.candidates(checks, static, anchors_all)
+    scans, unsupported = security.coverage(files, checks, static)
+    limit = args.max_input_tokens
+    prompt, anchors, skipped, unseen, fates, estimated, has_text = security.pack(
+        files, candidate_rows, policy_text, raw, limit, args.model)
+    selected = {f.path for f in files}
+    omitted = sorted(set(unseen) | {f.path for f in all_files if f.path not in selected})
+    reviewable = {path for path, lines in anchors.items() if lines}
+    counts = receipt.count_files(all_files, selected, reviewable, validated=rendered)
+    backend = providers.provider()
+    details = {"policy": policy_report, "policy_edited": security.edits_policy(change.files),
+               "candidates": candidate_rows, "candidates_omitted": candidates_omitted, "assessments": [],
+               "scanners": scans, "unsupported": unsupported, "skipped": skipped, "unseen": unseen,
+               "context": fates, "answered": False}
+    report = {"provider": backend, "source": change.identity, "head": change.head, "model": args.model or f"{backend}-default",
+              "estimated_input_tokens": estimated, "max_input_tokens": limit, "prompt_limit": limit,
+              "model_invocations": 0, "cache_hit": False, "omitted": omitted, "checks": checks,
+              "findings": [], "dropped": [], "model_usage": None, "drift": drifted, "coverage": counts,
+              "security": details}
+    if static:
+        report["static_checks"] = [static[key] for key in sorted(static)]
+    if backend == "cursor" and os.getenv("REVIEW_CURSOR_TEAM_ID"):
+        report["cursor_team_id"] = os.environ["REVIEW_CURSOR_TEAM_ID"]
+    if qualgen:
+        report["qualgen"] = qualgen
+    if has_text and estimated > limit:
+        counts["skipped"] = len(skipped) + len(reviewable)
+        return dict(report, state="over-budget"), 2
+    if not has_text and skipped:
+        # Not even one patch fits beside the instructions and evidence.
+        counts["skipped"] = len(skipped)
+        return dict(report, state="over-budget"), 2
+    counts["skipped"] = len(skipped)
+    if args.estimate:
+        return dict(report, state="estimate"), 0
+    if has_text:
+        row = {"name": "security", "estimated_input_tokens": estimated, "state": "planned"}
+        ids = frozenset(row["id"] for row in candidate_rows)
+        # Its own parser and cache version, so neither a review's nor a visual answer is read as this one.
+        answer, error = run_pass(row, prompt, anchors, args, change.identity, cap=security.MAX_FINDINGS,
+                                 timeout=TIMEOUTS["regular"], parse=partial(security.parse_answer, candidate_ids=ids),
+                                 version=security.VERSION)
+        report.update(model_invocations=row["model_invocations"], model_usage=row.get("model_usage"))
+        if row["state"] == "monthly-budget-skipped":
+            report["monthly_budget"] = row["budget_reason"]
+        if answer is None:
+            counts["failed"] = len(reviewable)
+            return dict(report, state="model-unavailable", error=error), 2
+        counts["reviewed"] = len(reviewable)
+        details.update(answered=True, assessments=answer["assessments"])
+        report.update(findings=answer["findings"], dropped=answer["dropped"], cache_hit=row["state"] == "cached",
+                      severity_counts=severity.counts(answer["findings"]))
+    incomplete = bool(omitted or skipped or any(c["state"] != "complete" for c in [*checks, *static.values()]))
+    report["state"] = "partial" if incomplete else ("reviewed" if has_text else "empty")
+    return report, 2 if incomplete else 0
+
+
 def account_review_attempts(result, other):
     """Report request-wide model use while retaining the selected head's receipt and findings."""
     calls = result["model_invocations"] + other["model_invocations"]
@@ -2135,7 +2243,8 @@ def has_review_result(report):
 
 
 def replacement_allowed(args):
-    return inline.requested(args) and args.expected_head is None and not args.help_comment and not args.visual
+    return (inline.requested(args) and args.expected_head is None and not args.help_comment and not args.visual
+            and not args.security)
 
 
 def run_request(args):
@@ -2258,7 +2367,8 @@ def finish_request(args, report, code, *, replacement=False, diagnostic_only=Fal
             print(f"cursor-review: could not record review usage: {err}", file=sys.stderr)
     # Sibling heads can move independently while a model runs or between publication retries.
     if (preparation_error is None and getattr(args, "compare_contracts", False) and not args.estimate
-            and not args.explain_dropped and (project := getattr(args, "forge_project", None)) is not None):
+            and not args.explain_dropped and not args.security
+            and (project := getattr(args, "forge_project", None)) is not None):
         number = int(args.change.rsplit("#", 1)[1])
         report["sibling_contracts"] = contracts.check(project, number, report["head"], args.path)
     outcome_plan = report.pop("_outcome_plan", None)
@@ -2311,14 +2421,19 @@ def finish_request(args, report, code, *, replacement=False, diagnostic_only=Fal
     # The check says how a review for defects ended, and a visual review is none: posted under the
     # same name it would replace that review's findings, or pass for one that never ran.
     # The answer to /help is no review at all.
-    publish_status = "map" not in report and "help" not in report and not getattr(args, "shepherd_evidence", False)
+    # A security review is advisory and never a merge gate: it posts no check either.
+    publish_status = ("map" not in report and "help" not in report and "security" not in report
+                      and not getattr(args, "shepherd_evidence", False))
     # Only an automatic review rechecks its eligibility before each derived write.
     automatic_writes = {"before_post": before_post} if before_post is not None else {}
     report["forge_status"] = forge_status.outcome(args, report, **automatic_writes) if publish_status else "skipped"
     args.check_posted = report["forge_status"] == "posted"
     if report["forge_status"] == "failed":
         report["forge_status_certain"] = bool(getattr(args, "forge_status_certain", False))
-    report.update(inline.outcome(args, report, **automatic_writes))
+    if "security" in report:
+        report["inline_publication"] = "skipped"  # Its findings are advisory: no line comment carries one.
+    else:
+        report.update(inline.outcome(args, report, **automatic_writes))
     if args.request and request_row(args)[2] < 0 and report["forge_status"] != "posted":
         return report, 2
     return report, code
@@ -2365,7 +2480,8 @@ def main():
             if not args.estimate and not args.help_comment and os.getenv("CURSOR_REVIEW_POLLER_CHILD") != "1":
                 stack.enter_context(providers.cursor_account())
             if args.max_input_tokens is None and not args.help_comment:
-                args.max_input_tokens = visual_max_input_tokens(state) if args.visual else max_input_tokens(state)
+                args.max_input_tokens = (visual_max_input_tokens(state) if args.visual else
+                                         security_max_input_tokens(state) if args.security else max_input_tokens(state))
             if args.model is None:
                 args.model = os.getenv("REVIEW_MODEL")
             if args.change:
