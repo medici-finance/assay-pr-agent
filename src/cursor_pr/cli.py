@@ -32,6 +32,7 @@ from .artifacts import forge_go_report
 from .checks import blob, go_report, python_syntax_checks, scan_files
 from .sync import scan_checkout, target_checkout
 from . import forge_status, inline
+from .forge_status import review_outcome
 from .discovery import COMMANDS, DROPPED_COMMANDS, context_comments, help_text, refresh_auto_preferences
 from .engine import (MAX_FINDINGS, ModelFailure, fit_verification, merge_findings, pack, prompt_advisories, rank,
                      render_sections, review, token_counts, tokens, visible_advisories)
@@ -1318,11 +1319,12 @@ def save_prepared(args, report, code, publication, attempt):
             usage.record(db, request_row(args), attempt, report)
 
 
-def settle(args, status, *, head=None):
+def settle(args, status, *, head=None, require_check=False):
     # How the review ended, on the request's row and before the lock is released, so that a poller
     # that has stopped reading finds it there. The first one stands: a report that only failed to
     # print did not fail. If a replay or replacement fails, the poller can recover a confirmed
-    # summary before settling. Never raises, because it also runs while a failure is being reported.
+    # summary before settling, except for a native rerun (require_check), which a summary alone does not
+    # complete. Never raises, because it also runs while a failure is being reported.
     if not getattr(args, "own_row", False):
         return  # Not shown to be this review's row. The failure being reported is what stands.
     try:
@@ -1330,17 +1332,12 @@ def settle(args, status, *, head=None):
             updated = db.execute("""UPDATE requests SET status=?, head=COALESCE(?, head), prepared=NULL,
                 fallback_head=NULL, fallback_status=NULL
                 WHERE project=? AND number=? AND comment=? AND status='started'
-                AND (? != 'failed' OR fallback_status IS NULL)""",
-                                 (status, head, *request_row(args), status))
+                AND (? != 'failed' OR fallback_status IS NULL OR ?)""",
+                                 (status, head, *request_row(args), status, require_check))
         if updated.rowcount == 1 and (attempt_receipt := getattr(args, "replacement_receipt", None)):
             attempt_receipt.unlink(missing_ok=True)
     except (sqlite3.Error, ValueError, OSError) as err:
         print(f"cursor-review: could not record how the review ended: {err}", file=sys.stderr)
-
-
-def review_outcome(report):
-    # What the poller keeps for a finished review: its state once its result is on the change.
-    return report["state"] if report.get("publication") == "posted-or-already-present" else "failed"
 
 
 def parser():
@@ -1619,7 +1616,14 @@ def execute_review(args, verification_resources):
             except (ReviewError, OSError, ValueError, KeyError, TypeError, AttributeError,
                     subprocess.TimeoutExpired, httpx.HTTPError):
                 notes = None
-        raw = context.gather(args.tier, base_checkout, checkout, change, files, drifted, notes)
+        # A managed checkout compares with the default branch in place of the change's target. That is the
+        # base comparison only when the forge reports the target as the default branch, and the synced tip
+        # is the base commit the forge reported for this change: a sync that lags the target proves nothing.
+        default_target = (args.tier != "regular" and drifted.get("state") == "complete"
+                          and drifted.get("comparison") == "default branch" and bool(change.base_ref)
+                          and bool(change.base) and drifted.get("base") == change.base
+                          and guidance_target.forge_default_branch(getattr(args, "forge_project", None)) == change.base_ref)
+        raw = context.gather(args.tier, base_checkout, checkout, change, files, drifted, notes, default_target=default_target)
     go = None
     if args.go_report:
         go = go_report(args.go_report, change.head)
@@ -1949,8 +1953,9 @@ def execute_review(args, verification_resources):
         report["prompt_limit"] = deep_limit
     if all_findings_dropped:
         return dict(report, state="findings-dropped"), 2
-    unverified = tier != "regular" and any(f.get("verification_status") == "unverified" for f in findings)
-    lowered = ((has_text and report["delivered"] != tier) or report["verification"]["state"] == "unavailable" or unverified
+    # Degraded means less of the change was reviewed than was asked for. A finding the verifier left
+    # unverified is labelled so on its own and does not lower the coverage of the review.
+    lowered = ((has_text and report["delivered"] != tier) or report["verification"]["state"] == "unavailable"
                or any(row["state"] in ("failed", "monthly-budget-skipped") for row in passes))
     incomplete = bool(omitted or any(c["state"] != "complete" for c in [*checks, *static.values()]))
     if degraded or lowered:
@@ -2119,7 +2124,7 @@ def finish_request(args, report, code, *, replacement=False, diagnostic_only=Fal
         report["explain_dropped"] = True
         if args.request:
             report["diagnostic_request"] = request_row(args)[2]
-    if args.request:
+    if args.request and request_row(args)[2] > 0:
         # Only a review asked for by comment can point at another comment command: a poller reads it.
         report["comment_request"] = True
     # Older workers recorded authoritative metrics under the Cursor names. A cached visual
@@ -2203,6 +2208,8 @@ def finish_request(args, report, code, *, replacement=False, diagnostic_only=Fal
     automatic_writes = {"before_post": before_post} if before_post is not None else {}
     report["forge_status"] = forge_status.outcome(args, report, **automatic_writes) if publish_status else "skipped"
     report.update(inline.outcome(args, report, **automatic_writes))
+    if args.request and request_row(args)[2] < 0 and report["forge_status"] != "posted":
+        return report, 2
     return report, code
 
 
@@ -2282,7 +2289,9 @@ def main():
             report, status = run_request(args)
             if args.request:
                 # At once, before the cleanup or the report can fail.
-                settle(args, review_outcome(report), head=report.get("head"))
+                native = request_row(args)[2] < 0
+                settle(args, review_outcome(report, require_check=native), head=report.get("head"),
+                       require_check=native)
             if args.sarif:
                 # Print the report first, then export while the reviewed checkout is still available.
                 print(json.dumps(report, ensure_ascii=True, indent=2), flush=True)
