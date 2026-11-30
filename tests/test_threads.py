@@ -670,6 +670,29 @@ class RefusalTests(Harness):
             report = self.run_twice("github")
         self.assertEqual((report["thread_reconciliation"], forge.writes), ("failed", []))
 
+    def test_a_secondary_rate_limit_on_a_file_read_stops_the_run(self):
+        forge = self.setup_forge("github")
+        forge.thread(), forge.thread()
+        original = forge.github
+
+        def secondary(request, url, method):
+            if "/contents/" in url:
+                # Streamed, as the file read is: the body is not read until someone reads it.
+                return httpx.Response(403, stream=httpx.ByteStream(b'{"message": "You have exceeded a secondary rate limit."}'))
+            return original(request, url, method)
+        forge.github = secondary
+        with self.assertLogs("cursor_pr.threads", level="WARNING"):
+            report = self.run_twice("github")
+        self.assertEqual((report["thread_reconciliation"], forge.writes), ("failed", []))
+
+    def test_a_minimized_fixed_follow_up_is_not_resolved_on(self):
+        forge = self.setup_forge("github")
+        said = f"The review of `{OLD}` ...\n\n<!-- assay:thread-followup head={OLD} state=fixed -->"
+        thread = forge.thread(replies=[(ME, said, True)])
+        report = self.run_twice("github")
+        self.assertEqual((report["thread_states"], forge.writes), ({"fixed": 1}, []))
+        self.assertFalse(thread["resolved"])
+
     def test_the_shown_files_are_prepared_once_per_run(self):
         forge = self.setup_forge("github")
         for _ in range(3):

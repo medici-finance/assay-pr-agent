@@ -188,7 +188,7 @@ def plan_action(thread, state, head):
     if any(at == head for at, _ in posted) or (posted and posted[-1][1] == followup):
         followup = None
     # Resolved only when the reviewer's last word on it is, or is about to be, that it was fixed.
-    told = followup == "fixed" or bool(posted and posted[-1][1] == "fixed")
+    told = followup == "fixed" or bool(posted and posted[-1][1] == "fixed" and not thread["hidden_word"])
     return followup, state == "fixed" and not replied and told
 
 
@@ -257,12 +257,14 @@ def own_thread(first, me):
 
 def summarize(thread, notes, me, total):
     """Replies and follow-ups of a thread: notes after the first, visible ones only."""
-    thread.update(replied=False, followups=[], complete=total == len(notes) + 1)
+    thread.update(replied=False, followups=[], complete=total == len(notes) + 1, hidden_word=False)
     for note in notes:
         if note["author"] == me:
             # Its own follow-ups count even when someone minimized them, so none is posted again.
+            # A minimized last word is not one the thread can be resolved on.
             if found := FOLLOWUP.search(note["body"]):
                 thread["followups"].append((found[1], found[2]))
+                thread["hidden_word"] = note["hidden"]
         elif not note["hidden"]:
             thread["replied"] = True
     return thread
@@ -313,6 +315,8 @@ def github_threads(client, headers, slug, number, me):
 
 
 def bounded(response):
+    if response.is_error:
+        response.read()  # An error's body can name a secondary rate limit; see systemic().
     response.raise_for_status()
     data = b""
     for chunk in response.iter_bytes():
@@ -569,7 +573,7 @@ def reconcile(address, report, project, plan, evidence_args, state, totals, *, b
                         # and the reviewer's last word on the thread must be the fixed follow-up.
                         now = forge.current(thread)
                         if (now is None or now["resolved"] or now["replied"] or not now["complete"]
-                                or not now["followups"] or now["followups"][-1][1] != "fixed"):
+                                or not now["followups"] or now["followups"][-1][1] != "fixed" or now["hidden_word"]):
                             return False
                         # The head and policy checks come after that read, right before the write,
                         # so a push during the read stops the resolution.
