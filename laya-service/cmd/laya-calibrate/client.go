@@ -59,6 +59,7 @@ type classifyResponse struct {
 type answered struct {
 	probs  []float64
 	answer int
+	orders [][]float64 // each order's probabilities by label, when more than one was asked
 }
 
 // fatalError is an answer no retry will change: a 4xx, or a response that is not what was asked.
@@ -113,7 +114,7 @@ func (c *client) collect(ctx context.Context, examples []*example, questions map
 					continue
 				}
 				mu.Unlock()
-				ex.probs, ex.answer = got.probs, got.answer
+				ex.probs, ex.answer, ex.orders = got.probs, got.answer, got.orders
 				if n := done.Add(1); n%200 == 0 {
 					fmt.Fprintf(progress, "laya-calibrate: %d/%d answered\n", n, len(examples))
 				}
@@ -216,6 +217,7 @@ func (c *client) once(ctx context.Context, body []byte, asked []calibration.Ques
 	// order's own answer.
 	labels := asked[0].Labels()
 	sum := make([]float64, len(labels))
+	var orders [][]float64
 	first := -1
 	for k, a := range out.Answers {
 		if a.ID != asked[k].ID {
@@ -227,13 +229,16 @@ func (c *client) once(ctx context.Context, body []byte, asked []calibration.Ques
 		if len(a.Probabilities) != len(labels) {
 			return calibration.Model{}, answered{}, fatalError{fmt.Errorf("%d probabilities for %d options", len(a.Probabilities), len(labels))}
 		}
+		order := make([]float64, len(labels))
 		for i, l := range labels {
 			p, ok := a.Probabilities[l]
 			if !ok || math.IsNaN(p) || p < 0 || p > 1 {
 				return calibration.Model{}, answered{}, fatalError{fmt.Errorf("no usable probability for option %q", l)}
 			}
 			sum[i] += p
+			order[i] = p
 		}
+		orders = append(orders, order)
 		pick := slices.Index(labels, a.Answer)
 		if pick < 0 {
 			return calibration.Model{}, answered{}, fatalError{fmt.Errorf("the answer %q is not one of the options", a.Answer)}
@@ -252,7 +257,10 @@ func (c *client) once(ctx context.Context, body []byte, asked []calibration.Ques
 			best = i
 		}
 	}
-	return out.Model, answered{probs: probs, answer: best}, nil
+	if len(out.Answers) < 2 {
+		orders = nil
+	}
+	return out.Model, answered{probs: probs, answer: best, orders: orders}, nil
 }
 
 // reversedQuestion is q with its options in the opposite order. laya favours the first option,

@@ -56,6 +56,26 @@ type Example struct {
 	Label    int
 	Answer   int
 	Answered bool
+	// Orders, when set, are the answers to the same question in each option order, read by
+	// label. A caller calibrates each order's answer and averages them, so the metrics and the
+	// fit do the same: the average of Apply over the orders, not Apply of the average P.
+	Orders [][]float64
+}
+
+// Calibrated is e's probabilities at temperature t, as a caller with a loaded calibration
+// computes them: each order calibrated, then averaged. Baseline is what a caller reads without
+// one.
+func (e Example) Calibrated(t float64) []float64 {
+	if len(e.Orders) == 0 {
+		return Apply(e.P, t)
+	}
+	out := make([]float64, len(e.P))
+	for _, o := range e.Orders {
+		for i, v := range Apply(o, t) {
+			out[i] += v / float64(len(e.Orders))
+		}
+	}
+	return out
 }
 
 // Metrics are the four figures the job reports, each over a set of examples.
@@ -72,12 +92,43 @@ type Metrics struct {
 	N int `json:"n"`
 }
 
+// tieTolerance is how far apart two options of a calibrated average may be and still count as
+// the tie laya broke: the rounding unit of its probabilities.
+const tieTolerance = 1e-4
+
+// rawTie reports whether e's answer ties another option for the most probable of its raw average.
+func rawTie(e Example) bool {
+	top := 0.0
+	for _, v := range e.P {
+		top = math.Max(top, v)
+	}
+	tied := 0
+	for _, v := range e.P {
+		if v >= top-1e-12 {
+			tied++
+		}
+	}
+	return tied > 1 && e.P[e.Answer] >= top-1e-12
+}
+
 // ECEBins is the number of confidence bins ECE uses.
 const ECEBins = 15
 
-// Measure computes the metrics of examples after Apply at temperature t (1 leaves them as the
-// service returned them, apart from the floor). It returns zero metrics for no examples.
+// Measure computes the metrics of examples at temperature t, as a caller with that calibration
+// loaded reads them (each order calibrated, then averaged). For the figures without a
+// calibration use Baseline: with orders, Measure at t = 1 is not the raw average. It returns
+// zero metrics for no examples.
 func Measure(examples []Example, t float64) Metrics {
+	return measure(examples, func(e Example) []float64 { return e.Calibrated(t) }, false)
+}
+
+// Baseline is the metrics with no calibration loaded: the raw average P that a caller reads (not
+// each order renormalised, which rounding can reorder), judged on the service's recorded answer.
+func Baseline(examples []Example) Metrics {
+	return measure(examples, func(e Example) []float64 { return Apply(e.P, 1) }, true)
+}
+
+func measure(examples []Example, probs func(Example) []float64, raw bool) Metrics {
 	m := Metrics{N: len(examples)}
 	if len(examples) == 0 {
 		return m
@@ -85,7 +136,7 @@ func Measure(examples []Example, t float64) Metrics {
 	var binConf, binAcc [ECEBins]float64
 	var binN [ECEBins]int
 	for _, e := range examples {
-		q := Apply(e.P, t)
+		q := probs(e)
 		m.NLL -= math.Log(math.Max(q[e.Label], math.SmallestNonzeroFloat64))
 		best := 0
 		for i, v := range q {
@@ -94,7 +145,16 @@ func Measure(examples []Example, t float64) Metrics {
 			}
 		}
 		if e.Answered && e.Answer >= 0 && e.Answer < len(q) {
-			best = e.Answer
+			// The service's own pick: on a tie of rounded probabilities it is laya's choice.
+			// With Orders, a temperature can change which option the averaged answer favours
+			// (with three or more options), so the pick is the caller's, the most probable
+			// option of the calibrated average, and the answer given only breaks a tie.
+			// A raw tie moves by up to the rounding of each order once each is renormalised,
+			// so on a tie of the raw average the answer given wins within that.
+			// On the raw average the pick is the service's recorded answer.
+			if len(e.Orders) == 0 || raw || q[e.Answer] >= q[best] || (rawTie(e) && q[e.Answer] >= q[best]-tieTolerance) {
+				best = e.Answer
+			}
 		}
 		for i, v := range q {
 			d := v
@@ -129,7 +189,7 @@ func Measure(examples []Example, t float64) Metrics {
 func meanNLL(examples []Example, t float64) float64 {
 	s := 0.0
 	for _, e := range examples {
-		s -= math.Log(math.Max(Apply(e.P, t)[e.Label], math.SmallestNonzeroFloat64))
+		s -= math.Log(math.Max(e.Calibrated(t)[e.Label], math.SmallestNonzeroFloat64))
 	}
 	return s / float64(len(examples))
 }
@@ -139,12 +199,21 @@ var ErrNoExamples = errors.New("calibration: no examples to fit")
 
 // Fit returns the temperature in [MinTemperature, MaxTemperature] that minimises the mean NLL
 // of examples, by golden-section search on log t. The NLL is convex in 1/t (it is -b*z_y +
-// logsumexp(b*z) with b = 1/t), so it has one minimum along log t, which the search finds.
+// logsumexp(b*z) with b = 1/t), so it has one minimum along log t, which the search finds. With
+// Orders the NLL is of an average of such softmaxes, which need not be convex; for two orders of
+// one question, which answer alike up to the order bias, it has one minimum in practice. Should it
+// have two, the search returns the minimum of the bracket it narrowed to, or an end of the range
+// when that is lower, not necessarily the lower of the two.
 func Fit(examples []Example) (float64, error) {
 	if len(examples) == 0 {
 		return 0, ErrNoExamples
 	}
 	for _, e := range examples {
+		for _, o := range e.Orders {
+			if len(o) != len(e.P) {
+				return 0, errors.New("calibration: an example's orders do not have its options")
+			}
+		}
 		if e.Label < 0 || e.Label >= len(e.P) {
 			return 0, errors.New("calibration: an example's label is not one of its options")
 		}

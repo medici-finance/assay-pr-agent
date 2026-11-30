@@ -5,6 +5,7 @@ from contextlib import closing, redirect_stderr, redirect_stdout
 from pathlib import Path
 import sqlite3
 import stat
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -76,6 +77,41 @@ class LayaExamplesTests(unittest.TestCase):
         self.assertEqual(counts["skipped:unlabelled"], 1)
         self.assertEqual(counts["without_message"], 0)
         self.assertEqual(counts["dispositions_table"], 0)
+
+    def test_a_clean_review_under_another_spelling_of_the_change_counts(self):
+        self.review("a", [finding()])
+        self.review("b", [finding()])
+        # The clean review of head c was recorded under an older spelling of the same change.
+        project, number = outcomes.scope(CHANGE)
+        legacy = project.replace("https://github.com", "https://GitHub.com:443")
+        self.assertEqual(outcomes.canonical(legacy), project)
+        with closing(sqlite3.connect(self.state / outcomes.NAME)) as db:
+            db.execute("INSERT INTO reviewed_heads VALUES (?,?,?,?)", (legacy, number, "c" * 40, self.clock + DAY))
+            db.commit()
+        examples, _ = self.export()
+        self.assertEqual([(e["label"], e["evidence"]) for e in examples], [("defect", "ledger:repeated-then-gone")])
+        # A sighting recorded under both spellings is one thread, and the change one change.
+        with closing(sqlite3.connect(self.state / outcomes.NAME)) as db:
+            db.execute("INSERT INTO findings SELECT ?, number, head, path, start, \"end\", digest, cited FROM findings "
+                       "WHERE head=?", (legacy, "b" * 40))
+            db.commit()
+        examples, _ = self.export()
+        self.assertEqual(len(examples), 1)
+        self.assertTrue(examples[0]["source"].startswith(project + "/"))
+
+    def test_a_change_recorded_only_under_an_old_spelling_is_exported(self):
+        self.review("a", [finding()])
+        self.review("b", [finding()])
+        self.review("c", [])
+        self.dispose(CHANGE, "fixed")
+        project, _ = outcomes.scope(CHANGE)
+        legacy = project.replace("https://github.com", "https://GitHub.com:443")
+        with closing(sqlite3.connect(self.state / outcomes.NAME)) as db:
+            for table in ("findings", "reviewed_heads", "finding_dispositions"):
+                db.execute(f"UPDATE {table} SET project=?", (legacy,))
+            db.commit()
+        examples, _ = self.export()
+        self.assertEqual([(e["label"], e["evidence"]) for e in examples], [("defect", "disposition:fixed")])
 
     def test_still_open_is_skipped_until_the_change_settles_then_ignored_is_nit(self):
         for head in "abc":
@@ -355,6 +391,152 @@ class LayaExamplesTests(unittest.TestCase):
             self.assertEqual(questions, [laya_examples.KIND_QUESTION])
         self.assertEqual(laya_examples.KIND_QUESTION["type"], "choice")
         self.assertEqual(laya_examples.KIND_QUESTION["options"], [laya_examples.DEFECT, laya_examples.STYLE])
+
+
+LAYA_README = Path(__file__).resolve().parent.parent / "laya-service" / "README.md"
+
+
+# CI runs the tests inside the reviewer image, which carries tests/ and k8s/ but not laya-service/.
+@unittest.skipUnless(LAYA_README.is_file(), "laya-service/ is not next to the tests")
+class ReadmeTests(unittest.TestCase):
+    def run_block(self, failing, job="absent", active="", result="Complete", code=None, export='{"text": "t"}'):
+        """Run the README's copy-and-fit block under sh with a stub kubectl; return its calls.
+
+        job is an earlier laya-calibrate-now (absent, running, complete, failed), active the
+        CronJob's active jobs, result the new job's final condition; code, when given, is the
+        exit status the block must end with."""
+        readme = LAYA_README.read_text()
+        start = readme.index("```sh\n# Apply the job's manifest, put the examples on its volume")
+        block = readme[start + len("```sh\n"):readme.index("```", start + 5)]
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = Path(tmp) / "kubectl"
+            stub.write_text(f"""#!/bin/sh
+echo "$*" >> {tmp}/calls
+case "$*" in *"$FAIL"*) exit 1;; esac
+case "$*" in
+  *"cursor-review-laya-examples"*) printf '%s' "$EXPORT"; exit 0;;
+  *"get cronjob laya-calibrate"*) echo "$ACTIVE"; exit 0;;
+  *"get job laya-calibrate-now --ignore-not-found -o name"*)
+    [ -e created ] || [ "$JOB" != absent ] && echo job.batch/laya-calibrate-now; exit 0;;
+  *"get job laya-calibrate-now"*)
+    # Before this run's job exists, the earlier one's state; after, the new one's result.
+    if [ -e created ]; then echo "$RESULT"; else
+      case "$JOB" in running) ;; complete) echo Complete;; failed) echo Failed;; esac; fi
+    exit 0;;
+  *"create job"*) touch created; exit 0;;
+  *"delete job"*) JOB=absent; exit 0;;
+esac
+exit 0
+""")
+            stub.chmod(0o755)
+            done = subprocess.run(["sh", "-c", block], cwd=tmp, capture_output=True, timeout=30, text=True,
+                                  env={**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}", "FAIL": failing,
+                                       "JOB": job, "ACTIVE": active, "RESULT": result, "EXPORT": export})
+            if code is not None:
+                self.assertEqual(done.returncode, code, done.stderr)
+            return (Path(tmp) / "calls").read_text()
+
+    def test_the_job_starts_only_after_every_copy_step_succeeded(self):
+        calls = self.run_block(failing="no-such-step", code=0)
+        self.assertIn("create job --from=cronjob/laya-calibrate", calls)
+        self.assertNotIn("delete job", calls)  # none was there
+        # A finished earlier job of the same name is gone before the copy, so its report cannot be
+        # read as new; a running one is never cancelled: the block stops before touching anything.
+        for state in ("complete", "failed"):
+            calls = self.run_block(failing="no-such-step", job=state)
+            self.assertLess(calls.index("delete job laya-calibrate-now --cascade=foreground --wait"),
+                            calls.index("exec -i laya-calibration-files"), state)
+            self.assertIn("create job", calls, state)
+        for kwargs in ({"job": "running"}, {"active": "laya-calibrate-29012345"}):
+            # A run still going, by hand or on the schedule: nothing is touched, and the block fails.
+            calls = self.run_block(failing="no-such-step", code=1, **kwargs)
+            self.assertNotIn("delete job", calls, kwargs)
+            self.assertNotIn("cursor-review-laya-examples", calls, kwargs)
+            self.assertNotIn("create job", calls, kwargs)
+        # An export that succeeds with nothing in it never replaces the examples on the volume.
+        calls = self.run_block(failing="no-such-step", export="", code=1)
+        self.assertNotIn("run laya-calibration-files", calls)
+        # The manifest is applied inside the block: a refused apply starts nothing.
+        calls = self.run_block(failing="apply -n pr-agent -f k8s/laya/calibration-job.yaml", code=1)
+        self.assertNotIn("cursor-review-laya-examples", calls)
+        # A failed lookup is not "no earlier job": the block stops.
+        calls = self.run_block(failing="get job laya-calibrate-now --ignore-not-found", code=1)
+        self.assertNotIn("cursor-review-laya-examples", calls)
+        calls = self.run_block(failing="no-such-step")
+        # Starting the fit is the last step; only the trap's cleanup follows it.
+        self.assertEqual(calls.splitlines()[-2:], ["-n pr-agent create job --from=cronjob/laya-calibrate laya-calibrate-now",
+                                                   "-n pr-agent delete pod laya-calibration-files --ignore-not-found"])
+        # The helper pod lets go of the volume before the job needs it (a ReadWriteOnce claim
+        # cannot attach to two nodes).
+        helper_gone = calls.index("delete pod laya-calibration-files", calls.index("exec -i laya-calibration-files"))
+        self.assertLess(helper_gone, calls.index("create job"))
+        for step in ("cursor-review-laya-examples", "wait --for=condition=Ready", "exec -i laya-calibration-files",
+                     "create job"):
+            calls = self.run_block(failing=step, code=1)
+            self.assertIn(step, calls)  # the step was reached, and failed
+            self.assertNotIn("logs -f", calls, step)
+            if step != "create job":
+                self.assertNotIn("create job", calls, step)
+            if step in ("wait --for=condition=Ready", "exec -i laya-calibration-files"):
+                self.assertIn("run laya-calibration-files", calls, step)
+            self.assertNotIn("rollout restart", calls, step)
+            if "run laya-calibration-files" in calls:
+                # The trap removes the helper pod after the step that failed.
+                self.assertIn("delete pod laya-calibration-files --ignore-not-found",
+                              calls[calls.index("run laya-calibration-files"):], step)
+
+
+    def run_install(self, failing, have_file=True):
+        """Run the README's install block under sh with a stub kubectl; return its calls."""
+        readme = LAYA_README.read_text()
+        start = readme.index("```sh\n", readme.index("then install it"))
+        block = readme[start + len("```sh\n"):readme.index("```", start + 5)]
+        with tempfile.TemporaryDirectory() as tmp:
+            if have_file:
+                (Path(tmp) / "calibration.json").write_text("{}")
+            stub = Path(tmp) / "kubectl"
+            stub.write_text(f"""#!/bin/sh
+echo "$*" >> {tmp}/calls
+case "$*" in *"$FAIL"*) exit 1;; esac
+exit 0
+""")
+            stub.chmod(0o755)
+            subprocess.run(["sh", "-c", block], cwd=tmp, capture_output=True, timeout=30,
+                           env={**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}", "FAIL": failing})
+            calls = Path(tmp) / "calls"
+            return calls.read_text() if calls.exists() else ""
+
+    def test_the_install_never_removes_the_installed_calibration_first(self):
+        calls = self.run_install("no-such-step")
+        self.assertNotIn("delete configmap", calls)
+        self.assertTrue(calls.rstrip().endswith("rollout restart deploy/laya"), calls)
+        # The first install: replace finds nothing, create makes it.
+        calls = self.run_install("replace -f")
+        self.assertLess(calls.index("replace -f"), calls.index("create -f"))
+        self.assertIn("rollout restart", calls)
+        # No file to install, or the API refusing: the service is left as it was.
+        self.assertEqual(self.run_install("no-such-step", have_file=False), "")
+        for step in ("--dry-run=client", "create -f"):
+            calls = self.run_install(step if step != "create -f" else "-f calibration-configmap.yaml")
+            self.assertNotIn("rollout restart", calls, step)
+
+    def test_the_copy_to_the_volume_is_private_and_replaces_atomically(self):
+        readme = LAYA_README.read_text()
+        (line,) = [l for l in readme.splitlines() if "/data/examples.jsonl" in l and "kubectl" in l and "exec -i" in l]
+        self.assertIn("umask 077", line)
+        self.assertIn("examples.jsonl.tmp", line)
+        self.assertIn("mv ", line)
+        # A short upload must not replace a good file: the byte count is checked before the move.
+        self.assertIn("wc -c", line)
+        self.assertLess(line.index("wc -c"), line.index("mv "))
+        # A failed or cut-off export must stop the steps after it, so it never replaces good examples.
+        block = readme[readme.rindex("```sh", 0, readme.index(line)):readme.index(line)]
+        self.assertIn("set -e", block)
+        self.assertIn("trap 'kubectl -n pr-agent delete pod laya-calibration-files --ignore-not-found' EXIT", block)
+        # A signal stops the steps; a trap that only cleaned up would let sh carry on after it.
+        self.assertIn("trap 'exit 130' INT TERM", block)
+        self.assertNotIn("\nset -e", block)  # in the subshell only, never the reader's own shell
+
 
 
 if __name__ == "__main__":

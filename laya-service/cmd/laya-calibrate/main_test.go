@@ -516,7 +516,7 @@ func TestARepeatedTextDoesNotSwallowTheHoldout(t *testing.T) {
 	}
 }
 
-func TestRefusesASplitWithoutAnOptionOnOneSide(t *testing.T) {
+func TestAnOptionWithoutAHoldoutIsReportedNotRefused(t *testing.T) {
 	h := newHarness(t, 300)
 	// Every nit example has the same text, so it cannot be split.
 	data, _ := os.ReadFile(h.examples)
@@ -532,8 +532,12 @@ func TestRefusesASplitWithoutAnOptionOnOneSide(t *testing.T) {
 	}
 	h.fake.pReal["the one nit"] = 0.3
 	_ = os.WriteFile(h.examples, []byte(b.String()), 0o600)
-	if code, stdout, _ := h.run(t, "--min-per-label", "10"); code != exitRefused || !strings.Contains(stdout, `no examples of "nit"`) {
-		t.Fatalf("exit %d: %s", code, stdout)
+	code, stdout, stderr := h.run(t, "--min-per-label", "10")
+	if code != exitOK {
+		t.Fatalf("exit %d: %s%s", code, stdout, stderr)
+	}
+	if !strings.Contains(stdout, "no held-out examples of nit") {
+		t.Errorf("the report does not say so: %s", stdout)
 	}
 }
 
@@ -802,5 +806,318 @@ func TestRefusesAQuestionIDEndingInTheReversedSuffix(t *testing.T) {
 	_ = os.WriteFile(h.questions, []byte(`[{"id": "kind.reversed", "type": "choice", "instructions": "?", "options": ["a", "b"]}]`), 0o600)
 	if code, _, stderr := h.run(t); code != exitInvalid || !strings.Contains(stderr, ".reversed") {
 		t.Errorf("exit %d: %s", code, stderr)
+	}
+}
+
+func TestASharedTextCannotStarveASecondLabelOfAHoldout(t *testing.T) {
+	// Label 0 has ten texts. Find the ones a label-0-only split trains on, and give label 1 three
+	// of them: deciding shared texts by the first label alone would put label 1 wholly in training.
+	var zero []*example
+	for i := range 10 {
+		zero = append(zero, &example{record: record{Text: fmt.Sprint("text ", i)}, label: 0})
+	}
+	train0, _ := split(zero, 2, 0.3, 1)
+	var xs []*example
+	xs = append(xs, zero...)
+	for _, x := range train0[:3] {
+		xs = append(xs, &example{record: record{Text: x.Text}, label: 1})
+	}
+	train, holdout := split(xs, 2, 0.3, 1)
+	if missing := append(missingFrom(holdout, []string{"a", "b"}), missingFrom(train, []string{"a", "b"})...); len(missing) > 0 {
+		t.Errorf("no examples of %v on one side", missing)
+	}
+	side := map[string]bool{}
+	for _, x := range holdout {
+		side[x.Text] = true
+	}
+	for _, x := range train {
+		if side[x.Text] {
+			t.Fatalf("%q is on both sides", x.Text)
+		}
+	}
+}
+
+func TestTheCollectedExampleKeepsBothOrders(t *testing.T) {
+	h := newHarness(t, 20)
+	h.fake.firstBias = 0.15
+	for text := range h.fake.pReal {
+		h.fake.pReal[text] = 0.4
+	}
+	qs, _, _ := readQuestions(h.questions)
+	examples, _, _ := readExamples(h.examples, qs, 1000, 1<<30)
+	opts, _ := parseFlags([]string{"--examples", h.examples, "--questions", h.questions, "--out", h.out,
+		"--endpoint", h.srv.URL}, io.Discard)
+	if _, err := newClient(opts, sleepCtx).collect(context.Background(), examples, qs, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	got := examples[0].orders
+	if len(got) != 2 || math.Abs(got[0][0]-0.55) > 1e-9 || math.Abs(got[1][0]-0.25) > 1e-9 {
+		t.Errorf("orders %v; want each order's probabilities in label order", got)
+	}
+}
+
+func TestACalibrationOverTheReadersLimitIsNotWritten(t *testing.T) {
+	cal := &calibration.File{Format: calibration.Format, Version: "v", Created: "2026-11-29T12:00:00Z",
+		Model: calibration.Model{Name: "m", Revision: "r"}, Questions: map[string]calibration.QuestionCalibration{}}
+	q := calibration.QuestionSpec{ID: "kind", Type: "choice", Instructions: "?", Options: []string{"a", "b"}}
+	big := map[string]int{}
+	for i := range 40000 {
+		big[fmt.Sprintf("evidence-%040d", i)] = 1
+	}
+	cal.Questions["kind"] = calibration.QuestionCalibration{Type: "choice", Options: q.Options, SpecSHA256: q.Digest(),
+		Temperature: 1, Evidence: big}
+	out := filepath.Join(t.TempDir(), "calibration.json")
+	if err := writeFile(out, cal); err == nil || !strings.Contains(err.Error(), "1 MiB") {
+		t.Errorf("err = %v", err)
+	}
+	if _, err := os.Stat(out); !os.IsNotExist(err) {
+		t.Error("an oversized calibration was written")
+	}
+}
+
+func TestALongEvidenceIsRefused(t *testing.T) {
+	h := newHarness(t, 10)
+	line, _ := json.Marshal(record{Text: "t", Question: "real", Label: "real", Source: "s", Evidence: strings.Repeat("e", 65)})
+	_ = os.WriteFile(h.examples, append(line, '\n'), 0o600)
+	if code, _, stderr := h.run(t); code != exitInvalid || !strings.Contains(stderr, "evidence is longer than 64 bytes") {
+		t.Errorf("exit %d: %s", code, stderr)
+	}
+}
+
+func TestTooManyDistinctEvidenceValuesAreRefusedBeforeAnyRequest(t *testing.T) {
+	h := newHarness(t, 10)
+	var b strings.Builder
+	for i := range maxEvidenceValues + 1 {
+		text := fmt.Sprint("text ", i)
+		h.fake.pReal[text] = 0.5
+		line, _ := json.Marshal(record{Text: text, Question: "real", Label: "real", Source: "s", Evidence: fmt.Sprint("e", i)})
+		b.Write(append(line, '\n'))
+	}
+	_ = os.WriteFile(h.examples, []byte(b.String()), 0o600)
+	if code, _, stderr := h.run(t); code != exitInvalid || !strings.Contains(stderr, "distinct evidence") {
+		t.Errorf("exit %d: %s", code, stderr)
+	}
+	if n := h.fake.calls.Load(); n != 0 {
+		t.Errorf("%d requests before the refusal", n)
+	}
+}
+
+func TestALabelWithoutOneSideDoesNotRefuseTheFit(t *testing.T) {
+	// The reviewer's case: texts in hash order y, x, w, z; A has y and x, B has 25 of y and 25
+	// of z, C has w and z; 30% held out. Each label can be given both sides only by swapping
+	// two texts at once. Whatever the split gives B, the fit must not be refused for it: a label
+	// without one side is reported, and the others still check the fit.
+	var names []string
+	for i := range 200 {
+		names = append(names, fmt.Sprint("finding text ", i))
+	}
+	slices.SortFunc(names, func(a, b string) int { return strings.Compare(splitKey(1, a), splitKey(1, b)) })
+	y, x, w, z := names[0], names[1], names[2], names[3]
+	labels := []string{"A", "B", "C"}
+	var xs []*example
+	add := func(text string, label, n int) {
+		for range n {
+			p := []float64{0.2, 0.2, 0.2}
+			p[label] = 0.6
+			xs = append(xs, &example{record: record{Text: text, Question: "q"}, label: label, probs: p, answer: label})
+		}
+	}
+	add(y, 0, 1)
+	add(x, 0, 1)
+	add(y, 1, 25)
+	add(z, 1, 25)
+	add(w, 2, 1)
+	add(z, 2, 1)
+	q := calibration.QuestionSpec{ID: "q", Type: "choice", Instructions: "?", Options: labels}
+	o := options{holdout: 0.3, seed: 1, minPerLabel: 2, minNLLGain: math.Inf(-1)}
+	cal, problems := fit(xs, map[string]calibration.QuestionSpec{"q": q}, o, calibration.Model{Name: "m", Revision: "r"},
+		strings.Repeat("0", 64), strings.Repeat("0", 64), time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC))
+	if len(problems) != 0 || cal == nil {
+		t.Fatalf("refused: %v", problems)
+	}
+	train, holdout := split(xs, 3, 0.3, 1)
+	got := cal.Questions["q"].Examples
+	if want := missingFrom(holdout, labels); fmt.Sprint(got.HoldoutMissing) != fmt.Sprint(want) {
+		t.Errorf("holdout_missing %v, want %v", got.HoldoutMissing, want)
+	}
+	if want := missingFrom(train, labels); fmt.Sprint(got.TrainMissing) != fmt.Sprint(want) {
+		t.Errorf("train_missing %v, want %v", got.TrainMissing, want)
+	}
+}
+
+func TestAnEmptyHoldoutStillRefuses(t *testing.T) {
+	var xs []*example
+	for range 30 {
+		xs = append(xs, &example{record: record{Text: "the one text", Question: "q"}, label: 0, probs: []float64{0.6, 0.4}})
+		xs = append(xs, &example{record: record{Text: "the one text", Question: "q"}, label: 1, probs: []float64{0.6, 0.4}, answer: 0})
+	}
+	q := calibration.QuestionSpec{ID: "q", Type: "choice", Instructions: "?", Options: []string{"a", "b"}}
+	o := options{holdout: 0.3, seed: 1, minPerLabel: 2, minNLLGain: math.Inf(-1)}
+	_, problems := fit(xs, map[string]calibration.QuestionSpec{"q": q}, o, calibration.Model{Name: "m", Revision: "r"},
+		strings.Repeat("0", 64), strings.Repeat("0", 64), time.Now())
+	if len(problems) != 1 || !strings.Contains(problems[0], "no held-out examples") {
+		t.Errorf("problems %v", problems)
+	}
+}
+
+func TestARepairMoveDoesNotDragAnotherLabelFarPastItsShare(t *testing.T) {
+	// B's two texts are shared with C, carrying 200 and 95 of C's 300 examples (C's share is 90).
+	// Holding the first out for B's sake would take two thirds of C out of training; the second
+	// keeps C within twice its share, so that one is moved.
+	var names []string
+	for i := range 200 {
+		names = append(names, fmt.Sprint("shared text ", i))
+	}
+	slices.SortFunc(names, func(a, b string) int { return strings.Compare(splitKey(1, a), splitKey(1, b)) })
+	var xs []*example
+	add := func(text string, label, n int) {
+		for range n {
+			xs = append(xs, &example{record: record{Text: text}, label: label})
+		}
+	}
+	add(names[0], 1, 1)
+	add(names[0], 2, 200)
+	add(names[1], 1, 1)
+	add(names[1], 2, 95)
+	add(names[2], 2, 5)
+	train, holdout := split(xs, 3, 0.3, 1)
+	held := 0
+	for _, x := range holdout {
+		if x.label == 2 {
+			held++
+		}
+	}
+	if held > 2*90 {
+		t.Errorf("%d of C's 300 examples held out (train %d); a repair move took C far past its share", held, len(train))
+	}
+	if missing := missingFrom(holdout, []string{"A", "B", "C"}); fmt.Sprint(missing) != "[A]" {
+		t.Errorf("missing from the holdout %v; B gets its held-out text from the smaller one", missing)
+	}
+}
+
+func TestARepairMovesTheSmallestText(t *testing.T) {
+	// B has a 100-example text and a 1-example text shared with C; neither is held out at first
+	// (the first is past B's share, the second would take C past its). Repairing B must hold out
+	// the small text, not 100 of B's 101 examples.
+	var names []string
+	for i := range 200 {
+		names = append(names, fmt.Sprint("repair text ", i))
+	}
+	slices.SortFunc(names, func(a, b string) int { return strings.Compare(splitKey(1, a), splitKey(1, b)) })
+	ca, t1, t2, cb := names[0], names[1], names[2], names[3]
+	var xs []*example
+	add := func(text string, label, n int) {
+		for range n {
+			xs = append(xs, &example{record: record{Text: text}, label: label})
+		}
+	}
+	add(ca, 2, 3)
+	add(t1, 1, 100)
+	add(t2, 1, 1)
+	add(t2, 2, 1)
+	add(cb, 2, 6)
+	_, holdout := split(xs, 3, 0.3, 1)
+	held := 0
+	for _, x := range holdout {
+		if x.label == 1 {
+			held++
+		}
+	}
+	if held != 1 {
+		t.Errorf("%d of B's 101 examples held out; want the 1-example text", held)
+	}
+}
+
+// The calibration file as the first release of the service reads it (calibration/file.go at
+// #125's merge): a strict decoder with these fields only. A file the job writes must decode under
+// it, or rolling the service back would refuse the calibration.
+type v1Metrics struct {
+	NLL      float64 `json:"nll"`
+	ECE      float64 `json:"ece"`
+	Brier    float64 `json:"brier"`
+	Accuracy float64 `json:"accuracy"`
+	N        int     `json:"n"`
+}
+type v1Comparison struct {
+	Before v1Metrics `json:"before"`
+	After  v1Metrics `json:"after"`
+}
+type v1Question struct {
+	Type        string   `json:"type"`
+	Options     []string `json:"options"`
+	SpecSHA256  string   `json:"spec_sha256"`
+	Temperature float64  `json:"temperature"`
+	AtBound     bool     `json:"at_bound,omitempty"`
+	Examples    struct {
+		Train    int            `json:"train"`
+		Holdout  int            `json:"holdout"`
+		PerLabel map[string]int `json:"per_label"`
+	} `json:"examples"`
+	Evidence map[string]int `json:"evidence,omitempty"`
+	Train    v1Comparison   `json:"train"`
+	Holdout  v1Comparison   `json:"holdout"`
+}
+type v1File struct {
+	Format  string `json:"format"`
+	Version string `json:"version"`
+	Created string `json:"created"`
+	Model   struct {
+		Name     string `json:"name"`
+		Revision string `json:"revision"`
+	} `json:"model"`
+	DataSHA256      string                `json:"data_sha256"`
+	QuestionsSHA256 string                `json:"questions_sha256"`
+	ExampleCount    int                   `json:"example_count"`
+	Seed            uint64                `json:"seed"`
+	HoldoutFraction float64               `json:"holdout_fraction"`
+	Questions       map[string]v1Question `json:"questions"`
+}
+
+func TestTheWrittenFileDecodesUnderTheFirstReleasesFields(t *testing.T) {
+	h := newHarness(t, 300)
+	// An option without a held-out side, the case that once added keys to the file.
+	data, _ := os.ReadFile(h.examples)
+	var b strings.Builder
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		var r record
+		_ = json.Unmarshal([]byte(line), &r)
+		if r.Label == "nit" {
+			r.Text = "the one nit"
+		}
+		out, _ := json.Marshal(r)
+		b.Write(append(out, '\n'))
+	}
+	h.fake.pReal["the one nit"] = 0.3
+	_ = os.WriteFile(h.examples, []byte(b.String()), 0o600)
+	if code, stdout, stderr := h.run(t, "--min-per-label", "10"); code != exitOK {
+		t.Fatalf("exit %d: %s%s", code, stdout, stderr)
+	}
+	raw, err := os.ReadFile(h.out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var f v1File
+	if err := dec.Decode(&f); err != nil {
+		t.Errorf("the first release's reader refuses the file: %v", err)
+	}
+}
+
+func TestTheSplitSortsOnlyWhenARepairIsNeeded(t *testing.T) {
+	var xs []*example
+	for i := range 40 {
+		xs = append(xs, &example{record: record{Text: fmt.Sprint("plain ", i)}, label: i % 2})
+	}
+	repairSorts = 0
+	split(xs, 2, 0.3, 1)
+	if repairSorts != 0 {
+		t.Errorf("%d sorts for a split that needed no repair", repairSorts)
+	}
+	// One label with a single text needs a repair attempt for its held-out side.
+	xs = append(xs, &example{record: record{Text: "lonely"}, label: 2})
+	split(xs, 3, 0.3, 1)
+	if repairSorts == 0 {
+		t.Error("the repair path did not run")
 	}
 }
