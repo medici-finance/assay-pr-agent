@@ -219,7 +219,7 @@ class QueueRestartTests(unittest.TestCase):
         self.assertEqual(logged, [f"Review of {self.gl.key} #4 comment 82 was interrupted by a restart; {self.UNRECORDED}"])
         self.assertEqual([row[1] for row in self.sql("PRAGMA table_info(requests)")],
                          ["project", "number", "comment", "status", "attempts", "head", "prepared", "requester",
-                          "writer_recheck_deferred", "fallback_head", "fallback_status"])
+                          "writer_recheck_deferred", "fallback_head", "fallback_status", "replaced_head"])
         self.assertEqual(self.sql("SELECT number, status, attempts, head, writer_recheck_deferred FROM requests"),
                          [(3, "queued", 0, "", 0), (4, "failed", 0, "", 0)])
         jobs.enqueue(self.gh.key, 5, 83)
@@ -498,9 +498,12 @@ class QueueRestartTests(unittest.TestCase):
                 marker_key = hashlib.sha256(json.dumps([self.gh.key, 3, replacement, legacy_body]).encode())
                 marker = self.state / "publications" / (marker_key.hexdigest() + ".posted")
 
+                forge_head = [original]
+
                 def execute(review_args):
-                    head = review_args.expected_head or original
-                    cli.claim_head(review_args, head)
+                    head = review_args.expected_head or forge_head[0]
+                    if (prepared := cli.claim_head(review_args, head)) is not None:
+                        return tuple(json.loads(prepared))
                     return (dict(head=head, state="reviewed" if head == original else replacement_state,
                                  provider="cursor", cursor_invocations=0, cursor_usage=None), 0 if head == original else 2)
 
@@ -555,7 +558,31 @@ class QueueRestartTests(unittest.TestCase):
                 self.assertEqual([call.args[1] for call in summaries.call_args_list], [original, replacement])
                 keep_original = original_posted and replacement_state != "partial"
                 final_head, final_state = (original, "reviewed") if keep_original else (replacement, replacement_state)
-                if not interrupted_at:
+                attempts = 2
+                if interrupted_at and original_posted and not keep_original:
+                    # The replacement's summary is confirmed on its head: one replay finishes its writes there.
+                    jobs, logged = self.restart()
+                    self.assertIn("queued again to finish the writes of its replacement summary", logged[0])
+                    self.assertEqual(self.sql("""SELECT status, attempts, head, prepared IS NOT NULL, fallback_head,
+                        fallback_status FROM requests WHERE comment=?""", comment),
+                                     [("queued", 2, replacement, 1, replacement, replacement_state)])
+                    self.assertFalse(source.replacement_receipt(self.state, job, replacement).is_symlink())
+                    self.assertEqual(jobs.next(job), job)
+                    forge_head[0] = replacement
+                    with patch.object(cli, "execute", side_effect=execute), \
+                         patch.object(cli, "publish", side_effect=AssertionError("summary reposted")), \
+                         patch.object(cli.receipt, "build", return_value={}), \
+                         patch.object(cli.forge_status, "outcome", return_value="posted") as status, \
+                         patch.object(cli.inline, "outcome", return_value={"inline_publication": "posted"}) as notes, \
+                         patch.object(cli, "open_change", side_effect=AssertionError("head looked up again")):
+                        report, code = cli.run_request(args)
+                    self.assertEqual((report["head"], report["state"], report["inline_publication"]),
+                                     (replacement, replacement_state, "posted"))
+                    self.assertEqual([call.args[1]["head"] for call in (status.call_args, notes.call_args)],
+                                     [replacement, replacement])
+                    cli.settle(args, cli.review_outcome(report), head=report["head"])
+                    attempts = 3
+                elif not interrupted_at:
                     self.assertEqual((report["head"], report["state"], code), (final_head, final_state, 0 if keep_original else 2))
                     self.assertNotIn("superseded_head", report)
                     if keep_original:
@@ -568,13 +595,157 @@ class QueueRestartTests(unittest.TestCase):
                     with self.assertLogs("cursor_pr.poll", level="WARNING"):
                         self.assertEqual(jobs.finish(job, "failed"), final_state)
                 self.assertEqual(self.sql("""SELECT status, attempts, head, prepared, fallback_head, fallback_status
-                    FROM requests WHERE comment=?""", comment), [(final_state, 2, final_head, None, None, None)])
+                    FROM requests WHERE comment=?""", comment), [(final_state, attempts, final_head, None, None, None)])
                 self.assertIsNone(jobs.next())
                 self.assertFalse(source.replacement_receipt(self.state, job, replacement).exists())
                 self.assertEqual(marker.is_file(), interrupted_at != "receipt")
                 with patch.object(source, "run_forge") as forge:
                     source.post_comment(self.gh, 3, replacement, replacement_body, self.state)
                 self.assertTrue(forge.call_args.kwargs["publication"]["AlreadyPosted"])
+
+    def replace_with_failed_confirmation(self, comment, *, receipt_fails, queue_fails, stop_writes=0):
+        """Run a request whose first summary posts at a and whose replacement posts at b, failing the
+        replacement's receipt link, its queue confirmation or both, and stopping its inline writes stop_writes times."""
+        original, replacement = "a" * 40, "b" * 40
+        job = (self.gh.key, 3, comment)
+        jobs = Jobs(self.state)
+        jobs.enqueue(*job)
+        self.assertEqual(jobs.next(job), job)
+        if queue_fails:
+            # The queue refuses only the replacement's confirmation; settlement still writes the row.
+            self.sql(f"""CREATE TRIGGER refuse_confirmation_{comment} BEFORE UPDATE OF fallback_head ON requests
+                WHEN NEW.comment={comment} AND NEW.fallback_head='{replacement}'
+                BEGIN SELECT RAISE(ABORT, 'confirmation refused'); END""")
+        args = cli.parser().parse_args(["--change", f"{self.gh.slug}#3", "--post", "--inline-comments",
+                                       "--queue", str(jobs.path), "--request", self.gh.key, "3", str(comment)])
+        args.own_row = True
+        calls = dict(model=[], summaries=[], ledger=[], status=[], inline=[])
+        stops = [stop_writes]
+        forge_head = [original]
+
+        def execute(review_args):
+            head = review_args.expected_head or forge_head[0]
+            if (prepared := cli.claim_head(review_args, head)) is not None:
+                return tuple(json.loads(prepared))
+            calls["model"].append(head)
+            return dict(head=head, state="reviewed" if head == original else "partial", provider="cursor",
+                        cursor_invocations=1, cursor_usage=None, _outcome_plan=["plan", head]), 0
+
+        def publish(address, head, report, **options):
+            calls["summaries"].append(head)
+            source.post_comment(self.gh, 3, head, f"Summary {comment} at {head}", self.state,
+                                recovery=options.get("recovery"))
+
+        def inline_outcome(review_args, report):
+            calls["inline"].append(report["head"])
+            if report["head"] == original:
+                return {"inline_publication": "stale"}
+            if stops[0]:
+                stops[0] -= 1
+                raise cli.Stopped("interrupted while posting the replacement's inline comments")
+            return {"inline_publication": "posted"}
+
+        def status(review_args, report, **options):
+            calls["status"].append(report["head"])
+            return "posted"
+
+        def run(head):
+            forge_head[0] = head
+            with patch.dict(os.environ, {"REVIEW_STATE_DIR": str(self.state)}), \
+                 patch.object(cli, "execute", side_effect=execute), patch.object(cli, "publish", side_effect=publish), \
+                 patch.object(source, "run_forge"), patch.object(cli.receipt, "build", return_value={}), \
+                 patch.object(cli.outcomes, "commit", side_effect=lambda state, plan, **_: calls["ledger"].append(plan[1])), \
+                 patch.object(cli.forge_status, "outcome", side_effect=status), \
+                 patch.object(cli.inline, "outcome", side_effect=inline_outcome), \
+                 patch.object(cli, "open_change", return_value=([3], {"headSha": replacement})), \
+                 patch.object(source, "link_replacement_receipt",
+                              side_effect=OSError("receipt unavailable") if receipt_fails else source.link_replacement_receipt), \
+                 patch("sys.stderr", new_callable=io.StringIO) as err, ExitStack() as stack:
+                if receipt_fails:
+                    stack.enter_context(self.assertLogs("cursor_pr.source", level="WARNING"))
+                return cli.run_request(args), err.getvalue()
+
+        return jobs, job, args, calls, run
+
+    def test_a_replacement_whose_confirmation_fails_still_finishes_its_writes(self):
+        original, replacement = "a" * 40, "b" * 40
+        for comment, receipt_fails, queue_fails in ((81, True, True), (82, True, False), (83, False, True)):
+            with self.subTest(receipt_fails=receipt_fails, queue_fails=queue_fails):
+                jobs, job, args, calls, run = self.replace_with_failed_confirmation(
+                    comment, receipt_fails=receipt_fails, queue_fails=queue_fails)
+                (report, code), err = run(original)
+                self.assertEqual((report["head"], report["state"], report["superseded_head"]),
+                                 ("b" * 40, "partial", original))
+                self.assertEqual((report["forge_status"], report["inline_publication"], code), ("posted", "posted", 0))
+                self.assertEqual(calls, dict(model=[original, replacement], summaries=[original, replacement],
+                                             ledger=[original, replacement], status=[original, replacement],
+                                             inline=[original, replacement]))
+                self.assertEqual("confirmation was not recorded" in err, receipt_fails and queue_fails)
+                cli.settle(args, cli.review_outcome(report), head=report["head"])
+                self.assertEqual(self.sql("""SELECT status, attempts, head, prepared FROM requests WHERE comment=?""",
+                                          comment), [("partial", 2, replacement, None)])
+                self.assertIsNone(jobs.next())
+
+    def test_restart_resumes_a_replacements_writes_from_its_receipt_when_the_queue_refused_its_confirmation(self):
+        original, replacement = "a" * 40, "b" * 40
+        jobs, job, args, calls, run = self.replace_with_failed_confirmation(
+            81, receipt_fails=False, queue_fails=True, stop_writes=1)
+        with self.assertRaises(cli.Stopped):
+            run(original)
+        self.assertEqual(self.sql("SELECT status, attempts, head, fallback_head FROM requests"),
+                         [("started", 2, replacement, original)])
+        self.sql("DROP TRIGGER refuse_confirmation_81")  # The queue's fault has passed.
+        jobs, logged = self.restart()
+        self.assertIn("queued again to finish the writes of its replacement summary", logged[0])
+        self.assertEqual(self.sql("SELECT status, attempts, head, fallback_head, fallback_status FROM requests"),
+                         [("queued", 2, replacement, replacement, "partial")])
+        self.assertEqual(jobs.next(job), job)
+        (report, code), _ = run(replacement)
+        self.assertEqual((report["head"], report["forge_status"], report["inline_publication"], code),
+                         (replacement, "posted", "posted", 0))
+        # The replay reused the prepared report and the confirmed summary: no model call and no second post.
+        self.assertEqual(calls, dict(model=[original, replacement], summaries=[original, replacement],
+                                     ledger=[original, replacement, replacement], status=[original, replacement, replacement],
+                                     inline=[original, replacement, replacement]))
+        cli.settle(args, cli.review_outcome(report), head=report["head"])
+        self.assertEqual(self.sql("SELECT status, attempts, head, prepared, fallback_head FROM requests"),
+                         [("partial", 3, replacement, None, None)])
+
+    def test_an_interrupted_replacement_replay_keeps_the_confirmed_result_and_leaves_a_new_head_alone(self):
+        original, replacement, newest = "a" * 40, "b" * 40, "c" * 40
+        for comment, ending in ((81, "restart"), (82, "timeout"), (83, "moved")):
+            with self.subTest(ending=ending):
+                jobs, job, args, calls, run = self.replace_with_failed_confirmation(
+                    comment, receipt_fails=False, queue_fails=False, stop_writes=1 if ending == "moved" else 2)
+                with self.assertRaises(cli.Stopped):
+                    run(original)
+                # A worker timeout in the live poller resumes the replacement as a restart does.
+                with self.assertLogs("cursor_pr.poll", level="WARNING") as logged:
+                    self.assertEqual(jobs.finish(job, "interrupted"), "queued")
+                self.assertIn("finish the writes of its replacement summary", logged.output[0])
+                self.assertEqual(jobs.next(job), job)
+                if ending == "moved":
+                    # The change moved again before the replay: its claim is refused at the new head.
+                    with self.assertRaises(ReviewError):
+                        run(newest)
+                    cli.settle_failure(args)
+                else:
+                    with self.assertRaises(cli.Stopped):
+                        run(replacement)
+                if ending == "restart":
+                    jobs, logged = self.restart()
+                    self.assertIn(f"kept its published summary at {replacement}", logged[0])
+                else:
+                    with self.assertLogs("cursor_pr.poll", level="WARNING") as logged:
+                        self.assertEqual(jobs.finish(job, "interrupted"), "partial")
+                    self.assertIn(f"kept its published summary at {replacement}", logged.output[0])
+                self.assertEqual(self.sql("""SELECT status, attempts, head, prepared, fallback_head, replaced_head IS NOT NULL
+                    FROM requests WHERE comment=?""", comment), [("partial", 3, replacement, None, None, 1)])
+                self.assertIsNone(jobs.next())
+                self.assertFalse(source.replacement_receipt(self.state, job, replacement).is_symlink())
+                # One model call and one summary per head, and nothing at all on the newest head.
+                self.assertEqual((calls["model"], calls["summaries"]), ([original, replacement], [original, replacement]))
+                self.assertNotIn(newest, calls["status"] + calls["inline"] + calls["ledger"])
 
     def test_restart_recovers_replacement_after_deduplication_marker_failure(self):
         original, replacement = "a" * 40, "b" * 40

@@ -93,7 +93,7 @@ class Jobs:
                 project TEXT NOT NULL, number INTEGER NOT NULL, comment INTEGER NOT NULL,
                 status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, head TEXT NOT NULL DEFAULT '',
                 prepared TEXT, requester INTEGER, writer_recheck_deferred INTEGER NOT NULL DEFAULT 0,
-                fallback_head TEXT, fallback_status TEXT,
+                fallback_head TEXT, fallback_status TEXT, replaced_head TEXT,
                 PRIMARY KEY(project, number, comment))""")
             columns = {row[1] for row in db.execute("PRAGMA table_info(requests)")}
             if "attempts" not in columns:
@@ -111,7 +111,7 @@ class Jobs:
                 db.execute("ALTER TABLE requests ADD COLUMN requester INTEGER")
             if "writer_recheck_deferred" not in columns:
                 db.execute("ALTER TABLE requests ADD COLUMN writer_recheck_deferred INTEGER NOT NULL DEFAULT 0")
-            for column in ("fallback_head", "fallback_status"):
+            for column in ("fallback_head", "fallback_status", "replaced_head"):
                 if column not in columns:
                     db.execute(f"ALTER TABLE requests ADD COLUMN {column} TEXT")
             db.execute("""CREATE TABLE IF NOT EXISTS automatic_review_attempts (
@@ -177,6 +177,11 @@ class Jobs:
             # it had resolved one. A request that keeps killing the poller must not loop.
             for *job, attempts, attempted_head, prepared in db.execute("""SELECT project, number, comment,
                     attempts, head, prepared IS NOT NULL FROM requests WHERE status='started'""").fetchall():
+                # A confirmed replacement also gets one replay of its outstanding writes on its own head.
+                if (resumed := self.resume_replacement(db, job)) is not None:
+                    receipts.append(resumed)
+                    settled.append((job, "queued", "queued again to finish the writes of its replacement summary"))
+                    continue
                 # Give the first prepared review a chance to finish its outstanding writes on the same head.
                 # A native rerun is not complete on its summary alone: it runs again or fails.
                 if (job[2] > 0 and (attempts >= 2 or not prepared)
@@ -530,7 +535,7 @@ class Jobs:
             return None
         head, attempts, original, original_state = row
         receipt = replacement_receipt(self.path.parent, job, head)
-        state = receipt_state(receipt) if attempts == 2 else None
+        state = receipt_state(receipt) if attempts >= 2 else None
         if confirmed is not None and confirmed[0] == head:
             state = confirmed[1]
         if state is None:
@@ -540,6 +545,26 @@ class Jobs:
         db.execute("""UPDATE requests SET status=?, head=?, prepared=NULL, fallback_head=NULL, fallback_status=NULL
             WHERE project=? AND number=? AND comment=? AND status='started'""", (state, head, *job))
         return state, head, receipt
+
+    def resume_replacement(self, db, job):
+        """Queue a replacement whose summary is confirmed on its head to replay its prepared report once.
+
+        The replay posts no summary and calls no model: the confirmation moves into the row, which the
+        replay reads as its posted summary. It is held to the replacement's head, so a head that moved
+        since keeps this confirmed result and is not reviewed. Returns the receipt the row now replaces."""
+        row = db.execute("""SELECT head, fallback_head, fallback_status FROM requests
+            WHERE project=? AND number=? AND comment=? AND comment>0 AND status='started' AND attempts=2
+            AND prepared IS NOT NULL AND replaced_head IS NOT NULL AND replaced_head!=head""", job).fetchone()
+        if row is None:
+            return None
+        head, confirmed_head, confirmed_state = row
+        receipt = replacement_receipt(self.path.parent, job, head)
+        state = confirmed_state if confirmed_head == head else receipt_state(receipt)
+        if state is None:
+            return None
+        db.execute("""UPDATE requests SET status='queued', fallback_head=head, fallback_status=?
+            WHERE project=? AND number=? AND comment=? AND status='started'""", (state, *job))
+        return receipt
 
     @staticmethod
     def clear_receipt(receipt):
@@ -558,6 +583,12 @@ class Jobs:
                     AND prepared IS NOT NULL AND fallback_head=head AND fallback_status IS NOT NULL""", job)
                 if replay.rowcount:
                     log.warning("Review of %s #%d comment %d was queued to finish publishing its saved report", *job)
+                    return "queued"
+                if (resumed := self.resume_replacement(db, job)) is not None:
+                    db.commit()
+                    self.clear_receipt(resumed)
+                    log.warning("Review of %s #%d comment %d was queued to finish the writes of its replacement "
+                                "summary", *job)
                     return "queued"
                 status = "failed"
             # A summary kept for recovery does not complete a native rerun that failed without its check.
