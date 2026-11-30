@@ -250,6 +250,34 @@ class TestSiblingContracts(unittest.TestCase):
         report, _ = self.compare(use=use)
         self.assertEqual(len(report["advisories"]), 1, report)
 
+    def test_unrelated_absolute_or_other_embedded_id_keeps_the_file_comparable(self):
+        for identifier in ("https://example.com/schemas/address.json", "urn:example:address", "other.schema.json"):
+            with self.subTest(identifier=identifier):
+                use = schema(**{"$defs": {"address": {"$id": identifier, "type": "object"}}},
+                             properties={"select": {"$ref": "config.schema.json#/properties/region"}})
+                report, _ = self.compare(use=use)
+                self.assertEqual(len(report["advisories"]), 1, report)
+                self.assertNotIn("unsupported_reference_scope", report)
+        # One that resolves to the configuration schema or to this file's own URI still blocks it.
+        for identifier in ("config.schema.json", USE, "https://example.com/config.schema.json", "../config.schema.json"):
+            with self.subTest(identifier=identifier):
+                use = schema(**{"$defs": {"cfg": {"$id": identifier}}},
+                             properties={"select": {"$ref": "config.schema.json#/properties/region"}})
+                report, _ = self.compare(use=use)
+                self.assertEqual(report["advisories"], [])
+                self.assertTrue(report["unsupported_reference_scope"])
+
+    def test_sibling_that_moves_after_its_advisory_is_confirmed_is_withdrawn(self):
+        # Reads of sibling 2: listing snapshot, after its inventory, at confirmation, and the final recheck.
+        report, _ = self.compare(head_reads={(2, 4): MOVED})
+        self.assertEqual(report["advisories"], [])
+        self.assertEqual(report["stale"], 1)
+        self.assertNotIn("target_head", report)
+        # Without that move the same run keeps the advisory.
+        report, _ = self.compare()
+        self.assertEqual(len(report["advisories"]), 1)
+        self.assertEqual(report["stale"], 0)
+
     def test_deadline_keeps_confirmed_advisories_and_counts_unchecked_siblings(self):
         report, _ = self.compare(hanging=True, deadline=0.5)
         self.assertTrue(report["timed_out"])

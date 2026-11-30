@@ -205,7 +205,17 @@ def foreign_base(path, document):
             return True
         location = identifier.partition("#")[0]
         # A fragment-only identifier is an anchor in this same resource.
-        if location and local_resource(path, location) in (None, CONFIG):
+        if not location:
+            continue
+        if URI_SCHEME.match(location):
+            # An absolute identifier names another resource unless its last segment repeats one of
+            # these two names, which a retrieval base could make equal.
+            if location.rstrip("/").rsplit("/", 1)[-1] in (CONFIG, path):
+                return True
+            continue
+        # A relative one replaces the configuration schema or this file's own URI. One that cannot be
+        # normalized here may still reach either.
+        if local_resource(path, location) in (None, CONFIG, path):
             return True
     return False
 
@@ -543,6 +553,7 @@ async def compare(forge, number, head, selected, result):
     siblings, capped = await forge.siblings(current)
     result["capped"] |= capped
     negatives = []
+    kept = []
     shown = 0
     for index, number in enumerate(siblings):
         # Siblings the deadline could still leave unchecked: this one, those after it, and the
@@ -595,19 +606,35 @@ async def compare(forge, number, head, selected, result):
             result["capped"] |= len(rows) + overlap > MAX_REFS
             if overlap:
                 result["overlap"] = result.get("overlap", 0) + overlap
+            added, held = [], 0
             for row in rows[:MAX_REFS]:
                 if withheld(advisory(row, label)):
-                    result["withheld"] = result.get("withheld", 0) + 1
+                    held += 1
                 elif shown < MAX_REFS:
+                    added.append(row)
                     result["advisories"].append(row)
                     result["target_head"] = tip
                     shown += 1
                 else:
                     result["capped"] = True
+            if held:
+                result["withheld"] = result.get("withheld", 0) + held
+            kept.append((sibling, added, overlap, held))
         except Capped:
             result["capped"] = True
         except FAILURES:
             result["unavailable"] += 1
+    for sibling, added, overlap, held in kept:
+        # A sibling can move after its advisory was confirmed, while later siblings are compared.
+        try:
+            if await forge.snapshot(sibling.number) != sibling:
+                withdraw(result, added, overlap, held)
+        except Capped:
+            result["capped"] = True
+            withdraw(result, added, overlap, held, stale=False)
+        except FAILURES:
+            result["unavailable"] += 1
+            withdraw(result, added, overlap, held, stale=False)
     for index, sibling in enumerate(negatives):
         # A negative result rests on the snapshot it read, so a change that moved since is disclosed.
         result["unchecked"] = len(negatives) - index
@@ -621,6 +648,19 @@ async def compare(forge, number, head, selected, result):
     result.pop("unchecked", None)
     if await forge.snapshot(current.number) != current or await forge.target_tip(current) != tip:
         drop_results(result)
+
+
+def withdraw(result, added, overlap, held, *, stale=True):
+    """Remove what one sibling contributed, once its snapshot no longer holds or cannot be read."""
+    result["stale"] += stale
+    result["advisories"] = [row for row in result["advisories"] if not any(row is item for item in added)]
+    for name, amount in (("overlap", overlap), ("withheld", held)):
+        if amount and (left := result.get(name, 0) - amount) > 0:
+            result[name] = left
+        elif amount:
+            result.pop(name, None)
+    if not result["advisories"]:
+        result.pop("target_head", None)
 
 
 def drop_results(result):
