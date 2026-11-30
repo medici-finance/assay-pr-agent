@@ -143,13 +143,14 @@ def history_date(text):
     without a zone is UTC, never the host's zone, so the commit IDs are the same everywhere."""
     when = datetime.fromisoformat(text)
     when = when if when.tzinfo is not None else when.replace(tzinfo=timezone.utc)
-    # Git records commit times from 1970 and reads written dates only up to the end of 2099.
+    # Git records commit times from 1970 and reads written dates only up to the end of 2099. It checks the year
+    # as written, and the time it stores is UTC: both must fall in that range.
     try:
-        year = when.astimezone(timezone.utc).year
+        utc = when.astimezone(timezone.utc).year
     except OverflowError:
-        year = 0  # Before year 1 in UTC: as far outside the range as it gets.
-    if not 1970 <= year <= 2099:
-        raise ValueError("outside the years 1970 to 2099")
+        utc = 0  # Before year 1 in UTC: as far outside the range as it gets.
+    if not (1970 <= when.year <= 2099 and 1970 <= utc <= 2099):
+        raise ValueError("outside the years 1970 to 2099, written and in UTC, that Git can record")
     return when
 
 
@@ -161,8 +162,9 @@ def check_case(case, where):
             if "date" in entry:
                 try:
                     history_date(entry["date"])
-                except ValueError:
-                    raise BenchError(f"{where}: history date {entry['date']!r} is not a date and time") from None
+                except ValueError as err:
+                    raise BenchError(f"{where}: history date {entry['date']!r} is not a usable date and time: "
+                                     f"{err}") from None
         groups = [files["base"], files["head"], *[entry["files"] for entry in files.get("history", [])]]
         names = [*(name for group in groups for name in group), *files.get("removed", []),
                  *(name for entry in files.get("history", []) for name in entry.get("removed", []))]

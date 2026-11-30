@@ -253,12 +253,15 @@ class StubRunTests(unittest.TestCase):
                 bench.load_suite(tmp)
 
     def test_an_impossible_history_date_is_a_suite_error(self):
-        for date in ("2026-02-30T00:00:00Z", "yesterday", "", "1900-01-01T00:00:00", "0001-01-01T00:00:00+01:00"):
+        for date in ("2026-02-30T00:00:00Z", "yesterday", "", "1900-01-01T00:00:00", "0001-01-01T00:00:00+01:00",
+                     "2100-01-01T01:00:00+05:00", "1969-12-31T22:00:00-05:00"):
             files = {"history": [{"message": "m", "files": {"a.py": "x"}, "date": date}], "base": {}, "head": {"b.py": "y"}}
             with self.subTest(date=date), tempfile.TemporaryDirectory() as tmp:
                 write_suite(tmp, [case("a", source={"files": files})], [label("a")])
-                with self.assertRaisesRegex(bench.BenchError, "date"):
+                with self.assertRaisesRegex(bench.BenchError, "date") as raised:
                     bench.load_suite(tmp)
+                if date.startswith(("19", "21", "00")):
+                    self.assertIn("1970 to 2099", str(raised.exception))
 
     def test_the_claim_controls_change_no_behaviour_beyond_the_retry(self):
         # A benign control must be benign: the head retries a fixed number of times and has no new parameter
