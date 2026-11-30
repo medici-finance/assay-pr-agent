@@ -215,11 +215,18 @@ def change_setting(session, state, data):
     return 200, view
 
 
-def setup_port():
-    raw = os.getenv("REVIEW_SETUP_PORT", "8765")
-    if not (raw.isascii() and raw.isdigit()) or int(raw) > 65535:
-        raise ValueError("REVIEW_SETUP_PORT must be a port number from 0 to 65535.")
+def setup_port(name="REVIEW_SETUP_PORT", default="8765", lowest=0):
+    raw = os.getenv(name, default)
+    if not (raw.isascii() and raw.isdigit()) or not lowest <= int(raw) <= 65535:
+        raise ValueError(f"{name} must be a port number from {lowest} to 65535.")
     return int(raw)
+
+
+def public_port(bound):
+    """The port the browser and GitHub reach the page on: REVIEW_SETUP_PUBLIC_PORT, else the bound one.
+
+    They differ when the container's port is published under another number on the host."""
+    return setup_port("REVIEW_SETUP_PUBLIC_PORT", str(bound), lowest=1)
 
 
 def allowed_hosts(port):
@@ -236,7 +243,8 @@ def serve(state, *, force_login=False):
     # printed; the page asks for it and keeps it in a session cookie.
     key = secrets.token_urlsafe(32)
     # 8765 is the published container port. REVIEW_SETUP_PORT=0 takes a free port instead, so tests
-    # never collide with another server. The GitHub App callback follows the port bound.
+    # never collide with another server. The Host check, the printed address and the GitHub App
+    # callback use the public port: REVIEW_SETUP_PUBLIC_PORT, else the port bound.
     port = setup_port()
     hosts = set()  # Filled in once the port is bound.
     cookie = "pr_agent_setup"
@@ -370,7 +378,7 @@ def serve(state, *, force_login=False):
 
     bind = os.getenv("REVIEW_SETUP_BIND", "127.0.0.1")
     with Server((bind, port), Handler) as server:
-        port = server.server_address[1]
+        port = public_port(server.server_address[1])
         hosts.update(allowed_hosts(port))
         session.callback_url = f"http://127.0.0.1:{port}/github/callback"
         try:

@@ -1060,7 +1060,7 @@ class SupervisorTests(unittest.TestCase):
             taken = "".join(f"signal.signal({int(number)}, signal.SIG_DFL); " for number in ignored)
             tuned = "".join(f"supervise.{name} = {value}; " for name, value in
                             (("GRACE_SECONDS", grace), ("SAY_SECONDS", say)) if value is not None)
-            start = [sys.executable, "-c", f"import signal, sys; {taken}sys.path.insert(0, sys.argv.pop(1)); "
+            start = [sys.executable, "-I", "-c", f"import signal, sys; {taken}sys.path.insert(0, sys.argv.pop(1)); "
                      f"import supervise\n{tuned}sys.exit(supervise.main(sys.argv[1:]))",
                      str(poll.SUPERVISOR.parent), *argv]
         process = subprocess.Popen(start, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,

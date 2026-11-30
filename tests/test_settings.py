@@ -908,6 +908,74 @@ class SettingsSessionTests(unittest.TestCase):
                  self.assertRaisesRegex(ValueError, "REVIEW_SETUP_PORT"):
                 web_setup.setup_port()
 
+    def test_the_public_port_is_the_bound_port_unless_set(self):
+        with patch.dict(os.environ):
+            os.environ.pop("REVIEW_SETUP_PUBLIC_PORT", None)
+            self.assertEqual(web_setup.public_port(8765), 8765)  # As on main: bound 8765, reached on 8765.
+            self.assertEqual(web_setup.public_port(43210), 43210)
+        with patch.dict(os.environ, {"REVIEW_SETUP_PUBLIC_PORT": "18765"}):
+            self.assertEqual(web_setup.public_port(8765), 18765)
+        for value in ("0", "", "65536", "80a"):
+            with self.subTest(value=value), patch.dict(os.environ, {"REVIEW_SETUP_PUBLIC_PORT": value}), \
+                 self.assertRaisesRegex(ValueError, "REVIEW_SETUP_PUBLIC_PORT"):
+                web_setup.public_port(8765)
+
+    def test_a_published_port_is_the_one_the_page_and_github_use(self):
+        # Docker publishes the container's port under another number: the browser and GitHub use that one.
+        key, sessions, servers, console = "fixture-setup-key", [], [], io.StringIO()
+
+        class Recorded(web_setup.Session):
+            def __init__(self):
+                super().__init__()
+                sessions.append(self)
+
+        class Server(web_setup.ThreadingHTTPServer):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                servers.append(self)
+
+        def run():
+            try:
+                web_setup.serve(self.state)
+            except dialog.QuitSetup:
+                pass
+
+        with patch.object(web_setup.secrets, "token_urlsafe", return_value=key), \
+             patch.dict(os.environ, {"REVIEW_SETUP_PORT": "0", "REVIEW_SETUP_PUBLIC_PORT": "18765"}), \
+             patch.object(web_setup, "Session", Recorded), patch.object(web_setup, "ThreadingHTTPServer", Server), \
+             patch("sys.stdin", io.StringIO()), contextlib.redirect_stdout(console):
+            thread = threading.Thread(target=run, daemon=True)
+            thread.start()
+            deadline = time.monotonic() + 10
+            while "Open http" not in console.getvalue():
+                self.assertTrue(thread.is_alive(), "the settings server ended before it printed its address")
+                self.assertLess(time.monotonic(), deadline, "the settings server printed no address within 10s")
+                time.sleep(0.02)
+            self.assertIn("Open http://127.0.0.1:18765/", console.getvalue())
+            self.assertEqual(sessions[0].callback_url, "http://127.0.0.1:18765/github/callback")
+            bound = servers[0].server_address[1]
+
+            def request(method, path, host, body=None, cookie=None):
+                conn = http.client.HTTPConnection("127.0.0.1", bound, timeout=5)
+                headers = {"Host": host, "Origin": f"http://{host}", "Content-Type": "application/json",
+                           **({"Cookie": f"pr_agent_setup={key}"} if cookie else {})}
+                try:
+                    conn.request(method, path, headers=headers, body=body)
+                    res = conn.getresponse()
+                    return res.status, res.read()
+                finally:
+                    conn.close()
+
+            login = json.dumps({"key": key})
+            if bound != 18765:  # The bound port is not the page's.
+                self.assertEqual(request("POST", "/login", f"127.0.0.1:{bound}", login)[0], 403)
+            self.assertEqual(request("POST", "/login", "127.0.0.1:18765", login)[0], 200)
+            view = json.loads(request("GET", "/step", "localhost:18765", cookie=True)[1])
+            quit_step = json.dumps({"id": view["id"], "action": "quit"})
+            self.assertEqual(request("POST", "/step", "127.0.0.1:18765", quit_step, cookie=True)[0], 200)
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+
     def test_the_allowed_hosts_are_the_bound_port_and_bare_names_only_on_port_80(self):
         self.assertEqual(web_setup.allowed_hosts(8765), {"127.0.0.1:8765", "localhost:8765"})
         # A browser sends no port for 80, the scheme's default, so the bare names are the page's own there.
