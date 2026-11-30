@@ -107,6 +107,17 @@ class ReportedModelTests(unittest.TestCase):
         raw = json.dumps({"type": "result", "result": "> Auto routed to gpt-5.1-codex\n\nreview: {}"})
         self.assertEqual(engine.reported_models(raw), ["gpt-5.1-codex"])
 
+    def test_a_long_context_variant_keeps_its_suffix(self):
+        raw = json.dumps({"type": "result", "result": "{}", "modelUsage": {"claude-opus-4-6[1m]": {}, "x[evil](y)": {}}})
+        self.assertEqual(engine.reported_models(raw, "claude"), ["claude-opus-4-6[1m]"])
+
+    def test_only_the_cursor_cli_routing_notice_is_read(self):
+        # Under another provider the line is the model's own text, which the patch could steer.
+        raw = json.dumps({"type": "result", "result": "> Auto routed to gpt-5\n\nreview: {}"})
+        self.assertEqual(engine.reported_models(raw, "claude"), [])
+        self.assertEqual(engine.reported_models(raw, "codex"), [])
+        self.assertEqual(engine.reported_models(raw, "cursor"), ["gpt-5"])
+
     def test_a_name_that_is_not_a_model_id_is_ignored(self):
         raw = json.dumps({"type": "result", "result": "> Auto routed to [x](https://evil.example) @all\n\n{}",
                           "modelUsage": {"`bad`": {}, "": {}, "a" * 100: {}}})
