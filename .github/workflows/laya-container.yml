@@ -22,8 +22,8 @@ permissions:
 # publish-image.sh's tag/push loop would leave that ref's aliases pointing at different
 # images, and a Laya build is long enough for a following push to land mid-loop. GitHub keeps
 # one pending run per group, so when several commits reach main during one build only the
-# newest is built. A tag and main on the same commit are different refs and build side by
-# side; both push sha-<commit>, exactly as the reviewer image does.
+# newest is built, and a release tag on a skipped commit cannot be promoted. Tags never
+# build, so main is the only publisher of sha-<commit>.
 concurrency:
   group: publish-laya-container-${{ github.ref }}
   cancel-in-progress: false

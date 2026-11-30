@@ -43,6 +43,9 @@ class FakeRegistry:
         self.manifests = {}
         self.missing_polls = missing_polls
         self.puts = []
+        self.token_requests = 0
+        self.deny_manifests = False
+        self.drop_content_type = False
         registry = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -69,12 +72,15 @@ class FakeRegistry:
 
             def do_GET(self):
                 if self.path.startswith("/token?"):
+                    registry.token_requests += 1
                     if self.headers.get("Authorization", "").startswith("Basic "):
                         return self.reply(200, json.dumps({"token": "push-token"}).encode())
                     return self.reply(401)
                 ref = self.manifest_ref()
                 if ref is None or not self.authorized():
                     return self.reply(401 if ref else 404)
+                if registry.deny_manifests:
+                    return self.reply(403)
                 if ref.startswith("sha-") and registry.missing_polls > 0:
                     registry.missing_polls -= 1
                     return self.reply(404)
@@ -83,7 +89,10 @@ class FakeRegistry:
                     return self.reply(404)
                 body, kind = stored
                 digest = "sha256:" + hashlib.sha256(body).hexdigest()
-                return self.reply(200, body, [("Content-Type", kind), ("Docker-Content-Digest", digest)])
+                headers = [("Docker-Content-Digest", digest)]
+                if not registry.drop_content_type:
+                    headers.append(("Content-Type", kind))
+                return self.reply(200, body, headers)
 
             do_HEAD = do_GET
 
@@ -163,6 +172,38 @@ class PromotionTests(unittest.TestCase):
         run = self.promote("v1.2.3", self.on_main, PROMOTE_WAIT_SECONDS="10")
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertIn("v1.2.3", self.registry.manifests)
+        # A fresh token for every poll: registry tokens are short-lived, the wait is not.
+        self.assertGreaterEqual(self.registry.token_requests, 3)
+
+    def test_a_registry_refusal_fails_at_once(self):
+        # Only "not found" means main has not published yet; 401/403/5xx end the run.
+        self.publish_sha(self.on_main)
+        self.registry.deny_manifests = True
+        run = self.promote("v1.2.3", self.on_main, PROMOTE_WAIT_SECONDS="60")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("403", run.stderr)
+        self.assertEqual(self.registry.token_requests, 1, "it did not keep polling")
+
+    def test_a_manifest_without_a_media_type_is_refused(self):
+        self.publish_sha(self.on_main)
+        self.registry.drop_content_type = True
+        run = self.promote("v1.2.3", self.on_main)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("media type", run.stderr)
+        self.assertEqual(self.registry.puts, [])
+
+    def test_an_older_main_commit_promotes_from_a_shallow_checkout(self):
+        # actions/checkout clones one commit deep; a tag on an earlier main commit must still
+        # be found on main.
+        git(self.work, "commit", "-q", "--allow-empty", "-m", "later on main")
+        git(self.work, "push", "-q", "origin", "main")
+        shallow = os.path.join(self.tmp.name, "shallow")
+        subprocess.run(["git", "clone", "-q", "--depth", "1", "--no-tags", "--branch", "main",
+                        "file://" + self.origin, shallow], check=True)
+        self.work = shallow
+        self.publish_sha(self.on_main)
+        run = self.promote("v1.2.3", self.on_main)
+        self.assertEqual(run.returncode, 0, run.stderr)
 
     def test_it_gives_up_when_main_never_published_the_commit(self):
         run = self.promote("v1.2.3", self.on_main)
@@ -226,16 +267,23 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(job["permissions"], {"contents": "read", "packages": "write"})
         checkout = job["steps"][0]
         self.assertTrue(checkout["uses"].startswith("actions/checkout@"))
+        self.assertEqual(checkout["with"]["fetch-depth"], 0, "the ancestry check walks main's history")
+        self.assertLessEqual(job["timeout-minutes"], 300)
         self.assertNotIn("ref", checkout.get("with", {}), "check out the default branch, never the tag")
         self.assertFalse(checkout["with"]["persist-credentials"])
-        [step] = [s for s in job["steps"] if "ci/publish-image.sh" in s.get("run", "")]
-        self.assertEqual(step["env"]["PUBLISH_MODE"], "promote")
-        self.assertEqual(step["env"]["REF_NAME"], "${{ github.event.workflow_run.head_branch }}")
-        self.assertEqual(step["env"]["COMMIT_SHA"], "${{ github.event.workflow_run.head_sha }}")
-        # Payload values reach the shell only through env, never interpolated into the script.
-        self.assertNotIn("${{", step["run"])
-        for repository in ('"ghcr.io/${GITHUB_REPOSITORY,,}"', '"ghcr.io/${GITHUB_REPOSITORY,,}-laya"'):
-            self.assertIn("IMAGE_REPOSITORY=%s ci/publish-image.sh" % repository, step["run"])
+        steps = [s for s in job["steps"] if "ci/publish-image.sh" in s.get("run", "")]
+        # One step per image, the second running even if the first failed: a missing build of
+        # one image does not stop the other's promotion.
+        self.assertEqual([s["env"]["IMAGE_SUFFIX"] for s in steps], ["", "-laya"])
+        self.assertEqual(steps[1]["if"], "${{ !cancelled() }}")
+        for step in steps:
+            self.assertEqual(step["env"]["PUBLISH_MODE"], "promote")
+            self.assertEqual(step["env"]["REF_NAME"], "${{ github.event.workflow_run.head_branch }}")
+            self.assertEqual(step["env"]["COMMIT_SHA"], "${{ github.event.workflow_run.head_sha }}")
+            # Payload values reach the shell only through env, never interpolated into the script.
+            self.assertNotIn("${{", step["run"])
+            self.assertIn('IMAGE_REPOSITORY="ghcr.io/${GITHUB_REPOSITORY,,}${IMAGE_SUFFIX}" ci/publish-image.sh',
+                          step["run"])
 
     def test_ci_streams_the_workflow_files_these_tests_read(self):
         script = SCRIPT.read_text()

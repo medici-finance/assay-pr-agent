@@ -37,8 +37,11 @@ if [ "$mode" = promote ]; then
     [ "$REF_KIND" = tag ] || { echo "promote is for tags only" >&2; exit 1; }
     printf '%s\n' "$COMMIT_SHA" | LC_ALL=C grep -Eqx '[0-9a-f]{40}' || { echo "not a commit sha: $COMMIT_SHA" >&2; exit 1; }
     git check-ref-format "refs/tags/$REF_NAME" || { echo "not a tag name: $REF_NAME" >&2; exit 1; }
-    # Explicit refspecs: this checkout's own main, and only the tag being promoted.
-    git fetch --quiet --no-tags origin "+refs/heads/main:refs/remotes/origin/main" \
+    # Explicit refspecs: this checkout's own main, and only the tag being promoted. A shallow
+    # checkout (actions/checkout's default) cannot show that an older commit is on main.
+    unshallow=
+    [ "$(git rev-parse --is-shallow-repository)" = true ] && unshallow=--unshallow
+    git fetch --quiet --no-tags $unshallow origin "+refs/heads/main:refs/remotes/origin/main" \
         "+refs/tags/$REF_NAME:refs/promote/tag"
     if [ "$(git rev-parse --verify --quiet 'refs/promote/tag^{commit}')" != "$COMMIT_SHA" ]; then
         echo "tag $REF_NAME does not name $COMMIT_SHA; nothing promoted" >&2
@@ -52,21 +55,33 @@ if [ "$mode" = promote ]; then
     host=${IMAGE_REPOSITORY%%/*}
     path=${IMAGE_REPOSITORY#*/}
     registry=${REGISTRY_URL:-https://$host}
-    token=$(curl -fsS -u "$REGISTRY_USER:$REGISTRY_TOKEN" \
-        "$registry/token?service=$host&scope=repository:$path:pull,push" |
-        sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
-    [ -n "$token" ] || { echo "no registry token" >&2; exit 1; }
+    # Registry tokens are short-lived and the wait can be long: a fresh one for each request.
+    fresh_token() {
+        token=$(curl -fsS -u "$REGISTRY_USER:$REGISTRY_TOKEN" \
+            "$registry/token?service=$host&scope=repository:$path:pull,push" |
+            sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+        [ -n "$token" ] || { echo "no registry token" >&2; exit 1; }
+    }
     work=$(mktemp -d)
     trap 'rm -rf "$work"' EXIT
     accept="application/vnd.oci.image.index.v1+json,application/vnd.oci.image.manifest.v1+json"
     accept="$accept,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.docker.distribution.manifest.v2+json"
 
-    # main's run may still be building the commit: wait for it.
+    # main's run may still be building the commit: wait while the registry says "not found".
+    # Any other answer (401, 403, 5xx) ends the run at once.
     deadline=$(( $(date +%s) + ${PROMOTE_WAIT_SECONDS:-7200} ))
-    while ! curl -fsS -H "Authorization: Bearer $token" -H "Accept: $accept" -D "$work/headers" \
-            -o "$work/manifest" "$registry/v2/$path/manifests/sha-$COMMIT_SHA" 2>/dev/null; do
+    while :; do
+        fresh_token
+        status=$(curl -sS -H "Authorization: Bearer $token" -H "Accept: $accept" -D "$work/headers" \
+            -o "$work/manifest" -w '%{http_code}' "$registry/v2/$path/manifests/sha-$COMMIT_SHA") || status=000
+        [ "$status" = 200 ] && break
+        if [ "$status" != 404 ]; then
+            echo "registry answered $status for $IMAGE_REPOSITORY:sha-$COMMIT_SHA; nothing promoted" >&2
+            exit 1
+        fi
         if [ "$(date +%s)" -ge "$deadline" ]; then
-            echo "$IMAGE_REPOSITORY:sha-$COMMIT_SHA was not published by main in time; nothing promoted" >&2
+            echo "$IMAGE_REPOSITORY:sha-$COMMIT_SHA was not published by main in time (main builds only" >&2
+            echo "the newest of several quick pushes); nothing promoted" >&2
             exit 1
         fi
         sleep "${PROMOTE_POLL_SECONDS:-30}"
@@ -78,6 +93,7 @@ if [ "$mode" = promote ]; then
         exit 1
     fi
     kind=$(tr -d '\r' < "$work/headers" | sed -n 's/^[Cc]ontent-[Tt]ype:[[:space:]]*//p' | tail -n 1)
+    [ -n "$kind" ] || { echo "registry sent sha-$COMMIT_SHA without a media type; nothing promoted" >&2; exit 1; }
     # The same bytes under the alias: the digest cannot change.
     curl -fsS -X PUT -H "Authorization: Bearer $token" -H "Content-Type: $kind" \
         --data-binary "@$work/manifest" -D "$work/put" -o /dev/null "$registry/v2/$path/manifests/$alias"

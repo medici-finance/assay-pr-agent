@@ -22,22 +22,38 @@ jobs:
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
+    # Each image may wait up to two hours for main's build of the commit.
+    timeout-minutes: 270
     permissions:
       contents: read
       packages: write
     steps:
-      # The default branch: no ref from the payload is ever checked out or executed.
+      # The default branch: no ref from the payload is ever checked out or executed. Full
+      # history, so an older main commit can be shown to be on main.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Promote sha-<commit> to the tag for both images
+          fetch-depth: 0
+      - name: Promote sha-<commit> to the tag (reviewer image)
         env:
+          IMAGE_SUFFIX: ''
           PUBLISH_MODE: promote
           REF_KIND: tag
           REF_NAME: ${{ github.event.workflow_run.head_branch }}
           COMMIT_SHA: ${{ github.event.workflow_run.head_sha }}
           REGISTRY_USER: ${{ github.actor }}
           REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          IMAGE_REPOSITORY="ghcr.io/${GITHUB_REPOSITORY,,}" ci/publish-image.sh
-          IMAGE_REPOSITORY="ghcr.io/${GITHUB_REPOSITORY,,}-laya" ci/publish-image.sh
+        run: IMAGE_REPOSITORY="ghcr.io/${GITHUB_REPOSITORY,,}${IMAGE_SUFFIX}" ci/publish-image.sh
+      # Runs even if the reviewer promotion failed, so one missing build does not hold back
+      # the other image's tag.
+      - name: Promote sha-<commit> to the tag (Laya image)
+        if: ${{ !cancelled() }}
+        env:
+          IMAGE_SUFFIX: '-laya'
+          PUBLISH_MODE: promote
+          REF_KIND: tag
+          REF_NAME: ${{ github.event.workflow_run.head_branch }}
+          COMMIT_SHA: ${{ github.event.workflow_run.head_sha }}
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: IMAGE_REPOSITORY="ghcr.io/${GITHUB_REPOSITORY,,}${IMAGE_SUFFIX}" ci/publish-image.sh
