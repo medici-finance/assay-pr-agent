@@ -579,6 +579,17 @@ def classify_absent(root, head, files, *, base_root, base, supplied_base=False):
             else f for f in files]
 
 
+# Marks the name of a file whose path is not UTF-8. Git paths have no empty component, so no real
+# path ends in "//", and the marked name cannot be mistaken for another file of the change.
+UNNAMED_MARK = "//(not UTF-8)"
+
+
+def unnamed_path(raw_path):
+    """A printable name for a path that is not UTF-8, one to one with its bytes."""
+    # Backslashes are escaped first, so a literal backslash cannot read as a byte escape.
+    return raw_path.replace(b"\\", b"\\\\").decode("utf8", "backslashreplace") + UNNAMED_MARK
+
+
 def read_local_patches(read_git, base, head, *, inspect_blob=None, pathspecs=None, force_text=False):
     from .vendor.patch import to_hunk_only_patch
     flags = ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color"]
@@ -591,8 +602,8 @@ def read_local_patches(read_git, base, head, *, inspect_blob=None, pathspecs=Non
             changes.append((status.decode(), raw_path.decode("utf8")))
         except UnicodeDecodeError:
             # Git allows any bytes but NUL in a filename. One that is not UTF-8 cannot be named in the
-            # review, so it is reported as a file without coverage under an escaped name and never read.
-            unnamed.append((status.decode("ascii", "replace"), raw_path.decode("utf8", "backslashreplace")))
+            # review, so it is reported as a file without coverage and never read.
+            unnamed.append((status.decode("ascii", "replace"), unnamed_path(raw_path)))
     binary = set()
     if inspect_blob is not None:
         for status, path in changes:

@@ -327,10 +327,28 @@ class AutomaticReviewTests(unittest.TestCase):
         head = self.commit_with_raw_path(b"caf\xe9.txt", b"text\n")
         change = automatic_git_change(self.state, self.state, self.detail(headSha=head), base)
         files = {file.path: file for file in change.files}
-        self.assertEqual(set(files), {"code.py", "caf\\xe9.txt"})
+        self.assertEqual(set(files), {"code.py", "caf\\xe9.txt//(not UTF-8)"})
         self.assertIn("+changed = 1", files["code.py"].patch)
-        unnamed = files["caf\\xe9.txt"]
+        unnamed = files["caf\\xe9.txt//(not UTF-8)"]
         self.assertEqual((unnamed.patch, unnamed.patch_unavailable), ("", True))
+
+    def test_a_non_utf8_name_never_takes_the_name_of_another_file_in_the_change(self):
+        # A real file can be called literally "caf\\xe9.txt", backslash included, beside the raw byte name.
+        self.history()
+        base = self.git("rev-parse", "HEAD")
+        self.commit_with_raw_path(b"caf\\xe9.txt", b"literal\n")
+        self.commit_with_raw_path(b"a\\b\xe9", b"one\n")
+        head = self.commit_with_raw_path(b"caf\xe9.txt", b"raw\n")
+        self.commit_with_raw_path(b"a\\xe9", b"two\n")
+        head = self.git("rev-parse", "HEAD")
+        change = automatic_git_change(self.state, self.state, self.detail(headSha=head), base)
+        files = {file.path: file for file in change.files}
+        self.assertEqual(len(files), len(change.files), [file.path for file in change.files])
+        self.assertIn("+literal", files["caf\\xe9.txt"].patch)
+        self.assertTrue(files["caf\\xe9.txt//(not UTF-8)"].patch_unavailable)
+        # Escaped backslashes keep two raw names apart that would otherwise print the same.
+        self.assertTrue(files["a\\\\b\\xe9//(not UTF-8)"].patch_unavailable)
+        self.assertIn("+two", files["a\\xe9"].patch)
 
     def test_an_automatic_review_with_a_non_utf8_filename_reviews_the_rest_and_reports_partial(self):
         base, _, _ = self.history()
@@ -528,7 +546,7 @@ class AutomaticReviewTests(unittest.TestCase):
                 self.jobs.enqueue_automatic(self.project.key, 3, HEAD, once=False)
                 run_automatic(projects, {}, self.state, self.jobs, lambda: False)
         self.assertEqual(child.call_count, 3)
-        self.assertIn("failed 3 times and is not retried at this head", logs.output[-1])
+        self.assertIn("failed 3 times; this head is retried at most once an hour", logs.output[-1])
         self.assertFalse(self.jobs.automatic_spent(self.project.key, 3))
         # A new head has its own count.
         self.jobs.enqueue_automatic(self.project.key, 3, NEXT, once=False)
@@ -561,6 +579,23 @@ class AutomaticReviewTests(unittest.TestCase):
         # The slot is free: the same head can be queued and dispatched again.
         self.jobs.enqueue_automatic(self.project.key, 3, HEAD, once=False)
         self.assertEqual(self.jobs.next(automatic=True), (self.project.key, 3, 0))
+
+    def test_a_head_past_its_failure_limit_is_retried_once_an_hour(self):
+        # A forge that recovers must resume the review: the limit backs off, it does not end the head.
+        projects = {self.project.key: self.project}
+        clock = [1_000_000.0]
+        outcomes = ["failed", "failed", "failed", "failed", "reviewed"]
+        with patch("time.time", side_effect=lambda: clock[0]), \
+             patch("cursor_pr.poll.run_review", side_effect=outcomes) as child, \
+             self.assertLogs("cursor_pr.poll", level="WARNING"):
+            for _ in range(3):
+                self.jobs.enqueue_automatic(self.project.key, 3, HEAD, once=False)
+                run_automatic(projects, {}, self.state, self.jobs, lambda: False)
+            for minutes, dispatched in ((1, 3), (59, 3), (61, 4), (62, 4), (122, 5)):
+                clock[0] = 1_000_000.0 + minutes * 60  # Minute 62 is one minute after the fourth failure.
+                self.jobs.enqueue_automatic(self.project.key, 3, HEAD, once=False)
+                run_automatic(projects, {}, self.state, self.jobs, lambda: False)
+                self.assertEqual(child.call_count, dispatched, minutes)
 
     def test_an_interrupted_automatic_dispatch_counts_toward_the_failure_limit(self):
         # A dispatch cut off with the poller is failed on restart and counted, so it cannot repeat forever.

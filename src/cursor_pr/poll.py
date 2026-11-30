@@ -106,19 +106,23 @@ class Jobs:
             db.execute("""CREATE TABLE IF NOT EXISTS automatic_review_attempts (
                 project TEXT NOT NULL, number INTEGER NOT NULL, head TEXT NOT NULL,
                 PRIMARY KEY(project, number, head))""")
-            # Automatic reviews of a head that ended failed before recording an attempt. Such a head is
-            # queued again only AUTOMATIC_FAILURE_LIMIT times; a new head starts its own count.
+            # Automatic reviews of a head that ended failed before recording an attempt, and when the last
+            # one did. After AUTOMATIC_FAILURE_LIMIT failures the head waits AUTOMATIC_FAILURE_BACKOFF
+            # seconds from its last failure before it is queued again; a new head starts its own count.
             db.execute("""CREATE TABLE IF NOT EXISTS automatic_review_failures (
                 project TEXT NOT NULL, number INTEGER NOT NULL, head TEXT NOT NULL, failures INTEGER NOT NULL,
-                PRIMARY KEY(project, number, head))""")
+                last_failed REAL NOT NULL DEFAULT 0, PRIMARY KEY(project, number, head))""")
+            if "last_failed" not in {row[1] for row in db.execute("PRAGMA table_info(automatic_review_failures)")}:
+                db.execute("ALTER TABLE automatic_review_failures ADD COLUMN last_failed REAL NOT NULL DEFAULT 0")
             # End an interrupted automatic dispatch. Discovery may queue it again only if it
             # never recorded a potential model call or summary write in the attempt history. The
             # interruption counts as a failure of that head, so one that keeps stopping the poller is bounded.
-            db.execute("""INSERT INTO automatic_review_failures
-                SELECT project, number, head, 1 FROM requests r WHERE comment=0 AND status='started'
+            db.execute("""INSERT INTO automatic_review_failures (project, number, head, failures, last_failed)
+                SELECT project, number, head, 1, ?1 FROM requests r WHERE comment=0 AND status='started'
                 AND head IS NOT NULL AND head!='' AND NOT EXISTS(SELECT 1 FROM automatic_review_attempts a
                     WHERE a.project=r.project AND a.number=r.number AND a.head=r.head)
-                ON CONFLICT(project, number, head) DO UPDATE SET failures=failures+1""")
+                ON CONFLICT(project, number, head) DO UPDATE SET failures=failures+1, last_failed=?1""",
+                       (time.time(),))
             db.execute("""UPDATE requests SET status='failed', prepared=NULL
                 WHERE comment=0 AND status='started'""")
             db.execute("""CREATE TABLE IF NOT EXISTS activations (
@@ -206,25 +210,27 @@ class Jobs:
     def enqueue_automatic(self, project, number, head, *, once):
         # Zero identifies the automatic slot; comment requests are positive forge comment IDs and
         # native check reruns negative. A head that failed AUTOMATIC_FAILURE_LIMIT times before
-        # recording an attempt is not queued again. Preserve waiting rows, but give an eligible retry a new place at the tail. A waiting row
-        # takes a new head in place, so a change pushed again keeps its turn.
+        # recording an attempt waits AUTOMATIC_FAILURE_BACKOFF seconds after each further failure, so a
+        # repeating refusal cannot take the slot every cycle and a recovered forge still resumes it.
+        # Preserve waiting rows, but give an eligible retry a new place at the tail. A waiting row takes
+        # a new head in place, so a change pushed again keeps its turn.
+        backoff = (project, number, head, once, AUTOMATIC_FAILURE_LIMIT, time.time() - AUTOMATIC_FAILURE_BACKOFF)
         with closing(sqlite3.connect(self.path)) as db, db:
             moved = db.execute("""UPDATE requests SET head=?3, attempts=0, prepared=NULL, fallback_head=NULL,
                 fallback_status=NULL WHERE project=?1 AND number=?2 AND comment=0 AND status='queued' AND head!=?3
                 AND NOT EXISTS(SELECT 1 FROM automatic_review_attempts WHERE project=?1 AND number=?2
                     AND (?4 OR head=?3))
                 AND NOT EXISTS(SELECT 1 FROM automatic_review_failures WHERE project=?1 AND number=?2
-                    AND head=?3 AND failures>=?5)""", (project, number, head, once, AUTOMATIC_FAILURE_LIMIT))
+                    AND head=?3 AND failures>=?5 AND last_failed>?6)""", backoff)
             if moved.rowcount:
                 return
             db.execute("""INSERT OR REPLACE INTO requests(project, number, comment, status, head)
                 SELECT ?1, ?2, 0, 'queued', ?3 WHERE NOT EXISTS(
                     SELECT 1 FROM automatic_review_attempts WHERE project=?1 AND number=?2 AND (?4 OR head=?3))
                 AND NOT EXISTS(SELECT 1 FROM automatic_review_failures WHERE project=?1 AND number=?2
-                    AND head=?3 AND failures>=?5)
+                    AND head=?3 AND failures>=?5 AND last_failed>?6)
                 AND NOT EXISTS(SELECT 1 FROM requests WHERE project=?1 AND number=?2 AND comment=0
-                    AND (status='started' OR (status='queued' AND head=?3)))""",
-                       (project, number, head, once, AUTOMATIC_FAILURE_LIMIT))
+                    AND (status='started' OR (status='queued' AND head=?3)))""", backoff)
 
     def automatic_failed(self, project, number, head):
         """Count a failure of an automatic review that recorded no attempt; return the count."""
@@ -235,9 +241,9 @@ class Jobs:
             # Only the change's current head is worth a count: the older ones are never queued again.
             db.execute("DELETE FROM automatic_review_failures WHERE project=? AND number=? AND head!=?",
                        (project, number, head))
-            return db.execute("""INSERT INTO automatic_review_failures VALUES (?,?,?,1)
-                ON CONFLICT(project, number, head) DO UPDATE SET failures=failures+1
-                RETURNING failures""", (project, number, head)).fetchone()[0]
+            return db.execute("""INSERT INTO automatic_review_failures (project, number, head, failures, last_failed)
+                VALUES (?1,?2,?3,1,?4) ON CONFLICT(project, number, head) DO UPDATE SET failures=failures+1,
+                last_failed=?4 RETURNING failures""", (project, number, head, time.time())).fetchone()[0]
 
     def automatic_pin(self, job):
         with closing(sqlite3.connect(self.path)) as db:
@@ -805,6 +811,8 @@ def publish_recheck_policies(queue, projects, state, settings):
 
 # Failures of an automatic review before it records an attempt, after which that head is not queued again.
 AUTOMATIC_FAILURE_LIMIT = 3
+# Seconds such a head then waits after each failure before it is tried again.
+AUTOMATIC_FAILURE_BACKOFF = 3600
 
 
 def run_automatic(projects, automatic_numbers, state, jobs, setup_changed):
@@ -845,8 +853,8 @@ def run_automatic(projects, automatic_numbers, state, jobs, setup_changed):
             log.exception("Could not count the automatic review failure of %s #%d", key, number)
             return
         if failures >= AUTOMATIC_FAILURE_LIMIT:
-            log.warning("Automatic review of %s #%d at %s failed %d times and is not retried at this head; "
-                        "a new push or a /review comment reviews the change", key, number, head, failures)
+            log.warning("Automatic review of %s #%d at %s failed %d times; this head is retried at most once an "
+                        "hour, and a new push or a /review comment reviews the change", key, number, head, failures)
 
 
 def dispatch_review(project, state, jobs, job, runner, ack, *, allowed):
