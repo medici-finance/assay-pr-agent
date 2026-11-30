@@ -1777,7 +1777,11 @@ def execute_review(args, verification_resources):
     # Recorded once every pass has settled what guidance it sent, so the digest names only rules
     # each completed pass actually carried.
     if "review_revisions" in report and review_rules.settled(rule_report):
-        report["review_revisions"]["guidance"] = review_rules.digest(guidance, rule_report)
+        # The default branch decides whether guidance applies at all, so it is part of the record.
+        default_branch = guidance_target.forge_default_branch(getattr(args, "forge_project", None))
+        if default_branch is not None:
+            report["review_revisions"].update(default_branch=default_branch, guidance=review_rules.digest(
+                guidance, rule_report, default_branch))
     if completed and not all_findings_dropped:
         report["severity_counts"] = severity.counts(findings)
     findings.sort(key=severity.rank)

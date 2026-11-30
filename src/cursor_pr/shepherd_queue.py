@@ -14,9 +14,10 @@ from .source import valid_sha
 
 def bound(binding, base, revision, policy):
     # The review records the effective guidance it applied. A review without one is never bound.
-    return (isinstance(binding, dict) and set(binding) == {"base", "revision", "policy", "guidance"}
+    return (isinstance(binding, dict) and set(binding) == {"base", "revision", "policy", "guidance", "default_branch"}
             and (binding["base"], binding["revision"], binding["policy"]) == (base, revision, policy)
-            and isinstance(binding["guidance"], str) and re.fullmatch("[0-9a-f]{64}", binding["guidance"]) is not None)
+            and isinstance(binding["guidance"], str) and re.fullmatch("[0-9a-f]{64}", binding["guidance"]) is not None
+            and isinstance(binding["default_branch"], str) and binding["default_branch"] != "")
 
 
 class ShepherdQueue:
@@ -165,7 +166,9 @@ class ShepherdQueue:
         if result is None and state == "available":
             self.connection.execute("""UPDATE handoff_evidence SET state='reading'
                 WHERE project=? AND number=? AND comment=?""", job)
-            return {"obligation": obligation, "watermark": watermark}
+            review = self.review_result(job, obligation["head"]) or {}
+            return {"obligation": obligation, "watermark": watermark,
+                    "default_branch": (review.get("recheck_binding") or {}).get("default_branch")}
         if result is not None and state == "reading":
             review = self.review_result(job, obligation["head"])
             if result == "passed" and (not isinstance(review, dict) or review.get("policy_findings")):

@@ -288,11 +288,12 @@ def settled(report):
                     for row in passes.values()))
 
 
-def digest(rules, report):
-    """The effective guidance of one review: both rubrics and each applied rule file's content."""
+def digest(rules, report, default_branch):
+    """The effective guidance of one review: both rubrics, the default branch that decided whether
+    guidance applies, and each applied rule file's content."""
     from . import engine, policy
     return hashlib.sha256(json.dumps({
-        "rubric": engine.RUBRIC_ID, "policy_rubric": hashlib.sha256(policy.RUBRIC.encode()).hexdigest(),
+        "rubric": engine.RUBRIC_ID, "default_branch": default_branch, "policy_rubric": hashlib.sha256(policy.RUBRIC.encode()).hexdigest(),
         "rules": [[rule.path, hashlib.sha256(rule.text.encode()).hexdigest()] for rule in rules],
         "state": report.get("state"), "passes": report.get("passes", {})}, sort_keys=True).encode()).hexdigest()
 

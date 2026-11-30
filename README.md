@@ -169,7 +169,9 @@ candidate replaces the older observation and keeps the original deadline and all
 The command compares the recorded run, head, target, base, review
 policy and requester authority before reporting the result. The review policy covers the review
 rubric and the governance rubric. The private review also records a digest of the trusted
-guidance it applied, which the target commit fixes. A review whose guidance did not load completely,
+guidance it applied, which the target commit fixes. The digest includes the repository's default branch,
+and a recheck that finds a different one reports `unavailable`. Only a full review is sealed: a
+reviewed state with every check and scanner complete. A review whose guidance did not load completely,
 or that has a policy-file finding, is never certified clean. A stopped, revoked, moved or
 incompletely read change cannot get a passing result. The reviewer refreshes a nonsecret policy
 digest in the shared ledger each poll and withdraws it on normal exit. A missing digest or one

@@ -524,10 +524,16 @@ def private_result(stdout, head):
         result = dict(head=head, state=state, findings=findings, **context)
         revisions = report.get("review_revisions")
         guidance = revisions.get("guidance") if isinstance(revisions, dict) else None
-        if (isinstance(revisions, dict) and valid_sha(revisions.get("base"))
+        default_branch = revisions.get("default_branch") if isinstance(revisions, dict) else None
+        # Only a full review can be sealed: every check and scanner completed and nothing was left out.
+        covered = state == "reviewed" and all(isinstance(check, dict) and check.get("state") == "complete"
+                                              for check in [*report["checks"], *report.get("static_checks", [])])
+        if (covered and isinstance(revisions, dict) and valid_sha(revisions.get("base"))
                 and revisions.get("preimage") == revisions["base"]
-                and isinstance(guidance, str) and re.fullmatch("[0-9a-f]{64}", guidance)):
-            result["review_revisions"] = {"base": revisions["base"], "guidance": guidance, "inputs": {
+                and isinstance(guidance, str) and re.fullmatch("[0-9a-f]{64}", guidance)
+                and isinstance(default_branch, str) and 0 < len(default_branch) <= 255 and default_branch.isprintable()):
+            result["review_revisions"] = {"base": revisions["base"], "guidance": guidance,
+                                          "default_branch": default_branch, "inputs": {
                 key: report.get(key) for key in ("max_input_tokens", "max_findings", "provider", "model")
             }}
         return result
@@ -574,14 +580,15 @@ def shepherd_reviews(queue, projects, state, pending):
         except Exception:
             log.exception("Shepherd review failed for %s #%d", key, number)
         revisions = result.pop("review_revisions", None)
-        if (revisions and pinned and result["state"] in ("reviewed", "empty") and result["findings"] == []
+        if (revisions and pinned and result["state"] == "reviewed" and result["findings"] == []
                 and not result.get("policy_findings")):
             try:
                 with locked_settings() as live:
                     if (live == settings and revisions["inputs"] == review_parameters(state, live)
                             and recheck_policy(project, live, state) == pinned):
                         result["recheck_binding"] = {"base": revisions["base"], "revision": live.identity, "policy": pinned,
-                                                     "guidance": revisions["guidance"]}
+                                                     "guidance": revisions["guidance"],
+                                                     "default_branch": revisions["default_branch"]}
             except (SettingsUnavailable, OSError, ValueError, TypeError, KeyError):
                 log.warning("Could not finish binding private review policy for an evidence-only recheck")
         queue.reviewed(job, head, result)

@@ -27,7 +27,7 @@ from .shepherd_git import Workspace
 from .shepherd_journal import journal_name, parse_journal
 from .shepherd_client import NotGranted, RECOVERY_RECEIPTS, RemoteQueue, Unavailable
 from .shepherd_repair import MAX_DIFF, eligible, propose
-from .shepherd_recheck import check_once, missing_check, positive
+from .shepherd_recheck import GuidanceMoved, check_once, missing_check, positive
 from .source import valid_sha
 from .shepherd_settings import SettingsUnavailable, ensure_current, locked_settings, read_settings
 
@@ -366,6 +366,9 @@ class Worker:
             return observation
         try:
             result = check_once(self.forge, job[1], observation)
+        except GuidanceMoved:
+            # The allowance is spent as by an interrupted read, and the command reports unavailable.
+            return None
         except (Handoff, httpx.HTTPError, AttributeError, KeyError, TypeError, ValueError):
             result = "unconfirmed"
         return self.queue.complete_recheck(job, result)

@@ -102,9 +102,16 @@ def stopped(forge, number, since_comment):
     return False
 
 
+class GuidanceMoved(Exception):
+    """The default branch that decided the review's guidance has changed: nothing can be confirmed."""
+
+
 def check_once(forge, number, observation):
     obligation = observation["obligation"]
     watermark = observation["watermark"]
+    recorded = observation.get("default_branch")
+    if not isinstance(recorded, str) or forge.get("").get("default_branch") != recorded:
+        raise GuidanceMoved()
     if forge.checks != {obligation["check"]}:
         return "moved"
     if stopped(forge, number, watermark):

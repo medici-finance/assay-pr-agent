@@ -263,14 +263,15 @@ class HandoffTests(unittest.TestCase):
             self.assertTrue(self.worker.request_review(self.job, self.head))
         self.assertTrue(self.queue.start_review(self.job, self.head, 5, 12))
         result = {"state": review_state, "head": self.head, "findings": [],
-                  "recheck_binding": {"base": snap.base, "revision": self.settings.identity, "policy": pinned, "guidance": GUIDANCE}}
+                  "recheck_binding": {"base": snap.base, "revision": self.settings.identity, "policy": pinned, "guidance": GUIDANCE, "default_branch": "main"}}
         if policy_findings:
             result["policy_findings"] = policy_findings
         if guidance is None:
             del result["recheck_binding"]["guidance"]
         self.queue.reviewed(self.job, self.head, result)
         self.forge = Mock(project=project, checks={app[0]})
-        self.forge.get.side_effect = lambda path: ([] if path.startswith("/issues/") else {
+        self.forge.get.side_effect = lambda path: ([] if path.startswith("/issues/") else
+                                                   {"default_branch": "main"} if path == "" else {
             "number": 73, "state": "open", "head": {"sha": snap.head, "ref": snap.branch, "repo": {"full_name": project.slug}},
             "base": {"sha": snap.base, "ref": snap.target, "repo": {"full_name": project.slug}},
         })
@@ -309,7 +310,7 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(report["obligation"]["app"], "external-app")
         self.assertEqual(report["obligation"]["head"], self.head)
         self.forge.snapshot.assert_called_once_with(73)
-        self.assertEqual(self.forge.get.call_count, 3)
+        self.assertEqual(self.forge.get.call_count, 4)  # The repository, two comment reads and the pull request.
         self.forge.notice.assert_not_called()
         self.assertEqual(self.worker.active(), [])
         self.assertEqual(self.worker.usage(self.job), [0, 5])
@@ -350,7 +351,7 @@ class HandoffTests(unittest.TestCase):
         self.assertTrue(self.worker.landed(self.job, self.next))
         self.assertTrue(self.queue.start_review(self.job, self.next, 5, 20))
         self.queue.reviewed(self.job, self.next, {"state": "reviewed", "head": self.next, "findings": [],
-                            "recheck_binding": {"base": later.base, "revision": self.settings.identity, "policy": "3" * 64, "guidance": GUIDANCE}})
+                            "recheck_binding": {"base": later.base, "revision": self.settings.identity, "policy": "3" * 64, "guidance": GUIDANCE, "default_branch": "main"}})
         record = runtime.read_journal(self.job)
         record["candidate"] = self.next
         runtime.remember_push(self.job, record, self.next, "merge")
@@ -393,7 +394,7 @@ class HandoffTests(unittest.TestCase):
         self.assertTrue(self.worker.landed(self.job, self.next))
         self.assertTrue(self.queue.start_review(self.job, self.next, 5, 20))
         self.queue.reviewed(self.job, self.next, {"state": "reviewed", "head": self.next, "findings": [],
-                            "recheck_binding": {"base": later.base, "revision": self.settings.identity, "policy": "4" * 64, "guidance": GUIDANCE}})
+                            "recheck_binding": {"base": later.base, "revision": self.settings.identity, "policy": "4" * 64, "guidance": GUIDANCE, "default_branch": "main"}})
         self.assertTrue(self.worker.hold_check(self.job, missing_check(later)))
         with sqlite3.connect(self.queue.path) as db:
             state, policy, raw = db.execute("SELECT state,policy,obligation FROM handoff_evidence").fetchone()
@@ -463,10 +464,10 @@ class HandoffTests(unittest.TestCase):
 
     def test_recheck_honors_a_fresh_stop_the_poller_has_not_read(self):
         runtime, _ = self.pending_external_check()
-        self.forge.get.side_effect = None
-        self.forge.get.return_value = [{"id": 12, "user": {"id": 17, "type": "User"}, "body": "/shepherd stop",
-                                       "html_url": "https://github.com/org/demo/pull/73#issuecomment-12",
-                                       "created_at": "2026-01-01T10:00:00Z", "updated_at": "2026-01-01T10:00:00Z"}]
+        stop = [{"id": 12, "user": {"id": 17, "type": "User"}, "body": "/shepherd stop",
+                 "html_url": "https://github.com/org/demo/pull/73#issuecomment-12",
+                 "created_at": "2026-01-01T10:00:00Z", "updated_at": "2026-01-01T10:00:00Z"}]
+        self.forge.get.side_effect = lambda path: {"default_branch": "main"} if path == "" else stop
         self.assertEqual(self.evidence_only(runtime), "stopped")
         self.assertEqual(self.forge.snapshot.call_count, 1)  # Only the earlier active observation.
 
@@ -570,7 +571,7 @@ class HandoffTests(unittest.TestCase):
         self.assertTrue(self.worker.request_review(self.job, self.head))
         base = "e" * 40
         raw = dict(head=self.head, state="reviewed", findings=[], checks=[],
-                   review_revisions={"base": base, "preimage": base, "guidance": GUIDANCE},
+                   review_revisions={"base": base, "preimage": base, "guidance": GUIDANCE, "default_branch": "main"},
                    **review_parameters(self.root, self.settings))
         no_guidance = raw | {"review_revisions": {"base": base, "preimage": base}}
         self.assertNotIn("review_revisions", private_result(json.dumps(no_guidance), self.head))
@@ -586,7 +587,7 @@ class HandoffTests(unittest.TestCase):
                              policy(project, self.settings, self.root))
         self.assertEqual(self.queue.review_result(self.job, self.head)["recheck_binding"],
                          {"base": base, "revision": self.settings.identity,
-                          "policy": policy(project, self.settings, self.root), "guidance": GUIDANCE})
+                          "policy": policy(project, self.settings, self.root), "guidance": GUIDANCE, "default_branch": "main"})
         self.assertEqual(self.worker.usage(self.job), [0, 5])
 
     def test_review_with_a_policy_finding_is_never_sealed_held_or_certified(self):
@@ -599,7 +600,7 @@ class HandoffTests(unittest.TestCase):
         governance = [{"path": ".assay-review.md", "line": 1, "end_line": 1, "title": "Review policy changed",
                        "message": "A review-policy file changed.", "severity": "high"}]
         raw = dict(head=self.head, state="reviewed", findings=[], checks=[], policy_findings=governance,
-                   review_revisions={"base": base, "preimage": base, "guidance": GUIDANCE},
+                   review_revisions={"base": base, "preimage": base, "guidance": GUIDANCE, "default_branch": "main"},
                    **review_parameters(self.root, self.settings))
         result = private_result(json.dumps(raw), self.head)
         self.assertEqual(result["policy_findings"], 1)
@@ -643,11 +644,12 @@ class HandoffTests(unittest.TestCase):
                   "unread_matching_rules": 0, "timed_out": False, "tree_capped": False}
         rules = [review_rules.Rule("src/.assay-review.md", "Flag unchecked retries.")]
         self.assertTrue(review_rules.settled(loaded))
-        recorded = review_rules.digest(rules, loaded)
+        recorded = review_rules.digest(rules, loaded, "main")
         self.assertRegex(recorded, "^[0-9a-f]{64}$")
-        self.assertNotEqual(review_rules.digest([review_rules.Rule(rules[0].path, "Flag nothing.")], loaded), recorded)
+        self.assertNotEqual(review_rules.digest(rules, loaded, "trunk"), recorded)
+        self.assertNotEqual(review_rules.digest([review_rules.Rule(rules[0].path, "Flag nothing.")], loaded, "main"), recorded)
         with patch("cursor_pr.engine.RUBRIC_ID", "0" * 64):
-            self.assertNotEqual(review_rules.digest(rules, loaded), recorded)
+            self.assertNotEqual(review_rules.digest(rules, loaded, "main"), recorded)
         for unsettled in ({"timed_out": True}, {"tree_capped": True}, {"unread_matching_rules": 1},
                           {"omitted": [{"path": "x/.assay-review.md", "reason": "byte limit"}]},
                           {"state": "timed-out"}, {"state": "base-unavailable"}, {"state": "default-branch-unknown"},
@@ -656,6 +658,33 @@ class HandoffTests(unittest.TestCase):
                           {"passes": {"deep": {"applied": [rules[0].path], "omitted": [], "state": "not sent"}}}):
             with self.subTest(unsettled=unsettled):
                 self.assertFalse(review_rules.settled(loaded | unsettled))
+
+    def test_changed_default_branch_ends_the_recheck_unavailable(self):
+        runtime, snap = self.pending_external_check()
+        self.forge.snapshot.return_value = replace(snap, pending=False,
+                                                   app_check=(*snap.app_check[:3], "completed", "success"))
+        self.forge.snapshot.reset_mock()
+        previous = self.forge.get.side_effect
+        self.forge.get.side_effect = lambda path: {"default_branch": "trunk"} if path == "" else previous(path)
+        self.assertEqual(self.evidence_only(runtime), "unavailable")
+        self.forge.snapshot.assert_not_called()
+        self.forge.get.side_effect = previous
+        self.assertEqual(self.evidence_only(runtime), "unavailable")  # The allowance is spent.
+
+    def test_only_a_fully_covered_review_is_sealed(self):
+        base = "e" * 40
+        sealed = dict(head=self.head, state="reviewed", findings=[], checks=[],
+                      review_revisions={"base": base, "preimage": base, "guidance": GUIDANCE, "default_branch": "main"})
+        self.assertIn("review_revisions", private_result(json.dumps(sealed), self.head))
+        timed_out = {"tool": "osv-scanner", "path": "uv.lock", "source": "local", "state": "could-not-check",
+                     "findings": [], "reason": "static check time budget exhausted"}
+        for incomplete in ({"static_checks": [timed_out]}, {"checks": [timed_out]}, {"state": "partial"},
+                           {"state": "empty"}):
+            with self.subTest(incomplete=incomplete):
+                result = private_result(json.dumps(sealed | incomplete), self.head)
+                self.assertNotIn("review_revisions", result)
+        no_branch = sealed | {"review_revisions": {"base": base, "preimage": base, "guidance": GUIDANCE}}
+        self.assertNotIn("review_revisions", private_result(json.dumps(no_branch), self.head))
 
     def test_recheck_only_observes_one_explicit_external_app(self):
         external = {"id": 91, "status": "in_progress", "app": {"slug": "external-app"}}

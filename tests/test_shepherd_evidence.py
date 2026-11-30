@@ -66,6 +66,7 @@ class PythonSyntaxEvidenceTests(unittest.TestCase):
             return {"tool": "go-analysis", "state": "could-not-check", "findings": []}
 
         with patch.object(cli, "forge_change", return_value=change), \
+             patch.object(cli.guidance_target, "forge_default_branch", return_value="main"), \
              patch.object(cli, "forge_go_report", side_effect=go_check), \
              patch.object(cli.forge_status, "outcome", return_value="skipped") as status:
             with patch.dict(os.environ, {"CURSOR_REVIEW_POLLER_CHILD": "0"}):
@@ -85,6 +86,7 @@ class PythonSyntaxEvidenceTests(unittest.TestCase):
                 with patch.object(engine, "invoke", return_value={"findings": [], "cursor_usage": None}):
                     reviewed = run("--shepherd-evidence", "--cache-dir", str(self.root / "cache"))
                 self.assertRegex(reviewed["review_revisions"]["guidance"], "^[0-9a-f]{64}$")
+                self.assertEqual(reviewed["review_revisions"]["default_branch"], "main")
                 status.assert_not_called()
                 with self.assertRaisesRegex(ReviewError, "unpublished"):
                     run("--post", "--shepherd-evidence")
