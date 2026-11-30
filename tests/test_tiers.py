@@ -165,27 +165,29 @@ class TierTests(unittest.TestCase):
         project = project_from(dict(provider="github", url="https://github.com/acme/app",
                                     checkout=str(self.root), requester_ids=[7]))
         states = {}
-        for default in ("main", "release", None):
-            change = dict(url=project.change_url(3), state="open", headSha=local.head, baseSha=base,
+        stale = "f" * 40
+        for default, reported in (("main", base), ("release", base), (None, base), ("main", stale)):
+            change = dict(url=project.change_url(3), state="open", headSha=local.head, baseSha=reported,
                           baseRef="main", changedFiles=len(local.files), diffBaseSha=local.patch_base)
             patchset = dict(headSha=local.head, complete=True, changedFiles=len(local.files),
                             files=[dict(filename=file.path, patch=file.patch, status=file.status,
                                         patchAbsent=file.absent) for file in local.files])
             args = cli.parser().parse_args(["--repo", str(self.root), "--change", "acme/app#3", "--tier", "mid",
                                             "--max-input-tokens", "6000",
-                                            "--cache-dir", str(self.root.parent / f"overlap-{default}")])
+                                            "--cache-dir", str(self.root.parent / f"overlap-{default}-{reported}")])
             args.forge_project = project
             args.expected_change_url = change["url"]
             with patch.object(source, "run_forge", side_effect=[change, patchset, change]), \
                  patch.object(cli.drift, "forge", return_value=dict(drifted)), \
                  patch.object(guidance_target, "forge_default_branch", return_value=default) as asked:
                 report, code = cli.execute(args)
-            asked.assert_called_with(project)
             self.assertEqual((code, report["state"]), (0, "reviewed"))
-            states[default] = {row["name"]: row["state"] for row in report["context"]}["overlap with the base"]
+            states[default, reported] = {row["name"]: row["state"] for row in report["context"]}["overlap with the base"]
         # Into the default branch, whose tip the head contains: nothing to overlap. Elsewhere, or when
-        # the forge cannot say, the default branch is no evidence about the target's changes.
-        self.assertEqual(states, {"main": "empty", "release": "unavailable", None: "unavailable"})
+        # the forge cannot say, the default branch is no evidence about the target's changes. Nor is a
+        # synced tip other than the base the forge reports, such as one that lags the target.
+        self.assertEqual(states, {("main", base): "empty", ("release", base): "unavailable",
+                                  (None, base): "unavailable", ("main", stale): "unavailable"})
 
     def test_guidance_of_a_pass_that_failed_is_reported_as_not_sent(self):
         self.git("switch", "-q", "main")

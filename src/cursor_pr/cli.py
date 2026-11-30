@@ -1481,9 +1481,11 @@ def execute_review(args, verification_resources):
                     subprocess.TimeoutExpired, httpx.HTTPError):
                 notes = None
         # A managed checkout compares with the default branch in place of the change's target. That is the
-        # base comparison only when the forge reports the target as the default branch.
+        # base comparison only when the forge reports the target as the default branch, and the synced tip
+        # is the base commit the forge reported for this change: a sync that lags the target proves nothing.
         default_target = (args.tier != "regular" and drifted.get("state") == "complete"
                           and drifted.get("comparison") == "default branch" and bool(change.base_ref)
+                          and bool(change.base) and drifted.get("base") == change.base
                           and guidance_target.forge_default_branch(getattr(args, "forge_project", None)) == change.base_ref)
         raw = context.gather(args.tier, root, checkout, change, files, drifted, notes, default_target=default_target)
     go = None
