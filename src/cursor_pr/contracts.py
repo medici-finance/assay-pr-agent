@@ -37,7 +37,6 @@ DATA_KEYWORDS = frozenset({"default", "examples", "const", "enum", "example", "$
                            "required", "type", "format", "pattern", "contentMediaType", "contentEncoding",
                            "$anchor", "$dynamicAnchor", "$vocabulary"})
 DEFINITIONS = frozenset({"$defs", "definitions"})
-INERT_CHILDREN = DATA_KEYWORDS | DEFINITIONS
 # Keywords whose value maps names to subschemas: the names are not keywords.
 SCHEMA_MAPS = frozenset({"properties", "patternProperties", "dependentSchemas", "dependencies", *DEFINITIONS})
 MAX_SIBLINGS = 6
@@ -509,7 +508,7 @@ async def compare(forge, number, head, selected, result):
         return
     tip = await forge.target_tip(current)
     if not await current_with(forge, current, tip):
-        behind(result)
+        result["current_behind"] = True
         return
     current_paths = await forge.paths(current, tip)
     if await forge.snapshot(number) != current:
@@ -574,8 +573,8 @@ async def compare(forge, number, head, selected, result):
                 if base in (current.head, sibling.head):
                     rows, overlap = [], 0  # Explicit commit ancestry establishes a stack.
                 elif base != tip:
-                    result["stale"] += 1
-                    rows, overlap = [], 0
+                    result["stale"] += 1  # Already disclosed, so not a negative result to confirm.
+                    continue
             if not (rows or overlap):
                 negatives.append(sibling)
                 continue
@@ -675,6 +674,8 @@ def summary(result):
         lines.append(f"Sibling configuration comparison left out {count} advisory(ies) the forge would refuse to publish.")
     if result["stale"]:
         lines.append(f"Sibling configuration comparison skipped {result['stale']} stale or diverged snapshot(s).")
+    if result.get("current_behind"):
+        lines.append("Sibling configuration comparison did not run: this change is not current with the target.")
     if count := result.get("behind"):
         lines.append(f"Sibling configuration comparison skipped {count} change(s) not current with the target.")
     if result.get("timed_out"):

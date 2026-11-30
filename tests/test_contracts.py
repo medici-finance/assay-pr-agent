@@ -160,7 +160,10 @@ class TestSiblingContracts(unittest.TestCase):
         report, calls = self.compare(tip=MOVED)
         self.assertIn("/branches/main", calls)
         self.assertEqual(report["advisories"], [])
-        self.assertGreaterEqual(report["behind"], 1)
+        self.assertTrue(report["current_behind"])
+        self.assertNotIn("behind", report)
+        self.assertIn("did not run: this change is not current with the target",
+                      "\n".join(contracts.summary(report)))
 
     def test_gitlab_lagging_diff_base_asks_whether_the_head_contains_the_live_tip(self):
         # GitLab still records OLD as the diff base, but the target fast-forwarded to BASE inside both heads.
@@ -182,6 +185,11 @@ class TestSiblingContracts(unittest.TestCase):
         # A merge request whose recorded base is the tip keeps reading its own diff.
         report, calls = self.compare(gitlab=True)
         self.assertNotIn("/repository/compare", calls)
+
+    def test_diverged_sibling_is_counted_once_and_not_left_unchecked(self):
+        report, _ = self.compare(common=MOVED, hanging=True, deadline=0.5)
+        self.assertEqual(report["stale"], 1)
+        self.assertEqual(report["unchecked"], 1)
 
     def test_deadline_counts_negative_results_not_yet_confirmed(self):
         report, _ = self.compare(hanging=True, deadline=0.5, use=schema(description="unrelated"))
