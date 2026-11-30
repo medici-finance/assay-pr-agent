@@ -652,7 +652,7 @@ def exact_file_pathspecs(path):
     return f":(top,literal){path}", f":(top,exclude,glob){escaped}/**"
 
 
-def automatic_git_change(root, checkout, context, target):
+def automatic_git_change(root, checkout, context, target, *, delta=None):
     # A mutable change-files endpoint can return an inventory for a brief same-head retarget.
     # Read the patch by object IDs from the confirmed target and source instead.
     deadline = time.monotonic() + 45
@@ -712,6 +712,9 @@ def automatic_git_change(root, checkout, context, target):
     base = bases[0]
     files = read_local_patches(read_git, base, head, inspect_blob=inspect_blob,
                               pathspecs=exact_file_pathspecs, force_text=True)
+    if delta is not None:
+        # After the patch, so its reads never take bytes the patch needs. Same bounded, verified objects.
+        delta(read_git, base, head, target)
     return Change(head, files, context["url"], base=target, base_ref=context["baseRef"], patch_base=base,
                   title=bounded_text(context.get("title"), TITLE_LIMIT),
                   description=bounded_text(context.get("body"), DESCRIPTION_LIMIT),
