@@ -89,9 +89,10 @@ class ScreenTests(unittest.TestCase):
         self.assertEqual((result["history_head"], result["truncated"], result["unscreened"]), (base, False, []))
         self.assertEqual(result["since"], history_signals.day(BASE_TIME - history_signals.WINDOW_DAYS * DAY))
         kinds = [(a["path"], a["kind"]) for a in result["advisories"]]
-        self.assertEqual(kinds, [("reverted.py", "revert-history"), ("busy.py", "churn-hotspot"),
-                                 ("hot.py", "churn-hotspot")])
-        reverted, busy, hot = (a["detail"] for a in result["advisories"])
+        # The hot fixes after the base do not make calm.py's edit in the window one that broke before.
+        self.assertEqual(kinds, [("reverted.py", "revert-history"), ("reverted.py", "broke-before"),
+                                 ("busy.py", "churn-hotspot"), ("hot.py", "churn-hotspot")])
+        reverted, _, busy, hot = (a["detail"] for a in result["advisories"])
         self.assertIn(revert[:12], reverted)
         self.assertIn("1 revert or hot-fix commit(s)", reverted)
         self.assertIn("4 commit(s) by 4 author(s)", busy)
@@ -120,10 +121,50 @@ class ScreenTests(unittest.TestCase):
             self.repo.commit("d.py", subject)
         base = self.repo.commit("x.txt", "base", days_before=0)
         result = history_signals.screen(self.repo.root, base, {"a.py", "b.py", "c.py", "d.py"})
+        # Each revert or hot fix also follows the commit before it to the same file.
         self.assertEqual([(a["path"], a["kind"]) for a in result["advisories"]],
-                         [("a.py", "revert-history"), ("d.py", "revert-history")])
+                         [("a.py", "revert-history"), ("d.py", "revert-history"), ("a.py", "broke-before"),
+                          ("d.py", "broke-before")])
         self.assertIn("2 revert or hot-fix commit(s)", result["advisories"][0]["detail"])
         self.assertIn("7 revert or hot-fix commit(s)", result["advisories"][1]["detail"])
+
+    def test_a_commit_whose_next_commit_to_the_file_fixes_or_reverts_it_soon_broke_before(self):
+        repo = self.repo
+        change = repo.commit("a.py", "Add the parser", days_before=30)
+        fix = repo.commit("a.py", "Fix the parser", days_before=25)
+        # Too late: the fix comes after the 14 days.
+        repo.commit("b.py", "Add the cache", days_before=40)
+        repo.commit("b.py", "fix: cache", days_before=40 - history_signals.FOLLOW_DAYS - 1)
+        # A fix of another file does not follow a commit to this one.
+        repo.commit("c.py", "Add the thing", days_before=30)
+        repo.commit("e.py", "fix: other", days_before=29)
+        # Only the commit right before the fix counts, not every commit of the days before it.
+        repo.commit("d.py", "edit one", days_before=12)
+        second = repo.commit("d.py", "edit two", days_before=11)
+        revert = repo.commit("d.py", 'Revert "edit two"', days_before=10)
+        # Words that only look like a fix.
+        for path, subject in (("g.py", "fixup! edit"), ("h.py", "Prefix the names"), ("i.py", "fix-ups for docs")):
+            repo.commit(path, "edit", days_before=8)
+            repo.commit(path, subject, days_before=7)
+        repo.commit("f.py", "change", days_before=3)
+        base = repo.commit("x.txt", "base", days_before=0)
+        # A fix after the base belongs to the change under review, not its history.
+        repo.commit("f.py", "fix: change", days_before=-1)
+        paths = {"a.py", "b.py", "c.py", "d.py", "e.py", "f.py", "g.py", "h.py", "i.py"}
+        result = history_signals.screen(repo.root, base, paths)
+        self.assertEqual((result["state"], result["follow_days"]), ("complete", history_signals.FOLLOW_DAYS))
+        broke = {a["path"]: a["detail"] for a in result["advisories"] if a["kind"] == "broke-before"}
+        self.assertEqual(sorted(broke), ["a.py", "d.py"])
+        day = history_signals.day
+        self.assertIn(f"1 commit(s) to this file were followed, as the next commit to it and within 14 days, by a fix "
+                      f"or revert in the 90 days up to base {base[:12]}: {change[:12]} ({day(BASE_TIME - 30 * DAY)}) "
+                      f"then {fix[:12]} ({day(BASE_TIME - 25 * DAY)}).", broke["a.py"])
+        self.assertIn(f"{second[:12]} ({day(BASE_TIME - 11 * DAY)}) then {revert[:12]}", broke["d.py"])
+        self.assertTrue(broke["d.py"].startswith("1 commit(s)"))
+        # Nothing a commit says reaches the advisory: no subject and no e-mail address.
+        text = " ".join(broke.values())
+        for said in ("parser", "edit", "Revert", "@"):
+            self.assertNotIn(said, text)
 
     def test_the_commit_limit_is_reported_and_counts_become_lower_bounds(self):
         for n in range(6):
@@ -132,7 +173,10 @@ class ScreenTests(unittest.TestCase):
         with patch.object(history_signals, "MAX_COMMITS", 3), patch.object(history_signals, "CHURN_COMMITS", 3):
             result = history_signals.screen(self.repo.root, base, {"hot.py"})
         self.assertEqual((result["commits_read"], result["truncated"]), (3, True))
-        self.assertTrue(all(a["detail"].startswith("at least 3 ") for a in result["advisories"]))
+        self.assertEqual([a["kind"] for a in result["advisories"]], ["revert-history", "broke-before", "churn-hotspot"])
+        # Of the three newest commits read, the two older ones were followed by a revert.
+        self.assertEqual([a["detail"].split(" commit")[0] for a in result["advisories"]],
+                         ["at least 3 revert or hot-fix", "at least 2", "at least 3"])
         self.assertIn("The commit limit was reached", "\n".join(history_signals.summary(result)))
 
     def test_a_window_that_holds_exactly_the_limit_is_not_cut_short(self):
@@ -221,8 +265,10 @@ class ScreenTests(unittest.TestCase):
         self.repo.git("merge", "-q", "-X", "theirs", "--no-edit", "feature", when=BASE_TIME - 6 * DAY)
         base = self.repo.commit("x.txt", "base", days_before=0)
         result = history_signals.screen(self.repo.root, base, {"a.py"})
-        self.assertEqual([a["kind"] for a in result["advisories"]], ["revert-history"])
+        # The revert follows X, and nothing that fixes the feature edit, on the other side of the merge, follows it.
+        self.assertEqual([a["kind"] for a in result["advisories"]], ["revert-history", "broke-before"])
         self.assertIn(reverted[:12], result["advisories"][0]["detail"])
+        self.assertIn("1 commit(s) to this file were followed", result["advisories"][1]["detail"])
 
     def test_old_dated_ancestors_do_not_hide_an_older_commit_dated_in_the_window(self):
         inside = self.repo.commit("a.py", "Revert the parser change", days_before=5)
@@ -325,6 +371,47 @@ class ParseTests(unittest.TestCase):
                        f"\0{a}\0{history_signals.LAST_SECOND + 1}\0x\0Revert\0\nf\0"):
             with self.subTest(output=broken), self.assertRaises(ValueError):
                 history_signals.commits(broken)
+
+
+class BrokeBeforeTests(unittest.TestCase):
+    BASE = "c" * 40
+
+    def advise(self, rows, truncated=False):
+        rows = rows + ([("f" * 40, BASE_TIME - 89 * DAY, "a@example.org", "x", ["z.py"])] if truncated else [])
+        with patch.object(history_signals, "MAX_COMMITS", len(rows) - 1 if truncated else 500):
+            return history_signals.advise({}, self.BASE, ["a.py"], ["a.py"], rows, BASE_TIME - 90 * DAY, BASE_TIME,
+                                          "2025-03-17")
+
+    def test_of_two_commits_at_the_same_time_the_one_git_lists_first_is_the_later(self):
+        first, second = "1" * 40, "2" * 40
+        # git lists `second` first, so it came after `first`: the fix follows the edit.
+        rows = [(second, BASE_TIME - DAY, "a@example.org", "fix: it", ["a.py"]),
+                (first, BASE_TIME - DAY, "a@example.org", "edit", ["a.py"])]
+        detail = self.advise(rows)["advisories"][0]["detail"]
+        self.assertIn(f"{first[:12]} (", detail)
+        self.assertIn(f"then {second[:12]}", detail)
+        # Listed the other way round, the edit came after the fix and nothing broke.
+        self.assertEqual(self.advise(rows[::-1])["advisories"], [])
+
+    def test_the_newest_pairs_are_named_and_the_detail_fits_the_prompt_room(self):
+        rows = [(f"{n + 1:012x}" + "0" * 28, BASE_TIME - n * 3600, "a@example.org", "fix: x", ["a.py"])
+                for n in range(1200)]
+        result = self.advise(rows, truncated=True)
+        detail = next(a["detail"] for a in result["advisories"] if a["kind"] == "broke-before")
+        self.assertTrue(detail.startswith("at least 1199 commit(s)"))
+        self.assertIn(f"{2:012x} (", detail)
+        self.assertIn(f"{3:012x} (", detail)
+        self.assertNotIn(f"{4:012x} (", detail)
+        self.assertTrue(detail.endswith(" and 1197 more."))
+        self.assertLessEqual(len(detail), 300)
+
+    def test_fix_subjects(self):
+        for subject in ("Fix the parser", "fix: x", "fix(api): y", "Fixes #12", "Fixed.", "fixing; later", "bugfix: z",
+                        "Bug-fix the login", "BUGFIXES"):
+            self.assertTrue(history_signals.FIXED.match(subject), subject)
+        for subject in ("fixup! x", "Prefix the names", "fix-ups for docs", "fix_parser: rename", "fix.ts: nil",
+                        "fix/1.2 branch", "Fixture update", "Affix"):
+            self.assertFalse(history_signals.FIXED.match(subject), subject)
 
 
 class SummaryTests(unittest.TestCase):

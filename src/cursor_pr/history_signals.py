@@ -1,4 +1,4 @@
-"""Opt-in history signals read from local Git: churn hotspots and revert history.
+"""Opt-in history signals read from local Git: churn hotspots, revert history and changes that broke before.
 
 The signals are advisories about the changed files, quoted to the model as untrusted data next to
 Qualgen's. They are off by default until an evaluation shows whether they help (issue #157).
@@ -32,8 +32,16 @@ MAX_NAMED = 3
 # A word form (Reverts, Reverted, Hotfixes) counts. A name that goes on (revert-button, hotfix/1.2,
 # revert_handler, revert.ts) does not: the word must end the subject or be followed by a space or
 # punctuation, and a full stop, comma or semicolon only when a space or the end follows it.
-REVERTED = re.compile(r"\s*(revert(s|ed|ing)?|hot-?fix(es|ed|ing)?)(?=$|[\s:!(\"'\[]|[,.;](?:\s|$))", re.IGNORECASE)
-CHURN, REVERT = "churn-hotspot", "revert-history"
+ENDS = r"(?=$|[\s:!(\"'\[]|[,.;](?:\s|$))"
+REVERTED = re.compile(r"\s*(revert(s|ed|ing)?|hot-?fix(es|ed|ing)?)" + ENDS, re.IGNORECASE)
+# A fix: a subject that starts with the word fix or bugfix in any form (`Fix the parser`, `fix:`, `fix(api):`,
+# `Fixes #12`, `bugfix:`), under the same ending rule. `fixup!`, `prefix` and `fix-ups` do not count.
+FIXED = re.compile(r"\s*(bug-?)?fix(es|ed|ing)?" + ENDS, re.IGNORECASE)
+# A commit to a file whose next commit to that file is a fix or a revert, within this many days, broke before.
+FOLLOW_DAYS = 14
+# Pairs of commit IDs named in one broke-before advisory, so its detail stays within the prompt's 300 characters.
+MAX_PAIRS = 2
+CHURN, REVERT, BROKE = "churn-hotspot", "revert-history", "broke-before"
 SUMMARY_ROWS = 20
 # The last second a date can be written for (9999-12-31). A later committer time is unreadable history.
 LAST_SECOND = 253402300799
@@ -91,9 +99,9 @@ def day(stamp):
 
 
 def screen(repo, base, paths):
-    """Churn and revert advisories for `paths`, from history up to and including `base`."""
+    """Churn, revert and broke-before advisories for `paths`, from history up to and including `base`."""
     result = {"state": "unavailable", "advisories": [], "unscreened": [], "window_days": WINDOW_DAYS,
-              "max_commits": MAX_COMMITS}
+              "max_commits": MAX_COMMITS, "follow_days": FOLLOW_DAYS}
     if not valid_sha(base):
         return dict(result, reason="no base commit")
     # Only what cannot be a filename in a diff is held back: control characters, which the forge comment
@@ -141,31 +149,56 @@ def advise(result, base, paths, screened, rows, since, until, start):
     rows = rows[:MAX_COMMITS]
     churn = {path: [0, set()] for path in screened}
     reverts = {path: [] for path in screened}
-    for sha, stamp, author, subject, touched in rows:
+    # Every commit to a path, with whether it fixes or reverts.
+    touches = {path: [] for path in screened}
+    for index, (sha, stamp, author, subject, touched) in enumerate(rows):
         if not since <= stamp <= until:
             continue
+        reverted = REVERTED.match(subject)
+        mended = reverted or FIXED.match(subject)
+        # git lists newer commits first: of two with the same time, the one listed first is the later.
+        made = (stamp, -index, sha, bool(mended))
         for path in set(touched) & churn.keys():
             churn[path][0] += 1
             churn[path][1].add(author.lower())
-            if REVERTED.match(subject):
+            touches[path].append(made)
+            if reverted:
                 reverts[path].append((sha, stamp))
     least = "at least " if truncated else ""
     span = f"in the {WINDOW_DAYS} days up to base {base[:12]}"
-    revert_rows, churn_rows = [], []
+    revert_rows, broke_rows, churn_rows = [], [], []
     for path in screened:
         if found := reverts[path]:
             named = ", ".join(f"{sha[:12]} ({day(stamp)})" for sha, stamp in found[:MAX_NAMED])
             more = f" and {len(found) - MAX_NAMED} more" if len(found) > MAX_NAMED else ""
             revert_rows.append({"path": path, "kind": REVERT, "detail":
                                 f"{least}{len(found)} revert or hot-fix commit(s) touched this file {span}: {named}{more}."})
+        if broke := followed(touches[path]):
+            named = ", ".join(f"{sha[:12]} ({day(stamp)}) then {fix[:12]} ({day(fixed)})"
+                              for (stamp, _, sha, _), (fixed, _, fix, _) in broke[:MAX_PAIRS])
+            more = f" and {len(broke) - MAX_PAIRS} more" if len(broke) > MAX_PAIRS else ""
+            broke_rows.append({"path": path, "kind": BROKE, "detail":
+                               f"{least}{len(broke)} commit(s) to this file were followed, as the next commit to it and "
+                               f"within {FOLLOW_DAYS} days, by a fix or revert {span}: {named}{more}."})
         count, authors = churn[path][0], len(churn[path][1])
         if count >= CHURN_COMMITS or authors >= CHURN_AUTHORS:
             churn_rows.append({"path": path, "kind": CHURN, "detail":
                                f"{least}{count} commit(s) by {authors} author(s) touched this file {span}."})
-    # Reverts are rarer and more specific than churn, so they come first when the prompt has little room.
-    result.update(state="complete", advisories=revert_rows + churn_rows, history_head=base, since=start,
+    # Reverts are rarer and more specific than a change a fix followed, and both more than churn, so they come
+    # first when the prompt has little room.
+    result.update(state="complete", advisories=revert_rows + broke_rows + churn_rows, history_head=base, since=start,
                   commits_read=len(rows), truncated=truncated, unscreened=sorted(set(paths) - set(screened)))
     return result
+
+
+def followed(touches):
+    """[(commit, the fix or revert after it)], newest first: each commit to a file whose next commit to that
+    file, by committer time, fixes or reverts and comes within FOLLOW_DAYS. Each commit is a (time,
+    -position in git's listing, sha, whether it fixes or reverts). Only the next commit counts, so a fix
+    is not laid on every commit of the days before it, such as one on another branch."""
+    ordered = sorted(touches, reverse=True)
+    return [(made, after) for after, made in zip(ordered, ordered[1:])
+            if after[3] and after[0] - made[0] <= FOLLOW_DAYS * 86400]
 
 
 def shown(path):
