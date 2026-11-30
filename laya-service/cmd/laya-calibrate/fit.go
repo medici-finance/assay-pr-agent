@@ -162,6 +162,22 @@ func split(examples []*example, nOptions int, fraction float64, seed uint64) (tr
 	return train, holdout
 }
 
+// coverageProblem is why a question's split is refused for leaving an option without a side,
+// or "" when it covers every option or allow (--allow-uncovered) accepts it.
+func coverageProblem(id string, s calibration.Split, allow bool) string {
+	switch {
+	case allow:
+		return ""
+	case len(s.HoldoutMissing) > 0:
+		return fmt.Sprintf("%s: no held-out examples of %s, so the held-out check does not judge them; "+
+			"pass --allow-uncovered to accept the fit anyway", id, strings.Join(s.HoldoutMissing, ", "))
+	case len(s.TrainMissing) > 0:
+		return fmt.Sprintf("%s: no training examples of %s; pass --allow-uncovered to accept the fit anyway",
+			id, strings.Join(s.TrainMissing, ", "))
+	}
+	return ""
+}
+
 // repairSorts counts the candidate sorts split makes, for the test that a split needing no
 // repair makes none.
 var repairSorts int
@@ -261,14 +277,8 @@ func fit(examples []*example, questions map[string]calibration.QuestionSpec, o o
 		}
 		// Full coverage is the default gate: an option the split left without a side is one the
 		// held-out check does not judge, accepted only on request.
-		if m := qc.Examples.HoldoutMissing; len(m) > 0 && !o.allowUncovered {
-			problems = append(problems, fmt.Sprintf("%s: no held-out examples of %s, so the held-out check does not judge "+
-				"them; pass --allow-uncovered to accept the fit anyway", id, strings.Join(m, ", ")))
-			continue
-		}
-		if m := qc.Examples.TrainMissing; len(m) > 0 && !o.allowUncovered {
-			problems = append(problems, fmt.Sprintf("%s: no training examples of %s; pass --allow-uncovered to accept the fit anyway",
-				id, strings.Join(m, ", ")))
+		if p := coverageProblem(id, qc.Examples, o.allowUncovered); p != "" {
+			problems = append(problems, p)
 			continue
 		}
 		before, after := qc.Holdout.Before.NLL, qc.Holdout.After.NLL

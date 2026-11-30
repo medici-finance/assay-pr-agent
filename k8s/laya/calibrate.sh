@@ -125,7 +125,8 @@ fetch() {
 	if ! k exec "$HELPER" -- sh -c 'w=$(date -u -r /data/calibration.json +%s) &&
 		s=$(date -u -D %Y-%m-%dT%H:%M:%SZ -d "$1" +%s) && c=$(date -u -D %Y-%m-%dT%H:%M:%SZ -d "$2" +%s) &&
 		[ "$w" -ge $((s - 60)) ] && [ "$w" -le $((c + 60)) ]' sh "$started" "$completed"; then
-		echo "/data/calibration.json was not written during $job ($started to $completed)" >&2
+		echo "could not confirm /data/calibration.json was written during $job ($started to $completed):" \
+			"either it was not, or the check itself failed (see any error above)" >&2
 		exit 1
 	fi
 	k exec "$HELPER" -- cat /data/calibration.json >"$TMP"

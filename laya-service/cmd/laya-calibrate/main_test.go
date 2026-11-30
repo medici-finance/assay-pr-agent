@@ -1149,3 +1149,20 @@ func TestEmptyEvidenceIsNotADistinctValue(t *testing.T) {
 		t.Errorf("%d named values and some lines without evidence were refused: %v", maxEvidenceValues, err)
 	}
 }
+
+func TestTheCoverageGateCoversBothSides(t *testing.T) {
+	for name, split := range map[string]calibration.Split{
+		"held-out": {HoldoutMissing: []string{"b"}},
+		"training": {TrainMissing: []string{"b"}},
+	} {
+		if p := coverageProblem("q", split, false); !strings.Contains(p, "--allow-uncovered") || !strings.Contains(p, "b") {
+			t.Errorf("%s: problem %q", name, p)
+		}
+		if p := coverageProblem("q", split, true); p != "" {
+			t.Errorf("%s with the flag: problem %q", name, p)
+		}
+	}
+	if p := coverageProblem("q", calibration.Split{}, false); p != "" {
+		t.Errorf("a covered split: problem %q", p)
+	}
+}
