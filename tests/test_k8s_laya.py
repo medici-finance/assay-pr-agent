@@ -13,11 +13,9 @@ import yaml
 
 LAYA = Path(__file__).resolve().parent.parent / "k8s" / "laya"
 IMAGE = "ghcr.io/medici-finance/assay-pr-agent-laya"
-# A published build: its sha-<commit> tag or a release tag, always with its digest.
-# Any alias ci/publish-image.sh writes: sha-<commit>, a release tag (with a pre-release
-# or build suffix within the registry tag grammar) or git-ref-<hash>, always with the digest.
-PINNED = (r"^%s:(sha-[0-9a-f]{40}|v[0-9]+\.[0-9]+\.[0-9]+[a-zA-Z0-9_.-]{0,100}|git-ref-[0-9a-f]{32})"
-          r"@sha256:[0-9a-f]{64}$" % re.escape(IMAGE))
+# A published build, always with its digest. Any name ci/publish-image.sh pushes: the same
+# registry tag grammar the script enforces before it maps other names to git-ref-<hash>.
+PINNED = r"^%s:[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}@sha256:[0-9a-f]{64}$" % re.escape(IMAGE)
 
 
 def laya_section(readme):
@@ -121,13 +119,20 @@ class LayaManifestTests(unittest.TestCase):
 
     def test_the_pin_pattern_accepts_every_published_alias(self):
         digest = "@sha256:" + "a" * 64
-        for alias in ("sha-" + "0" * 40, "v0.10.0", "v1.2.3-rc.1", "v2.0.0-beta_2", "git-ref-" + "b" * 32):
+        # Every name ci/publish-image.sh can push is valid (it maps anything else to git-ref-<hash>),
+        # so the check is the registry tag grammar itself, plus the digest.
+        for alias in ("sha-" + "0" * 40, "v0.10.0", "v1.2.3-rc.1", "v2.0.0-beta_2", "git-ref-" + "b" * 32,
+                      "release-2026", "1.2.3", "main", "a" * 128):
             with self.subTest(alias):
                 self.assertRegex("%s:%s%s" % (IMAGE, alias, digest), PINNED)
-        for bad in ("main", "latest", "v1.2", "sha-abc", "git-ref-xyz"):
+        for bad in (".hidden", "-dash", "release/2026", "a" * 129, ""):
             with self.subTest(bad):
                 self.assertNotRegex("%s:%s%s" % (IMAGE, bad, digest), PINNED)
         self.assertNotRegex("%s:v1.2.3" % IMAGE, PINNED, "a pin always carries the digest")
+        # The same grammar the publisher enforces, so the two cannot drift apart.
+        script = (LAYA.parent.parent / "ci" / "publish-image.sh").read_text()
+        self.assertIn("^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$", script)
+        self.assertIn("[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}@sha256:", PINNED)
 
     @unittest.skipUnless(shutil.which("kubectl"), "kubectl renders the Kustomization")
     def test_the_rendered_deployment_runs_the_pinned_build(self):
