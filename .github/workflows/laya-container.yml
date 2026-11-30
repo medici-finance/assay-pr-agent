@@ -4,7 +4,7 @@ on:
     branches: [main]
     # Release tags publish as ghcr.io/<repo>-laya:vX.Y.Z, like the reviewer image.
     # GitHub does not apply the paths filter below to tag pushes.
-    tags: ['v*']
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
     paths:
       - 'laya-service/**'
       - 'ci/publish-image.sh'
@@ -44,9 +44,10 @@ jobs:
           ci/smoke-laya.sh laya-service:pr
 
   publish:
-    # The package-write token and the publishing runner are for main and v* release tags
-    # only (a push, or a manual run to publish an existing tag): a run from any other
-    # branch or tag, or any pull request, never reaches this job.
+    # The package-write token and the publishing runner are for main and vX.Y.Z release tags
+    # only (a push, or a manual run): any pull request, and any other branch, never reaches
+    # this job. GitHub compares case-insensitively, so the first step below refuses every tag
+    # that is not exactly vX.Y.Z before the token is used.
     if: >-
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
@@ -58,6 +59,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Refuse a tag that is not a vX.Y.Z release
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REF_KIND: ${{ github.ref_type }}
+        run: |
+          if [ "$REF_KIND" = tag ] && ! [[ "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "not a vX.Y.Z release tag: $REF_NAME" >&2
+            exit 1
+          fi
       - name: Build, test and publish to GHCR
         env:
           REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}

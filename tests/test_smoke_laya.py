@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import re
+import subprocess
 import threading
 import unittest
 from pathlib import Path
@@ -110,12 +111,14 @@ class PublishOrderTests(unittest.TestCase):
         self.assertLess(smoke, script.index("docker tag"))
 
     def publish_condition(self, event, ref):
-        """Evaluates the publish job's `if:` for one event and ref. The expression may use only
+        """Evaluates the publish job's `if:` for one event and ref, with GitHub's semantics: ==
+        and startsWith compare case-insensitively. The expression may use only
         github.event_name, github.ref, ==, &&, ||, parentheses and startsWith."""
         workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "laya-container.yml").read_text())
-        expression = re.sub(r"\s+", " ", workflow["jobs"]["publish"]["if"]).strip()
+        expression = re.sub(r"\s+", " ", workflow["jobs"]["publish"]["if"]).strip().lower()
+        event, ref = event.lower(), ref.lower()
         python = expression.replace("&&", " and ").replace("||", " or ")
-        python = re.sub(r"startsWith\(", "_starts(", python)
+        python = re.sub(r"startswith\(", "_starts(", python)
         self.assertRegex(python, r"^[\sA-Za-z_.()'=,/*-]+$", "unexpected syntax in the publish condition")
         names = {"github": type("G", (), {"event_name": event, "ref": ref}),
                  "_starts": lambda text, prefix: text.startswith(prefix)}
@@ -136,12 +139,26 @@ class PublishOrderTests(unittest.TestCase):
         workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "laya-container.yml").read_text())
         self.assertEqual(workflow["jobs"]["publish"]["permissions"], {"contents": "read", "packages": "write"})
 
+    def test_the_publish_job_refuses_tags_that_are_not_releases(self):
+        # The if: admits any refs/tags/v... (and GitHub compares it case-insensitively), so the
+        # first step, which holds no secret, refuses every tag but vX.Y.Z before the token is used.
+        workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "laya-container.yml").read_text())
+        first = workflow["jobs"]["publish"]["steps"][1]
+        self.assertNotIn("secrets.", yaml.safe_dump(first))
+        for name, kind, ok in [("v0.10.0", "tag", True), ("v12.3.45", "tag", True), ("main", "branch", True),
+                               ("vtest", "tag", False), ("V1.0.0", "tag", False), ("v1.0", "tag", False),
+                               ("v1.0.0-rc1", "tag", False), ("very-temp", "tag", False)]:
+            with self.subTest(name):
+                run = subprocess.run(["bash", "-c", first["run"]], capture_output=True, text=True,
+                                     env={"PATH": "/usr/bin:/bin", "REF_NAME": name, "REF_KIND": kind})
+                self.assertEqual(run.returncode == 0, ok, run.stderr)
+
     def test_release_tags_trigger_a_publish(self):
         # GitHub does not apply path filters to tag pushes, so a v* tag always publishes.
         workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "laya-container.yml").read_text())
         push = workflow[True]["push"]  # PyYAML reads the key `on` as True
         self.assertEqual(push["branches"], ["main"])
-        self.assertEqual(push["tags"], ["v*"])
+        self.assertEqual(push["tags"], ["v[0-9]+.[0-9]+.[0-9]+"])
         self.assertIn("laya-service/**", push["paths"])
 
     def test_the_pull_request_job_has_no_write_token_or_secret(self):
