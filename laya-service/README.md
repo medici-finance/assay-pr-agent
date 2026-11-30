@@ -378,8 +378,11 @@ the result of the Job it names, whatever ran since. A scheduled run's result sta
 fetches only `laya-calibrate-now`'s. Each action stops at its first failed step
 and changes nothing after it:
 
-- `start` applies the manifest and refuses while the CronJob is not suspended. It stops,
-  cancelling nothing, while a scheduled run or any calibration pod is in progress, or while `laya-calibrate-now` exists and is neither complete
+- `start` refuses, before anything else, when `calibration-job` or `examples.jsonl` here is
+  not a regular file (a directory, say), and checks again just before it replaces each. It
+  applies the manifest and refuses while the CronJob is not suspended. It stops,
+  cancelling nothing, while the CronJob lists an active run (one between retries included), a
+  scheduled run or any calibration pod is in progress, or while `laya-calibrate-now` exists and is neither complete
   nor failed (an older one, from before this procedure, is found by its name too). It refuses an
   empty export. Only then does it delete a finished `laya-calibrate-now`, with that object's UID
   as the delete's precondition, so a Job created meanwhile is never the one deleted. It creates the
@@ -387,7 +390,11 @@ and changes nothing after it:
   there. It copies the examples through a helper pod of its own (a name unique to the
   invocation, the only pod its cleanup deletes), checking the byte count before replacing the
   file on the volume, deletes the helper so the Job can mount the ReadWriteOnce claim, and lets
-  the Job run. If a step after taking the name fails, it deletes its suspended Job, again by UID. A
+  the Job run. It writes
+  `calibration-job` before it lets the Job run, and lets nothing run if it cannot. If a step after
+  taking the name fails, it deletes its suspended Job, again by UID; but if the request that lets
+  the Job run fails or times out, it deletes nothing (the Job may be running), and prints what the
+  Job looks like and the command to delete it if it is still suspended. A
   `laya-calibrate-now` left Suspended by a start that died (or that could not give it back) never
   runs on its own; `start` says so and prints the `kubectl delete job` to run once no start is
   in progress.
@@ -403,6 +410,20 @@ and changes nothing after it:
   `calibration.json` key of the `laya-calibration` ConfigMap in place (creating the ConfigMap on a
   first install), so its labels and annotations stay and no last-applied copy of the file is
   stored, then restarts laya, which reads the file only at start.
+- `prune` lists the result directories on the volume that no Job owns any more, and
+  `prune --yes` removes them. Kubernetes removes a finished Job a week after it finishes
+  (`ttlSecondsAfterFinished: 604800` in the manifest), and the CronJob keeps only its last three
+  successful and three failed runs (`successfulJobsHistoryLimit`, `failedJobsHistoryLimit`), so a
+  scheduled run's Job can go sooner. The job's volume keeps its `/data/<uid>/` directory either
+  way. `prune` lists those directories through a helper pod, then
+  every Job in the namespace by UID, and picks only directories named like a UID that match no
+  Job and that neither `calibration-job` nor `calibration.json.job` here names. A directory not
+  named like a UID is left alone. It lists the directories before the Jobs, so a Job created
+  between the two lookups is never taken for a gone one. A failed lookup, or a record here that
+  exists but cannot be read, removes nothing.
+  Run it from the directory you run `start` in, so the result you are about to fetch or install
+  stays even after its Job is removed. The job does no pruning itself: it has no API access, so
+  it cannot tell which results still belong to a Job.
 
 The job writes a file rather than the ConfigMap itself. Writing a ConfigMap would need a
 ServiceAccount token, a Role and a route to the API server; without them the job can change
