@@ -109,7 +109,13 @@ class Jobs:
                 project TEXT NOT NULL, number INTEGER NOT NULL, head TEXT NOT NULL, failures INTEGER NOT NULL,
                 PRIMARY KEY(project, number, head))""")
             # End an interrupted automatic dispatch. Discovery may queue it again only if it
-            # never recorded a potential model call or summary write in the attempt history.
+            # never recorded a potential model call or summary write in the attempt history. The
+            # interruption counts as a failure of that head, so one that keeps stopping the poller is bounded.
+            db.execute("""INSERT INTO automatic_review_failures
+                SELECT project, number, head, 1 FROM requests r WHERE comment=0 AND status='started'
+                AND head IS NOT NULL AND head!='' AND NOT EXISTS(SELECT 1 FROM automatic_review_attempts a
+                    WHERE a.project=r.project AND a.number=r.number AND a.head=r.head)
+                ON CONFLICT(project, number, head) DO UPDATE SET failures=failures+1""")
             db.execute("""UPDATE requests SET status='failed', prepared=NULL
                 WHERE comment=0 AND status='started'""")
             db.execute("""CREATE TABLE IF NOT EXISTS activations (
@@ -781,7 +787,11 @@ def run_automatic(projects, automatic_numbers, state, jobs, setup_changed):
     if jobs.finish(job, status) == "failed" and head is not None:
         # A failure before the attempt keeps the head retryable, but only so often: a refusal that
         # repeats, such as an oversized patch, must not take the automatic slot every cycle.
-        failures = jobs.automatic_failed(key, number, head)
+        try:
+            failures = jobs.automatic_failed(key, number, head)
+        except sqlite3.Error:
+            log.exception("Could not count the automatic review failure of %s #%d", key, number)
+            return
         if failures >= AUTOMATIC_FAILURE_LIMIT:
             log.warning("Automatic review of %s #%d at %s failed %d times and is not retried at this head; "
                         "a new push or a /review comment reviews the change", key, number, head, failures)

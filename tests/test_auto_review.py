@@ -562,6 +562,22 @@ class AutomaticReviewTests(unittest.TestCase):
         self.jobs.enqueue_automatic(self.project.key, 3, HEAD, once=False)
         self.assertEqual(self.jobs.next(automatic=True), (self.project.key, 3, 0))
 
+    def test_an_interrupted_automatic_dispatch_counts_toward_the_failure_limit(self):
+        # A dispatch cut off with the poller is failed on restart and counted, so it cannot repeat forever.
+        for restart in range(3):
+            self.jobs.enqueue_automatic(self.project.key, 3, HEAD, once=False)
+            self.assertEqual(self.jobs.next(automatic=True), (self.project.key, 3, 0))
+            self.jobs = Jobs(self.state)
+        self.jobs.enqueue_automatic(self.project.key, 3, HEAD, once=False)
+        self.assertIsNone(self.jobs.next(automatic=True))
+
+    def test_a_failure_count_that_cannot_be_written_does_not_stop_the_cycle(self):
+        self.jobs.enqueue_automatic(self.project.key, 3, HEAD, once=False)
+        with patch("cursor_pr.poll.run_review", return_value="failed"), \
+             patch.object(self.jobs, "automatic_failed", side_effect=sqlite3.OperationalError("database is locked")), \
+             self.assertLogs("cursor_pr.poll", level="ERROR"):
+            run_automatic({self.project.key: self.project}, {}, self.state, self.jobs, lambda: False)
+
     def test_discovery_rotates_and_manual_jobs_have_priority(self):
         with patch("cursor_pr.discovery.automatic_head", return_value=HEAD) as eligible:
             discover_automatic(self.project, list(range(1, 21)), self.jobs)
