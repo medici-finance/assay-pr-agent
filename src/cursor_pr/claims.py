@@ -84,13 +84,13 @@ def accompanies(path):
 VERBS = r"(?:adds|added|adding|writes|wrote|written|writing|updates|updated|updating)"
 TITLE_VERBS = r"(?:add|write|update|adds|added|adding|writes|wrote|written|writing|updates|updated|updating)"
 KINDS = r"(?:(?:a|an|new|more|some|the|unit|integration|regression|e2e|end-to-end|failing|parser|focused)\s+){0,3}"
-END = r"(?=\s*(?:$|,|\.|for\b|to\s+cover\b|that\b|which\b|covering\b|and\b))"
+END = r"(?=\s*(?:$|,|\.|for\b|to\s+cover\b|that\b|which\b|covering\b))"
 TITLE_CLAIM = re.compile(rf"\b{TITLE_VERBS}\s+{KINDS}tests?\b{END}", re.IGNORECASE)
 CLAIMS = (
     re.compile(rf"\b{VERBS}\s+{KINDS}tests?\b{END}", re.IGNORECASE),
     re.compile(r"^\s*(?:new\s+|unit\s+|regression\s+)?tests?\s+(?:are\s+|were\s+|have\s+been\s+|has\s+been\s+)"
                r"(?:added|updated|written)(?:\s+(?:for|to\s+cover)\b.*)?$", re.IGNORECASE),
-    re.compile(rf"\b(?:with|plus)\s+{KINDS}tests\s*$", re.IGNORECASE),
+    re.compile(r"\b(?:with|plus)\s+(?:new\s+|unit\s+|regression\s+|integration\s+)?tests\s*$", re.IGNORECASE),
 )
 # Words that turn a mention of tests into anything but a claim that this change adds them.
 # A product feature named a test, such as an A/B test, a speed test or test IDs.
@@ -111,6 +111,15 @@ def sentences(text):
     text = re.sub(r"`[^`\n]*`", " ", text)
     kept = [line for line in text.splitlines()
             if not re.match(r"\s*(?:[-*+]|\d+[.)])\s*\[\s\]", line) and not re.match(r"\s*>", line)]
+    # A hard-wrapped paragraph is one run of prose: join a line to the one before unless it starts a list item,
+    # a heading or a new paragraph, so "I haven't\nadded tests" keeps its negation.
+    joined = []
+    for line in kept:
+        if joined and joined[-1].strip() and line.strip() and not re.match(r"\s*(?:[-*+]\s|\d+[.)]\s|#)", line):
+            joined[-1] += " " + line.strip()
+        else:
+            joined.append(line)
+    kept = joined
     # A template label about tests, answered or not ("Tests added: no", "### Tests"), makes the whole
     # description unreadable as a claim: its answer can sit in another sentence.
     if any(re.search(r"\btests?\b[^\n]*[:?]|^\s*#+.*\btests?\b", line, re.IGNORECASE) for line in kept):
@@ -208,7 +217,9 @@ def scope(files, title, description):
 
 # Each pattern is tried only on the code part of an added line, in files of the language it belongs to.
 LINE_STUBS = (
-    (re.compile(r"\b(?:unimplemented|todo)!\s*\("), (".rs",), "a Rust unimplemented or todo macro"),
+    # Only todo!(): Rust documents it as work still to do, while unimplemented!() is also how a type refuses a
+    # trait method on purpose, and how a test mock fills methods it never calls.
+    (re.compile(r"\btodo!\s*\("), (".rs",), "a Rust todo macro"),
     (re.compile(r"(?<![\w.])TODO\(\s*(?:\"|\))"), (".kt", ".kts"), "a Kotlin TODO() call"),
 )
 RUST_LIFETIME = re.compile(r"'(?:[A-Za-z_]\w*|_)\b(?!')")
@@ -219,12 +230,11 @@ QUOTED = re.compile(r'"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'|`[^`]*`')
 # The markers are matched in capitals only, as they are written: "todo: title is required" is a domain error.
 RAISED = re.compile(r"\b(?:raise|throw|panic)\b[^\"'`;{}:]{0,60}[\"'`]\s*(?:(?:TODO|TBD|FIXME)\s*(?:[:.!-](?:\s|[\"'`])|[\"'`])|"
                     r"(?i:placeholder)\s*(?:[.!](?:\s|[\"'`])|[\"'`]))")
-# Elsewhere than Python, an unfinished body says so in its error type, or in Go in a panic. A thrown
-# `Error("Not implemented")` is left alone: in JavaScript it is also how a base class declares an abstract
-# method, and a 501 response says "Not Implemented" on purpose. Python's NotImplementedError is also the
-# idiom for an unsupported branch, so it counts there only as a new function's whole body.
-NOT_IMPLEMENTED = re.compile(r"\bthrow\b[^\"'`]*\bNotImplementedException\b|"
-                             r"\bpanic\(\s*[\"'`]\s*not[\s_-]?implemented\b", re.IGNORECASE)
+# In Go, a panic that says the code is not implemented. A thrown error saying so is left alone elsewhere: in
+# JavaScript it is how a base class declares an abstract method, C#'s NotImplementedException is the usual body
+# of a member a type leaves unsupported on purpose, and a 501 response says "Not Implemented" by design.
+# Python's NotImplementedError counts only as a new function's whole body.
+NOT_IMPLEMENTED = re.compile(r"\bpanic\(\s*[\"'`]\s*not[\s_-]?implemented\b", re.IGNORECASE)
 # The note must start with the unfinished work: "TODO: implement retries", not "TODO: drop once upstream implements".
 # In capitals, as markers are written, so a "Todo" item in a to-do app is not one; "implementation" is not the work.
 TODO = re.compile(r"\b(?:TODO|FIXME)\b(?:\([^)]*\))?\s*[:-]?\s*(?i:implement(?:s|ed|ing)?|stub(?:s|bed)?|placeholder|"
@@ -387,7 +397,7 @@ def file_stubs(file):
                         break
             if kind is None and raised(code):
                 kind = "an error raised as a placeholder"
-            if kind is None and not python and "501" not in code and NOT_IMPLEMENTED.search(code):
+            if kind is None and file.path.endswith(".go") and "501" not in code and NOT_IMPLEMENTED.search(code):
                 kind = "an error saying the code is not implemented"
             if kind is None and comment and TODO.search(comment):
                 kind = "a comment marking unfinished work"
@@ -400,7 +410,8 @@ def stubs(files):
     """(advisories, paths whose patch could not be read, advisories left out by the bound)."""
     found, unread = [], []
     for file in files:
-        if is_test(file.path) or DOC_PATH.search(file.path) or VENDORED.search(file.path) or TEMPLATES.search(file.path):
+        if (is_test(file.path) or DOC_PATH.search(file.path) or VENDORED.search(file.path) or TEMPLATES.search(file.path)
+                or MANIFEST.search(file.path)):
             continue
         if file.status in ("removed", "deleted", "D"):
             continue

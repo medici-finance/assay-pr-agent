@@ -82,7 +82,8 @@ class TestsClaimedTests(unittest.TestCase):
                      "Adds a parser for JUnit test reports.", "Show new test failures in the summary.",
                      "Update mypy config to exclude tests.", "Include tests in the coverage report.",
                      "Remaining work\n- add tests for the error paths", "Tests were added for this in #482.",
-                     "Added tests for it in the previous PR."):
+                     "Added tests for it in the previous PR.", "I haven't\nadded tests for this yet.",
+                     "Bump numpy so the build works with the new tests.", "Updated test and staging hosts."):
             with self.subTest(text=text):
                 result = claims.check([added("src/app/cache.py", "x = 1")], "Fix cache", text, "author")
                 self.assertEqual(checks(result, "tests-claimed"), [])
@@ -166,22 +167,20 @@ class StubTests(unittest.TestCase):
             added("app/c.py", "def total(items):", "    # TODO: implement", "    pass"),
             added("app/d.py", "def load():", "    raise ValueError('TODO: read the file')"),
             added("app/e.py", "x = compute()  # TODO: implement caching"),
-            added("app/f.rs", "fn load() -> u8 {", "    unimplemented!()", "}"),
+            added("app/f.rs", "fn load() -> u8 {", "    todo!()", "}"),
             added("app/g.py", "def total(items) -> int:  # stub", "    pass"),
             added("app/h.go", "func Load() int {", "\tpanic(\"not implemented\")", "}"),
             added("app/i.kt", "fun load(): Int = TODO()"),
-            added("app/j.cs", "public int Load() { throw new NotImplementedException(); }"),
         ), [("app/a.py", 1, "a new function whose whole body is pass"),
             ("app/b.py", 1, "a new function whose whole body raises NotImplementedError"),
             ("app/c.py", 1, "a new function whose whole body is pass"),
             ("app/c.py", 2, "a comment marking unfinished work"),
             ("app/d.py", 2, "an error raised as a placeholder"),
             ("app/e.py", 1, "a comment marking unfinished work"),
-            ("app/f.rs", 2, "a Rust unimplemented or todo macro"),
+            ("app/f.rs", 2, "a Rust todo macro"),
             ("app/g.py", 1, "a new function whose whole body is pass"),
             ("app/h.go", 2, "an error saying the code is not implemented"),
-            ("app/i.kt", 1, "a Kotlin TODO() call"),
-            ("app/j.cs", 1, "an error saying the code is not implemented")])
+            ("app/i.kt", 1, "a Kotlin TODO() call")])
 
     def test_benign_controls_raise_nothing(self):
         self.assertEqual(stub_kinds(
@@ -251,6 +250,9 @@ class StubTests(unittest.TestCase):
             added("app/f.yaml", "docs: https://example.com/guides/todo-implementation"),
             added("app/h.tsx", "// Todo placeholder shown when the list is empty",
                   "# TODO: implementation detail, do not rely on ordering"),
+            # Final local run: deliberate unsupported members and a mock added deep in an existing test module.
+            added("app/m.cs", "public object ConvertBack(object v) { throw new NotImplementedException(); }"),
+            added("app/n.rs", "impl Store for ReadOnly {", "    fn write(&self) { unimplemented!() }", "}"),
             added("app/j.vue", '// throw new Error("TODO: wire up")'),
             added("app/k.py", 'def render(sep: str = "->x"):', "    pass"),
             added("app/l.rs", "fn name<'a>(&'a self) -> &'a str { self.name } // replaced the old todo!() stub"),
@@ -286,6 +288,11 @@ class StubTests(unittest.TestCase):
         start = time.monotonic()
         claims.check(files, "Fix cache", description, "author")
         self.assertLess(time.monotonic() - start, 20)
+
+    def test_a_lockfile_without_a_patch_is_not_reported_unchecked(self):
+        result = claims.check([source.File("package-lock.json", "", "modified", absent=True)], "", "", "history")
+        self.assertNotIn("stubs_unchecked", result)
+        self.assertEqual(claims.summary(result), [])
 
     def test_unreadable_patches_are_disclosed(self):
         missing = source.File("app/a.py", "", "modified", absent=True)
