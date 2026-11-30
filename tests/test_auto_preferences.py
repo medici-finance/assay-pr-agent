@@ -974,10 +974,12 @@ class AutomaticPreferenceTests(unittest.TestCase):
         project, since, note, failing = self.closed_and_reopened_with_an_unverifiable("/review subscribe")
         with failing, closing(sqlite3.connect(self.jobs.path)) as db, \
                 self.assertLogs("cursor_pr.discovery", level="ERROR"):
-            _, verified = auto_preference_commands(project, 3, [note], db, since)
-            self.assertTrue(verified)  # It could only ever be undecided, which changes no setting.
-            self.assertFalse(auto_preferences.boundary_pending(db, project, 3))
+            for _ in range(auto_preferences.STATUS_TRIES):  # Also after the boundary has sealed.
+                _, verified = auto_preference_commands(project, 3, [note], db, since)
+                self.assertTrue(verified)  # It could only ever be undecided, which changes no setting.
+                self.assertFalse(auto_preferences.boundary_pending(db, project, 3))
         self.assertEqual("on-push", self.jobs.auto_mode(project, 3))
+        self.assertTrue(self.jobs.recorded(project.key, 3, 1))  # Given up after its tries.
 
     def test_kept_stop_that_never_verifies_is_dropped_after_its_tries(self):
         project, since, note, failing = self.closed_and_reopened_with_an_unverifiable("/review unsubscribe")

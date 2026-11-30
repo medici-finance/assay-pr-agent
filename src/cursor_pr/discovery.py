@@ -376,9 +376,10 @@ def auto_preference_commands(project, number, notes, db, since, *, acknowledge=F
                 except (TypeError, ValueError, KeyError):
                     listed = None
                 kind = auto_preferences.COMMANDS[note["body"].strip()]
-                # A command at or below the reopening boundary may predate the closure and can only be
-                # undecided: it has a bounded number of tries, and a subscribe never holds the change back.
-                carried = reopening and comment <= auto_preferences.boundary_high_water(db, project, number)
+                # A command at or below the reopening boundary, before or after the boundary seals, may
+                # predate the closure and can only be undecided: it has a bounded number of tries, and a
+                # subscribe never holds the change back.
+                carried = comment <= auto_preferences.boundary_high_water(db, project, number)
                 dropped = auto_preferences.unverified(db, (project.key, number, comment), status=kind == "auto-status",
                                                       counted=not isinstance(error, TimeoutError), listed=listed,
                                                       carried=carried)
