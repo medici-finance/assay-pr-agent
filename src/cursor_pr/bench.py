@@ -142,7 +142,11 @@ def history_date(text):
     """A history entry's commit time, read the same way when a suite is checked and when it is replayed. A date
     without a zone is UTC, never the host's zone, so the commit IDs are the same everywhere."""
     when = datetime.fromisoformat(text)
-    return when if when.tzinfo is not None else when.replace(tzinfo=timezone.utc)
+    when = when if when.tzinfo is not None else when.replace(tzinfo=timezone.utc)
+    # Git records commit times from 1970 and reads written dates only up to the end of 2099.
+    if not 1970 <= when.astimezone(timezone.utc).year <= 2099:
+        raise ValueError("outside the years 1970 to 2099")
+    return when
 
 
 def check_case(case, where):
