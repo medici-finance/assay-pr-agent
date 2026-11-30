@@ -258,6 +258,8 @@ def scope(files, title, description):
         return None, (f"the change has more than {SCOPE_FILES} source files or {SCOPE_ALL_FILES} files in all, or the "
                       f"description more than {SCOPE_WORDS} distinct words, past the check's bound")
     named_paths = [path for path in candidates if named(path, mentioned)]
+    # Only a named source file lets the check apply. A test file named alone gives it no source area to measure
+    # against: a fix to a flaky test_scheduler would list the helper it changed as out of scope.
     if not named_paths:
         return None, "the title and description name none of the changed source files"
     # Any named file below the root marks its area, a file the broad test match set aside included.
@@ -350,7 +352,8 @@ def placeholder_body(node, comments, outer_abstract):
     if len(body) != 1:
         return None
     statement = body[0]
-    notes = [docstring or "", *(text for line, text in comments.items() if node.lineno <= line <= node.end_lineno)]
+    # Comments are indexed by line, so each function reads only the lines of its own body.
+    notes = [docstring or "", *filter(None, (comments.get(line) for line in range(node.lineno, node.end_lineno + 1)))]
     if isinstance(statement, ast.Pass):
         annotation = ast.unparse(node.returns) if node.returns is not None else ""
         # An annotation that admits None, or a forward reference read as text, makes no promise to check.
@@ -410,18 +413,89 @@ def python_run(rows, start, end, whole_file):
     return [(line_of[line], kind) for line, kind in sorted(results.items()) if line in line_of]
 
 
-def quoted_elsewhere(value):
-    """Whether a row holds a triple quote anywhere but where a docstring or string opens or closes: inside an
-    ordinary string or a comment it would upset the count, so the rows after it are not read."""
-    text = value.strip()
-    for mark in ('"""', "\'\'\'"):
+TRIPLES = ('"""', "'''")
+STRING_PREFIX = re.compile(r"(?i)(?:^|(?<=\W))(?:rb|br|fr|rf|tr|rt|[rbfut])$")
+# Only what plainly starts an expression: an assignment, a call or a bracket, or a comma. A keyword such as
+# or, return or yield can also end a docstring's prose, and "50%" or "Example:" can end one too, so any of
+# those leaves the role unknown.
+OPENER_BEFORE = re.compile(r"[=(\[{,]$")
+KEYWORD_BEFORE = re.compile(r"(?:^|\W)(?:return|yield|and|or|not|in|is|if|else|lambda|await|assert|from)$")
+HEADER = re.compile(r"^\s*(?:async\s+)?(?:def|class)\b.*:\s*(?:#.*)?$")
+
+
+def quote_role(text, at, previous):
+    """What the triple quote at text[at] does: "open", "close", or None when the row alone cannot say.
+
+    It opens after an assignment, a call, a bracket or a comma (a string prefix such as r, rb or t aside), or
+    as a docstring right under a def or class header. It closes after prose ending in a word that is not a
+    keyword, or a full stop, or at the start of a line when a bracket, comma or dot follows. A comment or
+    another quote before it on the row, a keyword, or anything else makes it None."""
+    raw = text[:at]
+    before = STRING_PREFIX.sub("", raw).rstrip()
+    prefixed = before != raw.rstrip()
+    rest = text[at + 3:].lstrip()
+    if "#" in before or any(quote in before for quote in "\"'"):
+        return None  # The quote may sit in a comment or another string, which only a scan from the start can tell.
+    if before:
+        if prefixed:
+            # A lone r, b or t may end a docstring's prose ("r, g, b"): a prefix counts only after = or (.
+            return "open" if before[-1] in "=(" else None
+        if OPENER_BEFORE.search(before):
+            return "open"
+        if KEYWORD_BEFORE.search(before):
+            return None
+        return "close" if re.search(r"[A-Za-z0-9.!?)\]]$", before) and not re.search(r"=\s*\w+$", before) else None
+    if HEADER.match(previous) and not (rest[:1] and rest[0] in ")]},"):
+        return "open"  # A docstring under its header, even one that starts ".. deprecated::" or "...".
+    if rest[:1] and rest[0] in ")]},.":
+        return "close"
+    return None
+
+
+def starts_inside(kept, mark):
+    """True when the hunk begins inside a `mark` string, False when it begins outside, None when its first such
+    quote cannot say which."""
+    previous = ""
+    for value in kept:
+        text = value.strip()
         at = text.find(mark)
-        while at >= 0:
-            opens_or_closes = at == 0 or at + 3 == len(text) or text[:at].rstrip().endswith(("=", "(", ",", "return"))
-            if not opens_or_closes:
-                return True
-            at = text.find(mark, at + 3)
+        if at >= 0:
+            role = quote_role(text, at, previous)
+            return None if role is None else role == "close"
+        if text:
+            previous = value
     return False
+
+
+def scan_line(line, state):
+    """The string state after one physical line of Python, scanned from `state` (None for code, or the triple
+    quote of an open string). Comments, escapes and one-line strings are honoured. Returns "error" when a
+    one-line string runs past the end of a line that does not continue, which no real Python does."""
+    index, length = 0, len(line)
+    while index < length:
+        if state:
+            end = line.find(state, index)
+            while end > 0 and (len(line[:end]) - len(line[:end].rstrip("\\"))) % 2:
+                end = line.find(state, end + 1)
+            if end < 0:
+                return state
+            state, index = None, end + 3
+            continue
+        char = line[index]
+        if char == "#":
+            return None
+        if char in "\"'":
+            triple = line[index:index + 3]
+            if triple in TRIPLES:
+                state, index = triple, index + 3
+                continue
+            index += 1
+            while index < length and line[index] != char:
+                index += 2 if line[index] == "\\" else 1
+            if index >= length:
+                return "error"  # Open at the end of the line, even continued with a backslash: not followed.
+        index += 1
+    return state
 
 
 def python_stubs(file):
@@ -429,24 +503,45 @@ def python_stubs(file):
     for hunk in hunks(file):
         rows = list(hunk)
         whole_file = file.status == "added" or (hunk.source_start == 0 and hunk.source_length == 0)
-        index, quotes, ambiguous = 0, 0, False
-        while index < len(rows):
-            if not rows[index].is_added:
-                if not rows[index].is_removed:
-                    quotes += rows[index].value.count('"""') + rows[index].value.count("\'\'\'")
-                    ambiguous = ambiguous or quoted_elsewhere(rows[index].value)
+        if whole_file:
+            # The whole content is visible, so each run's string context is the parser's to judge.
+            index = 0
+            while index < len(rows):
+                start = index
+                while index < len(rows) and rows[index].is_added:
+                    index += 1
+                if index > start:
+                    found.extend(python_run(rows, start, index, True))
+                else:
+                    index += 1
+            continue
+        kept = [row.value for row in rows if not row.is_removed]
+        # The first triple quote of each kind tells whether the hunk starts inside such a string: a closing one
+        # means it does, an opening one that it does not; one that could be either leaves the hunk unread.
+        roles = {mark: starts_inside(kept, mark) for mark in TRIPLES}
+        if None in roles.values() or all(roles.values()):
+            continue
+        if any(roles.values()) and all(any(mark in value for value in kept) for mark in TRIPLES):
+            continue  # A closing quote of one kind may sit inside a string of the other kind the hunk opened.
+        state = next((mark for mark, inside in roles.items() if inside), None)
+        index = 0
+        while index < len(rows) and state != "error":
+            row = rows[index]
+            if not row.is_added:
+                if not row.is_removed:
+                    state = scan_line(row.value, state)
                 index += 1
                 continue
             start = index
             while index < len(rows) and rows[index].is_added:
-                quotes += rows[index].value.count('"""') + rows[index].value.count("\'\'\'")
                 index += 1
-            ambiguous_before = ambiguous
-            ambiguous = ambiguous or any(quoted_elsewhere(row.value) for row in rows[start:index])
-            # A run the hunk shows inside an open triple-quoted string is text, such as a code template.
-            opened = (quotes - sum(row.value.count('"""') + row.value.count("\'\'\'") for row in rows[start:index])) % 2
-            if not opened and not ambiguous_before:
-                found.extend(python_run(rows, start, index, whole_file))
+            # A run is read only when it starts outside every string; after a line no real Python could hold,
+            # nothing more in the hunk is read.
+            if state is None:
+                found.extend(python_run(rows, start, index, False))
+            for row in rows[start:index]:
+                if state != "error":
+                    state = scan_line(row.value, state)
     return [{"check": "stub", "path": file.path, "line": line, "kind": kind} for line, kind in found]
 
 
@@ -600,8 +695,10 @@ def check(files, title, description, kind):
         claim = tests_claim(title, description)
         # A deleted test file is not evidence that tests were added or updated.
         present = [f for f in files if f.status not in ("removed", "deleted", "D")]
-        if claim is not None and not any(is_test(f.path) or INLINE_TEST.search(f.patch or "") or f.patch_unavailable
-                                         for f in present):
+        # A removed file's patch can only show removals: only a surviving file without one leaves doubt.
+        unread = any(f.patch_unavailable for f in present)
+        if claim is not None and not unread and not any(is_test(f.path) or INLINE_TEST.search(f.patch or "")
+                                                        for f in present):
             advisories.append({"check": "tests-claimed", "claim": claim[:CLAIM_CHARS],
                                "detail": "The title or description says tests were added or updated, "
                                          "and no changed path looks like a test."})
