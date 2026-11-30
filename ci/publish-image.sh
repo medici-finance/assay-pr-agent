@@ -41,26 +41,31 @@ if [ "$mode" = promote ]; then
     # checkout (actions/checkout's default) cannot show that an older commit is on main.
     unshallow=
     [ "$(git rev-parse --is-shallow-repository)" = true ] && unshallow=--unshallow
-    git fetch --quiet --no-tags $unshallow origin "+refs/heads/main:refs/remotes/origin/main" \
-        "+refs/tags/$REF_NAME:refs/promote/tag"
-    if [ "$(git rev-parse --verify --quiet 'refs/promote/tag^{commit}')" != "$COMMIT_SHA" ]; then
-        echo "tag $REF_NAME does not name $COMMIT_SHA; nothing promoted" >&2
-        exit 1
-    fi
-    if ! git merge-base --is-ancestor "$COMMIT_SHA" refs/remotes/origin/main; then
-        echo "tag $REF_NAME ($COMMIT_SHA) is not on main; nothing promoted" >&2
-        exit 1
-    fi
+    # Checked now and again just before the alias is written: the tag may move during the wait.
+    check_tag() {
+        git fetch --quiet --no-tags $unshallow origin "+refs/heads/main:refs/remotes/origin/main" \
+            "+refs/tags/$REF_NAME:refs/promote/tag"
+        unshallow=
+        if [ "$(git rev-parse --verify --quiet 'refs/promote/tag^{commit}')" != "$COMMIT_SHA" ]; then
+            echo "tag $REF_NAME does not name $COMMIT_SHA; nothing promoted" >&2
+            exit 1
+        fi
+        if ! git merge-base --is-ancestor "$COMMIT_SHA" refs/remotes/origin/main; then
+            echo "tag $REF_NAME ($COMMIT_SHA) is not on main; nothing promoted" >&2
+            exit 1
+        fi
+    }
+    check_tag
 
     host=${IMAGE_REPOSITORY%%/*}
     path=${IMAGE_REPOSITORY#*/}
     registry=${REGISTRY_URL:-https://$host}
     # Registry tokens are short-lived and the wait can be long: a fresh one for each request.
+    # An empty token (a passing token-endpoint error) is retried like a 5xx below.
     fresh_token() {
         token=$(curl -fsS -u "$REGISTRY_USER:$REGISTRY_TOKEN" \
-            "$registry/token?service=$host&scope=repository:$path:pull,push" |
-            sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
-        [ -n "$token" ] || { echo "no registry token" >&2; exit 1; }
+            "$registry/token?service=$host&scope=repository:$path:pull,push" 2>/dev/null |
+            sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p') || token=
     }
     work=$(mktemp -d)
     trap 'rm -rf "$work"' EXIT
@@ -68,17 +73,29 @@ if [ "$mode" = promote ]; then
     accept="$accept,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.docker.distribution.manifest.v2+json"
 
     # main's run may still be building the commit: wait while the registry says "not found".
-    # Any other answer (401, 403, 5xx) ends the run at once.
+    # A refusal (4xx) ends the run at once; a passing error (5xx, no connection, no token) is
+    # retried up to five times in a row.
     deadline=$(( $(date +%s) + ${PROMOTE_WAIT_SECONDS:-7200} ))
+    transient=0
     while :; do
         fresh_token
-        status=$(curl -sS -H "Authorization: Bearer $token" -H "Accept: $accept" -D "$work/headers" \
-            -o "$work/manifest" -w '%{http_code}' "$registry/v2/$path/manifests/sha-$COMMIT_SHA") || status=000
-        [ "$status" = 200 ] && break
-        if [ "$status" != 404 ]; then
-            echo "registry answered $status for $IMAGE_REPOSITORY:sha-$COMMIT_SHA; nothing promoted" >&2
-            exit 1
+        if [ -n "$token" ]; then
+            status=$(curl -sS -H "Authorization: Bearer $token" -H "Accept: $accept" -D "$work/headers" \
+                -o "$work/manifest" -w '%{http_code}' "$registry/v2/$path/manifests/sha-$COMMIT_SHA") || status=000
+        else
+            status=000
         fi
+        [ "$status" = 200 ] && break
+        case $status in
+            404) transient=0 ;;
+            4??) echo "registry answered $status for $IMAGE_REPOSITORY:sha-$COMMIT_SHA; nothing promoted" >&2
+                 exit 1 ;;
+            *) transient=$((transient + 1))
+               if [ "$transient" -gt 5 ]; then
+                   echo "registry answered $status for $IMAGE_REPOSITORY:sha-$COMMIT_SHA six times in a row; nothing promoted" >&2
+                   exit 1
+               fi ;;
+        esac
         if [ "$(date +%s)" -ge "$deadline" ]; then
             echo "$IMAGE_REPOSITORY:sha-$COMMIT_SHA was not published by main in time (main builds only" >&2
             echo "the newest of several quick pushes); nothing promoted" >&2
@@ -94,6 +111,9 @@ if [ "$mode" = promote ]; then
     fi
     kind=$(tr -d '\r' < "$work/headers" | sed -n 's/^[Cc]ontent-[Tt]ype:[[:space:]]*//p' | tail -n 1)
     [ -n "$kind" ] || { echo "registry sent sha-$COMMIT_SHA without a media type; nothing promoted" >&2; exit 1; }
+    check_tag
+    fresh_token
+    [ -n "$token" ] || { echo "no registry token" >&2; exit 1; }
     # The same bytes under the alias: the digest cannot change.
     curl -fsS -X PUT -H "Authorization: Bearer $token" -H "Content-Type: $kind" \
         --data-binary "@$work/manifest" -D "$work/put" -o /dev/null "$registry/v2/$path/manifests/$alias"

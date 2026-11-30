@@ -46,6 +46,8 @@ class FakeRegistry:
         self.token_requests = 0
         self.deny_manifests = False
         self.drop_content_type = False
+        self.transient_failures = 0
+        self.on_missing = None
         registry = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -81,8 +83,13 @@ class FakeRegistry:
                     return self.reply(401 if ref else 404)
                 if registry.deny_manifests:
                     return self.reply(403)
+                if registry.transient_failures > 0:
+                    registry.transient_failures -= 1
+                    return self.reply(503)
                 if ref.startswith("sha-") and registry.missing_polls > 0:
                     registry.missing_polls -= 1
+                    if registry.on_missing:
+                        registry.on_missing()
                     return self.reply(404)
                 stored = registry.manifests.get(ref)
                 if stored is None:
@@ -183,6 +190,25 @@ class PromotionTests(unittest.TestCase):
         self.assertNotEqual(run.returncode, 0)
         self.assertIn("403", run.stderr)
         self.assertEqual(self.registry.token_requests, 1, "it did not keep polling")
+
+    def test_a_passing_registry_error_is_retried(self):
+        # Over a long wait GHCR answers 5xx now and then; a few in a row are retried.
+        self.publish_sha(self.on_main)
+        self.registry.transient_failures = 2
+        run = self.promote("v1.2.3", self.on_main, PROMOTE_WAIT_SECONDS="10")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("v1.2.3", self.registry.manifests)
+
+    def test_a_tag_moved_during_the_wait_is_not_promoted(self):
+        # The tag is checked again just before the alias is written.
+        self.publish_sha(self.on_main)
+        self.registry.missing_polls = 1
+        self.registry.on_missing = lambda: subprocess.run(
+            ["git", "--git-dir", self.origin, "tag", "-f", "v1.2.3", self.off_main], check=True, capture_output=True)
+        run = self.promote("v1.2.3", self.on_main, PROMOTE_WAIT_SECONDS="10")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("does not name", run.stderr)
+        self.assertEqual(self.registry.puts, [])
 
     def test_a_manifest_without_a_media_type_is_refused(self):
         self.publish_sha(self.on_main)

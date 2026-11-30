@@ -5,8 +5,6 @@ import importlib.util
 import json
 import os
 import re
-import subprocess
-import tempfile
 import threading
 import unittest
 from pathlib import Path
