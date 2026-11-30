@@ -148,8 +148,17 @@ def record(db, project, number, comment, kind, actor, created, *, acknowledge=Fa
         return True
 
 
-def reconcile_open(db, project, numbers, complete):
-    """Remember closure independently of preference and command dedupe rows."""
+def closure_candidates(db, project, numbers):
+    """Changes recorded as open that a complete listing no longer shows."""
+    return {row[0] for row in db.execute("""SELECT number FROM automatic_review_conversations
+                                            WHERE project=? AND is_open=1""", (project.key,))} - set(numbers)
+
+
+def reconcile_open(db, project, numbers, complete, *, confirmed=None):
+    """Remember closure independently of preference and command dedupe rows.
+
+    confirmed, when given, is the set of missing changes whose own state read showed them closed:
+    only those are closed. A change a listing left out but that is still open keeps its setting."""
     with db:
         db.execute("BEGIN IMMEDIATE")
         previous = {row[0] for row in db.execute("""SELECT number FROM automatic_review_conversations
@@ -158,17 +167,24 @@ def reconcile_open(db, project, numbers, complete):
                           VALUES (?, ?, 1) ON CONFLICT(project, number) DO UPDATE SET is_open=1""",
                        [(project.key, number) for number in numbers - previous])
         if complete:
-            closed = [(project.key, number) for number in previous - numbers]
+            missing = previous - numbers
+            closed = [(project.key, number) for number in (missing if confirmed is None else missing & confirmed)]
             # -1: the reopened conversation has not been read yet. Its first read sets the boundary.
             db.executemany("""UPDATE automatic_review_conversations SET is_open=0, needs_boundary=1,
                               note_high_water=-1 WHERE project=? AND number=?""", closed)
             db.executemany("DELETE FROM automatic_review_preferences WHERE project=? AND number=?", closed)
-            # These commands were observed during a known, now-closed conversation. Their
-            # ordering is established independently of either clock or timestamp resolution.
-            db.executemany("""INSERT OR IGNORE INTO requests (project, number, comment, status)
-                              SELECT project, number, comment, 'ignored' FROM automatic_review_unverified
-                              WHERE project=? AND number=?""", closed)
-            db.executemany("DELETE FROM automatic_review_unverified WHERE project=? AND number=?", closed)
+            # Commands not yet verified stay pending. They predate the closure, so once verified after a
+            # reopening they fall at or below its boundary and count as undecided: a stop still pauses.
+
+
+def supersedes(db, project, number, comment, listed):
+    """Whether the stored setting is certainly newer than an unresolved command.
+
+    listed is the command's creation time as the conversation list gives it, in whole seconds. The
+    command is older by both orders a newer command can win by: its comment ID and its creation time."""
+    row = db.execute("""SELECT comment, created FROM automatic_review_preferences
+                        WHERE project=? AND number=?""", (project.key, number)).fetchone()
+    return bool(row) and comment < row[0] and listed + 1 <= row[1]
 
 
 def effective(project, preference):

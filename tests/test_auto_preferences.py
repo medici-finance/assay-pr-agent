@@ -17,6 +17,7 @@ import httpx
 from cursor_pr import auto_preferences, cli, context, gitlab_note
 from cursor_pr.config import AutoReview, project_from
 from cursor_pr.discovery import auto_preference_commands, poll_project, refresh_auto_preferences
+from cursor_pr.discovery import change_closed as read_change_closed  # Before setUp replaces it.
 from cursor_pr.poll import Jobs, cycle, verify_deferred_preferences
 from cursor_pr.source import ReviewError
 
@@ -34,6 +35,10 @@ class AutomaticPreferenceTests(unittest.TestCase):
             requester_ids=[9], auto_review=dict(mode="manual", contributors=[7], target_branches=["main"])))
         self.jobs = Jobs(self.state)
         self.since = {self.project.key: self.jobs.activated(self.project.key)}
+        # A change a complete listing leaves out is closed unless a test says otherwise.
+        closed = patch("cursor_pr.discovery.change_closed", return_value=True)
+        self.change_closed = closed.start()
+        self.addCleanup(closed.stop)
 
     def note(self, kind, comment, *, actor=9, at=None, project=None, **changes):
         project = project or self.project
@@ -405,7 +410,8 @@ class AutomaticPreferenceTests(unittest.TestCase):
         self.jobs.enqueue_automatic(project.key, 3, HEAD, once=False)
         job = self.jobs.next()
         args = SimpleNamespace(forge_project=project, own_row=True, queue=self.jobs.path, request=job)
-        with patch("cursor_pr.discovery.comment_threads", return_value=({3: [self.note("/review unsubscribe", 2)]}, True)):
+        with patch("cursor_pr.discovery.comment_threads", return_value=({3: [self.note("/review unsubscribe", 2)]}, True)), \
+                patch.dict(os.environ, CURSOR_REVIEW_ACKNOWLEDGE="1"):
             with self.assertRaisesRegex(ReviewError, "disabled"):
                 cli.check_automatic_commands(args)
         self.assertIsNotNone(self.jobs.owed((project.key, 3, 2)))
@@ -534,6 +540,95 @@ class AutomaticPreferenceTests(unittest.TestCase):
         model.assert_not_called()
         publish.assert_not_called()
         self.assertFalse(self.jobs.automatic_spent(project.key, 3))
+
+    def test_listing_that_omits_a_still_open_change_keeps_its_stop(self):
+        project = replace(self.project, auto_review=replace(self.project.auto_review, mode="on-push"))
+        self.tick([self.note("/review unsubscribe", 1)], project=project)
+        self.assertEqual(("stopped", 9), self.jobs.auto_preference(project, 3))
+        for state in (False, None):  # The change's own read says open, or cannot be made.
+            self.change_closed.return_value = state
+            with patch("cursor_pr.discovery.open_changes", return_value=([], True)):
+                poll_project(project, self.jobs, self.since[project.key])
+            self.assertEqual(("stopped", 9), self.jobs.auto_preference(project, 3))
+            with closing(sqlite3.connect(self.jobs.path)) as db:
+                self.assertFalse(auto_preferences.boundary_pending(db, project, 3))
+        self.change_closed.return_value = True
+        with patch("cursor_pr.discovery.open_changes", return_value=([], True)):
+            poll_project(project, self.jobs, self.since[project.key])
+        self.assertIsNone(self.jobs.auto_preference(project, 3))
+
+    def test_change_state_read_decides_closure(self):
+        url = self.project.change_url(3)
+        cases = [(dict(url=url, state="open"), False), (dict(url=url, state="opened"), False),
+                 (dict(url=url, state="closed"), True), (dict(url=url, state="merged"), True),
+                 (dict(url=url), None), (dict(url=url + "0", state="closed"), None)]
+        for answer, expected in cases:
+            with self.subTest(answer=answer), patch("cursor_pr.discovery.run_forge", return_value=answer) as read:
+                self.assertIs(expected, read_change_closed(self.project, 3))
+                read.assert_called_once_with("change", self.project, numbers=[3], timeout=5)
+        with patch("cursor_pr.discovery.run_forge", side_effect=ReviewError("gone")), \
+                self.assertLogs("cursor_pr.discovery", level="WARNING"):
+            self.assertIsNone(read_change_closed(self.project, 3))
+
+    def test_stop_unverified_at_closure_is_undecided_after_reopening(self):
+        project = project_from(dict(provider="gitlab", url="https://gitlab.com/acme/api", checkout=str(self.state),
+            requester_ids=[9], auto_review=dict(mode="on-push", contributors=[7], target_branches=["main"])))
+        since = self.since[project.key] = self.jobs.activated(project.key)
+        stop = self.note("/review unsubscribe", 1, project=project)
+        with closing(sqlite3.connect(self.jobs.path)) as db:
+            auto_preferences.reconcile_open(db, project, {3}, True)
+            with patch("cursor_pr.discovery.exact_gitlab_time", side_effect=httpx.ConnectError("timed out")), \
+                    self.assertLogs("cursor_pr.discovery", level="ERROR"):
+                auto_preference_commands(project, 3, [stop], db, since)
+            auto_preferences.reconcile_open(db, project, set(), True)  # Confirmed closed.
+            auto_preferences.reconcile_open(db, project, {3}, True)    # Reopened.
+            with patch("cursor_pr.discovery.exact_gitlab_time", return_value=since.timestamp() + 1):
+                auto_preference_commands(project, 3, [stop], db, since)
+        self.assertEqual("auto-retry-unsubscribe", self.jobs.tier((project.key, 3, 1)))
+        self.assertEqual("undecided", self.jobs.auto_preference(project, 3)[0])
+        self.assertEqual("manual", self.jobs.auto_mode(project, 3))
+
+    def test_newer_confirmed_subscribe_is_not_blocked_by_an_older_unresolvable_command(self):
+        project = project_from(dict(provider="gitlab", url="https://gitlab.com/acme/api", checkout=str(self.state),
+            requester_ids=[9], auto_review=dict(mode="manual", contributors=[7], target_branches=["main"])))
+        since = self.since[project.key] = self.jobs.activated(project.key)
+        old = self.note("/review unsubscribe", 1, project=project)
+        fresh = self.note("/review subscribe", 5, project=project)
+        same_second = self.note("/review unsubscribe", 6, project=project, at=5)
+
+        def verify(_project, _number, note, _since, **_):
+            if note["databaseId"] in (1, 6):
+                raise ReviewError("note read failed")
+            return since.timestamp() + 5.5
+
+        with patch("cursor_pr.discovery.comment_threads", return_value=({3: [old, fresh]}, True)), \
+                patch("cursor_pr.discovery.exact_gitlab_time", side_effect=verify), \
+                closing(sqlite3.connect(self.jobs.path)) as db, self.assertLogs("cursor_pr.discovery", level="ERROR"):
+            self.assertTrue(refresh_auto_preferences(project, 3, db, since))
+        self.assertEqual(("subscribed", 9), self.jobs.auto_preference(project, 3))
+        # A command that could be newer than the setting still holds the review back.
+        with patch("cursor_pr.discovery.comment_threads", return_value=({3: [old, fresh, same_second]}, True)), \
+                patch("cursor_pr.discovery.exact_gitlab_time", side_effect=verify), \
+                closing(sqlite3.connect(self.jobs.path)) as db, self.assertLogs("cursor_pr.discovery", level="ERROR"):
+            self.assertFalse(refresh_auto_preferences(project, 3, db, since))
+
+    def test_child_records_acknowledgements_only_when_the_poller_does(self):
+        project = replace(self.project, auto_review=replace(self.project.auto_review, mode="on-push"))
+        self.jobs.enqueue_automatic(project.key, 3, HEAD, once=False)
+        job = self.jobs.next()
+        args = SimpleNamespace(forge_project=project, own_row=True, queue=self.jobs.path, request=job)
+        with patch("cursor_pr.discovery.comment_threads", return_value=({3: [self.note("/review unsubscribe", 2)]}, True)), \
+                patch.dict(os.environ, CURSOR_REVIEW_ACKNOWLEDGE="0"):
+            with self.assertRaisesRegex(ReviewError, "disabled"):
+                cli.check_automatic_commands(args)
+        self.assertIsNone(self.jobs.owed((project.key, 3, 2)))
+        from cursor_pr.poll import run_review
+        result = json.dumps(dict(state="reviewed", publication="posted-or-already-present"))
+        for acknowledge, flag in ((False, "0"), (True, "1")):
+            with patch("cursor_pr.poll.history.interval", return_value=0), \
+                    patch("cursor_pr.poll.supervised", return_value=result) as child:
+                run_review(project, 3, self.state, "regular", 0, automatic_pin=HEAD, acknowledge=acknowledge)
+            self.assertEqual(flag, child.call_args.kwargs["env"]["CURSOR_REVIEW_ACKNOWLEDGE"])
 
     def test_retarget_during_prepublication_command_refresh(self):
         # A later commit on the same target branch is no reason to refuse (the review stays bound to the

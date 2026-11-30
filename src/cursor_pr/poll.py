@@ -212,7 +212,10 @@ class Jobs:
         with closing(sqlite3.connect(self.path)) as db:
             return auto_preferences.mode(db, project, number)
 
-    def subscribed_changes(self, project, numbers, complete=None):
+    # Missing changes whose state is read per cycle before their stored settings are dropped.
+    CLOSURE_READS = 8
+
+    def subscribed_changes(self, project, numbers, complete=None, *, confirm=None):
         open_numbers = set(numbers)
         if complete:
             self.deferred_note_cursors = {
@@ -221,7 +224,13 @@ class Jobs:
             }
         with closing(sqlite3.connect(self.path)) as db:
             if complete is not None:
-                auto_preferences.reconcile_open(db, project, open_numbers, complete)
+                confirmed = None
+                if complete and confirm is not None:
+                    # A listing can leave out a change that is still open. Its own state read decides,
+                    # outside the transaction; one that cannot be read stays open until a later cycle.
+                    missing = sorted(auto_preferences.closure_candidates(db, project, open_numbers))
+                    confirmed = {number for number in missing[:self.CLOSURE_READS] if confirm(number) is True}
+                auto_preferences.reconcile_open(db, project, open_numbers, complete, confirmed=confirmed)
             preferences = db.execute("""SELECT number, preference, actor FROM automatic_review_preferences
                                       WHERE project=?""", (project.key,)).fetchall()
         return {number for number, preference, actor in preferences
@@ -513,7 +522,7 @@ def review_options(project, state, tier, private_budget=None):
 
 
 def run_review(project, number, state, tier="regular", comment=None, *, private_head=None, private_budget=None,
-               automatic_pin=None, with_head=False):
+               automatic_pin=None, with_head=False, acknowledge=False):
     address = f"{project.slug}#{number}"
     argv = [sys.executable, "-I", "-m", "cursor_pr.cli", "--repo", str(project.checkout),
             "--change", address, "--expected-change-url", project.change_url(number),
@@ -547,6 +556,8 @@ def run_review(project, number, state, tier="regular", comment=None, *, private_
     if private_head is not None:
         env["REVIEW_FORGE_STATUS"] = "0"
     env["CURSOR_REVIEW_POLLER_CHILD"] = "1"
+    # Whether the poller acknowledges commands, so a command the child records first is treated alike.
+    env["CURSOR_REVIEW_ACKNOWLEDGE"] = "1" if acknowledge else "0"
     env["REVIEW_STATE_DIR"] = str(state)
     policy = project.auto_review
     env["REVIEW_FORGE_PROJECT"] = json.dumps(dict(provider=project.provider, url=project.url,
@@ -847,7 +858,8 @@ def run_automatic(projects, automatic_numbers, state, jobs, setup_changed, *, si
                 verified = refresh_auto_preferences(project, number, db, activated, acknowledge=acknowledge)
             if verified and not setup_changed() and jobs.auto_mode(project, number) != "manual":
                 tier = project.default_tier
-                status = run_review(project, number, state, tier, comment, automatic_pin=jobs.automatic_pin(job))
+                status = run_review(project, number, state, tier, comment, automatic_pin=jobs.automatic_pin(job),
+                                    **({"acknowledge": True} if acknowledge else {}))
     except Exception:
         status = "failed"
         log.exception("Automatic review failed for %s #%d", key, number)
