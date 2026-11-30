@@ -5,6 +5,7 @@ from dataclasses import replace
 from pathlib import Path
 import os
 import subprocess
+import time
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -382,6 +383,14 @@ class AutomaticReviewTests(unittest.TestCase):
         self.assertFalse(self.jobs.automatic_spent(project.key, 3))
         monthly.assert_not_called()
         provider.assert_not_called()
+
+    def test_discovery_leaves_a_read_it_has_no_time_for_to_the_next_cycle(self):
+        # A read started with a few milliseconds left only times out; the change keeps its turn.
+        with patch("cursor_pr.discovery.automatic_head", return_value=HEAD) as eligible:
+            discover_automatic(self.project, [1, 2], self.jobs, deadline=time.monotonic() + 0.5)
+            eligible.assert_not_called()
+            discover_automatic(self.project, [1, 2], self.jobs)
+            self.assertEqual([call.args[1] for call in eligible.call_args_list], [1, 2])
 
     def test_discovery_rotates_and_manual_jobs_have_priority(self):
         with patch("cursor_pr.discovery.automatic_head", return_value=HEAD) as eligible:

@@ -81,6 +81,10 @@ def open_changes(project):
     return numbers, complete
 
 
+# The least time worth starting an eligibility read with.
+AUTOMATIC_READ_MIN_SECONDS = 1
+
+
 def automatic_head(project, number, *, timeout=5):
     """Return an eligible current head. No forge read is made in manual mode."""
     if project.auto_review.mode == "manual":
@@ -100,8 +104,8 @@ def discover_automatic(project, numbers, jobs, *, deadline=None):
     once = project.auto_review.mode == "once-when-ready"
     for number in order[:16]:
         remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
+        if remaining < AUTOMATIC_READ_MIN_SECONDS:
+            break  # Too little time for a read: the change keeps its turn for the next cycle.
         jobs.automatic_cursor[project.key] = number
         if once and jobs.automatic_spent(project.key, number):
             continue
