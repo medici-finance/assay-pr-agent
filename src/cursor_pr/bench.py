@@ -22,6 +22,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import statistics
 import subprocess
@@ -59,7 +60,8 @@ FROZEN = datetime(2026, 1, 1, tzinfo=timezone.utc)
 AUTHOR = "Bench <bench@example.invalid>"
 # What a review process keeps from the operator's environment. Everything else, every forge token and
 # setting among it, is left out: the replay could not reach a forge even if a code path tried.
-KEPT = ("HOME", "PATH", "LANG", "LC_ALL", "TMPDIR", "SSL_CERT_FILE", "HTTPS_PROXY", "NO_PROXY", "XDG_CONFIG_HOME")
+KEPT = ("HOME", "PATH", "LANG", "LC_ALL", "TMPDIR", "SSL_CERT_FILE", "XDG_CONFIG_HOME", "HTTPS_PROXY", "HTTP_PROXY",
+        "ALL_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "all_proxy", "no_proxy")
 # What --real adds: the provider, its login or key, and the review settings that size a review. No
 # forge, publication or feature toggle is passed: the run's own options decide which advisories run.
 PROVIDER_SETTINGS = ("REVIEW_PROVIDER", "REVIEW_MODEL", "REVIEW_AUTH_MODE", "REVIEW_LOGIN_PROFILE", "REVIEW_LOGIN_DIR",
@@ -142,6 +144,14 @@ def check_case(case, where):
         for name in names:
             if not safe_path(name):
                 raise BenchError(f"{where}: unsafe file path {name!r}")
+        present = set()
+        for entry in [*files.get("history", []), {"files": files["base"]}, {"files": files["head"],
+                                                                          "removed": files.get("removed", [])}]:
+            present |= set(entry["files"])
+            for name in entry.get("removed", []):
+                if name not in present or name in entry["files"]:
+                    raise BenchError(f"{where}: removed file {name!r} is not there to remove")
+                present.discard(name)
 
 
 def load_suite(directory):
@@ -225,9 +235,11 @@ def imported_row(row, entry, path):
 
 
 def git(repo, *args, env=None, check=True):
+    # No GIT_DIR, GIT_INDEX_FILE or the like from a hook that started the bench: every command acts on `repo`.
+    inherited = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
     base = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"}
     result = subprocess.run(["git", "-C", str(repo), "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args],
-                            capture_output=True, text=True, env={**os.environ, **base, **(env or {})}, timeout=120)
+                            capture_output=True, text=True, env={**inherited, **base, **(env or {})}, timeout=120)
     if check and result.returncode:
         raise Unavailable(f"git {args[0]} failed: {result.stderr.strip()[:300]}")
     return result.stdout.strip()
@@ -289,6 +301,8 @@ def materialize(case, directory, repositories):
         for sha in (base, head):
             if git(repo, "cat-file", "-t", sha, check=False) != "commit":
                 raise Unavailable(f"commit {sha[:12]} is not in repository {spec['repository']!r}")
+        # The head checked out, as a frozen file case has it.
+        git(repo, "checkout", "-q", "--detach", head)
     if case.get("context", {}).get("target_is_default_branch"):
         # The base as the default branch, as a fetch of origin would leave it: the security review reads
         # its trust boundary from there.
@@ -306,8 +320,7 @@ def self_repository(suite):
 # Running one case through one command
 
 
-SHIM = """#!{python}
-import json, pathlib, sys
+SHIM = """import json, pathlib, sys
 prompt = sys.stdin.read()
 store = pathlib.Path({store!r})
 data = json.loads(store.read_text())
@@ -390,8 +403,11 @@ def run_case(case, label, stub, command, options, workdir, allowance):
         if options.mode == "stub":
             store = directory / "answers.json"
             store.write_text(json.dumps({"answers": stub_answers(stub, command), "next": 0}))
+            script = directory / "provider.py"
+            script.write_text(SHIM.format(store=str(store)))
+            # A shell wrapper, so an interpreter path with spaces or past the shebang limit still runs.
             shim = shim_dir / "cursor-agent"
-            shim.write_text(SHIM.format(python=sys.executable, store=str(store)))
+            shim.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(script))} \"$@\"\n")
             shim.chmod(0o700)
         argv = ["cursor-review", "--repo", str(repo), "--cache-dir", str(cache), "--base", base, "--head", head,
                 *COMMANDS[command]]
@@ -453,10 +469,15 @@ def run_case(case, label, stub, command, options, workdir, allowance):
         if not isinstance(report, dict):
             record.update(outcome="failed", reason=(err.getvalue().strip() or "no report")[-500:])
             return score(record, None, label)
-        record.update(outcome=report.get("state", "failed"), **observed(report))
-        if report.get("error"):
-            record["reason"] = str(report["error"])[:500]
-        return score(record, report, label)
+        try:
+            record.update(outcome=report.get("state", "failed"), **observed(report))
+            if report.get("error"):
+                record["reason"] = str(report["error"])[:500]
+            return score(record, report, label)
+        except (AttributeError, TypeError, KeyError, ValueError) as error:
+            # A report of an unexpected shape fails this run alone.
+            record.update(outcome="failed", reason=f"unreadable report: {type(error).__name__}")
+            return score(record, None, label)
     finally:
         shutil.rmtree(directory, ignore_errors=True)
 
@@ -582,9 +603,11 @@ def advisory_rows(report, kind):
     if kind == "history-signals":
         result = report.get("history_signals")
         return None if not result or result.get("state") != "complete" else list(result.get("advisories", []))
-    key = "pre_existing_advisories" if kind == "pre-existing-scanner" else "pre_existing_model_advisories"
-    result = report.get(key)
-    return None if result is None or result.get("state") in ("omitted",) else list(result.get("items", []))
+    if kind == "pre-existing-scanner":
+        result = report.get("pre_existing_advisories")
+        return None if not isinstance(result, dict) else list(result.get("items", []))
+    result = report.get("pre_existing_model_advisories")
+    return None if not result or result.get("state") != "complete" else list(result.get("items", []))
 
 
 def field_value(item, key):
@@ -632,7 +655,9 @@ def score(record, report, label):
         record["assertions"] = {"passed": sum(results), "failed": len(results) - sum(results),
                                 "failures": [row["field"] for row, ok in zip(rows, results) if not ok]}
     advisories = {}
-    for kind in ADVISORIES:
+    # The advisories belong to a defect review: a security or visual run never holds them, so it is not
+    # counted as one that missed them.
+    for kind in ADVISORIES if command in TIERS else ():
         expected = label.get("advisories", {}).get(kind)
         if expected is None:
             continue
@@ -889,6 +914,7 @@ def run_suite(args):
                                  pre_existing_advisories=args.pre_existing_advisories,
                                  repositories=repositories, cache_dir=args.cache_dir.resolve() if args.cache_dir else None)
     wanted = args.commands or list(COMMANDS)
+    started = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     # Read before any replay: a malformed external file must not cost a real run's spend.
     external = [(name, external_runs(suite, name, directory, wanted)) for name, directory in args.external]
     runs = []
@@ -911,7 +937,7 @@ def run_suite(args):
                         "monthly_allowance": monthly, "cache": "reused" if args.cache_dir else "fresh",
                         "max_input_tokens": args.max_input_tokens},
             "estimated_input_tokens_sent": allowance.spent,
-            "started": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "started": started, "finished": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "runs": runs, "scorecard": scorecard(runs, args.price)}
 
 
@@ -933,13 +959,19 @@ def compare(baseline, candidate):
     if baseline["suite"]["digest"] != candidate["suite"]["digest"]:
         raise BenchError("the two results replayed different rosters (split, version, cases or labels): "
                          "rerun the baseline on the candidate's roster before comparing")
+    replayed = [sorted({(run["case"], run["command"]) for run in results["runs"]}) for results in (baseline, candidate)]
+    if replayed[0] != replayed[1]:
+        raise BenchError("the two results replayed different cases or commands: run both with the same --case "
+                         "and --command selection before comparing")
     rows = {}
     for name in sorted(set(baseline["scorecard"]) | set(candidate["scorecard"])):
         old, new = flat(baseline["scorecard"].get(name, {})), flat(candidate["scorecard"].get(name, {}))
         rows[name] = {key: {"baseline": old.get(key), "candidate": new.get(key)}
                       for key in sorted(set(old) | set(new)) if old.get(key) != new.get(key)}
-    return {"roster": baseline["suite"]["digest"], "baseline": {"mode": baseline["mode"], "agent_version": baseline["agent_version"]},
-            "candidate": {"mode": candidate["mode"], "agent_version": candidate["agent_version"]}, "changes": rows}
+    side = lambda results: {"mode": results["mode"], "agent_version": results["agent_version"],  # noqa: E731
+                            "options": results.get("options")}
+    return {"roster": baseline["suite"]["digest"], "baseline": side(baseline), "candidate": side(candidate),
+            "changes": rows}
 
 
 def write_out(directory, results):
@@ -963,9 +995,14 @@ def main(argv=None):
         if args.out and args.out.exists() and (not args.out.is_dir() or any(args.out.iterdir())):
             raise BenchError(f"{args.out} is not an empty directory: choose a new directory for each run")
         results = run_suite(args)
-        if args.out:
-            write_out(args.out, results)
         sys.stdout.write(markdown(results))
+        if args.out:
+            try:
+                write_out(args.out, results)
+            except (OSError, BenchError) as err:
+                # The replay is done and may have been paid for: its results go to standard output instead.
+                print(json.dumps(results, indent=1, sort_keys=True))
+                raise BenchError(f"could not write {args.out} ({err}); the results are printed above") from None
         return 0
     except BenchError as err:
         print(f"review-bench: {err}", file=sys.stderr)

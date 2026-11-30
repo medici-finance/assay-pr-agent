@@ -212,6 +212,34 @@ class StubRunTests(unittest.TestCase):
         failed = next(r for r in results["runs"] if r["case"] == "clash")
         self.assertIn("could not build the case", failed["reason"])
 
+    def test_a_removed_file_that_is_not_there_is_a_suite_error(self):
+        for files in ({"base": {"a.py": "x"}, "head": {}, "removed": ["b.py"]},
+                      {"base": {"a.py": "x"}, "head": {"a.py": "y"}, "removed": ["a.py"]},
+                      {"history": [{"message": "m", "files": {}, "removed": ["a.py"]}], "base": {}, "head": {}}):
+            with self.subTest(files=files), tempfile.TemporaryDirectory() as tmp:
+                write_suite(tmp, [case("a", source={"files": files})], [label("a")])
+                with self.assertRaisesRegex(bench.BenchError, "not there to remove"):
+                    bench.load_suite(tmp)
+
+    def test_a_stub_run_works_from_an_interpreter_path_with_a_space(self):
+        suite = bench.load_suite(DEVELOPMENT)
+        with tempfile.TemporaryDirectory() as tmp:
+            link = Path(tmp) / "a python" / "python3"
+            link.parent.mkdir()
+            link.symlink_to(os.path.realpath(__import__("sys").executable))
+            with patch("sys.executable", str(link)):
+                record = bench.run_case(suite.cases["regular-off-by-one"], suite.labels["regular-off-by-one"],
+                                        suite.stubs["regular-off-by-one"], "regular", options(), tmp, bench.Allowance(None))
+        self.assertEqual((record["outcome"], record["score"]["tp"]), ("reviewed", 1))
+
+    def test_advisories_are_scored_only_on_defect_reviews(self):
+        expected = label("a", advisories={"claim-checks": [{"check": "tests-claimed"}], "history-signals": []})
+        for command in ("security", "visual"):
+            self.assertNotIn("advisories", bench.score({"command": command}, {"findings": []}, expected))
+        lane = {"pre_existing_model_advisories": {"state": "planned", "items": []}}
+        self.assertIsNone(bench.advisory_rows(lane, "pre-existing-model"))
+        self.assertEqual(bench.advisory_rows({"pre_existing_advisories": {"items": [1]}}, "pre-existing-scanner"), [1])
+
     def test_a_dateless_history_and_a_naive_date_give_the_same_commits_everywhere(self):
         row = case("dated", source={"files": {"history": [{"message": "old", "files": {"a.py": "x = 0\n"},
                                                             "date": "2025-12-01T00:00:00"}],
@@ -273,6 +301,23 @@ class IsolationTests(unittest.TestCase):
         for prompt in prompts:
             self.assertNotIn(CANARY, prompt)
             self.assertIn("return x + 1", prompt)
+
+    def test_a_hook_environment_cannot_point_the_build_at_another_repository(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source, base, head, _ = self.source_repository(tmp)
+            before = git(source, "for-each-ref")
+            index = (source / ".git" / "index").read_bytes()
+            row = case("replay", source={"git": {"repository": "origin", "base": base, "head": head}},
+                       context={"target_is_default_branch": True})
+            with patch.dict(os.environ, {"GIT_DIR": str(source / ".git"), "GIT_INDEX_FILE": str(source / ".git" / "index"),
+                                         "GIT_WORK_TREE": str(source)}):
+                repo, _, _ = bench.materialize(row, Path(tmp) / "replay", {"origin": source})
+                files = bench.materialize(case("files"), Path(tmp) / "files", {})[0]
+            self.assertEqual(git(source, "for-each-ref"), before)
+            self.assertEqual((source / ".git" / "index").read_bytes(), index)
+            # A Git case is checked out at its head, as a file case is.
+            self.assertEqual((repo / "a.py").read_text(), "def f(x):\n    return x + 1\n")
+            self.assertEqual((files / "a.py").read_text(), "x = 2\n")
 
     def test_no_forge_credential_or_setting_reaches_a_review(self):
         operator = {"PATH": "/usr/bin", "HOME": "/home/x", "GITHUB_TOKEN": "t", "GH_TOKEN": "t", "GITLAB_TOKEN": "t",
@@ -409,13 +454,16 @@ class ScoringTests(unittest.TestCase):
                          (1, 1, 0.5, 110.0))
 
     def test_compare_refuses_another_roster_and_reports_changes(self):
-        def results(digest, tp):
+        def results(digest, tp, runs=(("a", "regular"),)):
             return {"schema": bench.RESULTS, "suite": {"digest": digest}, "mode": "real", "agent_version": "v",
+                    "runs": [{"case": c, "command": m} for c, m in runs],
                     "scorecard": {"regular": {"tp": tp, "fp": 0, "outcomes": {"reviewed": 1}}}}
         with self.assertRaisesRegex(bench.BenchError, "different rosters"):
             bench.compare(results("x", 1), results("y", 1))
         self.assertEqual(bench.compare(results("x", 1), results("x", 2))["changes"],
                          {"regular": {"tp": {"baseline": 1, "candidate": 2}}})
+        with self.assertRaisesRegex(bench.BenchError, "different cases or commands"):
+            bench.compare(results("x", 1), results("x", 1, runs=(("a", "regular"), ("b", "regular"))))
         old, new = results("x", 1), results("x", 1)
         old["scorecard"]["visual"] = {"assertions": {"passed": 4, "failed": 0}}
         new["scorecard"]["visual"] = {"assertions": {"passed": 3, "failed": 1}}
@@ -441,6 +489,16 @@ class ScoringTests(unittest.TestCase):
                 self.assertEqual(bench.parse_repository("up=../x"), ("up", (Path(tmp) / "../x").resolve()))
             finally:
                 os.chdir(old)
+
+    def test_results_that_cannot_be_written_are_printed(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(bench, "write_out", side_effect=PermissionError("denied")):
+            code, out, err = run("run", "--suite", str(DEVELOPMENT), "--case", "regular-off-by-one",
+                                 "--command", "regular", "--out", str(Path(tmp) / "new"))
+        self.assertEqual(code, 2)
+        self.assertIn("the results are printed above", err)
+        printed = json.loads(out[out.index("\n{") + 1:])
+        self.assertEqual(printed["scorecard"]["regular"]["tp"], 1)
 
     def test_an_out_directory_with_files_is_refused_before_anything_runs(self):
         with tempfile.TemporaryDirectory() as tmp:
