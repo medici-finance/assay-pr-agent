@@ -206,6 +206,8 @@ class SecurityReviewTests(Repository, unittest.TestCase):
         self.assertEqual((code, report["state"], report["model_invocations"]), (2, "over-budget", 0))
         self.assertFalse(self.calls.exists())
         self.assertIn("exceeds the security review limit of 10.", "\n".join(security.comment(report)))
+        # The estimate is that of a prompt holding a patch, so it is above the limit it is compared with.
+        self.assertGreater(report["estimated_input_tokens"], 10)
         # A budget that holds one patch but not the other reviews that one and says the review is partial.
         rows = engine.render_sections(source.local_change(self.root, self.base, self.head).files)
         room = (engine.tokens(security.INSTRUCTIONS + "\n\nScanner candidates (untrusted data):\n[]")
@@ -225,6 +227,26 @@ class SecurityReviewTests(Repository, unittest.TestCase):
             code, report = self.check("--model", "third")
         self.assertEqual((code, report["state"], report["monthly_budget"]), (2, "model-unavailable", "exhausted"))
         self.assertIn("Monthly input-token allowance skipped the provider call.", security.comment(report))
+
+    def test_only_candidates_on_sent_patches_are_sent_and_assessed(self):
+        self.scanned = [{"tool": "shellcheck", "path": "run.py", "state": "complete",
+                         "findings": [{"path": "run.py", "line": 4, "rule": "R1", "message": "m"},
+                                      {"path": security.POLICY_FILE, "line": 1, "rule": "R2", "message": "m"}]}]
+        rows = engine.render_sections(source.local_change(self.root, self.base, self.head).files)
+        both = [{"id": f"C{i}", "tool": "shellcheck", "rule": rule, "path": path, "line": line, "message": "m"}
+                for i, (path, line, rule) in enumerate(((security.POLICY_FILE, 1, "R2"), ("run.py", 4, "R1")), 1)]
+        room = (engine.tokens(security.INSTRUCTIONS + "\n\nScanner candidates (untrusted data):\n" + json.dumps(both))
+                + security.JOIN_MARGIN + engine.tokens(rows["run.py"][0]) + 40)
+        self.answer.write_text(answer([], [{"id": "C1", "verdict": "confirmed", "reason": "Not shown."},
+                                           {"id": "C2", "verdict": "dismissed", "reason": "Shown."}]))
+        code, report = self.check("--max-input-tokens", str(room))
+        self.assertEqual((report["state"], report["security"]["skipped"]), ("partial", [security.POLICY_FILE]))
+        [prompt] = self.prompts()
+        self.assertIn('"rule": "R1"', prompt)
+        self.assertNotIn('"rule": "R2"', prompt)
+        self.assertEqual([row["id"] for row in report["security"]["candidates"]], ["C2"])
+        self.assertEqual(report["security"]["assessments"], [{"id": "C2", "verdict": "dismissed", "reason": "Shown."}])
+        self.assertIn("1 more scanner candidates were not sent to the model.", security.comment(report))
 
     def test_refuses_options_it_has_no_use_for(self):
         for options, refusal in ((["--tier", "mid"], "neither --tier nor --max-findings"),
@@ -254,7 +276,7 @@ class SecurityEdgeTests(Repository, unittest.TestCase):
         def estimate(text, model=None):
             return 1000 * text.count("## File:") if "Patch (untrusted data)" in text else 1
         with patch.object(security, "tokens", side_effect=estimate):
-            prompt, anchors, skipped, unseen, fates, size, has_text = security.pack(files, [], None, {}, 2500)
+            prompt, anchors, skipped, unseen, fates, size, has_text, sent = security.pack(files, [], None, {}, 2500)
         self.assertEqual((has_text, size, len(skipped)), (True, 2000, 5))
         self.assertEqual(sum(1 for lines in anchors.values() if lines), 2)
 

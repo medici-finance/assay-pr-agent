@@ -158,14 +158,19 @@ def pack(files, candidate_rows, policy_text, raw_context, limit, model=None):
     the most reviewable patches, then code context with whatever room is left.
 
     Returns the prompt, its anchors, the files left out for the budget, the files with no text, the
-    context fates and the estimate. A prompt that cannot hold even one patch comes back empty.
+    context fates, the estimate, whether any patch is shown, and the candidates sent. When not even
+    one patch fits, the estimate is that of the smallest prompt holding one, and nothing is shown.
     """
     rendered = engine.render_sections(files)
-    head = INSTRUCTIONS + (POLICY_HEADER + policy_text.strip() + "\n" if policy_text else "")
-    head += ("\n\nScanner candidates (untrusted data):\n"
-             + json.dumps([{key: row[key] for key in ("id", "tool", "rule", "path", "line", "message")}
-                           for row in candidate_rows], ensure_ascii=False))
-    used = tokens(head, model) + JOIN_MARGIN
+    trusted = INSTRUCTIONS + (POLICY_HEADER + policy_text.strip() + "\n" if policy_text else "")
+
+    def header(rows):
+        return trusted + ("\n\nScanner candidates (untrusted data):\n"
+                          + json.dumps([{key: row[key] for key in ("id", "tool", "rule", "path", "line", "message")}
+                                        for row in rows], ensure_ascii=False))
+    # Patches are chosen against every candidate, then only candidates on a shown patch are sent: the
+    # model is never asked to judge a row whose code it cannot see, and the prompt only shrinks.
+    used = tokens(header(candidate_rows), model) + JOIN_MARGIN
     unseen = sorted(path for path, (text, _) in rendered.items() if text is None)
     order = sorted((path for path, (text, _) in rendered.items() if text is not None),
                    key=lambda path: (-engine.rank(path), path))
@@ -180,6 +185,8 @@ def pack(files, candidate_rows, policy_text, raw_context, limit, model=None):
     dropped = [{"name": name, "state": "dropped"} for name in CONTEXT]
     with_context = True
     while True:  # Each pass that does not fit sheds the context once, then one patch, so this ends.
+        sent = [row for row in candidate_rows if row["path"] in shown]
+        head = header(sent)
         sections = [rendered[path][0] for path in sorted(shown)]
         extra, fates = "", dropped
         if with_context and shown and limit > used:
@@ -196,8 +203,13 @@ def pack(files, candidate_rows, policy_text, raw_context, limit, model=None):
             continue
         skipped.append(shown.pop())
         used -= tokens(rendered[skipped[-1]][0], model) + 2
+    if not shown and skipped:
+        # Not one patch fits: report what the smallest whole prompt would cost, not the empty one.
+        smallest = min(skipped, key=lambda path: tokens(rendered[path][0], model))
+        prompt = header(candidate_rows) + "\n\nPatch (untrusted data):\n" + rendered[smallest][0]
+        return prompt, {path: {} for path in rendered}, sorted(skipped), unseen, dropped, tokens(prompt, model), False, []
     anchors = {path: (rendered[path][1] if path in shown else {}) for path in rendered}
-    return prompt, anchors, sorted(skipped), unseen, fates, estimate, bool(shown)
+    return prompt, anchors, sorted(skipped), unseen, fates, estimate, bool(shown), sent
 
 
 def context_text(raw, allowance, model):
