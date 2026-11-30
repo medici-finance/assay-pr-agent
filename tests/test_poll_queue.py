@@ -1232,7 +1232,9 @@ class RequestRowTests(unittest.TestCase):
             with self.subTest(request=request):
                 code, review, err = self.enter("--queue", str(self.queue), "--request", *request)
                 review.assert_not_called()
-                self.assertEqual((code, err), (2, "cursor-review: --request names another change than --change\n"))
+                self.assertEqual((code, err), (2, "cursor-review: --request names another change than --change\n"
+                                                  "cursor-review: review failed: internal project=acme/api change=#3: "
+                                                  "ReviewError\n"))
         with closing(sqlite3.connect(self.queue)) as db:
             self.assertEqual(db.execute("SELECT number, comment, status, head FROM requests ORDER BY rowid").fetchall(),
                              [(3, 81, "started", ""), (4, 82, "started", ""), (3, 83, "started", "")])

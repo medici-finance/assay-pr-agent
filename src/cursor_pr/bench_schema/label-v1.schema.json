@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "review-bench-label/v1",
+  "title": "review-bench label",
+  "description": "What the scorer alone reads about one case: the known defects, the advisories and assertions expected, and post-review data such as the later fix. The reviewer never sees it.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "case"],
+  "properties": {
+    "schema": {"const": "review-bench-label/v1"},
+    "case": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,79}$"},
+    "defects": {
+      "type": "array",
+      "description": "Known defects the change introduced. An empty list makes the case a benign control for the commands it is scored for.",
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["id", "path", "lines"],
+        "properties": {
+          "id": {"type": "string", "minLength": 1, "maxLength": 40},
+          "path": {"type": "string", "minLength": 1, "maxLength": 300},
+          "lines": {"type": "array", "prefixItems": [{"type": "integer", "minimum": 1}, {"type": "integer", "minimum": 1}], "minItems": 2, "maxItems": 2},
+          "severity": {"enum": ["critical", "high", "medium", "low"]},
+          "commands": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"enum": ["regular", "mid", "max", "security", "external"]}},
+          "note": {"type": "string", "maxLength": 4000},
+          "match": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1, "maxLength": 80},
+                    "description": "Terms of which a finding's title, message or rule must name one when it cites lines near, not on, the defect's own lines."}
+        }
+      }
+    },
+    "security": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "candidates": {"type": "object", "additionalProperties": {"type": "string", "minLength": 1, "maxLength": 40}, "description": "The verdict expected for each scanner candidate the review assesses."},
+        "policy": {"type": "string", "minLength": 1, "maxLength": 40, "description": "The expected security.policy.state, such as available or absent."}
+      }
+    },
+    "advisories": {
+      "type": "object", "additionalProperties": false,
+      "description": "Expected advisories by kind. Each entry matches an advisory whose fields hold the same values. A kind left out is not scored for this case; an empty list makes it a benign control.",
+      "properties": {
+        "claim-checks": {"$ref": "#/$defs/expected"},
+        "history-signals": {"$ref": "#/$defs/expected"},
+        "pre-existing-scanner": {"$ref": "#/$defs/expected"},
+        "pre-existing-model": {"$ref": "#/$defs/expected"}
+      }
+    },
+    "assertions": {
+      "type": "object", "additionalProperties": false,
+      "description": "Fixture assertions on a command's JSON report, for commands not scored by bug recall (visual) or for anything a score does not cover.",
+      "propertyNames": {"enum": ["regular", "mid", "max", "security", "visual"]},
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "object", "additionalProperties": false, "required": ["field"],
+          "minProperties": 2, "maxProperties": 2,
+          "properties": {
+            "field": {"type": "string", "minLength": 1, "maxLength": 200},
+            "equals": {},
+            "contains": {},
+            "at_least": {"type": "number"},
+            "at_most": {"type": "number"}
+          }
+        }
+      }
+    },
+    "later_fix": {"type": "object", "description": "Post-review data: the fix, the review thread, anything learnt after the review."},
+    "note": {"type": "string", "maxLength": 4000}
+  },
+  "$defs": {
+    "expected": {"type": "array", "items": {"type": "object", "minProperties": 1, "additionalProperties": {"type": ["string", "integer", "boolean"]}}}
+  }
+}

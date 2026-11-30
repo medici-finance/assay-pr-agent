@@ -20,10 +20,11 @@ cursor-review = "cursor_pr.cli:main"
 cursor-review-usage = "cursor_pr.usage:main"
 cursor-review-laya-examples = "cursor_pr.laya_examples:main"
 cursor-review-rerun = "cursor_pr.native_rerun:main"
+review-bench = "cursor_pr.bench:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-cursor_pr = ["setup.html", "setup.css", "setup.js"]
+cursor_pr = ["setup.html", "setup.css", "setup.js", "bench_schema/*.json"]
 "cursor_pr.vendor" = ["LICENSE.pr-agent", "README.md", "pr_review_prompt.system.txt", "tiktoken/*"]

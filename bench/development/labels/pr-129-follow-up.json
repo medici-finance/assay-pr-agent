@@ -1,0 +1,20 @@
+{
+ "schema": "review-bench-label/v1",
+ "case": "pr-129-follow-up",
+ "defects": [
+  {
+   "id": "D1",
+   "path": "src/cursor_pr/cli.py",
+   "lines": [
+    565,
+    568
+   ],
+   "severity": "low",
+   "note": "The summary row for reclaimed guidance returned before the count of applicable rule files left out was rendered."
+  }
+ ],
+ "later_fix": {
+  "pull_request": 137,
+  "review": "https://github.com/medici-finance/assay-pr-agent/pull/129#issuecomment-7265026860"
+ }
+}

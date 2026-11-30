@@ -1,0 +1,24 @@
+{
+ "schema": "review-bench-case/v1",
+ "id": "pr-117-follow-up",
+ "split": "development",
+ "family": "assay-pr-agent#117",
+ "about": "Head of merged pull request #117 of this repository, whose deployed review raised a finding fixed later. The title is the one the change carried; its description is left out because it was edited after review.",
+ "commands": [
+  "regular",
+  "mid",
+  "max"
+ ],
+ "source": {
+  "git": {
+   "repository": "self",
+   "base": "61921a8616bd2fd9c971691624779e380c1ee8f3",
+   "head": "6a878e9d25a2f7b3ddd20226300d899f6433c2a8"
+  }
+ },
+ "context": {
+  "title": "Set the merge bar by finding severity in AGENTS.md",
+  "target_is_default_branch": true
+ },
+ "history_cutoff": "6a878e9d25a2f7b3ddd20226300d899f6433c2a8"
+}

@@ -71,6 +71,122 @@ class TestsClaimedTests(unittest.TestCase):
         result = claims.check(files, 'Revert "Add tests for the parser"', "Reverts owner/repo#123", "author")
         self.assertEqual(checks(result, "tests-claimed"), [])
 
+    def test_follow_ups_from_164_only_a_surviving_file_without_a_patch_blocks_the_claim(self):
+        # A removed file's patch can only show removals, so its absence leaves no doubt about added tests.
+        removed = [added("src/app/cache.py", "x = 1"), source.File("src/app/old.py", "", "removed", absent=True)]
+        self.assertEqual(len(checks(claims.check(removed, "Fix cache", "Adds regression tests.", "author"),
+                                    "tests-claimed")), 1)
+        kept = [added("src/app/cache.py", "x = 1"), source.File("src/app/big.py", "", "modified", absent=True)]
+        self.assertEqual(checks(claims.check(kept, "Fix cache", "Adds regression tests.", "author"),
+                                "tests-claimed"), [])
+
+    def test_follow_ups_from_164_only_a_test_files_own_name_or_a_source_file_anchors_scope(self):
+        for title, description, files in (
+                ("Fix flaky expiry", "Includes tests.",
+                 [added("tests/test_expiry.py", "x"), added("src/auth/session.py", "x")]),
+                ("Fix flaky expiry", "Includes tests.",
+                 [added("test/expiry.js", "x"), added("src/auth/session.js", "x")]),
+                ("Fix login redirect", "Adds tests.",
+                 [added("accounts/tests.py", "x"), added("accounts/views.py", "x"), added("billing/utils.py", "x")]),
+                ("Fix session expiry", "Updates test_cache.",
+                 [added("src/api/session.py", "x"), added("src/auth/tests/test_session.py", "x"),
+                  added("src/auth/helpers.py", "x")]),
+                ("Fix flaky expiry", "Includes tests.",
+                 [added("__tests__/expiry.js", "x"), added("src/auth/session.js", "x")]),
+                ("Update CI workflow", "Small runner fix.",
+                 [added(".github/workflows/ci.yml", "x"), added("src/app/run.py", "x")]),
+                ("Regenerate protobuf", "Regenerated.",
+                 [added("gen/proto/x_pb2.py", "x"), added("src/app/caller.py", "x")]),
+        ):
+            with self.subTest(title=title):
+                result = claims.check(files, title, description, "author")
+                self.assertEqual(checks(result, "scope"), [])
+
+    def test_follow_ups_from_176_runs_before_a_known_string_opening_are_read(self):
+        # The hunk ends inside a string its last visible row opens: the run above it is known code.
+        patch_text = ("@@ -5,2 +5,4 @@\n+def total(items) -> int:\n+    pass\n" + ' HELP = """\n'
+                      + "     Usage: total ITEMS\n")
+        self.assertEqual(stub_kinds(source.File("app/a.py", patch_text, "modified")),
+                         [("app/a.py", 5, "a new function whose whole body is pass")])
+
+    def test_follow_ups_from_176_a_new_file_with_a_prefixed_string_is_read(self):
+        new = added("app/b.py", 'PATTERN = r"""', "  [a-z]+", '"""', "", "def total(items) -> int:", "    pass")
+        self.assertEqual(stub_kinds(new), [("app/b.py", 5, "a new function whose whole body is pass")])
+        prefixed = ("@@ -1,2 +1,4 @@\n" + ' PATTERN = rb"""x"""\n' + "+def total(items) -> int:\n+    pass\n"
+                    + " X = 1\n")
+        self.assertEqual(stub_kinds(source.File("app/c.py", prefixed, "modified")),
+                         [("app/c.py", 2, "a new function whose whole body is pass")])
+
+    def test_follow_ups_from_176_string_context_cases(self):
+        D = '"' * 3
+        S = "'" * 3
+
+        def hunk(*rows):
+            body = "".join(rows)
+            return f"@@ -1,{sum(not r.startswith('+') for r in rows)} +1,{sum(not r.startswith('-') for r in rows)} @@\n" + body
+
+        cases = {
+            # A bare quote under a def header opens its docstring: the added lines below are text.
+            "opener": hunk(" def parse(text):\n", f"     {D}\n", "+    # TODO: implement streaming\n",
+                           "+    def f() -> int:\n", "+        pass\n"),
+            # The hunk starts inside a template and shows its closer: the added lines above it are text.
+            "closer": hunk(" SQL = 1\n", "+def handler() -> int:\n", "+    pass\n", f" {D})\n", " X = 2\n"),
+            # A closing line whose prose ends in a keyword-like word still closes.
+            "keyword": hunk("+def handler() -> int:\n", "+    pass\n", f"     Raises on error{D}\n", " X = 2\n"),
+            # An even count: the hunk starts inside one string, closes it and opens another.
+            "even": hunk("+def handler() -> int:\n", "+    pass\n", f"     the end.{D}\n", f" HELP = {D}\n",
+                         "     more\n"),
+            # A triple quote inside a one-line string does not open anything.
+            "stray": hunk(f" emit('doc = {D}')\n", f" HELP = {D}\n", "+def f() -> int:\n", "+    pass\n",
+                          f" {D}\n", " X = 1\n"),
+            # A template string's t prefix is a string prefix.
+            "t-string": hunk(f" PROMPT = t{D}\n", "+def f() -> int:\n", "+    pass\n", f" {D}\n", " X = 1\n"),
+            # A closing quote after "50%" cannot be told from an opening one.
+            "percent": hunk("+def f() -> int:\n", "+    pass\n", f"     Defaults to 50%{D}\n", " X = 1\n"),
+            # A string opened after "or" is not taken for a closer.
+            "or": hunk(f' HELP = os.environ.get("HELP_TEXT") or {D}\n', "+def example() -> int:\n", "+    pass\n",
+                       f" {D}\n", " X = 1\n"),
+            # A first quote inside a comment says nothing about where the hunk starts.
+            "comment": hunk(f" # Drop the {D}...{D} wrapper.\n", " def run():\n", f"     {D}\n",
+                            "+    # TODO: implement your parser here\n", f"     {D}\n"),
+            # Docstring prose may end in "yield" right before its closing quote.
+            "yield": hunk("+        # TODO: implement your parser here\n",
+                          f"     Each item is what the step should yield{D}\n", " X = 1\n"),
+            # A closer of one kind inside a string of the other kind the hunk opened.
+            "mixed-kinds": hunk(f" PROMPT = {D}\n", f" Use {S} for code blocks.\n", "+def total(items) -> int:\n",
+                                "+    pass\n", f" {D}\n", " X = 1\n"),
+            # Docstring prose ending in a lone letter that looks like a string prefix.
+            "prefix-prose": hunk("+def f() -> int:\n", "+    pass\n", f"     Returns the channels r, g, b{D}\n",
+                                 " X = 1\n"),
+            # A docstring under a header that opens with a directive.
+            "directive": hunk(" def run():\n", f"     {D}.. deprecated:: 2.0\n", "+def hook() -> int:\n",
+                              "+    pass\n", f" {D}\n", " X = 1\n"),
+            # An escaped quote does not close the string.
+            "escaped": hunk(f" X = {D}\n", f"     write \\{D}\n", "+def f() -> int:\n", "+    pass\n",
+                            f" {D}\n", " Y = 1\n"),
+        }
+        for name, patch_text in cases.items():
+            with self.subTest(name=name):
+                file = source.File("app/a.py", patch_text, "modified")
+                # Each case is a readable patch, so an empty result is the rule's, not a parse failure's.
+                self.assertNotIn("stubs_unchecked", claims.check([file], "", "", "history"))
+                self.assertEqual(stub_kinds(file), [])
+
+    def test_follow_ups_from_164_mixed_triple_quotes_leave_the_hunk_unread(self):
+        patch_text = ('@@ -10,4 +10,6 @@\n     Example:\n+    # TODO: implement parsing\n     """\n'
+                      "     x = " + "'" * 3 + "\n+    # TODO: implement more\n     \n")
+        self.assertEqual(stub_kinds(source.File("app/doc.py", patch_text, "modified")), [])
+
+    def test_follow_ups_from_164_a_named_test_file_alone_does_not_anchor_the_scope_check(self):
+        # Declined finding: a test file anchor gives no source area, so a flaky-test fix would list its helper.
+        for files, title in (([added("tests/test_cache.py", "x = 1"), added("ops/deploy.yaml", "replicas: 3")],
+                              "Fix cache tests"),
+                             ([added("tests/test_scheduler.py", "x"), added("src/app/clock.py", "x")],
+                              "Fix flaky test_scheduler")):
+            with self.subTest(title=title):
+                result = claims.check(files, title, "Updates test_cache.", "author")
+                self.assertEqual((result["scope"], checks(result, "scope")), ("skipped", []))
+
     def test_the_title_can_make_the_claim(self):
         result = claims.check([added("src/app/cache.py", "x = 1")], "Add tests for the cache", "Small fix.", "author")
         self.assertEqual(len(checks(result, "tests-claimed")), 1)
@@ -386,6 +502,39 @@ class StubTests(unittest.TestCase):
         self.assertEqual(stub_kinds(source.File("app/b.py", "@@ -1,2 +1,3 @@\n def f():\n+    # TODO: implement\n     x = 1\n",
                                                 "modified")),
                          [("app/b.py", 2, "a comment marking unfinished work")])
+
+    def test_follow_ups_from_164_comment_lookup_is_per_function(self):
+        # Many short commented functions: each reads only its own comments, so the work stays linear.
+        reads = []
+
+        class Counted(dict):
+            def items(self):
+                for item in super().items():
+                    reads.append(1)
+                    yield item
+
+            def get(self, key, default=None):
+                reads.append(1)
+                return super().get(key, default)
+
+        original = claims.parsed
+
+        def counted(source_text):
+            found = original(source_text)
+            return found and (found[0], Counted(found[1]), found[2])
+
+        lines = []
+        for n in range(2000):
+            lines += [f"def f{n}():  # note {n}", f"    return {n}"]
+        with patch.object(claims, "parsed", side_effect=counted):
+            self.assertEqual(stub_kinds(added("app/many.py", *lines)), [])
+        self.assertLess(len(reads), 50000)
+
+    def test_follow_ups_from_164_a_hunk_starting_inside_a_string_is_not_read(self):
+        # The hunk opens inside a docstring that a visible closing quote ends: the example is text.
+        patch_text = ('@@ -10,3 +10,5 @@\n     Example:\n+    # TODO: implement parsing\n'
+                      "+    raise ValueError('TODO')\n     \"\"\"\n     return 1\n")
+        self.assertEqual(stub_kinds(source.File("app/doc.py", patch_text, "modified")), [])
 
     def test_unreadable_patches_are_disclosed(self):
         missing = source.File("app/a.py", "", "modified", absent=True)

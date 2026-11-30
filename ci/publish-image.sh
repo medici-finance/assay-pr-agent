@@ -75,11 +75,11 @@ docker build --platform "$build_platforms" \
     --build-arg "REVIEW_BUILD_TIMESTAMP=$built_at" \
     -t "$image" "$build_context"
 if [ "$run_suite" = 1 ]; then
-    # Stream the tests, the k8s manifest and the CI files they exercise into the
+    # Stream the tests, the bench suite, the k8s manifest and the CI files they exercise into the
     # running image so this also works with a remote Docker daemon.
     test_archive=$(mktemp)
     trap 'rm -f "$test_archive"' EXIT
-    tar --exclude='__pycache__' -cf "$test_archive" tests k8s ci/capture-prompt.py \
+    tar --exclude='__pycache__' -cf "$test_archive" tests bench k8s ci/capture-prompt.py \
         ci/smoke-laya.py ci/smoke-laya.sh ci/publish-image.sh ci/install-emulation.sh .github/workflows \
         Dockerfile laya-service/Dockerfile compose.yaml compose.shepherd.yaml \
         laya-service/cmd/laya-calibrate/questions.json

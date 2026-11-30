@@ -57,13 +57,23 @@ class RepairTest(unittest.TestCase):
         self.assertEqual(b"", self.git("status", "--porcelain"))
         self.reserve.assert_called_once_with(200)
 
+    def test_an_unavailable_provider_names_its_category(self):
+        refusal = repair.engine.ModelFailure("Codex exited 1", category="provider-quota", detail="usage limit")
+        options = dict(base=self.base, head=self.head, evidence="Expected 42, got 1",
+                       model="fixture", max_input_tokens=6000, reserve=self.reserve, allowed_paths=["value.py"])
+        with patch.object(repair.engine, "invoke", side_effect=refusal), \
+                patch.object(repair.providers, "cursor_account"), patch.object(repair.engine, "tokens", return_value=200):
+            result = repair.propose(self.repo, **options)
+        self.assertEqual((result.status, result.failure), ("unavailable", ("provider-quota", "usage limit")))
+
     def test_a_proposal_names_the_models_the_provider_reported(self):
         self.assertEqual(self.propose().models, ())
         self.reserve.reset_mock()
         # Claude Code reports models in `modelUsage`; the provider is Claude for that call.
         with patch.dict("os.environ", {"REVIEW_PROVIDER": "claude"}):
             result = self.propose(reported={"claude-sonnet-5-5": {"inputTokens": 99}, "`bad`": {}})
-        self.assertEqual((result.status, result.models), ("proposed", ("claude-sonnet-5-5",)))
+        # A name that may not be published still ran: it is withheld whole as a custom model.
+        self.assertEqual((result.status, result.models), ("proposed", ("claude-sonnet-5-5", "custom model")))
 
     def test_excluded_trigger_cannot_fund_edit_to_captured_companion(self):
         self.git("config", "core.filemode", "true")

@@ -40,7 +40,7 @@ from .engine import (MAX_FINDINGS, ModelFailure, fit_verification, merge_finding
 from .source import (AutomaticIneligible, ForgeCommentError, ReviewError, automatic_git_change, automatic_snapshot,
                      ci_refs, classify_absent, commit, forge_change, local_change, open_change, post_comment,
                      receipt_state, replacement_receipt, valid_sha, withheld_identifiers)
-from . import auto_delta, buildinfo, guidance_target, native_rerun, security, visual, walkthrough
+from . import auto_delta, buildinfo, failures, guidance_target, native_rerun, security, visual, walkthrough
 
 
 MAX_DEGRADED_ROWS = 50
@@ -309,17 +309,20 @@ def run_attempt(row, prompt, anchors, args, source, *, cap, timeout, originals=N
                                 limit=cap, timeout=timeout, originals=originals, **options)
     except monthly_budget.Denied as err:
         row.update(state="monthly-budget-skipped", model_invocations=0, budget_reason=str(err))
+        args.failure = failures.first(getattr(args, "failure", None), failures.classify(err))
         return None, str(err), False
     except ModelFailure as err:
         row.update(state="failed", model_invocations=engine.started - before)
         if row["model_invocations"] and err.usage is not None:
             row["model_usage"] = err.usage
-        note_models(args, row, {"models": getattr(err, "models", ())})
+        note_models(args, row, None, failure=err)
+        args.failure = failures.first(getattr(args, "failure", None), failures.classify(err))
         return None, str(err), err.interrupted
     except (ReviewError, OSError, ValueError, KeyError, TypeError, AttributeError,
             subprocess.TimeoutExpired, yaml.YAMLError) as err:
         row.update(state="failed", model_invocations=engine.started - before)
-        note_models(args, row, None)
+        note_models(args, row, None, failure=err)
+        args.failure = failures.first(getattr(args, "failure", None), failures.classify(err))
         return None, str(err) if isinstance(err, ReviewError) else type(err).__name__, False
     row.update(state="cached" if cached else "called", model_invocations=engine.started - before)
     note_models(args, row, answer)
@@ -335,20 +338,49 @@ def configured_model(args):
     return model if model and model.lower() != "auto" else None
 
 
-def note_models(args, row, answer):
+def note_models(args, row, answer, failure=None):
     """Record the models an attempt used on its row and for the request: the names the provider reported for
     the answer (kept with a cached answer), else the configured model, else the provider's unnamed default.
-    An attempt that called no provider and reused no answer used no model."""
+    An attempt that called no provider and reused no answer used no model. A failed attempt names a model only
+    on evidence that one ran: names the provider reported, usage that spent tokens, or an answer that was
+    refused or could not be saved. One that started the CLI without such evidence, as when the CLI refuses its
+    credentials, is recorded as a model call that did not complete. Attribution never fails a review: if
+    recording raises, the attempt is recorded as a custom model."""
     if not (row.get("model_invocations") or row.get("state") in ("called", "cached")):
         return
-    names = [name for name in (answer or {}).get("models") or () if isinstance(name, str) and name]
-    if not names and (configured := configured_model(args)):
-        names = [configured]
-    row["models"] = names
+    try:
+        reported = [name for source in ((answer or {}).get("models"), getattr(failure, "models", None))
+                    for name in (source if isinstance(source, (list, tuple)) else [source])]
+        # Vetted again: an answer cached by an earlier build carries names its rules allowed.
+        names = []
+        for name in map(providers.public_model, reported):
+            if name and name not in names:
+                names.append(name)
+        # Usage counts only when it spent tokens: a CLI that refuses its credentials can still print zeroed usage.
+        try:
+            spent = any(receipt.usage_totals(getattr(failure, "usage", None)).values())
+        except Exception:
+            spent = False  # Unreadable usage is no evidence either way; reported names still count.
+        inferred = answer is not None or bool(names) or spent or getattr(failure, "answered", False) is True
+        if not inferred:
+            row["models"] = []
+            row["model_call_incomplete"] = True
+            recorded = [receipt.INCOMPLETE]
+        else:
+            if not names and (configured := configured_model(args)):
+                names = [configured]
+            row["models"] = names
+            recorded = names or [None]
+    except Exception:
+        # Never claim a model ran without an answer to show for it.
+        if answer is not None:
+            row["models"] = recorded = [providers.CUSTOM]
+        else:
+            row["models"], row["model_call_incomplete"], recorded = [], True, [receipt.INCOMPLETE]
     used = getattr(args, "models_used", None)
     if used is None:
         used = args.models_used = []
-    used.extend(names or [None])
+    used.extend(recorded)
 
 
 def attempt_record(row):
@@ -1149,7 +1181,7 @@ def publish(address, head, report, *, project=None, state=None, recovery=None):
         body.append(f"Skipped {label}. Estimated prompt {report['estimated_input_tokens']} tokens "
                     f"exceeds the limit of {report.get('prompt_limit', report['max_input_tokens'])}.")
     elif report["state"] == "model-unavailable":
-        body.append(f"{label} could not complete the review.")
+        body.append(f"{label} could not complete the review." + failures.cause(report))
     elif report["state"] == "findings-dropped":
         body.append("No model finding passed the checks.")
         if not explain_dropped and report.get("comment_request"):
@@ -1505,7 +1537,7 @@ def settle_published(args):
         print(f"cursor-review: could not record how the review ended: {err}", file=sys.stderr)
 
 
-def settle_failure(args, error=None):
+def settle_failure(args, error=None, category=None):
     """Record a failed review. A native rerun whose replacement check already posted keeps a published
     summary, as a comment request does; one that posted no check says on the pull request that it failed."""
     native = request_row(args)[2] < 0
@@ -1514,12 +1546,12 @@ def settle_failure(args, error=None):
         # Its check is on the pull request: settle to the published summary now, so a poller that gets no
         # report from this process cannot mark the rerun failed.
         settle_published(args)
-    settle(args, "failed", require_check=native and not posted)
+    settle(args, "failed", require_check=native and not posted, failure=category)
     if native and getattr(args, "own_row", False) and not posted:
         # Only this process knows it posted no check.
         native_rerun.notify_failure(args.queue, getattr(args, "forge_project", None), request_row(args),
                                     "moved" if str(error) == MOVED else "review",
-                                    verify=getattr(args, "forge_status_certain", None) is False)
+                                    verify=getattr(args, "forge_status_certain", None) is False, category=category)
 
 
 def confirm_publication(args, report, code):
@@ -1539,7 +1571,7 @@ def confirm_publication(args, report, code):
         raise
 
 
-def settle(args, status, *, head=None, require_check=False):
+def settle(args, status, *, head=None, require_check=False, failure=None):
     # How the review ended, on the request's row and before the lock is released, so that a poller
     # that has stopped reading finds it there. The first one stands: a report that only failed to
     # print did not fail. If a replay or replacement fails, the poller can recover a confirmed
@@ -1554,8 +1586,21 @@ def settle(args, status, *, head=None, require_check=False):
                 WHERE project=? AND number=? AND comment=? AND status='started'
                 AND (? != 'failed' OR fallback_status IS NULL OR ?)""",
                                  (status, head, *request_row(args), status, require_check))
-            settled_head = db.execute("SELECT head FROM requests WHERE project=? AND number=? AND comment=?",
-                                      request_row(args)).fetchone() if updated.rowcount == 1 else None
+            settled = db.execute("SELECT head, attempts FROM requests WHERE project=? AND number=? AND comment=?",
+                                 request_row(args)).fetchone() if updated.rowcount == 1 else None
+            settled_head = settled and settled[:1]
+        if updated.rowcount == 1 and status == "failed" and failure in failures.PLAIN:
+            # Read by the poller for the failure notice: the category only, never the detail. A transaction
+            # of its own, so that no failure to keep it can undo how the review ended.
+            try:
+                with open_queue(args) as db, db:
+                    failures.ensure_schema(db)
+                    # Under the attempt this process settled, read in the settling transaction: a start the poller
+                    # makes in between has its own count, under which this category is never read.
+                    db.execute("""INSERT OR REPLACE INTO request_failures (project, number, comment, category, attempt)
+                        VALUES (?,?,?,?,?)""", (*request_row(args), failure, settled[1]))
+            except (sqlite3.Error, ValueError, OSError) as err:
+                print(f"cursor-review: could not record why the review failed: {err}", file=sys.stderr)
         if updated.rowcount == 1 and (attempt_receipt := getattr(args, "replacement_receipt", None)):
             attempt_receipt.unlink(missing_ok=True)
         if require_check and settled_head and settled_head[0]:
@@ -2584,9 +2629,11 @@ def account_review_attempts(result, other):
     combined = dict(result, model_invocations=calls, model_usage=usage)
     if "agent_version" in result and "models" in other:
         # Request-wide, like the call totals: each posted comment names only its own head's models.
-        combined.update(receipt.models_record([*result.get("models", ()), *other["models"],
-                                       *([None] if result.get("provider_default_model")
-                                         or other.get("provider_default_model") else [])]))
+        combined.update(receipt.models_record([
+            *result.get("models", ()), *other["models"],
+            *([None] if result.get("provider_default_model") or other.get("provider_default_model") else []),
+            *([receipt.INCOMPLETE] if result.get("model_call_incomplete") or other.get("model_call_incomplete")
+              else [])]))
     if result["provider"] == "cursor":
         combined.update(cursor_invocations=calls, cursor_usage=usage)
     return combined
@@ -2661,11 +2708,31 @@ def run_request(args):
     return (account_review_attempts(result, fresh) if fresh is not None else result), code
 
 
+def say_failure(args, failure, provider=None, subject="review failed"):
+    """The console line for a review that failed, with the category and its allowlisted detail."""
+    project = getattr(args, "forge_project", None)
+    try:
+        provider = provider or providers.provider()
+    except ValueError:
+        provider = None
+    change = getattr(args, "change", None)
+    failures.report(failure["category"], provider=provider, forge=getattr(project, "provider", None),
+                    change=change if isinstance(change, str) else None, detail=failure["detail"], subject=subject)
+
+
 def review_and_publish(args, *, replacement=False, keep_original=False):
     args.outcome_evidence = args.outcome_seen = None
     args.automatic_delta = args.automatic_delta_baseline = args.automatic_delta_candidate = None
     args.models_used, args.prepared_replay, args.walkthrough_first = [], False, False
+    args.failure = None  # The first named provider or budget failure of this review's passes.
+    args.review_failure = None  # Why the review was left without an answer, once that is known.
     report, code = execute(args)
+    if report.get("state") == "model-unavailable" and "failure" not in report:
+        # The first named failure of its passes: the one that left the review without an answer.
+        # Without one, a fixed phrase: the report's `error` can hold text the detail never may.
+        report["failure"] = failures.record(*(args.failure or (failures.INTERNAL, "no failure was recorded")))
+        args.review_failure = report["failure"]["category"], report["failure"]["detail"]
+        say_failure(args, report["failure"], report.get("provider"))
     # Counts come only from this run's ledger commit after the post.
     report.pop("outcomes", None)
     if not os.getenv("REVIEW_STATE_DIR"):
@@ -2688,6 +2755,16 @@ def review_and_publish(args, *, replacement=False, keep_original=False):
     # in either the live report or restart recovery.
     diagnostic_only = keep_original and not has_review_result(report)
     return finish_request(args, report, code, replacement=replacement, diagnostic_only=diagnostic_only)
+
+
+def failed_publication(args, report, err):
+    """A report whose publication failed, with its failure named and logged. A review that had already
+    failed keeps that failure: it is why the request was not completed, the publication only why nobody was told."""
+    category, detail = failures.classify(err)
+    if "failure" not in report:
+        report["failure"] = failures.record(category, detail)
+    say_failure(args, failures.record(category, detail), report.get("provider"), subject="publication failed")
+    return report
 
 
 def finish_request(args, report, code, *, replacement=False, diagnostic_only=False):
@@ -2739,8 +2816,8 @@ def finish_request(args, report, code, *, replacement=False, diagnostic_only=Fal
         report["receipt"] = receipt.build(report)
     if preparation_error is not None:
         # The model has already run. Preserve its accounting even when preparing the post failed.
-        return dict(report, publication="failed", publication_error=str(preparation_error),
-                    publication_failure_stage="queue"), 2
+        return failed_publication(args, dict(report, publication="failed", publication_error=str(preparation_error),
+                                             publication_failure_stage="queue"), preparation_error), 2
     if args.post:
         options = {}
         recover_replacement = replacement and not diagnostic_only
@@ -2758,8 +2835,9 @@ def finish_request(args, report, code, *, replacement=False, diagnostic_only=Fal
                 publish(args.change, report["head"], report, project=getattr(args, "forge_project", None),
                         state=getattr(args, "forge_state", None), **options)
             except (ReviewError, OSError, ValueError, subprocess.TimeoutExpired) as err:
-                return dict(report, publication="failed", publication_error=str(err) or type(err).__name__,
-                            publication_failure_stage="forge" if isinstance(err, ForgeCommentError) else "summary"), 2
+                return failed_publication(args, dict(
+                    report, publication="failed", publication_error=str(err) or type(err).__name__,
+                    publication_failure_stage="forge" if isinstance(err, ForgeCommentError) else "summary"), err), 2
         report["publication"] = "posted-or-already-present"
         if (("walkthrough" in report or getattr(args, "walkthrough_first", False))
                 and report.get("state") in WALKTHROUGH_STATES and report.get("tier") == "regular"):
@@ -2889,11 +2967,14 @@ def main():
             if args.sarif:
                 args.sarif_resources = stack
             report, status = run_request(args)
+            # The review has its report: a failure in it was logged when it was known, and an error from here on,
+            # in the export or the cleanup, is not a failed review.
+            args.reported = True
             if args.request:
                 # At once, before the cleanup or the report can fail.
                 native = request_row(args)[2] < 0
                 settle(args, review_outcome(report, require_check=native), head=report.get("head"),
-                       require_check=native)
+                       require_check=native, failure=(report.get("failure") or {}).get("category"))
             if args.sarif:
                 # Print the report first, then export while the reviewed checkout is still available.
                 print(json.dumps(report, ensure_ascii=True, indent=2), flush=True)
@@ -2910,10 +2991,18 @@ def main():
             # Something failed while leaving because the supervisor asked. That is still an interrupted
             # review, whose row stays started, not one that ran and failed.
             raise Stopped(f"cursor-review: stopped by its supervisor ({err})") from err
+        # A review left without an answer for a named reason keeps it: that is why it was not completed. A pass
+        # that failed in a review that went on is not: what ended the request is this error.
+        reviewed = getattr(args, "review_failure", None)
+        # Any named cause of the review stands, the monthly allowance included; an unnamed one gives way.
+        cause = reviewed if reviewed and reviewed[0] != failures.INTERNAL else failures.classify(err)
+        failure = failures.record(*cause)
         if args.request:
             # Before the diagnostic, which fails when nobody reads it any more.
-            settle_failure(args, err)
+            settle_failure(args, err, failure["category"])
         print(f"cursor-review: {err}", file=sys.stderr)
+        if cause is not reviewed and not getattr(args, "reported", False):
+            say_failure(args, failure)  # The review's own failure was said when it was known.
         return 2
     finally:
         if args.request:

@@ -14,6 +14,7 @@ import sys
 import httpx
 import logging
 
+from . import failures
 from .bounded import run_bounded
 from .config import load_config
 from .credentials import APP_ID, INSTALL_ID
@@ -159,9 +160,11 @@ REASONS = {
 }
 
 
-def notice_text(head, reason):
+def notice_text(head, reason, category=None):
+    # The category's fixed sentence, if the review failed for a named operational reason.
+    cause = failures.sentence(category) if reason == "review" else None
     return (f"The re-run requested from the check for {head[:7]} could not start: {REASONS[reason]}. "
-            "Comment `/review` to review this head.")
+            + (cause + " " if cause else "") + "Comment `/review` to review this head.")
 
 
 def post_comment(project, number, body, repository_id):
@@ -219,7 +222,7 @@ def our_check_exists(project, head, repository_id, after):
                for run in runs["check_runs"])
 
 
-def notify_failure(database, project, job, reason="review", *, verify=False):
+def notify_failure(database, project, job, reason="review", *, verify=False, category=None):
     """Tell the pull request that its signed rerun could not run, as one comment. A comment cannot satisfy or
     block a required check, so it races with no review. Only the signed repository receives it. Never raises."""
     _, number, comment = job
@@ -239,7 +242,7 @@ def notify_failure(database, project, job, reason="review", *, verify=False):
         if not claim_notice(database, job, head):
             return False  # Already noticed.
         try:
-            post_comment(project, number, notice_text(head, reason), expected)
+            post_comment(project, number, notice_text(head, reason, category), expected)
         except Exception as error:
             try:
                 release_notice(database, job, head)

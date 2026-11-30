@@ -17,7 +17,7 @@ from markdown_it import MarkdownIt
 import yaml
 from tiktoken import encoding_name_for_model
 
-from . import policy, severity
+from . import failures, policy, severity
 from .source import TRUNCATED, ReviewError, hunks
 from .login import auth_mode, login_directory, login_env
 from .setup import state_dir
@@ -161,12 +161,22 @@ started = 0
 
 
 class ModelFailure(ReviewError):
-    def __init__(self, message, usage=None, *, interrupted=False, models=()):
+    """A provider call that gave no usable answer. `category` is one of failures.CATEGORIES, and
+    `detail` an allowlisted summary of it for the operator's log and the report: the message, which
+    is built from fixed text, what matched and the provider's machine error code. Never its raw output."""
+
+    def __init__(self, message, usage=None, *, interrupted=False, models=(), answered=False, category=failures.INTERNAL,
+                 detail=None):
         super().__init__(message)
         self.usage = usage
         self.interrupted = interrupted
         # The model names the provider reported for a call that ran and whose answer was then refused.
         self.models = list(models)
+        # A model completed an answer that was then refused: evidence that inference ran.
+        self.answered = answered
+        self.category = category
+        # Each raise site passes it from fixed parts; one that does not has only its class name in the report.
+        self.detail = detail
 
 
 class DiffAnchors(dict):
@@ -1405,31 +1415,56 @@ def failure_usage(output):
     return usage if isinstance(usage, dict) else None
 
 
-# A model name as a provider CLI reports it. Anything else in that place is not taken as a name.
-# Claude Code marks a long-context variant with a bracketed suffix, as in `claude-opus-4-6[1m]`. Vertex AI names
-# a version after `@`. A Bedrock inference-profile ARN is reduced to its model identifier (public_model) first,
-# so no account ID or region is kept; the footer clips what it shows.
-MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}(?:\[[0-9a-z]{1,8}\])?")
+# The per-model counters of tokens a call spent, in Claude Code's `modelUsage` and the API's own names.
+SPENT_COUNTERS = {"inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens",
+                  "input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"}
 # A bound on what one result is read for, far above any real call. The footer lists four and counts the rest.
 MAX_REPORTED_MODELS = 32
+
+
+def completed_answer(raw):
+    """Whether the CLI printed a successful terminal result holding an answer: a model wrote it, even if the
+    answer is then refused. An error envelope, empty or non-JSON output is no such evidence, nor is a success
+    envelope whose reported usage spent no tokens (an error passed off as result text). Codex's output is turned
+    into the same envelope before it is read."""
+    try:
+        value = json.loads(raw)
+    except Exception:
+        return False
+    if not (isinstance(value, dict) and value.get("type") == "result" and value.get("subtype") == "success"
+            and value.get("is_error") is False and isinstance(value.get("result"), str) and value["result"].strip()):
+        return False
+    usage = value.get("usage")
+    if isinstance(usage, dict):
+        counts = [count for count in usage.values() if type(count) in (int, float)]
+        if counts and not any(counts):
+            return False
+    return True
 
 
 def reported_models(raw, backend="claude"):
     """The model names one successful provider result reports in a structured field: Claude Code's `modelUsage`
     keys. The Cursor CLI's JSON result has no model field and Codex reports none, so neither names one. Nothing
-    is read from the answer text: whatever is there, the model wrote. Each name must look like a model ID."""
+    is read from the answer text: whatever is there, the model wrote. Each name is published only as
+    public_model allows, or as `custom model`. Attribution never fails a review, so nothing here raises."""
     if backend != "claude":
         return []
     try:
         usage = json.loads(raw).get("modelUsage")
-    except (ValueError, AttributeError, RecursionError):
+        found = []
+        for name, spent in usage.items() if isinstance(usage, dict) else ():
+            # Spent counters only: an entry also carries constants such as `contextWindow`, `maxOutputTokens`
+            # and a cost.
+            counts = ([count for key, count in spent.items() if str(key) in SPENT_COUNTERS and type(count) in (int, float)]
+                      if isinstance(spent, dict) else [])
+            if counts and not any(counts):
+                continue  # Listed with no tokens spent: no evidence that this model ran.
+            name = public_model(name)
+            if name and name not in found:
+                found.append(name)
+        return found[:MAX_REPORTED_MODELS]
+    except Exception:
         return []
-    found = []
-    for name in usage if isinstance(usage, dict) else ():
-        name = public_model(name)
-        if name and MODEL_NAME.fullmatch(name) and name not in found:
-            found.append(name)
-    return found[:MAX_REPORTED_MODELS]
 
 
 def invoke(prompt, model, anchors, limit=MAX_FINDINGS, timeout=120, *, verification=False, parse=None,
@@ -1441,7 +1476,7 @@ def invoke(prompt, model, anchors, limit=MAX_FINDINGS, timeout=120, *, verificat
     label = LABELS[backend]
     executable = (shutil.which("cursor-agent") or shutil.which("agent")) if backend == "cursor" else shutil.which(backend)
     if not executable:
-        raise ModelFailure(f"{label} CLI is not installed")
+        raise ModelFailure(f"{label} CLI is not installed", detail=f"{label} CLI is not installed")
     # Retain login discovery, but keep unrelated forge and CI secrets out of the child.
     env = {k: os.environ[k] for k in ("HOME", "PATH", "LANG", "LC_ALL", "TMPDIR",
            "XDG_CONFIG_HOME", KEYS[backend], "SSL_CERT_FILE", "HTTPS_PROXY", "NO_PROXY")
@@ -1465,7 +1500,8 @@ def invoke(prompt, model, anchors, limit=MAX_FINDINGS, timeout=120, *, verificat
             if use_login:
                 env = login_env(backend, login_directory(state_dir()))
             elif not env.get(KEYS[backend]):
-                raise ModelFailure(f"Set {KEYS[backend]} for {label}")
+                raise ModelFailure(f"Set {KEYS[backend]} for {label}", category=failures.PROVIDER_AUTH,
+                                   detail=f"Set {KEYS[backend]} for {label}")
             if backend == "claude":
                 argv = [executable, "-p", "--safe-mode" if use_login else "--bare", "--output-format", "json", "--tools", "",
                         "--strict-mcp-config", "--no-session-persistence", "--max-turns", "1"]
@@ -1495,7 +1531,8 @@ def invoke(prompt, model, anchors, limit=MAX_FINDINGS, timeout=120, *, verificat
             if not response.returncode and backend == "codex":
                 answer = Path(workspace, "answer")
                 if not answer.is_file() or answer.stat().st_size > 32768:
-                    raise ModelFailure("Codex did not return a bounded final message")
+                    raise ModelFailure("Codex did not return a bounded final message",
+                                       detail="Codex did not return a bounded final message")
                 try:
                     events = [json.loads(line) for line in response.stdout.splitlines() if line.strip()]
                     completed = [event for event in events if event.get("type") == "turn.completed"]
@@ -1504,10 +1541,12 @@ def invoke(prompt, model, anchors, limit=MAX_FINDINGS, timeout=120, *, verificat
                     response.stdout = json.dumps(dict(type="result", subtype="success", is_error=False,
                                                       result=answer.read_text(), usage=completed[0].get("usage")))
                 except (AttributeError, ValueError, OSError):
-                    raise ModelFailure("Codex did not return one completed review turn") from None
+                    raise ModelFailure("Codex did not return one completed review turn",
+                                       detail="Codex did not return one completed review turn") from None
         except subprocess.TimeoutExpired as err:
             raise ModelFailure(f"{label} exceeded the {timeout}-second limit", failure_usage(err.output),
-                                interrupted=True) from err
+                                interrupted=True, category=failures.PROVIDER_TIMEOUT,
+                                detail=f"{label} exceeded the {timeout}-second limit") from err
     if response.returncode:
         diagnostic = (response.stderr + response.stdout).lower()
         reason = "check the CLI credentials and account access"
@@ -1522,9 +1561,15 @@ def invoke(prompt, model, anchors, limit=MAX_FINDINGS, timeout=120, *, verificat
             if any(marker in diagnostic for marker in markers):
                 reason = explanation
                 break
+        message = f"{label} exited {response.returncode}: {reason}. No retry was made."
+        # The output is read to classify the failure and then dropped: it can hold credentials of any shape.
+        category, phrase, code = failures.provider_failure(backend, response.stdout, response.stderr)
         # A CLI that stops after the model ran (an error result, a turn or budget stop) can still report it.
-        raise ModelFailure(f"{label} exited {response.returncode}: {reason}. No retry was made.",
-                           models=reported_models(response.stdout, backend))
+        raise ModelFailure(message, failure_usage(response.stdout), models=reported_models(response.stdout, backend),
+                           answered=completed_answer(response.stdout), category=category,
+                           detail=failures.joined(message, phrase and "matched " + phrase,
+                                                  code and ("unrecognized provider code" if code == failures.UNRECOGNIZED
+                                                            else "provider code " + code)))
     try:
         if parse is not None:
             result = parse(response.stdout, anchors)
@@ -1534,8 +1579,9 @@ def invoke(prompt, model, anchors, limit=MAX_FINDINGS, timeout=120, *, verificat
                                   explain_dropped=explain_dropped, first_pass_keys=first_pass_keys, **extra)
     except (ReviewError, ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError) as err:
         raise ModelFailure(f"{label} returned an invalid review: " + type(err).__name__,
-                            failure_usage(response.stdout),
-                            models=reported_models(response.stdout, backend)) from err
+                            failure_usage(response.stdout), models=reported_models(response.stdout, backend),
+                            answered=completed_answer(response.stdout),
+                            detail=f"{label} returned an invalid review: " + type(err).__name__) from err
     if isinstance(result, dict) and (reported := reported_models(response.stdout, backend)):
         # Cached with the answer, so a cache hit names the model that wrote it.
         result["models"] = reported
@@ -1593,21 +1639,48 @@ def review(prompt, model, anchors, cache, source, *, limit=MAX_FINDINGS, timeout
         if reserve_input is not None:
             reserve_input()
         result = invoke(prompt, model, anchors, **extra)
-        if parse is not None:
-            pass  # Not a list of findings: its own parser has checked all there is to check.
-        elif originals is None:
-            for finding in result["findings"]:
-                if finding.get("verification_status") == "confirmed":
-                    finding.pop("verification_status")
-        else:
+        try:
+            return kept_answer(result, path, cache, parse=parse, originals=originals)
+        except ModelFailure:
+            raise
+        except Exception as err:
+            # The model answered; only checking or saving its answer failed. The failure still carries who
+            # answered, unless it takes no attributes, and is raised as it is.
             try:
-                result["findings"] = kept(originals, result)
-            except ReviewError as err:
-                raise ModelFailure(str(err), result.get("model_usage", result.get("cursor_usage")),
-                                   models=result.get("models") or ()) from err
-        if parse is None and result.get("dropped") and not result["findings"]:
-            return result, False  # A later request can retry a reply that yielded no usable findings.
+                err.answered, err.models = True, list(result.get("models") or ()) if isinstance(result, dict) else []
+            except Exception:
+                pass
+            raise
+
+
+def kept_answer(result, path, cache, *, parse, originals):
+    """Check a fresh answer and save it to the cache: (answer, False)."""
+    if parse is not None:
+        pass  # Not a list of findings: its own parser has checked all there is to check.
+    elif originals is None:
+        for finding in result["findings"]:
+            if finding.get("verification_status") == "confirmed":
+                finding.pop("verification_status")
+    else:
+        try:
+            result["findings"] = kept(originals, result)
+        except ReviewError as err:
+            raise ModelFailure(str(err), result.get("model_usage", result.get("cursor_usage")),
+                               models=result.get("models") or (), answered=True,
+                               detail="the verifier's answer was refused") from err
+    if parse is None and result.get("dropped") and not result["findings"]:
+        return result, False  # A later request can retry a reply that yielded no usable findings.
+    file = None
+    try:
         with tempfile.NamedTemporaryFile(dir=cache, mode="w", delete=False) as file:
             json.dump(result, file)
         os.replace(file.name, path)
-        return result, False
+    except Exception:
+        # A cleanup that fails too (a read-only cache directory) never replaces the original error.
+        if file is not None:
+            try:
+                Path(file.name).unlink(missing_ok=True)
+            except Exception:
+                pass
+        raise
+    return result, False
