@@ -711,9 +711,12 @@ async def within_deadline(work, result, deadline=None):
         result.pop("siblings_unread", None)
     except TimeoutError:
         result["timed_out"] = True
+    except Capped:
+        raise  # Disclosed as the coverage limit.
+    except (httpx.HTTPError, ReviewError, OSError):
+        result["read_failed"] = True
+        raise
     finally:
-        if not finished and not result.get("timed_out"):
-            result["read_failed"] = True
         if not finished:
             # The deadline or a read error ended the run before its final read of the change and the
             # target, so no advisory is confirmed against the final target.

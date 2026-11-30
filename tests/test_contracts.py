@@ -393,6 +393,18 @@ class TestSiblingContracts(unittest.TestCase):
         self.assertIn("left out 1 advisory(ies) not confirmed against the final target", text)
         self.assertNotIn("time limit", text)
 
+    def test_an_ending_that_is_not_a_read_failure_is_not_reported_as_one(self):
+        report = {"advisories": [], "capped": False, "stale": 0, "unavailable": 0}
+
+        async def broken():
+            report["advisories"].append({"producer": 1})
+            raise RuntimeError("bug")
+        with self.assertRaises(RuntimeError):
+            asyncio.run(contracts.within_deadline(broken(), report, 5))
+        self.assertNotIn("read_failed", report)
+        self.assertEqual(report["unconfirmed"], 1)
+        self.assertNotIn("forge read failed", "\n".join(contracts.summary(report)))
+
     def test_read_error_on_the_final_check_publishes_nothing(self):
         report, _ = self.compare(fail_read=(1, 3))
         self.assertEqual(report["advisories"], [])
