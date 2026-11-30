@@ -7,6 +7,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 import json
 import logging
+from operator import itemgetter
 import os
 from pathlib import Path
 import selectors
@@ -25,12 +26,15 @@ from .source import valid_sha
 from .shepherd_queue import ShepherdQueue
 from .shepherd_settings import SettingsUnavailable, locked_settings
 from .credentials import SETUP_INPUTS, forge_credentials
-from .discovery import discover_automatic, poll_project, refresh_shepherd_commands, retry_command, writer_reads
+from .discovery import (auto_preference_commands, discover_automatic, poll_project, refresh_auto_preferences,
+                        refresh_shepherd_commands, retry_command, writer_reads)
 from .forge_status import review_outcome
 from .manager import ConfigurationWatch
 from .source import receipt_state, replacement_receipt, valid_sha
 from .login import auth_mode, ensure_session, login_directory
-from . import acknowledge, buildinfo, history, native_rerun, requester_access, setting_references, setup, providers
+from .source import open_change, post_comment
+from . import (acknowledge, auto_preferences, buildinfo, history, native_rerun, requester_access, setting_references,
+               setup, providers)
 
 log = logging.getLogger(__name__)
 
@@ -69,6 +73,8 @@ class Jobs:
         self.read = {}
         self.automatic_cursor = {}
         self.automatic_project_cursor = ""
+        self.deferred_preference_cursor = ("", 0)
+        self.deferred_note_cursors = {}
         # The writer authorization queue: when each (project, change, author) was last attempted, or
         # first seen, by a counter that only grows.
         self.read_order = {}
@@ -106,8 +112,29 @@ class Jobs:
             db.execute("""CREATE TABLE IF NOT EXISTS automatic_review_attempts (
                 project TEXT NOT NULL, number INTEGER NOT NULL, head TEXT NOT NULL,
                 PRIMARY KEY(project, number, head))""")
+            # Automatic reviews of a head that ended failed before recording an attempt, and when the last
+            # one did. After AUTOMATIC_FAILURE_LIMIT failures the head waits AUTOMATIC_FAILURE_BACKOFF
+            # seconds from its last failure before it is queued again; a new head starts its own count.
+            db.execute("""CREATE TABLE IF NOT EXISTS automatic_review_failures (
+                project TEXT NOT NULL, number INTEGER NOT NULL, head TEXT NOT NULL, failures INTEGER NOT NULL,
+                last_failed REAL NOT NULL DEFAULT 0, PRIMARY KEY(project, number, head))""")
+            if "last_failed" not in {row[1] for row in db.execute("PRAGMA table_info(automatic_review_failures)")}:
+                db.execute("ALTER TABLE automatic_review_failures ADD COLUMN last_failed REAL NOT NULL DEFAULT 0")
+            db.execute(auto_preferences.SCHEMA)
+            db.execute(auto_preferences.CLOSURES)
+            db.execute(auto_preferences.UNVERIFIED)
+            if "tries" not in {row[1] for row in db.execute("PRAGMA table_info(automatic_review_unverified)")}:
+                db.execute("ALTER TABLE automatic_review_unverified ADD COLUMN tries INTEGER NOT NULL DEFAULT 0")
+            db.execute(self.TIERS)
             # End an interrupted automatic dispatch. Discovery may queue it again only if it
-            # never recorded a potential model call or summary write in the attempt history.
+            # never recorded a potential model call or summary write in the attempt history. The
+            # interruption counts as a failure of that head, so one that keeps stopping the poller is bounded.
+            db.execute("""INSERT INTO automatic_review_failures (project, number, head, failures, last_failed)
+                SELECT project, number, head, 1, ?1 FROM requests r WHERE comment=0 AND status='started'
+                AND head IS NOT NULL AND head!='' AND NOT EXISTS(SELECT 1 FROM automatic_review_attempts a
+                    WHERE a.project=r.project AND a.number=r.number AND a.head=r.head)
+                ON CONFLICT(project, number, head) DO UPDATE SET failures=failures+1, last_failed=?1""",
+                       (time.time(),))
             db.execute("""UPDATE requests SET status='failed', prepared=NULL
                 WHERE comment=0 AND status='started'""")
             db.execute("""CREATE TABLE IF NOT EXISTS activations (
@@ -192,22 +219,73 @@ class Jobs:
             return db.execute("SELECT 1 FROM automatic_review_attempts WHERE project=? AND number=?",
                               (project, number)).fetchone() is not None
 
+    def auto_preference(self, project, number):
+        with closing(sqlite3.connect(self.path)) as db:
+            return auto_preferences.read(db, project, number)
+
+    def auto_mode(self, project, number):
+        with closing(sqlite3.connect(self.path)) as db:
+            return auto_preferences.mode(db, project, number)
+
+    def subscribed_changes(self, project, numbers, complete=None):
+        open_numbers = set(numbers)
+        if complete:
+            self.deferred_note_cursors = {
+                thread: comment for thread, comment in self.deferred_note_cursors.items()
+                if thread[0] != project.key or thread[1] in open_numbers
+            }
+        with closing(sqlite3.connect(self.path)) as db:
+            if complete is not None:
+                auto_preferences.reconcile_open(db, project, open_numbers, complete)
+            preferences = db.execute("""SELECT number, preference, actor FROM automatic_review_preferences
+                                      WHERE project=?""", (project.key,)).fetchall()
+        return {number for number, preference, actor in preferences
+                if number in open_numbers and preference == "subscribed" and actor in project.requesters}
+
+    def reopened_changes(self, project, numbers):
+        """Open changes whose reopened conversation has not been read yet, so automatic review waits on them."""
+        with closing(sqlite3.connect(self.path)) as db:
+            pending = {number for (number,) in db.execute("""SELECT number FROM automatic_review_conversations
+                WHERE project=? AND is_open=1 AND needs_boundary=1""", (project.key,))}
+        return pending & set(numbers)
+
     def enqueue_automatic(self, project, number, head, *, once):
-        # Zero identifies the automatic slot; comment requests are positive forge comment IDs.
-        # Preserve waiting rows, but give an eligible retry a new place at the tail. A waiting row
-        # takes a new head in place, so a change pushed again keeps its turn.
+        # Zero identifies the automatic slot; comment requests are positive forge comment IDs and
+        # native check reruns negative. A head that failed AUTOMATIC_FAILURE_LIMIT times before
+        # recording an attempt waits AUTOMATIC_FAILURE_BACKOFF seconds after each further failure, so a
+        # repeating refusal cannot take the slot every cycle and a recovered forge still resumes it.
+        # Preserve waiting rows, but give an eligible retry a new place at the tail. A waiting row takes
+        # a new head in place, so a change pushed again keeps its turn.
+        backoff = (project, number, head, once, AUTOMATIC_FAILURE_LIMIT, time.time() - AUTOMATIC_FAILURE_BACKOFF)
         with closing(sqlite3.connect(self.path)) as db, db:
             moved = db.execute("""UPDATE requests SET head=?3, attempts=0, prepared=NULL, fallback_head=NULL,
                 fallback_status=NULL WHERE project=?1 AND number=?2 AND comment=0 AND status='queued' AND head!=?3
                 AND NOT EXISTS(SELECT 1 FROM automatic_review_attempts WHERE project=?1 AND number=?2
-                    AND (?4 OR head=?3))""", (project, number, head, once))
+                    AND (?4 OR head=?3))
+                AND NOT EXISTS(SELECT 1 FROM automatic_review_failures WHERE project=?1 AND number=?2
+                    AND head=?3 AND failures>=?5 AND last_failed>?6)""", backoff)
             if moved.rowcount:
                 return
             db.execute("""INSERT OR REPLACE INTO requests(project, number, comment, status, head)
                 SELECT ?1, ?2, 0, 'queued', ?3 WHERE NOT EXISTS(
                     SELECT 1 FROM automatic_review_attempts WHERE project=?1 AND number=?2 AND (?4 OR head=?3))
+                AND NOT EXISTS(SELECT 1 FROM automatic_review_failures WHERE project=?1 AND number=?2
+                    AND head=?3 AND failures>=?5 AND last_failed>?6)
                 AND NOT EXISTS(SELECT 1 FROM requests WHERE project=?1 AND number=?2 AND comment=0
-                    AND (status='started' OR (status='queued' AND head=?3)))""", (project, number, head, once))
+                    AND (status='started' OR (status='queued' AND head=?3)))""", backoff)
+
+    def automatic_failed(self, project, number, head):
+        """Count a failure of an automatic review that recorded no attempt; return the count."""
+        with closing(sqlite3.connect(self.path)) as db, db:
+            if db.execute("SELECT 1 FROM automatic_review_attempts WHERE project=? AND number=? AND head=?",
+                          (project, number, head)).fetchone():
+                return 0  # The attempt already keeps this head from being queued again.
+            # Only the change's current head is worth a count: the older ones are never queued again.
+            db.execute("DELETE FROM automatic_review_failures WHERE project=? AND number=? AND head!=?",
+                       (project, number, head))
+            return db.execute("""INSERT INTO automatic_review_failures (project, number, head, failures, last_failed)
+                VALUES (?1,?2,?3,1,?4) ON CONFLICT(project, number, head) DO UPDATE SET failures=failures+1,
+                last_failed=?4 RETURNING failures""", (project, number, head, time.time())).fetchone()[0]
 
     def automatic_pin(self, job):
         with closing(sqlite3.connect(self.path)) as db:
@@ -773,7 +851,13 @@ def publish_recheck_policies(queue, projects, state, settings):
     queue.publish_recheck_policies(settings.identity if settings else "static", policies)
 
 
-def run_automatic(projects, automatic_numbers, state, jobs, setup_changed):
+# Failures of an automatic review before it records an attempt, after which that head backs off.
+AUTOMATIC_FAILURE_LIMIT = 3
+# Seconds such a head then waits after each failure before it is tried again.
+AUTOMATIC_FAILURE_BACKOFF = 3600
+
+
+def run_automatic(projects, automatic_numbers, state, jobs, setup_changed, *, since=None, acknowledge=False):
     # The scan has one time budget across projects, then the next cycle starts after the last
     # project that got a read. A project left without time starts the next scan. A large roster
     # cannot delay queued manual reviews or shepherd commands.
@@ -784,7 +868,11 @@ def run_automatic(projects, automatic_numbers, state, jobs, setup_changed):
         if setup_changed():
             break
         try:
-            if not discover_automatic(projects[key], automatic_numbers[key], jobs, deadline=deadline):
+            project = projects[key]
+            numbers = automatic_numbers[key]
+            if project.auto_review.mode == "manual":
+                numbers = jobs.subscribed_changes(project, numbers)
+            if not discover_automatic(project, numbers, jobs, deadline=deadline):
                 break
         except (OSError, sqlite3.Error):
             log.exception("Automatic review discovery failed for %s", key)
@@ -792,16 +880,63 @@ def run_automatic(projects, automatic_numbers, state, jobs, setup_changed):
     if setup_changed() or not (job := jobs.next(automatic=True)):
         return
     key, number, comment = job
-    status = "ignored"
+    status, head = "ignored", None
     try:
         project = projects.get(key)
-        if project is not None and project.auto_review.mode != "manual" and not setup_changed():
-            tier = project.default_tier
-            status = run_review(project, number, state, tier, comment, automatic_pin=jobs.automatic_pin(job))
+        if project is not None and not setup_changed() and jobs.auto_mode(project, number) != "manual":
+            with closing(sqlite3.connect(jobs.path)) as db:
+                activated = since[key] if since is not None else jobs.activated(key)
+                verified = refresh_auto_preferences(project, number, db, activated, acknowledge=acknowledge)
+            if verified and not setup_changed() and jobs.auto_mode(project, number) != "manual":
+                tier = project.default_tier
+                head = jobs.automatic_pin(job)
+                status = run_review(project, number, state, tier, comment, automatic_pin=head)
     except Exception:
         status = "failed"
         log.exception("Automatic review failed for %s #%d", key, number)
-    jobs.finish(job, status)
+    if jobs.finish(job, status) == "failed" and head is not None:
+        # A failure before the attempt keeps the head retryable, but only so often: a refusal that
+        # repeats, such as an oversized patch, must not take the automatic slot every cycle.
+        try:
+            failures = jobs.automatic_failed(key, number, head)
+        except sqlite3.Error:
+            log.exception("Could not count the automatic review failure of %s #%d", key, number)
+            return
+        if failures >= AUTOMATIC_FAILURE_LIMIT:
+            log.warning("Automatic review of %s #%d at %s failed %d times; this head is retried at most once an "
+                        "hour, and a new push or a /review comment reviews the change", key, number, head, failures)
+
+
+def answer_auto_preference(project, state, jobs, number, comment, kind):
+    address = f"{project.slug}#{number}"
+    _, change = open_change(address, project.change_url(number), project)
+    preference = jobs.auto_preference(project, number)
+    name = preference[0] if preference else "project default"
+    mode = jobs.auto_mode(project, number)
+    retry = auto_preferences.RETRY_COMMANDS.get(kind)
+    text = auto_preferences.receipt(comment, name, mode, auto_preferences.permitted(project), retry=retry)
+    post_comment(project, number, change["headSha"], text, state)
+    return "undecided" if retry else "reviewed"
+
+
+def verify_deferred_preferences(projects, jobs, since, deferred, setup_changed, *, acknowledge=False):
+    # GitLab must verify each command with a separate authenticated request. Finish ordinary and
+    # shepherd work before doing these optional reads, and share a short budget across projects.
+    deadline = time.monotonic() + 5
+    thread_key = itemgetter(0, 1)
+    ordered = sorted(deferred, key=thread_key)
+    offset = bisect_right(ordered, jobs.deferred_preference_cursor, key=thread_key)
+    with closing(sqlite3.connect(jobs.path)) as db:
+        for key, number, notes in ordered[offset:] + ordered[:offset]:
+            if setup_changed() or time.monotonic() >= deadline:
+                break
+            jobs.deferred_preference_cursor = key, number
+            try:
+                auto_preference_commands(projects[key], number, notes, db, since[key],
+                                         acknowledge=acknowledge, deadline=deadline,
+                                         note_cursors=jobs.deferred_note_cursors)
+            except (OSError, sqlite3.Error):
+                log.exception("Automatic review preference verification failed for %s #%d", key, number)
 
 
 def dispatch_review(project, state, jobs, job, runner, ack, *, allowed):
@@ -825,7 +960,9 @@ def dispatch_review(project, state, jobs, job, runner, ack, *, allowed):
             else:
                 tier = jobs.tier(job)
                 extra = () if tier == "regular" else (tier,)
-                if runner is not None and not native:
+                if tier in auto_preferences.KINDS:
+                    status = answer_auto_preference(project, state, jobs, number, comment, tier)
+                elif runner is not None and not native:
                     status = runner(project, number, state, *extra)
                 else:
                     status, published_head = run_review(project, number, state, tier, comment, with_head=True)
@@ -873,13 +1010,15 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None, *, set
     polled = [0, 0]
     seen = set()
     automatic_numbers = {}
+    deferred_preferences = []
     writer_intake = []
     for project in projects.values():
         try:
             numbers = {row[1] for row in pending if row[0] == project.key}
-            options = {"automatic_numbers": automatic_numbers} if project.auto_review.mode != "manual" else {}
+            options = {"automatic_numbers": automatic_numbers} if auto_preferences.permitted(project) else {}
             counts = poll_project(project, jobs, since[project.key], ack, idle, shepherd=queue,
-                                  review_numbers=numbers, seen=seen, writer_intake=writer_intake, **options)
+                                  review_numbers=numbers, seen=seen, deferred_preferences=deferred_preferences,
+                                  writer_intake=writer_intake, **options)
             if idle is not None:
                 polled = [total + count for total, count in zip(polled, counts)]
         except Exception:
@@ -903,10 +1042,15 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None, *, set
                 allowed = project is not None and project.requester_policy == requester_access.ALLOWLIST
                 if dispatch_review(project, state, jobs, job, runner, ack, allowed=allowed) == "revalidate":
                     revalidations.append(job)
-            elif project is None or project.requester_policy != requester_access.FORGE_WRITE:
-                allowed = project is not None and project.requester_policy == requester_access.ALLOWLIST and (
-                    author is None or author in project.requesters)
-                dispatch_review(project, state, jobs, job, runner, ack, allowed=allowed)
+            else:
+                # A setting command was authorized against the numeric requester IDs when it was recorded
+                # and calls no model, so it never waits for a forge write-access read.
+                setting = jobs.tier(job) in auto_preferences.KINDS
+                if project is None or setting or project.requester_policy != requester_access.FORGE_WRITE:
+                    allowed = project is not None and (
+                        setting or project.requester_policy == requester_access.ALLOWLIST) and (
+                        author is None or author in project.requesters)
+                    dispatch_review(project, state, jobs, job, runner, ack, allowed=allowed)
     finally:
         # Even if a later request fails the loop, a started row must not wait for a restart.
         if revalidations:
@@ -922,7 +1066,8 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None, *, set
     # Writer requests, new and queued, need forge reads: they wait until the reviews already queued have
     # run, and share one fair queue with one cap per cycle.
     writers = [(projects[key], (key, number, comment), author) for key, number, comment, author in jobs.queued()
-               if comment > 0 and key in projects and projects[key].requester_policy == requester_access.FORGE_WRITE]
+               if comment > 0 and key in projects and projects[key].requester_policy == requester_access.FORGE_WRITE
+               and jobs.tier((key, number, comment)) not in auto_preferences.KINDS]
     if writer_intake or writers:
         try:
             writer_reads(jobs, writer_intake, ack is not None, writers,
@@ -931,8 +1076,12 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None, *, set
         except Exception:
             log.exception("Writer authorization unavailable; will retry next cycle")
     # At most one automatic review can delay the next cycle's commands.
-    if any(project.auto_review.mode != "manual" for project in projects.values()):
-        run_automatic(projects, automatic_numbers, state, jobs, setup_changed)
+    if deferred_preferences:
+        verify_deferred_preferences(projects, jobs, since, deferred_preferences, setup_changed,
+                                    acknowledge=ack is not None)
+    if any(auto_preferences.permitted(project) for project in projects.values()):
+        run_automatic(projects, automatic_numbers, state, jobs, setup_changed, since=since,
+                      acknowledge=ack is not None)
 
 
 @contextmanager
