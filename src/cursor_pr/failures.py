@@ -56,7 +56,7 @@ DETAIL_CHARS = 800
 # Provider keys and generic secret assignments, beside the forge token shapes the forge helper's diagnostics are cleaned of.
 EXTRA_SHAPES = tuple(map(re.compile, (
     r"\bsk-[A-Za-z0-9_-]{16,}", r"\bkey_[A-Za-z0-9]{16,}\b", r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}",
-    r"(?i)\b(?:api[_-]?key|token|password|secret|private-token)\b([\"']?\s*[:=]\s*[\"']?)[^\s\"',;]{6,}")))
+    r"(?i)(?:api[_-]?key|token|password|secret|private-token)\b([\"']?\s*[:=]\s*[\"']?)[^\s\"',;]{6,}")))
 
 
 def redact(text, limit=DETAIL_CHARS):
@@ -90,7 +90,7 @@ def any_of(text, markers):
 
 
 QUOTA = ("credit balance", "out of credits", "insufficient credits", "insufficient_quota", "exceeded your current quota",
-         "quota exceeded", "usage limit", "spending limit", "spend limit", "billing", "payment required",
+         "quota exceeded", "usage limit", "spending limit", "spend limit", "payment required",
          "purchase more credits", "plan limit")
 RATE = ("rate limit", "rate_limit", "rate limited", "too many requests")
 AUTH = ("not logged in", "unauthenticated", "authentication_error", "authentication required", "authentication failed",

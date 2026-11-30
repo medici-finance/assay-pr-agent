@@ -136,7 +136,8 @@ def main():
                     # The detail names the cause: a ReviewError carries the forge helper's reason. An outage
                     # fails every cycle, so it is said once, and again when its cause changes or it lasts.
                     category, _ = failures.classify(err)
-                    if SYNC(project.key, category):
+                    # An unnamed failure is logged every time, as before: its cause may change from one to the next.
+                    if category == failures.INTERNAL or SYNC(project.key, category):
                         log.warning("Repository sync failed for %s: %s (%s: %s); retrying", project.key, category,
                                     type(err).__name__, failures.redact(err))
             if all(p.checkout.is_dir() for p in projects.values()):

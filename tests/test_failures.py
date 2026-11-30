@@ -185,6 +185,17 @@ class ForgeAndRepositoryClassificationTests(unittest.TestCase):
             with self.subTest(err=str(err)[:80]):
                 self.assertEqual(failures.classify(err)[0], category)
 
+    def test_snake_case_secrets_are_redacted(self):
+        text = failures.redact('refresh failed: access_token=abcdef123456 "client_secret": "s3cr3tvalue" max_tokens=500')
+        self.assertNotIn("abcdef123456", text)
+        self.assertNotIn("s3cr3tvalue", text)
+        self.assertIn("max_tokens=500", text)
+
+    def test_a_rate_limit_that_mentions_billing_is_a_rate_limit(self):
+        self.assertEqual(failures.provider_category(
+            "Rate limit reached for requests. Add a payment method at https://platform.example/account/billing"),
+            failures.PROVIDER_RATE_LIMITED)
+
     def test_detail_is_redacted(self):
         err = ReviewError(f"pr-agent-forge change exited 1: token={TOKEN} Authorization: Bearer abcdefghijklmnop")
         _, detail = failures.classify(err)
