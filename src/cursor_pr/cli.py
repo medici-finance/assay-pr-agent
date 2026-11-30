@@ -39,7 +39,7 @@ from .engine import (MAX_FINDINGS, ModelFailure, fit_verification, merge_finding
 from .source import (AutomaticIneligible, ForgeCommentError, ReviewError, automatic_git_change, automatic_snapshot,
                      ci_refs, classify_absent, commit, forge_change, local_change, open_change, post_comment,
                      receipt_state, replacement_receipt, valid_sha, withheld_identifiers)
-from . import guidance_target, visual
+from . import guidance_target, native_rerun, visual
 
 
 MAX_DEGRADED_ROWS = 50
@@ -1318,6 +1318,74 @@ def save_prepared(args, report, code, publication, attempt):
             usage.record(db, request_row(args), attempt, report)
 
 
+def confirm_repository(args, head):
+    """A signed rerun acts only on the repository it was signed for: a same-named replacement with the
+    same pull request number and head is refused."""
+    expected = getattr(args, "expected_repository_id", None)
+    if expected is None:
+        return
+    project = getattr(args, "forge_project", None)
+    if project is None or project.provider != "github":
+        raise ReviewError("--expected-repository-id requires a configured GitHub change")
+    try:
+        binding = native_rerun.pull_binding(project, int(args.change.rsplit("#", 1)[1]), expected)
+    except (httpx.HTTPError, KeyError, TypeError, ValueError, OSError) as err:
+        raise ReviewError("The change's repository could not be confirmed") from err
+    if binding[0] != expected:
+        raise ReviewError("The change's repository is not the one the rerun was signed for")
+    if binding[1] != head:
+        raise ReviewError(MOVED)
+
+
+MOVED = "Forge change moved from the requested head"
+
+
+def settle_published(args):
+    if not getattr(args, "own_row", False):
+        return
+    try:
+        with open_queue(args) as db, db:
+            db.execute("""UPDATE requests SET status=fallback_status, head=fallback_head, prepared=NULL,
+                fallback_head=NULL, fallback_status=NULL
+                WHERE project=? AND number=? AND comment=? AND status='started' AND fallback_status IS NOT NULL""",
+                       request_row(args))
+    except (sqlite3.Error, ValueError, OSError) as err:
+        print(f"cursor-review: could not record how the review ended: {err}", file=sys.stderr)
+
+
+def settle_failure(args, error=None):
+    """Record a failed review. A native rerun whose replacement check already posted keeps a published
+    summary, as a comment request does; one that posted no check says on the pull request that it failed."""
+    native = request_row(args)[2] < 0
+    posted = getattr(args, "check_posted", False)
+    if native and posted:
+        # Its check is on the pull request: settle to the published summary now, so a poller that gets no
+        # report from this process cannot mark the rerun failed.
+        settle_published(args)
+    settle(args, "failed", require_check=native and not posted)
+    if native and getattr(args, "own_row", False) and not posted:
+        # Only this process knows it posted no check.
+        native_rerun.notify_failure(args.queue, getattr(args, "forge_project", None), request_row(args),
+                                    "moved" if str(error) == MOVED else "review")
+
+
+def confirm_publication(args, report, code):
+    """The repository may have been replaced under its name while the review ran. Only a rerun pinned to
+    a repository is checked; a /help answer or a map report has no head to check."""
+    if getattr(args, "expected_repository_id", None) is None or report.get("head") is None:
+        return  # A report without a head publishes nothing to check.
+    try:
+        confirm_repository(args, report["head"])
+    except ReviewError:
+        # The review ran: its spend counts even though nothing is published.
+        if args.request and getattr(args, "usage_attempt", None):
+            try:
+                prepare_publication(args, report, code, publication=False)
+            except (ReviewError, OSError, RuntimeError, sqlite3.Error) as err:  # RuntimeError: a symlink loop.
+                print(f"cursor-review: could not record review usage: {err}", file=sys.stderr)
+        raise
+
+
 def settle(args, status, *, head=None, require_check=False):
     # How the review ended, on the request's row and before the lock is released, so that a poller
     # that has stopped reading finds it there. The first one stands: a report that only failed to
@@ -1333,8 +1401,13 @@ def settle(args, status, *, head=None, require_check=False):
                 WHERE project=? AND number=? AND comment=? AND status='started'
                 AND (? != 'failed' OR fallback_status IS NULL OR ?)""",
                                  (status, head, *request_row(args), status, require_check))
+            settled_head = db.execute("SELECT head FROM requests WHERE project=? AND number=? AND comment=?",
+                                      request_row(args)).fetchone() if updated.rowcount == 1 else None
         if updated.rowcount == 1 and (attempt_receipt := getattr(args, "replacement_receipt", None)):
             attempt_receipt.unlink(missing_ok=True)
+        if require_check and settled_head and settled_head[0]:
+            # A native rerun that failed before publication has not recorded its receipt path yet.
+            replacement_receipt(args.queue.parent, request_row(args), settled_head[0]).unlink(missing_ok=True)
     except (sqlite3.Error, ValueError, OSError) as err:
         print(f"cursor-review: could not record how the review ended: {err}", file=sys.stderr)
 
@@ -1346,6 +1419,8 @@ def parser():
     mode.add_argument("--base", help="Local base revision to compare against")
     mode.add_argument("--ci", action="store_true", help="Use provider CI event SHAs in the checkout")
     p.add_argument("--expected-head", help="Require this exact forge change head before running checks or inference")
+    p.add_argument("--expected-repository-id", type=int,
+                   help="Require this immutable GitHub repository ID for the change before review and publication")
     p.add_argument("--shepherd-evidence", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--expected-change-url", help="Require this exact open forge change before reviewing")
     p.add_argument("--queue", type=Path, help="The poller's request queue, with --request")
@@ -1538,7 +1613,8 @@ def execute_review(args, verification_resources):
             # The review takes its place in the change's history when it learns the head.
             args.outcome_seen = time.time()
             if expected_head is not None and change.head != expected_head:
-                raise ReviewError("Forge change moved from the requested head")
+                raise ReviewError(MOVED)
+            confirm_repository(args, change.head)
         args.compare_contracts = any(contracts.eligible(file.path) and (not args.path or file.path in args.path)
                                      for file in change.files)
     else:
@@ -2160,6 +2236,8 @@ def finish_request(args, report, code, *, replacement=False, diagnostic_only=Fal
     if "model_invocations" not in report:
         report.update(model_invocations=report.get("cursor_invocations"), model_usage=report.get("cursor_usage"))
     preparation_error = None
+    if args.post:
+        confirm_publication(args, report, code)
     automatic = getattr(args, "automatic_review_snapshot", None)
     before_post = partial(confirm_automatic_publication, args, automatic) if automatic is not None else None
     # An automatic review saves no prepared publication: a restart ends it instead of replaying it.
@@ -2235,6 +2313,7 @@ def finish_request(args, report, code, *, replacement=False, diagnostic_only=Fal
     # Only an automatic review rechecks its eligibility before each derived write.
     automatic_writes = {"before_post": before_post} if before_post is not None else {}
     report["forge_status"] = forge_status.outcome(args, report, **automatic_writes) if publish_status else "skipped"
+    args.check_posted = report["forge_status"] == "posted"
     report.update(inline.outcome(args, report, **automatic_writes))
     if args.request and request_row(args)[2] < 0 and report["forge_status"] != "posted":
         return report, 2
@@ -2338,7 +2417,7 @@ def main():
             raise Stopped(f"cursor-review: stopped by its supervisor ({err})") from err
         if args.request:
             # Before the diagnostic, which fails when nobody reads it any more.
-            settle(args, "failed")
+            settle_failure(args, err)
         print(f"cursor-review: {err}", file=sys.stderr)
         return 2
     finally:

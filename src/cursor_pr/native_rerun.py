@@ -11,6 +11,7 @@ import sqlite3
 import sys
 
 import httpx
+import logging
 
 from .config import load_config
 from .credentials import APP_ID, INSTALL_ID
@@ -20,6 +21,7 @@ from .setup import apply_saved_setup, state_dir
 from .source import ReviewError, reviewer_token, valid_sha
 
 MAX_DELIVERY_BYTES = 2 * 1024 * 1024
+log = logging.getLogger(__name__)
 
 
 class RevalidationUnavailable(Exception):
@@ -112,6 +114,107 @@ def signed_head(database, job):
     return row[0]
 
 
+def signed_repository(database, job):
+    """The immutable repository ID the signed delivery named."""
+    try:
+        with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            row = db.execute("SELECT repository FROM native_reruns WHERE project=? AND number=? AND comment=?",
+                             job).fetchone()
+    except sqlite3.Error as error:
+        raise RevalidationUnavailable from error
+    if row is None or not positive(row[0]):
+        raise ValueError("A native rerun has no signed repository")
+    return row[0]
+
+
+def by_id(repository_id, path=""):
+    """Every call made once the signed repository ID is known addresses the repository by that ID, so a
+    rename or a same-named replacement cannot redirect it."""
+    if not positive(repository_id):
+        raise ValueError("A native rerun needs its signed repository ID")
+    return f"https://api.github.com/repositories/{repository_id}{path}"
+
+
+def pull_binding(project, number, repository_id):
+    """The base repository ID and head of one pull request, from a single read of it by repository ID."""
+    token = reviewer_token("github", project.slug, project.checkout)
+    response = httpx.get(by_id(repository_id, f"/pulls/{number}"),
+                         headers={"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json"},
+                         follow_redirects=False, timeout=10)
+    response.raise_for_status()
+    pull = response.json()
+    base = pull["base"]["repo"]
+    # The ID alone survives a rename: the name-addressed reads of the review must still reach this repository.
+    named = isinstance(base.get("full_name"), str) and base["full_name"].casefold() == project.slug.casefold()
+    return (base["id"] if named else None), pull["head"]["sha"]
+
+
+# Fixed reasons only: a notice on the pull request never carries an internal error message.
+REASONS = {
+    "moved": "the pull request moved to a newer commit",
+    "check": "its replacement check could not be published",
+    "review": "the review could not complete",
+}
+
+
+def notice_text(head, reason):
+    return (f"The re-run requested from the check for {head[:7]} could not start: {REASONS[reason]}. "
+            "Comment `/review` to review this head.")
+
+
+def post_comment(project, number, body, repository_id):
+    token = reviewer_token("github", project.slug, project.checkout)
+    response = httpx.post(by_id(repository_id, f"/issues/{number}/comments"), json={"body": body},
+                          headers={"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json"},
+                          follow_redirects=False, timeout=10)
+    response.raise_for_status()
+
+
+def claim_notice(database, job, head):
+    """At most one notice per rerun request and head, whichever of the child and the poller gets here first."""
+    with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=rw", uri=True)) as db, db:
+        db.execute("""CREATE TABLE IF NOT EXISTS native_notices (project TEXT NOT NULL, number INTEGER NOT NULL,
+            comment INTEGER NOT NULL, head TEXT NOT NULL, PRIMARY KEY(project, number, comment, head))""")
+        return db.execute("INSERT OR IGNORE INTO native_notices VALUES (?,?,?,?)", (*job, head)).rowcount == 1
+
+
+def release_notice(database, job, head):
+    with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=rw", uri=True)) as db, db:
+        db.execute("DELETE FROM native_notices WHERE project=? AND number=? AND comment=? AND head=?", (*job, head))
+
+
+def notify_failure(database, project, job, reason="review"):
+    """Tell the pull request that its signed rerun could not run, as one comment. A comment cannot satisfy or
+    block a required check, so it races with no review. Only the signed repository receives it. Never raises."""
+    _, number, comment = job
+    try:
+        if project is None or project.provider != "github":
+            return False
+        expected = signed_repository(database, job)
+        # The ID must still name the configured repository: a renamed repository is not the one configured.
+        if current_repository_id(project, expected) != expected:
+            log.warning("Native check rerun %d for %s #%d failed; its repository could not be confirmed, so no "
+                        "notice was posted", -comment, project.key, number)
+            return False
+        head = signed_head(database, job)
+        if not claim_notice(database, job, head):
+            return False  # Already noticed.
+        try:
+            post_comment(project, number, notice_text(head, reason), expected)
+        except Exception as error:
+            try:
+                release_notice(database, job, head)
+            except Exception:
+                log.warning("Native check rerun %d for %s #%d: its notice claim could not be released",
+                            -comment, project.key, number)
+            raise error
+        return True
+    except Exception as error:  # A notice is best effort: it must never end the child's report or the cycle.
+        log.warning("Native check rerun %d for %s #%d failed and its notice could not be posted (%s)",
+                    -comment, project.key, number, type(error).__name__)
+        return False
+
+
 def still_authorized(database, project, job):
     if project.provider != "github" or project.requester_policy != ALLOWLIST:
         return False  # Only the numeric requester list authorizes a native rerun.
@@ -124,18 +227,19 @@ def still_authorized(database, project, job):
         raise RevalidationUnavailable from error
     try:
         return (row is not None and row[0] in project.requesters and row[1:3] == configured_scope()
-                and row[3] == current_repository_id(project))
+                and row[3] == current_repository_id(project, row[3]))
     except (KeyError, ValueError):
         return False
 
 
-def current_repository_id(project):
-    """Keep a queued delivery bound to the original repository even if its name is reused."""
+def current_repository_id(project, repository_id):
+    """The signed repository ID when, read by that ID, the repository still has the configured name.
+    A renamed repository, or a same-named replacement, gives None."""
     if project.url.casefold() != ("https://github.com/" + project.slug).casefold():
         return None
     try:
         token = reviewer_token("github", project.slug, project.checkout)
-        response = httpx.get("https://api.github.com/repos/" + project.slug,
+        response = httpx.get(by_id(repository_id),
                              headers={"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json"},
                              follow_redirects=False, timeout=5)
         response.raise_for_status()
@@ -144,8 +248,9 @@ def current_repository_id(project):
         except ValueError as error:
             # Not GitHub's answer, for example a proxy's error page.
             raise RevalidationUnavailable from error
-        key = body["id"]
-        return key if positive(key) else None
+        key, name = body["id"], body["full_name"]
+        return key if key == repository_id and isinstance(name, str) and name.casefold() == project.slug.casefold() \
+            else None
     except httpx.HTTPStatusError as error:
         response = error.response
         if (response.status_code == 429 or response.status_code >= 500
