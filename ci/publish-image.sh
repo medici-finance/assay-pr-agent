@@ -85,6 +85,9 @@ if [ "$mode" = promote ]; then
         done
     }
     check_tag
+    # The image wait starts its own deadline once the commit is on main: main's build of it
+    # only starts then.
+    deadline=$(( $(date +%s) + ${PROMOTE_WAIT_SECONDS:-7200} ))
 
     host=${IMAGE_REPOSITORY%%/*}
     path=${IMAGE_REPOSITORY#*/}
@@ -162,6 +165,13 @@ if [ "$mode" = promote ]; then
 fi
 
 : "${SOURCE_URL:?}"
+
+# A manual recovery build (SKIP_IF_PUBLISHED=1) never replaces a sha-<commit> main already
+# published: a rebuild gets a new digest, and release tags promoted from it would stop matching.
+if [ -n "${SKIP_IF_PUBLISHED:-}" ] && docker manifest inspect "$IMAGE_REPOSITORY:sha-$COMMIT_SHA" >/dev/null 2>&1; then
+    echo "$IMAGE_REPOSITORY:sha-$COMMIT_SHA is already published; nothing to recover"
+    exit 0
+fi
 
 # Baked into the image so the container can report its commit, tags and build time.
 built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)

@@ -119,16 +119,17 @@ class LayaManifestTests(unittest.TestCase):
         kustomization = yaml.safe_load((LAYA / "kustomization.yaml").read_text())
         self.assertNotIn("images", kustomization, "a second pin would drift from deployment.yaml")
 
-    @unittest.skipUnless(shutil.which("kubectl"), "kubectl renders the Kustomization")
     def test_the_pin_pattern_accepts_every_published_alias(self):
         digest = "@sha256:" + "a" * 64
         for alias in ("sha-" + "0" * 40, "v0.10.0", "v1.2.3-rc.1", "v2.0.0-beta_2", "git-ref-" + "b" * 32):
             with self.subTest(alias):
                 self.assertRegex("%s:%s%s" % (IMAGE, alias, digest), PINNED)
-        for bad in ("main", "latest", "v1.2", "sha-abc", "v1.2.3"):
+        for bad in ("main", "latest", "v1.2", "sha-abc", "git-ref-xyz"):
             with self.subTest(bad):
-                self.assertNotRegex("%s:%s" % (IMAGE, bad), PINNED)
+                self.assertNotRegex("%s:%s%s" % (IMAGE, bad, digest), PINNED)
+        self.assertNotRegex("%s:v1.2.3" % IMAGE, PINNED, "a pin always carries the digest")
 
+    @unittest.skipUnless(shutil.which("kubectl"), "kubectl renders the Kustomization")
     def test_the_rendered_deployment_runs_the_pinned_build(self):
         rendered = subprocess.run(["kubectl", "kustomize", str(LAYA)], check=True,
                                   capture_output=True, text=True).stdout

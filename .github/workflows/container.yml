@@ -40,6 +40,8 @@ jobs:
           COMMIT_SHA: ${{ github.sha }}
           REF_NAME: ${{ github.ref_name }}
           REF_KIND: ${{ github.ref_type }}
+          # A manual recovery run never replaces a sha-<commit> main already published.
+          SKIP_IF_PUBLISHED: ${{ github.event_name == 'workflow_dispatch' && '1' || '' }}
         run: |
           export DOCKER_CONFIG="$RUNNER_TEMP/docker-publish-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           mkdir -m 700 "$DOCKER_CONFIG"

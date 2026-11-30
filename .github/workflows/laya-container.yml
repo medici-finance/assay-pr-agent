@@ -65,6 +65,8 @@ jobs:
           COMMIT_SHA: ${{ github.sha }}
           REF_NAME: ${{ github.ref_name }}
           REF_KIND: ${{ github.ref_type }}
+          # A manual recovery run never replaces a sha-<commit> main already published.
+          SKIP_IF_PUBLISHED: ${{ github.event_name == 'workflow_dispatch' && '1' || '' }}
           BUILD_CONTEXT: laya-service
           RUN_SUITE: '0'
           SMOKE_TEST: ci/smoke-laya.sh

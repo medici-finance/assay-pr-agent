@@ -286,6 +286,18 @@ class PromotionTests(unittest.TestCase):
         self.assertIn("workflow_dispatch", run.stderr)
         self.assertIn("re-run", run.stderr)
 
+    def test_the_image_wait_gets_its_own_deadline(self):
+        # A tag pushed long before main must still leave the build time to finish.
+        self.publish_sha(self.off_main)
+        self.registry.missing_polls = 2
+        land = threading.Timer(2.5, lambda: subprocess.run(
+            ["git", "--git-dir", self.origin, "update-ref", "refs/heads/main", self.off_main],
+            check=True, capture_output=True))
+        land.start()
+        self.addCleanup(land.cancel)
+        run = self.promote("v9.9.9", self.off_main, PROMOTE_WAIT_SECONDS="3")
+        self.assertEqual(run.returncode, 0, run.stderr)
+
     def test_a_tag_off_main_is_refused(self):
         self.publish_sha(self.off_main)
         run = self.promote("v9.9.9", self.off_main)
@@ -310,6 +322,44 @@ class PromotionTests(unittest.TestCase):
         alias = "git-ref-" + hashlib.sha256(b"release/2026").hexdigest()[:32]
         self.assertEqual(self.registry.puts, [alias])
         self.assertIn(alias + ": digest:", run.stdout)
+
+
+class RecoveryBuildTests(unittest.TestCase):
+    """A manual build on main never replaces a sha-<commit> that main already published."""
+
+    def run_build(self, published):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = os.path.join(tmp, "docker-calls")
+            docker = os.path.join(tmp, "docker")
+            with open(docker, "w") as stub:
+                stub.write('#!/bin/sh\necho "$*" >> %s\n[ "$1 $2" = "manifest inspect" ] && exit %d\nexit 0\n'
+                           % (log, 0 if published else 1))
+            os.chmod(docker, 0o755)
+            env = {"PATH": tmp + os.pathsep + os.environ["PATH"], "IMAGE_REPOSITORY": "ghcr.io/o/r",
+                   "SOURCE_URL": "https://example", "COMMIT_SHA": COMMIT, "REF_KIND": "branch",
+                   "REF_NAME": "main", "RUN_SUITE": "0", "SKIP_IF_PUBLISHED": "1"}
+            run = subprocess.run(["sh", str(SCRIPT)], cwd=tmp, capture_output=True, text=True, env=env)
+            calls = open(log).read().splitlines() if os.path.exists(log) else []
+        return run, calls
+
+    def test_an_already_published_commit_is_left_alone(self):
+        run, calls = self.run_build(published=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual([c for c in calls if c.split()[0] in ("build", "push")], [])
+        self.assertIn("already published", run.stdout)
+
+    def test_a_missing_build_is_built(self):
+        run, calls = self.run_build(published=False)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertTrue(any(c.startswith("build ") for c in calls))
+        self.assertTrue(any(c.startswith("push ghcr.io/o/r:sha-" + COMMIT) for c in calls))
+
+    def test_the_dispatch_recovery_skips_published_builds(self):
+        for name in ("container.yml", "laya-container.yml"):
+            with self.subTest(name):
+                [step] = [s for s in load(name)["jobs"]["publish"]["steps"] if "ci/publish-image.sh" in s.get("run", "")]
+                self.assertEqual(step["env"]["SKIP_IF_PUBLISHED"],
+                                 "${{ github.event_name == 'workflow_dispatch' && '1' || '' }}")
 
 
 class WorkflowTests(unittest.TestCase):
