@@ -245,6 +245,12 @@ class StubRunTests(unittest.TestCase):
         failed = next(r for r in results["runs"] if r["case"] == "clash")
         self.assertIn("could not build the case", failed["reason"])
 
+    def test_paths_that_differ_only_in_case_are_a_suite_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write_suite(tmp, [case("a", source={"files": {"base": {"Foo.py": "x"}, "head": {"foo.py": "y"}}})], [label("a")])
+            with self.assertRaisesRegex(bench.BenchError, "only in case"):
+                bench.load_suite(tmp)
+
     def test_a_path_that_is_a_file_and_a_directory_is_a_suite_error(self):
         for files in ({"history": [{"message": "m", "files": {"a": "x"}}], "base": {"a/b.py": "y"}, "head": {}},
                       {"base": {"a/x.py": "x"}, "head": {"a": "y"}}):
@@ -698,6 +704,20 @@ class ScoringTests(unittest.TestCase):
         card = bench.scorecard(runs)
         self.assertEqual((card["regular"]["benign_runs"], card["regular"]["benign_runs_with_findings"]), (1, 1))
         self.assertEqual(card["advisory:claim-checks"]["benign_controls"], 0)
+
+    def test_a_boolean_advisory_field_never_matches_a_number(self):
+        self.assertEqual(bench.advisory_match([{"reverted": True}], [{"reverted": 1}]), (0, 1, 1))
+
+    def test_a_price_must_be_finite(self):
+        for value in ("nan:1", "1:inf", "-1:1"):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                bench.parse_price(value)
+
+    def test_an_imported_fixture_is_not_a_secret_of_the_replays(self):
+        blobs = bench.secret_blobs(bench.load_suite(DEVELOPMENT))
+        data = (ROOT / "tests" / "fixtures" / "security_cases.json").read_bytes()
+        import hashlib
+        self.assertNotIn(hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest(), blobs)
 
     def test_advisory_matching_pairs_as_many_rows_as_it_can(self):
         actual = [{"kind": "churn", "path": "a.py"}, {"kind": "churn", "path": "b.py"}]

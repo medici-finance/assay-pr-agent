@@ -20,6 +20,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import io
 import json
+import math
 import os
 import re
 from pathlib import Path
@@ -156,6 +157,9 @@ def check_case(case, where):
                     raise BenchError(f"{where}: removed file {name!r} is not there to remove")
                 present.discard(name)
             present |= set(entry["files"])
+            folded = Counter(name.casefold() for name in present)
+            if clash := next((name for name in sorted(present) if folded[name.casefold()] > 1), None):
+                raise BenchError(f"{where}: {clash!r} differs from another path only in case")
             for name in present:
                 parts = name.split("/")
                 for depth in range(1, len(parts)):
@@ -341,10 +345,10 @@ def materialize(case, directory, repositories, hidden=None, secrets=()):
 
 
 def secret_blobs(suite):
-    """Git object IDs of every label and stub file of the suite, and of every imported fixture, which holds
-    both. A replay whose objects include one of them could show the reviewer the answers."""
-    paths = [*(suite.directory / "labels").glob("*.json"), *(suite.directory / "stubs").glob("*.json"),
-             *((suite.directory / entry["path"]).resolve() for entry in suite.meta.get("imports", []))]
+    """Git object IDs of every label and stub file of the suite. A replay whose objects include one of them
+    could show the reviewer the answers. An imported fixture is left out: its answers describe only its own
+    frozen file cases, and it is committed beside the code, so every later Git case would hold it."""
+    paths = [*(suite.directory / "labels").glob("*.json"), *(suite.directory / "stubs").glob("*.json")]
     blobs = set()
     for path in sorted(set(paths)):
         data = path.read_bytes()
@@ -752,7 +756,7 @@ def field_value(item, key):
 
 def advisory_match(expected, actual):
     pairs, left, missed = match(actual, expected,
-                                lambda item, row: all(field_value(item, k) == v for k, v in row.items()))
+                                lambda item, row: all(same(field_value(item, k), v) for k, v in row.items()))
     return len(pairs), len(left), len(missed)
 
 
@@ -986,8 +990,8 @@ def parse_price(value):
         input_price, output_price = (float(part) for part in value.split(":"))
     except ValueError:
         raise argparse.ArgumentTypeError("use INPUT:OUTPUT in USD per million tokens") from None
-    if input_price < 0 or output_price < 0:
-        raise argparse.ArgumentTypeError("prices are not negative")
+    if not all(math.isfinite(price) and price >= 0 for price in (input_price, output_price)):
+        raise argparse.ArgumentTypeError("prices are finite and not negative")
     return input_price, output_price
 
 
