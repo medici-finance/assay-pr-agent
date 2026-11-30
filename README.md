@@ -176,9 +176,11 @@ and does not start an additional verification pass.
 
 For an automatic edit, the worker requires separate verification with a matching quote, or a
 local parser showing that a modified regular Python source file has a syntax error its immutable
-preimage did not have. The parser reads bytes from Git and executes no source code. The nearest
-`.python-version` in the source file's parent directories must be an unchanged regular Git blob
-that pins the reviewer's Python major and minor version. A missing, changed or mismatched pin,
+preimage did not have. The parser reads bytes from Git and executes no source code. The repository
+root must have a `.python-version`, and it and every nested `.python-version` between the root and
+the source file must be unchanged regular Git blobs that pin the reviewer's Python major and minor
+version. The nearest pin alone does not say which interpreter runs a file: CI started at the root
+can import a module under a nested pin. A missing, changed or mismatched pin anywhere on that path,
 or a shebang in either revision, leaves the syntax finding advisory. At least one corroborated
 finding must name a file in the actual bounded repair capture after path, mode and content checks.
 The proposal can edit another captured allowlisted file when the change requires a companion edit.
