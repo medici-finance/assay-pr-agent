@@ -21,6 +21,11 @@ DOCS = File("README.md", "@@ -1 +1,2 @@\n x\n+more docs\n", "modified")
 GONE = File("src/app/old.py", "@@ -1,2 +0,0 @@\n-def legacy():\n-    return 1\n", "removed")
 CHANGE = [TEST, API, LOCK, IMAGE, DOCS, STORE, GONE]
 HEAD, OTHER = "a" * 40, "b" * 40
+
+
+def records(directory):
+    """The files a review left in the record directory, apart from the writers' shared lock."""
+    return sorted(path.name for path in Path(directory).iterdir() if path.name != ".lock")
 ATOMS = walkthrough.atoms
 
 
@@ -154,6 +159,29 @@ class PlanTests(unittest.TestCase):
             with self.subTest(line=line):
                 self.assertEqual(walkthrough.symbols([line]), {name})
 
+    def test_a_module_path_on_an_import_line_is_no_use(self):
+        local = File("app/log.py", "@@ -0,0 +1 @@\n+def logging(): pass\n", "added")
+        for line in ("import logging", "import logging.handlers as handlers", "from logging import getLogger",
+                     "import x from 'logging'", "const y = require(\"logging\")"):
+            with self.subTest(line=line):
+                user = File("app/api.py", f"@@ -0,0 +1 @@\n+{line}\n", "added")
+                self.assertEqual([row["after"] for row in walkthrough.plan([local, user], HEAD)["steps"]], [[], []])
+        # The names an import brings in are still uses.
+        user = File("app/api.py", "@@ -0,0 +1 @@\n+from app.log import logging\n", "added")
+        self.assertEqual(walkthrough.plan([local, user], HEAD)["steps"][-1]["after"], ["app/log.py"])
+
+    def test_a_created_table_orders_the_code_that_queries_it(self):
+        ddl = File("db/migrations/0001_orders.sql", "@@ -0,0 +1,2 @@\n+CREATE TABLE IF NOT EXISTS public.customer_orders (\n"
+                                                    "+  id integer);\n", "added")
+        view = File("db/views.sql", "@@ -0,0 +1 @@\n+create or replace view order_totals as select 1;\n", "added")
+        code = File("src/report.py", "@@ -0,0 +1,2 @@\n+QUERY = 'SELECT * FROM customer_orders'\n+TOTALS = 'order_totals'\n",
+                    "added")
+        plan = walkthrough.plan([code, ddl, view], HEAD)
+        self.assertEqual(plan["steps"][-1]["path"], "src/report.py")
+        self.assertEqual(plan["steps"][-1]["after"], ["db/migrations/0001_orders.sql", "db/views.sql"])
+        self.assertTrue(plan["meaningful"])
+        self.assertTrue(walkthrough.decide("auto", plan, None, HEAD))
+
     def test_a_cycle_that_waits_on_another_cycle_is_broken_after_it(self):
         def logic(name, defines, uses):
             body = f"+def {defines}():\n" + "".join(f"+    {use}()\n" for use in uses)
@@ -183,6 +211,10 @@ class PlanTests(unittest.TestCase):
         text = walkthrough.section(walkthrough.plan([removal, top], HEAD), 10_000)
         self.assertIn("` src/r.py ` (Logic) +0 −3 · removed after head line 11\n", text)
         self.assertIn("` src/t.py ` (Logic) +0 −2 · removed at the top\n", text)
+        # A removal the hunk shows nothing before, followed by head line 50, sits after head line 49.
+        below = File("src/w.py", "@@ -50,3 +50,1 @@\n-x\n-y\n keep\n", "modified")
+        text = walkthrough.section(walkthrough.plan([below], HEAD), 10_000)
+        self.assertIn("` src/w.py ` (Logic) +0 −2 · removed after head line 49\n", text)
         # Without context the header names the line before; several removals keep one label.
         bare = File("src/b.py", "@@ -50,2 +49,0 @@\n-x\n-y\n@@ -80,1 +77,0 @@\n-z\n", "modified")
         text = walkthrough.section(walkthrough.plan([bare], HEAD), 10_000)
@@ -234,7 +266,7 @@ class DecideTests(unittest.TestCase):
             self.assertEqual(walkthrough.first_head(tmp, project, "3"), HEAD)
             self.assertIsNone(walkthrough.first_head(tmp, project, 4))
             # Only the record itself is left behind, never a partial or pending file.
-            self.assertEqual(len(list((Path(tmp) / "walkthroughs").iterdir())), 1)
+            self.assertEqual(len(records(Path(tmp) / "walkthroughs")), 1)
 
     def test_a_file_system_without_hard_links_still_gets_the_record(self):
         project = project_from(dict(provider="github", url="https://github.com/acme/app", requester_ids=[7],
@@ -244,22 +276,22 @@ class DecideTests(unittest.TestCase):
                 walkthrough.remember(tmp, project, 3, HEAD)
                 walkthrough.remember(tmp, project, 3, OTHER)
             self.assertEqual(walkthrough.first_head(tmp, project, 3), HEAD)
-            self.assertEqual(len(list((Path(tmp) / "walkthroughs").iterdir())), 1)
+            self.assertEqual(len(records(Path(tmp) / "walkthroughs")), 1)
 
-    def test_a_failed_write_without_hard_links_leaves_no_empty_record(self):
+    def test_a_failed_write_leaves_no_empty_record(self):
         project = project_from(dict(provider="github", url="https://github.com/acme/app", requester_ids=[7],
                                     checkout=tempfile.gettempdir()))
-        real_fdopen = os.fdopen
+        real = tempfile.NamedTemporaryFile
 
-        def failing(descriptor, *args, **kwargs):
-            handle = real_fdopen(descriptor, *args, **kwargs)
+        def failing(*args, **kwargs):
+            handle = real(*args, **kwargs)
             handle.write = lambda text: (_ for _ in ()).throw(OSError("disk full"))
             return handle
         with tempfile.TemporaryDirectory() as tmp:
-            with patch.object(walkthrough.os, "link", side_effect=PermissionError("no links")), \
-                    patch.object(walkthrough.os, "fdopen", side_effect=failing):
+            with patch.object(walkthrough.tempfile, "NamedTemporaryFile", side_effect=failing):
                 walkthrough.remember(tmp, project, 3, HEAD)
             self.assertIsNone(walkthrough.first_head(tmp, project, 3))
+            self.assertEqual(records(Path(tmp) / "walkthroughs"), [])
 
     def test_an_empty_record_left_by_a_crash_is_no_record_and_is_replaced(self):
         project = project_from(dict(provider="github", url="https://github.com/acme/app", requester_ids=[7],
@@ -271,7 +303,7 @@ class DecideTests(unittest.TestCase):
             self.assertIsNone(walkthrough.first_head(tmp, project, 3))
             walkthrough.remember(tmp, project, 3, HEAD)
             self.assertEqual(walkthrough.first_head(tmp, project, 3), HEAD)
-            self.assertEqual(len(list(path.parent.iterdir())), 1)
+            self.assertEqual(len(records(path.parent)), 1)
 
     def test_an_empty_record_is_repaired_without_hard_links(self):
         project = project_from(dict(provider="github", url="https://github.com/acme/app", requester_ids=[7],
@@ -284,15 +316,29 @@ class DecideTests(unittest.TestCase):
                 walkthrough.remember(tmp, project, 3, HEAD)
             self.assertEqual(walkthrough.first_head(tmp, project, 3), HEAD)
 
+    def test_records_are_made_one_at_a_time(self):
+        project = project_from(dict(provider="github", url="https://github.com/acme/app", requester_ids=[7],
+                                    checkout=tempfile.gettempdir()))
+        locks = []
+        real_flock = walkthrough.fcntl.flock
+
+        def flock(handle, operation):
+            locks.append(operation)
+            return real_flock(handle, operation)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(walkthrough.fcntl, "flock", side_effect=flock), \
+                patch.object(walkthrough.os, "link", side_effect=PermissionError("no links")):
+            walkthrough.remember(tmp, project, 3, HEAD)
+            self.assertEqual(walkthrough.first_head(tmp, project, 3), HEAD)
+        self.assertIn(walkthrough.fcntl.LOCK_EX, locks)
+
     def test_a_failed_write_leaves_no_record(self):
         project = project_from(dict(provider="github", url="https://github.com/acme/app", requester_ids=[7],
                                     checkout=tempfile.gettempdir()))
         with tempfile.TemporaryDirectory() as tmp:
-            with patch.object(walkthrough.os, "link", side_effect=OSError("disk full")), \
-                    patch.object(walkthrough.os, "open", side_effect=OSError("disk full")):
+            with patch.object(walkthrough.os, "replace", side_effect=OSError("disk full")):
                 walkthrough.remember(tmp, project, 3, HEAD)
             self.assertIsNone(walkthrough.first_head(tmp, project, 3))
-            self.assertEqual(list((Path(tmp) / "walkthroughs").iterdir()), [])
+            self.assertEqual(records(Path(tmp) / "walkthroughs"), [])
 
 
 class SectionTests(unittest.TestCase):

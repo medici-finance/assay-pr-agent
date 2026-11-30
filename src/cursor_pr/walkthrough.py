@@ -11,6 +11,7 @@ The walkthrough says where to start reading. It is not a review and never change
 state, exit code, check or line comment depends on it.
 """
 from collections import Counter
+import fcntl
 import hashlib
 import json
 import os
@@ -49,7 +50,15 @@ DEFINITION = re.compile(
     r"(?:\([^)]*\)\s*)?([A-Za-z_$][\w$]*)" + CODE +
     r"|^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)" + CODE +
     r"|^([A-Z][A-Z0-9_]{2,})\s*(?::[^=]*)?=")
+# A table or view a changed SQL line creates is a definition the code that queries it uses.
+DDL = re.compile(r"^\s*create\s+(?:or\s+replace\s+)?(?:temp(?:orary)?\s+)?(?:materialized\s+)?(?:table|view)\s+"
+                 r"(?:if\s+not\s+exists\s+)?(?:[\w\"`\[\]]+\.)?[\"`\[]?([A-Za-z_]\w*)", re.I)
 IDENTIFIER = re.compile(r"[A-Za-z_$][\w$]*")
+# An import names a module, which is no use of a changed file's definitions: only the names it binds are.
+PY_IMPORT = re.compile(r"^\s*import\s+(.*)")
+PY_FROM = re.compile(r"^\s*from\s+\S+\s+import\s+(.*)")
+OTHER_IMPORT = re.compile(r"^\s*(?:import|export|use|using|#include|@import|package)\b|\brequire\s*\(|\bimport\s*\(")
+STRING = re.compile(r"\"[^\"]*\"|'[^']*'|`[^`]*`|<[\w./-]+>")
 # Names too common to say that one file uses another.
 COMMON = frozenset("""main init __init__ __main__ self this cls new get set run call test setUp tearDown setup
 teardown value values data name type args kwargs options config result error index item items key keys len
@@ -76,8 +85,9 @@ def atoms(f):
             if line.target_line_no is not None:
                 near = line.target_line_no
         if near is None:
-            # Nothing shown before it: a diff without context names the line before in its header.
-            near = hunk.target_start if hunk.target_length == 0 else 0
+            # Nothing shown before it. Without context the header names the line before; otherwise the
+            # hunk's first head line follows the removal, so the line before is one less.
+            near = hunk.target_start if hunk.target_length == 0 else hunk.target_start - 1
         out.append({"id": atom_id(f.path, hunk), "head": [min(head), max(head)] if head else None,
                     "near": near, "added": len(added), "removed": len(removed),
                     "text": [line.value.rstrip("\r\n") for line in (*added, *removed)],
@@ -86,9 +96,25 @@ def atoms(f):
     return out
 
 
+def used(text):
+    """The part of a line whose names can be uses: an import line keeps only the names it binds."""
+    if match := PY_FROM.match(text):
+        return match.group(1)
+    if match := PY_IMPORT.match(text):
+        # `import a.b as c` binds c; `import a.b` binds only the module.
+        return " ".join(re.findall(r"\bas\s+([A-Za-z_]\w*)", match.group(1)))
+    if OTHER_IMPORT.search(text):
+        return STRING.sub(" ", text)
+    return text
+
+
 def symbols(lines):
     names = set()
     for text in lines:
+        if match := DDL.match(text):
+            if len(match.group(1)) >= 3 and match.group(1) not in COMMON:
+                names.add(match.group(1))
+            continue
         if match := DEFINITION.match(text):
             name = next(group for group in match.groups() if group)
             if len(name) >= 3 and name not in COMMON and not name.lower().startswith("test"):
@@ -131,7 +157,7 @@ def plan(files, head="", base=""):
     owners = Counter(name for names in defined.values() for name in names)
     defined = {path: {name for name in names if owners[name] == 1} for path, names in defined.items()}
     # Definitions come from changed lines only; uses from every line a hunk shows.
-    words = {row["path"]: set(IDENTIFIER.findall("\n".join(shown[row["path"]]))) for row in steps}
+    words = {row["path"]: set(IDENTIFIER.findall("\n".join(used(text) for text in shown[row["path"]]))) for row in steps}
     after = {row["path"]: [] for row in steps}
     for row in steps:
         if row["kind"] not in visual.READ | {"Tests"}:
@@ -271,42 +297,29 @@ def first_head(state, project, number):
 
 
 def remember(state, project, number, head):
-    """Record the change's first posted regular review. An existing record is never replaced."""
+    """Record the change's first posted regular review. An existing record is never replaced.
+
+    Writers take one lock, so only one decides whether a record exists. The record is written whole
+    under another name and renamed into place, which needs no hard links: a reader sees no record or
+    the whole one, never a partial or empty file.
+    """
     path = marker(state, project, number)
     temporary = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        # Written whole under another name, then linked: a reader never sees a partial record, and a
-        # link fails rather than replace a record another review made first.
-        with tempfile.NamedTemporaryFile("w", dir=path.parent, prefix=".pending-", delete=False) as out:
-            temporary = out.name
-            out.write(head + "\n")
-        try:
-            os.link(temporary, path)
-        except FileExistsError:
-            if path.stat().st_size:
-                raise
-            # An empty record a crash left behind: replace it with the whole one.
+        with open(path.parent / ".lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                if path.stat().st_size:
+                    return  # Another review recorded the first head.
+            except FileNotFoundError:
+                pass
+            # An empty record (left by an older build's crash) is replaced like a missing one.
+            with tempfile.NamedTemporaryFile("w", dir=path.parent, prefix=".pending-", delete=False) as out:
+                temporary = out.name
+                out.write(head + "\n")
             os.replace(temporary, path)
             temporary = None
-        except OSError:
-            # A file system without hard links: create the record exclusively and write it at once.
-            try:
-                descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            except FileExistsError:
-                if path.stat().st_size:
-                    raise
-                # An empty record a crash left behind: write the head into it.
-                descriptor = os.open(path, os.O_WRONLY | os.O_TRUNC)
-            try:
-                with os.fdopen(descriptor, "w") as out:
-                    out.write(head + "\n")
-            except OSError:
-                # An empty record would end the offer for good: leave none rather than that.
-                os.unlink(path)
-                raise
-    except FileExistsError:
-        pass
     except OSError as err:
         print(f"cursor-review: could not record the walkthrough: {type(err).__name__}", file=sys.stderr)
     finally:
