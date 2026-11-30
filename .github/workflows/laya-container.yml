@@ -1,14 +1,11 @@
 name: Publish Laya service container
-# Built the way container.yml builds the reviewer image: every push to main, through
-# ci/publish-image.sh, so :main, :latest and :sha-<commit> exist for Laya exactly as for the
-# reviewer. Release tags are promoted from sha-<commit> by promote-release.yml, as for the
-# reviewer; no tag builds.
+# Built the way container.yml builds the reviewer image: every push to main and every tag,
+# through ci/publish-image.sh. A main build publishes sha-<commit>, main and latest; a tag
+# build publishes only the tag's own alias, so main is the only publisher of sha-<commit>.
 on:
   push:
     branches: [main]
-  # Recovery: rebuild main's head when its push build was lost, so a release tag on it can
-  # be promoted. Accepted from main only (see the publish job's if:).
-  workflow_dispatch:
+    tags: ['**']
   # A pull request that touches the service builds it (its Go tests run in the build) and
   # smoke-tests it, without pushing, so a broken service does not first fail on main.
   pull_request:
@@ -21,12 +18,7 @@ on:
 permissions:
   contents: read
 
-# Queued per ref, not cancelled (container.yml cancels): a run cancelled inside
-# publish-image.sh's tag/push loop would leave that ref's aliases pointing at different
-# images, and a Laya build is long enough for a following push to land mid-loop. GitHub keeps
-# one pending run per group, so when several commits reach main during one build only the
-# newest is built, and a release tag on a skipped commit cannot be promoted. Tags never
-# build, so main is the only publisher of sha-<commit>.
+# Queued per ref, not cancelled, as for the reviewer image.
 concurrency:
   group: publish-laya-container-${{ github.ref }}
   cancel-in-progress: false
@@ -46,11 +38,9 @@ jobs:
           ci/smoke-laya.sh laya-service:pr
 
   publish:
-    # A push (main only, see on:) or a manual run on main: no pull request and no other
-    # branch reaches packages: write or the publishing runner.
-    if: >-
-      github.event_name == 'push' ||
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    # Pushes reach this workflow only for main and tags (see on: above); no pull request
+    # gets packages: write or the publishing runner.
+    if: github.event_name == 'push'
     runs-on: ${{ vars.CONTAINER_RUNNER || 'ubuntu-latest' }}
     permissions:
       contents: read
@@ -65,8 +55,6 @@ jobs:
           COMMIT_SHA: ${{ github.sha }}
           REF_NAME: ${{ github.ref_name }}
           REF_KIND: ${{ github.ref_type }}
-          # A manual recovery run never replaces a sha-<commit> main already published.
-          SKIP_IF_PUBLISHED: ${{ github.event_name == 'workflow_dispatch' && '1' || '' }}
           BUILD_CONTEXT: laya-service
           RUN_SUITE: '0'
           SMOKE_TEST: ci/smoke-laya.sh

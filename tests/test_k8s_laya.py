@@ -14,7 +14,7 @@ import yaml
 LAYA = Path(__file__).resolve().parent.parent / "k8s" / "laya"
 IMAGE = "ghcr.io/medici-finance/assay-pr-agent-laya"
 # A published build: its sha-<commit> tag or a release tag, always with its digest.
-# Any alias the publish or promote path writes: sha-<commit>, a release tag (with a pre-release
+# Any alias ci/publish-image.sh writes: sha-<commit>, a release tag (with a pre-release
 # or build suffix within the registry tag grammar) or git-ref-<hash>, always with the digest.
 PINNED = (r"^%s:(sha-[0-9a-f]{40}|v[0-9]+\.[0-9]+\.[0-9]+[a-zA-Z0-9_.-]{0,100}|git-ref-[0-9a-f]{32})"
           r"@sha256:[0-9a-f]{64}$" % re.escape(IMAGE))

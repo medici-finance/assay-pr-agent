@@ -1,31 +1,25 @@
 name: Publish review container
-# Builds from main only. A tag push runs the workflow file at the tagged commit, which may
-# never have been reviewed, so tags never build: release-tag.yml and promote-release.yml
-# give a tag the digest main already published for its commit.
+# Every push to main and every tag, through ci/publish-image.sh. A main build publishes
+# sha-<commit>, main and latest; a tag build publishes only the tag's own alias (vX.Y.Z, or
+# git-ref-<hash> for a name the registry cannot take), so main is the only publisher of
+# sha-<commit>. Who may create tags is limited by the repository's tag ruleset (README).
 on:
   push:
     branches: [main]
-  # Recovery: rebuild main's head when its push build was lost (a failed or cancelled run),
-  # so a release tag on it can be promoted. Accepted from main only (see the job's if:).
-  workflow_dispatch:
+    tags: ['**']
 
 permissions:
   contents: read
 
-# Queued, not cancelled: a cancelled main build never publishes sha-<commit>, and a release
-# tag on that commit could then not be promoted. A run cancelled inside publish-image.sh's
-# tag/push loop would also leave main/latest pointing at different images.
+# Queued per ref, not cancelled: a cancelled main build would never publish its
+# sha-<commit>, and a run cancelled inside publish-image.sh's push loop would leave the
+# aliases pointing at different images.
 concurrency:
   group: publish-container-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   publish:
-    # A push (main only, see on:) or a manual run on main: no pull request and no other
-    # branch reaches packages: write or the publishing runner.
-    if: >-
-      github.event_name == 'push' ||
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     runs-on: ${{ vars.CONTAINER_RUNNER || 'ubuntu-latest' }}
     permissions:
       contents: read
@@ -40,8 +34,6 @@ jobs:
           COMMIT_SHA: ${{ github.sha }}
           REF_NAME: ${{ github.ref_name }}
           REF_KIND: ${{ github.ref_type }}
-          # A manual recovery run never replaces a sha-<commit> main already published.
-          SKIP_IF_PUBLISHED: ${{ github.event_name == 'workflow_dispatch' && '1' || '' }}
         run: |
           export DOCKER_CONFIG="$RUNNER_TEMP/docker-publish-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           mkdir -m 700 "$DOCKER_CONFIG"
