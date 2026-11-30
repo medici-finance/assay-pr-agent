@@ -211,11 +211,16 @@ class Jobs:
             receipts.append(receipt)
             settled.append((job, status, f"kept its published summary at {head}"))
             return
-        settled.append((job, "failed", GIVEN_UP) if attempts >= 2 else (job, "queued", "queued again"))
+        status, reason = ("failed", GIVEN_UP) if attempts >= 2 else ("queued", "queued again")
+        if not db.execute("""UPDATE requests SET status=?, prepared=CASE WHEN ?='failed' THEN NULL ELSE prepared END
+                WHERE project=? AND number=? AND comment=?""", (status, status, *job)).rowcount:
+            # The queue ignored the write: the row stays started, with its receipt, for the next restart.
+            log.warning("Review of %s #%d comment %d stays started until the next restart (the queue changed no row)",
+                        *job)
+            return
+        settled.append((job, status, reason))
         if attempts >= 2:
             receipts.append(replacement_receipt(self.path.parent, job, attempted_head))
-        db.execute("""UPDATE requests SET status=?, prepared=CASE WHEN ?='failed' THEN NULL ELSE prepared END
-            WHERE project=? AND number=? AND comment=?""", (settled[-1][1], settled[-1][1], *job))
 
     def restart_replacement(self, job, settled, receipts):
         """Recover a confirmed replacement after the restart's own transaction: replay it once, else settle
@@ -592,9 +597,10 @@ class Jobs:
             head, state = original, original_state
         if state is None:
             return None
-        db.execute("""UPDATE requests SET status=?, head=?, prepared=NULL, fallback_head=NULL, fallback_status=NULL
-            WHERE project=? AND number=? AND comment=? AND status='started'""", (state, head, *job))
-        return state, head, receipt
+        settled = db.execute("""UPDATE requests SET status=?, head=?, prepared=NULL, fallback_head=NULL,
+            fallback_status=NULL WHERE project=? AND number=? AND comment=? AND status='started'""", (state, head, *job))
+        # A row the queue did not change keeps its receipt for a later settlement.
+        return (state, head, receipt) if settled.rowcount else None
 
     def resume_replacement(self, db, job):
         """Queue a replacement whose summary is confirmed on its head to replay its prepared report once.
@@ -609,8 +615,8 @@ class Jobs:
         # settles as before. Callers change nothing before it in the same transaction.
         db.execute("SAVEPOINT resume_replacement")
         try:
-            db.execute("""UPDATE requests SET status='queued', fallback_head=head, fallback_status=?
-                WHERE project=? AND number=? AND comment=? AND status='started'""", (state, *job))
+            queued = db.execute("""UPDATE requests SET status='queued', fallback_head=head, fallback_status=?
+                WHERE project=? AND number=? AND comment=? AND status='started'""", (state, *job)).rowcount
         except sqlite3.Error as err:
             if db.in_transaction:
                 db.execute("ROLLBACK TO resume_replacement")
@@ -622,6 +628,11 @@ class Jobs:
                         *job, type(err).__name__)
             return None
         db.execute("RELEASE resume_replacement")
+        if not queued:
+            # A trigger can ignore the write without an error. The receipt then still confirms the summary.
+            log.warning("Review of %s #%d comment %d could not be queued to finish its replacement's writes "
+                        "(the queue changed no row)", *job)
+            return None
         return receipt
 
     def resumable_replacement(self, db, job):
