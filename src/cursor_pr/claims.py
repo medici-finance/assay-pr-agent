@@ -414,46 +414,33 @@ def python_run(rows, start, end, whole_file):
 
 
 TRIPLES = ('"""', "'''")
-STRING_PREFIX = re.compile(r"(?i)(?:^|(?<=\W))(?:rb|br|fr|rf|[rbfu])$")
-OPENER_BEFORE = re.compile(r"(?:[=(\[{,:+%]|(?:^|\W)(?:return|yield|in|and|or|not|lambda|else))$")
+STRING_PREFIX = re.compile(r"(?i)(?:^|(?<=\W))(?:rb|br|fr|rf|tr|rt|[rbfut])$")
+# Only what plainly starts an expression: an assignment, a call or a bracket, a comma, or return or yield.
+# Anything else before a quote, such as "50%" or "Example:" at the end of a docstring, leaves its role unknown.
+OPENER_BEFORE = re.compile(r"(?:[=(\[{,]|(?:^|\W)(?:return|yield))$")
 HEADER = re.compile(r"^\s*(?:async\s+)?(?:def|class)\b.*:\s*(?:#.*)?$")
 
 
 def quote_role(text, at, previous):
     """What the triple quote at text[at] does: "open", "close", or None when the row alone cannot say.
 
-    It opens after an operator or keyword (a string prefix such as r or rb aside), or as a docstring right
-    under a def or class header. It closes after prose on its line, or at the start of a line when a bracket,
-    comma, dot or operator follows. A bare quote anywhere else could do either, so it is None."""
+    It opens after an assignment, a call, a bracket, a comma, return or yield (a string prefix such as r, rb or
+    t aside), or as a docstring right under a def or class header. It closes after prose ending in a word or a
+    full stop, or at the start of a line when a bracket, comma or dot follows. Anything else is None."""
     before = STRING_PREFIX.sub("", text[:at]).rstrip()
     rest = text[at + 3:].lstrip()
     if before:
         if OPENER_BEFORE.search(before):
             return "open"
-        return None if before[-1] in "\"'`" else "close"
-    if rest[:1] and rest[0] in ")]},.%+":
+        return "close" if re.search(r"[A-Za-z0-9.!?)\]]$", before) and not re.search(r"=\s*\w+$", before) else None
+    if rest[:1] and rest[0] in ")]},.":
         return "close"
     return "open" if HEADER.match(previous) else None
 
 
-def quoted_elsewhere(value):
-    """Whether a row holds a triple quote anywhere but where a string opens or closes: inside an ordinary string
-    or a comment it would upset the count, so the rows from it onward are not read."""
-    text = value.strip()
-    for mark in TRIPLES:
-        at = text.find(mark)
-        while at >= 0:
-            closes = at + 3 == len(text) or not text[at + 3:].strip() or text[at + 3:].lstrip().startswith(
-                (")", "]", "}", ",", ".", "%", "+", "#"))
-            if not (OPENER_BEFORE.search(STRING_PREFIX.sub("", text[:at]).rstrip()) or at == 0 or closes):
-                return True
-            at = text.find(mark, at + 3)
-    return False
-
-
 def starts_inside(kept, mark):
     """True when the hunk begins inside a `mark` string, False when it begins outside, None when its first such
-    quote cannot say which, whatever the count of quotes."""
+    quote cannot say which."""
     previous = ""
     for value in kept:
         text = value.strip()
@@ -464,6 +451,37 @@ def starts_inside(kept, mark):
         if text:
             previous = value
     return False
+
+
+def scan_line(line, state):
+    """The string state after one physical line of Python, scanned from `state` (None for code, or the triple
+    quote of an open string). Comments, escapes and one-line strings are honoured. Returns "error" when a
+    one-line string runs past the end of a line that does not continue, which no real Python does."""
+    index, length = 0, len(line)
+    while index < length:
+        if state:
+            end = line.find(state, index)
+            while end > 0 and (len(line[:end]) - len(line[:end].rstrip("\\"))) % 2:
+                end = line.find(state, end + 1)
+            if end < 0:
+                return state
+            state, index = None, end + 3
+            continue
+        char = line[index]
+        if char == "#":
+            return None
+        if char in "\"'":
+            triple = line[index:index + 3]
+            if triple in TRIPLES:
+                state, index = triple, index + 3
+                continue
+            index += 1
+            while index < length and line[index] != char:
+                index += 2 if line[index] == "\\" else 1
+            if index >= length:
+                return None if line.rstrip("\n").endswith("\\") else "error"
+        index += 1
+    return state
 
 
 def python_stubs(file):
@@ -486,30 +504,28 @@ def python_stubs(file):
         kept = [row.value for row in rows if not row.is_removed]
         # The first triple quote of each kind tells whether the hunk starts inside such a string: a closing one
         # means it does, an opening one that it does not; one that could be either leaves the hunk unread.
-        inside = {mark: starts_inside(kept, mark) for mark in TRIPLES}
-        if None in inside.values():
-            continue  # The first triple quote could open or close a string: no run in the hunk can be placed.
-        index, ambiguous = 0, False
-        while index < len(rows):
+        roles = {mark: starts_inside(kept, mark) for mark in TRIPLES}
+        if None in roles.values() or all(roles.values()):
+            continue
+        state = next((mark for mark, inside in roles.items() if inside), None)
+        index = 0
+        while index < len(rows) and state != "error":
             row = rows[index]
             if not row.is_added:
                 if not row.is_removed:
-                    ambiguous = ambiguous or quoted_elsewhere(row.value)
-                    for mark in TRIPLES:
-                        inside[mark] ^= row.value.count(mark) % 2 == 1
+                    state = scan_line(row.value, state)
                 index += 1
                 continue
             start = index
             while index < len(rows) and rows[index].is_added:
                 index += 1
-            # Read a run only when the string context before it is known and outside every string; from the
-            # first ambiguous triple quote on, nothing more in the hunk is read.
-            if not ambiguous and not any(inside.values()):
+            # A run is read only when it starts outside every string; after a line no real Python could hold,
+            # nothing more in the hunk is read.
+            if state is None:
                 found.extend(python_run(rows, start, index, False))
-            for value in (item.value for item in rows[start:index]):
-                ambiguous = ambiguous or quoted_elsewhere(value)
-                for mark in TRIPLES:
-                    inside[mark] ^= value.count(mark) % 2 == 1
+            for row in rows[start:index]:
+                if state != "error":
+                    state = scan_line(row.value, state)
     return [{"check": "stub", "path": file.path, "line": line, "kind": kind} for line, kind in found]
 
 

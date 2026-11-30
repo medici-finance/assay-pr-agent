@@ -135,6 +135,16 @@ class TestsClaimedTests(unittest.TestCase):
             # An even count: the hunk starts inside one string, closes it and opens another.
             "even": hunk("+def handler() -> int:\n", "+    pass\n", f"     the end.{D}\n", f" HELP = {D}\n",
                          "     more\n"),
+            # A triple quote inside a one-line string does not open anything.
+            "stray": hunk(f" emit('doc = {D}')\n", f" HELP = {D}\n", "+def f() -> int:\n", "+    pass\n",
+                          f" {D}\n", " X = 1\n"),
+            # A template string's t prefix is a string prefix.
+            "t-string": hunk(f" PROMPT = t{D}\n", "+def f() -> int:\n", "+    pass\n", f" {D}\n", " X = 1\n"),
+            # A closing quote after "50%" cannot be told from an opening one.
+            "percent": hunk("+def f() -> int:\n", "+    pass\n", f"     Defaults to 50%{D}\n", " X = 1\n"),
+            # An escaped quote does not close the string.
+            "escaped": hunk(f" X = {D}\n", f"     write \\{D}\n", "+def f() -> int:\n", "+    pass\n",
+                            f" {D}\n", " Y = 1\n"),
         }
         for name, patch_text in cases.items():
             with self.subTest(name=name):
