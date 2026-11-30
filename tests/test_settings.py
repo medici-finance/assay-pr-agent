@@ -1011,6 +1011,7 @@ class SettingsSessionTests(unittest.TestCase):
         with patch.object(web_setup.secrets, "token_urlsafe", return_value=key), patch.object(settings, "view", side_effect=view), \
              patch.dict(os.environ, {"REVIEW_SETUP_PORT": "0"}), patch.object(web_setup, "Session", Recorded), \
              patch("sys.stdin", io.StringIO()), contextlib.redirect_stdout(console):
+            os.environ.pop("REVIEW_SETUP_PUBLIC_PORT", None)  # Reached on the port it binds; patch.dict restores it.
             server = threading.Thread(target=run, daemon=True)
             server.start()
             # The server prints its address once it is listening.

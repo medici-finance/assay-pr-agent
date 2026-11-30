@@ -19,7 +19,8 @@ BROWSER = (shutil.which("google-chrome") or shutil.which("/Applications/Google C
 
 
 # Each installer binds a free port, never the fixed 8765 another server or a parallel run may hold.
-FREE_PORT = {**os.environ, "REVIEW_SETUP_PORT": "0"}
+# And it is reached on that port: an operator's REVIEW_SETUP_PUBLIC_PORT would print another one.
+FREE_PORT = {**{k: v for k, v in os.environ.items() if k != "REVIEW_SETUP_PUBLIC_PORT"}, "REVIEW_SETUP_PORT": "0"}
 # How long a wizard step may take to show on a loaded machine. Polling ends as soon as it shows.
 STEP_SECONDS = 15
 
