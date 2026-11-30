@@ -258,10 +258,10 @@ def scope(files, title, description):
         return None, (f"the change has more than {SCOPE_FILES} source files or {SCOPE_ALL_FILES} files in all, or the "
                       f"description more than {SCOPE_WORDS} distinct words, past the check's bound")
     named_paths = [path for path in candidates if named(path, mentioned)]
-    if not named_paths:
-        return None, "the title and description name none of the changed source files"
-    # Any named file below the root marks its area, a file the broad test match set aside included.
+    # Any named file below the root marks its area and lets the check apply, a test file included.
     areas = {area(f.path) for f in files if "/" in f.path and named(f.path, mentioned)}
+    if not areas:
+        return None, "the title and description name none of the changed files below the repository root"
     patches = {f.path: f for f in files}
     outside = [path for path in candidates if path not in named_paths and area(path) not in areas
                and not touches(patches[path], mentioned)]
@@ -350,7 +350,8 @@ def placeholder_body(node, comments, outer_abstract):
     if len(body) != 1:
         return None
     statement = body[0]
-    notes = [docstring or "", *(text for line, text in comments.items() if node.lineno <= line <= node.end_lineno)]
+    # Comments are indexed by line, so each function reads only the lines of its own body.
+    notes = [docstring or "", *filter(None, (comments.get(line) for line in range(node.lineno, node.end_lineno + 1)))]
     if isinstance(statement, ast.Pass):
         annotation = ast.unparse(node.returns) if node.returns is not None else ""
         # An annotation that admits None, or a forward reference read as text, makes no promise to check.
@@ -429,6 +430,10 @@ def python_stubs(file):
     for hunk in hunks(file):
         rows = list(hunk)
         whole_file = file.status == "added" or (hunk.source_start == 0 and hunk.source_length == 0)
+        # An odd number of triple quotes in the rows the hunk keeps means it starts or ends inside a string it
+        # does not show whole, such as a docstring opened above it: no run in it can be placed, so none is read.
+        if sum(row.value.count('"""') + row.value.count("\'\'\'") for row in rows if not row.is_removed) % 2:
+            continue
         index, quotes, ambiguous = 0, 0, False
         while index < len(rows):
             if not rows[index].is_added:
@@ -598,10 +603,12 @@ def check(files, title, description, kind):
         result["description"] = kind
     else:
         claim = tests_claim(title, description)
-        # A deleted test file is not evidence that tests were added or updated.
+        # A deleted test file is not evidence that tests were added or updated, but any file whose patch is
+        # missing, a removed one included, could hold the tests: then nothing shows they are absent.
         present = [f for f in files if f.status not in ("removed", "deleted", "D")]
-        if claim is not None and not any(is_test(f.path) or INLINE_TEST.search(f.patch or "") or f.patch_unavailable
-                                         for f in present):
+        unread = any(f.absent and not f.known_no_text for f in files)
+        if claim is not None and not unread and not any(is_test(f.path) or INLINE_TEST.search(f.patch or "")
+                                                        for f in present):
             advisories.append({"check": "tests-claimed", "claim": claim[:CLAIM_CHARS],
                                "detail": "The title or description says tests were added or updated, "
                                          "and no changed path looks like a test."})

@@ -71,6 +71,17 @@ class TestsClaimedTests(unittest.TestCase):
         result = claims.check(files, 'Revert "Add tests for the parser"', "Reverts owner/repo#123", "author")
         self.assertEqual(checks(result, "tests-claimed"), [])
 
+    def test_follow_ups_from_164_a_removed_file_without_a_patch_blocks_the_claim(self):
+        files = [added("src/app/cache.py", "x = 1"), source.File("src/app/old.py", "", "removed", absent=True)]
+        result = claims.check(files, "Fix cache", "Adds regression tests.", "author")
+        self.assertEqual(checks(result, "tests-claimed"), [])
+
+    def test_follow_ups_from_164_a_named_test_file_anchors_the_scope_check(self):
+        files = [added("tests/test_cache.py", "x = 1"), added("ops/deploy.yaml", "replicas: 3")]
+        result = claims.check(files, "Fix cache tests", "Updates test_cache.", "author")
+        self.assertEqual(result["scope"], "checked")
+        self.assertEqual(checks(result, "scope")[0]["paths"], ["ops/deploy.yaml"])
+
     def test_the_title_can_make_the_claim(self):
         result = claims.check([added("src/app/cache.py", "x = 1")], "Add tests for the cache", "Small fix.", "author")
         self.assertEqual(len(checks(result, "tests-claimed")), 1)
@@ -386,6 +397,39 @@ class StubTests(unittest.TestCase):
         self.assertEqual(stub_kinds(source.File("app/b.py", "@@ -1,2 +1,3 @@\n def f():\n+    # TODO: implement\n     x = 1\n",
                                                 "modified")),
                          [("app/b.py", 2, "a comment marking unfinished work")])
+
+    def test_follow_ups_from_164_comment_lookup_is_per_function(self):
+        # Many short commented functions: each reads only its own comments, so the work stays linear.
+        reads = []
+
+        class Counted(dict):
+            def items(self):
+                for item in super().items():
+                    reads.append(1)
+                    yield item
+
+            def get(self, key, default=None):
+                reads.append(1)
+                return super().get(key, default)
+
+        original = claims.parsed
+
+        def counted(source_text):
+            found = original(source_text)
+            return found and (found[0], Counted(found[1]), found[2])
+
+        lines = []
+        for n in range(2000):
+            lines += [f"def f{n}():  # note {n}", f"    return {n}"]
+        with patch.object(claims, "parsed", side_effect=counted):
+            self.assertEqual(stub_kinds(added("app/many.py", *lines)), [])
+        self.assertLess(len(reads), 50000)
+
+    def test_follow_ups_from_164_a_hunk_starting_inside_a_string_is_not_read(self):
+        # The hunk opens inside a docstring that a visible closing quote ends: the example is text.
+        patch_text = ('@@ -10,3 +10,5 @@\n     Example:\n+    # TODO: implement parsing\n'
+                      "+    raise ValueError('TODO')\n     \"\"\"\n     return 1\n")
+        self.assertEqual(stub_kinds(source.File("app/doc.py", patch_text, "modified")), [])
 
     def test_unreadable_patches_are_disclosed(self):
         missing = source.File("app/a.py", "", "modified", absent=True)
