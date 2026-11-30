@@ -245,11 +245,11 @@ def parse_answer(raw, anchors, *, candidate_ids=()):
     try:
         # An answer may leave out a list it has nothing for, such as the candidates when none were sent.
         rows, verdicts = value["security"].get("findings", []), value["security"].get("candidates", [])
-    except (AttributeError, TypeError):
+    except (AttributeError, KeyError, TypeError):
         raise ReviewError("Invalid security review") from None
     if not isinstance(rows, list) or not isinstance(verdicts, list):
         raise ReviewError("Invalid security review lists")
-    findings, dropped = [], []
+    findings, dropped, seen_findings = [], [], set()
     budget = engine.EvidenceBudget()
     for row in rows:
         if not isinstance(row, dict):
@@ -270,7 +270,11 @@ def parse_answer(raw, anchors, *, candidate_ids=()):
             else:
                 valid.update(rule=rule, uncertain=uncertain, title=valid["title"][:LIMITS["title"]],
                              message=valid["message"][:LIMITS["introduced"]])
-                findings.append(valid)
+                # The same lines and rule reported twice are one finding: a repeat must not take a slot.
+                key = (valid["path"], valid["line"], valid["end_line"], rule.casefold())
+                if key not in seen_findings:
+                    seen_findings.add(key)
+                    findings.append(valid)
                 continue
         dropped.append(why)
     findings.sort(key=severity.rank)

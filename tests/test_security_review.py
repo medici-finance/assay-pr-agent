@@ -157,7 +157,8 @@ class SecurityReviewTests(Repository, unittest.TestCase):
         wrong_quote = dict(SHELL, relevant_code="os.system(ref)")
         no_rule = dict(SHELL, rule=" ")
         outside = dict(SHELL, line=9, end_line=9)
-        self.answer.write_text(answer([SHELL, wrong_quote, no_rule, outside],
+        repeat = dict(SHELL, rule=SHELL["rule"].upper(), title="Same again")
+        self.answer.write_text(answer([SHELL, repeat, wrong_quote, no_rule, outside],
                                       [{"id": "C1", "verdict": "confirmed", "reason": "The ref is untrusted."},
                                        {"id": "C9", "verdict": "confirmed", "reason": "Unknown id."},
                                        {"id": "C1", "verdict": "dismissed", "reason": "Repeated id."}]))
@@ -295,6 +296,8 @@ class SecurityEdgeTests(Repository, unittest.TestCase):
         self.assertEqual((result["findings"], result["assessments"]), ([], []))
         with self.assertRaises(source.ReviewError):
             security.parse_answer(envelope(json.dumps({"security": []})), anchors)
+        with self.assertRaises(source.ReviewError):
+            security.parse_answer(envelope(json.dumps({"findings": [], "candidates": []})), anchors)
 
     def test_malformed_candidate_ids_are_skipped_not_fatal(self):
         raw = envelope(answer([], [{"id": ["C1"], "verdict": "confirmed", "reason": "r"},
