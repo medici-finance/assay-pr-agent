@@ -38,6 +38,8 @@ ROLE_REQUESTS, NOTE_REQUESTS, AUTHOR_REQUESTS = 3, 1, 2
 NOTES_PER_TURN = 4
 # Each forge call has its own time limit, so no lookup can use up the time of the next one.
 NOTE_SECONDS = 15
+# An automatic review's fresh read of one change's conversation before each reservation and write.
+COMMAND_LIST_SECONDS = 15
 # A request is a comment holding exactly one of these commands. The value is the review tier, or
 # "visual" for the comment that explains the change instead of looking for defects in it.
 # "help" is the comment that lists these commands, which no model takes part in.
@@ -251,9 +253,12 @@ def verified_gitlab_note(project, number, note, *, seconds=None, deadline=None):
     # The list adapter omits note visibility and rounds GitLab timestamps to
     # seconds. Check both on this single candidate before a public response.
     # A bounded read also bounds its token wait, as a role check does.
-    bounded = seconds is not None or deadline is not None
-    notes_url, token = gitlab_notes(
-        project, number, deadline=time.monotonic() + requester_access.TOKEN_SECONDS if bounded else None)
+    token_deadline = None
+    if seconds is not None or deadline is not None:
+        token_deadline = time.monotonic() + requester_access.TOKEN_SECONDS
+        if deadline is not None:
+            token_deadline = min(token_deadline, deadline)  # A shared pass deadline bounds the wait too.
+    notes_url, token = gitlab_notes(project, number, deadline=token_deadline)
     url = f"{notes_url}/{note['databaseId']}"
     if deadline is not None:
         latest = bounded_gitlab_note(url, token, deadline)
@@ -331,7 +336,10 @@ def auto_preference_commands(project, number, notes, db, since, *, acknowledge=F
             except (OSError, ValueError, ReviewError, httpx.HTTPError):
                 log.exception("Could not verify automatic review command for %s #%d", project.key, number)
                 auto_preferences.unverified(db, (project.key, number, comment))
-                verified = False
+                # A status command changes no setting: it is retried, but never holds back a review
+                # or the reopening boundary.
+                if auto_preferences.COMMANDS[note["body"].strip()] != "auto-status":
+                    verified = False
                 continue
             if created is None:
                 with db:
@@ -352,10 +360,11 @@ def auto_preference_commands(project, number, notes, db, since, *, acknowledge=F
 def refresh_auto_preferences(project, number, db, since, *, acknowledge=False):
     # The previous poll may have waited behind manual jobs. Check the change again before allowing
     # its automatic review to proceed, even when its last scheduled thread read was complete.
-    deadline = time.monotonic() + 5
-    notes = comment_threads(project, [number], timeout=5)[0].get(number)
+    # Listing a long conversation has its own limit; the verification budget starts after it.
+    notes = comment_threads(project, [number], timeout=COMMAND_LIST_SECONDS)[0].get(number)
     if notes is None:
         return False
+    deadline = time.monotonic() + 5
     # A status command changes no setting. The poll answers it; it never holds back a review.
     _, verified = auto_preference_commands(project, number, notes, db, since,
                                            acknowledge=acknowledge, deadline=deadline, settings_only=True)

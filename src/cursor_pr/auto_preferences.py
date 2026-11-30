@@ -105,10 +105,12 @@ def record(db, project, number, comment, kind, actor, created, *, acknowledge=Fa
     with db:
         db.execute("BEGIN IMMEDIATE")
         job = project.key, number, comment
-        boundary = db.execute("""SELECT note_high_water FROM automatic_review_conversations
+        boundary = db.execute("""SELECT note_high_water, is_open FROM automatic_review_conversations
                                  WHERE project=? AND number=?""", job[:2]).fetchone()
-        # A command present at the reopening boundary could have preceded the close.
-        undecided = boundary and comment <= boundary[0] and kind in ("auto-subscribe", "auto-unsubscribe")
+        # A command present at the reopening boundary could have preceded the close, and one read
+        # while the change is confirmed closed did.
+        undecided = (boundary and (comment <= boundary[0] or not boundary[1])
+                     and kind in ("auto-subscribe", "auto-unsubscribe"))
         if undecided:
             kind = "auto-retry-" + kind.removeprefix("auto-")
         # The author is kept, so a requester removed before the answer is posted gets none.

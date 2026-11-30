@@ -204,7 +204,7 @@ class AutomaticPreferenceTests(unittest.TestCase):
                 patch("cursor_pr.cli.review") as model, patch("cursor_pr.cli.publish") as publish:
             with self.assertRaisesRegex(ReviewError, "Could not verify automatic review commands"):
                 cli.run_request(args)
-            comments.assert_called_once_with(project, [3], timeout=5)
+            comments.assert_called_once_with(project, [3], timeout=15)
             model.assert_not_called()
             publish.assert_not_called()
         self.assertFalse(self.jobs.automatic_spent(project.key, 3))
@@ -285,6 +285,78 @@ class AutomaticPreferenceTests(unittest.TestCase):
         self.assertEqual(1, len(posts))
         self.assertIn("request 1", posts[0])
         self.assertEqual(9, self.jobs.requester((project.key, 3, 1)))
+
+    def test_slow_conversation_listing_does_not_use_up_the_command_check(self):
+        clock = [100.0]
+
+        def listing(*_, **__):
+            clock[0] += 6  # A long conversation takes longer to list than the verification budget.
+            return {3: []}, True
+
+        with patch("cursor_pr.discovery.comment_threads", side_effect=listing) as comments, \
+                patch("cursor_pr.discovery.time.monotonic", side_effect=lambda: clock[0]), \
+                closing(sqlite3.connect(self.jobs.path)) as db:
+            self.assertTrue(refresh_auto_preferences(self.project, 3, db, self.since[self.project.key]))
+        self.assertGreater(comments.call_args.kwargs["timeout"], 6)
+
+    def test_setting_command_read_from_a_closed_change_is_undecided(self):
+        subscribe = self.note("/review subscribe", 1)
+        self.tick()
+        with patch("cursor_pr.discovery.open_changes", return_value=([], True)):
+            poll_project(self.project, self.jobs, self.since[self.project.key])
+        # A running automatic review lists the closed change's conversation before it reopens.
+        with closing(sqlite3.connect(self.jobs.path)) as db:
+            auto_preference_commands(self.project, 3, [subscribe], db, self.since[self.project.key])
+        self.assertIsNone(self.jobs.auto_preference(self.project, 3))
+        self.assertEqual("auto-retry-subscribe", self.jobs.tier((self.project.key, 3, 1)))
+
+    def test_unverifiable_gitlab_status_note_does_not_keep_a_reopened_change_unsealed(self):
+        project = project_from(dict(provider="gitlab", url="https://gitlab.com/acme/api", checkout=str(self.state),
+            requester_ids=[9], auto_review=dict(mode="manual", contributors=[7], target_branches=["main"])))
+        since = self.since[project.key] = self.jobs.activated(project.key)
+        with closing(sqlite3.connect(self.jobs.path)) as db:
+            auto_preferences.reconcile_open(db, project, {3}, True)
+            auto_preferences.reconcile_open(db, project, set(), True)
+            auto_preferences.reconcile_open(db, project, {3}, True)
+            self.assertTrue(auto_preferences.boundary_pending(db, project, 3))
+            status = self.note("/review status", 1, project=project)
+            with patch("cursor_pr.discovery.exact_gitlab_time", side_effect=ReviewError("note too large")), \
+                    self.assertLogs("cursor_pr.discovery", level="ERROR"):
+                _, verified = auto_preference_commands(project, 3, [status], db, since, deadline=time.monotonic() + 5)
+            self.assertTrue(verified)
+            self.assertFalse(auto_preferences.boundary_pending(db, project, 3))
+
+    def test_deferred_note_token_wait_ends_with_the_shared_deadline(self):
+        project = project_from(dict(provider="gitlab", url="https://gitlab.com/acme/api", checkout=str(self.state),
+            requester_ids=[9], auto_review=dict(mode="manual", contributors=[7], target_branches=["main"])))
+        self.since[project.key] = self.jobs.activated(project.key)
+        deadline = time.monotonic() + 1
+        with patch("cursor_pr.discovery.gitlab_notes", return_value=("https://gitlab.com/api/v4/x", "t")) as notes, \
+                patch("cursor_pr.discovery.bounded_gitlab_note", return_value=None):
+            from cursor_pr.discovery import verified_gitlab_note
+            verified_gitlab_note(project, 3, self.note("/review status", 1, project=project), deadline=deadline)
+        self.assertLessEqual(notes.call_args.kwargs["deadline"], deadline)
+
+    def test_real_preference_note_helper_runs_isolated(self):
+        import http.server
+        import threading
+        from cursor_pr.discovery import bounded_gitlab_note
+
+        class Missing(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, *_):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Missing)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        # Exit code 4 (not found) shows the isolated child imported the package and read the note.
+        url = f"http://127.0.0.1:{server.server_port}/notes/1"
+        self.assertIsNone(bounded_gitlab_note(url, "t", time.monotonic() + 20))
 
     def test_retarget_during_prepublication_command_refresh(self):
         # A later commit on the same target branch is no reason to refuse (the review stays bound to the
