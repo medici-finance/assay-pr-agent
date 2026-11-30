@@ -522,17 +522,25 @@ def fit_comment_rows(rows, allowance, label, *, already_omitted=0):
     return "".join(included) + omission_notice(omitted, label)
 
 
+def lines_notice(count, label):
+    """An omission notice whose label is a plural that starts with "lines": one omitted row reads "1 line"."""
+    return omission_notice(count, label.replace("lines", "line", 1) if count == 1 else label)
+
+
 def fit_leading_rows(rows, allowance, label):
     """Fit the leading rows that fit, in order, and count the rest: a later row never shows without those before it."""
+    def notice(count):
+        return lines_notice(count, label)
+
     rendered = [comment_text([row]) for row in rows]
     if sum(size_of(row) for row in rendered) <= allowance:
         return "".join(rendered)
     included = []
     for row in rendered:
-        if size_of("".join(included) + row + omission_notice(len(rows) - len(included) - 1, label)) > allowance:
+        if size_of("".join(included) + row + notice(len(rows) - len(included) - 1)) > allowance:
             break
         included.append(row)
-    return "".join(included) + omission_notice(len(rows) - len(included), label)
+    return "".join(included) + notice(len(rows) - len(included))
 
 
 def fit_tier_comment(header, findings, coverage, extra_coverage, outside, details, footer, *, coverage_label, withheld):
@@ -1177,7 +1185,7 @@ def publish(address, head, report, *, project=None, state=None, recovery=None):
         for rows, label in ((scanner_advisories, "lines of the pre-existing scanner advisory section"),
                             (model_advisories, "lines of the pre-existing model advisory section")):
             spare = FORGE_COMMENT_BYTES - size_of(text)
-            if rows and spare >= size_of(omission_notice(len(rows), label)):
+            if rows and spare >= size_of(lines_notice(len(rows), label)):
                 text = text.removesuffix(ending) + fit_leading_rows(rows, spare, label) + ending
         # The advisory section takes only what the decisive comment leaves.
         advisory = proposed_section(report.get("proposed_guidance"), FORGE_COMMENT_BYTES - size_of(text), withheld,

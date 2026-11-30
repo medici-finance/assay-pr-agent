@@ -202,12 +202,14 @@ class ModelAdvisoryLaneTest(unittest.TestCase):
         self.assertEqual(indexes, list(range(len(indexes))))
 
     def test_advisory_rows_fit_in_order(self):
-        rows = ["Heading", "x" * 50, "short"]
-        text = cli.fit_leading_rows(rows, len("Heading\n") + 45, "rows")
-        self.assertEqual(text, "Heading\n2 rows omitted from this comment.\n")
+        rows = ["Heading", "x" * 200, "short"]
+        text = cli.fit_leading_rows(rows, len("Heading\n2 lines of a section omitted from this comment.\n") + 10,
+                                    "lines of a section")
+        self.assertEqual(text, "Heading\n2 lines of a section omitted from this comment.\n")
+        self.assertEqual(cli.fit_leading_rows(["x" * 80], 60, "lines of a section"),
+                         "1 line of a section omitted from this comment.\n")
         self.assertNotIn("short", text)
-        self.assertIn("2 rows omitted from this comment.", text)
-        self.assertEqual(cli.fit_leading_rows(rows, 1000, "rows"), "Heading\n" + "x" * 50 + "\nshort\n")
+        self.assertEqual(cli.fit_leading_rows(rows, 1000, "lines of a section"), "Heading\n" + "x" * 200 + "\nshort\n")
 
     def test_a_malformed_advisory_list_leaves_the_findings_alone(self):
         _, plain = self.check(cache="plain")
