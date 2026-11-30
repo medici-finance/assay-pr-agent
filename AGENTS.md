@@ -118,7 +118,7 @@ Write the paragraph for someone who uses the reviewer or runs it, not for someon
 
 Write the paragraph when you create the release, not afterwards. When the image digest is known, add it to the Details section without changing the paragraph.
 
-Then update the product website, in the same release, through a pull request on the repository that holds it:
+Then update the product website, in the same release, through a pull request on the repository that holds it. If you do not know which repository that is, ask the owner before you tag:
 
 - Add the release to the site's release history page, newest first, with its date, the paragraph above and a link to the GitHub release.
 - Bring every page that describes features, commands, settings or deployment into line with the tagged version. Remove or correct anything the release changed or retired, and add what it introduced that a reader would look for. Describe only what the tag ships: say when a feature is opt-in or not yet used, and do not describe unmerged work.
