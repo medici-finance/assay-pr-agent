@@ -1178,6 +1178,10 @@ class DeltaReviewTests(unittest.TestCase):
                     db.execute("UPDATE automatic_review_baselines SET recorded=?", (damaged,))
                     self.assertIsNone(cli.auto_delta.load(db, "p", 3))
             cli.auto_delta.record(db, "p", 3, candidate, [FINDING])
+            # A finding that could not be loaded again is never written: the record is dropped instead.
+            cli.auto_delta.record(db, "p", 3, candidate, [dict(FINDING, end_line=None)])
+            self.assertIsNone(db.execute("SELECT 1 FROM automatic_review_baselines").fetchone())
+            cli.auto_delta.record(db, "p", 3, candidate, [FINDING])
             cli.auto_delta.record(db, "p", 3, candidate, [FINDING] * (cli.auto_delta.MAX_CARRIED_FINDINGS + 1))
             self.assertIsNone(cli.auto_delta.load(db, "p", 3))
 

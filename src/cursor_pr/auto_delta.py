@@ -100,12 +100,12 @@ def reviewer(tier, provider, model, version):
 
 def record(db, project, number, candidate, findings):
     db.execute(SCHEMA)
-    if len(findings) > MAX_CARRIED_FINDINGS or candidate["files"] is None:
-        # Too many findings to carry them all: drop the record, so the next automatic review is full
-        # rather than one that silently loses findings on unchanged files.
+    kept = [stored_finding(finding) for finding in findings]
+    if len(kept) > MAX_CARRIED_FINDINGS or candidate["files"] is None or not all(map(renderable, kept)):
+        # Too many findings to carry them all, or one a later comment could not show: drop the record, so
+        # the next automatic review is full rather than one that silently loses findings on unchanged files.
         db.execute("DELETE FROM automatic_review_baselines WHERE project=? AND number=?", (project, number))
         return
-    kept = [stored_finding(finding) for finding in findings]
     db.execute("""INSERT OR REPLACE INTO automatic_review_baselines VALUES (?,?,?,?,?,?,?,?,?)""",
                (project, number, candidate["head"], candidate["target"], candidate["merge_base"], candidate["tier"],
                 json.dumps(candidate["files"]), json.dumps(kept), time.time()))
