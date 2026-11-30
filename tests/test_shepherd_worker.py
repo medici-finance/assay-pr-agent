@@ -2,6 +2,7 @@ import fcntl
 import json
 import os
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 import subprocess
 import tempfile
@@ -845,6 +846,51 @@ class ForgeTests(unittest.TestCase):
         forge.gitlab_snapshot(1, dict(project, ci_config_path=".gitlab-ci.yml"))
         self.assertFalse(forge.trust_record.exists())
 
+    def test_only_project_settings_reset_the_trust_record(self):
+        # A manual pipeline on one MR, or an MR targeting another branch, says nothing about the settings.
+        forge, rows, project = self.gitlab_targeted()
+        forge.get = Mock(side_effect=lambda path, **_: rows[path])
+        recorded = forge.trust_record.read_text()
+        rows["/merge_requests/1"]["head_pipeline"]["source"] = "web"
+        self.assertEqual(forge.gitlab_snapshot(1, project).behavior_status, "untrusted-source")
+        rows["/merge_requests/1"]["head_pipeline"]["source"] = "push"
+        rows["/merge_requests/1"]["target_branch"] = "release"
+        rows["/repository/branches/release"] = rows["/repository/branches/main"]
+        self.assertEqual(forge.gitlab_snapshot(1, project).behavior_status, "untrusted-target")
+        self.assertEqual(forge.trust_record.read_text(), recorded)
+        rows["/merge_requests/1"]["target_branch"] = "main"
+        for settings in (dict(ci_config_path=".gitlab-ci.yml"), dict(restrict_user_defined_variables=False)):
+            with self.subTest(settings=settings):
+                forge.gitlab_snapshot(1, dict(project, **settings))
+                self.assertFalse(forge.trust_record.exists())
+                forge.trust_record.write_text(recorded)
+
+    def test_a_trust_record_fault_is_missing_evidence_not_a_failed_snapshot(self):
+        forge, rows, project = self.gitlab_targeted()
+        forge.get = Mock(side_effect=lambda path, **_: rows[path])
+        for record in ("not a time", "2026-01-01T00:00:00"):  # Unparsable, or without a time zone.
+            with self.subTest(record=record):
+                forge.trust_record.write_text(record + "\n")
+                self.assertEqual(forge.gitlab_snapshot(1, project).behavior_status, "untrusted-age")
+                # A damaged record is replaced by a new observation.
+                self.assertEqual(datetime.fromisoformat(forge.trust_record.read_text().strip()).tzinfo, timezone.utc)
+        forge.trust_record.unlink()
+        with patch("cursor_pr.shepherd_forge.durable_private_file", side_effect=OSError("read-only")):
+            self.assertEqual(forge.gitlab_snapshot(1, project).behavior_status, "untrusted-age")
+        with patch.object(Path, "unlink", side_effect=OSError("read-only")):
+            self.assertEqual(forge.gitlab_snapshot(1, dict(project, ci_config_path=".gitlab-ci.yml")).behavior_status,
+                             "untrusted-config")
+
+    def test_a_pipeline_just_after_the_observation_waits_out_the_clock_margin(self):
+        forge, rows, project = self.gitlab_targeted()
+        forge.get = Mock(side_effect=lambda path, **_: rows[path])
+        forge.trust_record.write_text("2026-06-01T00:00:00+00:00\n")
+        pipeline = rows["/merge_requests/1"]["head_pipeline"]
+        pipeline["created_at"] = "2026-06-01T00:00:30Z"
+        self.assertEqual(forge.gitlab_snapshot(1, project).behavior_status, "untrusted-age")
+        pipeline["created_at"] = "2026-06-01T00:02:00Z"
+        self.assertEqual(forge.gitlab_snapshot(1, project).behavior_status, "")
+
     def test_a_trickling_targeted_body_cannot_outlast_the_snapshot_deadline(self):
         # Review of 7647ae7 (medium, Snapshot deadline): a body sent a few bytes at a time kept each read alive.
         import time as clock
@@ -893,12 +939,16 @@ class ForgeTests(unittest.TestCase):
         forge.get = Mock(side_effect=lambda path, **_: rows[path])
         self.assertEqual(len(forge.gitlab_snapshot(1, project).behavior), 1)
         # The default, a source-branch ref, another project, or an unreadable setting is not the target branch.
-        for config in (None, "", ".gitlab-ci.yml", ".gitlab-ci.yml@g/r:work/x", ".gitlab-ci.yml@g/other:main",
-                       ".gitlab-ci.yml@g/r", 7):
+        recorded = forge.trust_record.read_text()
+        for config, cause in ((None, "untrusted-config"), ("", "untrusted-config"), (".gitlab-ci.yml", "untrusted-config"),
+                              (".gitlab-ci.yml@g/r:work/x", "untrusted-target"),
+                              (".gitlab-ci.yml@g/other:main", "untrusted-config"), (".gitlab-ci.yml@g/r", "untrusted-config"),
+                              (7, "untrusted-config")):
             with self.subTest(config=config):
                 forge.get.reset_mock()
+                forge.trust_record.write_text(recorded)
                 snapshot = forge.gitlab_snapshot(1, dict(project, ci_config_path=config))
-                self.assertEqual((snapshot.behavior, snapshot.behavior_status), ((), "untrusted-config"))
+                self.assertEqual((snapshot.behavior, snapshot.behavior_status), ((), cause))
                 self.assertFalse(any("artifacts" in call.args[0] for call in forge.get.call_args_list))
 
     def test_gitlab_targeted_evidence_ignores_manually_started_pipelines(self):

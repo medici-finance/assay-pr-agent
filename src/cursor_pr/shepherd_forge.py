@@ -1,6 +1,6 @@
 """Read a bounded snapshot of one adopted change, using only the configured forge host."""
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import threading
 import time
@@ -41,10 +41,18 @@ class Pending(Exception):
     """The targeted results could not all be read within the snapshot's time budget."""
 
 
+# Causes that describe the project's settings, not one merge request: only these reset the trust record.
+SETTINGS_CAUSES = ("untrusted-config", "untrusted-variables")
+TRUST_MARGIN = timedelta(seconds=60)  # Allows for skew between the worker's clock and GitLab's.
+
+
 def untrusted(project, target_branch, source):
     """Why GitLab results of this pipeline cannot count, or "" when they can."""
-    if not target_config(project, target_branch):
+    ref = pinned_ref(project)
+    if ref is None:
         return "untrusted-config"
+    if ref != target_branch:
+        return "untrusted-target"  # This merge request targets a branch the configuration does not name.
     # git push -o ci.variable=... still gives a push pipeline. Some GitLab releases apply the
     # role only while user-defined variables are restricted, so both settings must say so.
     if (project.get("ci_pipeline_variables_minimum_override_role") != "no_one_allowed"
@@ -60,19 +68,25 @@ def created_after(created, since):
         moment = datetime.fromisoformat(created.replace("Z", "+00:00"))
     except ValueError:
         return False
-    return moment.tzinfo is not None and moment > since
+    return moment.tzinfo is not None and moment > since + TRUST_MARGIN
+
+
+def pinned_ref(project):
+    """The branch of this same project that GitLab reads every pipeline's CI definition from, if any."""
+    value = project.get("ci_config_path")
+    if not isinstance(value, str):
+        return None
+    path, at, location = value.rpartition("@")
+    owner, colon, ref = location.partition(":")
+    name = project.get("path_with_namespace")
+    if not (path and at and colon and ref and isinstance(name, str)) or owner.casefold() != name.casefold():
+        return None
+    return ref
 
 
 def target_config(project, target_branch):
     """Whether GitLab reads this project's CI definition from its own target branch, not the source branch."""
-    value = project.get("ci_config_path")
-    if not isinstance(value, str):
-        return False
-    path, at, location = value.rpartition("@")
-    owner, colon, ref = location.partition(":")
-    name = project.get("path_with_namespace")
-    return bool(path and at and colon and isinstance(name, str)) and owner.casefold() == name.casefold() \
-        and ref == target_branch
+    return pinned_ref(project) == target_branch
 
 
 THREADS = """
@@ -289,17 +303,26 @@ class Forge:
         if self.trust_record is None:
             return None
         try:
-            return datetime.fromisoformat(self.trust_record.read_text().strip())
+            since = datetime.fromisoformat(self.trust_record.read_text().strip())
+            if since.tzinfo is not None:
+                return since
         except FileNotFoundError:
+            pass
+        except (OSError, ValueError):
+            pass  # A damaged record is replaced by a new observation below.
+        try:
             now = datetime.now(timezone.utc)
             durable_private_file(self.trust_record, now.isoformat())
             return now
-        except (OSError, ValueError):
-            return None
+        except OSError:
+            return None  # Unrecorded trust counts no pipeline.
 
     def distrust(self):
         if self.trust_record is not None:
-            self.trust_record.unlink(missing_ok=True)
+            try:
+                self.trust_record.unlink(missing_ok=True)
+            except OSError:
+                pass  # The record stays; the settings are untrusted for this read in any case.
 
     def gitlab_snapshot(self, number, project, targeted_deadline=None):
         path = f"/merge_requests/{number}"
@@ -371,7 +394,7 @@ class Forge:
         if self.targeted and completed:
             # A source branch's CI definition, or a variable its job script reads, could write any artifact.
             status = untrusted(project, mr["target_branch"], pipeline.get("source"))
-            if status:
+            if status in SETTINGS_CAUSES:
                 self.distrust()  # Trusting the settings again starts a new observation.
             elif not created_after(pipeline.get("created_at"), self.trusted_since()):
                 # The pipeline may have run before the settings were trusted.

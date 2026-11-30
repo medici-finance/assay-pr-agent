@@ -21,6 +21,8 @@ STATUS = {
                             "lets nobody set pipeline variables."),
     "untrusted-age": ("Behavior evidence unavailable: GitLab results on {side} count only from a pipeline "
                       "created after the worker first saw the trusted CI settings."),
+    "untrusted-target": ("Behavior evidence unavailable: GitLab results on {side} count only for a merge request "
+                         "whose target branch is the one the CI configuration names."),
     "untrusted-source": ("Behavior evidence unavailable: GitLab results on {side} count only from a pipeline that "
                          "a push or a merge request event started."),
 }
