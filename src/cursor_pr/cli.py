@@ -1686,12 +1686,14 @@ def automatic_delta_probe(args):
     if project.auto_review.scope != "delta":
         return None
     key, number, _ = request_row(args)
+    reviewer = auto_delta.reviewer(args.tier, providers.provider(), args.model, buildinfo.version())
     try:
         with open_queue(args) as db, db:
             baseline = auto_delta.load(db, key, number)
-    except sqlite3.Error as err:
-        raise ReviewError(f"Review queue: {err}") from err
-    return auto_delta.Probe(baseline, auto_delta.reviewer(args.tier, providers.provider(), args.model))
+    except sqlite3.Error:
+        # A record that cannot be read means a full review, never a failed one.
+        return auto_delta.Probe(None, reviewer, unreadable=True)
+    return auto_delta.Probe(baseline, reviewer)
 
 
 def settle_delta_scope(args, probe, change):
@@ -2315,7 +2317,7 @@ def execute_review(args, verification_resources):
         earlier = auto_delta.carried_findings(args.automatic_delta_baseline, delta)
         findings = [*findings, *earlier]
         report["delta"]["carried_findings"] = len(earlier)
-        if completed or not plans:
+        if report["severity_counts"] is not None or not plans:
             report["severity_counts"] = severity.counts(findings)
     if proposed_prompt is not None:
         # Advisory only: after every decisive pass, with its own reservation, and writing only its own field.

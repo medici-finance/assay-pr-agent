@@ -1137,13 +1137,17 @@ class DeltaReviewTests(unittest.TestCase):
         probe(failing, HEAD, NEXT, HEAD)
         self.assertEqual((probe.files, probe.result["scope"]), (None, "full"))
         self.assertIn("could not be read", probe.result["reason"])
-        reviewer = cli.auto_delta.reviewer("regular", "cursor", None)
+        reviewer = cli.auto_delta.reviewer("regular", "cursor", None, "v1")
         files = {"a.py": "100644 100644 1 2 M"}
         baseline = dict(head=HEAD, target=HEAD, merge_base=HEAD, tier=reviewer, files=files, findings=[], recorded=0)
         other = cli.auto_delta.plan(baseline, files, lambda *args: b"", head=NEXT, target=HEAD, merge_base=HEAD,
-                                    tier=cli.auto_delta.reviewer("regular", "claude", None))
+                                    tier=cli.auto_delta.reviewer("regular", "cursor", None, "v2"))
         self.assertEqual(other["scope"], "full")
-        self.assertIn("provider or model changed", other["reason"])
+        self.assertIn("reviewer version changed", other["reason"])
+        unread = cli.auto_delta.Probe(None, reviewer, unreadable=True)
+        unread(lambda *args: b"", HEAD, NEXT, HEAD)
+        self.assertEqual((unread.result["scope"], unread.result["reason"]),
+                         ("full", "the earlier review's record could not be read"))
         same = cli.auto_delta.plan(baseline, files, lambda *args: b"", head=NEXT, target=HEAD, merge_base=HEAD,
                                    tier=reviewer)
         self.assertEqual(same["scope"], "unchanged")

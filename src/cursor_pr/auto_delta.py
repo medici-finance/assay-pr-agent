@@ -75,9 +75,9 @@ def load(db, project, number):
                 recorded=row[6])
 
 
-def reviewer(tier, provider, model):
-    """What produced a review's findings: carried findings must come from the same depth, provider and model."""
-    return json.dumps([tier, provider, model])
+def reviewer(tier, provider, model, version):
+    """What produced a review's findings: carried findings must come from the same depth, provider, model and build."""
+    return json.dumps([tier, provider, model, version])
 
 
 def record(db, project, number, candidate, findings):
@@ -106,8 +106,9 @@ def complete(report):
 class Probe:
     """Decides the scope while the automatic patch is read, with that read's bounded Git access."""
 
-    def __init__(self, baseline, tier):
+    def __init__(self, baseline, tier, *, unreadable=False):
         self.baseline, self.tier, self.result, self.files = baseline, tier, None, None
+        self.unreadable = unreadable
 
     def __call__(self, read_git, merge_base, head, target):
         try:
@@ -115,6 +116,9 @@ class Probe:
         except ReviewError:
             # The patch is already read: a review that cannot tell what changed reviews everything.
             self.files, self.result = None, full("the change's file identities could not be read", self.baseline)
+            return
+        if self.unreadable:
+            self.result = full("the earlier review's record could not be read")
             return
         self.result = plan(self.baseline, self.files, read_git, head=head, target=target,
                            merge_base=merge_base, tier=self.tier)
@@ -154,7 +158,7 @@ def plan(baseline, files, read_git, *, head, target, merge_base, tier):
         return full("no earlier complete automatic review of this change is recorded")
     since = baseline["head"]
     if baseline["tier"] != tier:
-        return full("the review depth, provider or model changed since the earlier review", baseline)
+        return full("the review depth, provider, model or reviewer version changed since the earlier review", baseline)
     rules = changed_paths(read_git, baseline["target"], target, *RULE_PATHSPECS)
     if rules is None:
         return full(f"the earlier target commit {short(baseline['target'])} could not be compared", baseline)
