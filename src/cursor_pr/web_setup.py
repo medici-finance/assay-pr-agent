@@ -215,13 +215,50 @@ def change_setting(session, state, data):
     return 200, view
 
 
+def setup_port(name="REVIEW_SETUP_PORT", default="8765", lowest=0):
+    raw = os.getenv(name, default)
+    if not (raw.isascii() and raw.isdigit()) or not lowest <= int(raw) <= 65535:
+        raise ValueError(f"{name} must be a port number from {lowest} to 65535.")
+    return int(raw)
+
+
+# The ports browsers refuse to open (the Fetch standard's "bad ports"): a page there could never be reached.
+BLOCKED_PORTS = frozenset({
+    1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101, 102, 103, 104, 109,
+    110, 111, 113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179, 389, 427, 465, 512, 513, 514, 515, 526, 530,
+    531, 532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990, 993, 995, 1719, 1720, 1723, 2049, 3659, 4045, 4190,
+    5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080})
+
+
+def public_port(bound):
+    """The port the browser and GitHub reach the page on: REVIEW_SETUP_PUBLIC_PORT, else the bound one.
+
+    They differ when the container's port is published under another number on the host."""
+    port = setup_port("REVIEW_SETUP_PUBLIC_PORT", str(bound), lowest=1)
+    if port in BLOCKED_PORTS:
+        raise ValueError(f"Browsers refuse to open port {port}. Choose another port for the setup page "
+                         "(REVIEW_SETUP_PUBLIC_PORT, or REVIEW_SETUP_PORT when that is the one published).")
+    return port
+
+
+def allowed_hosts(port):
+    """The Host values of a page served on this loopback port. A browser leaves out the default port 80."""
+    hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+    if port == 80:
+        hosts |= {"127.0.0.1", "localhost", "[::1]"}
+    return hosts
+
+
 def serve(state, *, force_login=False):
     session = Session()
     # Random per wizard session. The installer console is the only place it is
     # printed; the page asks for it and keeps it in a session cookie.
     key = secrets.token_urlsafe(32)
-    port = 8765
-    hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+    # 8765 is the published container port. REVIEW_SETUP_PORT=0 takes a free port instead, so tests
+    # never collide with another server. The Host check, the printed address and the GitHub App
+    # callback use the public port: REVIEW_SETUP_PUBLIC_PORT, else the port bound.
+    port = setup_port()
+    hosts = set()  # Filled in once the port is bound.
     cookie = "pr_agent_setup"
     last_reprint = [float("-inf")]
     reprint_interval = 5.0  # console spam guard only
@@ -353,6 +390,9 @@ def serve(state, *, force_login=False):
 
     bind = os.getenv("REVIEW_SETUP_BIND", "127.0.0.1")
     with Server((bind, port), Handler) as server:
+        port = public_port(server.server_address[1])
+        hosts.update(allowed_hosts(port))
+        session.callback_url = f"http://127.0.0.1:{port}/github/callback"
         try:
             # A saved setup opens on its settings; the wizard stays one click away.
             page = None if force_login or not (state / "setup").is_symlink() else settings.view(state)

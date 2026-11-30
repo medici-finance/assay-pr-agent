@@ -2124,6 +2124,14 @@ def review_and_publish(args, *, replacement=False, keep_original=False):
     report.pop("outcomes", None)
     if not os.getenv("REVIEW_STATE_DIR"):
         report.pop("_outcome_plan", None)
+    elif not os.path.isdir(state_dir()):  # False, never an error, when the path cannot even be looked up.
+        # Findings are tracked only in an existing directory: say so once, rather than fail after the post.
+        report.pop("_outcome_plan", None)
+        # Only where a defect review would have tracked its findings, and once for the original and its replacement.
+        if args.post and args.outcome_evidence and not getattr(args, "untracked_said", False):
+            args.untracked_said = True
+            print(f"cursor-review: findings are not tracked: REVIEW_STATE_DIR {str(state_dir())!r} is not a directory "
+                  "this review can reach", file=sys.stderr)
     elif args.post and args.outcome_evidence:
         try:
             # The plan reads no ledger. The ledger is touched only after the post.

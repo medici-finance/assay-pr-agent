@@ -1028,14 +1028,20 @@ with patch("cursor_pr.cli.ExitStack", side_effect=resources), \\
 class SupervisorTests(unittest.TestCase):
     """The process between the poller and a review, run as the poller runs it, with real processes."""
     ENDED = -signal.SIGKILL  # The supervisor ends with its group, whatever the review did.
+    SAY = 30  # Time enough to write the stop diagnostic on a loaded machine; ending the review never waits on it.
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.state = Path(tmp.name)
         self.open = set()
+        # The supervisor keeps ignoring a signal it was started to ignore. A test run started as a shell's
+        # background job (or under nohup) ignores these, so the supervisor is started with them taken
+        # again, in the supervisor only; the test that is about ignored signals passes them on.
+        self.ignored = [number for number in (signal.SIGINT, signal.SIGHUP, signal.SIGQUIT)
+                        if signal.getsignal(number) == signal.SIG_IGN]
 
-    def supervise(self, command, seconds=60, keep=(), grace=None, number=None):
+    def supervise(self, command, seconds=60, keep=(), grace=None, number=None, inherit_ignored=False, say=None):
         # Returns the supervisor and the end of the lifeline that the poller holds.
         lifeline, hold = os.pipe()
         if number is not None:  # The lifeline under the number it would have in a poller with many files open.
@@ -1045,11 +1051,17 @@ class SupervisorTests(unittest.TestCase):
         self.open.add(hold)
         self.addCleanup(self.let_go, hold)
         argv = [str(lifeline), str(seconds), ",".join(map(str, keep)), *command]
-        if grace is None:
+        # Signals this test run ignores are taken again in the child itself, before the supervisor starts:
+        # not in a preexec_fn, which is unsafe in a process with other threads.
+        ignored = [] if inherit_ignored else self.ignored
+        if grace is None and say is None and not ignored:
             start = [sys.executable, "-I", str(poll.SUPERVISOR), *argv]
-        else:  # The same code with a shorter wait between asking a review to stop and ending it.
-            start = [sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv.pop(1)); import supervise\n"
-                     f"supervise.GRACE_SECONDS = {grace}; sys.exit(supervise.main(sys.argv[1:]))",
+        else:  # The same code with another wait for the review to stop, or for its diagnostic to be written.
+            taken = "".join(f"signal.signal({int(number)}, signal.SIG_DFL); " for number in ignored)
+            tuned = "".join(f"supervise.{name} = {value}; " for name, value in
+                            (("GRACE_SECONDS", grace), ("SAY_SECONDS", say)) if value is not None)
+            start = [sys.executable, "-I", "-c", f"import signal, sys; {taken}sys.path.insert(0, sys.argv.pop(1)); "
+                     f"import supervise\n{tuned}sys.exit(supervise.main(sys.argv[1:]))",
                      str(poll.SUPERVISOR.parent), *argv]
         process = subprocess.Popen(start, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                    text=True, pass_fds=(lifeline, *keep), process_group=0)
@@ -1075,7 +1087,10 @@ class SupervisorTests(unittest.TestCase):
         return [sys.executable, "-c", BUSY, str(self.state / name)]
 
     def stopped(self, process, reason):
-        out, err = process.communicate(timeout=20)
+        # The diagnostic is best effort by design: the supervisor waits at most SAY_SECONDS for it before it
+        # ends its group. Each stop is therefore started with SAY (30s), so a loaded machine still writes it,
+        # and a missing or different line fails.
+        out, err = process.communicate(timeout=60)
         self.assertEqual((process.returncode, out, err),
                          (self.ENDED, "", f"cursor-review: the review was stopped: {reason}\n"))
 
@@ -1086,7 +1101,7 @@ class SupervisorTests(unittest.TestCase):
                 self.assertEqual((process.communicate(timeout=20), process.returncode), (("report\n", ""), self.ENDED))
 
     def test_review_is_ended_when_its_poller_is_gone(self):
-        process, hold = self.supervise(self.busy("review"))
+        process, hold = self.supervise(self.busy("review"), say=self.SAY)
         started(self.state / "review")
         self.let_go(hold)  # All a poller that was killed does.
         self.stopped(process, "the poller that started it is gone")
@@ -1099,7 +1114,7 @@ class SupervisorTests(unittest.TestCase):
             self.skipTest("cannot open a descriptor numbered above 1024 here")
         resource.setrlimit(resource.RLIMIT_NOFILE, (2048, hard))
         self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, (soft, hard))
-        process, hold = self.supervise(self.busy("review"), number=1500)
+        process, hold = self.supervise(self.busy("review"), number=1500, say=self.SAY)
         started(self.state / "review")
         self.assertIsNone(process.poll())  # Still watching, not ended by a wait that refuses the number.
         self.let_go(hold)
@@ -1136,14 +1151,14 @@ class SupervisorTests(unittest.TestCase):
         self.assertNotEqual(process.pid, os.getpgrp())  # A signal to the poller's group reaches neither.
 
     def test_review_is_ended_when_its_time_is_up(self):
-        process, _ = self.supervise(self.busy("review"), seconds=0.5)
+        process, _ = self.supervise(self.busy("review"), seconds=0.5, say=self.SAY)
         self.stopped(process, "it was still running after 0.5 seconds")
         self.assertTrue(gone(self.state / "review"))
 
     def test_review_is_ended_when_its_supervisor_is_told_to_stop(self):
         for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT):
             with self.subTest(signal=number.name):
-                process, _ = self.supervise(self.busy(number.name))
+                process, _ = self.supervise(self.busy(number.name), say=self.SAY)
                 started(self.state / number.name)
                 process.send_signal(number)
                 self.stopped(process, "its supervisor was told to stop")
@@ -1155,7 +1170,7 @@ class SupervisorTests(unittest.TestCase):
             with self.subTest(signal=number.name):
                 before = signal.signal(number, signal.SIG_IGN)
                 try:
-                    process, hold = self.supervise(self.busy(number.name))
+                    process, hold = self.supervise(self.busy(number.name), inherit_ignored=True, say=self.SAY)
                 finally:
                     signal.signal(number, before)
                 started(self.state / number.name)

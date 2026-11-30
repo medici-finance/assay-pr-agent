@@ -4,11 +4,13 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import ssl
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -894,6 +896,114 @@ class SettingsSessionTests(unittest.TestCase):
         self.assertEqual(code, 400)
         self.assertNotIn("internal detail", reply["error"])
 
+    def test_the_setup_port_is_8765_unless_set(self):
+        # 8765 is the published container port and the GitHub App's callback; tests take a free one.
+        for value, port in ((None, 8765), ("0", 0), ("9000", 9000)):
+            with self.subTest(value=value), patch.dict(os.environ, {} if value is None else {"REVIEW_SETUP_PORT": value}):
+                if value is None:
+                    os.environ.pop("REVIEW_SETUP_PORT", None)
+                self.assertEqual(web_setup.setup_port(), port)
+        for value in ("", "-1", "65536", "80a", " 80", "\u0668\u0667\u0666\u0665", "\u00b2"):
+            with self.subTest(value=value), patch.dict(os.environ, {"REVIEW_SETUP_PORT": value}), \
+                 self.assertRaisesRegex(ValueError, "REVIEW_SETUP_PORT"):
+                web_setup.setup_port()
+
+    def test_the_public_port_is_the_bound_port_unless_set(self):
+        with patch.dict(os.environ):
+            os.environ.pop("REVIEW_SETUP_PUBLIC_PORT", None)
+            self.assertEqual(web_setup.public_port(8765), 8765)  # As on main: bound 8765, reached on 8765.
+            self.assertEqual(web_setup.public_port(43210), 43210)
+        with patch.dict(os.environ, {"REVIEW_SETUP_PUBLIC_PORT": "18765"}):
+            self.assertEqual(web_setup.public_port(8765), 18765)
+        for value in ("0", "", "65536", "80a"):
+            with self.subTest(value=value), patch.dict(os.environ, {"REVIEW_SETUP_PUBLIC_PORT": value}), \
+                 self.assertRaisesRegex(ValueError, "REVIEW_SETUP_PUBLIC_PORT"):
+                web_setup.public_port(8765)
+
+    def test_a_port_browsers_refuse_is_refused_at_startup(self):
+        for port in (1, 6000, 6665, 6669, 6697, 10080):
+            with self.subTest(port=port), patch.dict(os.environ, {"REVIEW_SETUP_PUBLIC_PORT": str(port)}), \
+                 self.assertRaisesRegex(ValueError, f"Browsers refuse to open port {port}"):
+                web_setup.public_port(8765)
+        with patch.dict(os.environ):
+            os.environ.pop("REVIEW_SETUP_PUBLIC_PORT", None)
+            with self.assertRaisesRegex(ValueError, "Browsers refuse to open port 6000"):  # The bound port, published.
+                web_setup.public_port(6000)
+            for port in (8765, 6670, 10081):
+                self.assertEqual(web_setup.public_port(port), port)
+        # serve() refuses before it binds anything or prints a key.
+        out = io.StringIO()
+        with patch.dict(os.environ, {"REVIEW_SETUP_PORT": "0", "REVIEW_SETUP_PUBLIC_PORT": "6000"}), \
+             patch("sys.stdin", io.StringIO()), contextlib.redirect_stdout(out), \
+             self.assertRaisesRegex(ValueError, "Browsers refuse to open port 6000"):
+            web_setup.serve(self.state)
+        self.assertNotIn("Setup key", out.getvalue())
+
+    def test_a_published_port_is_the_one_the_page_and_github_use(self):
+        # Docker publishes the container's port under another number: the browser and GitHub use that one.
+        key, sessions, servers, console = "fixture-setup-key", [], [], io.StringIO()
+
+        class Recorded(web_setup.Session):
+            def __init__(self):
+                super().__init__()
+                sessions.append(self)
+
+        class Server(web_setup.ThreadingHTTPServer):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                servers.append(self)
+
+        def run():
+            try:
+                web_setup.serve(self.state)
+            except dialog.QuitSetup:
+                pass
+
+        with patch.object(web_setup.secrets, "token_urlsafe", return_value=key), \
+             patch.dict(os.environ, {"REVIEW_SETUP_PORT": "0", "REVIEW_SETUP_PUBLIC_PORT": "18765"}), \
+             patch.object(web_setup, "Session", Recorded), patch.object(web_setup, "ThreadingHTTPServer", Server), \
+             patch("sys.stdin", io.StringIO()), contextlib.redirect_stdout(console):
+            thread = threading.Thread(target=run, daemon=True)
+            thread.start()
+            deadline = time.monotonic() + 10
+            while "Open http" not in console.getvalue():
+                self.assertTrue(thread.is_alive(), "the settings server ended before it printed its address")
+                self.assertLess(time.monotonic(), deadline, "the settings server printed no address within 10s")
+                time.sleep(0.02)
+            self.assertIn("Open http://127.0.0.1:18765/", console.getvalue())
+            self.assertEqual(sessions[0].callback_url, "http://127.0.0.1:18765/github/callback")
+            bound = servers[0].server_address[1]
+
+            def request(method, path, host, body=None, cookie=None):
+                conn = http.client.HTTPConnection("127.0.0.1", bound, timeout=5)
+                headers = {"Host": host, "Origin": f"http://{host}", "Content-Type": "application/json",
+                           **({"Cookie": f"pr_agent_setup={key}"} if cookie else {})}
+                try:
+                    conn.request(method, path, headers=headers, body=body)
+                    res = conn.getresponse()
+                    return res.status, res.read()
+                finally:
+                    conn.close()
+
+            login = json.dumps({"key": key})
+            if bound != 18765:  # The bound port is not the page's.
+                self.assertEqual(request("POST", "/login", f"127.0.0.1:{bound}", login)[0], 403)
+            self.assertEqual(request("POST", "/login", "127.0.0.1:18765", login)[0], 200)
+            view = json.loads(request("GET", "/step", "localhost:18765", cookie=True)[1])
+            quit_step = json.dumps({"id": view["id"], "action": "quit"})
+            self.assertEqual(request("POST", "/step", "127.0.0.1:18765", quit_step, cookie=True)[0], 200)
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+
+    def test_the_allowed_hosts_are_the_bound_port_and_bare_names_only_on_port_80(self):
+        self.assertEqual(web_setup.allowed_hosts(8765), {"127.0.0.1:8765", "localhost:8765"})
+        # A browser sends no port for 80, the scheme's default, so the bare names are the page's own there.
+        self.assertEqual(web_setup.allowed_hosts(80),
+                         {"127.0.0.1:80", "localhost:80", "127.0.0.1", "localhost", "[::1]"})
+        for host in ("127.0.0.1", "localhost", "[::1]", "other.invalid", "127.0.0.1:80"):
+            with self.subTest(host=host):
+                self.assertNotIn(host, web_setup.allowed_hosts(9000))
+
     def test_the_settings_route_reports_a_committed_save_whose_page_cannot_be_read(self):
         key, real, calls = "fixture-setup-key", settings.view, []
 
@@ -909,13 +1019,32 @@ class SettingsSessionTests(unittest.TestCase):
             except dialog.QuitSetup:
                 pass
 
+        console, sessions = io.StringIO(), []
+
+        class Recorded(web_setup.Session):
+            def __init__(self):
+                super().__init__()
+                sessions.append(self)
+
+        # A free port, never the fixed 8765 another server (or another run of this suite) may hold.
         with patch.object(web_setup.secrets, "token_urlsafe", return_value=key), patch.object(settings, "view", side_effect=view), \
-             patch("sys.stdin", io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+             patch.dict(os.environ, {"REVIEW_SETUP_PORT": "0"}), patch.object(web_setup, "Session", Recorded), \
+             patch("sys.stdin", io.StringIO()), contextlib.redirect_stdout(console):
+            os.environ.pop("REVIEW_SETUP_PUBLIC_PORT", None)  # Reached on the port it binds; patch.dict restores it.
             server = threading.Thread(target=run, daemon=True)
             server.start()
+            # The server prints its address once it is listening.
+            deadline = time.monotonic() + 10
+            while not (printed := re.search(r"Open http://127\.0\.0\.1:(\d+)/", console.getvalue())):
+                self.assertTrue(server.is_alive(), "the settings server ended before it printed its address")
+                self.assertLess(time.monotonic(), deadline, "the settings server printed no address within 10s")
+                time.sleep(0.02)
+            port = int(printed[1])
+            # A GitHub App registered from this page is sent back to the port it listens on.
+            self.assertEqual(sessions[0].callback_url, f"http://127.0.0.1:{port}/github/callback")
 
             def request(method="GET", path="/step", headers=None, body=None):
-                conn = http.client.HTTPConnection("127.0.0.1", 8765, timeout=5)
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
                 try:
                     conn.request(method, path, headers=headers or {}, body=body)
                     res = conn.getresponse()
@@ -923,13 +1052,8 @@ class SettingsSessionTests(unittest.TestCase):
                 finally:
                     conn.close()
 
-            origin = {"Origin": "http://127.0.0.1:8765", "Content-Type": "application/json"}
-            for _ in range(100):
-                try:
-                    status, _ = request("POST", "/login", origin, json.dumps({"key": key}))
-                    break
-                except ConnectionError:
-                    threading.Event().wait(0.02)
+            origin = {"Origin": f"http://127.0.0.1:{port}", "Content-Type": "application/json"}
+            status, _ = request("POST", "/login", origin, json.dumps({"key": key}))
             self.assertEqual(status, 200)
             headers = {**origin, "Cookie": f"pr_agent_setup={key}"}
             page = json.loads(request(headers=headers)[1])
