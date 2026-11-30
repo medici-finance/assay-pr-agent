@@ -26,6 +26,31 @@ MAX_FINDINGS_LIMIT = 12
 
 
 @dataclass(frozen=True)
+class AutoReview:
+    mode: str = "manual"
+    contributors: frozenset[int] = frozenset()
+    target_branches: frozenset[str] = frozenset()
+
+
+def auto_review_config(value):
+    if not isinstance(value, dict) or set(value) - {"mode", "contributors", "target_branches"}:
+        raise ValueError("auto_review must provide mode, contributors and target_branches")
+    mode = value.get("mode", "manual")
+    if mode not in ("manual", "once-when-ready", "on-push"):
+        raise ValueError("auto_review mode must be manual, once-when-ready or on-push")
+    contributors = value.get("contributors", [])
+    branches = value.get("target_branches", [])
+    if not isinstance(contributors, list) or any(type(i) is not int or not 0 < i < 2**63 for i in contributors):
+        raise ValueError("auto_review contributors must list positive numeric account IDs")
+    if not isinstance(branches, list) or any(not isinstance(b, str) or not b or len(b) > 255
+                                             or any(c.isspace() or not c.isprintable() for c in b) for b in branches):
+        raise ValueError("auto_review target_branches must list exact branch names")
+    if mode != "manual" and not (contributors and branches):
+        raise ValueError("automatic modes require contributors and target_branches")
+    return AutoReview(mode, frozenset(contributors), frozenset(branches))
+
+
+@dataclass(frozen=True)
 class Project:
     provider: str
     url: str
@@ -37,6 +62,7 @@ class Project:
     managed: bool = False
     scanner_ci: dict = field(default_factory=dict)
     monthly_input_tokens: int | None = None
+    auto_review: AutoReview = AutoReview()
     requester_policy: str = "allowlist"
     default_tier: str = "regular"
 
@@ -125,7 +151,8 @@ def project_from(row):
     if not isinstance(default_tier, str) or default_tier not in FINDINGS_SETTINGS:
         raise ValueError("default_tier must be regular, mid or max")
     return Project(row["provider"], url, slug, checkout, frozenset(ids), visibility, producer, managed, settings,
-                   monthly_input_tokens=allocation, requester_policy=policy, default_tier=default_tier)
+                   monthly_input_tokens=allocation, auto_review=auto_review_config(row.get("auto_review", {})),
+                   requester_policy=policy, default_tier=default_tier)
 
 
 def prompt_config(*, visibility=False, default_gitlab=None):
@@ -199,7 +226,7 @@ def load_config(state):
     if save:
         stored_fields = ("provider", "url", "checkout", "requester_ids", "visibility", "go_analysis", "managed",
                          "scanner_ci", "gitlab_base", "monthly_input_tokens", "requester_policy",
-                         "default_tier")
+                         "default_tier", "auto_review")
         with tempfile.NamedTemporaryFile(mode="w", dir=state, delete=False) as temp:
             json.dump({"projects": [{key: row[key] for key in stored_fields if key in row} for row in rows]}, temp)
         os.replace(temp.name, path)

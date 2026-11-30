@@ -87,7 +87,12 @@ class InlineTests(unittest.TestCase):
         if verb == "change":
             self.assertEqual(list(numbers), [7])
             return {"url": SITES["github"], "state": "open", "headSha": self.head}
-        self.assertEqual((verb, list(numbers), timeout), ("review-comments", [], inline.TIMEOUT))
+        self.assertEqual((verb, list(numbers)), ("review-comments", []))
+        if self.automatic:
+            self.assertGreater(timeout, 0)
+            self.assertLessEqual(timeout, inline.TIMEOUT)
+        else:
+            self.assertEqual(timeout, inline.TIMEOUT)
         self.calls.append(dict(review=review, receipts=receipts))
         # The caller holds its lock for this change and head while the library writes.
         lock = hashlib.sha256(json.dumps([project.key, 7, HEAD]).encode()).hexdigest()
@@ -138,7 +143,7 @@ class InlineTests(unittest.TestCase):
         return httpx.Response(200, json=pages.get(page, []), headers=last)
 
     def exercise(self, provider, *options, findings=FINDINGS, model=None, desk_error=None, cache=None,
-                 visibility="private"):
+                 automatic=False, visibility="private"):
         files = [source.File("demo.py", "@@ -0,0 +1 @@\n+x = 1\n", "added")]
         change = source.Change(HEAD, files, SITES[provider])
         args = cli.parser().parse_args(["--change", ADDRESS, "--repo", str(self.root), *options,
@@ -147,6 +152,9 @@ class InlineTests(unittest.TestCase):
         self.project = project_from(dict(provider=provider, url=site, checkout=str(self.root), requester_ids=[7],
                                          visibility=visibility))
         args.forge_project = self.project
+        self.automatic = automatic
+        if automatic:
+            args.automatic_review_snapshot = object()
         with patch.object(cli, "forge_change", return_value=change), \
              patch.object(cli, "post_comment", side_effect=desk_error or (lambda *call, **kw: self.events.append("summary"))) as desk, \
              patch.object(engine, "invoke", return_value={"findings": findings, "model_usage": None}), \
@@ -154,6 +162,21 @@ class InlineTests(unittest.TestCase):
             report, code = cli.run_request(args)
         self.summary_body = desk.call_args.args[3] if desk.called else ""
         return report, code, desk.call_count
+
+    def test_automatic_gate_runs_for_each_inline_write_and_keeps_the_posted_summary(self):
+        verdicts = [None, None, None, source.ReviewError("Automatic review eligibility changed")]
+        rated = [dict(FINDINGS[0], severity="high"), dict(FINDINGS[1], severity="low")]
+        with patch.object(cli, "confirm_automatic_snapshot", side_effect=verdicts) as guard, \
+             patch.object(cli, "reserve_automatic_attempt"), \
+             self.assertLogs(LOG, level="WARNING"):
+            report, code, _ = self.exercise("github", "--post", "--inline-comments", findings=rated, automatic=True)
+        self.assertEqual(guard.call_count, 4)  # Provider, summary, first inline comment, refused second inline comment.
+        self.assertEqual(len(self.calls), 1)
+        [sent] = self.calls[0]["review"]["Comments"]
+        self.assertEqual(sent["DisplayPrefix"], "[High] ")
+        self.assertEqual(report["severity_counts"]["high"], 1)
+        self.assertEqual((code, report["publication"], self.inline_keys(report)), (
+            0, "posted-or-already-present", {"inline_publication": "stale", "inline_posted": 1, "inline_refused": 0}))
 
     def inline_keys(self, report):
         return {k: v for k, v in report.items() if k.startswith("inline")}
@@ -358,6 +381,20 @@ class InlineTests(unittest.TestCase):
                                        cache=self.root / "two")
         self.assertEqual([len(c["review"]["Comments"]) for c in self.calls], [2, 1])
         self.assertEqual(self.inline_keys(report), {"inline_publication": "failed", "inline_posted": 0, "inline_refused": 2})
+
+    def test_an_automatic_refusal_counts_as_in_a_manual_run(self):
+        # Automatic publication sends one comment per call. A refused comment is left out and counted, as in
+        # a manual run, and does not turn the rest being already present into a failure.
+        secret = dict(FINDINGS[0], line=5, message="Ask Codename.")
+        self.results = {"src/app.py": "already-present"}
+        for automatic in (False, True):
+            with self.subTest(automatic=automatic), \
+                 patch.object(cli, "confirm_automatic_snapshot", return_value=None), \
+                 patch.object(cli, "reserve_automatic_attempt"), self.assertLogs(LOG, level="WARNING"):
+                report, *_ = self.exercise("github", "--post", "--inline-comments", findings=[FINDINGS[0], secret],
+                                           automatic=automatic, cache=self.root / str(automatic))
+                self.assertEqual(self.inline_keys(report), {"inline_publication": "already-present",
+                                                            "inline_posted": 0, "inline_refused": 1})
 
     def test_receipts_are_kept_and_handed_back_on_the_next_run(self):
         self.results = {"src/util.py": "unplaceable"}
