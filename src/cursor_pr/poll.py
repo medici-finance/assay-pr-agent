@@ -992,7 +992,7 @@ def dispatch_review(project, state, jobs, job, runner, ack, *, allowed):
     if native and status == "failed" and outcome.get("check_posted") is False:
         # The child reported that it posted no check. A refused rerun, or a child that ended without a
         # report (it may have posted its check, or reported its own failure), changes nothing here.
-        native_rerun.notify_failure(jobs.path, project, job)
+        native_rerun.notify_failure(jobs.path, project, job, "check")
     return status
 
 

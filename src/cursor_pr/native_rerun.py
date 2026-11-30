@@ -2,7 +2,6 @@
 import argparse
 from contextlib import closing
 import hashlib
-import fcntl
 import hmac
 import json
 import os
@@ -136,24 +135,6 @@ def by_id(repository_id, path=""):
     return f"https://api.github.com/repositories/{repository_id}{path}"
 
 
-def instance_held(state):
-    """Whether this state's poller instance lock is held, by the poller or the review child it started.
-    Every check this instance publishes happens under it, one review at a time."""
-    try:
-        fd = os.open(state / ".poller.lock", os.O_RDWR)
-    except OSError:
-        return False
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        return True
-    else:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        return False
-    finally:
-        os.close(fd)
-
-
 def pull_binding(project, number, repository_id):
     """The base repository ID and head of one pull request, from a single read of it by repository ID."""
     token = reviewer_token("github", project.slug, project.checkout)
@@ -168,107 +149,66 @@ def pull_binding(project, number, repository_id):
     return (base["id"] if named else None), pull["head"]["sha"]
 
 
-def failure_check(project, number, head):
-    """A failed check on the signed head, so the pull request shows that the rerun did not complete."""
-    return {"name": CHECK_NAME, "head_sha": head, "status": "completed", "conclusion": "failure",
-            "details_url": project.change_url(number),
-            "output": {"title": "Rerun did not complete",
-                       "summary": f"The requested rerun of the review of {head} did not complete. "
-                                  "Comment /review on the pull request to request a fresh review."}}
+# Fixed reasons only: a notice on the pull request never carries an internal error message.
+REASONS = {
+    "moved": "the pull request moved to a newer commit",
+    "check": "its replacement check could not be published",
+    "review": "the review could not complete",
+}
 
 
-def check_runs(project, head, repository_id):
-    """Every run of this reviewer's check on the head, as (id, conclusion). All of them, not only the
-    newest: a passing check created just before ours would otherwise be hidden behind it."""
+def notice_text(head, reason):
+    return (f"The re-run requested from the check for {head[:7]} could not start: {REASONS[reason]}. "
+            "Comment `/review` to review this head.")
+
+
+def post_comment(project, number, body, repository_id):
     token = reviewer_token("github", project.slug, project.checkout)
-    response = httpx.get(by_id(repository_id, f"/commits/{head}/check-runs"),
-                         params={"check_name": CHECK_NAME, "filter": "all", "per_page": 100},
-                         headers={"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json"},
-                         follow_redirects=False, timeout=10)
-    response.raise_for_status()
-    return [(run["id"], run.get("conclusion")) for run in response.json()["check_runs"] if positive(run.get("id"))]
-
-
-def latest_check_id(project, head, repository_id):
-    """The newest check run of this reviewer's check on the head, or None when there is none."""
-    ids = [check for check, _ in check_runs(project, head, repository_id)]
-    return max(ids) if ids else None
-
-
-def superseded_check(head):
-    return {"conclusion": "neutral",
-            "output": {"title": "Rerun superseded",
-                       "summary": f"The requested rerun of the review of {head} did not complete, and was "
-                                  "superseded by a later review of this head."}}
-
-
-def update_check(project, check, body, repository_id):
-    token = reviewer_token("github", project.slug, project.checkout)
-    response = httpx.patch(by_id(repository_id, f"/check-runs/{check}"), json=body,
-                           headers={"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json"},
-                           follow_redirects=False, timeout=10)
-    response.raise_for_status()
-
-
-def post_check(project, number, head, body, repository_id):
-    token = reviewer_token("github", project.slug, project.checkout)
-    response = httpx.post(by_id(repository_id, "/check-runs"), json=body,
+    response = httpx.post(by_id(repository_id, f"/issues/{number}/comments"), json={"body": body},
                           headers={"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json"},
                           follow_redirects=False, timeout=10)
     response.raise_for_status()
-    try:
-        created = response.json().get("id")
-    except (ValueError, AttributeError):
-        return None
-    return created if positive(created) else None
 
 
-def notify_failure(database, project, job):
-    """Post the failed check, but only to the repository the delivery was signed for. Never raises."""
+def claim_notice(database, job, head):
+    """At most one notice per rerun request and head, whichever of the child and the poller gets here first."""
+    with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=rw", uri=True)) as db, db:
+        db.execute("""CREATE TABLE IF NOT EXISTS native_notices (project TEXT NOT NULL, number INTEGER NOT NULL,
+            comment INTEGER NOT NULL, head TEXT NOT NULL, PRIMARY KEY(project, number, comment, head))""")
+        return db.execute("INSERT OR IGNORE INTO native_notices VALUES (?,?,?,?)", (*job, head)).rowcount == 1
+
+
+def release_notice(database, job, head):
+    with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=rw", uri=True)) as db, db:
+        db.execute("DELETE FROM native_notices WHERE project=? AND number=? AND comment=? AND head=?", (*job, head))
+
+
+def notify_failure(database, project, job, reason="review"):
+    """Tell the pull request that its signed rerun could not run, as one comment. A comment cannot satisfy or
+    block a required check, so it races with no review. Only the signed repository receives it. Never raises."""
     _, number, comment = job
     try:
         if project is None or project.provider != "github":
-            return False
-        if not instance_held(database.parent):
-            # Outside the instance lock a /review could publish between the read below and the post.
-            log.warning("Native check rerun %d for %s #%d failed outside the instance lock; no failed check "
-                        "was posted", -comment, project.key, number)
             return False
         expected = signed_repository(database, job)
         # The ID must still name the configured repository: a renamed repository is not the one configured.
         if current_repository_id(project, expected) != expected:
             log.warning("Native check rerun %d for %s #%d failed; its repository could not be confirmed, so no "
-                        "failed check was posted", -comment, project.key, number)
+                        "notice was posted", -comment, project.key, number)
             return False
         head = signed_head(database, job)
-        latest = latest_check_id(project, head, expected)
-        if latest is not None and latest > -comment:
-            # A newer review of this head, such as a /review, already set the check. Leave it.
-            log.warning("Native check rerun %d for %s #%d failed after a newer check of its head; none was posted",
-                        -comment, project.key, number)
-            return False
-        ours = post_check(project, number, head, failure_check(project, number, head), expected)
-        reconcile(project, head, expected, ours, max(latest or 0, -comment), job)
+        if not claim_notice(database, job, head):
+            return False  # Already noticed.
+        try:
+            post_comment(project, number, notice_text(head, reason), expected)
+        except Exception:
+            release_notice(database, job, head)
+            raise
         return True
     except Exception:  # A notice is best effort: it must never end the child's report or the poller's cycle.
-        log.warning("Native check rerun %d for %s #%d failed and its failed check could not be posted",
+        log.warning("Native check rerun %d for %s #%d failed and its notice could not be posted",
                     -comment, project.key, number)
         return False
-
-
-def reconcile(project, head, repository_id, ours, seen, job):
-    """A backstop for reviews outside this instance's lock, such as an operator's direct --post run: if any
-    other check of this head was created after the lookup, passing, with findings or still running, it is
-    a real review of the head, and ours yields to it as neutral."""
-    _, number, comment = job
-    if ours is None:
-        return
-    try:
-        if any(check > seen and check != ours for check, _ in check_runs(project, head, repository_id)):
-            update_check(project, ours, superseded_check(head), repository_id)
-    except Exception:  # Best effort, like the notice it corrects.
-        log.warning("Native check rerun %d for %s #%d: its failed check could not be reconciled with later "
-                    "checks of its head", -comment, project.key, number)
 
 
 def still_authorized(database, project, job):

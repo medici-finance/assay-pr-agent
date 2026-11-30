@@ -258,23 +258,6 @@ class NativeRerunTests(unittest.TestCase):
             cli.confirm_publication(args, {}, 0)
         binding.assert_not_called()
 
-    def test_a_failed_rerun_check_never_replaces_a_newer_check(self):
-        # A /review on the same head may have posted a newer, passing check while the rerun waited.
-        native_rerun.enqueue(self.state, self.request())
-        from cursor_pr import poll
-        for latest, posted in ((82, True), (81, True), (90, False), (None, True)):
-            with self.subTest(latest=latest), poll.instance_lock(self.state), \
-                 patch.object(native_rerun, "current_repository_id", return_value=43), \
-                 patch.object(native_rerun, "latest_check_id", return_value=latest), \
-                 patch.object(native_rerun, "post_check") as post:
-                self.assertEqual(native_rerun.notify_failure(self.jobs.path, self.project, self.job), posted)
-                self.assertEqual(post.called, posted)
-        with patch.object(native_rerun, "current_repository_id", return_value=43), \
-             patch.object(native_rerun, "latest_check_id", side_effect=httpx.ReadTimeout("slow")), \
-             patch.object(native_rerun, "post_check") as post, self.assertLogs(native_rerun.log, "WARNING"):
-            self.assertFalse(native_rerun.notify_failure(self.jobs.path, self.project, self.job))
-        post.assert_not_called()
-
     def test_notifying_a_failed_rerun_never_raises(self):
         native_rerun.enqueue(self.state, self.request())
         with patch.object(native_rerun, "current_repository_id", side_effect=TypeError("unexpected shape")), \
@@ -283,7 +266,7 @@ class NativeRerunTests(unittest.TestCase):
 
     def test_once_the_repository_id_is_known_no_call_addresses_the_repository_by_name(self):
         # Review of 4f67142 (high, Repository race): a slug-addressed call can reach a same-named replacement.
-        from cursor_pr import forge_status, poll
+        from cursor_pr import forge_status
         native_rerun.enqueue(self.state, self.request())
         urls = []
 
@@ -296,18 +279,16 @@ class NativeRerunTests(unittest.TestCase):
                 return httpx.Response(200, json={"base": {"repo": {"id": 43, "full_name": self.project.slug}},
                                                  "head": {"sha": self.head}},
                                       request=request)
-            if "/check-runs" in url and "commits" in url:
-                return httpx.Response(200, json={"check_runs": [{"id": 82}]}, request=request)
             return httpx.Response(201, json={}, request=request)
 
         scope = {native_rerun.APP_ID: "16", native_rerun.INSTALL_ID: "17"}
         with patch.dict(os.environ, scope), patch.object(native_rerun, "reviewer_token", return_value="fixture"), \
              patch.object(native_rerun.httpx, "get", side_effect=answer), \
-             patch.object(native_rerun.httpx, "post", side_effect=answer), poll.instance_lock(self.state):
+             patch.object(native_rerun.httpx, "post", side_effect=answer):
             self.assertTrue(native_rerun.still_authorized(self.jobs.path, self.project, self.job))
             self.assertEqual(native_rerun.pull_binding(self.project, 3, 43), (43, self.head))
             self.assertTrue(native_rerun.notify_failure(self.jobs.path, self.project, self.job))
-        self.assertTrue(urls)
+        self.assertIn("https://api.github.com/repositories/43/issues/3/comments", urls)
         self.assertTrue(all(url.startswith("https://api.github.com/repositories/43") for url in urls), urls)
         # A renamed or replaced repository's ID now has another name: it is not the configured one.
         with patch.object(native_rerun, "reviewer_token", return_value="fixture"), \
@@ -319,21 +300,6 @@ class NativeRerunTests(unittest.TestCase):
                          "https://api.github.com/repositories/43/check-runs")
         self.assertEqual(forge_status.check_runs_endpoint(self.project.slug, None),
                          f"https://api.github.com/repos/{self.project.slug}/check-runs")
-
-    def test_a_failed_rerun_check_is_posted_only_under_the_instance_lock(self):
-        # Review of 4f67142 (medium, Check race): every check this instance publishes is serialised by the
-        # poller's instance lock, which review children inherit, so nothing can be posted between the read
-        # of the latest check and this post.
-        from cursor_pr import poll
-        native_rerun.enqueue(self.state, self.request())
-        with patch.object(native_rerun, "current_repository_id", return_value=43), \
-             patch.object(native_rerun, "latest_check_id", return_value=82), \
-             patch.object(native_rerun, "post_check") as post:
-            self.assertFalse(native_rerun.notify_failure(self.jobs.path, self.project, self.job))
-            post.assert_not_called()
-            with poll.instance_lock(self.state):
-                self.assertTrue(native_rerun.notify_failure(self.jobs.path, self.project, self.job))
-            post.assert_called_once()
 
     def test_usage_is_recorded_when_the_publication_check_refuses(self):
         # Review of 4f67142 (medium, Usage accounting): the spend of a finished review must count even if a
@@ -385,60 +351,37 @@ class NativeRerunTests(unittest.TestCase):
         with sqlite3.connect(self.jobs.path) as db:
             self.assertEqual(db.execute("SELECT status, fallback_status FROM requests").fetchone(), ("started", "reviewed"))
 
-    def test_a_failed_rerun_check_yields_to_a_passing_check_that_lands_during_its_post(self):
-        # Review of d47fb03 (medium, Check race): an operator's direct --post run is not under the poller's
-        # lock, so a passing check can land between the lookup and the post.
-        from cursor_pr import poll
-        native_rerun.enqueue(self.state, self.request())
-        listings = [[(82, "failure")], [(82, "failure"), (95, "success"), (96, "failure")]]
-        with poll.instance_lock(self.state), patch.object(native_rerun, "current_repository_id", return_value=43), \
-             patch.object(native_rerun, "check_runs", side_effect=lambda *args: listings.pop(0)), \
-             patch.object(native_rerun, "post_check", return_value=96), \
-             patch.object(native_rerun, "update_check") as update:
-            self.assertTrue(native_rerun.notify_failure(self.jobs.path, self.project, self.job))
-        update.assert_called_once()
-        project, check, body, repository = update.call_args.args
-        self.assertEqual((check, body["conclusion"], repository), (96, "neutral", 43))
-        self.assertIn("superseded by a later review", body["output"]["summary"])
-        # A later review with findings, or one still running, is a real result too: ours yields to it.
-        for later in ("failure", None):
-            listings = [[(82, "failure")], [(82, "failure"), (95, later), (96, "failure")]]
-            with self.subTest(later=later), poll.instance_lock(self.state), \
-                 patch.object(native_rerun, "current_repository_id", return_value=43), \
-                 patch.object(native_rerun, "check_runs", side_effect=lambda *args: listings.pop(0)), \
-                 patch.object(native_rerun, "post_check", return_value=96), \
-                 patch.object(native_rerun, "update_check") as update:
-                self.assertTrue(native_rerun.notify_failure(self.jobs.path, self.project, self.job))
-            update.assert_called_once()
-        # Without a later check, the failed check stands.
-        listings = [[(82, "failure")], [(82, "failure"), (96, "failure")]]
-        with poll.instance_lock(self.state), patch.object(native_rerun, "current_repository_id", return_value=43), \
-             patch.object(native_rerun, "check_runs", side_effect=lambda *args: listings.pop(0)), \
-             patch.object(native_rerun, "post_check", return_value=96), \
-             patch.object(native_rerun, "update_check") as update:
-            self.assertTrue(native_rerun.notify_failure(self.jobs.path, self.project, self.job))
-        update.assert_not_called()
-
-    def test_a_failed_rerun_posts_a_failed_check_on_its_signed_head(self):
-        from cursor_pr import poll
+    def test_a_failed_rerun_posts_one_comment_naming_its_head(self):
+        # Revision 3 step-back: the notice is a comment, which cannot satisfy or block a required check.
         native_rerun.enqueue(self.state, self.request())
         report = dict(state="reviewed", publication="posted-or-already-present", forge_status="failed",
                       head=self.head)
         since = {self.project.key: datetime(2026, 1, 1, tzinfo=timezone.utc)}
         with patch("cursor_pr.poll.poll_project"), patch.object(native_rerun, "still_authorized", return_value=True), \
              patch.object(native_rerun, "current_repository_id", return_value=43), \
-             patch.object(native_rerun, "latest_check_id", return_value=82), \
              patch("cursor_pr.poll.supervised", return_value=json.dumps(report).encode()), \
-             patch.object(native_rerun, "post_check") as post, poll.instance_lock(self.state):
+             patch.object(native_rerun, "post_comment") as post:
             cycle(self.projects, self.state, self.jobs, since)
+            # The child and the poller may both try; the queue records one notice per request and head.
+            self.assertFalse(native_rerun.notify_failure(self.jobs.path, self.project, self.job, "review"))
         post.assert_called_once()
-        project, number, head, body, repository = post.call_args.args
-        self.assertEqual(repository, 43)
-        self.assertEqual((project, number, head), (self.project, 3, self.head))
-        self.assertEqual((body["head_sha"], body["conclusion"], body["name"]), (self.head, "failure", native_rerun.CHECK_NAME))
-        self.assertIn("/review", body["output"]["summary"])
+        project, number, body, repository = post.call_args.args
+        self.assertEqual((project, number, repository), (self.project, 3, 43))
+        self.assertEqual(body, f"The re-run requested from the check for {self.head[:7]} could not start: its "
+                               "replacement check could not be published. Comment `/review` to review this head.")
 
-    def test_no_failed_check_goes_to_a_repository_that_is_not_the_signed_one(self):
+    def test_a_notice_that_could_not_be_posted_can_be_posted_later(self):
+        native_rerun.enqueue(self.state, self.request())
+        with patch.object(native_rerun, "current_repository_id", return_value=43), \
+             patch.object(native_rerun, "post_comment", side_effect=[httpx.ReadTimeout("slow"), None]) as post, \
+             self.assertLogs(native_rerun.log, "WARNING"):
+            self.assertFalse(native_rerun.notify_failure(self.jobs.path, self.project, self.job))
+        with patch.object(native_rerun, "current_repository_id", return_value=43), \
+             patch.object(native_rerun, "post_comment") as post:
+            self.assertTrue(native_rerun.notify_failure(self.jobs.path, self.project, self.job))
+        post.assert_called_once()
+
+    def test_no_notice_goes_to_a_repository_that_is_not_the_signed_one(self):
         native_rerun.enqueue(self.state, self.request())
         since = {self.project.key: datetime(2026, 1, 1, tzinfo=timezone.utc)}
         for identity in (44, None, native_rerun.RevalidationUnavailable()):
@@ -450,12 +393,12 @@ class NativeRerunTests(unittest.TestCase):
                 with patch("cursor_pr.poll.poll_project"), patch.dict(os.environ, {native_rerun.APP_ID: "16",
                                                                                      native_rerun.INSTALL_ID: "17"}), \
                      patch.object(native_rerun, "current_repository_id", **lookup), \
-                     patch("cursor_pr.poll.supervised") as child, patch.object(native_rerun, "post_check") as post:
+                     patch("cursor_pr.poll.supervised") as child, patch.object(native_rerun, "post_comment") as post:
                     cycle(self.projects, self.state, self.jobs, since)
                 child.assert_not_called()
                 post.assert_not_called()
 
-    def test_no_failed_check_without_knowing_the_child_did_not_post_one(self):
+    def test_no_notice_without_knowing_the_child_did_not_post_one(self):
         # A child that ended without a report may already have posted its passing check; a rerun refused at
         # dispatch was not authorized to change the check at all.
         since = {self.project.key: datetime(2026, 1, 1, tzinfo=timezone.utc)}
@@ -473,7 +416,7 @@ class NativeRerunTests(unittest.TestCase):
                      patch.object(native_rerun, "still_authorized", return_value=authorized), \
                      patch.object(native_rerun, "current_repository_id", return_value=43), \
                      patch("cursor_pr.poll.supervised", return_value=b"not a report"), \
-                     patch.object(native_rerun, "post_check") as post:
+                     patch.object(native_rerun, "post_comment") as post:
                     cycle(self.projects, self.state, self.jobs, since)
                 post.assert_not_called()
 
@@ -492,7 +435,7 @@ class NativeRerunTests(unittest.TestCase):
              patch.object(native_rerun, "notify_failure") as notify:
             self.assertEqual(cli.main(), 2)
         notify.assert_called_once()
-        self.assertEqual(notify.call_args.args[2], self.job)
+        self.assertEqual(notify.call_args.args[2:], (self.job, "moved"))
 
     def test_the_child_failure_path_settles_a_native_row_and_clears_its_receipt(self):
         import sqlite3

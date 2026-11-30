@@ -1335,15 +1335,19 @@ def confirm_repository(args, head):
         raise ReviewError("The change's repository is not the one the rerun was signed for")
 
 
-def settle_failure(args):
+MOVED = "Forge change moved from the requested head"
+
+
+def settle_failure(args, error=None):
     """Record a failed review. A native rerun whose replacement check already posted keeps a published
-    summary, as a comment request does; one that posted no check shows the failed rerun on its head."""
+    summary, as a comment request does; one that posted no check says on the pull request that it failed."""
     native = request_row(args)[2] < 0
     posted = getattr(args, "check_posted", False)
     settle(args, "failed", require_check=native and not posted)
     if native and getattr(args, "own_row", False) and not posted:
         # Only this process knows it posted no check.
-        native_rerun.notify_failure(args.queue, getattr(args, "forge_project", None), request_row(args))
+        native_rerun.notify_failure(args.queue, getattr(args, "forge_project", None), request_row(args),
+                                    "moved" if str(error) == MOVED else "review")
 
 
 def confirm_publication(args, report, code):
@@ -1590,7 +1594,7 @@ def execute_review(args, verification_resources):
             # The review takes its place in the change's history when it learns the head.
             args.outcome_seen = time.time()
             if expected_head is not None and change.head != expected_head:
-                raise ReviewError("Forge change moved from the requested head")
+                raise ReviewError(MOVED)
             confirm_repository(args, change.head)
         args.compare_contracts = any(contracts.eligible(file.path) and (not args.path or file.path in args.path)
                                      for file in change.files)
@@ -2394,7 +2398,7 @@ def main():
             raise Stopped(f"cursor-review: stopped by its supervisor ({err})") from err
         if args.request:
             # Before the diagnostic, which fails when nobody reads it any more.
-            settle_failure(args)
+            settle_failure(args, err)
         print(f"cursor-review: {err}", file=sys.stderr)
         return 2
     finally:
