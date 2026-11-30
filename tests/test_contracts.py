@@ -294,8 +294,34 @@ class TestSiblingContracts(unittest.TestCase):
         # Sibling 2 is kept, sibling 3 has no interaction; the deadline hits sibling 2's final read.
         report, _ = self.compare(third_use=schema(description="unrelated"), hang_read=(2, 4), deadline=0.5)
         self.assertTrue(report["timed_out"])
-        self.assertEqual(len(report["advisories"]), 1)
+        self.assertEqual(report["advisories"], [])
+        self.assertEqual(report["unconfirmed"], 1)
         self.assertEqual(report["unchecked"], 2)
+
+    def test_subschema_keywords_follow_the_declared_dialect(self):
+        # Draft 7 has no prefixItems, so its value is extension data there; 2020-12 evaluates it.
+        for dialect, counts in ((contracts.DRAFT7, True), (DIALECT, False)):
+            with self.subTest(dialect=dialect):
+                previously = {"$schema": dialect, "prefixItems": [{"$ref": "#/elsewhere"}],
+                              "$defs" if dialect == DIALECT else "x-defs": {}}
+                use = {"$schema": dialect, "prefixItems": [{"$id": "config.schema.json"}],
+                       "properties": {"select": {"$ref": "config.schema.json#/properties/region"}}}
+                report, _ = self.compare(use=use, extra={(BASE, USE): previously}, statuses={2: "modified"})
+                self.assertEqual(len(report["advisories"]), 1 if counts else 0, report)
+        # Draft 7 does evaluate additionalItems and definitions-free dependencies schemas.
+        previously = {"$schema": contracts.DRAFT7, "dependencies": {"a": {"$ref": "#/elsewhere"}, "b": ["a"]}}
+        report, _ = self.compare(use={"$schema": contracts.DRAFT7, "properties": {
+            "select": {"$ref": "config.schema.json#/properties/region"}}},
+            extra={(BASE, USE): previously}, statuses={2: "modified"})
+        self.assertEqual(report["advisories"], [])
+        self.assertTrue(report["indirection"])
+
+    def test_nested_schema_with_its_own_dialect_fails_closed(self):
+        use = schema(allOf=[{"$schema": contracts.DRAFT7, "type": "object"}],
+                     properties={"select": {"$ref": "config.schema.json#/properties/region"}})
+        report, _ = self.compare(use=use)
+        self.assertEqual(report["advisories"], [])
+        self.assertTrue(report["unsupported_reference_scope"])
 
     def test_extension_keyword_data_is_neither_a_reference_nor_an_embedded_resource(self):
         use = schema(**{"x-metadata": {"$id": "config.schema.json", "owner": {"$ref": "#/elsewhere"}}},
@@ -319,15 +345,25 @@ class TestSiblingContracts(unittest.TestCase):
         self.assertEqual(len(report["advisories"]), 1)
         self.assertEqual(report["stale"], 0)
 
-    def test_deadline_keeps_confirmed_advisories_and_counts_unchecked_siblings(self):
+    def test_deadline_drops_advisories_not_confirmed_against_the_final_target(self):
+        # Sibling 2 produces an advisory; the deadline ends the run while sibling 3 is read.
         report, _ = self.compare(hanging=True, deadline=0.5)
         self.assertTrue(report["timed_out"])
-        self.assertEqual(len(report["advisories"]), 1, report)
-        self.assertEqual(report["target_head"], BASE)
+        self.assertEqual(report["advisories"], [])
+        self.assertNotIn("target_head", report)
+        self.assertEqual(report["unconfirmed"], 1)
         self.assertEqual(report["unchecked"], 1)
         text = "\n".join(contracts.summary(report))
-        self.assertIn("Change #2", text)
-        self.assertIn("time limit with up to 1 sibling change(s) unchecked", text)
+        self.assertNotIn("Change #2", text)
+        self.assertIn("did not finish: it reached its time limit with up to 1 sibling change(s) unchecked", text)
+        self.assertIn("left out 1 advisory(ies) not confirmed against the final target", text)
+
+    def test_deadline_on_the_final_target_read_publishes_nothing(self):
+        # Reads of change 1: start, after its inventory, at sibling 2's confirmation, and the final check.
+        report, _ = self.compare(hang_read=(1, 4), deadline=0.5)
+        self.assertTrue(report["timed_out"])
+        self.assertEqual(report["advisories"], [])
+        self.assertEqual(report["unconfirmed"], 1)
 
     def test_github_merge_base_reads_skip_the_first_page_of_file_patches(self):
         report, _ = self.compare()

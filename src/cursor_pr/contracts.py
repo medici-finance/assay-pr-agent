@@ -32,14 +32,22 @@ URI_ESCAPE = re.compile(r"%[0-9a-fA-F]{2}")
 URI_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 ALTERNATE_REFS = ("$dynamicRef", "$recursiveRef")
 REFERENCE_KEYWORDS = ("$ref", *ALTERNATE_REFS)
-# The supported dialects' keywords that hold subschemas. Every other keyword, including unknown and
-# extension keywords such as x-*, holds data that is never evaluated as a schema.
-SCHEMA_KEYWORDS = frozenset({"items", "prefixItems", "additionalItems", "contains", "additionalProperties",
-                             "propertyNames", "unevaluatedItems", "unevaluatedProperties", "allOf", "anyOf",
-                             "oneOf", "not", "if", "then", "else", "contentSchema"})
+# Each supported dialect's keywords that hold subschemas, and those that map names to subschemas.
+# Every other keyword, including unknown and extension keywords such as x-*, holds data that the
+# dialect never evaluates as a schema. Only these dialects pass schema(), so no document lacks one.
+APPLICATORS = frozenset({"allOf", "anyOf", "oneOf", "not", "if", "then", "else", "additionalProperties",
+                         "propertyNames", "contains"})
+SUBSCHEMA_KEYWORDS = {
+    Draft7Validator: (APPLICATORS | {"items", "additionalItems"},
+                      frozenset({"properties", "patternProperties", "dependencies", "definitions"})),
+    Draft201909Validator: (APPLICATORS | {"items", "additionalItems", "unevaluatedItems", "unevaluatedProperties",
+                                          "contentSchema"},
+                           frozenset({"properties", "patternProperties", "dependentSchemas", "$defs"})),
+    Draft202012Validator: (APPLICATORS | {"prefixItems", "items", "unevaluatedItems", "unevaluatedProperties",
+                                          "contentSchema"},
+                           frozenset({"properties", "patternProperties", "dependentSchemas", "$defs"})),
+}
 DEFINITIONS = frozenset({"$defs", "definitions"})
-# Keywords whose value maps names to subschemas: the names are not keywords.
-SCHEMA_MAPS = frozenset({"properties", "patternProperties", "dependentSchemas", "dependencies", *DEFINITIONS})
 MAX_SIBLINGS = 6
 MAX_FILES = 24
 MAX_REFS = 8
@@ -167,40 +175,48 @@ def ignores_properties(document):
     return DIALECTS[document["$schema"]] is Draft7Validator and isinstance(document.get("$ref"), str)
 
 
-def subschemas(node, skip):
-    """The schemas directly under one schema node, leaving out data and the keywords in skip."""
+def dialect(document):
+    return DIALECTS[document["$schema"]]
+
+
+def subschemas(node, skip, validator):
+    """The schemas directly under one schema node in its dialect, leaving out data and the keywords in skip."""
+    keywords, maps = SUBSCHEMA_KEYWORDS[validator]
     for name, value in node.items():
         if name in skip:
             continue
-        if name in SCHEMA_MAPS and isinstance(value, dict):
+        if name in maps and isinstance(value, dict):
             # Draft 7 dependencies may also map a name to a list of property names, which is data.
             values = value.values()
-        elif name in SCHEMA_KEYWORDS:
+        elif name in keywords:
             values = value if isinstance(value, list) else (value,)
         else:
             continue
         yield from (item for item in values if isinstance(item, dict))
 
 
-def nested_schemas(document, omit=(), skip=DEFINITIONS):
+def nested_schemas(document, validator, omit=(), skip=DEFINITIONS):
     # The validated document already has a node and depth limit.
-    pending = list(subschemas(document, {*skip, *omit}))
+    pending = list(subschemas(document, {*skip, *omit}, validator))
     while pending:
         child = pending.pop()
         yield child
-        pending.extend(subschemas(child, skip))
+        pending.extend(subschemas(child, skip, validator))
 
 
-def nested_reference(document, omit=()):
+def nested_reference(document, validator, omit=()):
     # Look beyond direct sites to establish whether a nested schema might already refer to the
-    # same configuration key. Example and default values are data, not references.
-    return any(any(isinstance(child.get(keyword), str) for keyword in REFERENCE_KEYWORDS)
-               for child in nested_schemas(document, omit))
+    # same configuration key. Example and default values are data, not references. A nested schema
+    # that declares its own dialect could read its keywords differently, so it counts as one too.
+    return any("$schema" in child or any(isinstance(child.get(keyword), str) for keyword in REFERENCE_KEYWORDS)
+               for child in nested_schemas(document, validator, omit))
 
 
 def foreign_base(path, document):
     """Whether an embedded resource could take the place of the configuration schema for a reference."""
-    for child in nested_schemas(document, skip=()):
+    for child in nested_schemas(document, dialect(document), skip=()):
+        if "$schema" in child:
+            return True  # An embedded resource in another dialect is read by rules not followed here.
         identifier = child.get("$id")
         if identifier is None:
             continue
@@ -226,7 +242,8 @@ def foreign_base(path, document):
 def references(path, document, coverage):
     sites = []
     uncomparable = set()
-    if any(keyword in document for keyword in ALTERNATE_REFS) or nested_reference(document, omit=("properties",)):
+    if any(keyword in document for keyword in ALTERNATE_REFS) or nested_reference(document, dialect(document),
+                                                                                    omit=("properties",)):
         coverage["indirection"] = True
         uncomparable.add("/$ref")
     else:
@@ -235,7 +252,7 @@ def references(path, document, coverage):
         for name, node in properties(document).items():
             if not isinstance(node, dict):
                 continue
-            indirect = any(keyword in node for keyword in ALTERNATE_REFS) or nested_reference(node)
+            indirect = any(keyword in node for keyword in ALTERNATE_REFS) or nested_reference(node, dialect(document))
             if "$ref" not in node and not indirect:
                 continue
             if not usable_name(name):
@@ -686,8 +703,14 @@ async def within_deadline(work, result, deadline=None):
         async with asyncio.timeout(DEADLINE if deadline is None else deadline):
             await work
     except TimeoutError:
-        # Advisories already confirmed stay; the summary says what the deadline left unchecked.
+        # The deadline ended the run before its final read of the change and the target, so no
+        # advisory is confirmed against the final target: report that the check did not finish.
         result["timed_out"] = True
+        if count := len(result["advisories"]):
+            result["unconfirmed"] = count
+        result["advisories"] = []
+        for name in ("target_head", "_over", "overlap", "withheld"):
+            result.pop(name, None)
     finally:
         # Also when a read error ends the run: the rows already kept must still fit the limit.
         limit_rows(result)
@@ -742,7 +765,10 @@ def summary(result):
     if result.get("timed_out"):
         unchecked = result.get("unchecked")
         rest = f" with up to {unchecked} sibling change(s) unchecked" if unchecked else ""
-        lines.append(f"Sibling configuration comparison reached its time limit{rest}.")
+        lines.append(f"Sibling configuration comparison did not finish: it reached its time limit{rest}.")
+        if count := result.get("unconfirmed"):
+            lines.append(f"Sibling configuration comparison left out {count} advisory(ies) not confirmed against "
+                         "the final target.")
     if result["capped"]:
         lines.append("Sibling configuration comparison reached its coverage limit.")
     if result.get("indirection"):
