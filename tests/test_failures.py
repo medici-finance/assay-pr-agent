@@ -211,6 +211,11 @@ class ProviderClassificationTests(unittest.TestCase):
         err = provider_failure("claude", stdout)
         self.assertEqual((failures.provider_code("claude", stdout), err.category),
                          ("invalid_request_error", failures.INTERNAL))
+        # Of several error events, the last one's code stands: an earlier one was a retry.
+        stdout = (b'{"type":"error","error":{"code":"rate_limit_exceeded"}}\n'
+                  b'{"type":"error","error":{"code":"context_length_exceeded"}}\n')
+        self.assertEqual((failures.provider_code("cursor", stdout), provider_failure("cursor", stdout).category),
+                         ("context_length_exceeded", failures.INTERNAL))
         # A code in an event that is not an error (a transcript item, a tool result) is no evidence.
         stdout = json.dumps({"type": "result", "subtype": "success", "is_error": False,
                              "error": {"type": "billing_error"}}).encode()

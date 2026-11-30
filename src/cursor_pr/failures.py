@@ -265,12 +265,16 @@ def provider_code(backend, stdout, stderr=b""):
             values = [error.get("code"), error.get("type")] if isinstance(error, dict) else []
             if backend == "claude" and event.get("is_error") is True:
                 values.append(event.get("subtype"))
+            codes = []
             for value in values:
                 code = known_code(value)
                 if code == UNRECOGNIZED:
                     unrecognized = code
                 elif code:
-                    found.append(code)
+                    codes.append(code)
+            if codes:
+                # The last error event is the one the run ended on; an earlier one was a retry.
+                found = codes
     # Only without an error event's own code, documented codes named inside the error text, such as
     # Claude's `{"type":"authentication_error"}`: a code in the text may be a retry's, not the failure's.
     found = found or MACHINE.findall(provider_evidence(backend, stdout, stderr))
