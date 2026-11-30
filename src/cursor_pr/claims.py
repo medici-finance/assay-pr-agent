@@ -96,12 +96,14 @@ VERBS = r"(?:adds|added|adding|writes|wrote|written|writing|updates|updated|upda
 TITLE_VERBS = r"(?:add|write|update|adds|added|adding|writes|wrote|written|writing|updates|updated|updating)"
 KINDS = r"(?:(?:a|an|new|more|some|the|unit|integration|regression|e2e|end-to-end|failing|parser|focused)\s+){0,3}"
 END = r"(?=\s*(?:$|,|\.|for\b|to\s+cover\b|that\b|which\b|covering\b))"
-TITLE_CLAIM = re.compile(rf"\b{TITLE_VERBS}\s+{KINDS}tests?\b{END}", re.IGNORECASE)
+# The verb must be the sentence's main verb: at its start, after at most a subject such as "this change", "I"
+# or "we" and an auxiliary. "Fixes a race exposed by the newly added tests" is not a claim.
+SUBJECT = r"^\s*(?:(?:this\s+(?:pr|change|commit|patch|mr)|it|i|we|also|and)\s+){0,2}(?:has\s+|have\s+)?"
+TITLE_CLAIM = re.compile(rf"{SUBJECT}{TITLE_VERBS}\s+{KINDS}tests?\b{END}", re.IGNORECASE)
 CLAIMS = (
-    re.compile(rf"\b{VERBS}\s+{KINDS}tests?\b{END}", re.IGNORECASE),
+    re.compile(rf"{SUBJECT}{VERBS}\s+{KINDS}tests?\b{END}", re.IGNORECASE),
     re.compile(r"^\s*(?:new\s+|unit\s+|regression\s+)?tests?\s+(?:are\s+|were\s+|have\s+been\s+|has\s+been\s+)"
                r"(?:added|updated|written)(?:\s+(?:for|to\s+cover)\b.*)?$", re.IGNORECASE),
-    re.compile(r"\b(?:with|plus)\s+(?:new\s+|unit\s+|regression\s+|integration\s+)?tests\s*$", re.IGNORECASE),
 )
 # Words that turn a mention of tests into anything but a claim that this change adds them.
 # A product feature named a test, such as an A/B test, a speed test or test IDs.
@@ -153,8 +155,10 @@ def prose(text):
 def sentences(text):
     """The description's prose split into sentences, without unticked boxes, or None when it holds a template
     label about tests ("Tests added: no", "### Tests"), whose answer can sit in another sentence."""
-    # An unticked box drops its own text, up to the next box or the end of the block.
-    kept = [(kind, re.sub(r"\[\s\][^\[]*", " ", block)) for kind, block in prose(text)]
+    # An unticked box drops its own text, up to the next box or the end of the block, and so does text struck
+    # with GitHub's single tilde, which CommonMark's strikethrough does not know.
+    kept = [(kind, re.sub(r"(?<!~)~(?!~)[^~\n]+(?<!~)~(?!~)", " ", re.sub(r"\[\s\][^\[]*", " ", block)))
+            for kind, block in prose(text)]
     kept = [(kind, block) for kind, block in kept if block.strip()]
     if any(re.search(r"\btests?\b", block, re.IGNORECASE) and (kind == "heading" or re.search(r"\btests?\b[^\n]*[:?]", block, re.IGNORECASE))
            for kind, block in kept):

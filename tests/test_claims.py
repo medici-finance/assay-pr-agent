@@ -28,7 +28,7 @@ def checks(result, name):
 class TestsClaimedTests(unittest.TestCase):
     def test_a_claim_with_no_test_file_is_an_advisory(self):
         for text in ("Adds regression tests for the retry loop.", "Tests were added for the parser.",
-                     "Fix the cache key, with unit tests.", "Updated the tests to cover empty input."):
+                     "This change adds unit tests for the cache key.", "Updated the tests to cover empty input."):
             with self.subTest(text=text):
                 result = claims.check([added("src/app/cache.py", "x = 1")], "Fix cache", text, "author")
                 [row] = checks(result, "tests-claimed")
@@ -97,7 +97,9 @@ class TestsClaimedTests(unittest.TestCase):
                      "Bump numpy so the build works with the new tests.", "Updated test and staging hosts.",
                      "Fixes the retry.\n\n- [x] ~~I have added tests that prove my fix~~",
                      "Fixes the retry. <del>I have added tests that prove my fix.</del>",
-                     "[x] Docs updated\n[ ] Added regression tests for the parser"):
+                     "[x] Docs updated\n[ ] Added regression tests for the parser",
+                     "Fix timeout with integration tests.", "Fixes a race exposed by the newly added tests.",
+                     "Split out of the PR that added tests.", "Fixes the retry. ~Added unit tests for the parser~"):
             with self.subTest(text=text):
                 result = claims.check([added("src/app/cache.py", "x = 1")], "Fix cache", text, "author")
                 self.assertEqual(checks(result, "tests-claimed"), [])
