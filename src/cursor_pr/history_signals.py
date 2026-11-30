@@ -9,12 +9,13 @@ time, at most MAX_COMMITS commits, for at most MAX_PATHS changed paths, in one `
 DEADLINE seconds. Nothing a commit says is quoted: an advisory names only counts, commit IDs and dates.
 """
 from datetime import datetime, timezone
+import os
 import re
 import subprocess
 import time
 
 from .scanners import fence
-from .source import ReviewError, git, valid_sha
+from .source import ReviewError, run, valid_sha
 
 WINDOW_DAYS = 90
 MAX_COMMITS = 500
@@ -32,14 +33,22 @@ CHURN, REVERT = "churn-hotspot", "revert-history"
 SUMMARY_ROWS = 20
 # The last second a date can be written for (9999-12-31). A later committer time is unreadable history.
 LAST_SECOND = 253402300799
+# git parses a written date only up to the end of 2099. A base dated later has no window git can read.
+LAST_BASE_SECOND = 4102444799
+# The walk stops at ancestors dated this long before the window. Commits are kept by their own time,
+# so ancestors dated wrongly within this margin do not hide older commits dated in the window, and the
+# walk of a quiet file in a large repository still ends near the window instead of at the root.
+WALK_MARGIN_DAYS = 365
 
 
 def _git(repo, deadline, *args):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError("history signal time budget exhausted")
-    return git(repo, "--no-replace-objects", "-c", "log.showSignature=false", "-c", "log.showRoot=true",
-               "-c", "log.follow=false", *args, timeout=remaining)
+    # A partial clone would fetch the trees it lacks: the reads stay local and fail instead.
+    return run(["git", "--literal-pathspecs", "-C", str(repo), "--no-replace-objects", "-c", "log.showSignature=false",
+                "-c", "log.showRoot=true", "-c", "log.follow=false", *args], timeout=remaining,
+               env=dict(os.environ, GIT_NO_LAZY_FETCH="1"))
 
 
 def commits(output):
@@ -93,7 +102,7 @@ def screen(repo, base, paths):
             return dict(result, reason="shallow checkout")
         cutoff = _git(repo, deadline, "show", "-s", "--format=%H%x00%ct", "--end-of-options",
                       base + "^{commit}").decode().strip().split("\0")
-        if len(cutoff) != 2 or cutoff[0] != base or not cutoff[1].isdigit() or int(cutoff[1]) > LAST_SECOND:
+        if len(cutoff) != 2 or cutoff[0] != base or not cutoff[1].isdigit() or int(cutoff[1]) > LAST_BASE_SECOND:
             raise ValueError("unreadable base commit")
         until = int(cutoff[1])
         since = max(0, until - WINDOW_DAYS * 86400)
@@ -102,7 +111,8 @@ def screen(repo, base, paths):
         # at an ancestor dated before the window and miss older commits dated inside it (Git 2.37 or later).
         # A clock that ran fast leaves ancestors dated after the base, outside the window too. The times are
         # written out in full, as git reads `@<seconds>` as a time only from nine digits on.
-        window = [f"--since-as-filter={moment(since)}", f"--until={moment(until)}"]
+        window = [f"--since={moment(max(0, since - WALK_MARGIN_DAYS * 86400))}",
+                  f"--since-as-filter={moment(since)}", f"--until={moment(until)}"]
         # One commit over the limit tells a window that was cut short from one that held exactly the limit.
         rows = commits(_git(repo, deadline, "log", f"--max-count={MAX_COMMITS + 1}", *window,
                             # Without full history, a merge that matches one parent hides the other side,

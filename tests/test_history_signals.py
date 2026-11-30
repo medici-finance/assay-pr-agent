@@ -151,15 +151,38 @@ class ScreenTests(unittest.TestCase):
         base = self.repo.commit("x.txt", "base", days_before=0)
         far = history_signals.LAST_SECOND + 1
         output = f"\0{base}\0{far}\0x@example.org\0Revert it\0\nx.txt\0".encode()
-        real = history_signals.git
-        with patch.object(history_signals, "git", side_effect=lambda repo, *args, **kw:
-                          output if "log" in args else real(repo, *args, **kw)):
+        real = history_signals.run
+        with patch.object(history_signals, "run", side_effect=lambda args, **kw:
+                          output if "log" in args else real(args, **kw)):
             self.assertEqual(history_signals.screen(self.repo.root, base, {"x.txt"})["reason"],
                              "history could not be read")
-        with patch.object(history_signals, "git", side_effect=lambda repo, *args, **kw:
-                          f"{base}\0{far}".encode() if "show" in args else real(repo, *args, **kw)):
+        with patch.object(history_signals, "run", side_effect=lambda args, **kw:
+                          f"{base}\0{far}".encode() if "show" in args else real(args, **kw)):
             self.assertEqual(history_signals.screen(self.repo.root, base, {"x.txt"})["reason"],
                              "history could not be read")
+
+    def test_a_base_dated_after_2099_has_no_window_git_can_read(self):
+        self.repo.commit("a.py", "Revert it", days_before=1)
+        late = (history_signals.LAST_BASE_SECOND + 1 - BASE_TIME) // DAY + 1
+        base = self.repo.commit("x.txt", "base", days_before=-late)
+        self.assertEqual(history_signals.screen(self.repo.root, base, {"a.py"})["reason"],
+                         "history could not be read")
+
+    def test_the_walk_stops_a_margin_before_the_window_and_never_fetches(self):
+        base = self.repo.commit("a.py", "base", days_before=0)
+        calls = []
+        real = history_signals.run
+
+        def record(args, **kw):
+            calls.append((args, kw))
+            return real(args, **kw)
+        with patch.object(history_signals, "run", side_effect=record):
+            self.assertEqual(history_signals.screen(self.repo.root, base, {"a.py"})["state"], "complete")
+        args, kw = calls[-1]
+        start = BASE_TIME - history_signals.WINDOW_DAYS * DAY
+        self.assertIn(f"--since={history_signals.moment(start - history_signals.WALK_MARGIN_DAYS * DAY)}", args)
+        self.assertIn(f"--since-as-filter={history_signals.moment(start)}", args)
+        self.assertTrue(all(kw["env"]["GIT_NO_LAZY_FETCH"] == "1" for _, kw in calls))
 
     def test_a_change_and_its_revert_on_the_side_of_a_merge_are_read(self):
         self.repo.commit("a.py", "start", days_before=10)
