@@ -76,6 +76,24 @@ class TestsClaimedTests(unittest.TestCase):
         result = claims.check(files, "Fix cache", "Adds regression tests.", "author")
         self.assertEqual(checks(result, "tests-claimed"), [])
 
+    def test_follow_ups_from_164_only_a_test_files_own_name_or_a_source_file_anchors_scope(self):
+        for title, description, files in (
+                ("Fix flaky expiry", "Includes tests.",
+                 [added("tests/test_expiry.py", "x"), added("src/auth/session.py", "x")]),
+                ("Update CI workflow", "Small runner fix.",
+                 [added(".github/workflows/ci.yml", "x"), added("src/app/run.py", "x")]),
+                ("Regenerate protobuf", "Regenerated.",
+                 [added("gen/proto/x_pb2.py", "x"), added("src/app/caller.py", "x")]),
+        ):
+            with self.subTest(title=title):
+                result = claims.check(files, title, description, "author")
+                self.assertEqual(checks(result, "scope"), [])
+
+    def test_follow_ups_from_164_mixed_triple_quotes_leave_the_hunk_unread(self):
+        patch_text = ('@@ -10,3 +10,6 @@\n     Example:\n+    # TODO: implement parsing\n     """\n'
+                      "     x = " + "'" * 3 + "\n+    # TODO: implement more\n     \n")
+        self.assertEqual(stub_kinds(source.File("app/doc.py", patch_text, "modified")), [])
+
     def test_follow_ups_from_164_a_named_test_file_anchors_the_scope_check(self):
         files = [added("tests/test_cache.py", "x = 1"), added("ops/deploy.yaml", "replicas: 3")]
         result = claims.check(files, "Fix cache tests", "Updates test_cache.", "author")

@@ -250,6 +250,19 @@ def touches(file, mentioned):
     return stems_meet(words(changed), wanted)
 
 
+def anchors(path, mentioned, text):
+    """Whether a named file can anchor the scope check. A file that may be a test anchors only when the title or
+    description names it whole, as `test_cache` or `test_cache.py`: a shared word such as "tests" or "expiry"
+    would otherwise make every change that adds tests look scoped to its test directory."""
+    if "/" not in path or DOC_PATH.search(path) or MANIFEST.search(path) or VENDORED.search(path) \
+            or any(part.startswith(".") for part in path.split("/")):
+        return False
+    if is_test(path):
+        stem = path.rsplit("/", 1)[-1].split(".", 1)[0].lower()
+        return len(stem) >= 4 and re.search(rf"(?<![\w]){re.escape(stem)}(?![\w])", text.lower()) is not None
+    return named(path, mentioned)
+
+
 def scope(files, title, description):
     """(advisory or None, reason the check did not apply or None)."""
     mentioned = words(title) | words(description)
@@ -258,8 +271,10 @@ def scope(files, title, description):
         return None, (f"the change has more than {SCOPE_FILES} source files or {SCOPE_ALL_FILES} files in all, or the "
                       f"description more than {SCOPE_WORDS} distinct words, past the check's bound")
     named_paths = [path for path in candidates if named(path, mentioned)]
-    # Any named file below the root marks its area and lets the check apply, a test file included.
-    areas = {area(f.path) for f in files if "/" in f.path and named(f.path, mentioned)}
+    # A named source or test file below the root marks its area and lets the check apply. A test file counts
+    # only when named by a word other than test or spec, which "adds tests" would otherwise match everywhere;
+    # documentation, dot-directories, manifests and vendored code never anchor the check.
+    areas = {area(f.path) for f in files if anchors(f.path, mentioned, title + "\n" + description)}
     if not areas:
         return None, "the title and description name none of the changed files below the repository root"
     patches = {f.path: f for f in files}
@@ -432,7 +447,9 @@ def python_stubs(file):
         whole_file = file.status == "added" or (hunk.source_start == 0 and hunk.source_length == 0)
         # An odd number of triple quotes in the rows the hunk keeps means it starts or ends inside a string it
         # does not show whole, such as a docstring opened above it: no run in it can be placed, so none is read.
-        if sum(row.value.count('"""') + row.value.count("\'\'\'") for row in rows if not row.is_removed) % 2:
+        kept = [row.value for row in rows if not row.is_removed]
+        if (sum(value.count('"""') for value in kept) % 2 or sum(value.count("\'\'\'") for value in kept) % 2
+                or any(quoted_elsewhere(value) for value in kept)):
             continue
         index, quotes, ambiguous = 0, 0, False
         while index < len(rows):
