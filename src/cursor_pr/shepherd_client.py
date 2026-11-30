@@ -46,17 +46,18 @@ class RemoteQueue:
         self.revision = "static"
 
     @classmethod
-    def from_env(cls, project, directory):
+    def from_env(cls, project, directory, *, existing=False):
         url = urlsplit(os.environ["SHEPHERD_HANDOFF_URL"])
         if (url.scheme != "https" or not url.hostname or url.username is not None or url.password is not None
                 or url.path not in ("", "/") or url.fragment or url.query):
             raise ValueError("Expected an HTTPS handoff origin")
         identity = directory / "handoff-holder"
-        holder = identity.read_text().strip() if identity.exists() else uuid.uuid4().hex
+        holder = identity.read_text().strip() if existing or identity.exists() else uuid.uuid4().hex
         if not re.fullmatch("[0-9a-f]{32}", holder):
             raise ValueError("Invalid handoff holder in the worker journal")
         # Also finish a prior startup whose directory sync failed after the rename.
-        durable_private_file(identity, holder)
+        if not existing:
+            durable_private_file(identity, holder)
         ca = ssl.create_default_context(cafile=os.environ["SHEPHERD_HANDOFF_CA_FILE"])
         client = httpx.Client(base_url=url.geturl(), verify=ca, trust_env=False, timeout=10)
         return cls(project, holder, client, Path(os.environ["SHEPHERD_HANDOFF_TOKEN_FILE"]))
@@ -161,6 +162,15 @@ class RemoteQueue:
 
     def settle_push(self, job, candidate):
         return self.call("settle", job, candidate=candidate)
+
+    def hold_check(self, job, obligation):
+        return self.call("hold-check", job, obligation=obligation)
+
+    def take_recheck(self, job):
+        return self.call("take-recheck", job)
+
+    def complete_recheck(self, job, result):
+        return self.call("complete-recheck", job, result=result)
 
     def usage(self, job):
         return self.call("usage", job)
