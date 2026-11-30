@@ -25,6 +25,9 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(form["manifest"]["redirect_url"], provision.CALLBACK)  # The published 8765 by default.
         self.assertEqual(form["manifest"]["hook_attributes"],
                          {"url": "https://github.com/medici-finance/assay-pr-agent", "active": False})
+        # Issues read is for the planned read-only triage command; the eyes marker still needs write by hand.
+        self.assertEqual(form["manifest"]["default_permissions"],
+                         {"contents": "read", "pull_requests": "write", "actions": "read", "issues": "read"})
         self.assertIn("/organizations/acme/settings/apps/new", form["action"])
         result = []
         worker = threading.Thread(target=lambda: result.append(session.register(nonce, form)), daemon=True)
