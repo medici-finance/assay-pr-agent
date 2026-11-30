@@ -74,7 +74,7 @@ if [ "$run_suite" = 1 ]; then
     test_archive=$(mktemp)
     trap 'rm -f "$test_archive"' EXIT
     tar --exclude='__pycache__' -cf "$test_archive" tests k8s ci/capture-prompt.py \
-        ci/smoke-laya.py ci/publish-image.sh ci/install-emulation.sh .github/workflows \
+        ci/smoke-laya.py ci/smoke-laya.sh ci/publish-image.sh ci/install-emulation.sh .github/workflows \
         Dockerfile laya-service/Dockerfile laya-service/cmd/laya-calibrate/questions.json
 fi
 # Every check runs on every platform the push will publish, before any push. --pull never: the
