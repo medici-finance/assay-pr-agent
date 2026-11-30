@@ -1563,8 +1563,7 @@ def invoke(prompt, model, anchors, limit=MAX_FINDINGS, timeout=120, *, verificat
                 break
         message = f"{label} exited {response.returncode}: {reason}. No retry was made."
         # The output is read to classify the failure and then dropped: it can hold credentials of any shape.
-        category, phrase = failures.provider_match(failures.provider_evidence(backend, response.stdout, response.stderr))
-        code = failures.provider_code(backend, response.stdout, response.stderr)
+        category, phrase, code = failures.provider_failure(backend, response.stdout, response.stderr)
         # A CLI that stops after the model ran (an error result, a turn or budget stop) can still report it.
         raise ModelFailure(message, failure_usage(response.stdout), models=reported_models(response.stdout, backend),
                            answered=completed_answer(response.stdout), category=category,

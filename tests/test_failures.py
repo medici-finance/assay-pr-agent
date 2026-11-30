@@ -106,7 +106,7 @@ class ProviderClassificationTests(unittest.TestCase):
         category, detail = failures.classify(err)
         self.assertEqual(category, failures.PROVIDER_AUTH)
         self.assertEqual(detail, "Claude exited 1: check the CLI credentials and account access. No retry was made.; "
-                                 "matched authentication message; provider code authentication_error")
+                                 "provider code authentication_error")  # The documented code decided the category.
         # The message the report has always carried is unchanged.
         self.assertEqual(str(err), "Claude exited 1: check the CLI credentials and account access. No retry was made.")
 
@@ -179,6 +179,26 @@ class ProviderClassificationTests(unittest.TestCase):
             with self.subTest(kind=type(err).__name__):
                 category, detail = failures.classify(err)
                 self.assertClean(detail)
+
+    def test_a_documented_code_names_the_category_without_a_message(self):
+        cases = [
+            ("codex", b'{"type":"turn.failed","error":{"code":"insufficient_quota"}}\n', b"", failures.PROVIDER_QUOTA),
+            ("codex", b'{"type":"turn.failed","error":{"code":"rate_limit_exceeded"}}\n', b"",
+             failures.PROVIDER_RATE_LIMITED),
+            ("codex", b'{"type":"turn.failed","error":{"code":"invalid_api_key"}}\n', b"", failures.PROVIDER_AUTH),
+            ("codex", b'{"type":"turn.failed","error":{"code":"server_error"}}\n', b"", failures.PROVIDER_UNREACHABLE),
+            ("claude", json.dumps({"type": "result", "is_error": True,
+                                   "result": 'API Error: {"type":"error","error":{"type":"billing_error"}}'}).encode(),
+             b"", failures.PROVIDER_QUOTA),
+            ("claude", b"", b'{"type":"error","error":{"type":"overloaded_error"}}', failures.PROVIDER_UNREACHABLE),
+            # A code that names no category leaves it to the text.
+            ("codex", b'{"type":"turn.failed","error":{"code":"context_length_exceeded"}}\n', b"", failures.INTERNAL),
+        ]
+        for backend, stdout, stderr, category in cases:
+            with self.subTest(backend=backend, stdout=stdout[:70], stderr=stderr[:70]):
+                err = provider_failure(backend, stdout, stderr)
+                self.assertEqual(err.category, category)
+                self.assertIn("provider code ", failures.classify(err)[1])
 
     def test_timeout_and_missing_key(self):
         env = {"REVIEW_PROVIDER": "claude", "ANTHROPIC_API_KEY": "k", "PATH": os.environ.get("PATH", "")}
@@ -412,7 +432,7 @@ class NoticeTests(unittest.TestCase):
         if category is not None:
             with sqlite3.connect(jobs.path) as db:
                 db.execute("UPDATE requests SET status='failed' WHERE comment=?", (comment,))
-                db.execute("INSERT INTO request_failures VALUES (?,?,?,?)", (self.gh.key, 3, comment, category))
+                db.execute("INSERT INTO request_failures VALUES (?,?,?,?,1)", (self.gh.key, 3, comment, category))
         head = "a" * 40
         with patch.object(acknowledge, "run_forge", return_value=dict(headSha=head)), \
              patch.object(acknowledge, "post_comment") as post, patch.object(acknowledge, "remove"):
@@ -438,9 +458,36 @@ class NoticeTests(unittest.TestCase):
     def test_a_new_start_forgets_the_earlier_failure(self):
         jobs = Jobs(self.state)
         jobs.enqueue(self.gh.key, 3, 81)
+        jobs.next((self.gh.key, 3, 81))
         with sqlite3.connect(jobs.path) as db:
-            db.execute("INSERT INTO request_failures VALUES (?,?,?,?)", (self.gh.key, 3, 81, failures.FORGE_AUTH))
+            db.execute("INSERT INTO request_failures VALUES (?,?,?,?,1)", (self.gh.key, 3, 81, failures.FORGE_AUTH))
+            db.execute("UPDATE requests SET status='queued' WHERE comment=81")
         self.assertEqual(jobs.failure((self.gh.key, 3, 81)), failures.FORGE_AUTH)
+        jobs.next((self.gh.key, 3, 81))  # The second attempt.
+        self.assertIsNone(jobs.failure((self.gh.key, 3, 81)))
+
+    def test_a_refused_cleanup_cannot_block_a_claim(self):
+        # The claim no longer touches the failures table at all: a table that refuses every write there
+        # (here, through a trigger) leaves the start as it was.
+        jobs = Jobs(self.state)
+        jobs.enqueue(self.gh.key, 3, 81)
+        with sqlite3.connect(jobs.path) as db:
+            db.execute("""CREATE TRIGGER refuse BEFORE DELETE ON request_failures
+                BEGIN SELECT RAISE(ABORT, 'refused'); END""")
+            db.execute("INSERT INTO request_failures VALUES (?,?,?,?,0)", (self.gh.key, 3, 81, failures.FORGE_AUTH))
+        self.assertEqual(jobs.next((self.gh.key, 3, 81)), (self.gh.key, 3, 81))
+        with sqlite3.connect(jobs.path) as db:
+            self.assertEqual(db.execute("SELECT status FROM requests WHERE comment=81").fetchone(), ("started",))
+        self.assertIsNone(jobs.failure((self.gh.key, 3, 81)))  # Written under attempt 0: not this one's.
+
+    def test_a_row_from_an_earlier_version_is_never_read(self):
+        old = Path(self.state, "requests.sqlite3")
+        with sqlite3.connect(old) as db:
+            db.execute("""CREATE TABLE request_failures (project TEXT NOT NULL, number INTEGER NOT NULL,
+                comment INTEGER NOT NULL, category TEXT NOT NULL, PRIMARY KEY(project, number, comment))""")
+            db.execute("INSERT INTO request_failures VALUES (?,?,?,?)", (self.gh.key, 3, 81, failures.FORGE_AUTH))
+        jobs = Jobs(self.state)  # Adds the attempt column.
+        jobs.enqueue(self.gh.key, 3, 81)
         jobs.next((self.gh.key, 3, 81))
         self.assertIsNone(jobs.failure((self.gh.key, 3, 81)))
 

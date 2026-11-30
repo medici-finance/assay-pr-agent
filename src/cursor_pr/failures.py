@@ -57,9 +57,19 @@ PROVIDER = frozenset({PROVIDER_UNREACHABLE, PROVIDER_AUTH, PROVIDER_QUOTA, PROVI
                       PROVIDER_TIMEOUT, MONTHLY_ALLOWANCE})
 
 # Why each failed comment request failed, as one category: the poller's notice names it. The child
-# that settles the request writes it; the detail is never stored here.
+# that settles the request writes it; the detail is never stored here. `attempt` is the request's
+# attempt count when it was written: a category is read only for the attempt that wrote it, so no
+# cleanup is needed when a request starts again, and none can hold up that start.
 SCHEMA = ("CREATE TABLE IF NOT EXISTS request_failures (project TEXT NOT NULL, number INTEGER NOT NULL, "
-          "comment INTEGER NOT NULL, category TEXT NOT NULL, PRIMARY KEY(project, number, comment))")
+          "comment INTEGER NOT NULL, category TEXT NOT NULL, attempt INTEGER, PRIMARY KEY(project, number, comment))")
+
+
+def ensure_schema(db):
+    """The table, with `attempt` added to one an earlier version created. Its rows have none, and so
+    are never read: their attempt cannot be shown to be the current one."""
+    db.execute(SCHEMA)
+    if "attempt" not in {row[1] for row in db.execute("PRAGMA table_info(request_failures)")}:
+        db.execute("ALTER TABLE request_failures ADD COLUMN attempt INTEGER")
 
 DETAIL_CHARS = 300
 # A provider's own machine error code, or a command's name, is kept only when it is a token like this.
@@ -195,6 +205,15 @@ MACHINE_CODES = frozenset({
     "server_error",
 })
 UNRECOGNIZED = "unrecognized code"
+# What a documented code says on its own: a provider's structured code is the clearest evidence there is,
+# also when its message names nothing. The others (a refused permission, a request too large, a model
+# not found) are not operational failures this list names, so their category comes from the text.
+CODE_CATEGORIES = {
+    "insufficient_quota": PROVIDER_QUOTA, "billing_error": PROVIDER_QUOTA,
+    "rate_limit_error": PROVIDER_RATE_LIMITED, "rate_limit_exceeded": PROVIDER_RATE_LIMITED,
+    "authentication_error": PROVIDER_AUTH, "invalid_api_key": PROVIDER_AUTH,
+    "overloaded_error": PROVIDER_UNREACHABLE, "server_error": PROVIDER_UNREACHABLE, "api_error": PROVIDER_UNREACHABLE,
+}
 MACHINE = re.compile(r"\b(" + "|".join(sorted(MACHINE_CODES)) + r")\b")
 
 
@@ -203,6 +222,17 @@ def known_code(value):
     if not isinstance(value, str) or not value or value in ("error", "success"):
         return None
     return value if value in MACHINE_CODES else UNRECOGNIZED
+
+
+def provider_failure(backend, stdout, stderr):
+    """(category, fixed phrase or None, code or None) for a provider CLI that exited non-zero.
+
+    A documented code that names a category decides it; otherwise the error text does."""
+    code = provider_code(backend, stdout, stderr)
+    if code in CODE_CATEGORIES:
+        return CODE_CATEGORIES[code], None, code
+    category, phrase = provider_match(provider_evidence(backend, stdout, stderr))
+    return category, phrase, code
 
 
 def provider_code(backend, stdout, stderr=b""):

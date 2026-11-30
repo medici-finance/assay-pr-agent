@@ -1590,8 +1590,11 @@ def settle(args, status, *, head=None, require_check=False, failure=None):
             # of its own, so that no failure to keep it can undo how the review ended.
             try:
                 with open_queue(args) as db, db:
-                    db.execute(failures.SCHEMA)
-                    db.execute("INSERT OR REPLACE INTO request_failures VALUES (?,?,?,?)", (*request_row(args), failure))
+                    failures.ensure_schema(db)
+                    # Under this attempt's count, read from the row it settled.
+                    db.execute("""INSERT OR REPLACE INTO request_failures (project, number, comment, category, attempt)
+                        SELECT project, number, comment, ?, attempts FROM requests
+                        WHERE project=? AND number=? AND comment=?""", (failure, *request_row(args)))
             except (sqlite3.Error, ValueError, OSError) as err:
                 print(f"cursor-review: could not record why the review failed: {err}", file=sys.stderr)
         if updated.rowcount == 1 and (attempt_receipt := getattr(args, "replacement_receipt", None)):
