@@ -561,6 +561,7 @@ class AutomaticPreferenceTests(unittest.TestCase):
         url = self.project.change_url(3)
         cases = [(dict(url=url, state="open"), False), (dict(url=url, state="opened"), False),
                  (dict(url=url, state="closed"), True), (dict(url=url, state="merged"), True),
+                 (dict(url=url, state="locked"), None), (dict(url=url, state="OPEN"), None),
                  (dict(url=url), None), (dict(url=url + "0", state="closed"), None)]
         for answer, expected in cases:
             with self.subTest(answer=answer), patch("cursor_pr.discovery.run_forge", return_value=answer) as read:
@@ -629,6 +630,35 @@ class AutomaticPreferenceTests(unittest.TestCase):
                     patch("cursor_pr.poll.supervised", return_value=result) as child:
                 run_review(project, 3, self.state, "regular", 0, automatic_pin=HEAD, acknowledge=acknowledge)
             self.assertEqual(flag, child.call_args.kwargs["env"]["CURSOR_REVIEW_ACKNOWLEDGE"])
+
+    def test_closure_reads_rotate_past_changes_that_cannot_be_confirmed(self):
+        numbers = list(range(1, 13))
+        with closing(sqlite3.connect(self.jobs.path)) as db:
+            auto_preferences.reconcile_open(db, self.project, set(numbers), True)
+        read = []
+
+        def unknown(number):
+            read.append(number)
+            return None  # Every read fails, as for deleted changes.
+
+        for _ in range(2):
+            self.jobs.subscribed_changes(self.project, [], True, confirm=unknown)
+        self.assertEqual(read, numbers + numbers[:4])
+
+    def test_closure_reads_share_one_time_budget(self):
+        numbers = list(range(1, 9))
+        with closing(sqlite3.connect(self.jobs.path)) as db:
+            auto_preferences.reconcile_open(db, self.project, set(numbers), True)
+        clock, read = [100.0], []
+
+        def slow(number):
+            read.append(number)
+            clock[0] += 5  # Each read runs to its own time limit.
+            return None
+
+        with patch("cursor_pr.poll.time.monotonic", side_effect=lambda: clock[0]):
+            self.jobs.subscribed_changes(self.project, [], True, confirm=slow)
+        self.assertEqual(len(read), 2)
 
     def test_retarget_during_prepublication_command_refresh(self):
         # A later commit on the same target branch is no reason to refuse (the review stays bound to the

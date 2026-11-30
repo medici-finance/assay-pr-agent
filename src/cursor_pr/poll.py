@@ -75,6 +75,7 @@ class Jobs:
         self.automatic_project_cursor = ""
         self.deferred_preference_cursor = ("", 0)
         self.deferred_note_cursors = {}
+        self.closure_cursor = {}
         # The writer authorization queue: when each (project, change, author) was last attempted, or
         # first seen, by a counter that only grows.
         self.read_order = {}
@@ -212,8 +213,10 @@ class Jobs:
         with closing(sqlite3.connect(self.path)) as db:
             return auto_preferences.mode(db, project, number)
 
-    # Missing changes whose state is read per cycle before their stored settings are dropped.
+    # Missing changes whose state is read per cycle before their stored settings are dropped, and the
+    # time those reads share. Each read can take its own five seconds.
     CLOSURE_READS = 8
+    CLOSURE_SECONDS = 10
 
     def subscribed_changes(self, project, numbers, complete=None, *, confirm=None):
         open_numbers = set(numbers)
@@ -229,7 +232,17 @@ class Jobs:
                     # A listing can leave out a change that is still open. Its own state read decides,
                     # outside the transaction; one that cannot be read stays open until a later cycle.
                     missing = sorted(auto_preferences.closure_candidates(db, project, open_numbers))
-                    confirmed = {number for number in missing[:self.CLOSURE_READS] if confirm(number) is True}
+                    # Resume after the last change read, so changes that can never be confirmed (a deleted
+                    # merge request, say) cannot keep the others from their turn.
+                    offset = bisect_right(missing, self.closure_cursor.get(project.key, 0))
+                    deadline = time.monotonic() + self.CLOSURE_SECONDS
+                    confirmed = set()
+                    for number in (missing[offset:] + missing[:offset])[:self.CLOSURE_READS]:
+                        if time.monotonic() >= deadline:
+                            break
+                        self.closure_cursor[project.key] = number
+                        if confirm(number) is True:
+                            confirmed.add(number)
                 auto_preferences.reconcile_open(db, project, open_numbers, complete, confirmed=confirmed)
             preferences = db.execute("""SELECT number, preference, actor FROM automatic_review_preferences
                                       WHERE project=?""", (project.key,)).fetchall()

@@ -147,10 +147,8 @@ def change_closed(project, number):
         return None
     if not isinstance(change, dict) or change.get("url") != project.change_url(number):
         return None
-    state = change.get("state")
-    if state in ("open", "opened"):
-        return False
-    return True if isinstance(state, str) and state else None
+    # Only a state known to be final closes it: an unknown or transient one keeps the setting.
+    return {"open": False, "opened": False, "closed": True, "merged": True}.get(change.get("state"))
 
 
 def comment_threads(project, numbers, *, verb="comments", timeout=120):
