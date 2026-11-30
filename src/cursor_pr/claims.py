@@ -1,0 +1,390 @@
+"""Check a change's own claims against its diff: tests claimed, scope and placeholder code.
+
+Every check here is made from the change's file list, its patches, its title and its description,
+with no model call. The results are advisories: they never enter a prompt, the findings cap, the
+check conclusion, the exit code or shepherd readiness. Each rule errs toward saying nothing: a
+missed case costs less than an advisory that cries wolf on every change.
+
+The two claim checks (tests claimed and scope) read the forge description, and run only when it
+is complete. A truncated description may qualify a claim in the part that was cut, commit messages
+describe history rather than the final patch, and no description makes no claim. The placeholder
+check reads only added lines, so it runs on every review.
+"""
+import re
+from os.path import commonprefix
+
+from unidiff.errors import UnidiffParseError
+
+from .scanners import fence, withheld
+from .source import TRUNCATED, ReviewError, hunks
+
+# Bounds on what one review reports, so a large change cannot flood the JSON or the comment.
+STUB_ROWS = 20
+SCOPE_PATHS = 10
+CLAIM_CHARS = 100
+COMMENT_STUBS = 8
+COMMENT_SCOPE_PATHS = 5
+
+SKIPPED = {
+    "truncated": ("the description is truncated, so a claim could be qualified in the part that was cut; "
+                  "the tests-claimed and scope checks did not run"),
+    "missing": "the change has no description, so it makes no claim to check",
+    "history": "a local or CI review reads commit messages, which describe history rather than the final patch",
+}
+
+# A path that may be a test: any mention of test or spec, broadly, so `contest.py` counts too. Counting
+# too much as a test only ever hides a tests-claimed or placeholder advisory, never raises one.
+TEST_PATH = re.compile(r"test|spec|fixture|mock|fake|stub|example|sample|demo|testdata", re.IGNORECASE)
+DOC_PATH = re.compile(r"(^|/)(docs?|documentation)/|\.(md|mdx|rst|txt|adoc|org)$|(^|/)(readme|changelog|changes|"
+                      r"license|licence|notice|authors|contributing)[^/]*$", re.IGNORECASE)
+VENDORED = re.compile(r"(^|/)(vendor|vendored|third_party|third-party|node_modules|generated|gen)/|\.pb\.go$|"
+                      r"_pb2\.py$|\.pyi$|\.min\.js$", re.IGNORECASE)
+MANIFEST = re.compile(r"(^|/)(package(-lock)?\.json|pnpm-lock\.yaml|yarn\.lock|pyproject\.toml|setup\.(py|cfg)|"
+                      r"requirements[^/]*\.txt|uv\.lock|poetry\.lock|pipfile(\.lock)?|go\.(mod|sum)|"
+                      r"cargo\.(toml|lock)|gemfile(\.lock)?|pom\.xml|build\.gradle(\.kts)?|[^/]*\.lock)$",
+                      re.IGNORECASE)
+# A first directory that only holds other areas, such as `src/app` and `src/lib`: the area is one level deeper.
+CONTAINERS = {"src", "lib", "libs", "pkg", "pkgs", "packages", "apps", "app", "cmd", "internal", "services",
+              "modules", "crates", "components", "plugins", "source", "sources"}
+# Path words too common to tell one area from another.
+GENERIC = {"src", "lib", "libs", "pkg", "app", "apps", "cmd", "internal", "main", "index", "init", "core",
+           "common", "util", "utils", "helper", "helpers", "base", "the", "and", "for", "with", "from",
+           "py", "js", "ts", "tsx", "jsx", "go", "rs", "rb", "java", "kt", "cs", "md", "json", "yaml", "yml",
+           "toml", "txt", "cfg", "ini", "xml", "html", "css", "scss", "sql", "sh", "mod", "sum"}
+
+
+def is_test(path):
+    return bool(TEST_PATH.search(path))
+
+
+def accompanies(path):
+    """Files that routinely travel with any change, so the scope check never counts them."""
+    return (is_test(path) or bool(DOC_PATH.search(path)) or bool(MANIFEST.search(path)) or bool(VENDORED.search(path))
+            or "/" not in path or any(part.startswith(".") for part in path.split("/")))
+
+
+# ---- Tests claimed ----
+
+VERBS = r"(?:add|adds|added|adding|write|writes|wrote|written|writing|update|updates|updated|updating|extend|extends|" \
+        r"extended|include|includes|included|including|introduce|introduces|introduced|new)"
+TESTS = r"(?:unit\s+|integration\s+|regression\s+|end-to-end\s+|e2e\s+)?tests?\b(?!\s*(?:plan|plans|run|runs|suite\s+pass))"
+CLAIMS = (
+    re.compile(rf"\b{VERBS}\b[^.\n]{{0,40}}?\b{TESTS}", re.IGNORECASE),
+    re.compile(r"\btests?\s+(?:are\s+|were\s+|have\s+been\s+|has\s+been\s+)?(?:added|updated|included|extended|written)\b",
+               re.IGNORECASE),
+    re.compile(rf"\b(?:with|plus)\s+(?:new\s+)?{TESTS}", re.IGNORECASE),
+)
+# Words that turn a mention of tests into anything but a claim that this change adds them.
+HEDGES = re.compile(r"\b(?:no|not|none|without|never|n't|cannot|can't|untested|skip|skipped|todo|tbd|follow-?up|"
+                    r"later|missing|existing|future|will|would|should|could|need|needs|needed|please|may|might|"
+                    r"if|unless|whether|planned)\b|n't\b", re.IGNORECASE)
+
+
+def sentences(text):
+    """The description's prose, without templates, code, quotes and unticked boxes, split into sentences."""
+    text = re.sub(r"<!--.*?(?:-->|$)", " ", text, flags=re.DOTALL)
+    text = re.sub(r"```.*?(?:```|$)", " ", text, flags=re.DOTALL)
+    text = re.sub(r"`[^`\n]*`", " ", text)
+    kept = [line for line in text.splitlines()
+            if not re.match(r"\s*(?:[-*+]|\d+[.)])\s*\[\s\]", line) and not re.match(r"\s*>", line)]
+    return [part.strip() for part in re.split(r"[.!?;:\n]+(?:\s|$)|\n", "\n".join(kept)) if part.strip()]
+
+
+def tests_claim(title, description):
+    """The sentence claiming tests were added or updated, or None. Any hedged mention of tests cancels it."""
+    claim = None
+    for sentence in sentences(title) + sentences(description):
+        if not re.search(r"\btests?\b", sentence, re.IGNORECASE):
+            continue
+        if HEDGES.search(sentence):
+            return None
+        if claim is None and any(pattern.search(sentence) for pattern in CLAIMS):
+            claim = sentence
+    return claim
+
+
+# ---- Scope ----
+
+def words(text):
+    return {word for word in re.split(r"[^a-z0-9]+", text.lower()) if len(word) >= 3 and word not in GENERIC}
+
+
+def named(path, mentioned):
+    """Whether a word of the path is one the title or description uses, starts or ends one of four letters or
+    more, or shares its first five letters with one: `cache` and `cached`, `evicts` and `eviction`."""
+    for part in words(path):
+        for word in mentioned:
+            if part == word or (min(len(part), len(word)) >= 4 and (part.startswith(word) or word.startswith(part))):
+                return True
+            if len(commonprefix((part, word))) >= 5:
+                return True
+    return False
+
+
+def area(path):
+    parts = path.split("/")[:-1]
+    if parts and parts[0].lower() in CONTAINERS and len(parts) > 1:
+        return "/".join(parts[:2])
+    return parts[0] if parts else ""
+
+
+def scope(files, title, description):
+    """(advisory or None, reason the check did not apply or None)."""
+    mentioned = words(title) | words(description)
+    candidates = sorted({f.path for f in files if not accompanies(f.path)})
+    named_paths = [path for path in candidates if named(path, mentioned)]
+    if not named_paths:
+        return None, "the title and description name none of the changed source files"
+    areas = {area(path) for path in named_paths}
+    outside = [path for path in candidates if path not in named_paths and area(path) not in areas]
+    if not outside:
+        return None, None
+    return {"check": "scope", "paths": outside[:SCOPE_PATHS], "outside": len(outside),
+            "named_areas": sorted(areas)[:SCOPE_PATHS],
+            "detail": "Changed files lie outside every area the title and description name."}, None
+
+
+# ---- Placeholder code ----
+
+# Each pattern is tried only on the code part of an added line, in files of the language it belongs to.
+LINE_STUBS = (
+    (re.compile(r"\b(?:unimplemented|todo)!\s*\("), (".rs",), "a Rust unimplemented or todo macro"),
+    (re.compile(r"(?<![\w.])TODO\(\s*(?:\"|\))"), (".kt", ".kts"), "a Kotlin TODO() call"),
+)
+QUOTED = re.compile(r'"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'|`[^`]*`')
+# An error whose message starts by saying the code is a placeholder.
+RAISED = re.compile(r"\b(?:raise|throw|panic)\b[^\"'`]*[\"'`]\s*(?:todo|tbd|fixme|placeholder|not\s+yet\s+implemented)\b",
+                    re.IGNORECASE)
+# Elsewhere than Python, an unfinished body says so in its error type or message. Python's NotImplementedError
+# is also the idiom for an unsupported branch, so it counts there only as a new function's whole body.
+NOT_IMPLEMENTED = re.compile(r"\b(?:throw|panic)\b(?:[^\"'`]*\bNotImplemented(?:Exception|Error)\b|"
+                             r"[^\"'`]*[\"'`]\s*not[\s_-]?implemented\b)", re.IGNORECASE)
+TODO = re.compile(r"\b(?:todo|fixme)\b.{0,60}?\b(?:implement\w*|stub\w*|placeholder|fill\s+in|finish)\b",
+                  re.IGNORECASE)
+DEF = re.compile(r"^(\s*)(?:async\s+)?def\s+(\w+)")
+CLASS = re.compile(r"^(\s*)class\s+(\w+)\s*(?:\((.*)\))?")
+ABSTRACT_CLASS = re.compile(r"^(?:Base|Abstract)|(?:Base|Mixin|Interface|Protocol|ABC)$")
+ABSTRACT_BASES = re.compile(r"\b(?:ABC|ABCMeta|Protocol|Interface)\b|Base\b")
+ABSTRACT_DECORATOR = re.compile(r"^\s*@.*\b(?:abstract\w*|overload)\b")
+OVERRIDE_HINT = re.compile(r"subclass|override|abstract|implemented\s+by|must\s+(?:be\s+)?implement", re.IGNORECASE)
+RETURNS_VALUE = re.compile(r"->\s*(?!None\b|NoReturn\b|Never\b)[\w\[]")
+
+
+def indentation(text):
+    return len(text) - len(text.lstrip(" \t"))
+
+
+def python_body(rows, index):
+    """The kind of placeholder that forms the whole body of the function an added `def` starts at rows[index]."""
+    first = rows[index].value.rstrip("\n")
+    match = DEF.match(first)
+    indent, name = len(match.group(1)), match.group(2)
+    if "noop" in name.lower() or re.search(r"(?:^|_)nop(?:_|$)", name.lower()):
+        return None
+    # The decorators right above, added or not.
+    above = index - 1
+    while above >= 0 and rows[above].value.strip().startswith("@"):
+        if ABSTRACT_DECORATOR.match(rows[above].value):
+            return None
+        above -= 1
+    # An enclosing class must be visible and not look abstract; otherwise a method is left alone.
+    if indent:
+        owner = None
+        for row in reversed(rows[:index]):
+            found = CLASS.match(row.value)
+            if found and len(found.group(1)) < indent:
+                owner = found
+                break
+            if row.value.strip() and indentation(row.value) < indent and not row.value.lstrip().startswith(("@", "#")):
+                break
+        if owner is None or ABSTRACT_CLASS.search(owner.group(2)) or ABSTRACT_BASES.search(owner.group(3) or ""):
+            return None
+    # The signature, which can span lines, ends at the first added line ending in a colon.
+    signature, position = first, index
+    while not re.search(r":\s*(?:#.*)?$", rows[position].value.rstrip("\n")) and \
+            not re.search(r"\)\s*(?:->[^:]*)?:\s*\S", rows[position].value):
+        position += 1
+        if position >= len(rows) or not rows[position].is_added or position - index > 12:
+            return None
+        signature += rows[position].value.rstrip("\n")
+    # A one-line body after the colon on the signature line.
+    inline = re.search(r"\)\s*(?:->[^:]*)?:\s*(\S.*)$", rows[position].value.rstrip("\n"))
+    body, todo = [], False
+    if inline:
+        body = [inline.group(1).strip()]
+    else:
+        in_docstring = None
+        for row in rows[position + 1:]:
+            if not row.is_added:
+                return None
+            text = row.value.strip()
+            if in_docstring:
+                if in_docstring in text:
+                    in_docstring = None
+                continue
+            if not text:
+                continue
+            if text.startswith("#"):
+                todo = todo or bool(re.search(r"\b(?:todo|fixme)\b", text, re.IGNORECASE))
+                continue
+            if text[:3] in ('"""', "'''"):
+                if text.count(text[:3]) < 2:
+                    in_docstring = text[:3]
+                continue
+            body = [text]
+            break
+    if not body:
+        return None
+    statement = body[0]
+    if re.fullmatch(r"pass\s*(?:#.*)?", statement):
+        # A function promising a value, or marked unfinished, that does nothing.
+        if RETURNS_VALUE.search(signature) or todo or re.search(r"#\s*(?:todo|fixme)\b", statement, re.IGNORECASE):
+            return "a new function whose whole body is pass"
+        return None
+    if re.match(r"raise\s+NotImplementedError\b", statement) and not OVERRIDE_HINT.search(statement):
+        return "a new function whose whole body raises NotImplementedError"
+    return None
+
+
+def split_comment(text):
+    """(code, comment) of one line: the comment starts at the first `#`, `//` or `/*` outside a quoted string."""
+    stripped = text.lstrip()
+    if stripped.startswith(("*", "<!--")):
+        return "", stripped
+    quote, index = None, 0
+    while index < len(text):
+        char = text[index]
+        if quote:
+            if char == "\\":
+                index += 1
+            elif char == quote:
+                quote = None
+        elif char in "\"'`":
+            quote = char
+        elif char == "#" or text.startswith(("//", "/*"), index):
+            return text[:index], text[index:]
+        index += 1
+    return text, ""
+
+
+def file_stubs(file):
+    rows_found = []
+    python = file.path.endswith(".py")
+    for hunk in hunks(file):
+        rows = list(hunk)
+        for index, row in enumerate(rows):
+            if not row.is_added or row.target_line_no is None:
+                continue
+            text = row.value.rstrip("\n")
+            code, comment = split_comment(text)
+            kind = None
+            if python and DEF.match(code):
+                kind = python_body(rows, index)
+            if kind is None and code.strip():
+                for pattern, suffixes, label in LINE_STUBS:
+                    if file.path.endswith(suffixes) and pattern.search(QUOTED.sub('""', code)):
+                        kind = label
+                        break
+            if kind is None and RAISED.search(code):
+                kind = "an error raised as a placeholder"
+            if kind is None and not python and NOT_IMPLEMENTED.search(code):
+                kind = "an error saying the code is not implemented"
+            if kind is None and comment and TODO.search(comment):
+                kind = "a comment marking unfinished work"
+            if kind:
+                rows_found.append({"check": "stub", "path": file.path, "line": row.target_line_no, "kind": kind})
+    return rows_found
+
+
+def stubs(files):
+    """(advisories, paths whose patch could not be read, advisories left out by the bound)."""
+    found, unread = [], []
+    for file in files:
+        if is_test(file.path) or DOC_PATH.search(file.path) or VENDORED.search(file.path):
+            continue
+        if file.status in ("removed", "deleted", "D"):
+            continue
+        if not file.patch or file.patch_unavailable:
+            if file.patch_unavailable:
+                unread.append(file.path)
+            continue
+        try:
+            found.extend(file_stubs(file))
+        except (ReviewError, UnidiffParseError):
+            unread.append(file.path)
+    return found[:STUB_ROWS], sorted(unread), max(0, len(found) - STUB_ROWS)
+
+
+# ---- The report ----
+
+def check(files, title, description, kind):
+    """The `change_claims` report. `kind` is how the description reached the review: `author` when a forge
+    description is complete, `truncated`, `missing` (a forge change without one) or `history`."""
+    if kind == "author" and any(text.endswith(TRUNCATED) for text in (title, description)):
+        kind = "truncated"
+    if kind == "author" and not description:
+        kind = "missing"
+    advisories = []
+    result = {"claims": "checked" if kind == "author" else "skipped"}
+    if kind != "author":
+        result["reason"] = SKIPPED.get(kind, SKIPPED["missing"])
+        result["description"] = kind
+    else:
+        claim = tests_claim(title, description)
+        if claim is not None and not any(is_test(f.path) for f in files):
+            advisories.append({"check": "tests-claimed", "claim": claim[:CLAIM_CHARS],
+                               "detail": "The description says tests were added or updated, "
+                                         "and no changed path looks like a test."})
+        advisory, reason = scope(files, title, description)
+        result["scope"] = "checked" if reason is None else "skipped"
+        if reason:
+            result["scope_reason"] = reason
+        if advisory:
+            advisories.append(advisory)
+    found, unread, omitted = stubs(files)
+    advisories.extend(found)
+    result["advisories"] = advisories
+    if unread:
+        result["stubs_unchecked"] = unread
+    if omitted:
+        result["stubs_omitted"] = omitted
+    return result
+
+
+def shown(path, limit=200):
+    text = " ".join(path.splitlines())
+    return "a withheld identifier" if withheld(text) else fence(text, limit)
+
+
+def summary(result):
+    """Rows for the posted comment. A clean result says nothing; a truncated description always says why."""
+    if not result:
+        return []
+    advisories = result.get("advisories", [])
+    truncated = result.get("description") == "truncated"
+    if not advisories and not truncated and not result.get("stubs_unchecked"):
+        return []
+    rows = ["Change claim advisories, from the diff alone: no model tokens, and they do not affect the result."]
+    if result.get("claims") == "skipped" and (advisories or truncated):
+        rows.append(f"Claim checks skipped: {result['reason']}.")
+    stub_rows = []
+    for item in advisories:
+        if item["check"] == "tests-claimed":
+            rows.append("- Tests claimed: the description says tests were added or updated, "
+                        "and no changed path looks like a test.")
+        elif item["check"] == "scope":
+            listed = ", ".join(shown(path, 120) for path in item["paths"][:COMMENT_SCOPE_PATHS])
+            more = item["outside"] - min(len(item["paths"]), COMMENT_SCOPE_PATHS)
+            rows.append(f"- Scope: {item['outside']} changed file{'s' if item['outside'] != 1 else ''} outside the "
+                        f"areas the title and description name: {listed}" + (f" and {more} more" if more > 0 else "")
+                        + ".")
+        else:
+            stub_rows.append(f"- Placeholder code at {shown(item['path'], 120)}:{item['line']} — {item['kind']}.")
+    rows.extend(stub_rows[:COMMENT_STUBS])
+    more = len(stub_rows) - COMMENT_STUBS + result.get("stubs_omitted", 0)
+    if more > 0:
+        rows.append(f"- {more} more placeholder rows are in the JSON report.")
+    if unread := result.get("stubs_unchecked"):
+        rows.append(f"Placeholder check incomplete: {len(unread)} changed file patch"
+                    f"{'es' if len(unread) != 1 else ''} could not be read.")
+    return rows

@@ -19,7 +19,7 @@ import httpx
 from unidiff.errors import UnidiffParseError
 import yaml
 
-from . import (auto_preferences, context, contracts, drift, engine, history, monthly_budget, outcomes, policy, providers, receipt,
+from . import (auto_preferences, claims, context, contracts, drift, engine, history, monthly_budget, outcomes, policy, providers, receipt,
                requester_access, review_rules, sarif, scanners, setting_references, severity, usage)
 from .scanners import fence
 from .login import auth_mode, login_directory
@@ -1071,6 +1071,8 @@ def publish(address, head, report, *, project=None, state=None, recovery=None):
     body.extend(guidance_rows(report.get("review_rules")))
     if "setting_references" in report:
         body.extend(setting_references.summary(report["setting_references"]))
+    if rows := claims.summary(report.get("change_claims")):
+        body.extend(["", *rows, ""])
     if not_reviewable := report.get("not_reviewable"):
         listed = ", ".join(fence(path, 200) for path in not_reviewable[:20])
         extra_files = len(not_reviewable) - 20
@@ -1881,6 +1883,8 @@ def execute_review(args, verification_resources):
     # Made from the patch alone, ahead of any model call: no model, verifier, cap or guidance can drop them.
     # Every changed file is checked, including those outside --path: a narrower scope cannot hide one.
     report["policy_findings"] = policy.findings(all_files)
+    # The change's own claims, checked the same way: from the diff and description alone, as advisories.
+    report["change_claims"] = claims.check(all_files, change.title, change.description, claim_kind(args, change))
     report["review_rules"] = rule_report
     proposed_prompt = None
     if args.proposed_guidance_pass and not args.explain_dropped:
@@ -2068,6 +2072,15 @@ def execute_review(args, verification_resources):
         complete = {path for path, lines in coverage.items() if set(lines) == rendered[path][1].keys() and path not in unavailable}
         args.outcome_evidence = change.identity, change.head, findings, shown, complete
     return report, 2 if incomplete or degraded or lowered else 0
+
+
+def claim_kind(args, change):
+    """How the change's description reached this review, for the claim checks."""
+    if not args.change:
+        return "history"
+    if change.description_truncated:
+        return "truncated"
+    return "author" if change.description else "missing"
 
 
 def visual_review(args, change, files, all_files, checks, static, qualgen, drifted):

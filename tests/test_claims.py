@@ -1,0 +1,257 @@
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from cursor_pr import claims, cli, engine, forge_status, policy, sarif, source
+
+HEAD = "a" * 40
+
+
+def added(path, *lines, status="modified"):
+    body = "".join(f"+{line}\n" for line in lines)
+    return source.File(path, f"@@ -0,0 +1,{len(lines)} @@\n{body}", status)
+
+
+def stub_kinds(*files):
+    return [(row["path"], row["line"], row["kind"]) for row in claims.check(list(files), "", "", "history")["advisories"]]
+
+
+def checks(result, name):
+    return [row for row in result["advisories"] if row["check"] == name]
+
+
+class TestsClaimedTests(unittest.TestCase):
+    def test_a_claim_with_no_test_file_is_an_advisory(self):
+        for text in ("Adds regression tests for the retry loop.", "Tests were added for the parser.",
+                     "Fix the cache key, with unit tests.", "Updated the tests to cover empty input."):
+            with self.subTest(text=text):
+                result = claims.check([added("src/app/cache.py", "x = 1")], "Fix cache", text, "author")
+                [row] = checks(result, "tests-claimed")
+                self.assertEqual(row["claim"], text.rstrip("."))
+
+    def test_the_title_can_make_the_claim(self):
+        result = claims.check([added("src/app/cache.py", "x = 1")], "Add tests for the cache", "Small fix.", "author")
+        self.assertEqual(len(checks(result, "tests-claimed")), 1)
+
+    def test_benign_controls_raise_nothing(self):
+        # A claim backed by a changed test file, and descriptions that mention tests without claiming new ones.
+        backed = claims.check([added("src/app/cache.py", "x = 1"), added("tests/test_cache.py", "x = 1")],
+                              "Fix cache", "Adds regression tests.", "author")
+        self.assertEqual(checks(backed, "tests-claimed"), [])
+        for text in ("No new tests: the existing tests cover it.", "Ran 98 tests, OK.", "All tests pass.",
+                     "Adds a retry. Tests to follow in a later change.", "Adds a retry. I didn't add tests.",
+                     "## Test plan\nRun the suite.", "- [ ] Added tests\n- [x] Updated docs",
+                     "<!-- Did you add tests? -->\nFixes the retry.", "> Please add tests\nFixes the retry.",
+                     "Fixes the retry.\n```\nadd tests here\n```", "Should we add tests for this?",
+                     "Adds a retry; tested manually.", "Update the test runner flags."):
+            with self.subTest(text=text):
+                result = claims.check([added("src/app/cache.py", "x = 1")], "Fix cache", text, "author")
+                self.assertEqual(checks(result, "tests-claimed"), [])
+
+    def test_a_truncated_missing_or_history_description_disables_the_claim_checks(self):
+        files = [added("src/app/cache.py", "x = 1"), added("k8s/deploy.yaml", "replicas: 3")]
+        for kind, description in (("truncated", "Adds tests for the cache."), ("missing", ""),
+                                  ("history", "Adds tests for the cache."),
+                                  ("author", "Adds tests for the cache" + source.TRUNCATED)):
+            with self.subTest(kind=kind, description=description):
+                result = claims.check(files, "Fix cache", description, kind)
+                self.assertEqual(result["claims"], "skipped")
+                self.assertTrue(result["reason"])
+                self.assertNotIn("scope", result)
+                self.assertEqual(result["advisories"], [])
+        truncated = claims.check(files, "Fix cache", "Adds tests" + source.TRUNCATED, "truncated")
+        self.assertIn("truncated", truncated["reason"])
+        self.assertIn("Claim checks skipped: the description is truncated", "\n".join(claims.summary(truncated)))
+
+
+class ScopeTests(unittest.TestCase):
+    def test_a_file_in_an_area_nothing_names_is_an_advisory(self):
+        files = [added("src/app/cache.py", "x = 1"), added("src/app/store.py", "x = 1"),
+                 added("k8s/deploy.yaml", "replicas: 3"), added("src/billing/charge.py", "x = 1")]
+        result = claims.check(files, "Fix the cache eviction", "The cache evicted live keys.", "author")
+        [row] = checks(result, "scope")
+        # store.py shares cache.py's area, so only the other areas count.
+        self.assertEqual(row["paths"], ["k8s/deploy.yaml", "src/billing/charge.py"])
+        self.assertEqual((row["outside"], row["named_areas"]), (2, ["src/app"]))
+
+    def test_benign_controls_raise_nothing(self):
+        cache = added("src/app/cache.py", "x = 1")
+        cases = (
+            # Tests, docs, manifests, root files and dot-directories travel with any change.
+            [cache, added("tests/test_cache.py", "x"), added("docs/cache.md", "x"), added("README.md", "x"),
+             added("pyproject.toml", "x"), added("uv.lock", "x"), added("Dockerfile", "x"),
+             added(".github/workflows/ci.yml", "x"), added("web/package.json", "x")],
+            # Same area as a named file.
+            [cache, added("src/app/store.py", "x")],
+            # A file named by a word or a shared stem, even in another area.
+            [cache, added("k8s/deploy.yaml", "x")],
+            [cache, added("ops/eviction_policy.sh", "x")],
+        )
+        for files in cases:
+            with self.subTest(paths=[f.path for f in files]):
+                result = claims.check(files, "Fix the cache", "Evicts stale keys; deploy note updated.", "author")
+                self.assertEqual(checks(result, "scope"), [])
+
+    def test_a_description_naming_no_changed_file_skips_the_check(self):
+        files = [added("src/app/cache.py", "x = 1"), added("k8s/deploy.yaml", "x")]
+        result = claims.check(files, "Various fixes", "Assorted cleanups.", "author")
+        self.assertEqual((result["scope"], checks(result, "scope")), ("skipped", []))
+        self.assertIn("name none", result["scope_reason"])
+
+
+class StubTests(unittest.TestCase):
+    def test_placeholder_bodies_are_reported(self):
+        self.assertEqual(stub_kinds(
+            added("app/a.py", "def total(items) -> int:", "    pass"),
+            added("app/b.py", "def total(items):", '    """Sum them."""', "    raise NotImplementedError"),
+            added("app/c.py", "def total(items):", "    # TODO", "    pass"),
+            added("app/d.py", "def load():", "    raise ValueError('TODO: read the file')"),
+            added("app/e.py", "x = compute()  # TODO: implement caching"),
+            added("app/f.rs", "fn load() -> u8 {", "    unimplemented!()", "}"),
+            added("app/g.ts", "export function load(): number {", "  throw new Error('Not implemented');", "}"),
+            added("app/h.go", "func Load() int {", "\tpanic(\"not implemented\")", "}"),
+            added("app/i.kt", "fun load(): Int = TODO()"),
+            added("app/j.cs", "public int Load() { throw new NotImplementedException(); }"),
+            added("app/k.py", "class Store:", "    def load(self):", "        raise NotImplementedError()"),
+        ), [("app/a.py", 1, "a new function whose whole body is pass"),
+            ("app/b.py", 1, "a new function whose whole body raises NotImplementedError"),
+            ("app/c.py", 1, "a new function whose whole body is pass"),
+            ("app/d.py", 2, "an error raised as a placeholder"),
+            ("app/e.py", 1, "a comment marking unfinished work"),
+            ("app/f.rs", 2, "a Rust unimplemented or todo macro"),
+            ("app/g.ts", 2, "an error saying the code is not implemented"),
+            ("app/h.go", 2, "an error saying the code is not implemented"),
+            ("app/i.kt", 1, "a Kotlin TODO() call"),
+            ("app/j.cs", 1, "an error saying the code is not implemented"),
+            ("app/k.py", 2, "a new function whose whole body raises NotImplementedError")])
+
+    def test_benign_controls_raise_nothing(self):
+        self.assertEqual(stub_kinds(
+            # Ordinary pass: exception classes, no-op hooks, except blocks, loops.
+            added("app/a.py", "class Missing(Exception):", "    pass"),
+            added("app/b.py", "def log_message(self, *args):", "    pass"),
+            added("app/c.py", "try:", "    run()", "except OSError:", "    pass"),
+            # NotImplementedError for an abstract method, an override hook or an unsupported branch.
+            added("app/d.py", "class Base:", "    @abstractmethod", "    def load(self):",
+                  "        raise NotImplementedError"),
+            added("app/e.py", "class Store(ABC):", "    def load(self):", "        raise NotImplementedError"),
+            added("app/f.py", "def load(kind):", "    raise NotImplementedError('subclasses must override load')"),
+            added("app/g.py", "def load(kind):", "    if kind == 'x':", "        return 1",
+                  "    raise NotImplementedError(kind)"),
+            added("app/h.py", "    def load(self):", "        raise NotImplementedError"),
+            added("app/i.py", "@overload", "def load(x: int) -> int:", "    pass"),
+            added("app/j.py", "def total(items) -> None:", "    pass"),
+            # Return NotImplemented from an operator, TODO words in strings and plain TODO notes.
+            added("app/k.py", "def __eq__(self, other):", "    return NotImplemented"),
+            added("app/l.py", 'PATTERN = "# TODO: implement"', "# TODO: rename this later"),
+            added("app/m.ts", "throw new Error(`unknown todo item ${id}`);"),
+            added("app/n.py", "raise NotImplementedError('not implemented')"),
+            # Test, documentation, vendored and stub files are not checked.
+            added("tests/test_a.py", "def total(items) -> int:", "    pass"),
+            added("docs/a.md", "raise NotImplementedError('TODO')"),
+            added("vendor/x/a.go", "panic(\"not implemented\")"),
+            added("app/types.pyi", "def total(items) -> int: ..."),
+            added("app/o.rs", "let s = \"todo!(\";"),
+            added("app/p.py", 'x = "unimplemented!()"', 'y = "TODO()"'),
+        ), [])
+
+    def test_unreadable_patches_are_disclosed(self):
+        missing = source.File("app/a.py", "", "modified", absent=True)
+        broken = source.File("app/b.py", "not a patch", "modified")
+        result = claims.check([missing, broken], "", "", "history")
+        self.assertEqual(result["stubs_unchecked"], ["app/a.py", "app/b.py"])
+        self.assertIn("2 changed file patches could not be read", "\n".join(claims.summary(result)))
+
+    def test_rows_are_bounded(self):
+        many = added("app/a.py", *[f"x{n} = 1  # TODO implement" for n in range(30)])
+        result = claims.check([many], "", "", "history")
+        self.assertEqual((len(result["advisories"]), result["stubs_omitted"]), (claims.STUB_ROWS, 10))
+        rows = claims.summary(result)
+        self.assertEqual(sum(row.startswith("- Placeholder") for row in rows), claims.COMMENT_STUBS)
+        self.assertIn("- 22 more placeholder rows are in the JSON report.", rows)
+
+
+class SummaryTests(unittest.TestCase):
+    def test_a_clean_result_adds_nothing_to_the_comment(self):
+        self.assertEqual(claims.summary(claims.check([added("app/a.py", "x = 1")], "Fix a", "Fixes a.", "author")), [])
+        self.assertEqual(claims.summary(claims.check([added("app/a.py", "x = 1")], "Fix a", "", "missing")), [])
+        self.assertEqual(claims.summary(None), [])
+
+    def test_withheld_paths_are_not_published(self):
+        with patch.dict(os.environ, {"REVIEW_WITHHELD_IDENTIFIERS": "secretproj"}):
+            rows = claims.summary(claims.check([added("secretproj/a.py", "x = 1  # TODO implement")], "", "", "history"))
+        self.assertIn("a withheld identifier", "\n".join(rows))
+        self.assertNotIn("secretproj", "\n".join(rows))
+
+
+class ReviewIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        patcher = patch.dict(os.environ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop(policy.SETTING, None)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = tmp.name
+
+    def review(self, change, model_findings=(), extra=()):
+        args = cli.parser().parse_args(["--repo", self.root, "--cache-dir", str(Path(self.root) / "cache"),
+                                        "--change", "org/repo#1", "--max-input-tokens", "6000", *extra])
+        prompts = []
+
+        def invoke(prompt, model, anchors, limit=engine.MAX_FINDINGS, **kwargs):
+            prompts.append(prompt)
+            return {"findings": list(model_findings), "dropped": [], "cursor_usage": None}
+
+        with patch.object(cli, "forge_change", return_value=change), \
+             patch.object(cli, "scan_files", return_value=[]), patch.object(engine, "invoke", side_effect=invoke), \
+             patch.object(cli, "post_comment") as post:
+            report, code = cli.run_request(args)
+        return report, code, prompts, post
+
+    def change(self, description="Adds regression tests for the cache.", truncated=False):
+        files = [added("src/app/cache.py", "def evict(key) -> bool:", "    pass"),
+                 added("src/billing/charge.py", "x = 1")]
+        return source.Change(HEAD, files, "org/repo#1", title="Fix cache eviction", description=description,
+                             description_truncated=truncated)
+
+    def test_advisories_stay_out_of_the_prompt_the_cap_and_the_conclusion(self):
+        model = [{"path": "src/app/cache.py", "line": 1, "end_line": 1, "title": "Bug", "message": "Broken.",
+                  "severity": "high"}]
+        report, code, prompts, post = self.review(self.change(), model, extra=["--post", "--max-findings", "1"])
+        result = report["change_claims"]
+        self.assertEqual([row["check"] for row in result["advisories"]], ["tests-claimed", "scope", "stub"])
+        self.assertEqual(code, 0)
+        self.assertEqual(report["state"], "reviewed")
+        self.assertEqual(len(report["findings"]), 1)
+        self.assertFalse(any("Placeholder" in prompt or "tests-claimed" in prompt for prompt in prompts))
+        # The check run counts and annotations are those of the model finding alone.
+        self.assertEqual(forge_status.annotations(report), forge_status.annotations(dict(report, change_claims={})))
+        self.assertEqual(forge_status.facts(report), forge_status.facts(dict(report, change_claims={})))
+        self.assertEqual(sarif.log(report), sarif.log(dict(report, change_claims={})))
+        body = post.call_args.args[3]
+        self.assertIn("Change claim advisories", body)
+        self.assertIn("- Tests claimed:", body)
+        self.assertIn("- Scope: 1 changed file outside the areas the title and description name: "
+                      "` src/billing/charge.py `.", body)
+        self.assertIn("- Placeholder code at ` src/app/cache.py `:1 — a new function whose whole body is pass.", body)
+
+    def test_a_truncated_description_states_why_the_claim_checks_did_not_run(self):
+        report, code, _, post = self.review(self.change("Adds regression tests" + source.TRUNCATED, truncated=True),
+                                            extra=["--post"])
+        result = report["change_claims"]
+        self.assertEqual(result["claims"], "skipped")
+        self.assertEqual([row["check"] for row in result["advisories"]], ["stub"])
+        self.assertIn("Claim checks skipped: the description is truncated", post.call_args.args[3])
+        self.assertEqual(code, 0)
+
+    def test_an_estimate_reports_the_advisories_without_a_model_call(self):
+        report, code, prompts, _ = self.review(self.change(), extra=["--estimate"])
+        self.assertEqual(prompts, [])
+        self.assertEqual(len(report["change_claims"]["advisories"]), 3)
+
+
+if __name__ == "__main__":
+    unittest.main()
