@@ -22,15 +22,16 @@ COMMIT = "0123456789abcdef0123456789abcdef01234567"
 REPO = "ghcr.io/o/r"
 
 
-def publish(kind, name, calls_out=None):
+def publish(kind, name, calls_out=None, root=None):
     """Runs the script with a docker stub and returns the references it pushed."""
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
         log = os.path.join(tmp, "docker-calls")
         stub = os.path.join(tmp, "docker")
         with open(stub, "w") as f:
-            f.write('#!/bin/sh\necho "$*" >> %s\n' % log)
+            # The log path comes through the environment, quoted, so spaces in it are safe.
+            f.write('#!/bin/sh\necho "$*" >> "$DOCKER_STUB_LOG"\n')
         os.chmod(stub, 0o755)
-        env = {"PATH": tmp + os.pathsep + os.environ["PATH"], "IMAGE_REPOSITORY": REPO,
+        env = {"PATH": tmp + os.pathsep + os.environ["PATH"], "DOCKER_STUB_LOG": log, "IMAGE_REPOSITORY": REPO,
                "SOURCE_URL": "https://example", "COMMIT_SHA": COMMIT, "REF_KIND": kind,
                "REF_NAME": name, "RUN_SUITE": "0"}
         run = subprocess.run(["sh", str(SCRIPT)], cwd=tmp, capture_output=True, text=True, env=env)
@@ -65,6 +66,11 @@ class PublishedTagsTests(unittest.TestCase):
             with self.subTest(reserved):
                 [pushed] = publish("tag", reserved)
                 self.assertRegex(pushed, r":git-ref-[0-9a-f]{32}$")
+
+    def test_the_stub_works_in_a_directory_with_a_space(self):
+        # TMPDIR may contain spaces; the stub's log path must still be one word to the shell.
+        with tempfile.TemporaryDirectory(prefix="with space ") as root:
+            self.assertEqual(publish("tag", "v1.2.3", root=root), [REPO + ":v1.2.3"])
 
     def test_other_branches_publish_nothing(self):
         self.assertEqual(publish("branch", "feature"), [])
