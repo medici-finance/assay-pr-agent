@@ -121,6 +121,7 @@ def provider_evidence(backend, stdout, stderr):
     a partial answer about, say, billing code is never taken for a billing error.
     """
     parts = [stderr.decode("utf-8", "replace") if isinstance(stderr, bytes) else str(stderr or "")]
+    failed = []  # Codex's fatal `turn.failed` message: when there is one, retry notices before it are noise.
     text = stdout.decode("utf-8", "replace") if isinstance(stdout, bytes) else str(stdout or "")
     for raw in (text.splitlines() if backend == "codex" else [text]):
         if not raw.strip():
@@ -134,14 +135,17 @@ def provider_evidence(backend, stdout, stderr):
             continue
         if backend == "codex":
             error = event.get("error")
-            message = (event.get("message") if event.get("type") == "error" else
-                       error.get("message") if event.get("type") == "turn.failed" and isinstance(error, dict) else None)
+            if event.get("type") == "turn.failed" and isinstance(error, dict) and isinstance(error.get("message"), str):
+                failed.append(error["message"])
+            message = event.get("message") if event.get("type") == "error" else None
         elif event.get("is_error") is True or event.get("subtype") not in (None, "success"):
             message = " ".join(str(event[key]) for key in ("subtype", "result", "error") if event.get(key))
         else:
             message = None
         if isinstance(message, str) and message:
             parts.append(message)
+    if failed:
+        parts = failed
     # Read to classify only: none of it is kept.
     return "\n".join(part[:4000] for part in parts if part.strip())
 

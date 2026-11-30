@@ -2805,6 +2805,9 @@ def main():
             if args.sarif:
                 args.sarif_resources = stack
             report, status = run_request(args)
+            # The review has its report: a failure in it was logged when it was known, and an error from here on,
+            # in the export or the cleanup, is not a failed review.
+            args.reported = True
             if args.request:
                 # At once, before the cleanup or the report can fail.
                 native = request_row(args)[2] < 0
@@ -2835,7 +2838,7 @@ def main():
             # Before the diagnostic, which fails when nobody reads it any more.
             settle_failure(args, err, failure["category"])
         print(f"cursor-review: {err}", file=sys.stderr)
-        if cause is not reviewed:
+        if cause is not reviewed and not getattr(args, "reported", False):
             say_failure(args, failure)  # The review's own failure was said when it was known.
         return 2
     finally:

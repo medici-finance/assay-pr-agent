@@ -69,6 +69,10 @@ class ProviderClassificationTests(unittest.TestCase):
              failures.PROVIDER_AUTH),
             (b'{"type":"error","message":"stream disconnected before completion: error sending request"}\n', b"",
              failures.PROVIDER_UNREACHABLE),
+            # A retry notice before a turn that failed for another reason does not name the failure.
+            (b'{"type":"error","message":"stream disconnected before completion; Reconnecting... 1/5"}\n'
+             b'{"type":"turn.failed","error":{"message":"Your input exceeds the context window of this model."}}\n',
+             b"", failures.INTERNAL),
             # A partial answer that talks about billing is the model's text, not the provider's error.
             (b'{"type":"item.completed","item":{"type":"agent_message","text":"This billing code has a quota bug"}}\n',
              b"", failures.INTERNAL),
@@ -512,6 +516,14 @@ class CommandLineTests(unittest.TestCase):
             raise ReviewError("pr-agent-forge comment exited 1: GET https://api.github.com/x: 401 Bad credentials")
         stdout, stderr = self.run_child(later)
         self.assertEqual(self.jobs.failure((self.key, 3, 81)), failures.FORGE_AUTH)
+
+    def test_an_error_after_the_report_is_not_a_failed_review(self):
+        def done(args):
+            return {"state": "reviewed", "head": "a" * 40, "publication": "posted-or-already-present"}, 0
+        # The first settle, after the report, fails; the failure path's own settle then succeeds.
+        with patch.object(cli, "settle", side_effect=[OSError("cleanup failed"), None]):
+            stdout, stderr = self.run_child(done)
+        self.assertNotIn("review failed:", stderr)
 
     def test_an_unnamed_failure_records_internal(self):
         stdout, stderr = self.run_child(ValueError("odd"))
