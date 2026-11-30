@@ -433,10 +433,14 @@ class LogLineTests(unittest.TestCase):
         timeout = (failures.PROVIDER_TIMEOUT, "x")
         allowance = (failures.MONTHLY_ALLOWANCE, "y")
         self.assertEqual(failures.first(failures.first(None, timeout), allowance), timeout)
-        self.assertEqual(failures.first((failures.INTERNAL, "z"), allowance), allowance)
+        internal = (failures.INTERNAL, "z")
+        # A pass that ran and failed outranks one the allowance only skipped, in either order.
+        self.assertEqual(failures.first(internal, allowance), internal)
+        self.assertEqual(failures.first(allowance, internal), internal)
+        self.assertEqual(failures.first(None, allowance), allowance)
         auth = (failures.PROVIDER_AUTH, "a")
         self.assertEqual(failures.first(allowance, auth), auth)  # A skipped pass does not hide the provider's refusal.
-        self.assertEqual(failures.first(allowance, (failures.INTERNAL, "z")), allowance)
+
 
     def test_a_log_line_that_cannot_be_written_changes_nothing(self):
         with patch("sys.stderr", new=io.StringIO()) as stderr:
