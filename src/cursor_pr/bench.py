@@ -143,6 +143,9 @@ def history_date(text):
     without a zone is UTC, never the host's zone, so the commit IDs are the same everywhere."""
     when = datetime.fromisoformat(text)
     when = when if when.tzinfo is not None else when.replace(tzinfo=timezone.utc)
+    # Git keeps whole seconds and whole-minute offsets: anything finer would be shifted or refused.
+    if when.microsecond or when.utcoffset().seconds % 60 or when.utcoffset().microseconds:
+        raise ValueError("Git records whole seconds and offsets in whole minutes")
     # Git records commit times from 1970 and reads written dates only up to the end of 2099. It checks the year
     # as written, and the time it stores is UTC: both must fall in that range.
     try:
