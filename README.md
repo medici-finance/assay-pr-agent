@@ -67,7 +67,7 @@ Discovery is polling only: there is no webhook, the reviewer and sync services p
 
 `compose.yaml` and the Kubernetes manifests run every container with a read-only root filesystem, all capabilities dropped and no privilege escalation, with a 1 GiB temporary mount on `/tmp`. The manifests also set a non-root user, the runtime's default seccomp profile, no service account token and a `restricted` pod-security namespace, and define the `pr-agent-egress` NetworkPolicy: egress only, to DNS on port 53 and otherwise to the public internet, with RFC1918, CGNAT and link-local ranges (which include cloud metadata addresses) and IPv6 unique-local and link-local ranges blocked. [`k8s/README.md`](k8s/README.md) covers a forge or proxy on a private network and the policy's node-traffic limit.
 
-The image runs as UID 10001 and installs the Cursor Agent CLI from a release tarball pinned by version and SHA-256 digest, as it already does for Qualgen, Hadolint, zizmor and OSV-Scanner, instead of the `cursor.com/install` script that always fetches the current release. The forge helper is compiled from an Assay source commit pinned in the Dockerfile. The plain `docker run` commands in this README do not pass the equivalent runtime flags.
+The image runs as UID 10001 and installs the Cursor Agent CLI from a release tarball pinned by version and SHA-256 digest, one digest per architecture, instead of the `cursor.com/install` script that always fetches the current release. Hadolint and zizmor are pinned the same way. Each digest is the one the upstream release publishes: Cursor's `agent-cli-package.tar.gz.sha256` beside each tarball, Hadolint's `checksums.sha256`, and the GitHub release asset digest for zizmor, which publishes no checksum file. Qualgen, OSV-Scanner and actionlint are compiled from pinned sources, and git-sync comes from its image's multi-platform index digest. The forge helper is compiled from an Assay source commit pinned in the Dockerfile. The plain `docker run` commands in this README do not pass the equivalent runtime flags.
 
 ### Limits
 
@@ -93,8 +93,8 @@ The setup service publishes its browser port on `127.0.0.1:8765` and opens the l
 To run just the manager from a locally built image, without Compose:
 
 ```sh
-docker build --platform linux/amd64 -t assay-pr-agent .
-docker run -dit --name review-setup --platform linux/amd64 --log-driver none \
+docker build -t assay-pr-agent .
+docker run -dit --name review-setup --log-driver none \
   -p 127.0.0.1:8765:8765 -e REVIEW_SETUP_BIND=0.0.0.0 \
   -v review-state:/state -v review-repos:/repos:ro assay-pr-agent manage
 docker attach review-setup
@@ -355,10 +355,10 @@ Post a new comment containing just `/help`. The reviewer answers with one commen
 
 ### Docker setup
 
-The image includes all three provider CLIs, git-sync, Qualgen, the Go forge helper, ShellCheck, actionlint, Hadolint, zizmor and OSV-Scanner. Use an **amd64 Linux** runner or Docker’s amd64 emulation. To build from source:
+The image includes all three provider CLIs, git-sync, Qualgen, the Go forge helper, ShellCheck, actionlint, Hadolint, zizmor and OSV-Scanner, on **linux/amd64** and **linux/arm64** alike: every one of them has an arm64 build, so the arm64 image leaves nothing out. Docker builds and pulls the host's own architecture, so an Apple silicon or Graviton host runs it natively; add `--platform linux/amd64` or `--platform linux/arm64` to build or run the other one under emulation. Compose builds for the host too. To build from source:
 
 ```sh
-docker build --platform linux/amd64 -t assay-pr-agent .
+docker build -t assay-pr-agent .
 ```
 
 Add `--build-arg REVIEW_BUILD_SHA=$(git rev-parse HEAD)` to include the agent commit in the startup banner. The Dockerfile pins the Assay source revision used to compile the helper. To build the helper against a local Assay checkout, run `./forge-helper/build.sh /path/to/assay /absolute/path/on/PATH/pr-agent-forge`. Run `./forge-helper/build.sh /path/to/assay --test` to test the helper with the same Assay source overlay used by the image.
@@ -368,7 +368,7 @@ Add `--build-arg REVIEW_BUILD_SHA=$(git rev-parse HEAD)` to include the agent co
 Run the setup command once with a writable state volume and your checkouts mounted at the paths the reviewer will use:
 
 ```sh
-docker run --rm -it --platform linux/amd64 \
+docker run --rm -it \
   -v review-state:/state -v /path/to/checkouts:/repos:ro assay-pr-agent setup
 ```
 
@@ -379,7 +379,7 @@ For each credential, choose **paste** to enter it with terminal echo disabled, *
 Start the reviewer with the same volumes. No configuration environment variables are required:
 
 ```sh
-docker run --rm --platform linux/amd64 \
+docker run --rm \
   -v review-state:/state -v /path/to/checkouts:/repos:ro assay-pr-agent
 ```
 
@@ -420,7 +420,7 @@ REVIEW_VISUAL_MAX_INPUT_TOKENS=12000
 ```
 
 ```sh
-docker run --rm --platform linux/amd64 --env-file review.env -e CURSOR_API_KEY \
+docker run --rm --env-file review.env -e CURSOR_API_KEY \
   -v review-state:/state -v /path/to/checkouts:/repos:ro \
   -v /path/to/reviewer-secrets:/run/secrets:ro assay-pr-agent
 ```
@@ -465,15 +465,17 @@ After a rollback, the earlier polling image can resume regular reviews on the sa
 
 ### Container CI
 
-Pushes to `main` and Git tags build the linux/amd64 image, run the test suite inside it with networking disabled and publish the tested image. GitHub publishes to `ghcr.io/medici-finance/assay-pr-agent`; GitLab uses the project's container registry. A `main` build publishes `sha-<commit>`, `main` and `latest`. A tag build publishes only the tag's own name (`vX.Y.Z`); a reserved or registry-incompatible Git tag (`main`, `latest`, `sha-…`, `git-ref-…`, or a name outside the registry tag grammar) is published as `git-ref-<hash>` instead, and the run's log prints the name it pushed (`<name>: digest: sha256:…`). A tag build never pushes `sha-<commit>`, `main` or `latest`, so `main` is the only publisher of `sha-<commit>`. Both image workflows queue per ref instead of cancelling, so a running build is never cut off; GitHub keeps only the newest pending run, so when several commits reach `main` during one build, only the newest is built, and an intermediate commit may have no `sha-<commit>` image. `main` and `latest` always end at the newest commit, and a release never depends on `sha-<commit>`: a tag build is its own build. Do not re-run an older `main` run after a newer one finished: it would point `main` and `latest` back at the older build; push a new commit instead. **Precondition: a tag ruleset.** Every tag push builds the tagged commit's own code, including its own copy of the workflow and of `ci/publish-image.sh`, with the package-write token. So the repository must limit tag pushes to maintainers: a ruleset (Settings → Rules → Rulesets) targeting **all tags**, not only `v*`, that restricts creations, updates and deletions to maintainers. A narrower ruleset leaves a way to publish from an unmerged commit, for example by force-moving an existing release tag or by pushing a tag outside `v*`. On GitLab, the same guarantee needs protected tags (`*`, allowed to create: Maintainers). Only tag commits that include this change: a tag on an older commit runs that commit's older script, which also pushes `sha-<commit>` with a new digest, and gets no Laya image. GitHub sends no push event when more than three tags are pushed at once, so push release tags one at a time (`git push origin vX.Y.Z`). The commit, tags and build time are baked into the image, and the container prints them as its first line at startup.
+Pushes to `main` and Git tags build the image for linux/amd64 and linux/arm64, run the test suite inside it with networking disabled on each platform and publish the tested image. GitHub publishes to `ghcr.io/medici-finance/assay-pr-agent`; GitLab uses the project's container registry. A `main` build publishes `sha-<commit>`, `main` and `latest`. A tag build publishes only the tag's own name (`vX.Y.Z`); a reserved or registry-incompatible Git tag (`main`, `latest`, `sha-…`, `git-ref-…`, or a name outside the registry tag grammar) is published as `git-ref-<hash>` instead, and the run's log prints the name it pushed (`<name>: digest: sha256:…`). A tag build never pushes `sha-<commit>`, `main` or `latest`, so `main` is the only publisher of `sha-<commit>`. Both image workflows queue per ref instead of cancelling, so a running build is never cut off; GitHub keeps only the newest pending run, so when several commits reach `main` during one build, only the newest is built, and an intermediate commit may have no `sha-<commit>` image. `main` and `latest` always end at the newest commit, and a release never depends on `sha-<commit>`: a tag build is its own build. Do not re-run an older `main` run after a newer one finished: it would point `main` and `latest` back at the older build; push a new commit instead. **Precondition: a tag ruleset.** Every tag push builds the tagged commit's own code, including its own copy of the workflow and of `ci/publish-image.sh`, with the package-write token. So the repository must limit tag pushes to maintainers: a ruleset (Settings → Rules → Rulesets) targeting **all tags**, not only `v*`, that restricts creations, updates and deletions to maintainers. A narrower ruleset leaves a way to publish from an unmerged commit, for example by force-moving an existing release tag or by pushing a tag outside `v*`. On GitLab, the same guarantee needs protected tags (`*`, allowed to create: Maintainers). Only tag commits that include this change: a tag on an older commit runs that commit's older script, which also pushes `sha-<commit>` with a new digest, and gets no Laya image. GitHub sends no push event when more than three tags are pushed at once, so push release tags one at a time (`git push origin vX.Y.Z`). The commit, tags and build time are baked into the image, and the container prints them as its first line at startup.
 
-Set the GitHub Actions repository variable `CONTAINER_RUNNER` to a Docker-capable Linux x64 runner label registered for this repository. The default is `ubuntu-latest`. GitLab uses its available untagged runners; the included Docker-in-Docker job requires a runner configured for privileged DinD with its TLS client certificate volume shared. Neither pipeline uses a Cursor API key.
+**Platforms and digests.** Each published name is one multi-platform image index with a linux/amd64 and a linux/arm64 image (and the build's provenance attestations, listed as `unknown/unknown`). `ci/publish-image.sh` builds both platforms in one `docker build`, runs the suite (and, for Laya, the smoke test) once per platform against the image it just built (`--pull never`), and pushes nothing unless every platform passes. The digest the run log prints (`<name>: digest: sha256:…`) and the one a pin carries is the index digest. A runtime that pulls `image@sha256:<index digest>` reads the index and fetches the image for its own architecture, so one pin serves amd64 and arm64 nodes and still names exactly one immutable build: the index lists each platform's image by its own digest, and none of them can change without changing the index digest. `docker buildx imagetools inspect <name>@sha256:<index digest>` lists them. Pin a platform's own digest only to force that platform. A digest from a build before this change is an amd64-only image.
+
+Set the GitHub Actions repository variable `CONTAINER_RUNNER` to a Docker-capable Linux runner label registered for this repository. The default is `ubuntu-latest`. Its Docker daemon must use the [containerd image store](https://docs.docker.com/engine/storage/containerd/) (the default for new Docker Engine 29 installations); on the classic store `docker build` refuses a multi-platform build before anything is pushed. Before the build, `ci/install-emulation.sh` registers QEMU for the platform the runner does not run natively, by running the `tonistiigi/binfmt` image (pinned by digest, the image `docker/setup-qemu-action` uses) as a privileged container. The registration is a host kernel setting that lasts until the host reboots, so on a self-hosted runner it outlasts the job. The emulated platform builds and tests several times slower; the Go tools are cross-compiled on the build host and Laya's ONNX export runs there once, so only the remaining steps run under emulation. To publish amd64 only, set the repository variable `IMAGE_PLATFORMS` to `linux/amd64`. GitLab uses its available untagged runners; the included Docker-in-Docker job requires a runner configured for privileged DinD with its TLS client certificate volume shared, and still publishes linux/amd64 only (it sets no `PLATFORMS`). Neither pipeline uses a Cursor API key.
 
 ### Laya classification service (optional)
 
 [`laya-service/`](laya-service/README.md) is a separate image that serves the open-weight [Laya](https://github.com/NandhaKishorM/laya) decision model over HTTP: `POST /v1/classify` answers typed `choice`, `yesno` and `score` questions about a text with a probability per option, on CPU, inside the cluster. The weights are baked into the image at build time and the pod needs no egress; Laya's hosted API is not used. Nothing in the reviewer calls it yet. In the cluster other pods in the `pr-agent` namespace reach it at `http://laya.pr-agent.svc:8080/v1/classify`; see [`k8s/README.md`](k8s/README.md#laya-classification-service).
 
-GitHub publishes it, for linux/amd64 only (the `k8s/laya` Deployment selects amd64 nodes), to `ghcr.io/medici-finance/assay-pr-agent-laya` (`.github/workflows/laya-container.yml`, through `ci/publish-image.sh`) the same way as the reviewer image: every push to `main` (`sha-<commit>`, `main`, `latest`) and every Git tag (the tag's own name only), so a release gets a matching Laya tag. The tag ruleset above applies to it too. Before it pushes, `ci/smoke-laya.sh` starts the built image without a network, waits for `/readyz` and checks one classification. A pull request that changes `laya-service/` or the Laya CI files gets the same build and smoke test on a hosted runner, without a push. The GitLab pipeline does not build it.
+GitHub publishes it, for linux/amd64 and linux/arm64, to `ghcr.io/medici-finance/assay-pr-agent-laya` (`.github/workflows/laya-container.yml`, through `ci/publish-image.sh`) the same way as the reviewer image: every push to `main` (`sha-<commit>`, `main`, `latest`) and every Git tag (the tag's own name only), so a release gets a matching Laya tag. The tag ruleset above applies to it too. Before it pushes, `ci/smoke-laya.sh` starts the built image without a network, waits for `/readyz` and checks one classification. Both images carry the same exported graph and weights, exported once on the build host; ONNX Runtime's library comes from the target platform's wheel, checked against the hash `laya-service/export/requirements.txt` pins for it. A pull request that changes `laya-service/` or the Laya CI files gets the same build and smoke test without a push, on a hosted amd64 runner and natively on a hosted arm64 runner (`ubuntu-24.04-arm`). The `k8s/laya` manifests still select amd64 nodes, because the build their `image:` line pins is amd64-only; see [`k8s/README.md`](k8s/README.md#laya-classification-service). The GitLab pipeline does not build it.
 
 ## Install
 

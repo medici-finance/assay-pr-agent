@@ -1,7 +1,8 @@
 name: Publish Laya service container
 # Built the way container.yml builds the reviewer image: every push to main and every tag,
-# through ci/publish-image.sh. A main build publishes sha-<commit>, main and latest; a tag
-# build publishes only the tag's own alias, so main is the only publisher of sha-<commit>.
+# through ci/publish-image.sh, for linux/amd64 and linux/arm64. A main build publishes
+# sha-<commit>, main and latest; a tag build publishes only the tag's own alias, so main is the
+# only publisher of sha-<commit>.
 on:
   push:
     branches: [main]
@@ -37,6 +38,21 @@ jobs:
           docker build --platform linux/amd64 -t laya-service:pr laya-service
           ci/smoke-laya.sh laya-service:pr
 
+  test-arm64:
+    if: github.event_name == 'pull_request'
+    # The same check on a hosted arm64 runner, natively: no emulation, no write token.
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and smoke-test
+        env:
+          SMOKE_PLATFORM: linux/arm64
+        run: |
+          docker build --platform linux/arm64 -t laya-service:pr laya-service
+          ci/smoke-laya.sh laya-service:pr
+
   publish:
     # Pushes reach this workflow only for main and tags (see on: above); no pull request
     # gets packages: write or the publishing runner.
@@ -44,11 +60,17 @@ jobs:
     runs-on: ${{ vars.CONTAINER_RUNNER || 'ubuntu-latest' }}
     permissions:
       contents: read
-      packages: write
+      packages: write # push the image to GHCR
+    env:
+      # One multi-platform image per name. The runner's Docker must use the containerd image
+      # store (README). Setting the IMAGE_PLATFORMS variable to linux/amd64 publishes amd64 only.
+      PLATFORMS: ${{ vars.IMAGE_PLATFORMS || 'linux/amd64,linux/arm64' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Register QEMU for the platforms the runner does not run natively
+        run: ci/install-emulation.sh
       - name: Build, test and publish to GHCR
         env:
           REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}

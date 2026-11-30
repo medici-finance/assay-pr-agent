@@ -2,6 +2,11 @@
 # checkpoint exported to ONNX, all baked in at build time. The running container needs no network.
 #
 # Build from the repository root:  docker build -f laya-service/Dockerfile -t laya-service laya-service
+#
+# Published for linux/amd64 and linux/arm64. The ONNX export runs on the build host's platform
+# (the graph and its weights do not depend on the CPU), so both images carry the same exported
+# model and an emulated arm64 build never runs PyTorch under QEMU. ONNX Runtime's library and
+# the service binary are built for the target platform.
 
 # Upstream laya source (Apache-2.0): its scripts/export_onnx.py writes the graph laya-go runs.
 ARG LAYA_COMMIT=bc8b1011aee51567f0a1c66bee03f1c00e72eb52
@@ -10,7 +15,7 @@ ARG LAYA_COMMIT=bc8b1011aee51567f0a1c66bee03f1c00e72eb52
 ARG LAYA_MODEL_REPO=convaiinnovations/laya
 ARG LAYA_MODEL_REVISION=55cf4c4ebb4ebe31b2550e8bdf3bd21b99753851
 
-FROM python:3.12-slim-trixie AS export
+FROM --platform=$BUILDPLATFORM python:3.12-slim-trixie AS export
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ARG LAYA_COMMIT
 ARG LAYA_MODEL_REPO
@@ -42,9 +47,20 @@ RUN mkdir /onnx \
 # A record of what this build exported, shipped beside the graph.
 WORKDIR /onnx
 RUN sha256sum laya.onnx laya.onnx.data > SHA256SUMS
-# ONNX Runtime's shared library, from the hash-pinned onnxruntime wheel installed above.
-RUN mkdir /ort \
-    && cp /venv/lib/python3.12/site-packages/onnxruntime/capi/libonnxruntime.so.* /ort/ \
+
+# ONNX Runtime's shared library for the target platform, from the onnxruntime wheel that
+# requirements.txt pins. Its entry lists the PyPI hash of every platform's wheel, so pip takes
+# the target's wheel and refuses any file whose hash is not listed there.
+FROM python:3.12-slim-trixie AS ort
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+COPY export/requirements.txt /build/
+RUN awk '/^onnxruntime==/ {keep=1; print; next} keep && /^ +--hash=/ {print; next} {keep=0}' \
+        /build/requirements.txt > /build/onnxruntime.txt \
+    && test "$(grep -c -- '--hash=sha256:' /build/onnxruntime.txt)" -gt 0 \
+    && python -m pip install --no-cache-dir --require-hashes --only-binary=:all: --no-deps \
+       --index-url https://pypi.org/simple --target /onnxruntime -r /build/onnxruntime.txt \
+    && mkdir /ort \
+    && cp /onnxruntime/onnxruntime/capi/libonnxruntime.so.* /ort/ \
     && test "$(find /ort -name 'libonnxruntime.so.*' | wc -l)" = 1 \
     && ln -s "$(basename /ort/libonnxruntime.so.*)" /ort/libonnxruntime.so
 
@@ -70,7 +86,7 @@ LABEL org.opencontainers.image.title="laya-service" \
       io.laya.model.repo="${LAYA_MODEL_REPO}" \
       io.laya.model.revision="${LAYA_MODEL_REVISION}" \
       io.laya.source.commit="${LAYA_COMMIT}"
-COPY --from=export /ort/ /opt/laya/lib/
+COPY --from=ort /ort/ /opt/laya/lib/
 COPY --from=export /checkpoint/rl_agent_config.json /opt/laya/checkpoint/
 COPY --from=export /checkpoint/tokenizer/ /opt/laya/checkpoint/tokenizer/
 COPY --from=export /onnx/ /opt/laya/onnx/

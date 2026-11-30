@@ -8,7 +8,7 @@ image=${1:?image to test}
 platform=${SMOKE_PLATFORM:-linux/amd64}
 checker_image=${SMOKE_CHECKER_IMAGE:-python:3.12-slim-trixie}
 here=$(cd "$(dirname "$0")" && pwd)
-container=$(docker run -d --platform "$platform" --network none --read-only --cap-drop ALL \
+container=$(docker run -d --pull never --platform "$platform" --network none --read-only --cap-drop ALL \
     --security-opt no-new-privileges:true "$image")
 trap 'docker logs "$container" >&2 || true; docker rm -f "$container" >/dev/null' EXIT
 docker run -i --rm --platform "$platform" --network "container:$container" --read-only \

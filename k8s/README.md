@@ -61,8 +61,10 @@ kubectl exec -n pr-agent deploy/pr-agent -c setup -- touch /state/.reauth
 
 ## Notes
 
-- Image: `ghcr.io/medici-finance/assay-pr-agent:main` (linux/amd64); `latest` is an
-  alias of `main`. Pin a digest or `sha-<commit>` tag for reproducible deployments.
+- Image: `ghcr.io/medici-finance/assay-pr-agent:main` (linux/amd64 and linux/arm64);
+  `latest` is an alias of `main`. Pin a digest or `sha-<commit>` tag for reproducible
+  deployments. A published digest is a multi-platform index: each node pulls the image
+  for its own architecture, so one pin works on amd64 and arm64 nodes.
 - If the GHCR package is private, uncomment `imagePullSecrets` and create the
   pull secret.
 - The three PVCs are `ReadWriteOnce`; the Deployment uses one replica and the
@@ -120,8 +122,8 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
   -d '{"state":"cleanup() ignores the error from os.Remove","questions":[{"id":"severity","type":"choice","instructions":"How severe is this review finding?","options":["nit","low","medium","high"]}]}'
 ```
 
-- Image: `ghcr.io/medici-finance/assay-pr-agent-laya` (public; linux/amd64 only;
-  the Deployment sets `nodeSelector: kubernetes.io/arch: amd64`), published by
+- Image: `ghcr.io/medici-finance/assay-pr-agent-laya` (public; linux/amd64 and
+  linux/arm64 since arm64 publishing began, amd64 only before), published by
   `.github/workflows/laya-container.yml` the same way as the reviewer image:
   every push to `main` (`main`, `latest`, `sha-<commit>`) and every Git tag
   (the tag's own name only, never `sha-<commit>`). The weights, ONNX Runtime and the
@@ -141,7 +143,12 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
   separate build of the tagged commit, so its digest differs from that
   commit's `sha-<commit>`. A Git tag that is reserved (`main`, `latest`,
   `sha-…`, `git-ref-…`) or not a valid registry tag is published as
-  `git-ref-<hash>` instead; use the name that line prints. A tag on a commit
+  `git-ref-<hash>` instead; use the name that line prints. The digest is the
+  image index, which resolves to the node's own architecture. The build pinned
+  now is amd64-only, so the Deployment and the calibration job set
+  `nodeSelector: kubernetes.io/arch: amd64`; once the pin names a
+  multi-platform build (`docker buildx imagetools inspect` lists both
+  platforms), you may remove both selectors to let pods run on arm64 nodes. A tag on a commit
   from before the Laya workflow built tags (whenever the tag is created) runs
   that commit's own workflow, which does not build Laya, so it has no Laya
   image under its name.
