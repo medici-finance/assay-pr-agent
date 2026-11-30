@@ -1,0 +1,182 @@
+# Optional: fit Laya's temperatures on this deployment's own findings. Not in
+# kustomization.yaml; apply it on its own once k8s/laya is running:
+#
+#   kubectl apply -n pr-agent -f k8s/laya/calibration-job.yaml
+#
+# The job reads /data/examples.jsonl (written by cursor-review-laya-examples, see
+# laya-service/README.md), asks the laya Service for each example's uncalibrated
+# probabilities, and writes /data/calibration.json, or nothing if the fit is refused
+# (exit 2). It does not install the result. An operator reads the report and the
+# file, then creates the laya-calibration ConfigMap that deployment.yaml mounts.
+#
+# Why a file and not a ConfigMap written by the job: writing a ConfigMap needs a
+# ServiceAccount token, a Role and a Kubernetes API server the pod can reach. Without
+# them, a compromised or misconfigured job can change nothing outside its volume, and
+# its only network destination is the laya pods. A new calibration changes every
+# score the service returns, so a person looking at the metrics before it goes live
+# is wanted anyway; the service reads the file only at start, so applying it means a
+# restart, which is an operator's act.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: laya-calibration
+  labels:
+    app.kubernetes.io/name: laya-calibrate
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi
+---
+# The questions the examples answer: the copy of laya-service/cmd/laya-calibrate/questions.json.
+# The id and labels must match what cursor-review-laya-examples writes ("kind", labels "defect"
+# and "style"). A calibration applies only to requests that ask this question: same type,
+# instructions, labels and descriptions (in either option order).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: laya-calibrate-questions
+  labels:
+    app.kubernetes.io/name: laya-calibrate
+data:
+  questions.json: |
+    [
+      {
+        "id": "kind",
+        "type": "choice",
+        "instructions": "What kind of code review finding is this?",
+        "options": [
+          "defect",
+          "style"
+        ],
+        "descriptions": {
+          "defect": "changes how the program behaves: wrong result, crash, data loss, security or availability problem",
+          "style": "naming, wording, formatting or structure only; behaviour is unchanged"
+        }
+      }
+    ]
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: laya-calibrate
+  labels:
+    app.kubernetes.io/name: laya-calibrate
+spec:
+  # Suspended until there are examples to fit. Run it once by hand with
+  #   kubectl -n pr-agent create job --from=cronjob/laya-calibrate laya-calibrate-now
+  # and set suspend: false for a weekly refit. Each run fits whatever
+  # /data/examples.jsonl holds: a refit learns something new only after a fresh
+  # export has been copied there (laya-service/README.md, Calibration).
+  suspend: true
+  schedule: "0 4 * * 1"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      # One retry. The deadline is the Job's, retries included, and a retry starts the
+      # collection again: one request at a time, each asking a choice in both orders
+      # (two forward passes), 20000 examples (--max-examples) take some 11 h, so 48 h
+      # leaves room for a whole second run.
+      backoffLimit: 1
+      activeDeadlineSeconds: 172800
+      ttlSecondsAfterFinished: 604800
+      # Exit 2 is a refusal (too few examples, or a fit that makes the held-out NLL
+      # worse) and exit 3 an error in the input or the service's answers: the same
+      # data would end the same way, so neither is retried. Exit 1 (the service
+      # unreachable or busy past the retries) is.
+      podFailurePolicy:
+        rules:
+          - action: FailJob
+            onExitCodes:
+              containerName: calibrate
+              operator: In
+              values: [2, 3]
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: laya-calibrate
+        spec:
+          restartPolicy: Never
+          # The image is published for linux/amd64 only.
+          nodeSelector:
+            kubernetes.io/arch: amd64
+          automountServiceAccountToken: false
+          # Service links give the pod LAYA_SERVICE_HOST and LAYA_SERVICE_PORT, so it
+          # reaches the Service by its cluster IP without DNS, which the network
+          # policy below does not allow.
+          enableServiceLinks: true
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            fsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: calibrate
+              # The laya image carries the job's binary; it does not load the model.
+              image: ghcr.io/medici-finance/assay-pr-agent-laya:main
+              imagePullPolicy: Always
+              command: ["/usr/local/bin/laya-calibrate"]
+              args:
+                - --examples=/data/examples.jsonl
+                - --questions=/etc/laya-calibrate/questions.json
+                - --out=/data/calibration.json
+                # One request at a time: the service runs one forward pass at once
+                # (LAYA_MAX_CONCURRENT=1) and the reviewer may be using it too.
+                - --concurrency=1
+              env:
+                - name: LAYA_ENDPOINT
+                  value: "http://$(LAYA_SERVICE_HOST):$(LAYA_SERVICE_PORT)"
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 64Mi
+                limits:
+                  cpu: 500m
+                  memory: 512Mi
+                  # The job holds its inputs in memory and refuses more than
+                  # --max-input-bytes (default 64 MiB) of them; raise both together.
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              volumeMounts:
+                - name: data
+                  mountPath: /data
+                - name: questions
+                  mountPath: /etc/laya-calibrate
+                  readOnly: true
+          volumes:
+            - name: data
+              persistentVolumeClaim:
+                claimName: laya-calibration
+            - name: questions
+              configMap:
+                name: laya-calibrate-questions
+---
+# The job may reach the laya pods on their port and nothing else: no DNS, no API
+# server, no internet. Nothing may connect to it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: laya-calibrate
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: laya-calibrate
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: laya
+      ports:
+        - protocol: TCP
+          port: 8080

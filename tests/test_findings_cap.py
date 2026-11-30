@@ -158,6 +158,41 @@ class RegularCommentSizeTests(unittest.TestCase):
             self.assertIn(f"Finding {n} ", comment)
         self.assertIn("check and history rows omitted from this comment", comment)
 
+    def test_verification_rows_leave_existing_evidence_and_comment_fit_intact(self):
+        finding = dict(self.finding(1, "A finding"), verification_status="confirmed")
+        report = self.report([finding], scanner_rows=40)
+        report.update(tier="max", delivered="max", context=[], passes=[],
+                      verification={"state": "filtered", "before": 1, "after": 1},
+                      max_input_tokens=60000, base_input_tokens=6000, estimated_input_tokens=2000)
+        summary = {"line": 1, "quote": "example()", "trigger": "X" * 80, "consequence": "Y" * 80}
+        decorated = dict(report, findings=[dict(finding, verification_summary=summary)])
+        complete = self.post(report)
+        self.assertIn("Verification details", self.post(decorated))
+        with patch.object(cli, "FORGE_COMMENT_BYTES", len(complete.encode("utf-8"))):
+            self.assertEqual(self.post(decorated), complete)
+        with patch.object(cli, "FORGE_COMMENT_BYTES", 1024):
+            expected = self.post(report)
+            actual = self.post(decorated)
+        self.assertIn("check and history rows omitted from this comment", expected)
+        self.assertGreater(expected.count("SC2086"), 0)
+        self.assertEqual(actual.count("SC2086"), expected.count("SC2086"))
+
+    def test_verification_rows_identify_findings_with_the_same_long_path_prefix(self):
+        prefix = "src/" + "directory/" * 11
+        original = dict(self.finding(1, "A finding"), verification_status="confirmed")
+        findings = [dict(original, path=prefix + path, verification_summary={
+            "line": 1, "quote": "example()", "trigger": trigger, "consequence": "Calls example"
+        }) for path, trigger in (("first.py", "First condition"), ("second.py", "Second condition"))]
+        report = self.report(findings, scanner_rows=0)
+        report.update(tier="max", delivered="max", context=[], passes=[],
+                      verification={"state": "filtered", "before": 2, "after": 2},
+                      max_input_tokens=60000, base_input_tokens=6000, estimated_input_tokens=2000)
+        comment = self.post(report)
+        self.assertIn(f"` {prefix}first.py `:1", comment)
+        self.assertIn(f"` {prefix}second.py `:1", comment)
+        self.assertIn("Verification details for finding 1 (head line 1). Trigger ` First condition `.", comment)
+        self.assertIn("Verification details for finding 2 (head line 1). Trigger ` Second condition `.", comment)
+
 
 class UpperBoundCommentTests(unittest.TestCase):
     def test_comment_posts_at_the_largest_cap_with_worst_case_text_in_every_tier(self):
@@ -166,9 +201,12 @@ class UpperBoundCommentTests(unittest.TestCase):
         self.assertEqual(cap, 12)
         findings = [dict(path=wide * 300 + f"/{n}.py", line=99999, end_line=99999, title=wide * 2000,
                          message=wide * 2000, severity="critical") for n in range(cap)]
+        summary = {"line": 99999, "quote": "example()", "trigger": wide * 80, "consequence": wide * 80}
+        verified = [dict(row, verification_status="confirmed", verification_summary=summary) for row in findings]
         for tier in cli.TIERS:
             with self.subTest(tier=tier):
-                report = {"provider": "cursor", "state": "degraded", "tier": tier, "findings": findings,
+                tier_findings = findings if tier == "regular" else verified
+                report = {"provider": "cursor", "state": "degraded", "tier": tier, "findings": tier_findings,
                           "checks": [], "omitted": [wide * 300] * 5, "degraded": [wide * 300] * 60,
                           "full_input_tokens": 999999, "max_input_tokens": 60000, "prompt_limit": 105000,
                           "base_input_tokens": 6000, "estimated_input_tokens": 59999, "max_findings": cap,

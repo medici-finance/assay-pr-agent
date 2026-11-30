@@ -95,6 +95,87 @@ kubectl exec -n pr-agent deploy/pr-agent -c setup -- touch /state/.reauth
   the setup port with your own Traefik `IngressRoute` (limit it to the Traefik
   namespace).
 
+## Laya classification service
+
+`k8s/laya/` is an optional, separate Kustomization for the
+[Laya service](../laya-service/README.md): typed `choice`, `yesno` and `score`
+questions about a text, answered on CPU in the cluster with a probability per
+option. It is not listed in `k8s/kustomization.yaml`, so Flux does not apply it
+unless you add it. Apply it after `pr-agent.yaml` has created the namespace:
+
+```sh
+kubectl apply -k k8s/laya
+kubectl -n pr-agent rollout status deploy/laya
+```
+
+Other pods in the `pr-agent` namespace call it at:
+
+```
+http://laya.pr-agent.svc:8080/v1/classify
+```
+
+```sh
+kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
+  http://laya.pr-agent.svc:8080/v1/classify -H 'Content-Type: application/json' \
+  -d '{"state":"cleanup() ignores the error from os.Remove","questions":[{"id":"severity","type":"choice","instructions":"How severe is this review finding?","options":["nit","low","medium","high"]}]}'
+```
+
+- Image: `ghcr.io/medici-finance/assay-pr-agent-laya` (public; linux/amd64 only;
+  the Deployment sets `nodeSelector: kubernetes.io/arch: amd64`), published by
+  `.github/workflows/laya-container.yml` from `main` only. The weights, ONNX Runtime and the
+  exported graph are in the image; the pod downloads nothing.
+- The image is pinned once, on the `image:` line in `k8s/laya/deployment.yaml`,
+  as a published build's `sha-<commit>` tag plus its digest
+  (`…-laya:sha-<commit>@sha256:<digest>`). `kubectl apply -k` and a plain
+  `kubectl apply -f` therefore run the same immutable image. A newer build is
+  a changed pod template, so applying it rolls the pod. To move to a newer
+  build, take its full commit sha and digest (every publish's run log prints
+  `sha-<commit>: digest: sha256:…`; the registry has them too), replace that
+  line, and apply. Change the tag and the digest together, from the same
+  publish: the runtime pulls by digest and ignores the tag, so a new tag on an
+  old digest still runs the old build.
+
+  ```sh
+  kubectl apply -k k8s/laya
+  ```
+- No authentication. The `laya` NetworkPolicy admits only pods of the
+  `pr-agent` namespace, on port 8080, and denies all egress, DNS included.
+  NetworkPolicy does not filter the kubelet's probes from the node.
+- `pr-agent-egress` blocks private ranges, which include the pod and Service
+  networks, so `pr-agent-to-laya` adds one egress rule for the `pr-agent` pods,
+  on port 8080 only. It names the `laya` pods by `podSelector`, which matches
+  on CNIs that apply egress policy after Service DNAT (Cilium, Calico). A CNI
+  that applies it before DNAT sees the Service's ClusterIP instead, and this
+  example ships no rule for that. A rule for a ClusterIP outlives the Service.
+  If the Service is deleted and its address is reused by another Service, the
+  reviewer pods could reach that Service on 8080. On such a CNI, add your own
+  egress rule for the `pr-agent` pods: an `ipBlock` of the laya Service's
+  ClusterIP (`/32`, or `/128` for IPv6), on TCP 8080 only. Keep it outside
+  this directory, and remove it before you delete or recreate the Service.
+  Cilium, which the production cluster runs, does not need it.
+  A client in another namespace (for example
+  `pr-agent-isolated`) needs a `namespaceSelector` entry in the `laya` ingress
+  rule and an egress rule of its own.
+- Resources: requests 2 CPU and 3Gi, limits 4 CPU and 4Gi, with
+  `LAYA_THREADS=3` (one CPU left for the HTTP server and the probes).
+  Measured locally the process holds 1.5 GiB after short
+  requests and 2.4 GiB after the largest request the defaults admit. A short
+  finding takes well under a second; eight questions over a state that fills
+  the 512-token window took up to about 20 seconds. `LAYA_MAX_CONCURRENT=1`
+  runs one forward pass at a time; up to `LAYA_MAX_QUEUE=4` more requests wait
+  up to `LAYA_REQUEST_TIMEOUT_SECONDS` for it, and any beyond that get `503`
+  at once.
+- `/healthz` (liveness) answers as soon as the process serves HTTP; `/readyz`
+  (readiness) once the model is loaded, about 3 seconds after start. A startup
+  probe on `/readyz` gives the load 2 minutes and restarts a container whose
+  load hangs.
+- `terminationGracePeriodSeconds: 90` covers the 5 s drain plus the longest
+  request (10 s body read, slot wait and inference at 30 s each) plus 5 s:
+  80 s. Raise it with `LAYA_REQUEST_TIMEOUT_SECONDS`.
+- Runs as UID 65532 with a read-only root filesystem, no capabilities and the
+  `RuntimeDefault` seccomp profile, within the namespace's `restricted` Pod
+  Security level. It needs no writable volume.
+
 ## Isolated reviewer and shepherd
 
 Use the standalone `k8s/isolated` Kustomization for the separate setup,
