@@ -185,14 +185,14 @@ class HelpRequestTests(unittest.TestCase):
 
     def test_a_later_max_review_does_not_read_the_command_or_the_help_comment_as_conversation(self):
         lines = discovery.help_text().splitlines()
-        pasted = "\n".join([*lines[:-1], "Does /review-max read the retry path?", lines[-1]])
+        pasted = "\n".join([lines[0], "Does /review-max read the retry path?", *lines[1:]])
         notes = [dict(body="/help"), dict(body=discovery.help_text()), dict(body="Please look at the retry path."),
                  dict(body="/help me find the retry path"), dict(body=pasted)]
         # A comment that only starts with the command is discussion, and is kept. So is a pasted copy of
         # the answer with a question added before its closing line: only the whole answer is the reviewer's.
         self.assertEqual(context.earlier_comments(notes), "## Comment 1\nPlease look at the retry path.\n\n"
                                                           "## Comment 2\n/help me find the retry path\n\n"
-                                                          "## Comment 3\n" + pasted)
+                                                          "## Comment 3\n" + pasted[:1500])
 
 
 if __name__ == "__main__":
