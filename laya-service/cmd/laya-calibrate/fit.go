@@ -90,11 +90,17 @@ func split(examples []*example, nOptions int, fraction float64, seed uint64) (tr
 			}
 		}
 	}
-	// move flips text to the other side if no label it carries is left without its current side.
-	move := func(text string) bool {
+	// move flips text to the other side for label target, if no label it carries is left without
+	// its current side and no other label is taken past twice its share of held-out examples.
+	move := func(text string, target int) bool {
 		n := perLabel(text)
 		for l, c := range n {
 			if c > 0 && ((out[text] && heldTexts[l] == 1) || (!out[text] && trained[l] == 1)) {
+				return false
+			}
+			// Into the holdout, a text may take its own label past its share (that is the
+			// point of the move), and another label it carries to at most twice its share.
+			if c > 0 && !out[text] && l != target && held[l]+c > 2*want[l] {
 				return false
 			}
 		}
@@ -105,9 +111,11 @@ func split(examples []*example, nOptions int, fraction float64, seed uint64) (tr
 			if out[text] {
 				heldTexts[l]--
 				trained[l]++
+				held[l] -= c
 			} else {
 				heldTexts[l]++
 				trained[l]--
+				held[l] += c
 			}
 		}
 		out[text] = !out[text]
@@ -126,7 +134,7 @@ func split(examples []*example, nOptions int, fraction float64, seed uint64) (tr
 					break
 				}
 				if out[text] != wantOut && perLabel(text)[l] > 0 {
-					move(text)
+					move(text, l)
 				}
 			}
 		}
@@ -248,7 +256,6 @@ func fit(examples []*example, questions map[string]calibration.QuestionSpec, o o
 	return cal, problems
 }
 
-// missingLabels names the options with no example in holdout or none in train.
 // missingFrom names the options with no example in set, in option order; nil for none.
 func missingFrom(set []*example, labels []string) []string {
 	seen := make([]bool, len(labels))

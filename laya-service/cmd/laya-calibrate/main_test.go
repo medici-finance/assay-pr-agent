@@ -962,3 +962,38 @@ func TestAnEmptyHoldoutStillRefuses(t *testing.T) {
 		t.Errorf("problems %v", problems)
 	}
 }
+
+func TestARepairMoveDoesNotDragAnotherLabelFarPastItsShare(t *testing.T) {
+	// B's two texts are shared with C, carrying 200 and 95 of C's 300 examples (C's share is 90).
+	// Holding the first out for B's sake would take two thirds of C out of training; the second
+	// keeps C within twice its share, so that one is moved.
+	var names []string
+	for i := range 200 {
+		names = append(names, fmt.Sprint("shared text ", i))
+	}
+	slices.SortFunc(names, func(a, b string) int { return strings.Compare(splitKey(1, a), splitKey(1, b)) })
+	var xs []*example
+	add := func(text string, label, n int) {
+		for range n {
+			xs = append(xs, &example{record: record{Text: text}, label: label})
+		}
+	}
+	add(names[0], 1, 1)
+	add(names[0], 2, 200)
+	add(names[1], 1, 1)
+	add(names[1], 2, 95)
+	add(names[2], 2, 5)
+	train, holdout := split(xs, 3, 0.3, 1)
+	held := 0
+	for _, x := range holdout {
+		if x.label == 2 {
+			held++
+		}
+	}
+	if held > 2*90 {
+		t.Errorf("%d of C's 300 examples held out (train %d); a repair move took C far past its share", held, len(train))
+	}
+	if missing := missingFrom(holdout, []string{"A", "B", "C"}); fmt.Sprint(missing) != "[A]" {
+		t.Errorf("missing from the holdout %v; B gets its held-out text from the smaller one", missing)
+	}
+}

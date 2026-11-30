@@ -399,8 +399,12 @@ LAYA_README = Path(__file__).resolve().parent.parent / "laya-service" / "README.
 # CI runs the tests inside the reviewer image, which carries tests/ and k8s/ but not laya-service/.
 @unittest.skipUnless(LAYA_README.is_file(), "laya-service/ is not next to the tests")
 class ReadmeTests(unittest.TestCase):
-    def run_block(self, failing, job="absent"):
-        """Run the README's copy-and-fit block under sh with a stub kubectl; return its calls."""
+    def run_block(self, failing, job="absent", active="", result="Complete", code=None):
+        """Run the README's copy-and-fit block under sh with a stub kubectl; return its calls.
+
+        job is an earlier laya-calibrate-now (absent, running, complete, failed), active the
+        CronJob's active jobs, result the new job's final condition; code, when given, is the
+        exit status the block must end with."""
         readme = LAYA_README.read_text()
         start = readme.index("```sh\nkubectl apply -n pr-agent -f k8s/laya/calibration-job.yaml")
         block = readme[start + len("```sh\n"):readme.index("```", start + 5)]
@@ -409,19 +413,30 @@ class ReadmeTests(unittest.TestCase):
             stub.write_text(f"""#!/bin/sh
 echo "$*" >> {tmp}/calls
 case "$*" in *"$FAIL"*) exit 1;; esac
-# An earlier laya-calibrate-now job: absent, running, or finished.
-case "$*" in *"get job laya-calibrate-now"*)
-  case "$JOB" in absent) exit 1;; running) exit 0;; complete) echo Complete; exit 0;; failed) echo Failed; exit 0;; esac;;
+case "$*" in
+  *"get cronjob laya-calibrate"*) echo "$ACTIVE"; exit 0;;
+  *"get job laya-calibrate-now --ignore-not-found -o name"*)
+    [ -e created ] || [ "$JOB" != absent ] && echo job.batch/laya-calibrate-now; exit 0;;
+  *"get job laya-calibrate-now"*)
+    # Before this run's job exists, the earlier one's state; after, the new one's result.
+    if [ -e created ]; then echo "$RESULT"; else
+      case "$JOB" in running) ;; complete) echo Complete;; failed) echo Failed;; esac; fi
+    exit 0;;
+  *"create job"*) touch created; exit 0;;
+  *"delete job"*) JOB=absent; exit 0;;
 esac
 exit 0
 """)
             stub.chmod(0o755)
-            subprocess.run(["sh", "-c", block], cwd=tmp, capture_output=True, timeout=30,
-                           env={**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}", "FAIL": failing, "JOB": job})
+            done = subprocess.run(["sh", "-c", block], cwd=tmp, capture_output=True, timeout=30, text=True,
+                                  env={**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}", "FAIL": failing,
+                                       "JOB": job, "ACTIVE": active, "RESULT": result})
+            if code is not None:
+                self.assertEqual(done.returncode, code, done.stderr)
             return (Path(tmp) / "calls").read_text()
 
     def test_the_job_starts_only_after_every_copy_step_succeeded(self):
-        calls = self.run_block(failing="no-such-step")
+        calls = self.run_block(failing="no-such-step", code=0)
         self.assertIn("create job --from=cronjob/laya-calibrate", calls)
         self.assertNotIn("delete job", calls)  # none was there
         # A finished earlier job of the same name is gone before the copy, so its report cannot be
@@ -431,10 +446,17 @@ exit 0
             self.assertLess(calls.index("delete job laya-calibrate-now --cascade=foreground --wait"),
                             calls.index("exec -i laya-calibration-files"), state)
             self.assertIn("create job", calls, state)
-        calls = self.run_block(failing="no-such-step", job="running")
-        self.assertNotIn("delete job", calls)
+        for kwargs in ({"job": "running"}, {"active": "laya-calibrate-29012345"}):
+            # A run still going, by hand or on the schedule: nothing is touched, and the block fails.
+            calls = self.run_block(failing="no-such-step", code=1, **kwargs)
+            self.assertNotIn("delete job", calls, kwargs)
+            self.assertNotIn("cursor-review-laya-examples", calls, kwargs)
+            self.assertNotIn("create job", calls, kwargs)
+        # A failed lookup is not "no earlier job": the block stops.
+        calls = self.run_block(failing="get job laya-calibrate-now --ignore-not-found", code=1)
         self.assertNotIn("cursor-review-laya-examples", calls)
-        self.assertNotIn("create job", calls)
+        # The block's status is the fit's: a job that ends Failed (a refusal, or every retry) fails it.
+        self.run_block(failing="no-such-step", result="Failed", code=1)
         calls = self.run_block(failing="no-such-step")
         self.assertLess(calls.index("create job"), calls.index("logs -f"))
         # The helper pod lets go of the volume before the job needs it (a ReadWriteOnce claim
@@ -443,7 +465,7 @@ exit 0
         self.assertLess(helper_gone, calls.index("create job"))
         for step in ("cursor-review-laya-examples", "wait --for=condition=Ready", "exec -i laya-calibration-files",
                      "create job"):
-            calls = self.run_block(failing=step)
+            calls = self.run_block(failing=step, code=1)
             self.assertIn(step, calls)  # the step was reached, and failed
             self.assertNotIn("logs -f", calls, step)
             if step != "create job":

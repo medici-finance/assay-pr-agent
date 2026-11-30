@@ -296,7 +296,7 @@ Each question's examples are split per option into a training part and a held-ou
 posted in the same words on several changes, under either label, is never on both sides. Texts
 are held out, in the order of a hash of `--seed` (default 1) and the text, while every label they
 carry stays within its share and keeps a text to train on; then any label left without one side
-gets a text moved there, if no other label loses that side. The same examples give the same
+gets a text moved there, if no other label loses that side or goes past twice its share. The same examples give the same
 split whatever their order. `T` is the value in [0.1, 10] that minimises the training NLL, found by golden-section
 search on `log T` (for one order the NLL is convex in `1/T`, so there is one minimum; for the
 average of two orders it is not guaranteed, but the two answer alike up to the order bias). The
@@ -358,14 +358,20 @@ kubectl apply -n pr-agent -f k8s/laya/calibration-job.yaml
   trap 'exit 130' INT TERM
   kubectl -n pr-agent delete pod laya-calibration-files --ignore-not-found
   # An earlier job's report would read as this run's, and its pod may still hold the volume:
-  # remove a finished one; stop, cancelling nothing, while one still runs.
-  if kubectl -n pr-agent get job laya-calibrate-now >/dev/null 2>&1; then
-    case "$(kubectl -n pr-agent get job laya-calibrate-now \
-        -o jsonpath='{range .status.conditions[?(@.status=="True")]}{.type}{"\n"}{end}')" in
+  # remove a finished one; stop, cancelling nothing, while one still runs. The lookups are plain
+  # assignments so that set -e stops the block when one fails, rather than read it as "none".
+  earlier="$(kubectl -n pr-agent get job laya-calibrate-now --ignore-not-found -o name)"
+  if [ -n "$earlier" ]; then
+    state="$(kubectl -n pr-agent get job laya-calibrate-now \
+      -o jsonpath='{range .status.conditions[?(@.status=="True")]}{.type}{"\n"}{end}')"
+    case "$state" in
       *Complete*|*Failed*) kubectl -n pr-agent delete job laya-calibrate-now --cascade=foreground --wait ;;
       *) echo "laya-calibrate-now is still running: wait for it, or delete it yourself" >&2; exit 1 ;;
     esac
   fi
+  # A scheduled run uses the same volume and files.
+  active="$(kubectl -n pr-agent get cronjob laya-calibrate -o jsonpath='{.status.active[*].name}')"
+  if [ -n "$active" ]; then echo "a laya-calibrate run is active ($active): wait for it" >&2; exit 1; fi
   umask 077
   kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- cursor-review-laya-examples > examples.jsonl
   kubectl -n pr-agent run laya-calibration-files --restart=Never --image=busybox:1.37 \
@@ -376,6 +382,11 @@ kubectl apply -n pr-agent -f k8s/laya/calibration-job.yaml
   kubectl -n pr-agent delete pod laya-calibration-files --wait
   kubectl -n pr-agent create job --from=cronjob/laya-calibrate laya-calibrate-now
   kubectl -n pr-agent logs -f --pod-running-timeout=5m job/laya-calibrate-now
+  # The log ends with one pod; the job may retry. Wait for its last word, and end with it.
+  until result="$(kubectl -n pr-agent get job laya-calibrate-now \
+      -o jsonpath='{.status.conditions[?(@.status=="True")].type}')" &&
+    case "$result" in *Complete*|*Failed*) true ;; *) false ;; esac; do sleep 30; done
+  case "$result" in *Complete*) ;; *) echo "laya-calibrate-now failed: no calibration to install" >&2; exit 1 ;; esac
 )
 ```
 
@@ -384,7 +395,7 @@ then install it:
 
 ```sh
 kubectl -n pr-agent create configmap laya-calibration --from-file=calibration.json \
-  --dry-run=client -o yaml | kubectl apply --server-side -f -  # no 256 KiB last-applied annotation
+  --dry-run=client -o yaml | kubectl apply --server-side --force-conflicts -f -  # no 256 KiB annotation
 kubectl -n pr-agent rollout restart deploy/laya
 ```
 
