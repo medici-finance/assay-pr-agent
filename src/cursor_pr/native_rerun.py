@@ -95,15 +95,19 @@ def enqueue(state, item):
                          (project, number, comment)).fetchone()
         if row and row[0] == "failed":
             return "the previous rerun failed; use /review to request a fresh review"
-        return "this check already has a recorded rerun"
+        return "this check already has a recorded rerun; use /review to request a fresh review"
 
 
 def still_authorized(database, project, job):
     if project.provider != "github" or project.requester_policy != ALLOWLIST:
         return False  # Only the numeric requester list authorizes a native rerun.
-    with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
-        row = db.execute("SELECT actor,app,installation,repository FROM native_reruns WHERE project=? AND number=? AND comment=?",
-                         job).fetchone()
+    try:
+        with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            row = db.execute("SELECT actor,app,installation,repository FROM native_reruns WHERE project=? AND number=? AND comment=?",
+                             job).fetchone()
+    except sqlite3.Error as error:
+        # A busy queue (the webhook adapter may hold its write lock) is not a denial.
+        raise RevalidationUnavailable from error
     try:
         return (row is not None and row[0] in project.requesters and row[1:3] == configured_scope()
                 and row[3] == current_repository_id(project))
@@ -121,19 +125,34 @@ def current_repository_id(project):
                              headers={"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json"},
                              follow_redirects=False, timeout=5)
         response.raise_for_status()
-        key = response.json()["id"]
+        try:
+            body = response.json()
+        except ValueError as error:
+            # Not GitHub's answer, for example a proxy's error page.
+            raise RevalidationUnavailable from error
+        key = body["id"]
         return key if positive(key) else None
     except httpx.HTTPStatusError as error:
         response = error.response
         if (response.status_code == 429 or response.status_code >= 500
-                or (response.status_code == 403 and
-                    ("Retry-After" in response.headers or response.headers.get("X-RateLimit-Remaining") == "0"))):
+                or (response.status_code == 403 and secondary_limit(response))):
             raise RevalidationUnavailable from error
         return None
     except (ReviewError, httpx.RequestError, OSError) as error:
         raise RevalidationUnavailable from error
     except (ValueError, KeyError, TypeError):
         return None
+
+
+def secondary_limit(response):
+    """GitHub's rate limits answer 403, sometimes without Retry-After, naming the limit in the body."""
+    if "Retry-After" in response.headers or response.headers.get("X-RateLimit-Remaining") == "0":
+        return True
+    try:
+        message = response.json().get("message", "")
+    except (ValueError, AttributeError):
+        return False
+    return isinstance(message, str) and "rate limit" in message.casefold()
 
 
 def configured_scope():

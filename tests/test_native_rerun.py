@@ -204,6 +204,38 @@ class NativeRerunTests(unittest.TestCase):
         self.assertIn("use /review", native_rerun.enqueue(self.state, item))
         self.assertIsNone(self.jobs.next())
 
+    def test_transient_lookup_and_queue_faults_are_retried_not_denied(self):
+        import sqlite3
+        native_rerun.enqueue(self.state, self.request())
+        request = httpx.Request("GET", "https://api.github.com/repos/acme/repo")
+        secondary = httpx.Response(403, request=request,
+                                   json={"message": "You have exceeded a secondary rate limit. Please wait."})
+        proxy_page = httpx.Response(200, text="<html>Bad gateway</html>", request=request)
+        scope = {native_rerun.APP_ID: "16", native_rerun.INSTALL_ID: "17"}
+        with patch.dict(os.environ, scope), patch.object(native_rerun, "reviewer_token", return_value="fixture"):
+            for response in (secondary, proxy_page):
+                with self.subTest(status=response.status_code), \
+                     patch.object(native_rerun.httpx, "get", return_value=response), \
+                     self.assertRaises(native_rerun.RevalidationUnavailable):
+                    native_rerun.still_authorized(self.jobs.path, self.project, self.job)
+            # A plain refusal is still a denial.
+            denied = httpx.Response(403, request=request, json={"message": "Resource not accessible by integration"})
+            with patch.object(native_rerun.httpx, "get", return_value=denied):
+                self.assertFalse(native_rerun.still_authorized(self.jobs.path, self.project, self.job))
+            with patch.object(native_rerun.sqlite3, "connect", side_effect=sqlite3.OperationalError("database is locked")), \
+                 self.assertRaises(native_rerun.RevalidationUnavailable):
+                native_rerun.still_authorized(self.jobs.path, self.project, self.job)
+
+    def test_a_consumed_rerun_points_the_caller_at_review(self):
+        import sqlite3
+        item = self.request()
+        native_rerun.enqueue(self.state, item)
+        with sqlite3.connect(self.jobs.path) as db:
+            db.execute("UPDATE requests SET status='reviewed'")
+        message = native_rerun.enqueue(self.state, item)
+        self.assertIn("recorded rerun", message)
+        self.assertIn("/review", message)
+
     def test_temporary_repository_lookup_waits_for_next_cycle_without_starving_comments(self):
         item = self.request()
         native_rerun.enqueue(self.state, item)
