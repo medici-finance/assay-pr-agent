@@ -643,6 +643,9 @@ func TestTheFileCountsEachLabelSource(t *testing.T) {
 }
 
 func TestAnUnwritableOutStopsBeforeAnyRequest(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission bits do not stop root")
+	}
 	h := newHarness(t, 50)
 	locked := filepath.Join(h.dir, "locked")
 	if err := os.Mkdir(locked, 0o500); err != nil {

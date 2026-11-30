@@ -27,6 +27,7 @@ HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
 # only it.
 HELPER="laya-calibration-files-$(date +%s)-$$"
 TMP=""
+RENDERED=""
 HELPER_STARTED=""
 HELD=""  # the UID of a Job this start created suspended and has not released yet
 
@@ -50,6 +51,7 @@ cleanup() {
 	# A start that failed after taking the name gives it back.
 	[ -z "$HELD" ] || delete_job "$HELD" >/dev/null 2>&1 || true
 	[ -z "$TMP" ] || rm -f "$TMP"
+	[ -z "$RENDERED" ] || rm -f "$RENDERED" "$RENDERED.suspended"
 }
 
 usage() {
@@ -106,26 +108,36 @@ start() {
 	# Take the name: created suspended, the Job holds it while the examples are copied, and a
 	# second start fails here, before it changes anything.
 	# (Through files: a failed step in a pipeline would go unseen without pipefail.)
-	rendered=$(mktemp ./job.json.XXXXXX)
-	k create job "$JOB" --from=cronjob/laya-calibrate --dry-run=client -o json >"$rendered"
-	k patch --local -f "$rendered" --type merge -p '{"spec":{"suspend":true}}' -o json >"$rendered.suspended"
-	if ! k create -f "$rendered.suspended"; then
-		rm -f "$rendered" "$rendered.suspended"
+	RENDERED=$(mktemp ./job.json.XXXXXX)
+	k create job "$JOB" --from=cronjob/laya-calibrate --dry-run=client -o json >"$RENDERED"
+	k patch --local -f "$RENDERED" --type merge -p '{"spec":{"suspend":true}}' -o json >"$RENDERED.suspended"
+	# The UID from the create itself: no lookup can fail between taking the name and knowing
+	# what the cleanup gives back.
+	if ! HELD=$(k create -f "$RENDERED.suspended" -o jsonpath='{.metadata.uid}'); then
+		HELD=""
 		echo "could not create $JOB: another start may hold it" >&2
 		exit 1
 	fi
-	rm -f "$rendered" "$rendered.suspended"
-	uid=$(k get job "$JOB" -o jsonpath='{.metadata.uid}')
-	test -n "$uid"
-	HELD=$uid
+	if [ -z "$HELD" ]; then
+		echo "the create of $JOB answered no UID; delete it by hand if it exists" >&2
+		exit 1
+	fi
+	uid=$HELD
+	rm -f "$RENDERED" "$RENDERED.suspended"
+	RENDERED=""
 	helper_up
 	n=$(wc -c <"$TMP")
 	n=$((n))
 	k exec -i "$HELPER" -- sh -c "umask 077 && cat > /data/examples.jsonl.tmp && test \$(wc -c < /data/examples.jsonl.tmp) -eq $n && mv -f /data/examples.jsonl.tmp /data/examples.jsonl" <"$TMP"
 	# Let go of the volume before the job mounts it: a ReadWriteOnce claim attaches to one node.
 	k delete pod "$HELPER" --wait
-	k patch job "$JOB" --type merge -p '{"spec":{"suspend":false}}'
+	# Released before the patch, so a signal after it cannot have the cleanup delete a running
+	# fit; a patch that fails gives the name back here instead.
 	HELD=""
+	if ! k patch job "$JOB" --type merge -p '{"spec":{"suspend":false}}'; then
+		delete_job "$uid" || echo "could not delete the suspended $JOB ($uid): delete it by hand" >&2
+		exit 1
+	fi
 	mv -f "$TMP" examples.jsonl
 	TMP=""
 	printf '%s %s\n' "$NS" "$uid" >calibration-job

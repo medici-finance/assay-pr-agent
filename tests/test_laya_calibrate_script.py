@@ -28,12 +28,11 @@ case "$*" in
   *"cat /data/"*"/calibration.json"*) printf '%s' "${STUB_FILE%"$STUB_CUT"}";;
   *"wc -c < /data/"*"/calibration.json"*) printf '%s' "$STUB_FILE" | wc -c;;
   *"get job laya-calibrate-now --ignore-not-found"*) printf '%s' "$STUB_OLD";;
-  *"get job laya-calibrate-now -o jsonpath={.metadata.uid}"*) printf '%s' "$STUB_NEW";;
   *"get jobs -l app.kubernetes.io/name=laya-calibrate"*) printf '%s' "$STUB_UNFINISHED";;
   *"get pods -l app.kubernetes.io/name=laya-calibrate"*) printf '%s' "$STUB_PODS";;
   *"create job laya-calibrate-now --from=cronjob/laya-calibrate --dry-run=client -o json"*) echo '{"kind":"Job"}';;
   *"patch --local"*) echo '{"kind":"Job","spec":{"suspend":true}}';;
-  *"create -f ./job.json"*) [ "$STUB_TAKEN" = 1 ] && exit 1;;
+  *"create -f ./job.json"*) [ "$STUB_TAKEN" = 1 ] && exit 1; printf '%s' "$STUB_NEW";;
   *"delete --raw"*) for f; do :; done; cat "$f" > "$CALLS.body";;
   *"get configmap laya-calibration --ignore-not-found -o name"*) [ "$STUB_CM" = absent ] || echo configmap/laya-calibration;;
   *"--dry-run=client -o json"*) echo '{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"laya-calibration"},"data":{}}';;
@@ -144,6 +143,22 @@ class CalibrateScriptTests(unittest.TestCase):
             self.assertNotIn("calibration-job", left, step)
             if self.has(calls, " run laya-calibration-files-"):
                 self.assertTrue(self.has(calls, f"delete pod {self.helper(calls)}"), step)
+
+    def test_the_held_job_is_known_from_its_create(self):
+        # The UID comes from the create itself: no separate lookup can fail between taking the
+        # name and knowing what to give back.
+        calls, _, _ = self.run_script("start")
+        self.assertTrue(self.has(calls, "create -f ./job.json") and "-o jsonpath={.metadata.uid}" in
+                        calls[self.index(calls, "create -f ./job.json")])
+        self.assertFalse(self.has(calls, "get job laya-calibrate-now -o jsonpath={.metadata.uid}"))
+        # A create that answers no UID gives nothing to hold: refused.
+        calls, _, _ = self.run_script("start", code=1, new="")
+        self.assertFalse(self.has(calls, "exec -i"))
+
+    def test_a_failed_render_leaves_no_files(self):
+        for step in ("--dry-run=client -o json", "patch --local"):
+            _, _, left = self.run_script("start", code=1, fail=step)
+            self.assertFalse([n for n in left if n.startswith("job.json")], step)
 
     def test_a_failed_step_before_the_lock_changes_nothing(self):
         for step in ("apply -f", "get jobs -l", "get pods -l", "cursor-review-laya-examples",

@@ -374,7 +374,8 @@ The fit is always the Job `laya-calibrate-now`. Kubernetes refuses to create a s
 name while one exists, and that refusal is the lock between operators. Each Job writes its
 result under a directory named by its own UID (`/data/<uid>/calibration.json`, from the pod's
 `batch.kubernetes.io/controller-uid` label, so Kubernetes 1.27 or later), so `fetch` reads exactly
-the result of the Job it names, whatever ran since. Each action stops at its first failed step
+the result of the Job it names, whatever ran since. A scheduled run's result stays under its own UID too; the script
+fetches only `laya-calibrate-now`'s. Each action stops at its first failed step
 and changes nothing after it:
 
 - `start` applies the manifest and stops, cancelling nothing, while a scheduled run or any

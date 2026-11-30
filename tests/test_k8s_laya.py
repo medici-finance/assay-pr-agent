@@ -197,8 +197,7 @@ class LayaManifestTests(unittest.TestCase):
         (uid,) = [e for e in container["env"] if e["name"] == "JOB_UID"]
         self.assertEqual(uid["valueFrom"]["fieldRef"]["fieldPath"],
                          "metadata.labels['batch.kubernetes.io/controller-uid']")
-        names = [e["name"] for e in container["env"]]
-        self.assertLess(names.index("JOB_UID"), len(names))
+
         self.assertTrue(args["--questions"].startswith(mounts["questions"]["mountPath"] + "/"))
 
     def test_pods_land_on_amd64_nodes_only(self):
