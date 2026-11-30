@@ -129,6 +129,31 @@ class ReportedModelTests(unittest.TestCase):
         self.assertEqual(engine.reported_models(json.dumps({"type": "result", "result": "{}"})), [])
 
 
+class InvokeTests(unittest.TestCase):
+    """What one provider call reports, through the real `invoke` with a stubbed Claude Code CLI."""
+
+    def call(self, answer, usage):
+        out = json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": answer,
+                          "usage": {"input_tokens": 3}, "modelUsage": usage}).encode()
+        completed = engine.subprocess.CompletedProcess(["claude"], 0, out, b"")
+        with patch.object(engine.shutil, "which", return_value="/usr/bin/claude"), \
+             patch.object(engine.subprocess, "run", return_value=completed), \
+             patch.dict("os.environ", {"REVIEW_PROVIDER": "claude", "ANTHROPIC_API_KEY": "k", "REVIEW_AUTH_MODE": "api-key"}):
+            return engine.invoke("prompt", None, {})
+
+    def test_every_reported_model_is_kept_and_the_footer_counts_past_four(self):
+        names = [f"claude-model-{n}" for n in range(5)]
+        result = self.call("review:\n  key_issues_to_review: []\n", {name: {} for name in names})
+        self.assertEqual(result["models"], names)
+        line = receipt.attribution({"agent_version": "v0.11.0", "provider": "claude", "models": result["models"]})
+        self.assertTrue(line.endswith("` claude-model-3 `, 1 more."), line)
+
+    def test_a_refused_answer_still_names_the_model_that_wrote_it(self):
+        with self.assertRaises(engine.ModelFailure) as caught:
+            self.call("review: [unclosed", {"claude-sonnet-5-5": {}})
+        self.assertEqual(caught.exception.models, ["claude-sonnet-5-5"])
+
+
 class ReviewTests(unittest.TestCase):
     """The models and version reach the JSON report, the receipt and the posted comment."""
 
@@ -187,6 +212,28 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual((self.calls, report["cache_hit"], report["models"]), (1, True, ["claude-sonnet-5-5"]))
         self.assertTrue(body.endswith(f"{LINK} ` v0.11.0 ` · Claude Code ` claude-sonnet-5-5 `.\n"), body)
 
+    def test_a_failed_call_names_the_model_the_provider_reported(self):
+        args = cli.parser().parse_args(["--change", "org/repo#1", "--repo", str(self.tmp),
+                                        "--cache-dir", str(self.tmp / "cache"), "--max-input-tokens", "6000"])
+
+        def invoke(prompt, model, anchors, **kwargs):
+            self.calls += 1
+            engine.started += 1  # The CLI ran, as the real invoke counts it, and its answer was refused.
+            raise engine.ModelFailure("Claude returned an invalid review: ReviewError", models=["claude-sonnet-5-5"])
+        change = source.Change(HEAD, [APP], "org/repo#1")
+        with patch.object(cli, "forge_change", return_value=change), \
+             patch.object(cli, "scan_files", return_value=[]), patch.object(engine, "invoke", side_effect=invoke), \
+             patch.object(cli.drift, "forge", return_value=NO_DRIFT), \
+             patch.object(cli.buildinfo, "version", return_value="v0.11.0"), \
+             patch.dict("os.environ", {"REVIEW_PROVIDER": "claude"}), \
+             patch.object(cli, "post_comment", side_effect=lambda *args, **kwargs: self.posts.append(args[3])):
+            report, _ = cli.run_request(args)
+            cli.publish("org/repo#1", report["head"], report)
+        self.assertEqual((report["state"], report["models"], report["provider_default_model"]),
+                         ("model-unavailable", ["claude-sonnet-5-5"], False))
+        self.assertTrue(self.posts[-1].endswith(f"{LINK} ` v0.11.0 ` · Claude Code ` claude-sonnet-5-5 `.\n"),
+                        self.posts[-1])
+
     def test_a_review_without_a_model_call_says_so(self):
         report, body = self.run_review("--max-input-tokens", "1", reported=["claude-sonnet-5-5"])
         self.assertEqual((report["state"], self.calls, report["models"], report["provider_default_model"]),
@@ -234,6 +281,30 @@ class ReviewTests(unittest.TestCase):
         self.assertIn(providers.ATTRIBUTION, keys[0]["dedupe_body"])
         self.assertIn(providers.ATTRIBUTION, keys[0]["legacy_dedupe_body"])
         self.assertNotIn("claude-sonnet", keys[0]["dedupe_body"] + keys[0]["legacy_dedupe_body"])
+
+    def test_a_full_comment_keeps_its_retry_keys_whatever_the_line_names(self):
+        # Near the comment limit, a longer attribution line leaves less room for findings. The retry keys are
+        # fitted on their own with the plain line, so they match the keys of a build without the new line.
+        self.run_review(reported=["claude-sonnet-5-5"])
+        findings = [{"path": "app.py", "line": 1, "end_line": 1, "title": f"Finding {n}",
+                     "message": f"{n} " + "word " * 160, "evidence": "verified"} for n in range(40)]
+        plain = {key: value for key, value in self.report.items()
+                 if key not in ("agent_version", "models", "provider_default_model")}
+        plain["findings"] = findings
+        variants = [plain]
+        for version, models in (("v0.11.0", ["a"]), ("main@c9c6c72", [f"model-{n}-" + "x" * 56 for n in range(6)])):
+            variants.append(dict(plain, agent_version=version, models=models, provider_default_model=True))
+        keys, bodies = [], []
+        for value in variants:
+            value = dict(value, receipt=receipt.build(value))
+            with patch.object(cli, "post_comment",
+                              side_effect=lambda *args, **kwargs: (bodies.append(args[3]), keys.append(kwargs))):
+                cli.publish("org/repo#1", HEAD, value)
+        self.assertTrue(all(len(body.encode()) <= cli.FORGE_COMMENT_BYTES for body in bodies))
+        # The bodies themselves differ in what fits; the keys do not.
+        self.assertNotEqual(bodies[0].rsplit("\n\n", 1)[0], bodies[2].rsplit("\n\n", 1)[0])
+        self.assertEqual(keys[0], keys[1])
+        self.assertEqual(keys[0], keys[2])
 
     def test_a_replacement_review_reports_the_models_of_both_attempts(self):
         first = {"agent_version": "v0.11.0", "model_invocations": 1, "model_usage": None, "provider": "claude",

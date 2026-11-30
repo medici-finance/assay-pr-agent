@@ -457,7 +457,7 @@ def finding_row(issue):
                 f"Uncertain: {fence(issue['uncertain'])}")
 
 
-def comment(report, *, receipt_lines=()):
+def comment(report, *, receipt_lines=(), attribution=True):
     """The posted comment. It says it is advisory, which trust boundary it used, and keeps the model's
     findings, its scanner assessments and the scanner coverage apart."""
     label = LABELS[report.get("provider", "cursor")]
@@ -483,7 +483,8 @@ def comment(report, *, receipt_lines=()):
     elif state == "empty":
         body.append("No changed file has text the model can read.")
     findings = [finding_row(issue) for issue in report.get("findings", [])]
-    footer = receipt.footer(receipt_lines, report.get("receipt"))
+    # attribution=False: the plain line, which the retry keys are fitted with.
+    footer = receipt.footer(receipt_lines, report.get("receipt") if attribution else None)
     sections = []  # (heading lines, rows): headings are always kept, rows only as room allows.
     if details.get("answered"):
         drops = Counter(item["reason"] for item in report.get("dropped", []))

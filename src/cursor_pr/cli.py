@@ -314,7 +314,7 @@ def run_attempt(row, prompt, anchors, args, source, *, cap, timeout, originals=N
         row.update(state="failed", model_invocations=engine.started - before)
         if row["model_invocations"] and err.usage is not None:
             row["model_usage"] = err.usage
-        note_models(args, row, None)
+        note_models(args, row, {"models": getattr(err, "models", ())})
         return None, str(err), err.interrupted
     except (ReviewError, OSError, ValueError, KeyError, TypeError, AttributeError,
             subprocess.TimeoutExpired, yaml.YAMLError) as err:
@@ -1014,26 +1014,27 @@ def rejection_rows(dropped):
 def render_publication(format_summary, report, max_bytes):
     """Fit the posted content and use it for retry identity without the variable costs."""
     if "receipt" not in report:
-        return format_summary([]), {}
+        return format_summary([], True), {}
 
     cost, coverage = receipt.render(report["receipt"])
-    # Different billing text must leave the same room for evidence on a cached retry.
-    fitted_cost = cost + " " * max(0, RECEIPT_COST_BYTES - size_of(cost))
-    text = format_summary([fitted_cost, coverage])
-    if size_of(text) > max_bytes:
-        # A very full comment might only fit with the actual cost line.
-        fitted_cost = cost
-        text = format_summary([cost, coverage])
 
-    fitted_footer = comment_text(receipt.footer([fitted_cost, coverage], report["receipt"]))
-    content = text.removesuffix(fitted_footer)
-    text = content + comment_text(receipt.footer([cost, coverage], report["receipt"]))
-    # The retry keys keep the plain attribution line, so a repeat of the same review at the same head after
-    # an upgrade, whose line names another version, is still recognized as already posted.
-    plain = format_summary([])
-    plain = plain.removesuffix(comment_text(receipt.footer([], report["receipt"]))) + comment_text(receipt.footer([]))
-    legacy_body = receipt.dedupe_body(plain, report)
-    visible = content + comment_text(receipt.footer([coverage]))
+    def fitted(value):
+        """The content fitted ahead of the footer whose attribution `value` renders (None: the plain line)."""
+        # Different billing text must leave the same room for evidence on a cached retry.
+        fitted_cost = cost + " " * max(0, RECEIPT_COST_BYTES - size_of(cost))
+        text = format_summary([fitted_cost, coverage], value is not None)
+        if size_of(text) > max_bytes:
+            # A very full comment might only fit with the actual cost line.
+            fitted_cost = cost
+            text = format_summary([cost, coverage], value is not None)
+        return text.removesuffix(comment_text(receipt.footer([fitted_cost, coverage], value)))
+
+    text = fitted(report["receipt"]) + comment_text(receipt.footer([cost, coverage], report["receipt"]))
+    # The retry keys are fitted on their own with the plain attribution line, so neither the version nor the
+    # model names, whose length can change what else fits, change them: a repeat of the same review at the
+    # same head after an upgrade is still recognized as already posted.
+    legacy_body = receipt.dedupe_body(format_summary([], False), report)
+    visible = fitted(None) + comment_text(receipt.footer([coverage]))
     return text, {"dedupe_body": visible, "legacy_dedupe_body": legacy_body}
 
 
@@ -1047,8 +1048,8 @@ def publish(address, head, report, *, project=None, state=None, recovery=None):
     if "map" in report:
         # A visual review is a comment of its own shape, laid out and bounded by its module.
         details = evidence(report)
-        def format_visual(lines):
-            return "\n".join(visual.comment(report, details, receipt_lines=lines)) + "\n"
+        def format_visual(lines, attribution):
+            return "\n".join(visual.comment(report, details, receipt_lines=lines, attribution=attribution)) + "\n"
 
         text, options = render_publication(format_visual, report, visual.MAX_COMMENT_BYTES)
         if len(text.encode("utf-8")) > visual.MAX_COMMENT_BYTES:
@@ -1057,8 +1058,8 @@ def publish(address, head, report, *, project=None, state=None, recovery=None):
         return
     if "security" in report:
         # An advisory security review is a comment of its own shape, laid out and bounded by its module.
-        def format_security(lines):
-            return "\n".join(security.comment(report, receipt_lines=lines)) + "\n"
+        def format_security(lines, attribution):
+            return "\n".join(security.comment(report, receipt_lines=lines, attribution=attribution)) + "\n"
 
         text, options = render_publication(format_security, report, security.MAX_COMMENT_BYTES)
         if len(text.encode("utf-8")) > security.MAX_COMMENT_BYTES:
@@ -1215,8 +1216,8 @@ def publish(address, head, report, *, project=None, state=None, recovery=None):
     outside = [f"- Outside review coverage: {fence(path)}" for path in report["omitted"]]
     extra_label = "Not reviewed" if failed_coverage else "Not reviewed (token limit)"
     extra = [f"- {extra_label}: {extra_coverage} more files"] if extra_coverage else []
-    def format_comment(lines):
-        footer = receipt.footer(lines, report.get("receipt"))
+    def format_comment(lines, attribution):
+        footer = receipt.footer(lines, report.get("receipt") if attribution else None)
         text = comment_text(intro + coverage + extra + header + findings + body + outside + footer)
         # The forge helper refuses a body over 16 KiB: shorten rather than lose the whole comment.
         if tier == "regular" and findings and size_of(text) > FORGE_COMMENT_BYTES:

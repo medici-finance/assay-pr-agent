@@ -161,10 +161,12 @@ started = 0
 
 
 class ModelFailure(ReviewError):
-    def __init__(self, message, usage=None, *, interrupted=False):
+    def __init__(self, message, usage=None, *, interrupted=False, models=()):
         super().__init__(message)
         self.usage = usage
         self.interrupted = interrupted
+        # The model names the provider reported for a call that ran and whose answer was then refused.
+        self.models = list(models)
 
 
 class DiffAnchors(dict):
@@ -1406,7 +1408,8 @@ def failure_usage(output):
 # A model name as a provider CLI reports it. Anything else in that place is not taken as a name.
 # Claude Code marks a long-context variant with a bracketed suffix, as in `claude-opus-4-6[1m]`.
 MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/+-]{0,63}(?:\[[0-9a-z]{1,8}\])?")
-MAX_REPORTED_MODELS = 4
+# A bound on what one result is read for, far above any real call. The footer lists four and counts the rest.
+MAX_REPORTED_MODELS = 32
 
 
 def reported_models(raw, backend="cursor", model=None):
@@ -1531,7 +1534,8 @@ def invoke(prompt, model, anchors, limit=MAX_FINDINGS, timeout=120, *, verificat
                                   explain_dropped=explain_dropped, first_pass_keys=first_pass_keys, **extra)
     except (ReviewError, ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError) as err:
         raise ModelFailure(f"{label} returned an invalid review: " + type(err).__name__,
-                            failure_usage(response.stdout)) from err
+                            failure_usage(response.stdout),
+                            models=reported_models(response.stdout, backend, model)) from err
     if isinstance(result, dict) and (reported := reported_models(response.stdout, backend, model)):
         # Cached with the answer, so a cache hit names the model that wrote it.
         result["models"] = reported
@@ -1599,7 +1603,8 @@ def review(prompt, model, anchors, cache, source, *, limit=MAX_FINDINGS, timeout
             try:
                 result["findings"] = kept(originals, result)
             except ReviewError as err:
-                raise ModelFailure(str(err), result.get("model_usage", result.get("cursor_usage"))) from err
+                raise ModelFailure(str(err), result.get("model_usage", result.get("cursor_usage")),
+                                   models=result.get("models") or ()) from err
         if parse is None and result.get("dropped") and not result["findings"]:
             return result, False  # A later request can retry a reply that yielded no usable findings.
         with tempfile.NamedTemporaryFile(dir=cache, mode="w", delete=False) as file:
