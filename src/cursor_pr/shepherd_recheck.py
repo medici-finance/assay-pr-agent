@@ -122,6 +122,14 @@ def check_once(forge, number, observation):
     expected = (obligation["check"], obligation["run"], obligation["app"], "completed", "success")
     if snapshot.pending or snapshot.evidence or snapshot.human or snapshot.app_check != expected:
         return "unconfirmed"
+    return final_confirmation(forge, number, obligation, recorded, watermark)
+
+
+def final_confirmation(forge, number, obligation, recorded, watermark):
+    """Run after every other read, so nothing the decision used can change behind it: the
+    default branch, then the pull request's head, base and target, then the stop state."""
+    if forge.get("").get("default_branch") != recorded:
+        raise GuidanceMoved()
     live = forge.get(f"/pulls/{number}")
     if live.get("state") != "open" or live.get("number") != number:
         return "moved"

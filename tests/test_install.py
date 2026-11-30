@@ -2,6 +2,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -17,7 +18,33 @@ BROWSER = (shutil.which("google-chrome") or shutil.which("/Applications/Google C
            or shutil.which("chromium"))
 
 
+# Each installer binds a free port, never the fixed 8765 another server or a parallel run may hold.
+# And it is reached on that port: an operator's REVIEW_SETUP_PUBLIC_PORT would print another one.
+FREE_PORT = {**{k: v for k, v in os.environ.items() if k != "REVIEW_SETUP_PUBLIC_PORT"}, "REVIEW_SETUP_PORT": "0"}
+# How long a wizard step may take to show on a loaded machine. Polling ends as soon as it shows.
+STEP_SECONDS = 15
+
+
+def printed_port(line):
+    found = re.search(r"http://127\.0\.0\.1:(\d+)/", line)
+    if not found:
+        raise AssertionError(f"the installer printed no address: {line!r}")
+    return int(found[1])
+
+
 class InstallTests(unittest.TestCase):
+    def until(self, request, headers, status, after=None):
+        """The view once it reaches the given status (and is not the view `after`), failing with the last view."""
+        deadline, view = time.monotonic() + STEP_SECONDS, None
+        while time.monotonic() < deadline:
+            reply = request(headers=headers)
+            self.assertEqual(reply[0], 200, reply)
+            view = json.loads(reply[1])
+            if view["status"] == status and (after is None or view["id"] != after["id"]):
+                return view
+            time.sleep(0.02)
+        self.fail(f"the page did not reach a new {status!r} within {STEP_SECONDS}s; last view: {view}")
+
     def test_membership_selection_and_verification(self):
         teams = [{"id": i, "name": n, "isSelectable": True, "isActive": i == 1}
                  for i, n in [(1, "Personal team"), (2, "Engineering")]]
@@ -85,7 +112,7 @@ else:
     def test_browser_auth_origin_and_stale_answers(self):
         with tempfile.TemporaryDirectory() as tmp:
             child = subprocess.Popen(["cursor-review-container", "setup", "--web", "--state-dir", tmp],
-                                     stdout=subprocess.PIPE, text=True)
+                                     stdout=subprocess.PIPE, text=True, env=FREE_PORT)
             try:
                 # The console prints a fresh random key per wizard session; the URL carries nothing.
                 def read_line():
@@ -98,10 +125,11 @@ else:
                 key = first.split(": ", 1)[1]
                 self.assertRegex(key, r"^[A-Za-z0-9_-]{43}$")  # secrets.token_urlsafe(32)
                 second = child.stdout.readline().strip()
-                self.assertIn("http://127.0.0.1:8765/", second)
+                port = printed_port(second)
+                self.assertNotEqual(port, 0)
 
                 def request(method="GET", path="/step", headers=None, body=None):
-                    conn = http.client.HTTPConnection("127.0.0.1", 8765, timeout=5)
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
                     try:
                         conn.request(method, path, headers=headers or {}, body=body)
                         res = conn.getresponse()
@@ -109,7 +137,8 @@ else:
                     finally:
                         conn.close()
 
-                origin = {"Origin": "http://127.0.0.1:8765", "Content-Type": "application/json"}
+                site = f"http://127.0.0.1:{port}"
+                origin = {"Origin": site, "Content-Type": "application/json"}
                 # Without the cookie the page is asked for the console key; wrong Host is refused outright.
                 self.assertEqual(request()[0], 401)
                 self.assertEqual(request(headers={"Cookie": "pr_agent_setup=" + key, "Host": "other.invalid"})[0], 403)
@@ -124,28 +153,17 @@ else:
                 auth = {"Cookie": issued.split(";")[0]}
                 # The page can ask the console to print the key again, at most once per interval.
                 self.assertEqual(request("POST", "/print-key", headers={"Origin": "http://other.invalid"})[0], 403)
-                self.assertEqual(request("POST", "/print-key", headers={"Origin": "http://127.0.0.1:8765"})[0], 204)
+                self.assertEqual(request("POST", "/print-key", headers={"Origin": site})[0], 204)
                 self.assertEqual(child.stdout.readline().strip(), first)
                 self.assertEqual(child.stdout.readline().strip(), second)
-                self.assertEqual(request("POST", "/print-key", headers={"Origin": "http://127.0.0.1:8765"})[0], 429)
-                for _ in range(50):
-                    status, body, _ = request(headers=auth)
-                    self.assertEqual(status, 200)
-                    view = json.loads(body)
-                    if view["status"] == "question":
-                        break
-                    time.sleep(0.02)
-                self.assertEqual(view["status"], "question")
+                self.assertEqual(request("POST", "/print-key", headers={"Origin": site})[0], 429)
+                view = self.until(request, auth, "question")
                 answer = json.dumps({"id": view["id"], "answer": "gitlab"})
                 headers = {**auth, **origin}
                 self.assertEqual(request("POST", "/step", {**headers, "Origin": "http://other.invalid"}, answer)[0], 403)
                 self.assertEqual(request("POST", "/step", headers, answer)[0], 200)
                 self.assertEqual(request("POST", "/step", headers, answer)[0], 409)
-                for _ in range(50):
-                    current = json.loads(request(headers=auth)[1])
-                    if current["status"] == "question":
-                        break
-                    time.sleep(0.02)
+                current = self.until(request, auth, "question", after=view)  # The next question, not the answered one.
                 quit_step = json.dumps({"action": "quit", "id": current["id"]})
                 self.assertEqual(request("POST", "/step", headers, json.dumps({"action": "quit", "id": view["id"]}))[0], 409)
                 self.assertEqual(request("POST", "/step", headers, quit_step)[0], 200)
@@ -165,7 +183,7 @@ else:
                                                           "projects": [], "secrets": {"CODEX_API_KEY": "codex.key"}}))
         (state / "setup").symlink_to(bundle.name)
         child = subprocess.Popen(["cursor-review-container", "setup", "--web", "--state-dir", str(state)],
-                                 stdout=subprocess.PIPE, text=True)
+                                 stdout=subprocess.PIPE, text=True, env=FREE_PORT)
         self.addCleanup(child.stdout.close)
         self.addCleanup(child.wait, timeout=5)
         self.addCleanup(child.terminate)
@@ -173,28 +191,20 @@ else:
         while not line.startswith("Setup key: "):  # the build banner is printed first
             self.assertTrue(line, "installer exited before printing the setup key")
             line = child.stdout.readline()
+        port = printed_port(child.stdout.readline())
 
         def request(method="GET", path="/step", headers=None, body=None):
-            conn = http.client.HTTPConnection("127.0.0.1", 8765, timeout=5)
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
             try:
                 conn.request(method, path, headers=headers or {}, body=body)
                 res = conn.getresponse()
                 return res.status, res.read(), res.getheader("Set-Cookie")
             finally:
                 conn.close()
-        origin = {"Origin": "http://127.0.0.1:8765", "Content-Type": "application/json"}
+        origin = {"Origin": f"http://127.0.0.1:{port}", "Content-Type": "application/json"}
         status, _, issued = request("POST", "/login", origin, json.dumps({"key": line.split(": ", 1)[1].strip()}))
         self.assertEqual(status, 200)
         return child, request, {"Cookie": issued.split(";")[0], **origin}
-
-    def current(self, request, headers, status):
-        """The view once it reaches the given status."""
-        for _ in range(50):
-            view = json.loads(request(headers=headers)[1])
-            if view["status"] == status:
-                return view
-            time.sleep(0.02)
-        self.fail(f"The page never reached {status}: {view}")
 
     @unittest.skipUnless(BROWSER, "requires a Chromium-based browser")
     def test_settings_editor_keeps_a_single_draft_and_waits_for_import(self):
@@ -315,7 +325,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         self.addCleanup(tmp.cleanup)
         state = Path(tmp.name)
         child, request, headers = self.settings_page(state)
-        view = self.current(request, headers, "settings")
+        view = self.until(request, headers, "settings")
         names = [row["name"] for section in view["sections"] for row in section["settings"]]
         self.assertIn("REVIEW_MAX_INPUT_TOKENS", names)
         self.assertIn("CODEX_API_KEY", names)
@@ -349,10 +359,10 @@ document.addEventListener("DOMContentLoaded", async () => {
         self.addCleanup(tmp.cleanup)
         state = Path(tmp.name)
         child, request, headers = self.settings_page(state)
-        view = self.current(request, headers, "settings")
+        view = self.until(request, headers, "settings")
         self.assertEqual(request("POST", "/step", headers, json.dumps({"id": view["id"] - 1, "action": "wizard"}))[0], 409)
         self.assertEqual(request("POST", "/step", headers, json.dumps({"id": view["id"], "action": "wizard"}))[0], 200)
-        question = self.current(request, headers, "question")
+        question = self.until(request, headers, "question")
         self.assertEqual(question["label"], "Forge (github/gitlab):")
         # Nothing changes under a running wizard.
         self.assertEqual(request("POST", "/setting", headers, json.dumps({"id": view["id"], "name": "REVIEW_MAX_INPUT_TOKENS", "value": "9000"}))[0], 409)

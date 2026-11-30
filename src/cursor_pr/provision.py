@@ -38,7 +38,7 @@ def pending_file(state, scope):
     return state / (".provision-" + hashlib.sha256(scope.encode()).hexdigest() + ".json")
 
 
-def manifest(owner, personal):
+def manifest(owner, personal, callback=CALLBACK):
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]*", owner):
         raise ValueError("Expected a GitHub account name")
     state = secrets.token_urlsafe(32)
@@ -46,7 +46,7 @@ def manifest(owner, personal):
     return state, {
         "action": f"https://github.com{prefix}/settings/apps/new?state={state}",
         "manifest": {"url": "https://github.com/medici-finance/assay-pr-agent",
-                     "redirect_url": CALLBACK, "public": False,
+                     "redirect_url": callback, "public": False,
                      # GitHub rejects the manifest without a webhook URL, even inactive.
                      "hook_attributes": {"url": "https://github.com/medici-finance/assay-pr-agent", "active": False},
                      "default_events": [], "default_permissions": {
@@ -78,7 +78,9 @@ def github(session, state, projects, pem_path):
     pending = pending_file(state, "github/" + owner)
     if not pending.exists():
         kind = session.choose(f"Which type of GitHub account owns {owner}?", ["organization", "personal"])
-        nonce, form = manifest(owner, kind == "personal")
+        # The setup server says where it listens; the default is the published 8765.
+        callback = getattr(session, "callback_url", None)
+        nonce, form = manifest(owner, kind == "personal", callback if isinstance(callback, str) else CALLBACK)
         code = session.register(nonce, form)
         data = request("POST", f"{API}/app-manifests/{code}/conversions")
         if (type(data.get("id")) is not int or not isinstance(data.get("slug"), str)
