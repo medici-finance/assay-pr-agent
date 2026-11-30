@@ -566,7 +566,8 @@ class AutomaticPreferenceTests(unittest.TestCase):
         cases = [(dict(url=url, state="open"), False), (dict(url=url, state="opened"), False),
                  (dict(url=url, state="closed"), True), (dict(url=url, state="merged"), True),
                  (dict(url=url, state="locked"), None), (dict(url=url, state="OPEN"), None),
-                 (dict(url=url), None), (dict(url=url + "0", state="closed"), None)]
+                 (dict(url=url), None), (dict(url=url + "0", state="closed"), None),
+                 (dict(url=url, state={"name": "closed"}), None), (dict(url=url, state=["closed"]), None)]
         for answer, expected in cases:
             with self.subTest(answer=answer), patch("cursor_pr.discovery.run_forge", return_value=answer) as read:
                 self.assertIs(expected, read_change_closed(self.project, 3))
@@ -861,7 +862,8 @@ class AutomaticPreferenceTests(unittest.TestCase):
             db.execute("INSERT INTO automatic_review_unverified VALUES ('p', 3, 1, 0)")
         Jobs(self.state)
         with closing(sqlite3.connect(self.jobs.path)) as db:
-            self.assertEqual([("p", 3, 1, 0, None, 0)], db.execute("SELECT * FROM automatic_review_unverified").fetchall())
+            # A row from before the upgrade is legacy: no listed time and an unknown kind.
+            self.assertEqual([("p", 3, 1, 0, None, None)], db.execute("SELECT * FROM automatic_review_unverified").fetchall())
 
     def test_pending_status_request_is_discarded_at_closure(self):
         project = project_from(dict(provider="gitlab", url="https://gitlab.com/acme/api", checkout=str(self.state),
@@ -880,6 +882,24 @@ class AutomaticPreferenceTests(unittest.TestCase):
         self.assertEqual([(2,)], pending)  # The unresolved stop stays; the status request is answered never.
         self.assertTrue(self.jobs.recorded(project.key, 3, 1))
         self.assertFalse(self.jobs.recorded(project.key, 3, 2))
+
+    def test_rows_from_before_the_upgrade_are_discarded_at_closure(self):
+        project = project_from(dict(provider="gitlab", url="https://gitlab.com/acme/api", checkout=str(self.state),
+            requester_ids=[9], auto_review=dict(mode="on-push", contributors=[7], target_branches=["main"])))
+        with closing(sqlite3.connect(self.jobs.path)) as db, db:
+            db.execute("DROP TABLE automatic_review_unverified")
+            db.execute("""CREATE TABLE automatic_review_unverified (project TEXT NOT NULL, number INTEGER NOT NULL,
+                comment INTEGER NOT NULL, PRIMARY KEY(project, number, comment))""")
+            # A stop and a status request that the earlier version could not verify; their kinds are unknown.
+            db.executemany("INSERT INTO automatic_review_unverified VALUES (?, 3, ?)", [(project.key, 1), (project.key, 2)])
+        self.jobs = Jobs(self.state)
+        with closing(sqlite3.connect(self.jobs.path)) as db:
+            auto_preferences.reconcile_open(db, project, {3}, True)
+            auto_preferences.reconcile_open(db, project, set(), True)  # Confirmed closed.
+            self.assertEqual([], db.execute("SELECT * FROM automatic_review_unverified").fetchall())
+        # As before the upgrade, both are settled as ignored: neither returns after a reopening.
+        self.assertTrue(self.jobs.recorded(project.key, 3, 1))
+        self.assertTrue(self.jobs.recorded(project.key, 3, 2))
 
     def test_retarget_during_prepublication_command_refresh(self):
         # A later commit on the same target branch is no reason to refuse (the review stays bound to the

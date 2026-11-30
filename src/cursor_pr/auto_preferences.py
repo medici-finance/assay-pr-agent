@@ -20,7 +20,7 @@ CLOSURES = """CREATE TABLE IF NOT EXISTS automatic_review_conversations (
     PRIMARY KEY(project, number))"""
 UNVERIFIED = """CREATE TABLE IF NOT EXISTS automatic_review_unverified (
     project TEXT NOT NULL, number INTEGER NOT NULL, comment INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0,
-    listed REAL, status INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(project, number, comment))"""
+    listed REAL, status INTEGER, PRIMARY KEY(project, number, comment))"""
 # Failed verifications after which a status command, which changes no setting, gets no reply.
 STATUS_TRIES = 3
 
@@ -190,8 +190,9 @@ def close_changes(db, project, numbers):
     # reopening. A command still to verify that the stored setting already supersedes can never win:
     # drop it, or it would come back as an undecided stop after a reopening.
     for key, number in closed:
+        # A row from before the upgrade (NULL kind) is settled as ignored too, as it was then.
         for (comment,) in db.execute("""SELECT comment FROM automatic_review_unverified
-                WHERE project=? AND number=? AND status=1""", (key, number)).fetchall():
+                WHERE project=? AND number=? AND (status IS NULL OR status=1)""", (key, number)).fetchall():
             ignore(db, (key, number, comment))
         for comment, listed in db.execute("""SELECT comment, listed FROM automatic_review_unverified
                 WHERE project=? AND number=? AND listed IS NOT NULL""", (key, number)).fetchall():

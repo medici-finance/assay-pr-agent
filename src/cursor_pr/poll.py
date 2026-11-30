@@ -134,7 +134,8 @@ class Jobs:
             if "listed" not in unverified_columns:
                 db.execute("ALTER TABLE automatic_review_unverified ADD COLUMN listed REAL")
             if "status" not in unverified_columns:
-                db.execute("ALTER TABLE automatic_review_unverified ADD COLUMN status INTEGER NOT NULL DEFAULT 0")
+                # Rows from before the upgrade keep a NULL kind: a closure settles them as it used to.
+                db.execute("ALTER TABLE automatic_review_unverified ADD COLUMN status INTEGER")
             db.execute(self.TIERS)
             # End an interrupted automatic dispatch. Discovery may queue it again only if it
             # never recorded a potential model call or summary write in the attempt history. The
