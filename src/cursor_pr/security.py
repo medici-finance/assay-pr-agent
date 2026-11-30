@@ -245,15 +245,20 @@ def exact_quote(code, lines, start, end):
     if not isinstance(code, str):
         return False
     quoted = [line.rstrip() for line in engine.LINE_ENDING.split(code)]
-    while quoted and not quoted[0]:
-        quoted.pop(0)
-    while quoted and not quoted[-1]:
-        quoted.pop()
 
     def shown(number):
         value = lines.source_line(number) if hasattr(lines, "source_line") else engine.without_line_ending(lines[number])
         return value.rstrip()
-    return quoted == [shown(number) for number in range(start, end + 1)]
+
+    def trimmed(rows):
+        # Blank edges are forgiven on both sides alike: a range may start or end on a blank line.
+        while rows and not rows[0]:
+            rows.pop(0)
+        while rows and not rows[-1]:
+            rows.pop()
+        return rows
+    cited = trimmed([shown(number) for number in range(start, end + 1)])
+    return bool(cited) and trimmed(quoted) == cited
 
 
 def parse_answer(raw, anchors, *, candidate_ids=()):
@@ -349,9 +354,10 @@ def rows_within(rows, allowance):
             refused += 1
             continue
         size = len(row.encode("utf-8")) + 1
-        if size <= left:
-            kept.append(row)
-            left -= size
+        if size > left:
+            break  # Rows are in order of importance: a later, shorter row never jumps a longer one.
+        kept.append(row)
+        left -= size
     omitted = len(rows) - refused - len(kept)
     if refused:
         kept.append(f"{refused} rows left out: they held text the forge does not publish.")
@@ -424,7 +430,7 @@ def comment(report, *, receipt_lines=()):
             else:
                 text = f"{row['findings']} finding{'s' if row['findings'] != 1 else ''} ({row.get('source', 'local')})"
             lines.append(safe(f"- {fence(row['tool'], 40)} {fence(row['path'], 200) or 'change'}: {fence(text)}"))
-        sections.append((["", "**Scanner coverage**", "", f"Changed files no scanner covers: {len(unsupported)}."], lines))
+        sections.append((["", "**Scanner coverage**", "", f"Changed files no per-file scanner covers: {len(unsupported)}."], lines))
     unseen = details.get("unseen", [])
     outside = ([safe(f"- Not reviewed (token limit): {fence(path, 200)}") for path in details.get("skipped", [])]
                + [safe(f"- Not reviewed, no text patch: {fence(path, 200)}") for path in unseen]
@@ -435,11 +441,19 @@ def comment(report, *, receipt_lines=()):
 
     def size(lines):
         return sum(len(line.encode("utf-8")) + 1 for line in lines)
-    # Every heading first, then an equal share of what is left for each section's rows.
+    # Every heading first. A section that needs less than an equal share takes only what it needs, and
+    # what it leaves goes to the others, so a long Findings section is cut only when the comment is full.
     room = MAX_COMMENT_BYTES - size(body + footer) - sum(size(heading) for heading, _ in sections) - 8
+    needs = [size([row for row in rows if row is not None]) + 120 for _, rows in sections]
+    shares, pending = [0] * len(sections), set(range(len(sections)))
+    while pending:
+        fair = max(0, room) // len(pending)
+        small = {index for index in pending if needs[index] <= fair}
+        for index in small or pending:
+            shares[index] = needs[index] if small else fair
+            room -= shares[index]
+        pending -= small or pending
     out = list(body)
-    for index, (heading, rows) in enumerate(sections):
-        kept = rows_within(rows, max(0, room // (len(sections) - index)))
-        out += heading + kept
-        room -= size(kept)
+    for (heading, rows), share in zip(sections, shares):
+        out += heading + rows_within(rows, share)
     return out + footer

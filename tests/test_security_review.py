@@ -259,10 +259,15 @@ class SecurityReviewTests(Repository, unittest.TestCase):
                                  ("elided", "import subprocess\n...\n    subprocess.run(\"git log \" + ref, shell=True)", False),
                                  ("reindented", "import subprocess\n\ndef log(ref):\nsubprocess.run(\"git log \" + ref, shell=True)",
                                   False),
-                                 ("partial", "    subprocess.run(\"git log \" + ref, shell=True)", False)):
+                                 ("partial", "    subprocess.run(\"git log \" + ref, shell=True)", False),
+                                 ("blank edge", "import subprocess", "edge"), ("only blank", "", "blank")):
             with self.subTest(name=name):
-                result = security.parse_answer(envelope(answer([dict(whole, relevant_code=code)])), anchors)
-                self.assertEqual(len(result["findings"]), int(kept))
+                # A range may end on a blank line that the quote leaves out; a range of blank lines alone cites nothing.
+                cited = dict(whole, relevant_code=code, **({"line": 1, "end_line": 2} if kept == "edge" else
+                                                           {"line": 2, "end_line": 2} if kept == "blank" else {}))
+                result = security.parse_answer(envelope(answer([cited])), anchors)
+                self.assertEqual(len(result["findings"]), {"edge": 1, "blank": 0}.get(kept, int(kept) if
+                                                                                      isinstance(kept, bool) else 0))
 
     def test_refuses_options_it_has_no_use_for(self):
         for options, refusal in ((["--tier", "mid"], "neither --tier nor --max-findings"),
@@ -427,6 +432,18 @@ class SecurityPostTests(unittest.TestCase):
             if "evil.example" in line:
                 self.assertRegex(line, r"`+ [^`]*@all \[click\]\(https://evil\.example\)")
         self.assertIn("additional rows omitted to fit the comment limit.", text)
+
+    def test_findings_take_the_room_other_sections_leave_and_keep_their_order(self):
+        issue = {"path": "app.py", "line": 1, "end_line": 1, "severity": "high", "title": "t" * 160,
+                 "rule": "r" * 240, "message": "m" * 600, "uncertain": "u" * 400}
+        report = self.report(findings=[dict(issue, line=n, end_line=n) for n in range(1, security.MAX_FINDINGS + 1)],
+                             security=dict(self.report()["security"], scanners=[
+                                 {"tool": "zizmor", "path": "ci.yml", "state": "clean", "source": "local", "findings": 0}]))
+        text = "\n".join(security.comment(report))
+        self.assertEqual(len(re.findall(r"^- \[High\]", text, re.M)), security.MAX_FINDINGS)
+        self.assertNotIn("omitted to fit", text)
+        # When rows must go, they go from the end: a later, shorter row never jumps a longer one.
+        self.assertEqual(security.rows_within(["a" * 200, "b"], 250), ["2 additional rows omitted to fit the comment limit."])
 
     def test_rows_holding_text_the_forge_refuses_are_left_out_not_the_comment(self):
         issue = {"path": "app.py", "line": 1, "end_line": 1, "severity": "low", "title": "Mail ops@example.org",
