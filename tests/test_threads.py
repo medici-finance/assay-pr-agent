@@ -39,7 +39,7 @@ class Forge:
     def __init__(self, test, provider):
         self.test, self.provider = test, provider
         self.threads, self.files, self.requests, self.writes = [], {"demo.py": NEW_FILE}, [], []
-        self.head, self.resolve_status = NEW, 200
+        self.head, self.resolve_status, self.reply_refused, self.graphql_refusal = NEW, 200, set(), False
 
     def thread(self, *, body=None, author=ME, resolved=False, replies=(), line=2, path="demo.py"):
         replies = [dict(id=500 + i, author=r[0], body=r[1], hidden=r[2] if len(r) > 2 else False)
@@ -76,6 +76,8 @@ class Forge:
         if method == "POST" and url.endswith("/replies"):
             comment = int(url.split("/comments/")[1].split("/")[0])
             thread = next(t for t in self.threads if t["notes"][0]["id"] == comment)
+            if thread["id"] in self.reply_refused:
+                return httpx.Response(403, json={"message": "conversation locked"})
             body = json.loads(request.content)["body"]
             self.write("reply", thread, body)
             thread["notes"].append(dict(id=900, author=ME, body=body, hidden=False))
@@ -84,6 +86,8 @@ class Forge:
         payload = json.loads(request.content)
         if payload["query"].startswith("mutation"):
             thread = self.find("id", payload["variables"]["id"])
+            if self.graphql_refusal:
+                return httpx.Response(200, json={"errors": [{"message": "Resource not accessible by integration"}]})
             if self.resolve_status != 200:
                 return httpx.Response(self.resolve_status, json={})
             self.write("resolve", thread)
@@ -164,7 +168,7 @@ class Harness(unittest.TestCase):
 
     def record(self, provider, head, findings, patch_text, *, seen):
         """Record a review of head in the ledger, as a posted review does."""
-        lines = [line[1:] for line in patch_text.splitlines() if line.startswith("+")]
+        lines = [line[1:] for line in patch_text.split("\n") if line.startswith("+")]
         shown = {"demo.py": {n: line + "\n" for n, line in enumerate(lines, 1)}}
         plan = outcomes.publication_plan(SITES[provider], head, findings, shown, {"demo.py"}, seen=seen)
         outcomes.commit(self.state, plan)
@@ -360,6 +364,41 @@ class ReconcileTests(Harness):
         self.reconcile("gitlab", plan, evidence)
         self.assertEqual([w[0] for w in forge.writes], ["reply", "reply", "resolve", "resolve"])
         self.assertTrue(first["resolved"] and second["resolved"])
+
+
+class RefusalTests(Harness):
+    def test_one_refused_write_leaves_that_thread_and_goes_on(self):
+        forge = self.setup_forge("github")
+        locked, open_ = forge.thread(), forge.thread()
+        forge.reply_refused = {locked["id"]}
+        with self.assertLogs("cursor_pr.threads", level="WARNING"):
+            report = self.run_twice("github")
+        self.assertEqual((report["thread_reconciliation"], report["threads_reply_refused"], report["threads_resolved"]),
+                         ("done", 1, 1))
+        # The refused thread is neither followed up nor resolved; the other one is both.
+        self.assertEqual([(w[0], w[1]) for w in forge.writes], [("reply", open_["id"]), ("resolve", open_["id"])])
+        self.assertFalse(locked["resolved"])
+
+    def test_a_graphql_refusal_to_resolve_counts_and_goes_on(self):
+        forge = self.setup_forge("github")
+        forge.thread(), forge.thread()
+        forge.graphql_refusal = True
+        with self.assertLogs("cursor_pr.threads", level="WARNING"):
+            report = self.run_twice("github")
+        self.assertEqual((report["thread_reconciliation"], report["threads_resolve_refused"], report["threads_followed_up"]),
+                         ("done", 2, 2))
+
+    def test_lines_are_split_as_git_splits_them(self):
+        # A form feed inside the quoted line is part of that line, so the quote is still found.
+        finding_patch = "@@ -0,0 +1,3 @@\n+a = 1\n+b = unsafe(x)\x0c# page\n+c = 3\n"
+        forge = self.setup_forge("github")
+        forge.thread()
+        forge.files = {"demo.py": "a = 1\nb = unsafe(x)\x0c# page\nc = 3\nd = 4\n"}
+        self.record("github", OLD, [FINDING], finding_patch, seen=1.0)
+        plan, evidence = self.record("github", NEW, [], NEW_PATCH, seen=2.0)
+        report = self.reconcile("github", plan, evidence)
+        self.assertEqual((report["thread_states"], forge.writes), ({"unchanged": 1}, []))
+        self.assertEqual(threads.file_lines("a\r\nb\x0cc\n"), {1: "a\r", 2: "b\x0cc"})
 
 
 class ReviewRunTests(Harness):

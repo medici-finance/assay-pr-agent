@@ -49,6 +49,10 @@ class Stale(ReviewError):
     """The change moved on, so this head's evidence no longer describes it."""
 
 
+class Refused(ReviewError):
+    """GitHub answered a GraphQL write with errors: the forge turned this one write down."""
+
+
 def enabled(project):
     return bool(project is not None and getattr(project, "reconcile_threads", False))
 
@@ -71,7 +75,8 @@ def contains(lines, wanted):
 
 
 def file_lines(content):
-    return {n: line.removesuffix("\n") for n, line in enumerate(content.splitlines(keepends=True), 1)}
+    """The file's lines as Git numbers them: split at LF only, so a CR or form feed stays in its line."""
+    return dict(enumerate(content.removesuffix("\n").split("\n"), 1)) if content else {}
 
 
 def evidence(sighting, cited, *, head, digests, shown, complete, read):
@@ -170,12 +175,12 @@ RESOLVE_MUTATION = "mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){
 GRAPHQL = "https://api.github.com/graphql"
 
 
-def graphql(client, headers, query, variables):
+def graphql(client, headers, query, variables, *, refusal=ReviewError):
     response = client.post(GRAPHQL, headers=headers, json={"query": query, "variables": variables})
     response.raise_for_status()
     answer = response.json()
     if not isinstance(answer, dict) or answer.get("errors") or not isinstance(answer.get("data"), dict):
-        raise ReviewError("GitHub refused the review thread request")
+        raise refusal("GitHub refused the review thread request")
     return answer["data"]
 
 
@@ -278,9 +283,9 @@ class GitHub:
         self.client.post(url, headers=self.headers, json={"body": body}).raise_for_status()
 
     def resolve(self, thread):
-        data = graphql(self.client, self.headers, RESOLVE_MUTATION, {"id": thread["id"]})
+        data = graphql(self.client, self.headers, RESOLVE_MUTATION, {"id": thread["id"]}, refusal=Refused)
         if (((data.get("resolveReviewThread") or {}).get("thread") or {}).get("isResolved")) is not True:
-            raise ReviewError("GitHub did not resolve the review thread")
+            raise Refused("GitHub did not resolve the review thread")
 
 
 # ---- GitLab ----
@@ -382,7 +387,7 @@ def reconcile(address, report, project, plan, evidence_args, state, totals, *, b
                 try:
                     return evidence(sighting, citations[sighting], head=head, digests=digests, shown=shown,
                                     complete=complete, read=read)
-                except (ReviewError, httpx.HTTPError):
+                except (ReviewError, httpx.HTTPError, httpx.StreamError):
                     return "ambiguous"
 
             def guard(body):
@@ -393,6 +398,27 @@ def reconcile(address, report, project, plan, evidence_args, state, totals, *, b
                         raise Stale(str(error)) from error
                 # The library's head, visibility and outbound-text checks, as for the summary.
                 check_publication(project, number, head, body)
+
+            def refused(write, what, count):
+                """True when the forge turned down this one write (any 4xx, or a GraphQL refusal).
+
+                A credential without the right to resolve, as a GitLab Reporter, or a locked
+                conversation: that thread stays as it is, the next head tries again, and the
+                other threads go on. A server error or a lost connection stops the run.
+                """
+                try:
+                    write()
+                except httpx.HTTPStatusError as error:
+                    if not 400 <= error.response.status_code < 500:
+                        raise
+                    reason = f"HTTP {error.response.status_code}"
+                except Refused as error:
+                    reason = str(error)
+                else:
+                    return False
+                log.warning("A review thread %s on %s was refused (%s)", what, address, reason)
+                totals[count] = totals.get(count, 0) + 1
+                return True
 
             for thread in forge.threads():
                 if thread["head"] == head:
@@ -408,32 +434,24 @@ def reconcile(address, report, project, plan, evidence_args, state, totals, *, b
                 if followup and receipt not in held:
                     body = followup_body(head, thread["path"], followup, thread["replied"])
                     guard(body)
-                    forge.reply(thread, body)
-                    totals["followed_up"] = totals.get("followed_up", 0) + 1
-                    held.add(receipt)
-                    private_file(receipts, "\n".join(sorted(held)))
+                    if not refused(lambda: forge.reply(thread, body), "follow-up", "reply_refused"):
+                        totals["followed_up"] = totals.get("followed_up", 0) + 1
+                        held.add(receipt)
+                        private_file(receipts, "\n".join(sorted(held)))
+                    elif resolve:
+                        continue  # A thread is resolved only after its follow-up.
                 if resolve:
                     guard(f"Resolved by the review of `{head}`.")
-                    try:
-                        forge.resolve(thread)
-                    except httpx.HTTPStatusError as error:
-                        if not 400 <= error.response.status_code < 500:
-                            raise
-                        # A credential without the right to resolve, as a GitLab Reporter: the
-                        # follow-up stands, the thread stays open, and the next head tries again.
-                        log.warning("A review thread of %s was not resolved (HTTP %d)", address,
-                                    error.response.status_code)
-                        totals["resolve_refused"] = totals.get("resolve_refused", 0) + 1
-                    else:
+                    if not refused(lambda: forge.resolve(thread), "resolution", "resolve_refused"):
                         totals["resolved"] = totals.get("resolved", 0) + 1
 
 
 def outcome(args, report, plan, *, before_post=None):
     """Keys for the report. Reconciliation never changes the review's own result or exit code."""
-    if not requested(args, report, plan):
-        return {"thread_reconciliation": "skipped"}
     totals = {}
     try:
+        if not requested(args, report, plan):
+            return {"thread_reconciliation": "skipped"}
         reconcile(args.change, report, args.forge_project, plan, args.outcome_evidence, state_dir(), totals,
                   before_post=before_post)
         result = "done"
@@ -447,4 +465,5 @@ def outcome(args, report, plan, *, before_post=None):
         result = "failed"
     return {"thread_reconciliation": result, "threads_resolved": totals.pop("resolved", 0),
             "threads_followed_up": totals.pop("followed_up", 0),
-            "threads_resolve_refused": totals.pop("resolve_refused", 0), "thread_states": totals}
+            "threads_resolve_refused": totals.pop("resolve_refused", 0),
+            "threads_reply_refused": totals.pop("reply_refused", 0), "thread_states": totals}
