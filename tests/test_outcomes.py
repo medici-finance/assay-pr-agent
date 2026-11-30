@@ -844,10 +844,10 @@ class OutcomeTests(unittest.TestCase):
         self.assertNotIn("outcomes", report)
         self.assertFalse((self.tmp / outcomes.NAME).exists())
         # The ledger cannot be opened, or its commit after the post fails: the post stands without counts.
-        for name, error in (("ledger", OSError("read-only")), ("commit", sqlite3.OperationalError("disk is full"))):
+        for head, name, error in (("b" * 40, "ledger", OSError("read-only")),
+                                  ("d" * 40, "commit", sqlite3.OperationalError("disk is full"))):
             with self.subTest(failing=name), patch.object(outcomes, name, side_effect=error):
-                report, body = self.review("b" * 40, ["before()", "suspect()", "after()"], [finding("app.py", 2)],
-                                           "--post")
+                report, body = self.review(head, ["before()", "suspect()", "after()"], [finding("app.py", 2)], "--post")
                 self.assertEqual((report["state"], report["publication"]), ("reviewed", "posted-or-already-present"))
                 self.assertIn("Possible Bug", body)
                 self.assertNotIn("outcomes", report)
