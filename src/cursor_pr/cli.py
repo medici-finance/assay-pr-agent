@@ -1328,18 +1328,28 @@ def confirm_repository(args, head):
     if project is None or project.provider != "github":
         raise ReviewError("--expected-repository-id requires a configured GitHub change")
     try:
-        binding = native_rerun.pull_binding(project, int(args.change.rsplit("#", 1)[1]))
+        binding = native_rerun.pull_binding(project, int(args.change.rsplit("#", 1)[1]), expected)
     except (httpx.HTTPError, KeyError, TypeError, ValueError, OSError) as err:
         raise ReviewError("The change's repository could not be confirmed") from err
     if binding != (expected, head):
         raise ReviewError("The change's repository is not the one the rerun was signed for")
 
 
-def confirm_publication(args, report):
+def confirm_publication(args, report, code):
     """The repository may have been replaced under its name while the review ran. Only a rerun pinned to
     a repository is checked; a /help answer or a map report has no head to check."""
-    if getattr(args, "expected_repository_id", None) is not None and report.get("head") is not None:
-        confirm_repository(args, report["head"])  # A report without a head publishes nothing to check.
+    if getattr(args, "expected_repository_id", None) is None or report.get("head") is None:
+        return  # A report without a head publishes nothing to check.
+    try:
+        confirm_repository(args, report["head"])
+    except ReviewError:
+        # The review ran: its spend counts even though nothing is published.
+        if args.request and getattr(args, "usage_attempt", None):
+            try:
+                prepare_publication(args, report, code, publication=False)
+            except (ReviewError, OSError, RuntimeError) as err:  # RuntimeError: a symlink loop before 3.13.
+                print(f"cursor-review: could not record review usage: {err}", file=sys.stderr)
+        raise
 
 
 def settle(args, status, *, head=None, require_check=False):
@@ -2174,7 +2184,7 @@ def finish_request(args, report, code, *, replacement=False, diagnostic_only=Fal
         report.update(model_invocations=report.get("cursor_invocations"), model_usage=report.get("cursor_usage"))
     preparation_error = None
     if args.post:
-        confirm_publication(args, report)
+        confirm_publication(args, report, code)
     automatic = getattr(args, "automatic_review_snapshot", None)
     before_post = partial(confirm_automatic_publication, args, automatic) if automatic is not None else None
     # An automatic review saves no prepared publication: a restart ends it instead of replaying it.

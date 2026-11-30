@@ -2,6 +2,7 @@
 import argparse
 from contextlib import closing
 import hashlib
+import fcntl
 import hmac
 import json
 import os
@@ -127,11 +128,36 @@ def signed_repository(database, job):
     return row[0]
 
 
-def pull_binding(project, number):
-    """The base repository ID and head of one pull request, from a single read of it. A renamed
-    repository answers with a redirect, which is refused, not followed."""
+def by_id(repository_id, path=""):
+    """Every call made once the signed repository ID is known addresses the repository by that ID, so a
+    rename or a same-named replacement cannot redirect it."""
+    if not positive(repository_id):
+        raise ValueError("A native rerun needs its signed repository ID")
+    return f"https://api.github.com/repositories/{repository_id}{path}"
+
+
+def instance_held(state):
+    """Whether this state's poller instance lock is held, by the poller or the review child it started.
+    Every check this instance publishes happens under it, one review at a time."""
+    try:
+        fd = os.open(state / ".poller.lock", os.O_RDWR)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    else:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+def pull_binding(project, number, repository_id):
+    """The base repository ID and head of one pull request, from a single read of it by repository ID."""
     token = reviewer_token("github", project.slug, project.checkout)
-    response = httpx.get(f"https://api.github.com/repos/{project.slug}/pulls/{number}",
+    response = httpx.get(by_id(repository_id, f"/pulls/{number}"),
                          headers={"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json"},
                          follow_redirects=False, timeout=10)
     response.raise_for_status()
@@ -148,10 +174,10 @@ def failure_check(project, number, head):
                                   "Comment /review on the pull request to request a fresh review."}}
 
 
-def latest_check_id(project, head):
+def latest_check_id(project, head, repository_id):
     """The newest check run of this reviewer's check on the head, or None when there is none."""
     token = reviewer_token("github", project.slug, project.checkout)
-    response = httpx.get(f"https://api.github.com/repos/{project.slug}/commits/{head}/check-runs",
+    response = httpx.get(by_id(repository_id, f"/commits/{head}/check-runs"),
                          params={"check_name": CHECK_NAME, "filter": "latest", "per_page": 100},
                          headers={"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json"},
                          follow_redirects=False, timeout=10)
@@ -160,9 +186,9 @@ def latest_check_id(project, head):
     return max(ids) if ids else None
 
 
-def post_check(project, number, head, body):
+def post_check(project, number, head, body, repository_id):
     token = reviewer_token("github", project.slug, project.checkout)
-    response = httpx.post(f"https://api.github.com/repos/{project.slug}/check-runs", json=body,
+    response = httpx.post(by_id(repository_id, "/check-runs"), json=body,
                           headers={"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json"},
                           follow_redirects=False, timeout=10)
     response.raise_for_status()
@@ -174,20 +200,25 @@ def notify_failure(database, project, job):
     try:
         if project is None or project.provider != "github":
             return False
+        if not instance_held(database.parent):
+            # Outside the instance lock a /review could publish between the read below and the post.
+            log.warning("Native check rerun %d for %s #%d failed outside the instance lock; no failed check "
+                        "was posted", -comment, project.key, number)
+            return False
         expected = signed_repository(database, job)
-        # A same-named replacement repository must not receive the check: confirm the immutable ID first.
-        if current_repository_id(project) != expected:
+        # The ID must still name the configured repository: a renamed repository is not the one configured.
+        if current_repository_id(project, expected) != expected:
             log.warning("Native check rerun %d for %s #%d failed; its repository could not be confirmed, so no "
                         "failed check was posted", -comment, project.key, number)
             return False
         head = signed_head(database, job)
-        latest = latest_check_id(project, head)
+        latest = latest_check_id(project, head, expected)
         if latest is not None and latest > -comment:
             # A newer review of this head, such as a /review, already set the check. Leave it.
             log.warning("Native check rerun %d for %s #%d failed after a newer check of its head; none was posted",
                         -comment, project.key, number)
             return False
-        post_check(project, number, head, failure_check(project, number, head))
+        post_check(project, number, head, failure_check(project, number, head), expected)
         return True
     except Exception:  # A notice is best effort: it must never end the child's report or the poller's cycle.
         log.warning("Native check rerun %d for %s #%d failed and its failed check could not be posted",
@@ -207,18 +238,19 @@ def still_authorized(database, project, job):
         raise RevalidationUnavailable from error
     try:
         return (row is not None and row[0] in project.requesters and row[1:3] == configured_scope()
-                and row[3] == current_repository_id(project))
+                and row[3] == current_repository_id(project, row[3]))
     except (KeyError, ValueError):
         return False
 
 
-def current_repository_id(project):
-    """Keep a queued delivery bound to the original repository even if its name is reused."""
+def current_repository_id(project, repository_id):
+    """The signed repository ID when, read by that ID, the repository still has the configured name.
+    A renamed repository, or a same-named replacement, gives None."""
     if project.url.casefold() != ("https://github.com/" + project.slug).casefold():
         return None
     try:
         token = reviewer_token("github", project.slug, project.checkout)
-        response = httpx.get("https://api.github.com/repos/" + project.slug,
+        response = httpx.get(by_id(repository_id),
                              headers={"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json"},
                              follow_redirects=False, timeout=5)
         response.raise_for_status()
@@ -227,8 +259,9 @@ def current_repository_id(project):
         except ValueError as error:
             # Not GitHub's answer, for example a proxy's error page.
             raise RevalidationUnavailable from error
-        key = body["id"]
-        return key if positive(key) else None
+        key, name = body["id"], body["full_name"]
+        return key if key == repository_id and isinstance(name, str) and name.casefold() == project.slug.casefold() \
+            else None
     except httpx.HTTPStatusError as error:
         response = error.response
         if (response.status_code == 429 or response.status_code >= 500
