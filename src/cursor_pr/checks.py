@@ -232,7 +232,7 @@ def model_proofs(report, answer, files, findings, root, head, *, base_root=None,
         try:
             patch = hunks(file)
             old, old_end = base_line(patch, first), base_line(patch, end)
-        except (AttributeError, ReviewError, UnidiffParseError, ValueError, TypeError):
+        except (AttributeError, LookupError, ReviewError, UnidiffParseError, ValueError, TypeError):
             omitted["unavailable patch"] += 1
             continue
         if old is None or old_end is None or old_end - old != end - first:

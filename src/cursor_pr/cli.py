@@ -2022,9 +2022,11 @@ def execute_review(args, verification_resources):
             try:
                 model_proofs(lane, lane_answer["pre_existing"], files, [*findings, *capped], checkout, change.head,
                              base_root=base_checkout, base=patch_base)
-            except (ReviewError, OSError, ValueError, KeyError, TypeError, AttributeError,
+            except (ReviewError, OSError, ValueError, LookupError, TypeError, AttributeError,
                     subprocess.SubprocessError, UnidiffParseError):
-                lane.update(state="omitted", reason="the base and head evidence could not be read", items=[])
+                # Nothing of a partial evaluation stays: neither its items nor its counts.
+                lane.update(state="omitted", reason="the base and head evidence could not be read", items=[],
+                            omitted=Counter())
             else:
                 lane["state"] = "complete"
     for check in checks:

@@ -160,7 +160,11 @@ class ModelAdvisoryLaneTest(unittest.TestCase):
 
     def test_lane_failures_are_disclosed_and_leave_the_findings_alone(self):
         _, plain = self.check(cache="plain")
-        with patch.object(cli, "model_proofs", side_effect=OSError("unreadable")):
+        def partly(lane, *args, **kwargs):
+            lane["omitted"]["advisory limit"] += 1
+            raise OSError("unreadable")
+
+        with patch.object(cli, "model_proofs", side_effect=partly):
             _, failed = self.check("--pre-existing-advisories", cache="failed")
         real = engine.parse_answer
 
@@ -174,7 +178,7 @@ class ModelAdvisoryLaneTest(unittest.TestCase):
         for report, reason in ((failed, "the base and head evidence could not be read"),
                                (missing, "the answer holds no advisory list")):
             lane = report["pre_existing_model_advisories"]
-            self.assertEqual((lane["state"], lane["reason"], lane["items"]), ("omitted", reason, []))
+            self.assertEqual((lane["state"], lane["reason"], lane["items"], lane["omitted"]), ("omitted", reason, [], {}))
             self.assertEqual(plain["findings"], report["findings"])
             self.assertEqual(plain["state"], report["state"])
 
