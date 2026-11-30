@@ -37,7 +37,8 @@ if [ "$run_suite" = 1 ]; then
     test_archive=$(mktemp)
     trap 'rm -f "$test_archive"' EXIT
     tar --exclude='__pycache__' -cf "$test_archive" tests k8s ci/capture-prompt.py \
-        ci/smoke-laya.py ci/publish-image.sh .github/workflows/laya-container.yml
+        ci/smoke-laya.py ci/publish-image.sh .github/workflows/laya-container.yml \
+        laya-service/cmd/laya-calibrate/questions.json
     # Test the hardened runtime with networking disabled. Forge fixtures use loopback.
     docker run -i --rm --platform linux/amd64 --network none --read-only --cap-drop ALL \
         --security-opt no-new-privileges:true --tmpfs /tmp:mode=1777,size=1g,exec \
