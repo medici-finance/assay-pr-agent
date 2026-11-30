@@ -9,6 +9,7 @@ The reviewer reads changes written by people who need no access to your deployme
 - Deterministic checks run first at zero model tokens: ShellCheck, actionlint, Hadolint, zizmor, OSV-Scanner and, when configured, Assay's Go analysis report.
 - One bounded model call per review, under a token budget of 6,000 estimated input tokens by default, with at most six findings by default (`REVIEW_MAX_FINDINGS`).
 - Bounded Qualgen history advisories for files shown in the prompt, with additional advisories in the review report.
+- Optional churn and revert history signals from bounded local Git reads, off by default.
 - Hardened for hostile pull requests: a requester allowlist for comment triggers, model tools disabled, untrusted input labelled, and a posted comment that is flattened and quoted as code.
 
 The rest of this section states what the code enforces, in the order a request meets it. The sections after it cover installation and operation.
@@ -651,6 +652,19 @@ Set `REVIEW_QUALGEN_INTERVAL_SECONDS` in Docker or enter the refresh interval du
 An authorized GitHub or GitLab `/review` runs `qualgen check` for the changed paths and adds its notices to the posted summary. A notice can identify a frequently co-changed file that is missing from the change. The summary identifies the mined commit and marks paths with insufficient history. Live reference notices are included only when the checkout is at the reviewed head. While the first snapshot is being built, the review reports that history is unavailable. The comment shows up to 20 entries; the JSON includes the full advisory list.
 
 Qualgen uses local CPU, disk and Git history. Its advisories go into the review prompt as untrusted data, at most 12 entries for files with reviewable hunks in the prompt, with each detail cut at 300 characters, so they count toward the token estimate and are part of the model cache key. The reviewer fits the patch first. In higher tiers, the advisories share space with optional context while keeping each included context block and preserving the token allowance for verification. The model checks these hints against the patch. The advisories are also added to the posted summary, and an estimate, an over-budget review or a model failure still reports them.
+
+### Churn and revert history signals (experimental, off by default)
+
+Set `REVIEW_HISTORY_SIGNALS=1` on the poller, choose it on the settings page, or pass `--history-signals` to a command-line review to add two more history advisories, read by the reviewer itself from the local Git history of the checkout (not by Qualgen):
+
+- `churn-hotspot`: a changed file that 8 or more commits, or 4 or more distinct author e-mail addresses, touched in the window.
+- `revert-history`: a changed file that a revert or hot-fix commit touched in the window. A commit counts when its subject starts with `revert` or `hotfix` / `hot-fix` (git's own `Revert "…"`, or a conventional `revert:` or `hotfix:`), in any case. Up to three commit IDs are named, with their dates.
+
+History is read up to and including the change's base commit, never its head, so the change's own commits are not its history. The cutoff is that commit, and the window is the 90 days before its committer time; the summary names both. Each review makes three Git reads in the checkout that holds the base: whether it is shallow, the base commit, and one `git log` of at most 500 non-merge commits in the window, restricted to at most 40 changed paths, all within 15 seconds. When the 500-commit limit is reached, the summary says so and the counts read "at least". A shallow checkout, a base commit the checkout does not have, a failed read or the time limit leaves the signals unavailable for the review, and the summary says why; the review goes on without them. Paths over the limit, and names that cannot be a path in a diff, are listed as not screened.
+
+An advisory names only counts, commit IDs and dates. No commit subject, author name or e-mail address is quoted, in the prompt or in the comment. In the prompt the signals are quoted as untrusted data in the same history advisory list as Qualgen's notices, after them, and share that list's bound: at most 12 entries in all, for files with reviewable hunks in the prompt, each detail cut at 300 characters. They take no prompt room of their own, so with 12 Qualgen notices on shown files none of them reaches the model. They count toward the token estimate and are part of the model cache key. The posted summary shows up to 20 signal rows in a section of their own, and the JSON report has the full result under `history_signals`. A visual review does not take them. With the setting on, a shepherd recheck fingerprint differs from one made with it off.
+
+The thresholds and the window are a first guess. The signals stay off by default until an evaluation on the review benchmark harness (#114) shows whether they improve precision or recall. A third signal from #157, changes like this one that were followed by a fix or a revert, is not implemented yet.
 
 ### Shepherd repair proposals
 

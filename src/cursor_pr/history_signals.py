@@ -1,0 +1,142 @@
+"""Opt-in history signals read from local Git: churn hotspots and revert history.
+
+The signals are advisories about the changed files, quoted to the model as untrusted data next to
+Qualgen's. They are off by default until an evaluation shows whether they help (issue #157).
+
+Every read is bounded. History is read from the reviewed change's base commit, never its head, so a
+change's own commits are not its history. The window is WINDOW_DAYS before that commit's committer
+time, at most MAX_COMMITS commits, for at most MAX_PATHS changed paths, in one `git log` within
+DEADLINE seconds. Nothing a commit says is quoted: an advisory names only counts, commit IDs and dates.
+"""
+from datetime import datetime, timezone
+import re
+import subprocess
+import time
+
+from .scanners import fence
+from .source import ReviewError, git, valid_sha
+
+WINDOW_DAYS = 90
+MAX_COMMITS = 500
+MAX_PATHS = 40
+DEADLINE = 15
+# A file reaches either threshold within the window to be called a hotspot.
+CHURN_COMMITS = 8
+CHURN_AUTHORS = 4
+# Commit IDs named in one revert advisory.
+MAX_NAMED = 3
+# The subject shapes counted as a revert or a hot fix: git's own `Revert "…"`, a conventional
+# `revert:` or `hotfix:`, and the words at the start of a subject.
+REVERTED = re.compile(r"\s*(revert|hot-?fix)\b", re.IGNORECASE)
+CHURN, REVERT = "churn-hotspot", "revert-history"
+SUMMARY_ROWS = 20
+
+
+def _git(repo, deadline, *args):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("history signal time budget exhausted")
+    return git(repo, "--no-replace-objects", "-c", "log.showSignature=false", *args, timeout=remaining)
+
+
+def commits(output):
+    """[(sha, committer time, author e-mail, subject, [paths])] from NUL-separated `git log` output.
+
+    Each record is an empty field, four header fields and the paths. A path is never empty, so the
+    empty field is where the next record starts.
+    """
+    fields = output.split("\0")
+    rows, index = [], 0
+    while index < len(fields):
+        if fields[index] == "" and index + 4 < len(fields) and valid_sha(fields[index + 1]):
+            sha, stamp, author, subject = fields[index + 1:index + 5]
+            if not stamp.isdigit():
+                raise ValueError("invalid committer time")
+            index += 5
+            paths = []
+            while index < len(fields) and fields[index] != "":
+                # git puts a newline between the header and the first path.
+                paths.append(fields[index][1:] if not paths and fields[index].startswith("\n") else fields[index])
+                index += 1
+            rows.append((sha, int(stamp), author, subject, paths))
+        elif fields[index] == "" and index == len(fields) - 1:
+            break
+        else:
+            raise ValueError("unreadable git log record")
+    return rows
+
+
+def day(stamp):
+    return datetime.fromtimestamp(stamp, timezone.utc).strftime("%Y-%m-%d")
+
+
+def screen(repo, base, paths):
+    """Churn and revert advisories for `paths`, from history up to and including `base`."""
+    result = {"state": "unavailable", "advisories": [], "unscreened": [], "window_days": WINDOW_DAYS,
+              "max_commits": MAX_COMMITS}
+    if not valid_sha(base):
+        return dict(result, reason="no base commit")
+    # Like Qualgen's screen, only what cannot be a filename in a diff is held back.
+    wanted = sorted(path for path in paths if path and path.isprintable() and not path.startswith("/")
+                    and ".." not in path.split("/"))
+    screened = wanted[:MAX_PATHS]
+    deadline = time.monotonic() + DEADLINE
+    try:
+        if _git(repo, deadline, "rev-parse", "--is-shallow-repository").decode().strip() != "false":
+            return dict(result, reason="shallow checkout")
+        cutoff = _git(repo, deadline, "show", "-s", "--format=%H%x00%ct", "--end-of-options",
+                      base + "^{commit}").decode().strip().split("\0")
+        if len(cutoff) != 2 or cutoff[0] != base or not cutoff[1].isdigit():
+            raise ValueError("unreadable base commit")
+        since = int(cutoff[1]) - WINDOW_DAYS * 86400
+        rows = commits(_git(repo, deadline, "log", f"--max-count={MAX_COMMITS}", f"--since=@{since}",
+                            "--no-merges", "--no-renames", "--name-only", "-z",
+                            "--format=%x00%H%x00%ct%x00%ae%x00%s", "--end-of-options", base, "--",
+                            *screened).decode("utf-8", "replace") if screened else "")
+    except (ReviewError, OSError, ValueError, TimeoutError, subprocess.SubprocessError):
+        return dict(result, reason="history could not be read")
+    churn = {path: [0, set()] for path in screened}
+    reverts = {path: [] for path in screened}
+    for sha, stamp, author, subject, touched in rows:
+        if stamp < since:
+            continue
+        for path in set(touched) & churn.keys():
+            churn[path][0] += 1
+            churn[path][1].add(author.lower())
+            if REVERTED.match(subject):
+                reverts[path].append((sha, stamp))
+    truncated = len(rows) >= MAX_COMMITS
+    least = "at least " if truncated else ""
+    span = f"in the {WINDOW_DAYS} days up to base {base[:12]}"
+    revert_rows, churn_rows = [], []
+    for path in screened:
+        if found := reverts[path]:
+            named = ", ".join(f"{sha[:12]} ({day(stamp)})" for sha, stamp in found[:MAX_NAMED])
+            more = f" and {len(found) - MAX_NAMED} more" if len(found) > MAX_NAMED else ""
+            revert_rows.append({"path": path, "kind": REVERT, "detail":
+                                f"{least}{len(found)} revert or hot-fix commit(s) touched this file {span}: {named}{more}."})
+        count, authors = churn[path][0], len(churn[path][1])
+        if count >= CHURN_COMMITS or authors >= CHURN_AUTHORS:
+            churn_rows.append({"path": path, "kind": CHURN, "detail":
+                               f"{least}{count} commit(s) by {authors} author(s) touched this file {span}."})
+    # Reverts are rarer and more specific than churn, so they come first when the prompt has little room.
+    result.update(state="complete", advisories=revert_rows + churn_rows, history_head=base, since=day(since),
+                  commits_read=len(rows), truncated=truncated, unscreened=sorted(set(paths) - set(screened)))
+    return result
+
+
+def summary(result):
+    if result["state"] == "unavailable":
+        return [f"History signals unavailable for this review ({result.get('reason', 'unknown reason')})."]
+    lines = [f"History signals (opt-in; base {result['history_head'][:12]}, {result['window_days']} days from "
+             f"{result['since']}, {result['commits_read']} of at most {result['max_commits']} commits read)"]
+    if result.get("truncated"):
+        lines.append("The commit limit was reached, so older commits in the window were not read.")
+    rows = [f"{a['path']} — {a['kind']}: {a['detail']}" for a in result["advisories"]]
+    rows.extend(f"{path} — not screened (over the path limit or not a diff path)" for path in result["unscreened"])
+    if not rows:
+        return lines + ["No history signals for the selected files."]
+    lines.extend(f"- {fence(row, 500)}" for row in rows[:SUMMARY_ROWS])
+    if len(rows) > SUMMARY_ROWS:
+        lines.append(f"{len(rows) - SUMMARY_ROWS} additional history signal entries omitted from this comment.")
+    return lines
