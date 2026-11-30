@@ -24,15 +24,20 @@ VERTEX = re.compile(r"(?:projects/[^/]+/locations/[^/]+/)?(?:publishers/[^/]+/)?
 BEDROCK = re.compile(r"(?:[A-Za-z0-9_-]+/)?arn:aws[a-z-]*:bedrock:[a-z0-9-]*:[0-9]*:[a-z-]+/(?P<id>[^/]+)")
 # An AWS account ID: twelve digits on their own.
 ACCOUNT = re.compile(r"(?<![0-9])[0-9]{12}(?![0-9])")
-# The only shape a published name may have: one model ID, optionally with one namespace segment of the same
-# shape (`team-a/reviewer`), and Claude Code's bracketed long-context suffix (`claude-opus-4-6[1m]`).
-SEGMENT = r"[A-Za-z0-9][A-Za-z0-9._:@+-]{0,63}"
+# The only shape a published name may have, as a grammar: a model ID (letters, digits and `._+-`), then at
+# most one of a tag (`:0` in Bedrock's `…-v1:0`, `:8b` in an Ollama-style `llama3:8b`) or a version
+# (`@20250929` in Vertex AI's `claude-sonnet-4-5@20250929`), never both, so `user:token@host` cannot be
+# spelled. A tag of two or more digits alone is a port, not a tag. Optionally one namespace segment of the
+# same shape (`team-a/reviewer`), and Claude Code's bracketed long-context suffix (`claude-opus-4-6[1m]`).
+BASE = r"[A-Za-z0-9][A-Za-z0-9._+-]{0,63}"
+TAG = r"(?![0-9]{2,}(?![A-Za-z0-9._-]))[A-Za-z0-9._-]{1,32}"
+SEGMENT = rf"{BASE}(?::{TAG}|@[A-Za-z0-9._-]{{1,32}})?"
 PUBLIC = re.compile(rf"(?:{SEGMENT}/)?{SEGMENT}(?:\[[0-9a-z]{{1,8}}\])?")
-# Shapes the allowed characters can still spell that name a place or an account rather than a model: inline
-# credentials or a host after `@`, an IPv4 address, a dotted host name ending a segment or before a port, and
-# an OpenAI fine-tune (`ft:<base>:<org>:...`), which names its organization.
-ADDRESS = re.compile(r"@[^/]*[.:]|(?:^|[^0-9])[0-9]{1,3}(?:\.[0-9]{1,3}){3}(?:[^0-9]|$)|\.[A-Za-z]{2,}(?::[0-9]+)?(?:/|$)"
-                     r"|(?:^|/)ft:", re.IGNORECASE)
+# What the grammar can still spell that names a place or an organization rather than a model: an IPv4
+# address, a dotted host name ending a segment or before a port, and an OpenAI fine-tune (`ft:<base>:...`
+# or the legacy `<base>:ft-<org>-...`), which names its organization.
+ADDRESS = re.compile(r"(?:^|[^0-9])[0-9]{1,3}(?:\.[0-9]{1,3}){3}(?:[^0-9]|$)|\.[A-Za-z]{2,}(?::[0-9]+)?(?:/|$)"
+                     r"|(?:^|/)ft:|:ft-", re.IGNORECASE)
 # What the line shows for a model that ran under a name it may not publish. It has a space, so it never
 # matches PUBLIC and can never be a real model's name.
 CUSTOM = "custom model"

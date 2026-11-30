@@ -145,7 +145,8 @@ class ReportedModelTests(unittest.TestCase):
             "claude-opus-4-6[1m]": "claude-opus-4-6[1m]",
             "claude-sonnet-4-5@20250929": "claude-sonnet-4-5@20250929",
             "gpt-5.1-codex": "gpt-5.1-codex",
-            "llama3.2": "llama3.2", "qwen2.5-coder": "qwen2.5-coder",
+            "llama3.2": "llama3.2", "qwen2.5-coder": "qwen2.5-coder", "llama3:8b": "llama3:8b",
+            "qwen2.5:7b-instruct": "qwen2.5:7b-instruct", "ollama/llama3:8b": "ollama/llama3:8b",
             "meta.llama3-70b-instruct-v1:0": "meta.llama3-70b-instruct-v1:0",
             "  claude-sonnet-5-5  ": "claude-sonnet-5-5",
             # Recognized cloud formats are reduced to the model first.
@@ -179,7 +180,9 @@ class ReportedModelTests(unittest.TestCase):
             # Hosts, ports and credentials spelled without a scheme, and a fine-tune naming its organization.
             "user:token@gateway.internal", "10.0.0.5:11434", "gw.corp.internal:4000/claude",
             "ollama.internal:11434/llama3", "gateway.internal", "team/10.1.2.3",
-            "ft:gpt-4o-mini-2024-07-18:acme-corp::9AbCdEf1",
+            "ft:gpt-4o-mini-2024-07-18:acme-corp::9AbCdEf1", "curie:ft-acme-corp-2023-01-01-00-00-00", "ft:gpt-4o",
+            "user:token@gateway/claude", "alice:s3cret@gateway", "localhost:11434/llama3", "ollama:11434",
+            "gateway:4000/claude", "a:b:c", "x@y@z",
         ]
         for name in withheld:
             with self.subTest(name=name):
@@ -202,6 +205,14 @@ class ReportedModelTests(unittest.TestCase):
         with patch.object(receipt, "public_model", side_effect=RuntimeError("boom")):
             self.assertEqual(receipt.attribution({"agent_version": "v0.11.0", "provider": "claude", "models": ["x"]}),
                              f"{LINK} · custom model.")
+        # The fallback never claims a model ran when the record shows none did.
+        with patch.object(receipt, "attribution_line", side_effect=RuntimeError("boom")):
+            for record, what in (({"models": []}, "no model call"),
+                                 ({"models": [], "model_call_incomplete": True}, "model call did not complete"),
+                                 ({"models": [], "provider_default_model": True}, "custom model")):
+                with self.subTest(record=record):
+                    self.assertEqual(receipt.attribution(dict(record, agent_version="v0.11.0", provider="claude")),
+                                     f"{LINK} · {what}.")
 
     def test_an_arn_from_the_setting_or_an_older_record_is_reduced_too(self):
         arn = "arn:aws:bedrock:eu-west-1:210987654321:application-inference-profile/abc123"
@@ -318,7 +329,8 @@ class InvokeTests(unittest.TestCase):
 
     def test_a_model_listed_with_no_tokens_spent_is_not_reported(self):
         raw = json.dumps({"type": "result", "modelUsage": {
-            "claude-sonnet-5-5": {"inputTokens": 0, "outputTokens": 0}, "claude-haiku-4-5": {"inputTokens": 9}}})
+            "claude-sonnet-5-5": {"inputTokens": 0, "outputTokens": 0, "costUSD": 0, "contextWindow": 200000},
+            "claude-haiku-4-5": {"inputTokens": 9, "contextWindow": 200000}}})
         self.assertEqual(engine.reported_models(raw, "claude"), ["claude-haiku-4-5"])
 
     def test_a_refused_answer_still_names_the_model_that_wrote_it(self):

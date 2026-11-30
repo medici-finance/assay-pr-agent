@@ -1442,7 +1442,9 @@ def reported_models(raw, backend="claude"):
         usage = json.loads(raw).get("modelUsage")
         found = []
         for name, spent in usage.items() if isinstance(usage, dict) else ():
-            counts = [count for count in spent.values() if type(count) in (int, float)] if isinstance(spent, dict) else []
+            # Token counts only: an entry also carries constants such as `contextWindow` and a cost.
+            counts = ([count for key, count in spent.items() if "token" in str(key).lower() and type(count) in (int, float)]
+                      if isinstance(spent, dict) else [])
             if counts and not any(counts):
                 continue  # Listed with no tokens spent: no evidence that this model ran.
             name = public_model(name)

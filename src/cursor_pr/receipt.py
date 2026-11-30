@@ -88,8 +88,15 @@ def attribution(value=None, lead="Review by"):
         return ATTRIBUTION
     try:
         return attribution_line(value, lead)
-    except Exception:  # Attribution never fails a review: the line then shows the model as withheld.
-        return f"{lead}{ATTRIBUTION.removeprefix('Review by').removesuffix('.')} · {CUSTOM}."
+    except Exception:  # Attribution never fails a review. The line then says only what the record shows.
+        try:
+            models = value.get("models")
+            ran = bool(models) or value.get("provider_default_model") is True
+            what = CUSTOM if ran else ("model call did not complete" if value.get("model_call_incomplete") is True
+                                       else "no model call")
+        except Exception:
+            what = CUSTOM
+        return f"{lead}{ATTRIBUTION.removeprefix('Review by').removesuffix('.')} · {what}."
 
 
 def attribution_line(value, lead):
