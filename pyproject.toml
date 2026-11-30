@@ -19,6 +19,7 @@ cursor-review-outcomes = "cursor_pr.outcome_cli:main"
 cursor-review = "cursor_pr.cli:main"
 cursor-review-usage = "cursor_pr.usage:main"
 cursor-review-laya-examples = "cursor_pr.laya_examples:main"
+cursor-review-rerun = "cursor_pr.native_rerun:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
