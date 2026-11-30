@@ -4,6 +4,13 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 namespace: pr-agent
+# The published image, by its immutable sha-<commit> tag: the only place the tag is set.
+# To roll out a newer build, change it with kustomize edit set image (k8s/README.md),
+# then kubectl apply -k. A moving tag such as :main would leave the pod
+# template unchanged, so a reapply would not replace the running pod.
+images:
+  - name: ghcr.io/medici-finance/assay-pr-agent-laya
+    newTag: sha-8b707b896fc7076b7a67dab6454f27906b0d386d
 resources:
   - deployment.yaml
   - service.yaml
