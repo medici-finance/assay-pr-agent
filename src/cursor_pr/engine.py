@@ -1406,8 +1406,9 @@ def failure_usage(output):
 
 
 # A model name as a provider CLI reports it. Anything else in that place is not taken as a name.
-# Claude Code marks a long-context variant with a bracketed suffix, as in `claude-opus-4-6[1m]`.
-MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/+-]{0,63}(?:\[[0-9a-z]{1,8}\])?")
+# Claude Code marks a long-context variant with a bracketed suffix, as in `claude-opus-4-6[1m]`. Vertex AI names
+# a version after `@` and Bedrock can report an inference-profile ARN; the footer clips what it shows.
+MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}(?:\[[0-9a-z]{1,8}\])?")
 # A bound on what one result is read for, far above any real call. The footer lists four and counts the rest.
 MAX_REPORTED_MODELS = 32
 

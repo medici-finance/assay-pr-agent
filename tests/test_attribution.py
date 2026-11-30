@@ -107,6 +107,11 @@ class ReportedModelTests(unittest.TestCase):
         raw = json.dumps({"type": "result", "result": "> Auto routed to gpt-5.1-codex\n\nreview: {}"})
         self.assertEqual(engine.reported_models(raw), ["gpt-5.1-codex"])
 
+    def test_vertex_and_bedrock_ids_are_kept(self):
+        arn = "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+        raw = json.dumps({"type": "result", "result": "{}", "modelUsage": {"claude-sonnet-4-5@20250929": {}, arn: {}}})
+        self.assertEqual(engine.reported_models(raw, "claude"), ["claude-sonnet-4-5@20250929", arn])
+
     def test_a_long_context_variant_keeps_its_suffix(self):
         raw = json.dumps({"type": "result", "result": "{}", "modelUsage": {"claude-opus-4-6[1m]": {}, "x[evil](y)": {}}})
         self.assertEqual(engine.reported_models(raw, "claude"), ["claude-opus-4-6[1m]"])
@@ -123,7 +128,7 @@ class ReportedModelTests(unittest.TestCase):
 
     def test_a_name_that_is_not_a_model_id_is_ignored(self):
         raw = json.dumps({"type": "result", "result": "> Auto routed to [x](https://evil.example) @all\n\n{}",
-                          "modelUsage": {"`bad`": {}, "": {}, "a" * 100: {}}})
+                          "modelUsage": {"`bad`": {}, "": {}, "a" * 300: {}}})
         self.assertEqual(engine.reported_models(raw), [])
         self.assertEqual(engine.reported_models("not json"), [])
         self.assertEqual(engine.reported_models(json.dumps({"type": "result", "result": "{}"})), [])
