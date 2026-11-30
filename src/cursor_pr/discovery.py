@@ -1,5 +1,6 @@
 """Discover review requests in the current open forge conversations."""
 import asyncio
+from bisect import bisect_right
 from datetime import datetime
 from itertools import batched
 import logging
@@ -15,7 +16,7 @@ from . import requester_access
 from .gitlab_tls import client_options
 from .providers import ATTRIBUTION
 from .shepherd_settings import SettingsUnavailable, locked_settings
-from .source import ReviewError, reviewer_token, run_forge
+from .source import ReviewError, eligible_automatic_context, reviewer_token, run_forge
 
 log = logging.getLogger(__name__)
 # Forge API requests for writer requests per cycle, for intake and queued requests together.
@@ -78,6 +79,46 @@ def open_changes(project):
         # Keep polling the returned changes, and surface the coverage limit.
         log.warning("Open change list capped for %s", project.key)
     return numbers, complete
+
+
+# The least time worth starting an eligibility read with.
+AUTOMATIC_READ_MIN_SECONDS = 1
+
+
+def automatic_head(project, number, *, timeout=5):
+    """Return an eligible current head. No forge read is made in manual mode."""
+    if project.auto_review.mode == "manual":
+        return None
+    context = run_forge("automatic-review-context", project, numbers=[number], timeout=timeout)
+    if eligible_automatic_context(project, number, context):
+        return context["headSha"]
+
+
+def discover_automatic(project, numbers, jobs, *, deadline=None):
+    """Return False when no time was left for this project's first read, so it keeps its turn."""
+    # Resume after the previous candidate even when that read failed or a change closed.
+    # Give comment discovery the earlier part of each cycle and bound this optional work.
+    numbers = sorted(numbers)
+    offset = bisect_right(numbers, jobs.automatic_cursor.get(project.key, 0))
+    order = numbers[offset:] + numbers[:offset]
+    deadline = time.monotonic() + 10 if deadline is None else deadline
+    once = project.auto_review.mode == "once-when-ready"
+    for index, number in enumerate(order[:16]):
+        remaining = deadline - time.monotonic()
+        if remaining < AUTOMATIC_READ_MIN_SECONDS:
+            # Too little time for a read: the change keeps its turn for the next cycle.
+            return index > 0
+        jobs.automatic_cursor[project.key] = number
+        if once and jobs.automatic_spent(project.key, number):
+            continue
+        try:
+            head = automatic_head(project, number, timeout=min(5, remaining))
+        except Exception:
+            log.exception("Could not verify automatic review eligibility for %s #%d", project.key, number)
+            continue
+        if head:
+            jobs.enqueue_automatic(project.key, number, head, once=once)
+    return True
 
 
 def comment_threads(project, numbers, *, verb="comments"):
@@ -408,7 +449,7 @@ def writer_reads(jobs, intake, acknowledge, queued=(), dispatch=None):
 
 
 def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, review_numbers=(), seen=None,
-                 writer_intake=None):
+                 writer_intake=None, automatic_numbers=None):
     """Read new requests; return how many open changes were read and how many were left for a later cycle.
 
     idle is (poll interval, cap). A change whose complete read found nothing new waits twice as long
@@ -485,6 +526,8 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
             jobs.observed(project.key, [(number, *signature(notes), number in active)
                                         for number, notes in threads.items() if complete or number in active],
                           time.time(), *idle)
+    if automatic_numbers is not None and project.auto_review.mode != "manual":
+        automatic_numbers[project.key] = opened
     if project.requester_policy == requester_access.FORGE_WRITE:
         intake = project, candidates, listed, set(opened) if listing_complete else None
         if writer_intake is None:

@@ -1,6 +1,7 @@
 """Poll configured forges and process explicit review requests serially."""
 import argparse
 import fcntl
+from bisect import bisect_right
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -24,7 +25,7 @@ from .source import valid_sha
 from .shepherd_queue import ShepherdQueue
 from .shepherd_settings import SettingsUnavailable, locked_settings
 from .credentials import SETUP_INPUTS, forge_credentials
-from .discovery import poll_project, refresh_shepherd_commands, retry_command, writer_reads
+from .discovery import discover_automatic, poll_project, refresh_shepherd_commands, retry_command, writer_reads
 from .forge_status import review_outcome
 from .manager import ConfigurationWatch
 from .source import receipt_state, replacement_receipt, valid_sha
@@ -66,6 +67,8 @@ class Jobs:
         # When this process last read each change, by the steady clock. Not kept across a restart,
         # after which the saved wall-clock times are all there is.
         self.read = {}
+        self.automatic_cursor = {}
+        self.automatic_project_cursor = ""
         # The writer authorization queue: when each (project, change, author) was last attempted, or
         # first seen, by a counter that only grows.
         self.read_order = {}
@@ -100,6 +103,13 @@ class Jobs:
             for column in ("fallback_head", "fallback_status"):
                 if column not in columns:
                     db.execute(f"ALTER TABLE requests ADD COLUMN {column} TEXT")
+            db.execute("""CREATE TABLE IF NOT EXISTS automatic_review_attempts (
+                project TEXT NOT NULL, number INTEGER NOT NULL, head TEXT NOT NULL,
+                PRIMARY KEY(project, number, head))""")
+            # End an interrupted automatic dispatch. Discovery may queue it again only if it
+            # never recorded a potential model call or summary write in the attempt history.
+            db.execute("""UPDATE requests SET status='failed', prepared=NULL
+                WHERE comment=0 AND status='started'""")
             db.execute("""CREATE TABLE IF NOT EXISTS activations (
                 project TEXT PRIMARY KEY, since TEXT NOT NULL)""")
             db.execute("""CREATE TABLE IF NOT EXISTS schedule (
@@ -177,6 +187,33 @@ class Jobs:
                 db.execute("INSERT INTO acknowledgements (project, number, comment) VALUES (?,?,?)",
                            (project, number, comment))
 
+    def automatic_spent(self, project, number):
+        with closing(sqlite3.connect(self.path)) as db:
+            return db.execute("SELECT 1 FROM automatic_review_attempts WHERE project=? AND number=?",
+                              (project, number)).fetchone() is not None
+
+    def enqueue_automatic(self, project, number, head, *, once):
+        # Zero identifies the automatic slot; comment requests are positive forge comment IDs.
+        # Preserve waiting rows, but give an eligible retry a new place at the tail. A waiting row
+        # takes a new head in place, so a change pushed again keeps its turn.
+        with closing(sqlite3.connect(self.path)) as db, db:
+            moved = db.execute("""UPDATE requests SET head=?3, attempts=0, prepared=NULL, fallback_head=NULL,
+                fallback_status=NULL WHERE project=?1 AND number=?2 AND comment=0 AND status='queued' AND head!=?3
+                AND NOT EXISTS(SELECT 1 FROM automatic_review_attempts WHERE project=?1 AND number=?2
+                    AND (?4 OR head=?3))""", (project, number, head, once))
+            if moved.rowcount:
+                return
+            db.execute("""INSERT OR REPLACE INTO requests(project, number, comment, status, head)
+                SELECT ?1, ?2, 0, 'queued', ?3 WHERE NOT EXISTS(
+                    SELECT 1 FROM automatic_review_attempts WHERE project=?1 AND number=?2 AND (?4 OR head=?3))
+                AND NOT EXISTS(SELECT 1 FROM requests WHERE project=?1 AND number=?2 AND comment=0
+                    AND (status='started' OR (status='queued' AND head=?3)))""", (project, number, head, once))
+
+    def automatic_pin(self, job):
+        with closing(sqlite3.connect(self.path)) as db:
+            return db.execute("""SELECT head FROM requests WHERE project=? AND number=? AND comment=?
+                AND status='started'""", job).fetchone()[0]
+
     def next_read_turn(self):
         self.read_turns += 1
         return self.read_turns
@@ -198,19 +235,21 @@ class Jobs:
             return db.execute("SELECT requester FROM requests WHERE project=? AND number=? AND comment=?", job).fetchone()[0]
 
     def queued(self):
+        """Queued comment requests. The automatic slot, comment zero, is dispatched by run_automatic."""
         with closing(sqlite3.connect(self.path)) as db:
             return db.execute("""SELECT project, number, comment, requester FROM requests
-                WHERE status='queued' ORDER BY rowid""").fetchall()
+                WHERE status='queued' AND comment<>0 ORDER BY rowid""").fetchall()
 
-    def next(self, job=None):
+    def next(self, job=None, *, automatic=None):
         with closing(sqlite3.connect(self.path)) as db, db:
             if job is not None:
                 return db.execute("""UPDATE requests SET status='started', attempts=attempts+1
                     WHERE project=? AND number=? AND comment=? AND status='queued'
                     RETURNING project, number, comment""", job).fetchone()
             return db.execute("""UPDATE requests SET status='started', attempts=attempts+1 WHERE rowid=(
-                SELECT rowid FROM requests WHERE status='queued' ORDER BY rowid LIMIT 1)
-                RETURNING project, number, comment""").fetchone()
+                SELECT rowid FROM requests WHERE status='queued' AND (?1 IS NULL OR (comment=0)=?1)
+                ORDER BY comment=0, rowid LIMIT 1)
+                RETURNING project, number, comment""", (automatic,)).fetchone()
 
     def retry_native_validation(self, jobs):
         # Keep these rows outside the dispatch loop until the next cycle. A request gets one
@@ -228,7 +267,7 @@ class Jobs:
 
     def pending(self, project, number):
         with closing(sqlite3.connect(self.path)) as db:
-            return db.execute("SELECT 1 FROM requests WHERE project=? AND number=? AND status IN ('queued','started')",
+            return db.execute("SELECT 1 FROM requests WHERE project=? AND number=? AND comment<>0 AND status IN ('queued','started')",
                               (project, number)).fetchone() is not None
 
     def waiting(self, project, numbers, now, cap, listing_complete):
@@ -323,7 +362,7 @@ class Jobs:
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("""INSERT OR IGNORE INTO acknowledgements (project, number, comment)
                 SELECT project, number, comment FROM requests
-                WHERE project=? AND number=? AND status IN ('queued','started')""", (project, number))
+                WHERE project=? AND number=? AND comment<>0 AND status IN ('queued','started')""", (project, number))
 
     def clear_acknowledgement(self, job):
         with closing(sqlite3.connect(self.path)) as db, db:
@@ -432,15 +471,17 @@ def review_options(project, state, tier, private_budget=None):
 
 
 def run_review(project, number, state, tier="regular", comment=None, *, private_head=None, private_budget=None,
-               with_head=False):
+               automatic_pin=None, with_head=False):
     address = f"{project.slug}#{number}"
     argv = [sys.executable, "-I", "-m", "cursor_pr.cli", "--repo", str(project.checkout),
             "--change", address, "--expected-change-url", project.change_url(number),
             "--cache-dir", str(state / "cache")]
-    if private_head is None:
-        argv.append("--post")
-    else:
+    if private_head is not None:
         argv.extend(["--expected-head", private_head, "--shepherd-evidence"])
+    else:
+        argv.append("--post")
+    if private_head is None and automatic_pin is not None:
+        argv.extend(["--expected-head", automatic_pin])
     if tier == "help":
         # Answered from the command table: no history, scanner, budget, cap or model is its concern.
         argv.append("--help-comment")
@@ -465,11 +506,14 @@ def run_review(project, number, state, tier="regular", comment=None, *, private_
         env["REVIEW_FORGE_STATUS"] = "0"
     env["CURSOR_REVIEW_POLLER_CHILD"] = "1"
     env["REVIEW_STATE_DIR"] = str(state)
+    policy = project.auto_review
     env["REVIEW_FORGE_PROJECT"] = json.dumps(dict(provider=project.provider, url=project.url,
         managed=project.managed, checkout=str(project.checkout), requester_ids=sorted(project.requesters),
         visibility=project.visibility, monthly_input_tokens=project.monthly_input_tokens,
         requester_policy=project.requester_policy,
-        gitlab_base=project.url.removesuffix("/" + project.slug)))
+        gitlab_base=project.url.removesuffix("/" + project.slug),
+        auto_review=dict(mode=policy.mode, contributors=sorted(policy.contributors),
+                         target_branches=sorted(policy.target_branches))))
     for key in ("REVIEW_PROJECTS", *SETUP_INPUTS):
         env.pop(key, None)
     for key in list(env):
@@ -729,6 +773,37 @@ def publish_recheck_policies(queue, projects, state, settings):
     queue.publish_recheck_policies(settings.identity if settings else "static", policies)
 
 
+def run_automatic(projects, automatic_numbers, state, jobs, setup_changed):
+    # The scan has one time budget across projects, then the next cycle starts after the last
+    # project that got a read. A project left without time starts the next scan. A large roster
+    # cannot delay queued manual reviews or shepherd commands.
+    keys = sorted(automatic_numbers)
+    offset = bisect_right(keys, jobs.automatic_project_cursor)
+    deadline = time.monotonic() + 10
+    for key in keys[offset:] + keys[:offset]:
+        if setup_changed():
+            break
+        try:
+            if not discover_automatic(projects[key], automatic_numbers[key], jobs, deadline=deadline):
+                break
+        except (OSError, sqlite3.Error):
+            log.exception("Automatic review discovery failed for %s", key)
+        jobs.automatic_project_cursor = key
+    if setup_changed() or not (job := jobs.next(automatic=True)):
+        return
+    key, number, comment = job
+    status = "ignored"
+    try:
+        project = projects.get(key)
+        if project is not None and project.auto_review.mode != "manual" and not setup_changed():
+            tier = project.default_tier
+            status = run_review(project, number, state, tier, comment, automatic_pin=jobs.automatic_pin(job))
+    except Exception:
+        status = "failed"
+        log.exception("Automatic review failed for %s #%d", key, number)
+    jobs.finish(job, status)
+
+
 def dispatch_review(project, state, jobs, job, runner, ack, *, allowed):
     """Start one queued request and settle it. Returns "revalidate" for a native rerun whose
     repository identity could not be read: the caller queues it again for one later cycle."""
@@ -768,7 +843,7 @@ def dispatch_review(project, state, jobs, job, runner, ack, *, allowed):
     return status
 
 
-def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
+def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None, *, setup_changed=lambda: False):
     if ack is not None:
         ack.settle(projects)
     queue = jobs.shepherd
@@ -797,12 +872,14 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
         queue = None
     polled = [0, 0]
     seen = set()
+    automatic_numbers = {}
     writer_intake = []
     for project in projects.values():
         try:
             numbers = {row[1] for row in pending if row[0] == project.key}
+            options = {"automatic_numbers": automatic_numbers} if project.auto_review.mode != "manual" else {}
             counts = poll_project(project, jobs, since[project.key], ack, idle, shepherd=queue,
-                                  review_numbers=numbers, seen=seen, writer_intake=writer_intake)
+                                  review_numbers=numbers, seen=seen, writer_intake=writer_intake, **options)
             if idle is not None:
                 polled = [total + count for total, count in zip(polled, counts)]
         except Exception:
@@ -853,6 +930,9 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None):
                                                                        allowed=allowed))
         except Exception:
             log.exception("Writer authorization unavailable; will retry next cycle")
+    # At most one automatic review can delay the next cycle's commands.
+    if any(project.auto_review.mode != "manual" for project in projects.values()):
+        run_automatic(projects, automatic_numbers, state, jobs, setup_changed)
 
 
 @contextmanager
@@ -970,7 +1050,7 @@ def main():
                 if watch.enabled and any(p.managed and not p.checkout.is_dir() for p in projects.values()):
                     watch.wait(2)
                     continue
-                cycle(projects, state, jobs, since, ack=ack, idle=idle)
+                cycle(projects, state, jobs, since, ack=ack, idle=idle, setup_changed=watch.changed)
                 watch.wait(args.interval)
         finally:
             if jobs.shepherd is not None:

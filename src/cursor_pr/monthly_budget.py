@@ -16,6 +16,10 @@ class Denied(ReviewError):
     """The shared allowance did not authorize a new provider call."""
 
 
+class Exhausted(Denied):
+    """An allowance limit was reached before any debit."""
+
+
 def limits(project):
     installation = os.getenv(ENV)
     allocation = project.monthly_input_tokens
@@ -58,7 +62,7 @@ def reserve(state, scopes, tokens):
                 old = db.execute("SELECT reserved FROM allowances WHERE scope=? AND month=?", (scope, month)).fetchone()
                 if (old[0] if old else 0) + tokens > limit:
                     name = "Repository" if scope.startswith("repository/") else "Installation"
-                    raise Denied(f"{name} monthly review input allowance exhausted for {month}")
+                    raise Exhausted(f"{name} monthly review input allowance exhausted for {month}")
             db.executemany("""INSERT INTO allowances VALUES (?,?,?)
                 ON CONFLICT (scope, month) DO UPDATE SET reserved=reserved+excluded.reserved""",
                            [(scope, month, tokens) for scope, _ in scopes])

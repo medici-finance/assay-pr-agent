@@ -21,7 +21,7 @@ from .setting_references import repeated_notice, resolved_groups
 from .config import load_config
 from .credentials import private_directory, durable_private_file, validate_token
 from .setup import max_input_tokens, state_dir
-from .shepherd_evidence import FIELDS, complete_review, corroborated
+from .shepherd_evidence import FIELDS, complete_review, corroborated, open_policy_findings
 from .shepherd_forge import Forge, Handoff
 from .shepherd_git import Workspace
 from .shepherd_journal import journal_name, parse_journal
@@ -173,6 +173,8 @@ class Worker:
                         return
                     if not complete_review(review, snap.head):
                         raise Handoff("Independent review is incomplete. Inspect its state and remaining budget.")
+                    if open_policy_findings(review):
+                        raise Handoff("The review reported a review-policy finding. A maintainer must decide it.")
                     groups = review.get("setting_groups", ())
                     known_groups = set(record.get("repaired_setting_groups", ()))
                     if repeated := [group for group in groups if group["id"] in known_groups]:
