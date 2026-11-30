@@ -210,7 +210,7 @@ def foreign_base(path, document):
         if URI_SCHEME.match(location):
             # An absolute identifier names another resource unless its last segment repeats one of
             # these two names, which a retrieval base could make equal.
-            if location.rstrip("/").rsplit("/", 1)[-1] in (CONFIG, path):
+            if URI_ESCAPE.sub(unreserved, location.rstrip("/").rsplit("/", 1)[-1]) in (CONFIG, path):
                 return True
             continue
         # A relative one replaces the configuration schema or this file's own URI. One that cannot be

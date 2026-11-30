@@ -650,7 +650,8 @@ indirection through other subschemas, and nested reference sites are outside its
 prior unresolved or nested references does not establish a new dependency. Example, default, constant
 and enumerated values are data and are not searched for references. A file with an embedded `$id` that
 could name the configuration schema or the file itself is not compared; unrelated embedded identifiers
-are ignored. An advisory is withdrawn if its sibling moves before the comparison ends. The reviewer refetches both
+are ignored. An advisory is withdrawn if its sibling moves before the final check; when the deadline
+ends the run first, an advisory rests on the confirmation made when it was found. The reviewer refetches both
 diff inventories and checks up to six open changes from the same repository and target using the
 current target as their common preimage. The target tip is read live from the branch, and a
 change whose head does not contain it is skipped as not current with the target. A recorded GitLab diff

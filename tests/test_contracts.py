@@ -259,7 +259,8 @@ class TestSiblingContracts(unittest.TestCase):
                 self.assertEqual(len(report["advisories"]), 1, report)
                 self.assertNotIn("unsupported_reference_scope", report)
         # One that resolves to the configuration schema or to this file's own URI still blocks it.
-        for identifier in ("config.schema.json", USE, "https://example.com/config.schema.json", "../config.schema.json"):
+        for identifier in ("config.schema.json", USE, "https://example.com/config.schema.json", "../config.schema.json",
+                           "https://example.com/config%2Eschema.json"):
             with self.subTest(identifier=identifier):
                 use = schema(**{"$defs": {"cfg": {"$id": identifier}}},
                              properties={"select": {"$ref": "config.schema.json#/properties/region"}})
