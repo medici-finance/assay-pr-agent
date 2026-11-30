@@ -516,7 +516,7 @@ func TestARepeatedTextDoesNotSwallowTheHoldout(t *testing.T) {
 	}
 }
 
-func TestRefusesASplitWithoutAnOptionOnOneSide(t *testing.T) {
+func TestAnOptionWithoutAHoldoutIsReportedNotRefused(t *testing.T) {
 	h := newHarness(t, 300)
 	// Every nit example has the same text, so it cannot be split.
 	data, _ := os.ReadFile(h.examples)
@@ -532,8 +532,15 @@ func TestRefusesASplitWithoutAnOptionOnOneSide(t *testing.T) {
 	}
 	h.fake.pReal["the one nit"] = 0.3
 	_ = os.WriteFile(h.examples, []byte(b.String()), 0o600)
-	if code, stdout, _ := h.run(t, "--min-per-label", "10"); code != exitRefused || !strings.Contains(stdout, `no examples of "nit"`) {
-		t.Fatalf("exit %d: %s", code, stdout)
+	code, stdout, stderr := h.run(t, "--min-per-label", "10")
+	if code != exitOK {
+		t.Fatalf("exit %d: %s%s", code, stdout, stderr)
+	}
+	if got := readOut(t, h.out).Questions["real"].Examples.HoldoutMissing; fmt.Sprint(got) != "[nit]" {
+		t.Errorf("holdout_missing %v, want [nit]", got)
+	}
+	if !strings.Contains(stdout, "no held-out examples of nit") {
+		t.Errorf("the report does not say so: %s", stdout)
 	}
 }
 
@@ -819,8 +826,8 @@ func TestASharedTextCannotStarveASecondLabelOfAHoldout(t *testing.T) {
 		xs = append(xs, &example{record: record{Text: x.Text}, label: 1})
 	}
 	train, holdout := split(xs, 2, 0.3, 1)
-	if missing := missingLabels(holdout, train, []string{"a", "b"}); missing != "" {
-		t.Errorf("no examples of %s on one side", missing)
+	if missing := append(missingFrom(holdout, []string{"a", "b"}), missingFrom(train, []string{"a", "b"})...); len(missing) > 0 {
+		t.Errorf("no examples of %v on one side", missing)
 	}
 	side := map[string]bool{}
 	for _, x := range holdout {
@@ -895,5 +902,63 @@ func TestTooManyDistinctEvidenceValuesAreRefusedBeforeAnyRequest(t *testing.T) {
 	}
 	if n := h.fake.calls.Load(); n != 0 {
 		t.Errorf("%d requests before the refusal", n)
+	}
+}
+
+func TestALabelWithoutOneSideDoesNotRefuseTheFit(t *testing.T) {
+	// The reviewer's case: texts in hash order y, x, w, z; A has y and x, B has 25 of y and 25
+	// of z, C has w and z; 30% held out. Each label can be given both sides only by swapping
+	// two texts at once. Whatever the split gives B, the fit must not be refused for it: a label
+	// without one side is reported, and the others still check the fit.
+	var names []string
+	for i := range 200 {
+		names = append(names, fmt.Sprint("finding text ", i))
+	}
+	slices.SortFunc(names, func(a, b string) int { return strings.Compare(splitKey(1, a), splitKey(1, b)) })
+	y, x, w, z := names[0], names[1], names[2], names[3]
+	labels := []string{"A", "B", "C"}
+	var xs []*example
+	add := func(text string, label, n int) {
+		for range n {
+			p := []float64{0.2, 0.2, 0.2}
+			p[label] = 0.6
+			xs = append(xs, &example{record: record{Text: text, Question: "q"}, label: label, probs: p, answer: label})
+		}
+	}
+	add(y, 0, 1)
+	add(x, 0, 1)
+	add(y, 1, 25)
+	add(z, 1, 25)
+	add(w, 2, 1)
+	add(z, 2, 1)
+	q := calibration.QuestionSpec{ID: "q", Type: "choice", Instructions: "?", Options: labels}
+	o := options{holdout: 0.3, seed: 1, minPerLabel: 2, minNLLGain: math.Inf(-1)}
+	cal, problems := fit(xs, map[string]calibration.QuestionSpec{"q": q}, o, calibration.Model{Name: "m", Revision: "r"},
+		strings.Repeat("0", 64), strings.Repeat("0", 64), time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC))
+	if len(problems) != 0 || cal == nil {
+		t.Fatalf("refused: %v", problems)
+	}
+	train, holdout := split(xs, 3, 0.3, 1)
+	got := cal.Questions["q"].Examples
+	if want := missingFrom(holdout, labels); fmt.Sprint(got.HoldoutMissing) != fmt.Sprint(want) {
+		t.Errorf("holdout_missing %v, want %v", got.HoldoutMissing, want)
+	}
+	if want := missingFrom(train, labels); fmt.Sprint(got.TrainMissing) != fmt.Sprint(want) {
+		t.Errorf("train_missing %v, want %v", got.TrainMissing, want)
+	}
+}
+
+func TestAnEmptyHoldoutStillRefuses(t *testing.T) {
+	var xs []*example
+	for range 30 {
+		xs = append(xs, &example{record: record{Text: "the one text", Question: "q"}, label: 0, probs: []float64{0.6, 0.4}})
+		xs = append(xs, &example{record: record{Text: "the one text", Question: "q"}, label: 1, probs: []float64{0.6, 0.4}, answer: 0})
+	}
+	q := calibration.QuestionSpec{ID: "q", Type: "choice", Instructions: "?", Options: []string{"a", "b"}}
+	o := options{holdout: 0.3, seed: 1, minPerLabel: 2, minNLLGain: math.Inf(-1)}
+	_, problems := fit(xs, map[string]calibration.QuestionSpec{"q": q}, o, calibration.Model{Name: "m", Revision: "r"},
+		strings.Repeat("0", 64), strings.Repeat("0", 64), time.Now())
+	if len(problems) != 1 || !strings.Contains(problems[0], "no held-out examples") {
+		t.Errorf("problems %v", problems)
 	}
 }

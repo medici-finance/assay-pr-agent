@@ -78,6 +78,11 @@ type Split struct {
 	Train    int            `json:"train"`
 	Holdout  int            `json:"holdout"`
 	PerLabel map[string]int `json:"per_label"`
+	// HoldoutMissing and TrainMissing name the options with no example on that side: when an
+	// option's examples share texts with others, the split cannot always give it both. Its
+	// held-out figures are then not part of the check, which the others still make.
+	HoldoutMissing []string `json:"holdout_missing,omitempty"`
+	TrainMissing   []string `json:"train_missing,omitempty"`
 }
 
 // Comparison is one set of examples measured before and after the temperature.

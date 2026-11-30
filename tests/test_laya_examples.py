@@ -399,7 +399,7 @@ LAYA_README = Path(__file__).resolve().parent.parent / "laya-service" / "README.
 # CI runs the tests inside the reviewer image, which carries tests/ and k8s/ but not laya-service/.
 @unittest.skipUnless(LAYA_README.is_file(), "laya-service/ is not next to the tests")
 class ReadmeTests(unittest.TestCase):
-    def run_block(self, failing):
+    def run_block(self, failing, job="absent"):
         """Run the README's copy-and-fit block under sh with a stub kubectl; return its calls."""
         readme = LAYA_README.read_text()
         start = readme.index("```sh\nkubectl apply -n pr-agent -f k8s/laya/calibration-job.yaml")
@@ -409,20 +409,33 @@ class ReadmeTests(unittest.TestCase):
             stub.write_text(f"""#!/bin/sh
 echo "$*" >> {tmp}/calls
 case "$*" in *"$FAIL"*) exit 1;; esac
+# An earlier laya-calibrate-now job: absent, running, or finished.
+case "$*" in *"get job laya-calibrate-now"*)
+  case "$JOB" in absent) exit 1;; running) exit 0;; complete) echo Complete; exit 0;; failed) echo Failed; exit 0;; esac;;
+esac
 exit 0
 """)
             stub.chmod(0o755)
             subprocess.run(["sh", "-c", block], cwd=tmp, capture_output=True, timeout=30,
-                           env={**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}", "FAIL": failing})
+                           env={**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}", "FAIL": failing, "JOB": job})
             return (Path(tmp) / "calls").read_text()
 
     def test_the_job_starts_only_after_every_copy_step_succeeded(self):
         calls = self.run_block(failing="no-such-step")
         self.assertIn("create job --from=cronjob/laya-calibrate", calls)
-        # An earlier job of the same name is gone before the copy, so its report cannot be read as new.
-        self.assertIn("delete job laya-calibrate-now --ignore-not-found --cascade=foreground --wait", calls)
-        self.assertLess(calls.index("delete job laya-calibrate-now --ignore-not-found"),
-                        calls.index("exec -i laya-calibration-files"))
+        self.assertNotIn("delete job", calls)  # none was there
+        # A finished earlier job of the same name is gone before the copy, so its report cannot be
+        # read as new; a running one is never cancelled: the block stops before touching anything.
+        for state in ("complete", "failed"):
+            calls = self.run_block(failing="no-such-step", job=state)
+            self.assertLess(calls.index("delete job laya-calibrate-now --cascade=foreground --wait"),
+                            calls.index("exec -i laya-calibration-files"), state)
+            self.assertIn("create job", calls, state)
+        calls = self.run_block(failing="no-such-step", job="running")
+        self.assertNotIn("delete job", calls)
+        self.assertNotIn("cursor-review-laya-examples", calls)
+        self.assertNotIn("create job", calls)
+        calls = self.run_block(failing="no-such-step")
         self.assertLess(calls.index("create job"), calls.index("logs -f"))
         # The helper pod lets go of the volume before the job needs it (a ReadWriteOnce claim
         # cannot attach to two nodes).

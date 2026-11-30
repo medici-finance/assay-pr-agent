@@ -25,8 +25,8 @@ import (
 // A text is held out while that keeps every label it carries within ceil(fraction * n) held-out
 // examples. Then each label is given both sides where its texts allow: a label with no held-out
 // text gets one moved from training, and one with no training text gets one moved back, as long
-// as the move leaves no other label without that side. fit refuses a question whose split still
-// lacks an option on a side.
+// as the move leaves no other label without that side. An option left without a side is
+// reported in the file; fit refuses only a split with no held-out or no training examples.
 func split(examples []*example, nOptions int, fraction float64, seed uint64) (train, holdout []*example) {
 	groups := map[string][]*example{}
 	counts := make([]int, nOptions)
@@ -34,14 +34,7 @@ func split(examples []*example, nOptions int, fraction float64, seed uint64) (tr
 		groups[ex.Text] = append(groups[ex.Text], ex)
 		counts[ex.label]++
 	}
-	key := func(text string) string {
-		h := sha256.New()
-		var s [8]byte
-		binary.BigEndian.PutUint64(s[:], seed)
-		h.Write(s[:])
-		h.Write([]byte(text))
-		return string(h.Sum(nil))
-	}
+	key := func(text string) string { return splitKey(seed, text) }
 	order := make([]string, 0, len(groups))
 	for text := range groups {
 		order = append(order, text)
@@ -213,9 +206,16 @@ func fit(examples []*example, questions map[string]calibration.QuestionSpec, o o
 			continue
 		}
 		train, holdout := split(xs, len(labels), o.holdout, o.seed)
-		if missing := missingLabels(holdout, train, labels); missing != "" {
-			problems = append(problems, fmt.Sprintf("%s: the split leaves no examples of %s on one side; "+
-				"its examples repeat too few distinct texts to check the fit", id, missing))
+		// An option the split could not give both sides is reported, not refused: the fit is
+		// one temperature for the question, and the other options still check it. With no
+		// held-out examples at all there is nothing to check it on.
+		switch {
+		case len(holdout) == 0:
+			problems = append(problems, fmt.Sprintf("%s: the split leaves no held-out examples; "+
+				"the examples repeat too few distinct texts to check the fit", id))
+			continue
+		case len(train) == 0:
+			problems = append(problems, fmt.Sprintf("%s: the split leaves no training examples", id))
 			continue
 		}
 		tr, ho := toExamples(train), toExamples(holdout)
@@ -227,8 +227,9 @@ func fit(examples []*example, questions map[string]calibration.QuestionSpec, o o
 		t = round6(t) // the value written is the value measured
 		qc := calibration.QuestionCalibration{
 			Type: q.Type, Options: labels, SpecSHA256: q.Digest(), Temperature: t,
-			AtBound:  calibration.AtBound(t),
-			Examples: calibration.Split{Train: len(train), Holdout: len(holdout), PerLabel: perLabel},
+			AtBound: calibration.AtBound(t),
+			Examples: calibration.Split{Train: len(train), Holdout: len(holdout), PerLabel: perLabel,
+				HoldoutMissing: missingFrom(holdout, labels), TrainMissing: missingFrom(train, labels)},
 			Evidence: evidence,
 			Train:    calibration.Comparison{Before: calibration.Baseline(tr), After: calibration.Measure(tr, t)},
 			Holdout:  calibration.Comparison{Before: calibration.Baseline(ho), After: calibration.Measure(ho, t)},
@@ -248,22 +249,29 @@ func fit(examples []*example, questions map[string]calibration.QuestionSpec, o o
 }
 
 // missingLabels names the options with no example in holdout or none in train.
-func missingLabels(holdout, train []*example, labels []string) string {
-	in := func(set []*example, label int) bool {
-		for _, x := range set {
-			if x.label == label {
-				return true
-			}
-		}
-		return false
+// missingFrom names the options with no example in set, in option order; nil for none.
+func missingFrom(set []*example, labels []string) []string {
+	seen := make([]bool, len(labels))
+	for _, x := range set {
+		seen[x.label] = true
 	}
 	var out []string
 	for i, l := range labels {
-		if !in(holdout, i) || !in(train, i) {
-			out = append(out, fmt.Sprintf("%q", l))
+		if !seen[i] {
+			out = append(out, l)
 		}
 	}
-	return strings.Join(out, ", ")
+	return out
+}
+
+// splitKey orders texts for the split: a hash of the seed and the text.
+func splitKey(seed uint64, text string) string {
+	h := sha256.New()
+	var s [8]byte
+	binary.BigEndian.PutUint64(s[:], seed)
+	h.Write(s[:])
+	h.Write([]byte(text))
+	return string(h.Sum(nil))
 }
 
 func round6(x float64) float64 { return math.Round(x*1e6) / 1e6 }
@@ -283,6 +291,12 @@ func writeReport(w io.Writer, cal *calibration.File, problems []string) {
 				bound = " (at the end of the search range)"
 			}
 			fmt.Fprintf(w, "%s: T=%.3f%s, train %d, held out %d\n", id, q.Temperature, bound, q.Examples.Train, q.Examples.Holdout)
+			if m := q.Examples.HoldoutMissing; len(m) > 0 {
+				fmt.Fprintf(w, "  no held-out examples of %s: the held-out figures do not cover them\n", strings.Join(m, ", "))
+			}
+			if m := q.Examples.TrainMissing; len(m) > 0 {
+				fmt.Fprintf(w, "  no training examples of %s\n", strings.Join(m, ", "))
+			}
 			var sources []string
 			for _, s := range sortedKeys(q.Evidence) {
 				sources = append(sources, fmt.Sprintf("%s %d", s, q.Evidence[s]))

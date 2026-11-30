@@ -317,8 +317,13 @@ nothing written) when, for any question in the questions file:
 
 - it has no examples, or an option has fewer than `--min-per-label` examples (default 25: few enough to start with, and
   at the 30% split still leaves several of each option held out), or
-- the split leaves an option with no example on one side (its examples repeat too few texts), or
+- the split leaves no held-out examples at all (they repeat too few distinct texts), or
 - the held-out NLL does not fall by at least `--min-nll-gain` (default 0: refuse when it rises).
+
+An option the split cannot give both sides (its texts are all shared with other options) does not
+refuse the fit: one temperature serves the whole question, and the other options still check it.
+The calibration file lists such options under `holdout_missing` or `train_missing`, and the report
+says the held-out figures do not cover them.
 
 `--allow-partial` writes the questions that pass when others do not. Exit 3 is an error a retry would meet again (bad flags or input, an `--out` that cannot be written, checked before the first request, a 4xx, an answer that is not what was asked); exit 1 is any other, such as the service still busy after the retries, or a model revision that changed during the run (a rollout: a new run gets one revision throughout). The CronJob retries only exit 1.
 
@@ -352,8 +357,15 @@ kubectl apply -n pr-agent -f k8s/laya/calibration-job.yaml
   trap 'kubectl -n pr-agent delete pod laya-calibration-files --ignore-not-found' EXIT
   trap 'exit 130' INT TERM
   kubectl -n pr-agent delete pod laya-calibration-files --ignore-not-found
-  # An earlier job's report would read as this run's, and its pod may still hold the volume.
-  kubectl -n pr-agent delete job laya-calibrate-now --ignore-not-found --cascade=foreground --wait
+  # An earlier job's report would read as this run's, and its pod may still hold the volume:
+  # remove a finished one; stop, cancelling nothing, while one still runs.
+  if kubectl -n pr-agent get job laya-calibrate-now >/dev/null 2>&1; then
+    case "$(kubectl -n pr-agent get job laya-calibrate-now \
+        -o jsonpath='{range .status.conditions[?(@.status=="True")]}{.type}{"\n"}{end}')" in
+      *Complete*|*Failed*) kubectl -n pr-agent delete job laya-calibrate-now --cascade=foreground --wait ;;
+      *) echo "laya-calibrate-now is still running: wait for it, or delete it yourself" >&2; exit 1 ;;
+    esac
+  fi
   umask 077
   kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- cursor-review-laya-examples > examples.jsonl
   kubectl -n pr-agent run laya-calibration-files --restart=Never --image=busybox:1.37 \
