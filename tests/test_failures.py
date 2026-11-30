@@ -199,6 +199,10 @@ class ProviderClassificationTests(unittest.TestCase):
                 err = provider_failure(backend, stdout, stderr)
                 self.assertEqual(err.category, category)
                 self.assertIn("provider code ", failures.classify(err)[1])
+        # A code merely named in the error's prose is no evidence, and is not named either.
+        err = provider_failure("cursor", b"", b"Error: unknown option; see the docs on server_error handling\n")
+        self.assertEqual(err.category, failures.INTERNAL)
+        self.assertNotIn("provider code", failures.classify(err)[1])
 
     def test_timeout_and_missing_key(self):
         env = {"REVIEW_PROVIDER": "claude", "ANTHROPIC_API_KEY": "k", "PATH": os.environ.get("PATH", "")}
@@ -479,6 +483,48 @@ class NoticeTests(unittest.TestCase):
         with sqlite3.connect(jobs.path) as db:
             self.assertEqual(db.execute("SELECT status FROM requests WHERE comment=81").fetchone(), ("started",))
         self.assertIsNone(jobs.failure((self.gh.key, 3, 81)))  # Written under attempt 0: not this one's.
+
+    def test_a_category_is_kept_under_the_attempt_that_settled(self):
+        # A start between the settle and the category write must not take this attempt's category.
+        jobs = Jobs(self.state)
+        jobs.enqueue(self.gh.key, 3, 81)
+        jobs.next((self.gh.key, 3, 81))
+
+        class Args:
+            own_row = True
+            queue = jobs.path
+            request = [self.gh.key, "3", "81"]
+        real = cli.open_queue
+        calls = [0]
+
+        def opening(args):
+            calls[0] += 1
+            if calls[0] == 2:  # Just before the category is written, the poller starts the request again.
+                with sqlite3.connect(jobs.path) as db:
+                    db.execute("UPDATE requests SET status='queued' WHERE comment=81")
+                jobs.next((self.gh.key, 3, 81))
+            return real(args)
+        with patch.object(cli, "open_queue", side_effect=opening):
+            cli.settle(Args(), "failed", failure=failures.FORGE_AUTH)
+        self.assertIsNone(jobs.failure((self.gh.key, 3, 81)))  # Attempt 2 has no category of its own.
+
+    def test_a_concurrent_migration_is_no_error(self):
+        db = sqlite3.connect(":memory:")
+        db.execute("""CREATE TABLE request_failures (project TEXT NOT NULL, number INTEGER NOT NULL,
+            comment INTEGER NOT NULL, category TEXT NOT NULL, PRIMARY KEY(project, number, comment))""")
+        real = db.execute
+        seen = [0]
+
+        class Racing:
+            def execute(self, sql, *args):
+                if sql.startswith("PRAGMA") and seen[0] == 0:
+                    seen[0] = 1
+                    result = real(sql, *args).fetchall()
+                    real("ALTER TABLE request_failures ADD COLUMN attempt INTEGER")  # The other process.
+                    return iter(result)
+                return real(sql, *args)
+        failures.ensure_schema(Racing())
+        self.assertIn("attempt", {row[1] for row in db.execute("PRAGMA table_info(request_failures)")})
 
     def test_a_row_from_an_earlier_version_is_never_read(self):
         old = Path(self.state, "requests.sqlite3")

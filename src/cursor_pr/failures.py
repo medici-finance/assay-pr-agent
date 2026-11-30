@@ -13,6 +13,7 @@ proxy's Basic authorization, a URL with userinfo), so it is read to classify and
 import errno
 import json
 import re
+import sqlite3
 import subprocess
 import sys
 import time
@@ -69,7 +70,12 @@ def ensure_schema(db):
     are never read: their attempt cannot be shown to be the current one."""
     db.execute(SCHEMA)
     if "attempt" not in {row[1] for row in db.execute("PRAGMA table_info(request_failures)")}:
-        db.execute("ALTER TABLE request_failures ADD COLUMN attempt INTEGER")
+        try:
+            db.execute("ALTER TABLE request_failures ADD COLUMN attempt INTEGER")
+        except sqlite3.OperationalError:
+            # Another process added it between the check and here: only its absence is an error.
+            if "attempt" not in {row[1] for row in db.execute("PRAGMA table_info(request_failures)")}:
+                raise
 
 DETAIL_CHARS = 300
 # A provider's own machine error code, or a command's name, is kept only when it is a token like this.
@@ -214,7 +220,8 @@ CODE_CATEGORIES = {
     "authentication_error": PROVIDER_AUTH, "invalid_api_key": PROVIDER_AUTH,
     "overloaded_error": PROVIDER_UNREACHABLE, "server_error": PROVIDER_UNREACHABLE, "api_error": PROVIDER_UNREACHABLE,
 }
-MACHINE = re.compile(r"\b(" + "|".join(sorted(MACHINE_CODES)) + r")\b")
+# Only as a value of a `type` or `code` key in the error text, so a code merely mentioned in prose is no evidence.
+MACHINE = re.compile(r"[\"'](?:type|code)[\"']\s*:\s*[\"'](" + "|".join(sorted(MACHINE_CODES)) + r")[\"']")
 
 
 def known_code(value):
