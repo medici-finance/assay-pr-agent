@@ -80,10 +80,16 @@ def local_default_commit(root):
     return commit if result.returncode == 0 and commit else None
 
 
-def withheld(args, change, root):
-    """None when the change targets the default branch, otherwise why guidance is withheld."""
+READ = object()
+
+
+def withheld(args, change, root, default_branch=READ):
+    """None when the change targets the default branch, otherwise why guidance is withheld.
+    A caller that already read the forge's default branch passes it, so one value decides both."""
     if args.change:
-        target, default = change.base_ref, forge_default_branch(getattr(args, "forge_project", None))
+        target = change.base_ref
+        default = (forge_default_branch(getattr(args, "forge_project", None)) if default_branch is READ
+                   else default_branch)
     elif getattr(args, "ci", False):
         target, default = ci_branches()
         tip = ci_target_tip(root, target) if target and target == default else None

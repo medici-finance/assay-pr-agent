@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 from collections import defaultdict
 from contextlib import closing
@@ -838,6 +840,38 @@ class OutcomeTests(unittest.TestCase):
         report, _ = result[0]
         self.assertEqual(report["publication"], "posted-or-already-present")
         self.assertNotIn("outcomes", report)
+
+    def test_a_state_directory_that_does_not_exist_turns_tracking_off_and_says_so_once(self):
+        missing = self.tmp / "missing"
+        err = io.StringIO()
+        with patch.dict(os.environ, {"REVIEW_STATE_DIR": str(missing)}), contextlib.redirect_stderr(err):
+            report, body = self.review("a" * 40, ["x = 1"], [finding("app.py", 1)], "--post")
+        self.assertEqual(report["publication"], "posted-or-already-present")
+        self.assertIn("Possible Bug", body)
+        self.assertNotIn("outcomes", report)
+        self.assertFalse(missing.exists())  # The README: findings are tracked only in an existing directory.
+        said = err.getvalue()
+        self.assertEqual(said.count("findings are not tracked"), 1, said)
+        self.assertIn(repr(str(missing)), said)
+        self.assertNotIn("ledger update failed", said)
+
+    def test_the_not_tracked_notice_is_said_once_for_a_review_and_its_replacement(self):
+        missing = self.tmp / "missing"
+        head = "a" * 40
+        args = cli.parser().parse_args(["--change", "org/repo#7", "--post"])
+
+        def execute(args):
+            args.outcome_evidence = (CHANGE_URL, head, [finding("a.py", 1)], anchors({"a.py": ["suspect()"]}), {"a.py"})
+            return {"provider": "cursor", "source": CHANGE_URL, "state": "reviewed", "head": head,
+                    "cursor_invocations": 1, "cursor_usage": None}, 0
+
+        err = io.StringIO()
+        with patch.dict(os.environ, {"REVIEW_STATE_DIR": str(missing)}), patch.object(cli, "execute", side_effect=execute), \
+             patch.object(cli.receipt, "build", return_value={}), patch.object(cli, "publish"), \
+             contextlib.redirect_stderr(err):
+            cli.review_and_publish(args)
+            cli.review_and_publish(args, replacement=True)  # As run_request does, with the same arguments.
+        self.assertEqual(err.getvalue().count("findings are not tracked"), 1, err.getvalue())
 
     def test_missing_or_unwritable_state_does_not_prevent_publication(self):
         with patch.dict(os.environ, {"REVIEW_STATE_DIR": str(self.tmp / "missing")}):

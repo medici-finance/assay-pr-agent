@@ -406,12 +406,24 @@ class DispositionTests(unittest.TestCase):
             self.mark(finding, "fixed")
         self.assertEqual(events, ["ledger persist=False", "ledger persist=True", "time"])
 
+    def test_an_account_name_that_cannot_be_read_falls_back_to_the_uid(self):
+        # A fresh finding of its own, so no earlier row's record can stand in for this one.
+        self.post()
+        finding, = self.run_cli()["findings"]
+        with patch.object(outcome_cli.getpass, "getuser", side_effect=OSError("no account")):
+            self.mark(finding, "fixed")
+        listed, = self.run_cli()["findings"]
+        self.assertEqual(listed["recorded_by"], f"uid {os.getuid()}")
+
     def test_an_unusable_account_name_falls_back_to_the_uid(self):
         self.post()
         finding, = self.run_cli()["findings"]
-        for getuser in ({"side_effect": OSError("no account")}, {"return_value": ""}, {"return_value": "a\nb"},
-                        {"return_value": "x" * 201}):
+        # The empty name comes first, on the fresh finding. Before each later row, another account's record
+        # replaces the previous row's, so no row can pass on the uid an earlier one recorded.
+        for getuser in ({"return_value": ""}, {"return_value": "a\nb"}, {"return_value": "x" * 201}):
             with self.subTest(getuser=getuser), patch.object(outcome_cli.getpass, "getuser", **getuser):
+                self.mark(finding, "pending", "--by", "alice")
+                self.assertEqual(self.run_cli()["findings"][0]["recorded_by"], "alice")
                 self.mark(finding, "fixed")
                 listed, = self.run_cli()["findings"]
                 self.assertEqual(listed["recorded_by"], f"uid {os.getuid()}")
