@@ -188,6 +188,16 @@ class StubRunTests(unittest.TestCase):
         skipped = next(r for r in results["runs"] if r["case"] == "unmapped")
         self.assertIn("--repository NAME=PATH", skipped["reason"])
 
+    def test_calls_made_before_a_missing_report_still_count(self):
+        suite = bench.load_suite(DEVELOPMENT)
+        # The review calls its provider, then its report never reaches standard output.
+        with tempfile.TemporaryDirectory() as tmp, patch.object(cli, "print", create=True, side_effect=lambda *a, **k: None):
+            record = bench.run_case(suite.cases["regular-off-by-one"], suite.labels["regular-off-by-one"],
+                                    suite.stubs["regular-off-by-one"], "regular", options(), tmp, bench.Allowance(None))
+        self.assertEqual(record["outcome"], "failed")
+        self.assertEqual(record["model_invocations"], 1)
+        self.assertEqual(bench.scorecard([record])["regular"]["model_calls"], 1)
+
     def test_the_token_cap_skips_calls_and_says_so(self):
         suite = bench.load_suite(DEVELOPMENT)
         allowance = bench.Allowance(10)
@@ -432,8 +442,8 @@ class IsolationTests(unittest.TestCase):
     def test_a_reused_cache_serves_only_the_mode_that_filled_it(self):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "review-bench-mode").write_text("stub:cursor\n")
-            os.environ.pop("REVIEW_PROVIDER", None)
-            code, _, err = run("run", "--suite", str(DEVELOPMENT), "--real", "--token-cap", "10", "--cache-dir", tmp)
+            with patch.dict(os.environ, {"REVIEW_PROVIDER": "cursor"}):
+                code, _, err = run("run", "--suite", str(DEVELOPMENT), "--real", "--token-cap", "10", "--cache-dir", tmp)
         self.assertEqual(code, 2)
         self.assertIn("holds answers of a stub:cursor run", err)
 
@@ -601,6 +611,23 @@ class ScoringTests(unittest.TestCase):
         self.assertEqual(len(extra), 3)
         self.assertEqual([d["id"] for d in missed], ["D2"])
 
+    def test_a_finding_on_a_neighbouring_line_needs_evidence_for_the_defect(self):
+        suite = bench.load_suite(DEVELOPMENT)
+        expected = suite.labels["pre-existing-and-regression"]
+        division = {"path": "stats.py", "line": 3, "end_line": 3, "title": "Division by zero",
+                    "message": "pass_rate() raises ZeroDivisionError for an empty list."}
+        boundary = {"path": "stats.py", "line": 3, "end_line": 3, "title": "Boundary score",
+                    "message": "A score of exactly 50 no longer passes."}
+        for finding, hit in ((division, 0), (boundary, 1)):
+            record = bench.score({"command": "regular"}, {"findings": [finding]}, expected)
+            self.assertEqual(record["score"]["tp"], hit, finding["title"])
+        # Without terms, two defects in the window go to the nearer one only.
+        defects = [{"id": "D1", "path": "a.py", "lines": [10, 10]}, {"id": "D2", "path": "a.py", "lines": [14, 14]}]
+        pairs, extra, missed = bench.match([{"path": "a.py", "line": 13}], defects, bench.fits_for(defects))
+        self.assertEqual([d["id"] for d, _ in pairs], ["D2"])
+        # A cited range on the defect's own lines always fits.
+        self.assertTrue(bench.fits_for(defects)({"path": "a.py", "line": 10}, defects[0]))
+
     def test_matching_pairs_as_many_defects_as_it_can_in_any_order(self):
         defects = [{"id": "D1", "path": "a.py", "lines": [10, 10]}, {"id": "D2", "path": "a.py", "lines": [14, 14]}]
         findings = [{"path": "a.py", "line": 12}, {"path": "a.py", "line": 8}]
@@ -683,6 +710,20 @@ class ScoringTests(unittest.TestCase):
             bench.compare(results("x", 1), results("y", 1))
         self.assertEqual(bench.compare(results("x", 1), results("x", 2))["changes"],
                          {"regular": {"tp": {"baseline": 1, "candidate": 2}}})
+        partial = results("x", 1)
+        partial.update(interrupted=True)
+        with self.assertRaisesRegex(bench.BenchError, "interrupted or incomplete"):
+            bench.compare(partial, results("x", 1))
+        short = results("x", 1)
+        short.update(planned_runs=2)
+        with self.assertRaisesRegex(bench.BenchError, "interrupted or incomplete"):
+            bench.compare(results("x", 1), short)
+        self.assertTrue(bench.compare(partial, results("x", 1), allow_partial=True)["partial"])
+        stubbed = results("x", 1)
+        stubbed.update(mode="stub", stubs_digest="a")
+        changed = dict(stubbed, stubs_digest="b")
+        with self.assertRaisesRegex(bench.BenchError, "different stub answers"):
+            bench.compare(stubbed, changed)
         with self.assertRaisesRegex(bench.BenchError, "different cases or commands"):
             bench.compare(results("x", 1), results("x", 1, runs=(("a", "regular"), ("b", "regular"))))
         old, new = results("x", 1), results("x", 1)

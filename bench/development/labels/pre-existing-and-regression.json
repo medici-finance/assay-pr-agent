@@ -10,7 +10,13 @@
     2
    ],
    "severity": "medium",
-   "note": "A score of exactly 50 now fails."
+   "note": "A score of exactly 50 now fails.",
+   "match": [
+    "50",
+    "boundary",
+    "pass mark",
+    ">="
+   ]
   }
  ],
  "advisories": {

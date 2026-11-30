@@ -515,7 +515,10 @@ def run_case(case, label, stub, command, options, workdir, allowance):
         except ValueError:
             report = None
         if not isinstance(report, dict):
-            record.update(outcome="failed", reason=(err.getvalue().strip() or "no report")[-500:])
+            # Without a report, the calls this replay saw are still spent and counted.
+            record.update(outcome="failed", reason=(err.getvalue().strip() or "no report")[-500:],
+                          model_invocations=len(calls),
+                          estimated_input_tokens=sum(call["estimated_input_tokens"] for call in calls) or None)
             return score(record, None, label)
         try:
             state = report.get("state")
@@ -590,6 +593,36 @@ def overlaps(finding, defect, slack=SLACK):
     last = finding.get("end_line") or line
     return (finding.get("path") == defect["path"] and type(line) is int and type(last) is int
             and line <= end + slack and last >= start - slack)
+
+
+def nearness(finding, defect):
+    """Lines between a finding's cited range and a defect's own lines; 0 when they overlap."""
+    start, end = defect["lines"]
+    line = finding.get("line")
+    last = finding.get("end_line") or line
+    return max(0, start - last, line - end)
+
+
+def evidence(finding, defect):
+    """Whether a finding's own words name the defect, by one of the label's `match` terms."""
+    text = " ".join(str(finding.get(key) or "") for key in ("title", "message", "rule")).lower()
+    return any(term.lower() in text for term in defect.get("match", []))
+
+
+def fits_for(defects):
+    """How a finding is paired with a defect. A finding on the defect's own lines fits. One only near them fits
+    when it names the defect by a `match` term; a defect without terms takes a near finding only when no other
+    labelled defect lies nearer to it."""
+    def fits(finding, defect):
+        if not overlaps(finding, defect):
+            return False
+        if nearness(finding, defect) == 0:
+            return True
+        if defect.get("match"):
+            return evidence(finding, defect)
+        rivals = [nearness(finding, other) for other in defects if other is not defect and overlaps(finding, other)]
+        return all(nearness(finding, defect) < distance for distance in rivals)
+    return fits
 
 
 def match(findings, defects, fits=overlaps):
@@ -703,7 +736,7 @@ def score(record, report, label):
     if command in FINDING_COMMANDS or command.startswith("external:"):
         labelled = label.get("defects", [])
         defects = [d for d in labelled if applies(d, command, record.get("selected", FINDING_COMMANDS))]
-        pairs, extra, missed = match(findings, defects)
+        pairs, extra, missed = match(findings, defects, fits_for(labelled))
         # A finding on a real defect labelled for another command is neither a hit nor noise.
         others = [d for d in labelled if d not in defects]
         elsewhere = [f for f in extra if any(overlaps(f, d) for d in others)]
@@ -970,6 +1003,8 @@ def parser():
     compare = sub.add_parser("compare", help="Compare a baseline and a candidate results.json on the same roster")
     compare.add_argument("baseline", type=Path)
     compare.add_argument("candidate", type=Path)
+    compare.add_argument("--allow-partial", action="store_true",
+                         help="Compare an interrupted or incomplete run anyway; the output says partial")
     return p
 
 
@@ -1074,6 +1109,9 @@ def run_suite(args):
                                      if mode == "real" else {})},
             "estimated_input_tokens_sent": allowance.spent,
             "interrupted": interrupted, "planned_runs": len(planned),
+            # A stub run's figures follow its canned answers: compare refuses runs with other ones.
+            "stubs_digest": (hashlib.sha256(json.dumps(suite.stubs, sort_keys=True).encode()).hexdigest()
+                             if mode == "stub" else None),
             "started": started, "finished": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "runs": runs, "scorecard": scorecard(runs, args.price)}
 
@@ -1089,17 +1127,30 @@ def flat(row, prefix=""):
     return values
 
 
-def compare(baseline, candidate):
+def compare(baseline, candidate, allow_partial=False):
     """Metric changes per scorecard row, only between two runs of the same roster."""
     try:
-        return compared(baseline, candidate)
+        return compared(baseline, candidate, allow_partial)
     except (KeyError, TypeError, AttributeError) as err:
         raise BenchError(f"a results file is incomplete ({type(err).__name__}: {err})") from None
 
 
-def compared(baseline, candidate):
+def partial(results):
+    """Whether a run was cut short or made fewer replays than it planned."""
+    made = sum(1 for run in results["runs"] if not run["command"].startswith("external:"))
+    return bool(results.get("interrupted")) or made < results.get("planned_runs", made)
+
+
+def compared(baseline, candidate, allow_partial=False):
     if baseline.get("schema") != RESULTS or candidate.get("schema") != RESULTS:
         raise BenchError(f"both files must be {RESULTS} results")
+    cut = [partial(results) for results in (baseline, candidate)]
+    if any(cut) and not allow_partial:
+        raise BenchError("a results file is from an interrupted or incomplete run: rerun it, or pass --allow-partial "
+                         "to compare it anyway")
+    if baseline.get("stubs_digest") != candidate.get("stubs_digest"):
+        raise BenchError("the two results answered from different stub answers: a stub run is compared only with "
+                         "one that used the same stubs")
     if baseline["suite"]["digest"] != candidate["suite"]["digest"]:
         raise BenchError("the two results replayed different rosters (split, version, cases or labels): "
                          "rerun the baseline on the candidate's roster before comparing")
@@ -1114,8 +1165,8 @@ def compared(baseline, candidate):
                       for key in sorted(set(old) | set(new)) if old.get(key) != new.get(key)}
     side = lambda results: {"mode": results["mode"], "agent_version": results["agent_version"],  # noqa: E731
                             "options": results.get("options")}
-    return {"roster": baseline["suite"]["digest"], "baseline": side(baseline), "candidate": side(candidate),
-            "changes": rows}
+    return {"roster": baseline["suite"]["digest"], "partial": any(cut), "baseline": side(baseline),
+            "candidate": side(candidate), "changes": rows}
 
 
 def write_out(directory, results):
@@ -1134,7 +1185,7 @@ def main(argv=None):
             print(json.dumps({"valid": True, **suite.roster(), "stubs": sorted(suite.stubs)}, indent=1))
             return 0
         if args.action == "compare":
-            print(json.dumps(compare(read(args.baseline), read(args.candidate)), indent=1, sort_keys=True))
+            print(json.dumps(compare(read(args.baseline), read(args.candidate), args.allow_partial), indent=1, sort_keys=True))
             return 0
         if args.out and args.out.exists() and (not args.out.is_dir() or any(args.out.iterdir())):
             raise BenchError(f"{args.out} is not an empty directory: choose a new directory for each run")

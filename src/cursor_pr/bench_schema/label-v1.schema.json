@@ -20,7 +20,9 @@
           "lines": {"type": "array", "prefixItems": [{"type": "integer", "minimum": 1}, {"type": "integer", "minimum": 1}], "minItems": 2, "maxItems": 2},
           "severity": {"enum": ["critical", "high", "medium", "low"]},
           "commands": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"enum": ["regular", "mid", "max", "security", "external"]}},
-          "note": {"type": "string", "maxLength": 4000}
+          "note": {"type": "string", "maxLength": 4000},
+          "match": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1, "maxLength": 80},
+                    "description": "Terms of which a finding's title, message or rule must name one when it cites lines near, not on, the defect's own lines."}
         }
       }
     },
