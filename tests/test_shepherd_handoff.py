@@ -162,7 +162,7 @@ class HandoffTests(unittest.TestCase):
         governance = [{"path": ".assay-review.md", "line": 1, "end_line": 1, "title": "Review policy changed",
                        "message": "A review-policy file changed.", "severity": "high"}]
         clean = dict(head=self.head, state="reviewed", findings=[], checks=[])
-        self.assertNotIn("policy_findings", private_result(json.dumps(clean), self.head))
+        self.assertEqual(private_result(json.dumps(clean), self.head)["policy_findings"], 0)
         result = private_result(json.dumps(clean | {"policy_findings": governance}), self.head)
         self.assertEqual(result["policy_findings"], 1)
         self.assertTrue(self.worker.request_review(self.job, self.head))
@@ -725,6 +725,18 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(upgraded.review_result(self.job, self.head)["policy_findings"], "unrecorded")
         self.service.queue = upgraded
         self.assertFalse(self.worker.finish(self.job, "ready", reason="ready", head=self.head))
+
+    def test_review_in_flight_at_the_upgrade_and_finished_after_it_can_be_ready(self):
+        self.assertTrue(self.worker.request_review(self.job, self.head))
+        self.assertTrue(self.queue.start_review(self.job, self.head, 5, 12))
+        with sqlite3.connect(self.queue.path) as db:
+            db.execute("DROP TABLE ledger_marks")  # Started by an earlier version, still running.
+        upgraded = ShepherdQueue(self.root / "ledger")
+        clean = dict(head=self.head, state="reviewed", findings=[], checks=[])
+        upgraded.reviewed(self.job, self.head, private_result(json.dumps(clean), self.head))
+        self.assertEqual(upgraded.review_result(self.job, self.head)["policy_findings"], 0)
+        self.service.queue = upgraded
+        self.assertTrue(self.worker.finish(self.job, "ready", reason="ready", head=self.head))
 
     def test_review_recorded_after_the_upgrade_is_read_as_written(self):
         self.verdict()
