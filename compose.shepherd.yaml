@@ -1,7 +1,7 @@
 # Add to compose.yaml only for a site enabling shepherd intake. See k8s/shepherd/README.md.
 x-shepherd-runtime: &shepherd-runtime
   image: ${REVIEW_IMAGE:-assay-pr-agent:local}
-  platform: linux/amd64
+  platform: ${REVIEW_PLATFORM:-linux/amd64}
   read_only: true
   cap_drop: ["ALL"]
   security_opt: ["no-new-privileges:true"]

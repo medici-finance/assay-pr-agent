@@ -8,6 +8,7 @@ the tests.
 """
 import hashlib
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -22,24 +23,50 @@ COMMIT = "0123456789abcdef0123456789abcdef01234567"
 REPO = "ghcr.io/o/r"
 
 
-def publish(kind, name, calls_out=None, root=None):
-    """Runs the script with a docker stub and returns the references it pushed."""
+def publish(kind, name, calls_out=None, root=None, env_extra=None, cwd=None, check=True):
+    """Runs the script with a docker stub and returns the references it pushed.
+
+    env_extra adds to the script's environment. SMOKE_TEST=smoke runs a stub smoke test that logs
+    `smoke <SMOKE_PLATFORM> <image>` beside the docker calls. cwd defaults to the temporary
+    directory; the suite (RUN_SUITE=1) needs the repository root, whose files it archives.
+    """
     with tempfile.TemporaryDirectory(dir=root) as tmp:
         log = os.path.join(tmp, "docker-calls")
         stub = os.path.join(tmp, "docker")
         with open(stub, "w") as f:
             # The log path comes through the environment, quoted, so spaces in it are safe.
-            f.write('#!/bin/sh\necho "$*" >> "$DOCKER_STUB_LOG"\n')
+            # `docker info` reports the containerd image store unless STUB_CLASSIC_STORE is set.
+            f.write('#!/bin/sh\necho "$*" >> "$DOCKER_STUB_LOG"\n'
+                    'if [ "$1" = info ] && [ -z "${STUB_CLASSIC_STORE:-}" ]; then\n'
+                    '  echo \'[["driver-type","io.containerd.snapshotter.v1"]]\'\nfi\n')
         os.chmod(stub, 0o755)
+        smoke = os.path.join(tmp, "smoke")
+        with open(smoke, "w") as f:
+            f.write('#!/bin/sh\necho "smoke $SMOKE_PLATFORM $*" >> "$DOCKER_STUB_LOG"\necho "smoke-pull ${SMOKE_PULL:-unset}" >> "$DOCKER_STUB_LOG"\n')
+        os.chmod(smoke, 0o755)
         env = {"PATH": tmp + os.pathsep + os.environ["PATH"], "DOCKER_STUB_LOG": log, "IMAGE_REPOSITORY": REPO,
                "SOURCE_URL": "https://example", "COMMIT_SHA": COMMIT, "REF_KIND": kind,
                "REF_NAME": name, "RUN_SUITE": "0"}
-        run = subprocess.run(["sh", str(SCRIPT)], cwd=tmp, capture_output=True, text=True, env=env)
-        calls = open(log).read().splitlines() if os.path.exists(log) else []
+        env.update(env_extra or {})
+        if env.get("SMOKE_TEST") == "smoke":
+            env["SMOKE_TEST"] = smoke
+        run = subprocess.run(["sh", str(SCRIPT)], cwd=cwd or tmp, capture_output=True, text=True, env=env)
+        calls = Path(log).read_text().splitlines() if os.path.exists(log) else []
+    if not check:
+        return run, calls
     assert run.returncode == 0, run.stderr
     if calls_out is not None:
         calls_out.extend(calls)
     return [c.split()[1] for c in calls if c.startswith("push ")]
+
+
+BOTH = {"PLATFORMS": "linux/amd64,linux/arm64"}
+
+
+def option(call, flag):
+    """The value after flag in one logged docker call."""
+    words = call.split()
+    return words[words.index(flag) + 1]
 
 
 class PublishedTagsTests(unittest.TestCase):
@@ -76,6 +103,151 @@ class PublishedTagsTests(unittest.TestCase):
         self.assertEqual(publish("branch", "feature"), [])
 
 
+class PlatformTests(unittest.TestCase):
+    """PLATFORMS: one multi-platform image, checked on every platform before anything is pushed."""
+
+    def test_without_platforms_the_build_is_amd64_only(self):
+        # GitLab's pipeline sets no PLATFORMS and keeps the single-platform build it had.
+        calls = []
+        publish("branch", "main", calls, env_extra={"SMOKE_TEST": "smoke"})
+        [build] = [c for c in calls if c.startswith("build ")]
+        self.assertEqual(option(build, "--platform"), "linux/amd64")
+        self.assertEqual([c.split()[1] for c in calls if c.startswith("smoke ")], ["linux/amd64"])
+
+    def test_both_platforms_build_one_image_and_are_each_checked_before_any_push(self):
+        calls = []
+        publish("branch", "main", calls, cwd=ROOT,
+                env_extra={**BOTH, "RUN_SUITE": "1", "SMOKE_TEST": "smoke"})
+        [build] = [c for c in calls if c.startswith("build ")]
+        self.assertEqual(option(build, "--platform"), "linux/amd64,linux/arm64")
+        image = REPO + ":sha-" + COMMIT
+        self.assertEqual(option(build, "-t"), image)
+        suites = [c for c in calls if c.startswith("run ")]
+        self.assertEqual([option(c, "--platform") for c in suites], ["linux/amd64", "linux/arm64"])
+        for suite in suites:
+            # The image just built, never one the registry holds under the same name.
+            self.assertEqual(option(suite, "--pull"), "never")
+            self.assertIn(image, suite.split())
+        self.assertEqual([c.split()[1:] for c in calls if c.startswith("smoke ")],
+                         [["linux/amd64", image], ["linux/arm64", image]])
+        # The smoke test, too, runs the image just built and never pulls one.
+        self.assertEqual([c for c in calls if c.startswith("smoke-pull ")], ["smoke-pull never"] * 2)
+        first_publish = min(i for i, c in enumerate(calls) if c.startswith(("push ", "tag ")))
+        last_check = max(i for i, c in enumerate(calls) if c.startswith(("run ", "smoke ")))
+        self.assertLess(last_check, first_publish)
+
+    def test_the_names_pushed_do_not_depend_on_the_platforms(self):
+        # One index per name: a tag build still pushes only its own name, main its three.
+        self.assertEqual(publish("branch", "main", env_extra=BOTH),
+                         [REPO + ":sha-" + COMMIT, REPO + ":main", REPO + ":latest"])
+        calls = []
+        self.assertEqual(publish("tag", "v1.2.3", calls, env_extra=BOTH), [REPO + ":v1.2.3"])
+        self.assertEqual([c for c in calls if "sha-" + COMMIT in c], [])
+
+    def test_platforms_are_deduplicated_and_may_be_space_separated(self):
+        calls = []
+        publish("tag", "v1", calls, env_extra={"PLATFORMS": " linux/arm64  linux/amd64,linux/arm64,",
+                                               "SMOKE_TEST": "smoke"})
+        [build] = [c for c in calls if c.startswith("build ")]
+        self.assertEqual(option(build, "--platform"), "linux/amd64,linux/arm64")
+        self.assertEqual([c.split()[1] for c in calls if c.startswith("smoke ")], ["linux/amd64", "linux/arm64"])
+
+    def test_an_unsupported_or_empty_platform_list_is_refused_before_any_docker_call(self):
+        for platforms in ("linux/amd64,linux/riscv64", "windows/amd64", " , ", "linux/arm64"):
+            with self.subTest(platforms):
+                run, calls = publish("branch", "main", env_extra={"PLATFORMS": platforms}, check=False)
+                self.assertNotEqual(run.returncode, 0)
+                self.assertEqual(calls, [])
+
+
+    def test_an_unreachable_daemon_is_not_reported_as_the_classic_store(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = os.path.join(tmp, "docker")
+            with open(stub, "w") as f:
+                f.write('#!/bin/sh\necho "Cannot connect to the Docker daemon" >&2\nexit 1\n')
+            os.chmod(stub, 0o755)
+            env = {"PATH": tmp + os.pathsep + os.environ["PATH"], "IMAGE_REPOSITORY": REPO,
+                   "SOURCE_URL": "https://example", "COMMIT_SHA": COMMIT, "REF_KIND": "branch",
+                   "REF_NAME": "main", **BOTH}
+            run = subprocess.run(["sh", str(SCRIPT)], cwd=tmp, capture_output=True, text=True, env=env)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("Cannot connect", run.stderr)
+        self.assertNotIn("containerd image store", run.stderr)
+
+    def test_several_platforms_on_the_classic_image_store_stop_before_the_build(self):
+        run, calls = publish("branch", "main", env_extra={**BOTH, "STUB_CLASSIC_STORE": "1"}, check=False)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("containerd image store", run.stderr)
+        self.assertEqual([c for c in calls if not c.startswith("info ")], [])
+        # One platform needs no check, as on GitLab's classic-store DinD.
+        self.assertEqual(publish("tag", "v1", env_extra={"STUB_CLASSIC_STORE": "1"}), [REPO + ":v1"])
+
+
+class EmulationTests(unittest.TestCase):
+    """ci/install-emulation.sh registers QEMU only for the platforms the host does not run."""
+
+    def install(self, host_arch, platforms):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = os.path.join(tmp, "docker-calls")
+            stub = os.path.join(tmp, "docker")
+            with open(stub, "w") as f:
+                f.write('#!/bin/sh\necho "$*" >> "$DOCKER_STUB_LOG"\n'
+                        'if [ "$1" = version ]; then echo "$STUB_ARCH"; fi\n')
+            os.chmod(stub, 0o755)
+            env = {"PATH": tmp + os.pathsep + os.environ["PATH"], "DOCKER_STUB_LOG": log,
+                   "STUB_ARCH": host_arch, "PLATFORMS": platforms}
+            run = subprocess.run(["sh", str(ROOT / "ci" / "install-emulation.sh")], capture_output=True,
+                                 text=True, env=env)
+            calls = Path(log).read_text().splitlines() if os.path.exists(log) else []
+        return run, [c for c in calls if c.startswith("run ")]
+
+    def test_only_the_foreign_platform_is_registered_from_a_digest_pinned_image(self):
+        for host, foreign in (("amd64", "arm64"), ("arm64", "amd64")):
+            with self.subTest(host):
+                run, [call] = self.install(host, "linux/amd64,linux/arm64")
+                self.assertEqual(run.returncode, 0, run.stderr)
+                words = call.split()
+                self.assertIn("--privileged", words)
+                self.assertEqual(option(call, "--platform"), "linux/" + host)
+                self.assertEqual(words[-2:], ["--install", foreign])
+                self.assertRegex(words[-3], r"^tonistiigi/binfmt:[^@]+@sha256:[0-9a-f]{64}$")
+
+    def test_a_native_only_list_registers_nothing_and_an_unknown_one_fails(self):
+        run, calls = self.install("amd64", "linux/amd64")
+        self.assertEqual((run.returncode, calls), (0, []))
+        run, calls = self.install("amd64", "linux/s390x")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertEqual(calls, [])
+
+
+class SmokeScriptTests(unittest.TestCase):
+    def run_smoke(self, env_extra):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = os.path.join(tmp, "docker-calls")
+            stub = os.path.join(tmp, "docker")
+            with open(stub, "w") as f:
+                f.write('#!/bin/sh\necho "$*" >> "$DOCKER_STUB_LOG"\n'
+                        'if [ "$1" = version ]; then echo arm64; fi\n')
+            os.chmod(stub, 0o755)
+            env = {"PATH": tmp + os.pathsep + os.environ["PATH"], "DOCKER_STUB_LOG": log, **env_extra}
+            run = subprocess.run(["sh", str(ROOT / "ci" / "smoke-laya.sh"), "laya:local"], capture_output=True,
+                                 text=True, env=env)
+            calls = Path(log).read_text().splitlines()
+        self.assertEqual(run.returncode, 0, run.stderr)
+        [service] = [c for c in calls if c.startswith("run -d ")]
+        return service
+
+    def test_by_hand_it_keeps_the_amd64_default_and_may_pull(self):
+        # A standalone call on an arm64 daemon (the stub reports arm64) still tests an existing
+        # amd64-only image under emulation, as before arm64 images existed. CI passes its platform.
+        service = self.run_smoke({})
+        self.assertEqual((option(service, "--platform"), option(service, "--pull")), ("linux/amd64", "missing"))
+
+    def test_the_publish_script_settings_win(self):
+        service = self.run_smoke({"SMOKE_PLATFORM": "linux/amd64", "SMOKE_PULL": "never"})
+        self.assertEqual((option(service, "--platform"), option(service, "--pull")), ("linux/amd64", "never"))
+
+
 class WorkflowTests(unittest.TestCase):
     def load(self, name):
         return yaml.safe_load((WORKFLOWS / name).read_text())
@@ -92,6 +264,67 @@ class WorkflowTests(unittest.TestCase):
                 publish = workflow["jobs"]["publish"]
                 self.assertEqual(publish["permissions"], {"contents": "read", "packages": "write"})
 
+    def test_both_publish_jobs_default_to_amd64_and_take_the_platforms_from_the_variable(self):
+        # Unset, IMAGE_PLATFORMS leaves the publish amd64-only, which a classic-store runner can
+        # build; the owner opts into arm64 once the runner has the containerd image store.
+        for name in ("container.yml", "laya-container.yml"):
+            with self.subTest(name):
+                publish = self.load(name)["jobs"]["publish"]
+                self.assertEqual(publish["env"]["PLATFORMS"], "${{ vars.IMAGE_PLATFORMS || 'linux/amd64' }}")
+                runs = [step.get("run", "") for step in publish["steps"]]
+                emulation = next(i for i, r in enumerate(runs) if r.strip() == "ci/install-emulation.sh")
+                build = next(i for i, r in enumerate(runs) if "ci/publish-image.sh" in r)
+                self.assertLess(emulation, build)
+                # The privileged emulation step runs before the registry login, without the token.
+                self.assertNotIn("env", publish["steps"][emulation])
+
+    def test_the_default_platform_publishes_on_a_classic_store_runner(self):
+        # What the workflows pass with IMAGE_PLATFORMS unset: no store check, as before arm64.
+        calls = []
+        pushed = publish("branch", "main", calls, env_extra={"PLATFORMS": "linux/amd64", "STUB_CLASSIC_STORE": "1"})
+        self.assertEqual(pushed, [REPO + ":sha-" + COMMIT, REPO + ":main", REPO + ":latest"])
+        [build] = [c for c in calls if c.startswith("build ")]
+        self.assertEqual(option(build, "--platform"), "linux/amd64")
+        self.assertEqual([c for c in calls if c.startswith("info ")], [])
+
+    def test_the_variable_turns_on_both_platforms_and_needs_the_containerd_store(self):
+        # The README's opt-in value, as the workflows pass it through. (The README is not in the
+        # archive the in-image suite gets, so the value is not read from it here.)
+        value = "linux/amd64,linux/arm64"
+        calls = []
+        publish("branch", "main", calls, env_extra={"PLATFORMS": value})
+        [build] = [c for c in calls if c.startswith("build ")]
+        self.assertEqual(option(build, "--platform"), value)
+        # Set without the store: the guard's error, and nothing built or pushed.
+        run, calls = publish("tag", "v1", env_extra={"PLATFORMS": value, "STUB_CLASSIC_STORE": "1"}, check=False)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("containerd image store", run.stderr)
+        self.assertEqual([c for c in calls if c.split()[0] in ("build", "push", "tag")], [])
+
+    def test_the_scripts_the_workflows_run_directly_are_executable(self):
+        for script in ("publish-image.sh", "install-emulation.sh", "smoke-laya.sh"):
+            with self.subTest(script):
+                self.assertTrue(os.access(ROOT / "ci" / script, os.X_OK))
+
+    def test_each_laya_pull_request_job_smoke_tests_the_platform_it_built(self):
+        jobs = self.load("laya-container.yml")["jobs"]
+        for name, platform in (("test", "linux/amd64"), ("test-arm64", "linux/arm64")):
+            with self.subTest(name):
+                [step] = [s for s in jobs[name]["steps"] if "run" in s]
+                self.assertIn("docker build --platform %s " % platform, step["run"])
+                self.assertEqual(step["env"], {"SMOKE_PLATFORM": platform})
+
+    def test_laya_pull_requests_are_also_built_and_smoke_tested_natively_on_arm64(self):
+        workflow = self.load("laya-container.yml")
+        job = workflow["jobs"]["test-arm64"]
+        self.assertEqual(job["if"], "github.event_name == 'pull_request'")
+        self.assertEqual(job["runs-on"], "ubuntu-24.04-arm")
+        self.assertNotIn("permissions", job)  # inherits contents: read only
+        self.assertNotIn("secrets.", yaml.safe_dump(job))
+        [step] = [s for s in job["steps"] if "run" in s]
+        self.assertIn("docker build --platform linux/arm64 ", step["run"])
+        self.assertEqual(step["env"], {"SMOKE_PLATFORM": "linux/arm64"})
+
     def test_no_promotion_workflows_remain(self):
         self.assertFalse((WORKFLOWS / "promote-release.yml").exists())
         self.assertFalse((WORKFLOWS / "release-tag.yml").exists())
@@ -101,6 +334,10 @@ class WorkflowTests(unittest.TestCase):
         script = SCRIPT.read_text()
         archive = script[script.index("tar "):script.index("docker run -i")]
         self.assertRegex(archive, r"\s\.github/workflows\s", "the whole directory, not one file")
+        # tests/test_image_platforms.py and the emulation tests read these.
+        for path in ("Dockerfile", "laya-service/Dockerfile", "ci/install-emulation.sh", "ci/smoke-laya.sh",
+                     "compose.yaml", "compose.shepherd.yaml"):
+            self.assertRegex(archive, r"\s%s\s" % re.escape(path))
 
 
 if __name__ == "__main__":

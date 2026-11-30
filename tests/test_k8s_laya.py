@@ -219,7 +219,7 @@ class LayaManifestTests(unittest.TestCase):
         self.assertTrue(args["--questions"].startswith(mounts["questions"]["mountPath"] + "/"))
 
     def test_pods_land_on_amd64_nodes_only(self):
-        # The image is published for linux/amd64 only.
+        # The build deployment.yaml pins is amd64-only; the selector goes with a multi-platform pin.
         pod = self.deployment["spec"]["template"]["spec"]
         self.assertEqual(pod["nodeSelector"], {"kubernetes.io/arch": "amd64"})
         job = self.cronjob["spec"]["jobTemplate"]["spec"]["template"]["spec"]
