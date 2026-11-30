@@ -526,6 +526,20 @@ class SecurityPostTests(unittest.TestCase):
         self.assertIn("2 more scanner candidates were not sent to the model.", text)
         self.assertIn("- [not sent, not assessed] ` zizmor ` ` R2 ` at ` ci.yml `:2", text)
 
+    def test_a_security_review_ends_with_one_attribution_naming_version_and_model(self):
+        from cursor_pr import receipt
+        report = self.report(model_invocations=1, cache_hit=False, model_usage=None, full_input_tokens=100,
+                             coverage={"changed": 1, "text": 1, "reviewed": 1, "skipped": 0, "excluded": 0, "no_text": 0},
+                             agent_version="v0.11.0", models=["gpt-5"], provider_default_model=False)
+        report["receipt"] = receipt.build(report)
+        bodies = []
+        with patch.object(cli, "post_comment", side_effect=lambda *args, **kwargs: bodies.append(args)):
+            cli.publish("org/repo#7", "a" * 40, report, project=object(), state=Path("/state"))
+        body = bodies[0][3]
+        self.assertTrue(body.endswith("\n\nReview by [Assay PR Agent](https://pr-agent.assay.guide/) ` v0.11.0 ` · "
+                                      "Cursor Agent ` gpt-5 `.\n"), body)
+        self.assertEqual(body.count("pr-agent.assay.guide"), 1)
+
     def test_publish_posts_one_advisory_comment_for_the_head(self):
         bodies = []
         with patch.object(cli, "post_comment", side_effect=lambda *args, **kwargs: bodies.append(args)):

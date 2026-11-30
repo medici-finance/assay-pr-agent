@@ -1,10 +1,17 @@
 """The receipt at the end of every summary: what a review cost and what it covered. Numbers only."""
 import json
+import re
 
 from unidiff.errors import UnidiffParseError
 
-from .providers import ATTRIBUTION
+from .providers import AGENTS, ATTRIBUTION, public_model
+from .scanners import fence
 from .source import ReviewError, hunks
+
+# The footer names at most this many distinct models, each clipped; the rest are counted.
+FOOTER_MODELS = 4
+MODEL_CHARS = 64
+VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@+-]{0,63}")
 
 
 USAGE_KEYS = (("input", ("input_tokens", "inputTokens")),
@@ -47,8 +54,42 @@ def dedupe_body(body, report):
     return json.dumps([body, counts, value["findings"], value["checks"]], sort_keys=True)
 
 
-def footer(lines=()):
-    return ["", *lines, "", ATTRIBUTION] if lines else ["", ATTRIBUTION]
+def footer(lines=(), value=None):
+    """The receipt lines, then the one-line attribution of the receipt `value` (see attribution)."""
+    line = attribution(value)
+    return ["", *lines, "", line] if lines else ["", line]
+
+
+def models_record(used):
+    """`models` (distinct names in first-use order) and `provider_default_model` (some call used the provider's
+    default model, whose name was not reported) from the names of each call, None for such a default."""
+    names = []
+    for name in used or ():
+        if name is not None and name not in names:
+            names.append(name)
+    return {"models": names, "provider_default_model": None in (used or ())}
+
+
+def attribution(value=None, lead="Review by"):
+    """`Review by [Assay PR Agent](...) v0.11.0 · Claude Code `model`.`: the agent version, the provider CLI
+    and each distinct model the review's calls used, or what applies when no name is known.
+
+    A receipt saved before these fields existed keeps the plain line it was posted with. Model names come
+    from the operator's setting or the provider CLI's report, and are quoted as code all the same."""
+    if not isinstance(value, dict) or not isinstance(value.get("agent_version"), str):
+        return ATTRIBUTION
+    # As code too: GitHub would link `main@<sha>` to a fork's commit and a bare short SHA to a commit.
+    version = fence(value["agent_version"]) if VERSION.fullmatch(value["agent_version"]) else "unknown version"
+    agent = AGENTS.get(value.get("provider"), "an unknown provider")
+    # A record written before names were reduced to their public part is reduced here as well.
+    names = [name for name in map(public_model, value.get("models") or ()) if name]
+    shown = [fence(name, MODEL_CHARS) for name in names[:FOOTER_MODELS]]
+    if len(names) > FOOTER_MODELS:
+        shown.append(f"{len(names) - FOOTER_MODELS} more")
+    if value.get("provider_default_model"):
+        shown.append("provider default model")
+    models = f" {', '.join(shown)}" if names else (f", {shown[0]}" if shown else ", no model call")
+    return f"{lead}{ATTRIBUTION.removeprefix('Review by').removesuffix('.')} {version} · {agent}{models}."
 
 
 def usage_totals(usage):
@@ -100,6 +141,9 @@ def build(report):
                      "unchecked": sum(f.get("evidence") == "unverified" for f in report["findings"])},
         "checks": {"complete": sum(c["state"] == "complete" for c in checks), "total": len(checks)},
         "advisory": advisory(report),
+        # Which build and models produced the review, for the posted attribution line. Absent from a
+        # report prepared before they were recorded.
+        **{key: report[key] for key in ("agent_version", "models", "provider_default_model") if key in report},
     }
 
 

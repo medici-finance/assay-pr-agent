@@ -137,6 +137,7 @@ class ReceiptTests(unittest.TestCase):
         with patch.object(cli, "forge_change", return_value=change), \
              patch.object(cli, "scan_files", return_value=[]), patch.object(engine, "invoke", side_effect=invoke), \
              patch.object(cli.drift, "forge", return_value={"state": "could-not-check", "behind": None, "both": [], "references": []}), \
+             patch.object(cli.buildinfo, "version", return_value="v0.11.0"), patch.dict(os.environ, {"REVIEW_PROVIDER": "cursor"}), \
              patch.object(cli, "post_comment", side_effect=lambda *args, **kwargs: posts.append(args[3])):
             report, code = cli.run_request(args)
             cli.publish("org/repo#1", report["head"], report)
@@ -146,7 +147,8 @@ class ReceiptTests(unittest.TestCase):
         self.assertIn("Coverage: 1 of 2 text files reviewed (50%). Skipped for budget: 0. Not reviewable: 1. Outside the selection: 4. "
                       "Unavailable patches: 2.", posts[0])
         self.assertIn("; the CLI reported 2,900 input and 120 output tokens.", posts[0])
-        self.assertTrue(posts[0].endswith(f"Checks: 0 of 0 complete.\n\n{providers.ATTRIBUTION}\n"))
+        self.assertTrue(posts[0].endswith("Checks: 0 of 0 complete.\n\nReview by [Assay PR Agent](https://pr-agent.assay.guide/) "
+                                          "` v0.11.0 ` · Cursor Agent, provider default model.\n"), posts[0])
 
     def test_visual_receipt_counts_hunks_shown_and_fits_in_the_comment(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -158,14 +160,16 @@ class ReceiptTests(unittest.TestCase):
             with patch.object(cli, "forge_change", return_value=change), \
                  patch.object(cli, "scan_files", return_value=[]), patch.object(engine, "invoke", return_value=result), \
                  patch.object(cli, "evidence", return_value=["line " + "x" * 300] * 100), \
-                 patch.object(cli, "post_comment") as post:
+                 patch.object(cli.buildinfo, "version", return_value="main@c9c6c72"), \
+                 patch.dict(os.environ, {"REVIEW_PROVIDER": "cursor"}), patch.object(cli, "post_comment") as post:
                 value, _ = cli.run_request(args)
         self.assertEqual(value["receipt"]["coverage"], {"reviewed": 1, "text": 2, "percent": 50})
         body = post.call_args.args[3]
         self.assertLessEqual(len(body.encode()), cli.visual.MAX_COMMENT_BYTES)
         self.assertIn("Coverage: 1 of 2 text files reviewed (50%).", body)
         self.assertIn("Text counted only: 1.", body)
-        self.assertTrue(body.endswith(providers.ATTRIBUTION + "\n"))
+        self.assertTrue(body.endswith("\n\nReview by [Assay PR Agent](https://pr-agent.assay.guide/) ` main@c9c6c72 ` · "
+                                      "Cursor Agent, provider default model.\n"), body)
 
     def test_cache_hit_does_not_republish_the_same_review(self):
         project = SimpleNamespace(key="github/org/repo", visibility="private")
