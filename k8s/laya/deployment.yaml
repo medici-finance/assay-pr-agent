@@ -15,7 +15,8 @@ spec:
         app.kubernetes.io/name: laya
     spec:
       automountServiceAccountToken: false
-      # The image is published for linux/amd64 only.
+      # The build pinned below is amd64-only. Remove this selector only after pinning a build
+      # whose index lists linux/arm64 too (docker buildx imagetools inspect; k8s/README.md).
       nodeSelector:
         kubernetes.io/arch: amd64
       enableServiceLinks: false
