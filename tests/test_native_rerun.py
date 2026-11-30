@@ -387,7 +387,7 @@ class NativeRerunTests(unittest.TestCase):
         # Revision 3 step-back: the notice is a comment, which cannot satisfy or block a required check.
         native_rerun.enqueue(self.state, self.request())
         report = dict(state="reviewed", publication="posted-or-already-present", forge_status="failed",
-                      head=self.head)
+                      forge_status_certain=True, head=self.head)
         since = {self.project.key: datetime(2026, 1, 1, tzinfo=timezone.utc)}
         with patch("cursor_pr.poll.poll_project"), patch.object(native_rerun, "still_authorized", return_value=True), \
              patch.object(native_rerun, "current_repository_id", return_value=43), \
@@ -525,6 +525,64 @@ class NativeRerunTests(unittest.TestCase):
              self.assertLogs("cursor_pr.poll", "ERROR"), \
              self.assertRaisesRegex(sqlite3.OperationalError, "original dispatch failure"):
             cycle(self.projects, self.state, self.jobs, since)
+
+    def test_a_check_post_failure_is_certain_only_for_a_rejection(self):
+        # Review of 3a81fa9 (medium, False notice): a timed-out POST may have created the check.
+        from cursor_pr import forge_status
+        request = httpx.Request("POST", "https://api.github.com/repositories/43/check-runs")
+        args = cli.parser().parse_args(["--change", "acme/repo#3", "--post", "--forge-status"])
+        args.forge_project = self.project
+        for error, certain in ((httpx.HTTPStatusError("bad", request=request,
+                                                      response=httpx.Response(422, request=request)), True),
+                               (cli.ReviewError("withheld by the publication policy"), True),
+                               (httpx.HTTPStatusError("busy", request=request,
+                                                      response=httpx.Response(502, request=request)), False),
+                               (httpx.ReadTimeout("slow"), False)):
+            with self.subTest(error=type(error).__name__), patch.object(forge_status, "post", side_effect=error), \
+                 self.assertLogs(forge_status.log, "WARNING"):
+                self.assertEqual(forge_status.outcome(args, {"source": self.project.change_url(3)}), "failed")
+                self.assertEqual(args.forge_status_certain, certain)
+
+    def test_an_ambiguous_check_failure_posts_no_notice_when_the_check_exists(self):
+        since = {self.project.key: datetime(2026, 1, 1, tzinfo=timezone.utc)}
+        for certain, exists, posted in ((True, None, True), (False, True, False), (False, False, True)):
+            with self.subTest(certain=certain, exists=exists):
+                import sqlite3
+                with sqlite3.connect(self.jobs.path) as db:
+                    db.execute("DELETE FROM requests")
+                    for table in ("native_reruns", "native_notices"):
+                        db.execute(f"DROP TABLE IF EXISTS {table}")
+                native_rerun.enqueue(self.state, self.request())
+                report = dict(state="reviewed", publication="posted-or-already-present", forge_status="failed",
+                              forge_status_certain=certain, head=self.head)
+                lookup = dict(return_value=exists) if exists is not None else dict(side_effect=AssertionError)
+                with patch("cursor_pr.poll.poll_project"), \
+                     patch.object(native_rerun, "still_authorized", return_value=True), \
+                     patch.object(native_rerun, "current_repository_id", return_value=43), \
+                     patch.object(native_rerun, "our_check_exists", **lookup), \
+                     patch("cursor_pr.poll.supervised", return_value=json.dumps(report).encode()), \
+                     patch.object(native_rerun, "post_comment") as post:
+                    cycle(self.projects, self.state, self.jobs, since)
+                self.assertEqual(post.called, posted)
+
+    def test_our_check_lookup_is_by_repository_id_and_app(self):
+        request = httpx.Request("GET", "https://api.github.com/repositories/43/commits/x/check-runs")
+        runs = {"check_runs": [{"id": 90, "app": {"id": 99}}, {"id": 70, "app": {"id": 16}}]}
+        scope = {native_rerun.APP_ID: "16", native_rerun.INSTALL_ID: "17"}
+        with patch.dict(os.environ, scope), patch.object(native_rerun, "reviewer_token", return_value="fixture"), \
+             patch.object(native_rerun.httpx, "get",
+                          side_effect=lambda *a, **k: httpx.Response(200, json=runs, request=request)) as get:
+            # Another App's newer run and our older one do not count.
+            self.assertFalse(native_rerun.our_check_exists(self.project, self.head, 43, 82))
+            runs["check_runs"].append({"id": 91, "app": {"id": 16}})
+            self.assertTrue(native_rerun.our_check_exists(self.project, self.head, 43, 82))
+        self.assertTrue(get.call_args.args[0].startswith("https://api.github.com/repositories/43/commits/"))
+
+    def test_a_repository_pin_requires_a_change(self):
+        # Review of 3a81fa9 (low, Ignored pin): a local review would ignore it.
+        with patch("sys.argv", ["cursor-review", "--base", "main", "--expected-repository-id", "43"]), \
+             patch("sys.stderr", new_callable=io.StringIO), self.assertRaises(SystemExit):
+            cli.main()
 
     def test_parent_requires_the_replacement_check_even_if_the_summary_posted(self):
         item = self.request()

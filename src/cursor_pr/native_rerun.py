@@ -183,7 +183,21 @@ def release_notice(database, job, head):
         db.execute("DELETE FROM native_notices WHERE project=? AND number=? AND comment=? AND head=?", (*job, head))
 
 
-def notify_failure(database, project, job, reason="review"):
+def our_check_exists(project, head, repository_id, after):
+    """Whether this App published a run of its check on the head after the rerequested one. Read by
+    repository ID, and only this App's runs count: another App may use the same name."""
+    app, _ = configured_scope()
+    token = reviewer_token("github", project.slug, project.checkout)
+    response = httpx.get(by_id(repository_id, f"/commits/{head}/check-runs"),
+                         params={"check_name": CHECK_NAME, "app_id": app, "filter": "all", "per_page": 100},
+                         headers={"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json"},
+                         follow_redirects=False, timeout=10)
+    response.raise_for_status()
+    return any(positive(run.get("id")) and run["id"] > after and (run.get("app") or {}).get("id") == app
+               for run in response.json()["check_runs"])
+
+
+def notify_failure(database, project, job, reason="review", *, verify=False):
     """Tell the pull request that its signed rerun could not run, as one comment. A comment cannot satisfy or
     block a required check, so it races with no review. Only the signed repository receives it. Never raises."""
     _, number, comment = job
@@ -197,6 +211,9 @@ def notify_failure(database, project, job, reason="review"):
                         "notice was posted", -comment, project.key, number)
             return False
         head = signed_head(database, job)
+        if verify and our_check_exists(project, head, expected, -comment):
+            # The publication only seemed to fail: its check is on the head, so there is nothing to tell.
+            return False
         if not claim_notice(database, job, head):
             return False  # Already noticed.
         try:

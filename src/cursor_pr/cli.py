@@ -1366,7 +1366,8 @@ def settle_failure(args, error=None):
     if native and getattr(args, "own_row", False) and not posted:
         # Only this process knows it posted no check.
         native_rerun.notify_failure(args.queue, getattr(args, "forge_project", None), request_row(args),
-                                    "moved" if str(error) == MOVED else "review")
+                                    "moved" if str(error) == MOVED else "review",
+                                    verify=getattr(args, "forge_status_certain", None) is False)
 
 
 def confirm_publication(args, report, code):
@@ -2314,6 +2315,8 @@ def finish_request(args, report, code, *, replacement=False, diagnostic_only=Fal
     automatic_writes = {"before_post": before_post} if before_post is not None else {}
     report["forge_status"] = forge_status.outcome(args, report, **automatic_writes) if publish_status else "skipped"
     args.check_posted = report["forge_status"] == "posted"
+    if report["forge_status"] == "failed":
+        report["forge_status_certain"] = bool(getattr(args, "forge_status_certain", False))
     report.update(inline.outcome(args, report, **automatic_writes))
     if args.request and request_row(args)[2] < 0 and report["forge_status"] != "posted":
         return report, 2
@@ -2327,6 +2330,8 @@ def main():
     # that another review is running.
     if bool(args.queue) != bool(args.request) or (args.request and not args.change):
         options.error("--queue and --request go together and require --change")
+    if getattr(args, "expected_repository_id", None) is not None and not args.change:
+        options.error("--expected-repository-id requires --change")
     if args.request:
         try:
             request_row(args)

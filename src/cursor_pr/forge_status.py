@@ -208,6 +208,7 @@ def post(address, value, project, *, before_post=None, repository=None):
 
 def outcome(args, value, *, before_post=None):
     """'posted', 'failed' or 'skipped'. A refusal never changes the review's own result or exit code."""
+    args.forge_status_certain = None
     if not (args.change and not args.estimate
             and (getattr(args, "forge_status", False) or os.getenv("REVIEW_FORGE_STATUS") == "1")):
         return "skipped"
@@ -219,6 +220,9 @@ def outcome(args, value, *, before_post=None):
         reason = str(error) if isinstance(error, ReviewError) else (
             f"HTTP {error.response.status_code}" if isinstance(error, httpx.HTTPStatusError) else type(error).__name__)
         log.warning("Forge status for %s was not posted (%s)", args.change, reason)
+        # Certain only for a refusal before any write or a 4xx rejection; a timeout or 5xx may have created it.
+        args.forge_status_certain = isinstance(error, ReviewError) or (
+            isinstance(error, httpx.HTTPStatusError) and 400 <= error.response.status_code < 500)
         return "failed"
     return "posted"
 
