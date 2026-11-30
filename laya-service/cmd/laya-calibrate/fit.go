@@ -41,13 +41,16 @@ func split(examples []*example, nOptions int, fraction float64, seed uint64) (tr
 		order = append(order, text)
 	}
 	sort.Slice(order, func(i, j int) bool { return key(order[i]) < key(order[j]) })
-	perLabel := func(text string) []int {
+	// Each text's examples per label, counted once.
+	labelCounts := make(map[string][]int, len(groups))
+	for text, group := range groups {
 		n := make([]int, nOptions)
-		for _, ex := range groups[text] {
+		for _, ex := range group {
 			n[ex.label]++
 		}
-		return n
+		labelCounts[text] = n
 	}
+	perLabel := func(text string) []int { return labelCounts[text] }
 	want := make([]int, nOptions)
 	for l := range want {
 		want[l] = max(1, int(math.Ceil(fraction*float64(counts[l]))))
@@ -130,8 +133,12 @@ func split(examples []*example, nOptions int, fraction float64, seed uint64) (tr
 				}
 				return trained[l] > 0
 			}
+			if has() || counts[l] == 0 {
+				continue // nothing to repair: no sort
+			}
 			// The candidates with the fewest of the label's examples first, so a repair moves as
 			// little as it can; ties in hash order.
+			repairSorts++
 			candidates := slices.Clone(order)
 			slices.SortStableFunc(candidates, func(a, b string) int { return perLabel(a)[l] - perLabel(b)[l] })
 			for _, text := range candidates {
@@ -153,6 +160,10 @@ func split(examples []*example, nOptions int, fraction float64, seed uint64) (tr
 	}
 	return train, holdout
 }
+
+// repairSorts counts the candidate sorts split makes, for the test that a split needing no
+// repair makes none.
+var repairSorts int
 
 func toExamples(xs []*example) []calibration.Example {
 	out := make([]calibration.Example, len(xs))

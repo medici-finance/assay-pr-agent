@@ -536,9 +536,6 @@ func TestAnOptionWithoutAHoldoutIsReportedNotRefused(t *testing.T) {
 	if code != exitOK {
 		t.Fatalf("exit %d: %s%s", code, stdout, stderr)
 	}
-	if got := readOut(t, h.out).Questions["real"].Examples.HoldoutMissing; fmt.Sprint(got) != "[nit]" {
-		t.Errorf("holdout_missing %v, want [nit]", got)
-	}
 	if !strings.Contains(stdout, "no held-out examples of nit") {
 		t.Errorf("the report does not say so: %s", stdout)
 	}
@@ -1028,5 +1025,99 @@ func TestARepairMovesTheSmallestText(t *testing.T) {
 	}
 	if held != 1 {
 		t.Errorf("%d of B's 101 examples held out; want the 1-example text", held)
+	}
+}
+
+// The calibration file as the first release of the service reads it (calibration/file.go at
+// #125's merge): a strict decoder with these fields only. A file the job writes must decode under
+// it, or rolling the service back would refuse the calibration.
+type v1Metrics struct {
+	NLL      float64 `json:"nll"`
+	ECE      float64 `json:"ece"`
+	Brier    float64 `json:"brier"`
+	Accuracy float64 `json:"accuracy"`
+	N        int     `json:"n"`
+}
+type v1Comparison struct {
+	Before v1Metrics `json:"before"`
+	After  v1Metrics `json:"after"`
+}
+type v1Question struct {
+	Type        string   `json:"type"`
+	Options     []string `json:"options"`
+	SpecSHA256  string   `json:"spec_sha256"`
+	Temperature float64  `json:"temperature"`
+	AtBound     bool     `json:"at_bound,omitempty"`
+	Examples    struct {
+		Train    int            `json:"train"`
+		Holdout  int            `json:"holdout"`
+		PerLabel map[string]int `json:"per_label"`
+	} `json:"examples"`
+	Evidence map[string]int `json:"evidence,omitempty"`
+	Train    v1Comparison   `json:"train"`
+	Holdout  v1Comparison   `json:"holdout"`
+}
+type v1File struct {
+	Format  string `json:"format"`
+	Version string `json:"version"`
+	Created string `json:"created"`
+	Model   struct {
+		Name     string `json:"name"`
+		Revision string `json:"revision"`
+	} `json:"model"`
+	DataSHA256      string                `json:"data_sha256"`
+	QuestionsSHA256 string                `json:"questions_sha256"`
+	ExampleCount    int                   `json:"example_count"`
+	Seed            uint64                `json:"seed"`
+	HoldoutFraction float64               `json:"holdout_fraction"`
+	Questions       map[string]v1Question `json:"questions"`
+}
+
+func TestTheWrittenFileDecodesUnderTheFirstReleasesFields(t *testing.T) {
+	h := newHarness(t, 300)
+	// An option without a held-out side, the case that once added keys to the file.
+	data, _ := os.ReadFile(h.examples)
+	var b strings.Builder
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		var r record
+		_ = json.Unmarshal([]byte(line), &r)
+		if r.Label == "nit" {
+			r.Text = "the one nit"
+		}
+		out, _ := json.Marshal(r)
+		b.Write(append(out, '\n'))
+	}
+	h.fake.pReal["the one nit"] = 0.3
+	_ = os.WriteFile(h.examples, []byte(b.String()), 0o600)
+	if code, stdout, stderr := h.run(t, "--min-per-label", "10"); code != exitOK {
+		t.Fatalf("exit %d: %s%s", code, stdout, stderr)
+	}
+	raw, err := os.ReadFile(h.out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var f v1File
+	if err := dec.Decode(&f); err != nil {
+		t.Errorf("the first release's reader refuses the file: %v", err)
+	}
+}
+
+func TestTheSplitSortsOnlyWhenARepairIsNeeded(t *testing.T) {
+	var xs []*example
+	for i := range 40 {
+		xs = append(xs, &example{record: record{Text: fmt.Sprint("plain ", i)}, label: i % 2})
+	}
+	repairSorts = 0
+	split(xs, 2, 0.3, 1)
+	if repairSorts != 0 {
+		t.Errorf("%d sorts for a split that needed no repair", repairSorts)
+	}
+	// One label with a single text needs a repair attempt for its held-out side.
+	xs = append(xs, &example{record: record{Text: "lonely"}, label: 2})
+	split(xs, 3, 0.3, 1)
+	if repairSorts == 0 {
+		t.Error("the repair path did not run")
 	}
 }

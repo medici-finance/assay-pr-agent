@@ -322,8 +322,9 @@ nothing written) when, for any question in the questions file:
 
 An option the split cannot give both sides (its texts are all shared with other options) does not
 refuse the fit: one temperature serves the whole question, and the other options still check it.
-The calibration file lists such options under `holdout_missing` or `train_missing`, and the report
-says the held-out figures do not cover them.
+The job's report names such options and says the held-out figures do not cover them. The
+calibration file does not: the service refuses unknown fields, so a new key there would make a
+rolled-back service refuse the whole calibration.
 
 `--allow-partial` writes the questions that pass when others do not. Exit 3 is an error a retry would meet again (bad flags or input, an `--out` that cannot be written, checked before the first request, a 4xx, an answer that is not what was asked); exit 1 is any other, such as the service still busy after the retries, or a model revision that changed during the run (a rollout: a new run gets one revision throughout). The CronJob retries only exit 1.
 
