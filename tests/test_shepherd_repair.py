@@ -56,6 +56,26 @@ class RepairTest(unittest.TestCase):
         self.assertEqual(b"", self.git("status", "--porcelain"))
         self.reserve.assert_called_once_with(200)
 
+    def test_excluded_trigger_cannot_fund_edit_to_captured_companion(self):
+        self.git("config", "core.filemode", "true")
+        executable = self.repo / "entrypoint.py"
+        executable.write_text("if changed\n    pass\n")
+        executable.chmod(0o755)
+        self.git("add", "entrypoint.py")
+        self.git("commit", "-qm", "executable syntax error")
+        self.head = self.git("rev-parse", "HEAD").decode().strip()
+        opts = dict(allowed_paths=["entrypoint.py", "value.py"])
+
+        sources, _ = repair.capture(self.repo, self.base, self.head, opts["allowed_paths"])
+        self.assertEqual(set(sources), {"value.py"})
+        result = self.propose(trigger_paths={"entrypoint.py"}, **opts)
+        self.assertEqual(result.status, "needs-human")
+        self.reserve.assert_not_called()
+        self.invoke.assert_not_called()
+
+        self.assertEqual(self.propose(trigger_paths={"value.py"}, **opts).status, "proposed")
+        self.reserve.assert_called_once()
+
     def test_over_limit_and_exhausted_cumulative_budget(self):
         self.assertEqual("over-budget", self.propose(max_input_tokens=199).status)
         self.reserve.assert_not_called()
