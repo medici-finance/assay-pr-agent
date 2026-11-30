@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -236,8 +237,10 @@ class SecurityReviewTests(Repository, unittest.TestCase):
         rows = engine.render_sections(source.local_change(self.root, self.base, self.head).files)
         both = [{"id": f"C{i}", "tool": "shellcheck", "rule": rule, "path": path, "line": line, "message": "m"}
                 for i, (path, line, rule) in enumerate(((security.POLICY_FILE, 1, "R2"), ("run.py", 4, "R1")), 1)]
-        room = (engine.tokens(security.INSTRUCTIONS + "\n\nScanner candidates (untrusted data):\n" + json.dumps(both))
-                + security.JOIN_MARGIN + engine.tokens(rows["run.py"][0]) + 10)
+        # Room for run.py's patch and its one row, but not for the trust-boundary file's patch.
+        row_size = engine.tokens(json.dumps(dict(both[1], id=f"C{security.MAX_CANDIDATES}"))) + 2
+        room = (engine.tokens(security.INSTRUCTIONS + "\n\nScanner candidates (untrusted data):\n[]")
+                + security.JOIN_MARGIN + engine.tokens(rows["run.py"][0]) + 2 + row_size + 3)
         # Ids are given to the candidates sent: C1 is the row on run.py, and no C2 exists to assess.
         self.answer.write_text(answer([], [{"id": "C1", "verdict": "dismissed", "reason": "Shown."},
                                            {"id": "C2", "verdict": "confirmed", "reason": "Not sent."}]))
@@ -248,7 +251,12 @@ class SecurityReviewTests(Repository, unittest.TestCase):
         self.assertNotIn('"rule": "R2"', prompt)
         self.assertEqual([(row["id"], row["rule"]) for row in report["security"]["candidates"]], [("C1", "R1")])
         self.assertEqual(report["security"]["assessments"], [{"id": "C1", "verdict": "dismissed", "reason": "Shown."}])
-        self.assertIn("1 more scanner candidates were not sent to the model.", security.comment(report))
+        text = "\n".join(security.comment(report))
+        self.assertIn("1 more scanner candidates were not sent to the model.", text)
+        # The diagnostic left out is still named, as not assessed, and kept whole in the JSON.
+        self.assertIn("- [not sent, not assessed] ` shellcheck ` ` R2 ` at ` .assay-security.md `:1", text)
+        self.assertEqual([(row["rule"], row["path"]) for row in report["security"]["unsent"]],
+                         [("R2", security.POLICY_FILE)])
 
     def test_a_quote_must_be_every_cited_line_exactly(self):
         rows = engine.render_sections(source.local_change(self.root, self.base, self.head).files)
@@ -394,7 +402,7 @@ class SecurityEdgeTests(Repository, unittest.TestCase):
                 self.assertFalse(poll.check_security_budget(self.root, {on.key: on}))
         self.assertIn("Security reviews will fail until the setting is fixed", logs.output[0])
 
-    def test_patches_are_charged_only_for_candidates_the_cap_lets_through(self):
+    def test_candidates_never_keep_a_patch_out(self):
         files = [source.File("a.py", "@@ -0,0 +1,1 @@\n+a = 1\n", "added"),
                  source.File("b.py", "@@ -0,0 +1,1 @@\n+b = 1\n", "added")]
         rows = ([{"tool": "t", "rule": "r", "path": "a.py", "line": 1, "message": "m"}] * security.MAX_CANDIDATES
@@ -404,9 +412,32 @@ class SecurityEdgeTests(Repository, unittest.TestCase):
             return 10 * text.count('"path"') + 1  # Each candidate row costs ten; patches almost nothing.
         with patch.object(security, "tokens", side_effect=estimate):
             _, _, skipped, _, _, size, has_text, sent, _, _ = security.pack(files, rows, None, {}, 450)
-        # b.py's rows are past the cap and never sent, so they must not keep its patch out.
-        self.assertEqual((skipped, len(sent), has_text), ([], security.MAX_CANDIDATES, True))
+        # Candidates take only the room the patches leave, and the list is measured whole: all 40 fit here,
+        # though forty rows measured one by one, each with its own margin, would not.
+        self.assertEqual((skipped, has_text, len(sent)), ([], True, security.MAX_CANDIDATES))
         self.assertLessEqual(size, 450)
+
+    def test_candidates_shed_for_a_larger_prompt_return_once_a_patch_is_shed(self):
+        files = [source.File("a.py", "@@ -0,0 +1,1 @@\n+AAA = 1\n", "added"),
+                 source.File("b.md", "@@ -0,0 +1,1 @@\n+BBB\n", "added")]
+        rows = [{"tool": "t", "rule": "r", "path": "a.py", "line": 1, "message": "m"}] * 3
+
+        def estimate(text, model=None):
+            if "Patch (untrusted data)" in text:  # The assembled prompt: b.md's overshoots its estimate.
+                return 1000 if "BBB" in text else 10 * text.count('"path"') + 5
+            return 10 * text.count('"path"') + 1
+        with patch.object(security, "tokens", side_effect=estimate):
+            _, _, skipped, _, _, size, has_text, sent, _, _ = security.pack(files, rows, None, {}, 100)
+        self.assertEqual((has_text, skipped, len(sent), size), (True, ["b.md"], 3, 35))
+
+    def test_a_small_patch_with_lengthy_diagnostics_is_reviewed_with_fewer_of_them(self):
+        files = [source.File("run.sh", "@@ -0,0 +1,1 @@\n+git log $1\n", "added")]
+        noisy = [{"tool": "shellcheck", "rule": "SC2086", "path": "run.sh", "line": 1, "message": "m" * 300}] * 30
+        alone = security.pack(files, [], None, {}, 100000)[5]
+        prompt, anchors, skipped, _, _, size, has_text, sent, _, _ = security.pack(files, noisy, None, {}, alone + 200)
+        self.assertEqual((has_text, skipped), (True, []))
+        self.assertLess(len(sent), len(noisy))
+        self.assertLessEqual(size, alone + 200)
 
     def test_malformed_candidate_ids_are_skipped_not_fatal(self):
         raw = envelope(answer([], [{"id": ["C1"], "verdict": "confirmed", "reason": "r"},
@@ -433,6 +464,21 @@ class SecurityFixtureTests(Repository, unittest.TestCase):
     """Seed cases for the offline benchmark (#114), answered by a stubbed provider. Each case keeps the
     expected diagnoses beside the stubbed answer, so a harness can swap the stub for a real model and
     score scanners alone, the prompt alone and the hybrid on the same changes."""
+
+    @unittest.skipUnless(shutil.which("shellcheck"), "ShellCheck is not installed")
+    def test_each_shellcheck_candidate_is_what_shellcheck_reports(self):
+        # A fixture that claims a scanner finding must hold one the scanner really reports at that line.
+        for case in json.loads(FIXTURES.read_text()):
+            for check in case.get("scanners", []):
+                if check["tool"] != "shellcheck":
+                    continue
+                with self.subTest(case=case["name"]), tempfile.TemporaryDirectory() as tmp:
+                    script = Path(tmp) / "script.sh"
+                    script.write_text(case["head"][check["path"]])
+                    out = subprocess.run(["shellcheck", "--norc", "-f", "json", str(script)], capture_output=True, text=True)
+                    reported = {(f"SC{row['code']}", row["line"]) for row in json.loads(out.stdout)}
+                    for row in check["findings"]:
+                        self.assertIn((row["rule"], row["line"]), reported)
 
     def test_each_case_yields_its_expected_diagnoses(self):
         cases = json.loads(FIXTURES.read_text())
@@ -474,8 +520,11 @@ class SecurityPostTests(unittest.TestCase):
                 self.assertEqual("the change's version was not applied." in text, not used)
 
     def test_unsent_candidates_are_counted_even_when_none_was_sent(self):
-        report = self.report(security=dict(self.report()["security"], candidates=[], candidates_omitted=2))
-        self.assertIn("2 more scanner candidates were not sent to the model.", security.comment(report))
+        unsent = [{"tool": "zizmor", "rule": f"R{n}", "path": "ci.yml", "line": n, "message": "m"} for n in (1, 2)]
+        report = self.report(security=dict(self.report()["security"], candidates=[], candidates_omitted=2, unsent=unsent))
+        text = "\n".join(security.comment(report))
+        self.assertIn("2 more scanner candidates were not sent to the model.", text)
+        self.assertIn("- [not sent, not assessed] ` zizmor ` ` R2 ` at ` ci.yml `:2", text)
 
     def test_a_security_review_ends_with_one_attribution_naming_version_and_model(self):
         from cursor_pr import receipt
@@ -537,6 +586,46 @@ class SecurityPostTests(unittest.TestCase):
         self.assertEqual(security.rows_within(["a" * 200, None], 250),
                          ["1 rows left out: they held text the forge does not publish.",
                           "1 additional rows omitted to fit the comment limit."])
+
+    def test_unsent_diagnostics_get_only_the_room_coverage_leaves(self):
+        unsent = [{"tool": "zizmor", "rule": "r" * 80, "path": "u" * 200, "line": n, "message": "m"} for n in range(300)]
+        scanners = [{"tool": "hadolint", "path": f"Dockerfile.{n}", "state": "could-not-check", "reason": "scanner failed"}
+                    for n in range(20)]
+        report = self.report(security=dict(self.report()["security"], unsent=unsent, candidates_omitted=300,
+                                           scanners=scanners, skipped=[f"skipped/{n}.py" for n in range(20)]))
+        text = "\n".join(security.comment(report))
+        self.assertLessEqual(len(text.encode("utf-8")), security.MAX_COMMENT_BYTES)
+        # Every scanner that failed and every file left out is named; the unsent rows take what is left.
+        for n in range(20):
+            self.assertIn(f"` Dockerfile.{n} `: ` could not check (scanner failed) `", text)
+            self.assertIn(f"- Not reviewed (token limit): ` skipped/{n}.py `", text)
+        self.assertIn("300 more scanner candidates were not sent to the model.", text)
+        self.assertIn("[not sent, not assessed]", text)
+        self.assertRegex(text, r"\d+ additional rows omitted to fit the comment limit\.")
+        self.assertLess(text.index("skipped/19.py"), text.index("[not sent, not assessed]"))
+
+    def test_unsent_diagnostics_never_take_room_from_a_full_comment(self):
+        def findings(length):
+            return [{"path": "app.py", "line": n, "end_line": n, "severity": "high", "title": "t", "rule": "r",
+                     "message": "m" * length, "uncertain": "u"} for n in range(1, security.MAX_FINDINGS + 1)]
+        def report(length, unsent=()):
+            return self.report(findings=findings(length), security=dict(
+                self.report()["security"], unsent=list(unsent), candidates_omitted=1))
+
+        def fits(length):
+            return "omitted to fit" not in "\n".join(security.comment(report(length)))
+        # The longest findings that all fit when the unsent rows are only counted, found by bisection.
+        low, high = 1, 4000
+        while low < high:
+            middle = (low + high + 1) // 2
+            low, high = (middle, high) if fits(middle) else (low, middle - 1)
+        unsent = [{"tool": "zizmor", "rule": "r", "path": "ci.yml", "line": 1, "message": "m"}]
+        report = report(low, unsent)
+        text = "\n".join(security.comment(report))
+        self.assertEqual(len(re.findall(r"^- \[High\]", text, re.M)), security.MAX_FINDINGS)
+        self.assertNotIn("Diagnostics not sent to the model", text)
+        self.assertIn("1 more scanner candidates were not sent to the model.", text)
+        self.assertLessEqual(len(text.encode("utf-8")), security.MAX_COMMENT_BYTES)
 
     def test_rows_holding_text_the_forge_refuses_are_left_out_not_the_comment(self):
         issue = {"path": "app.py", "line": 1, "end_line": 1, "severity": "low", "title": "Mail ops@example.org",
