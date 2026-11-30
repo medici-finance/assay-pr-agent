@@ -19,9 +19,14 @@ SYNTHETIC = ["regular-off-by-one", "regular-benign-rename", "claims-tests-claime
 CANARY = "LABEL-CANARY-7f3c"
 
 
+def clean_env(**extra):
+    """The test's environment without a GIT_DIR, GIT_INDEX_FILE or the like from a hook that runs the tests."""
+    return {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")}, **extra}
+
+
 def git(repo, *args):
     return subprocess.check_output(["git", "-C", str(repo), "-c", "user.name=T", "-c", "user.email=t@example.org",
-                                    "-c", "commit.gpgsign=false", *args], text=True).strip()
+                                    "-c", "commit.gpgsign=false", *args], text=True, env=clean_env()).strip()
 
 
 def run(*argv):
@@ -265,8 +270,9 @@ class StubRunTests(unittest.TestCase):
                 if date.startswith(("19", "21", "00")):
                     self.assertIn("1970 to 2099", str(raised.exception))
 
-    def test_history_dates_are_accepted_exactly_when_git_records_them(self):
-        # Git bounds the year both as written and in UTC: 2099-12-31T23:30-01:00 is 2100 in UTC and Git refuses it.
+    def test_a_history_date_the_bench_accepts_is_one_git_records(self):
+        # Git bounds the year both as written and in UTC: 2099-12-31T23:30-01:00 is 2100 in UTC and Git 2.56 refuses
+        # it. Whatever the Git, a date the suite check accepts must be one replay can commit.
         dates = ("2099-12-31T23:30:00-01:00", "2099-12-31T22:30:00-01:00", "2100-01-01T00:30:00+01:00",
                  "1970-01-01T00:30:00+01:00", "1970-01-01T01:30:00+01:00", "2020-06-01T12:00:00-01:00")
         with tempfile.TemporaryDirectory() as tmp:
@@ -276,14 +282,17 @@ class StubRunTests(unittest.TestCase):
                     recorded = subprocess.run(
                         ["git", "-C", tmp, "-c", "user.name=T", "-c", "user.email=t@example.org", "commit", "-q",
                          "--allow-empty", "-m", "x"], capture_output=True,
-                        env=dict(os.environ, GIT_AUTHOR_DATE=date, GIT_COMMITTER_DATE=date, GIT_CONFIG_GLOBAL=os.devnull,
-                                 GIT_CONFIG_NOSYSTEM="1")).returncode == 0
+                        env=clean_env(GIT_AUTHOR_DATE=date, GIT_COMMITTER_DATE=date, GIT_CONFIG_GLOBAL=os.devnull,
+                                      GIT_CONFIG_NOSYSTEM="1")).returncode == 0
                     try:
                         bench.history_date(date)
                         accepted = True
                     except ValueError:
                         accepted = False
-                    self.assertEqual(accepted, recorded)
+                    if accepted:
+                        self.assertTrue(recorded, "the suite check accepts a date this Git refuses")
+                    if date in ("2099-12-31T22:30:00-01:00", "1970-01-01T01:30:00+01:00", "2020-06-01T12:00:00-01:00"):
+                        self.assertTrue(accepted)
 
     def test_the_claim_controls_change_no_behaviour_beyond_the_retry(self):
         # A benign control must be benign: the head retries a fixed number of times and has no new parameter
