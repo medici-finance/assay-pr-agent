@@ -176,3 +176,23 @@ func TestRustPlanDisablesRepositoryCode(t *testing.T) {
 		t.Fatal("cargo not offline")
 	}
 }
+
+func TestPythonSrcLayout(t *testing.T) {
+	_, src := planFor(t, "python", ".", "src/pkg/__init__.py", "tests/test_a.py")
+	if b, _ := os.ReadFile(filepath.Join(src, "pyrightconfig.json")); string(b) != `{"extraPaths": ["src"]}`+"\n" {
+		t.Fatalf("%q", b)
+	}
+	for _, own := range [][]string{{"src/a.py", "pyrightconfig.json"}, {"src/a.py", "pyproject.toml"}} {
+		src, work := t.TempDir(), t.TempDir()
+		write(t, src, own...)
+		if own[1] == "pyproject.toml" {
+			os.WriteFile(filepath.Join(src, "pyproject.toml"), []byte("[tool.pyright]\nextraPaths = []\n"), 0o640)
+		}
+		if _, err := plan(Unit{"python", "."}, testTools, Limits{MemoryMB: 1}, "r", sha1, src, work, "o"); err != nil {
+			t.Fatal(err)
+		}
+		if b, _ := os.ReadFile(filepath.Join(src, "pyrightconfig.json")); strings.Contains(string(b), "extraPaths") {
+			t.Fatalf("%v: overrode the repository's own configuration", own)
+		}
+	}
+}

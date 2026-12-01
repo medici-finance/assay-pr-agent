@@ -213,6 +213,9 @@ func plan(u Unit, t Tools, lim Limits, repo, sha, src, work, out string) ([]step
 		if err := os.WriteFile(envFile, []byte("[]"), 0o640); err != nil {
 			return nil, err
 		}
+		if err := srcLayout(dir); err != nil {
+			return nil, err
+		}
 		env := append(baseEnv(home, t.Node), "NODE_OPTIONS="+heap)
 		// --cwd must be absolute: scip-python emits only files under it.
 		return []step{{argv: []string{t.ScipPython, "index", "--cwd", dir, "--output", out, "--project-name", repo,
@@ -287,6 +290,22 @@ func plan(u Unit, t Tools, lim Limits, repo, sha, src, work, out string) ([]step
 			env: env, dir: dir}}, nil
 	}
 	return nil, fmt.Errorf("no indexer for %s", u.Language)
+}
+
+// srcLayout adds src/ to Pyright's import roots when the repository keeps its packages there and
+// configures Pyright nowhere: without it, `import pkg` from tests/ resolves to nothing. A
+// repository's own pyrightconfig.json or [tool.pyright] section is left alone.
+func srcLayout(dir string) error {
+	if info, err := os.Stat(filepath.Join(dir, "src")); err != nil || !info.IsDir() {
+		return nil
+	}
+	if _, err := os.Stat(filepath.Join(dir, "pyrightconfig.json")); err == nil {
+		return nil
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "pyproject.toml")); err == nil && strings.Contains(string(b), "[tool.pyright]") {
+		return nil
+	}
+	return os.WriteFile(filepath.Join(dir, "pyrightconfig.json"), []byte(`{"extraPaths": ["src"]}`+"\n"), 0o640)
 }
 
 func nilIfEmpty(s string) any {

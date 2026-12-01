@@ -253,12 +253,37 @@ func queryLocal(args []string) error {
 	name := fs.String("repo", "", "repository name")
 	sha := fs.String("sha", "", "full commit id")
 	timeout := fs.Duration("timeout", 2*time.Second, "per-query deadline")
+	file := fs.String("index", "", "query this one .scip file instead of a stored head")
 	fs.Parse(args)
-	store, err := openStore(*data)
-	if err != nil {
-		return err
+	store := &Store{root: *data, toolset: &Toolset{}}
+	if *file == "" {
+		var err error
+		if store, err = openStore(*data); err != nil {
+			return err
+		}
 	}
 	api := NewAPI(DefaultAPIConfig, store, Repos{*name: {Name: *name}}, nil)
+	if *file != "" {
+		*sha = strings.Repeat("0", 40)
+		api.loader = func(ctx context.Context, _ string, _ Status) (*Head, error) {
+			b, err := os.ReadFile(*file)
+			if err != nil {
+				return nil, err
+			}
+			ix, err := DecodeIndex(ctx, b)
+			if err != nil {
+				return nil, err
+			}
+			return NewHead(ctx, []*Index{ix}, int64(len(b)))
+		}
+		dir := store.HeadDir(*name, *sha)
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			return err
+		}
+		if err := store.WriteStatus(Status{Repo: *name, SHA: *sha, State: StateReady}); err != nil {
+			return err
+		}
+	}
 	out := json.NewEncoder(os.Stdout)
 	start := time.Now()
 	_, status, err := api.head(context.Background(), *name, *sha)

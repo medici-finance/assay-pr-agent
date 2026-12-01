@@ -28,6 +28,7 @@ import re
 import subprocess
 import sys
 import time
+from unittest import mock
 
 from cursor_pr import edit_evidence, engine, repo_index, source
 
@@ -106,8 +107,14 @@ def compare_merge(args, ci, merge):
     timing["repo_index_build_s"] = time.monotonic() - start
     start = time.monotonic()
     found = edit_evidence.signals(change.files, anchors)
-    current = edit_evidence.select(checkout, change.patch_base, head, args.cache_dir, change.files, anchors)
+    # The reviewer's answer to each signal on its own: select() with signals() returning just it.
+    current = {}
+    for signal in found:
+        with mock.patch.object(edit_evidence, "signals", lambda *_, signal=signal, **__: [signal]):
+            current[signal] = edit_evidence.select(checkout, change.patch_base, head, args.cache_dir,
+                                                   change.files, anchors)
     timing["evidence_select_s"] = time.monotonic() - start
+    timing["signals"] = len(found)
 
     status = ci.index(checkout, head)
     timing["scip"] = {"state": status["state"], "wall_s": status["wall_seconds"],
@@ -123,7 +130,8 @@ def compare_merge(args, ci, merge):
         queries.extend(qs)
 
     # 1. The reviewer's own signals.
-    for kind, path, term, hint in found:
+    for signal in found:
+        kind, path, term, hint = signal
         lines = anchors.get(path) or {}
         if kind == "import":
             name = hint or term.rsplit(".", 1)[-1].rsplit("/", 1)[-1]
@@ -132,15 +140,17 @@ def compare_merge(args, ci, merge):
                 col = column(text, name) if term.split("/")[-1] in text or term in text else None
                 if col:
                     ask({"type": "signal", "kind": "import", "path": path, "line": number, "term": term, "hint": hint,
-                         "text": text.strip()[:160]},
+                         "text": text.strip()[:160], "evidence": current[signal]},
                         {"kind": "definition", "path": path, "line": number, "column": col})
                     break
         elif kind == "guard":
             line = int(hint.split(":")[0])
-            ask({"type": "signal", "kind": "guard", "path": path, "line": line, "term": term},
+            ask({"type": "signal", "kind": "guard", "path": path, "line": line, "term": term,
+                 "evidence": current[signal]},
                 {"kind": "enclosing", "path": path, "line": line})
         else:
-            questions.append(({"type": "signal", "kind": kind, "path": path, "term": term}, 0))
+            questions.append(({"type": "signal", "kind": kind, "path": path, "term": term,
+                               "evidence": current[signal]}, 0))
 
     # 2. Definitions of names called on added lines.
     for f in files:
@@ -158,13 +168,14 @@ def compare_merge(args, ci, merge):
                 ask({"type": "definition", "path": f.path, "line": number, "term": name, "text": text.strip()[:160]},
                     {"kind": "definition", "path": f.path, "line": number, "column": match.start(1) + 1})
 
-    # 3. The function around a changed line (one per file).
+    # 3. The function around a changed line: the first of a file's added lines (up to 20) that
+    # is inside one.
     for f in files[:MAX_CALLERS * 3]:
         lines = anchors.get(f.path) or {}
-        if lines.added:
-            number = min(lines.added)
-            ask({"type": "callers", "path": f.path, "line": number},
-                {"kind": "enclosing", "path": f.path, "line": number})
+        added = sorted(lines.added)[:20]
+        if added:
+            ask({"type": "callers", "path": f.path, "lines": added},
+                *({"kind": "enclosing", "path": f.path, "line": number} for number in added))
 
     load, answers = ci.query(head, queries)
     timing["scip_load_ms"] = load["load_ms"]
@@ -178,10 +189,13 @@ def compare_merge(args, ci, merge):
             res = answer[0]["result"]
             question["scip"] = {"status": res["status"], "symbol": res.get("symbol"), "external": res.get("external"),
                                 "locations": locations(res), "ms": answer[0]["ms"]}
-            question["current"] = [evidence_location(i)[1:] for i in current if i.startswith("Import target")]
+            question["current"] = [evidence_location(i)[1:] for i in question.pop("evidence")]
         elif question.get("kind") == "guard" or question["type"] == "callers":
-            res = answer[0]["result"]
-            question["scip_enclosing"] = {"status": res["status"], "symbol": res.get("symbol"), "ms": answer[0]["ms"]}
+            chosen = next((a for a in answer if a["result"]["status"] == "ok"), answer[0])
+            res = chosen["result"]
+            if question["type"] == "callers":
+                question["line"] = question.pop("lines")[answer.index(chosen)]
+            question["scip_enclosing"] = {"status": res["status"], "symbol": res.get("symbol"), "ms": chosen["ms"]}
             if res["status"] == "ok":
                 followups.append((question, res["symbol"]))
         elif question["type"] == "definition":
@@ -194,7 +208,7 @@ def compare_merge(args, ci, merge):
                                    "ms": (time.monotonic() - start) * 1000}
         else:
             question["scip"] = {"status": "not_applicable"}
-            question["current"] = [i for i in current if i.startswith(("Route config", "Nearby guard"))]
+            question["current"] = question.pop("evidence")
         rows.append(question)
     if followups:
         _, answers = ci.query(head, [{"kind": "references", "symbol": symbol, "limit": 100} for _, symbol in followups])
@@ -206,7 +220,7 @@ def compare_merge(args, ci, merge):
             name = symbol_name(symbol)
             question["term"] = name
             if question.get("kind") == "guard":
-                question["current"] = [evidence_location(i)[1:] for i in current if i.startswith("Possible caller")]
+                question["current"] = [evidence_location(i)[1:] for i in question.pop("evidence")]
             elif name:
                 start = time.monotonic()
                 hits = repo_index.lookup(args.cache_dir, head, [name], kinds=("caller",))
