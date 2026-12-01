@@ -212,9 +212,28 @@ def prompt_config(*, visibility=False, default_gitlab=None):
             return {"projects": rows}
 
 
+def check_rows(rows):
+    """Refuse a project list whose shape project_from cannot read, naming the project and the field."""
+    if isinstance(rows, dict) and "projects" in rows:
+        raise ValueError("Expected a list of projects, not an object with a projects key")
+    if not isinstance(rows, list):
+        raise ValueError("Expected a list of projects")
+    for index, row in enumerate(rows):
+        if not isinstance(row, dict):
+            raise ValueError(f"projects[{index}] must be an object")
+        required = ("provider", "url", "requester_ids") + (() if row.get("managed") else ("checkout",))
+        for field in required:
+            if row.get(field) is None:
+                raise ValueError(f"projects[{index}] has no {field}")
+        for field in ("provider", "url", "checkout", "gitlab_base"):
+            if row.get(field) is not None and not isinstance(row[field], str):
+                raise ValueError(f"projects[{index}] {field} must be a string")
+    return rows
+
+
 def parse_projects(rows):
     projects = {}
-    for row in rows:
+    for row in check_rows(rows):
         project = project_from(row)
         if any(p.slug.casefold() == project.slug.casefold() for p in projects.values()):
             raise ValueError("Use an unambiguous owner/project address")
@@ -231,7 +250,10 @@ def load_config(state):
     if "REVIEW_PROJECTS" in os.environ:
         rows = json.loads(os.environ["REVIEW_PROJECTS"])
     elif path.exists() or legacy.exists():
-        rows = json.loads((path if path.exists() else legacy).read_text())["projects"]
+        saved = json.loads((path if path.exists() else legacy).read_text())
+        if not isinstance(saved, dict) or "projects" not in saved:
+            raise ValueError(f"{(path if path.exists() else legacy).name} must be an object with a projects list")
+        rows = saved["projects"]
         save = not path.exists()
     elif sys.stdin.isatty():
         from . import accounts

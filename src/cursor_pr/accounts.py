@@ -10,6 +10,7 @@ from .credentials import TOKEN, read_secret, validate_operator
 GITHUB = "https://api.github.com"
 LOGIN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,62}")
 cache = {}
+INSTEAD = "Enter numeric IDs instead, or username:numeric-id for the operator."
 
 
 def requester_id(value):
@@ -36,14 +37,36 @@ def body(response):
         return None
 
 
+def unanswered(forge, response):
+    """Raise when the forge did not answer the lookup, so it is not mistaken for an unknown user."""
+    status = response.status_code
+    answer = body(response)
+    text = " ".join(str(answer.get(k, "")) for k in ("message", "documentation_url")) if isinstance(answer, dict) else ""
+    limited = (response.headers.get("x-ratelimit-remaining") == "0" or "retry-after" in response.headers
+               or "rate limit" in text.lower() or "rate-limit" in text)
+    if status == 429 or (status == 403 and limited):
+        raise ValueError(f"{forge} is limiting requests, so the username lookup could not be done. {INSTEAD}")
+    if status in (401, 403):
+        reason = " (the reviewer token was not accepted or lacks access)" if forge == "GitLab" else ""
+        raise ValueError(f"{forge} refused the username lookup{reason}. {INSTEAD}")
+    if 200 <= status < 300:
+        raise ValueError(f"{forge} gave an unexpected answer to the username lookup. {INSTEAD}")
+    raise ValueError(f"{forge} could not answer the username lookup (HTTP {status}). {INSTEAD}")
+
+
 def github_id(login):
     key = ("github", login.lower())
     if key not in cache:
         try:
             response = httpx.get(f"{GITHUB}/users/{login}", timeout=30, follow_redirects=False)
         except httpx.RequestError:
-            raise ValueError("Could not reach GitHub to look up usernames. Enter numeric IDs instead.") from None
+            raise ValueError(f"Could not reach GitHub to look up usernames. {INSTEAD}") from None
+        if not response.is_success and response.status_code != 404:
+            unanswered("GitHub", response)
         user = body(response)
+        if response.is_success and (not isinstance(user, dict) or "type" not in user or
+                                    (user["type"] == "User" and type(user.get("id")) is not int)):
+            unanswered("GitHub", response)
         if not response.is_success or not isinstance(user, dict) or user.get("type") != "User" or type(user.get("id")) is not int:
             raise ValueError(f"GitHub has no user account named {login!r}")
         cache[key] = user["id"]
@@ -57,18 +80,27 @@ def gitlab_id(login, base, token, *, verify=True):
             response = httpx.get(f"{base}/api/v4/users", params={"username": login},
                                  headers={"PRIVATE-TOKEN": token}, verify=verify, timeout=30, follow_redirects=False)
         except httpx.RequestError:
-            raise ValueError("Could not reach GitLab to look up usernames. Enter numeric IDs instead.") from None
+            raise ValueError(f"Could not reach GitLab to look up usernames. {INSTEAD}") from None
+        if not response.is_success:
+            unanswered("GitLab", response)
         users = body(response)
-        matches = [u for u in users if isinstance(u, dict) and str(u.get("username", "")).casefold() == login.casefold()] if isinstance(users, list) else []
-        if not response.is_success or len(matches) != 1 or type(matches[0].get("id")) is not int:
+        if not isinstance(users, list):
+            unanswered("GitLab", response)
+        matches = [u for u in users if isinstance(u, dict) and str(u.get("username", "")).casefold() == login.casefold()]
+        if len(matches) != 1:
             raise ValueError(f"GitLab has no user named {login!r} visible to the reviewer token")
+        if type(matches[0].get("id")) is not int:
+            unanswered("GitLab", response)
         cache[key] = matches[0]["id"]
     return cache[key]
 
 
 def shape(rows):
     """Rows with usernames replaced by a placeholder ID, for validation before lookup."""
-    return [{**row, "requester_ids": [1 if isinstance(i, str) else i for i in row["requester_ids"]]} for row in rows]
+    if not isinstance(rows, list):
+        return rows  # parse_projects names what is wrong with the shape.
+    return [{**row, "requester_ids": [1 if isinstance(i, str) else i for i in row["requester_ids"]]}
+            if isinstance(row, dict) and isinstance(row.get("requester_ids"), list) else row for row in rows]
 
 
 def pending(rows):

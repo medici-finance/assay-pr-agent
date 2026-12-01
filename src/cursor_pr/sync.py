@@ -4,6 +4,7 @@ import logging
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -123,10 +124,15 @@ def main():
     try:
         seconds = saved_integer(state, "REVIEW_SYNC_SECONDS", 120)
     except ValueError as err:
-        raise SystemExit(f"Sync configuration: {err}") from None
+        print(f"Sync configuration: {err}", file=sys.stderr)
+        return 2
     watch = ConfigurationWatch(state)
     apply_saved_setup(state, sync_only=True)
-    projects = load_config(state)
+    try:
+        projects = load_config(state)
+    except ValueError as err:
+        print(f"Sync configuration: {err}", file=sys.stderr)
+        return 2
     with forge_credentials(projects):
         while not watch.changed():
             for project in projects.values():
