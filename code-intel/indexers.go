@@ -63,11 +63,22 @@ type Limits struct {
 	MaxJavaFiles int
 }
 
-var skipDirs = map[string]bool{".git": true, "node_modules": true, "__pycache__": true, ".venv": true, "venv": true,
-	"dist": true, "build": true, "target": true, ".tox": true,
-	// Vendored dependencies are indexed only as the dependencies of the module that vendors
-	// them (-mod=vendor), never as units of their own.
-	"vendor": true, "third_party": true}
+// skipAnywhere names directories that never hold the repository's own source.
+var skipAnywhere = map[string]bool{".git": true, "node_modules": true, "__pycache__": true, ".venv": true,
+	"venv": true, ".tox": true}
+
+// skipAtRoot names build output and vendored dependencies, skipped only directly under the
+// directory walked: deeper down the same names are ordinary packages (com.shop.vendor,
+// org.acme.build). Vendored code is indexed only as dependencies (-mod=vendor), never as units.
+var skipAtRoot = map[string]bool{"dist": true, "build": true, "target": true, "vendor": true, "third_party": true}
+
+// skipped reports whether the walk from root skips directory p.
+func skipped(root, p, name string) bool {
+	if p == root {
+		return false
+	}
+	return skipAnywhere[name] || skipAtRoot[name] && filepath.Dir(p) == root
+}
 
 // maxModules bounds the Go modules and Cargo workspaces one snapshot is indexed as.
 const maxModules = 64
@@ -83,7 +94,7 @@ func Detect(root string, available func(string) bool) ([]Unit, error) {
 			return err
 		}
 		if d.IsDir() {
-			if p != root && (skipDirs[d.Name()] || d.Name() == "testdata") {
+			if skipped(root, p, d.Name()) || p != root && d.Name() == "testdata" {
 				return filepath.SkipDir
 			}
 			return nil
@@ -200,7 +211,7 @@ func javaSources(root string, max int) ([]string, error) {
 		if err != nil {
 			return err
 		}
-		if d.IsDir() && p != root && skipDirs[d.Name()] {
+		if d.IsDir() && skipped(root, p, d.Name()) {
 			return filepath.SkipDir
 		}
 		if !d.IsDir() && strings.HasSuffix(d.Name(), ".java") && !strings.ContainsAny(p, "\n\r") {
@@ -372,6 +383,15 @@ func run(ctx context.Context, s step, log *limitedWriter) (int64, error) {
 	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	if errors.Is(err, exec.ErrWaitDelay) {
 		err = nil // the indexer exited; only a leftover descendant held the pipe
+	}
+	if tolerate && err != nil {
+		// Only javac's "compile errors" exit (1) is tolerated: a kill, an out-of-memory or an
+		// abnormal exit means some sources were never analysed.
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() == 1 {
+			err = nil
+		}
+		tolerate = false
 	}
 	if err != nil && !tolerate {
 		return peakRSS(cmd), err

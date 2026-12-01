@@ -193,6 +193,12 @@ def compare_merge(args, ci, merge):
                          "text": text.strip()[:160], "evidence": current[signal]},
                         {"kind": "definition", "path": path, "line": number, "column": col})
                     break
+            else:
+                # No added line names it (a multi-line or aliased import): SCIP is not asked, but
+                # the current answer still counts.
+                questions.append(({"type": "signal", "kind": "import", "path": path, "term": term, "hint": hint,
+                                   "scip": {"status": "not_asked", "locations": []},
+                                   "current": [evidence_location(i)[1:] for i in current[signal]]}, 0))
         elif kind == "guard":
             line = int(hint.split(":")[0])
             # The current answer is recorded now, whatever SCIP answers: a guard SCIP cannot
@@ -242,7 +248,9 @@ def compare_merge(args, ci, merge):
         answer = answers[at:at + count]
         at += count
         question["merge"], question["head"] = merge, head
-        if question["type"] == "signal" and question["kind"] == "import":
+        if question["type"] == "signal" and question["kind"] == "import" and "scip" in question:
+            pass  # not asked: already complete
+        elif question["type"] == "signal" and question["kind"] == "import":
             res = answer[0]["result"]
             question["scip"] = {"status": res["status"], "symbol": res.get("symbol"), "external": res.get("external"),
                                 "locations": locations(res), "ms": answer[0]["ms"]}

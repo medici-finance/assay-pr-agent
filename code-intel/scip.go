@@ -65,6 +65,9 @@ type Document struct {
 // the lookup tables; not measured on a head at the cap).
 const MaxOccurrences = 4_000_000
 
+// MaxExternal bounds the external symbols one index may declare.
+const MaxExternal = 500_000
+
 var errTooManyOccurrences = errors.New("too many occurrences")
 
 type Index struct {
@@ -361,8 +364,10 @@ func DecodeIndexLimit(ctx context.Context, b []byte, limit int) (*Index, error) 
 			ix.Occurrences += len(d.Occurrences)
 			ix.Documents = append(ix.Documents, d)
 		case 3: // SymbolInformation of an external symbol: only its symbol string is kept
-			if len(ix.External) >= limit {
-				return nil, fmt.Errorf("%w: over %d external symbols", errTooManyOccurrences, limit)
+			// Their own bound, apart from the occurrence budget: a declaration list is not
+			// occurrences, and a unit late in a full head must not fail for it.
+			if len(ix.External) >= MaxExternal {
+				return nil, fmt.Errorf("%w: over %d external symbols", errTooManyOccurrences, MaxExternal)
 			}
 			sr := reader{b: payload}
 			for !sr.done() {

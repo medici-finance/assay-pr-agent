@@ -1,11 +1,14 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -237,5 +240,36 @@ func TestWithGoFlag(t *testing.T) {
 	}
 	if withGoFlag(&s, "-mod=vendor", "-mod=mod") {
 		t.Fatal("replaced twice")
+	}
+}
+
+func TestOnlyJavacCompileErrorsAreTolerated(t *testing.T) {
+	for code, ok := range map[int]bool{0: true, 1: true, 3: false, 137: false} {
+		_, err := run(context.Background(), step{argv: []string{"!", "/bin/sh", "-c", "exit " + strconv.Itoa(code)}},
+			&limitedWriter{w: io.Discard})
+		if (err == nil) != ok {
+			t.Errorf("exit %d: %v", code, err)
+		}
+	}
+}
+
+func TestDependencyFolderNamesAreSkippedOnlyAtTheTop(t *testing.T) {
+	src, work := t.TempDir(), t.TempDir()
+	write(t, src, "src/main/java/com/shop/vendor/Vendor.java", "src/main/java/org/acme/build/B.java",
+		"build/generated/G.java", "vendor/lib/L.java")
+	steps, err := plan(Unit{"java", "."}, testTools, Limits{MemoryMB: 1, MaxJavaFiles: 10}, "r", sha1, src, work, "o")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(strings.TrimPrefix(steps[0].argv[len(steps[0].argv)-1], "@"))
+	for _, want := range []string{"com/shop/vendor/Vendor.java", "org/acme/build/B.java"} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("%s left out: %s", want, b)
+		}
+	}
+	for _, gone := range []string{"build/generated", "vendor/lib"} {
+		if strings.Contains(string(b), filepath.Join(src, gone)) {
+			t.Errorf("%s included", gone)
+		}
 	}
 }

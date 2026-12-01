@@ -214,7 +214,7 @@ func TestSnapshotRefusesOversizedTreesBeforeReading(t *testing.T) {
 	}
 }
 
-func TestSnapshotRefusesCommitsOffTheRepositorysRefs(t *testing.T) {
+func TestSnapshotTakesOnlyThisRepositorysCommits(t *testing.T) {
 	repo, sha := gitRepo(t)
 	run := func(args ...string) string {
 		out, err := exec.Command("git", append([]string{"-C", repo}, args...)...).Output()
@@ -224,11 +224,26 @@ func TestSnapshotRefusesCommitsOffTheRepositorysRefs(t *testing.T) {
 		return string(bytes.TrimSpace(out))
 	}
 	tree := run("rev-parse", sha+"^{tree}")
-	dangling := run("-c", "user.name=t", "-c", "user.email=t@e", "commit-tree", tree, "-m", "loose")
-	for _, id := range []string{tree, dangling} {
-		if _, err := TakeSnapshot(context.Background(), repo, id, t.TempDir(), t.TempDir(), DefaultSnapshotLimits); err == nil {
-			t.Errorf("%s accepted", id[:8])
-		}
+	if _, err := TakeSnapshot(context.Background(), repo, tree, t.TempDir(), t.TempDir(), DefaultSnapshotLimits); err == nil {
+		t.Error("a tree id was accepted")
+	}
+	// A commit on no ref (a pull request head fetched by id) is this repository's all the same.
+	loose := run("-c", "user.name=t", "-c", "user.email=t@e", "commit-tree", tree, "-m", "loose")
+	if _, err := TakeSnapshot(context.Background(), repo, loose, t.TempDir(), t.TempDir(), DefaultSnapshotLimits); err != nil {
+		t.Errorf("unreferenced commit: %v", err)
+	}
+	// A checkout borrowing objects from another repository is refused.
+	other, _ := gitRepo(t)
+	alternates := filepath.Join(repo, ".git", "objects", "info", "alternates")
+	os.WriteFile(alternates, []byte(filepath.Join(other, ".git", "objects")+"\n"), 0o640)
+	if _, err := TakeSnapshot(context.Background(), repo, sha, t.TempDir(), t.TempDir(), DefaultSnapshotLimits); err == nil ||
+		!strings.Contains(err.Error(), "alternates") {
+		t.Errorf("alternates: %v", err)
+	}
+	os.Remove(alternates)
+	run("config", "remote.origin.promisor", "false")
+	if _, err := TakeSnapshot(context.Background(), repo, sha, t.TempDir(), t.TempDir(), DefaultSnapshotLimits); err != nil {
+		t.Fatalf("promisor=false refused: %v", err)
 	}
 	run("config", "remote.origin.promisor", "true")
 	if _, err := TakeSnapshot(context.Background(), repo, sha, t.TempDir(), t.TempDir(), DefaultSnapshotLimits); err == nil ||

@@ -219,7 +219,7 @@ func TestAPIEvictsLeastRecentlyUsedHeads(t *testing.T) {
 	os.MkdirAll(dir, 0o750)
 	store.WriteStatus(Status{Repo: repoName, SHA: other, State: StateReady})
 	for _, s := range []string{sha1, sha1, other, sha1} {
-		if _, status, err := api.head(context.Background(), repoName, s); status != "" || err != nil {
+		if _, _, status, err := api.head(context.Background(), repoName, s); status != "" || err != nil {
 			t.Fatal(status, err)
 		}
 	}
@@ -272,7 +272,9 @@ func TestFailedLanguageAnswersNotIndexed(t *testing.T) {
 	st.Indexers = append(st.Indexers, IndexerRun{Language: "go:svc", State: "timeout"})
 	store.WriteStatus(st)
 	for file, want := range map[string]string{"svc/main.go": StatusNotIndexed, "other/main.go": StatusNotIndexed, // no run covers it
-		"pkg/missing.py": StatusNotFound} {
+		"pkg/missing.py": StatusNotIndexed, // the indexer emitted nothing for it
+		"pkg/app.py":     StatusNotFound,   // indexed; nothing at line 1, column 1
+	} {
 		_, out := call(t, api.Handler(), "POST", "/v1/definition", "good",
 			`{"repo":"`+repoName+`","sha":"`+sha1+`","path":"`+file+`","line":1,"column":1}`)
 		if out["status"] != want {
@@ -309,7 +311,7 @@ func TestLoadsAreBoundedAndFailuresRemembered(t *testing.T) {
 	// Both queued loads run, one after the other, and fail.
 	api.head(context.Background(), repoName, other)
 	for i := 0; i < 3; i++ {
-		if _, _, err := api.head(context.Background(), repoName, sha1); err == nil {
+		if _, _, _, err := api.head(context.Background(), repoName, sha1); err == nil {
 			t.Fatal("no error")
 		}
 	}

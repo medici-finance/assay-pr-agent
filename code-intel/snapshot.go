@@ -231,30 +231,46 @@ func treeEntries(ctx context.Context, checkout, sha, home string, max int) ([]tr
 // partialClone reports whether the checkout may be missing objects. git 2.39 has no way to
 // forbid lazy fetching, so such a checkout is refused rather than read.
 func partialClone(ctx context.Context, checkout, home string) bool {
-	for _, args := range [][]string{{"--get", "extensions.partialclone"}, {"--get-regexp", `^remote\..*\.promisor$`}} {
-		cmd := exec.CommandContext(ctx, "git", append([]string{"-c", "safe.directory=*", "-C", checkout, "config"}, args...)...)
-		cmd.Env = gitEnv(home)
-		if out, err := cmd.Output(); err == nil && strings.TrimSpace(string(out)) != "" {
+	cmd := exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", checkout, "config", "--get", "extensions.partialclone")
+	cmd.Env = gitEnv(home)
+	if out, err := cmd.Output(); err == nil && strings.TrimSpace(string(out)) != "" {
+		return true
+	}
+	// remote.<name>.promisor, read as git reads it: a boolean, so "false" is not a promisor.
+	cmd = exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", checkout, "config", "--type=bool",
+		"--get-regexp", `^remote\..*\.promisor$`)
+	cmd.Env = gitEnv(home)
+	out, _ := cmd.Output()
+	for _, line := range strings.Split(string(out), "\n") {
+		if strings.HasSuffix(strings.TrimSpace(line), " true") {
 			return true
 		}
 	}
 	return false
 }
 
-// ownCommit reports whether sha is a commit reachable from one of the checkout's own refs. A
-// commit the object store holds only through alternates shared with another repository, or a
-// tree or tag id, is not this repository's to index.
+// ownCommit reports whether sha is a commit of this checkout's own object store. A checkout
+// that borrows objects from others (objects/info/alternates) is refused, since a commit found
+// there may be another repository's; a tree or tag id is not a commit. Reachability from a ref
+// is not required: the reviewer may fetch a pull request head by its id alone.
 func ownCommit(ctx context.Context, checkout, sha, home string) error {
-	cmd := exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", checkout, "cat-file", "-t", sha)
+	cmd := exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", checkout, "rev-parse", "--git-common-dir")
+	cmd.Env = gitEnv(home)
+	out, err := cmd.Output()
+	if err != nil {
+		return fmt.Errorf("git rev-parse: %v", err)
+	}
+	common := strings.TrimSpace(string(out))
+	if !filepath.IsAbs(common) {
+		common = filepath.Join(checkout, common)
+	}
+	if b, err := os.ReadFile(filepath.Join(common, "objects", "info", "alternates")); err == nil && strings.TrimSpace(string(b)) != "" {
+		return errors.New("the checkout borrows objects from other repositories (alternates)")
+	}
+	cmd = exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", checkout, "cat-file", "-t", sha)
 	cmd.Env = gitEnv(home)
 	if out, err := cmd.Output(); err != nil || strings.TrimSpace(string(out)) != "commit" {
 		return errors.New("not a commit in this repository")
-	}
-	cmd = exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", checkout, "for-each-ref", "--contains", sha,
-		"--count=1", "--format=%(refname)")
-	cmd.Env = gitEnv(home)
-	if out, err := cmd.Output(); err != nil || strings.TrimSpace(string(out)) == "" {
-		return errors.New("the commit is on none of the repository's refs")
 	}
 	return nil
 }

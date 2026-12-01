@@ -258,7 +258,7 @@ func (a *API) query(kind string) http.HandlerFunc {
 }
 
 func (a *API) answer(ctx context.Context, kind string, q queryRequest, limit int) Result {
-	head, status, err := a.head(ctx, q.Repo, q.SHA)
+	head, st, status, err := a.head(ctx, q.Repo, q.SHA)
 	if status != "" {
 		return Result{Status: status}
 	}
@@ -282,14 +282,20 @@ func (a *API) answer(ctx context.Context, kind string, q queryRequest, limit int
 		// Only the deadline stops a query part way; a partial answer is never returned.
 		return Result{Status: StatusTimeout}
 	}
-	if res.Status == StatusNotFound && q.Path != "" && a.unindexed(q.Repo, q.SHA, q.Path) {
-		// The head is ready, but no indexer covered this file, or its indexer failed: say so
-		// rather than "nothing there".
+	if res.Status == StatusNotFound && q.Path != "" && (unindexed(st, q.Path) ||
+		!head.HasPath(q.Path) && languageOf[path.Ext(q.Path)] != "") {
+		// The head is ready, but no indexer covered this file, its indexer failed, or the
+		// indexer emitted nothing for it (outside tsconfig's include, another GOOS's build
+		// constraint, a file the snapshot skipped): say so rather than "nothing there".
 		return Result{Status: StatusNotIndexed}
 	}
 	// Some units failed: references (or a symbol's definition) there are missing, so the
-	// answer says which, rather than passing for complete.
-	res.Incomplete = a.failedUnits(q.Repo, q.SHA)
+	// answer says which, rather than passing for complete. All from the status the load used:
+	// no further reads, and past the deadline the answer is timeout.
+	res.Incomplete = failedUnits(st)
+	if ctx.Err() != nil {
+		return Result{Status: StatusTimeout}
+	}
 	if len(res.Incomplete) > 0 {
 		// No definition among the units that worked does not make a symbol external: it may
 		// be defined in one that failed.
@@ -298,11 +304,7 @@ func (a *API) answer(ctx context.Context, kind string, q queryRequest, limit int
 	return res
 }
 
-func (a *API) failedUnits(repo, sha string) []string {
-	st, err := a.store.Status(repo, sha)
-	if err != nil {
-		return nil
-	}
+func failedUnits(st Status) []string {
 	var out []string
 	for _, run := range st.Indexers {
 		if run.State != "ok" {
@@ -318,10 +320,9 @@ var languageOf = map[string]string{".py": "python", ".pyi": "python", ".ts": "ty
 
 // unindexed reports whether a run that failed covers path: same language, and for a Go module
 // or Cargo workspace, path inside its directory.
-func (a *API) unindexed(repo, sha, file string) bool {
+func unindexed(st Status, file string) bool {
 	lang := languageOf[path.Ext(file)]
-	st, err := a.store.Status(repo, sha)
-	if lang == "" || err != nil {
+	if lang == "" {
 		return false
 	}
 	// The run whose directory is the longest prefix of file decides: a nested Go module that
@@ -344,17 +345,17 @@ const failedLoad = time.Minute
 // head returns the decoded indexes of a ready head, loading them once. A load that outlives
 // the request goes on in the background, so the next query finds it. Loads run one at a time,
 // a head still loading is never evicted, and no load starts while MaxLoaded+1 entries are held.
-func (a *API) head(ctx context.Context, repo, sha string) (*Head, string, error) {
+func (a *API) head(ctx context.Context, repo, sha string) (*Head, Status, string, error) {
 	st, err := a.store.Status(repo, sha)
 	if err != nil || st.State != StateReady {
-		return nil, StatusNotIndexed, nil
+		return nil, st, StatusNotIndexed, nil
 	}
 	dir := a.store.HeadDir(repo, sha)
 	key := dir + "\x00" + st.Updated.String()
 	a.mu.Lock()
 	if f, failed := a.failures[key]; failed && time.Since(f.at) < failedLoad {
 		a.mu.Unlock()
-		return nil, "", f.err
+		return nil, st, "", f.err
 	}
 	l, ok := a.loaded[key]
 	if !ok {
@@ -362,7 +363,7 @@ func (a *API) head(ctx context.Context, repo, sha string) (*Head, string, error)
 		// finishes. Waiting entries hold no memory and evict nothing.
 		if a.pending() >= maxPending {
 			a.mu.Unlock()
-			return nil, "", context.DeadlineExceeded
+			return nil, st, "", context.DeadlineExceeded
 		}
 		l = &loading{done: make(chan struct{})}
 		a.loaded[key] = l
@@ -396,9 +397,9 @@ func (a *API) head(ctx context.Context, repo, sha string) (*Head, string, error)
 	a.mu.Unlock()
 	select {
 	case <-l.done:
-		return l.head, "", l.err
+		return l.head, st, "", l.err
 	case <-ctx.Done():
-		return nil, "", ctx.Err()
+		return nil, st, "", ctx.Err()
 	}
 }
 

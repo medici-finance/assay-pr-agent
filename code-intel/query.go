@@ -121,6 +121,9 @@ func (h *Head) before(a, b occRef) bool {
 	return ra[1] < rb[1]
 }
 
+// HasPath reports whether any index of the head has a document for path.
+func (h *Head) HasPath(p string) bool { return len(h.byPath[p]) > 0 }
+
 // Status values a query answers with besides ok.
 const (
 	StatusOK                = "ok"
@@ -199,10 +202,12 @@ func (h *Head) enclosingIn(ctx context.Context, d int, line, char int32) (*Defin
 			}
 		}
 		occ := &h.docs[d].Occurrences[o]
-		inside := occ.Enclosing.Contains(line, char)
+		e := occ.Enclosing
+		// End-exclusive: a reference at the very end position (column 0 of the line after a
+		// Python function, say) is not inside it.
+		inside := e.Contains(line, char) && !(line == e[2] && char >= e[3])
 		if char < 0 {
 			// Line only. A range that ends at column 0 of a line holds nothing on that line.
-			e := occ.Enclosing
 			inside = line >= e[0] && (line < e[2] || line == e[2] && e[3] > 0)
 		}
 		if !inside {

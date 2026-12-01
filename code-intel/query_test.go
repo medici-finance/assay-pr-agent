@@ -193,3 +193,16 @@ func TestLineOnlyEnclosingExcludesARangeEndingAtColumnZero(t *testing.T) {
 		t.Fatalf("line 4 is past the range: %+v", res)
 	}
 }
+
+func TestReferenceAtARangesEndIsOutsideIt(t *testing.T) {
+	ix, _ := DecodeIndex(context.Background(), encodeIndex("file:///src", fixtureDoc{"k.py", []fixtureOcc{
+		{rng: []int32{0, 4, 5}, symbol: "f().", roles: RoleDefinition, enclosing: []int32{0, 0, 2, 0}},
+		{rng: []int32{1, 4, 5}, symbol: "g()."},
+		{rng: []int32{2, 0, 1}, symbol: "g()."}, // module level, right after f
+	}}))
+	h, _ := NewHead(context.Background(), []*Index{ix}, 0)
+	res, err := h.References(context.Background(), Position{Symbol: "g()."}, 10)
+	if err != nil || len(res.Results) != 2 || res.Results[0].Enclosing == nil || res.Results[1].Enclosing != nil {
+		t.Fatalf("%+v %v", res, err)
+	}
+}
