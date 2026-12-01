@@ -150,10 +150,15 @@ class SummaryScannerTests(unittest.TestCase):
             self.assertEqual(set(got), {("osv-scanner", LOCK)})
             self.assertEqual(got["osv-scanner", LOCK]["findings"][0]["rule"], "OSV-FIXTURE-1")
             self.assertEqual(set(scanners.ci_results(url, self.head, self.root, wanted, all_paths)), wanted)
-            # Findings at an unmappable path might belong to an unlisted changed file under another root.
+            # Findings at an unmappable path might belong to a changed file under another root: only
+            # listed paths with findings of their own are reused, as from a failed producer.
             report["results"][1]["packages"] = vuln
             got = scanners.ci_results(url, self.head, self.root, wanted, all_paths)
             self.assertEqual(set(got), {("osv-scanner", LOCK)})
+            report["results"].append({"source":{"path":prefix + "other/package-lock.json"}, "packages":[]})
+            for settings in ({}, all_paths):
+                got = scanners.ci_results(url, self.head, self.root, wanted, settings)
+                self.assertEqual(set(got), {("osv-scanner", LOCK)})
 
     def test_review_mixed_sources_without_changing_prompt_or_cache(self):
         calls, posts = [], []
