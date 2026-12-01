@@ -321,11 +321,15 @@ class ReviewTest(unittest.TestCase):
         self.git("add", "-A", "--", path.name)
         self.git("commit", "-qm", "directory")
         head = self.git("rev-parse", "HEAD")
-        files = source.local_change(self.root, base, head).files
-        self.assertEqual([(f.path, f.status) for f in files], [(path.name, "D"), (f"{path.name}/option.py", "A")])
-        self.assertIn("-before = 1", files[0].patch)
-        self.assertNotIn("after = 1", files[0].patch)
-        self.assertIn("+after = 1", files[1].patch)
+        # Git settings in the environment must not turn the exact pathspecs back into plain names.
+        for env in ({}, {"GIT_LITERAL_PATHSPECS": "1"}, {"GIT_ICASE_PATHSPECS": "1"}):
+            with self.subTest(env=env), patch.dict(os.environ, env):
+                files = source.local_change(self.root, base, head).files
+                self.assertEqual([(f.path, f.status) for f in files],
+                                 [(path.name, "D"), (f"{path.name}/option.py", "A")])
+                self.assertIn("-before = 1", files[0].patch)
+                self.assertNotIn("after = 1", files[0].patch)
+                self.assertIn("+after = 1", files[1].patch)
         event = self.root/"event"
         event.write_text(json.dumps({"pull_request":{"head":{"sha":head},"base":{"sha":base}}}))
         ci = {"GITHUB_ACTIONS":"true","GITHUB_EVENT_NAME":"pull_request","GITHUB_EVENT_PATH":str(event)}
