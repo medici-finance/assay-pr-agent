@@ -1,5 +1,6 @@
 """Read-only stdio MCP server for one frozen pull request. Python stdlib only."""
 import argparse
+import functools
 import itertools
 import codecs
 from contextlib import closing, contextmanager
@@ -20,12 +21,13 @@ ROW_BYTES = 768
 BINARY_WINDOW = 8000
 # A patch shape is computed once per path, outside any tool call, so it may take longer than one page.
 SHAPE_SECONDS = 600
-# A diff with more changed rows than this has no shape: its coverage is not credited and its lines
-# cannot be cited, so the parent never holds an unbounded set of row numbers.
+# Changed rows the shapes of one review may hold in total. A diff that would pass this total has no
+# shape: its coverage is not credited and its lines cannot be cited, so memory stays bounded.
 MAX_SHAPE_ROWS = 1_000_000
-# Receipts one pass's server writes. Pages read after this are not credited, so the log the parent
-# replays stays bounded however many pages a pass reads.
+# Receipts counted for one pass. The server writes no more, and the parent reads no more, nor more than
+# a few lines for each or longer lines than a receipt needs, so the replay's input stays bounded.
 MAX_RECEIPTS = 10_000
+RECEIPT_LINE_BYTES = 65536
 GIT = shutil.which("git", path="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
 PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 RECEIPTS = itertools.count()
@@ -168,6 +170,7 @@ class Navigator:
         self.paths = tuple(self.changes)
         self.shapes = {}
         self.shape_failures = set()
+        self.shape_rows = 0
         self.binary = {}
 
     @staticmethod
@@ -209,8 +212,11 @@ class Navigator:
         return os.fsdecode(bytes(raw))
 
     def small(self, *args, timeout=45):
-        p = subprocess.run(self.command+list(args), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                           env=self.env, cwd=self.cwd, timeout=timeout)
+        try:
+            p = subprocess.run(self.command+list(args), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               env=self.env, cwd=self.cwd, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise InputError("Git did not answer in time for this frozen object.") from None
         if p.returncode:
             raise InputError(f"Git could not read the requested frozen object ({p.returncode})")
         return p.stdout
@@ -392,7 +398,7 @@ class Navigator:
                                 pending = None
                             if marker == b"+":
                                 rows.add(n)
-                                if len(rows) > MAX_SHAPE_ROWS:
+                                if len(rows) + self.shape_rows > MAX_SHAPE_ROWS:
                                     too_many = True
                                     break
                                 heads.add(head)
@@ -403,7 +409,7 @@ class Navigator:
                                 base_left -= 1
                         elif base_left and marker == b"-":
                             rows.add(n)
-                            if len(rows) > MAX_SHAPE_ROWS:
+                            if len(rows) + self.shape_rows > MAX_SHAPE_ROWS:
                                 too_many = True
                                 break
                             if head > 1:
@@ -438,6 +444,7 @@ class Navigator:
                 raise InputError("Git could not finish reading this frozen diff.")
         # A patch without added or removed rows (binary, mode or type only) carries its change in
         # the header rows, so a pass must receive all of them.
+        self.shape_rows += len(rows)
         self.shapes[path] = (frozenset(rows or range(1, n + 1)), frozenset(heads), mode)
         return self.shapes[path]
 
@@ -627,8 +634,13 @@ def receipts(lines):
     """The receipts of pages whose response was confirmed sent, one at a time as the log is read. A
     receipt still pending when the server stopped counts as unread: coverage can be understated, never
     overstated. lines is the log's text or an open log, which is then read line by line."""
-    pending = {}
-    for line in lines.splitlines() if isinstance(lines, str) else lines:
+    pending, counted = {}, 0
+    if isinstance(lines, str):
+        lines = lines.splitlines()
+    elif hasattr(lines, "readline"):
+        lines = iter(functools.partial(lines.readline, RECEIPT_LINE_BYTES), "")
+    # Each page writes four lines: a blank line and its receipt, a blank line and its confirmation.
+    for line in itertools.islice(lines, 4 * MAX_RECEIPTS + 4):
         try:
             entry = json.loads(line)
         except ValueError:
@@ -638,6 +650,9 @@ def receipts(lines):
         if "confirm" in entry:
             if entry["confirm"] in pending:
                 yield pending.pop(entry["confirm"])
+                counted += 1
+                if counted >= MAX_RECEIPTS:
+                    return
         elif "id" in entry:
             pending[entry["id"]] = entry
 

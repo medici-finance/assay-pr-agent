@@ -1037,6 +1037,31 @@ class F1Tests(unittest.TestCase):
                 with self.assertRaises(f1_navigator.InputError):
                     nav.patch_shape("many.txt")
             self.assertEqual((nav.shape_failures, nav.shapes), ({"many.txt"}, {}))
+            # The cap is one total for the review, not one per path.
+            nav.shape_failures.clear()
+            with patch.object(f1_navigator, "MAX_SHAPE_ROWS", 50):
+                self.assertEqual(len(nav.patch_shape("many.txt")[0]), 40)
+                nav.shapes["other.txt"] = nav.shapes.pop("many.txt")
+                with self.assertRaises(f1_navigator.InputError):
+                    nav.patch_shape("many.txt")
+
+    def test_a_timed_out_git_call_is_an_input_error(self):
+        with contextlib.closing(f1_navigator.Navigator(self.repo, self.base, self.git("rev-parse", "HEAD"),
+                                                      str(self.root))) as nav:
+            nav.command = ["/bin/sleep"]
+            with self.assertRaises(f1_navigator.InputError):
+                nav.small("5", timeout=0.1)
+
+    def test_the_reader_caps_receipts_and_lines(self):
+        def page(n):
+            return (json.dumps({"id": f"1:{n}", "path": "x.py", "column": 1, "rows": [[1, None, True]]}) + "\n"
+                    + json.dumps({"confirm": f"1:{n}"}) + "\n")
+        with patch.object(f1_navigator, "MAX_RECEIPTS", 2):
+            # Several server processes writing to one log still give one pass at most the cap.
+            self.assertEqual(len(list(f1_navigator.receipts("".join(page(n) for n in range(5))))), 2)
+            self.assertEqual(len(list(f1_navigator.receipts(io.StringIO("".join(page(n) for n in range(5)))))), 2)
+            # Lines that are not receipts count toward the bound as well.
+            self.assertEqual(list(f1_navigator.receipts(io.StringIO("junk\n" * 1000 + page(0)))), [])
 
     def test_an_interrupt_skips_the_coverage_replay(self):
         work = self.root / "work"
@@ -1052,6 +1077,13 @@ class F1Tests(unittest.TestCase):
                     f1.invoke(work, [], "", {}, row, SimpleNamespace(shown=str))
         # Only the timed-out pass, whose pages may still count, was replayed.
         self.assertEqual((replays, row["model_invocations"]), ([1], 1))
+        # A replay that fails after a timeout leaves the timeout as the pass's error.
+        row = {}
+        with (patch.object(f1, "run_provider", side_effect=subprocess.TimeoutExpired("codex", 1)),
+              patch.object(f1_navigator, "coverage", side_effect=OSError("log unreadable"))):
+            with self.assertRaises(f1.ReviewError):
+                f1.invoke(work, [], "", {}, row, SimpleNamespace(shown=str))
+        self.assertEqual((row["model_invocations"], row["diff_paths"]), (1, []))
 
     def test_settings_and_saved_setup(self):
         field = next(field for field in settings.FIELDS if field["name"] == "REVIEW_F1_ENABLED")

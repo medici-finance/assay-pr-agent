@@ -252,14 +252,19 @@ def invoke(work, argv, prompt, env, row, navigator, opened=None, replay=None):
             status = run_provider(work, argv, prompt, env, events)
         except BaseException as error:
             # A failed pass may still have read diffs. An interrupt or exit is not a pass result:
-            # it stops here, without the replay.
+            # it stops here, without the replay. A replay that fails here leaves the pass's own error.
+            if isinstance(error, subprocess.TimeoutExpired):
+                row["model_invocations"] = 1
             if isinstance(error, Exception):
-                complete, _ = replayed()
+                row["diff_paths"] = []
+                try:
+                    complete, _ = replayed()
+                except (ValueError, OSError, subprocess.SubprocessError):
+                    complete = set()
                 row["diff_paths"] = sorted(navigator.shown(path) for path in complete)
                 if opened is not None:
                     opened.update(complete)
             if isinstance(error, subprocess.TimeoutExpired):
-                row["model_invocations"] = 1
                 raise ReviewError("The F1 pass timed out.") from None
             raise
         complete, touched = replayed()
