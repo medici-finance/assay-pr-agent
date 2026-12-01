@@ -495,6 +495,27 @@ class F1Tests(unittest.TestCase):
             self.assertEqual([kept("blob.bin", 0), kept("blob.bin", 1), kept("gone.py", 0), kept("gone.py", 1),
                               kept("gone.py", 2)], [1, 0, 1, 0, 0])
 
+    def test_added_empty_file_is_a_line_zero_cause(self):
+        self.git("checkout", "--", "x.py")
+        base = self.git("rev-parse", "HEAD")
+        (self.repo / "__init__.py").write_text("")
+        self.git("add", "__init__.py")
+        self.git("commit", "-qm", "empty")
+        with contextlib.closing(f1_navigator.Navigator(self.repo, base, self.git("rev-parse", "HEAD"),
+                                                      str(self.root))) as nav:
+            item = dict(file="x.py", start_line=1, end_line=1, message="m", severity="high",
+                        changed_file="__init__.py", changed_line=0)
+            self.assertEqual(len(f1.validated([item], nav)[0]), 1)
+            self.assertEqual(len(f1.validated([dict(item, changed_line=1)], nav)[0]), 0)
+
+    def test_codex_config_values_are_valid_toml_for_non_bmp_paths(self):
+        import tomllib
+        change = SimpleNamespace(base="a" * 40, head="b" * 40)
+        argv = f1.command(self.root, "m", self.root / "repo-😀", self.root, change, "c" * 40)
+        value = next(arg for arg in argv if arg.startswith("mcp_servers.repo.args="))
+        args = tomllib.loads("v = " + value.split("=", 1)[1])["v"]
+        self.assertIn(str(self.root / "repo-😀"), args)
+
     def test_header_only_read_is_partial(self):
         os.environ["REVIEW_F1_ENABLED"] = "1"
         profile = self.root / "login/codex"
