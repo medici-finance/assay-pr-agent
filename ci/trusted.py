@@ -359,12 +359,12 @@ def digest(title, body):
 def item(entries, address, expect_head=None, expect_digest=None, author_trusted=False):
     """decide(), bound to the snapshot it judged: the head and the digest of the title and body."""
     allowed, why, node = decide(entries, address)
+    if author_trusted and node.get("__typename") != "PullRequest":
+        # A misuse, not a judgement of the item: exit 2 whatever its trust, so a broken loop does not pass
+        # for a cautious one.
+        raise ValueError(f"{address} is an issue, which a loop never writes to; --author-trusted is for pull requests")
     if not allowed:
         return False, why
-    pull = node.get("__typename") == "PullRequest"
-    if author_trusted and not pull:
-        # A misuse, not a judgement of the item: exit 2, so a broken loop does not pass for a cautious one.
-        raise ValueError(f"{address} is an issue, which a loop never writes to; --author-trusted is for pull requests")
     # The item, its events, comments and reviews are separate reads. An edit or push between the
     # first and an admission read after it would pass for the text first read, so the item is read
     # again and must be the same: the snapshot judged is the snapshot reported.
