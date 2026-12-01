@@ -1,4 +1,6 @@
 """Instance-scoped GitLab trust for Python, Assay's Go clients and git-sync."""
+import base64
+import binascii
 from contextlib import contextmanager
 import os
 from pathlib import Path
@@ -15,11 +17,33 @@ NAMES = {CA: "gitlab-ca.pem", CRL: "gitlab-crl.pem"}
 
 
 def validate(name, pem):
-    label = "CERTIFICATE" if name == CA else "X509 CRL"
-    block = rf"-----BEGIN {label}-----\s+[A-Za-z0-9+/=\s]+-----END {label}-----"
+    if name == CA:
+        return certificates(pem)
+    block = r"-----BEGIN X509 CRL-----\s+[A-Za-z0-9+/=\s]+-----END X509 CRL-----"
     if not re.fullmatch(rf"(?:{block}\s*)+", pem.strip()):
-        raise ValueError(f"Expected PEM {label} data")
+        raise ValueError("Expected PEM X509 CRL data")
     return pem.strip()
+
+
+def certificates(pem):
+    # Python ssl and OpenSSL skip text outside PEM blocks, such as "# Issuer:" comments or
+    # `openssl x509 -text` output. Accept that, but return only the certificates, re-encoded,
+    # and refuse any other PEM block (a private key, say) instead of passing over it.
+    bodies = re.findall(r"-----BEGIN CERTIFICATE-----([A-Za-z0-9+/=\s]+)-----END CERTIFICATE-----", pem)
+    if not bodies or not pem.count("-----BEGIN") == pem.count("-----END") == len(bodies):
+        raise ValueError("Expected PEM CERTIFICATE data")
+    blocks = []
+    for body in bodies:
+        try:
+            der = base64.b64decode("".join(body.split()), validate=True)
+            single = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            single.load_verify_locations(cadata=der)
+        except (binascii.Error, ssl.SSLError):
+            raise ValueError("Expected PEM CERTIFICATE data") from None
+        if single.cert_store_stats()["x509"] != 1:
+            raise ValueError("Expected PEM CERTIFICATE data")
+        blocks.append(ssl.DER_cert_to_PEM_cert(der).strip())
+    return "\n".join(blocks)
 
 
 def context(directory):

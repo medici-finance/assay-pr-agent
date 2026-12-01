@@ -1,3 +1,4 @@
+import base64
 import http.server
 import os
 import socket
@@ -121,3 +122,67 @@ authorityKeyIdentifier=keyid
                     self.assertTrue(all(h == host for h, _ in seen))
                 finally:
                     server.shutdown()
+
+
+class CertificateBundleTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        root = Path(cls.tmp.name)
+        cls.pem, cls.der = {}, {}
+        for name in ("root", "intermediate"):
+            subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+                            "-subj", f"/CN=Corp {name}", "-days", "1", "-out", str(root / f"{name}.pem"),
+                            "-keyout", str(root / f"{name}.key")], check=True, capture_output=True)
+            cls.pem[name] = (root / f"{name}.pem").read_text()
+            cls.der[name] = ssl.PEM_cert_to_DER_cert(cls.pem[name])
+        cls.key = (root / "root.key").read_text()
+        cls.text = subprocess.run(["openssl", "x509", "-in", str(root / "root.pem"), "-noout", "-text"],
+                                  check=True, capture_output=True, text=True).stdout
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def stored(self, bundle):
+        value = gitlab_tls.validate(gitlab_tls.CA, bundle)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.load_verify_locations(cadata=value)
+        return value, ctx.get_ca_certs(binary_form=True)
+
+    def test_text_around_certificates_is_accepted_and_not_kept(self):
+        bundle = ("# Issuer: CN=Corp root\n# Label: \"Corp root\"\n" + self.pem["root"] + "\n" + self.text
+                  + self.pem["intermediate"] + "trailing note\n")
+        ssl.create_default_context().load_verify_locations(cadata=bundle)  # what the consumers accept
+        value, loaded = self.stored(bundle)
+        self.assertEqual(loaded, [self.der["root"], self.der["intermediate"]])
+        self.assertEqual(value, "\n".join(ssl.DER_cert_to_PEM_cert(self.der[n]).strip() for n in ("root", "intermediate")))
+        self.assertNotIn("Issuer", value)
+        self.assertNotIn("trailing", value)
+
+    def test_crlf_line_endings_are_accepted(self):
+        value, loaded = self.stored(self.pem["root"].replace("\n", "\r\n"))
+        self.assertEqual(loaded, [self.der["root"]])
+        self.assertNotIn("\r", value)
+
+    def test_bundles_without_a_clean_certificate_are_refused(self):
+        body = "".join(self.pem["root"].splitlines()[1:-1])
+        garbage = "-----BEGIN CERTIFICATE-----\nQUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=\n-----END CERTIFICATE-----"
+        two_in_one = ("-----BEGIN CERTIFICATE-----\n"
+                      + base64.b64encode(self.der["root"] + self.der["intermediate"]).decode()
+                      + "\n-----END CERTIFICATE-----")
+        trailing_bytes = ("-----BEGIN CERTIFICATE-----\n" + base64.b64encode(self.der["root"] + b"\0\0").decode()
+                          + "\n-----END CERTIFICATE-----")
+        for bundle in ("", "# only a comment\n", self.key, self.pem["root"] + self.key, self.key + self.pem["root"],
+                       "-----BEGIN TRUSTED CERTIFICATE-----\n" + body + "\n-----END TRUSTED CERTIFICATE-----",
+                       self.pem["root"] + "-----BEGIN CERTIFICATE-----\n" + body,
+                       self.pem["root"] + "-----BEGIN CERTIFICATE-----\n" + body[:40] + "#\n-----END CERTIFICATE-----",
+                       "-----BEGIN CERTIFICATE-----\n" + body[:-4] + "\n-----END CERTIFICATE-----",
+                       garbage, self.pem["root"] + garbage, two_in_one, trailing_bytes,
+                       self.pem["root"] + "-----END CERTIFICATE-----\n"):
+            with self.subTest(bundle=bundle[:60]), self.assertRaisesRegex(ValueError, "Expected PEM CERTIFICATE data"):
+                gitlab_tls.validate(gitlab_tls.CA, bundle)
+
+    def test_crl_still_requires_only_pem_blocks(self):
+        with self.assertRaisesRegex(ValueError, "Expected PEM X509 CRL data"):
+            gitlab_tls.validate(gitlab_tls.CRL, "# note\n-----BEGIN X509 CRL-----\nQUJD\n-----END X509 CRL-----")
