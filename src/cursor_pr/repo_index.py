@@ -281,7 +281,11 @@ def partial_clone(args, env, deadline=None):
         raise ReviewError("Git configuration unavailable")
     for name in filter(None, found.stdout.split(b"\0")):
         if name == b"extensions.partialclone":
-            return True
+            # Git honours extensions only from repository format version 1.
+            version = git("--type=int", "--get", "core.repositoryformatversion")
+            if version.returncode == 0 and version.stdout.strip() not in (b"", b"0"):
+                return True
+            continue
         value = git("--type=bool", "--get", os.fsdecode(name))
         if value.returncode == 0 and value.stdout.strip() == b"true":
             return True
@@ -439,7 +443,7 @@ def publish(db, repo, checkout, commit, args, env, scheduled, deadline):
         before = db.execute("SELECT checkout, revision FROM scheduled WHERE path=?", (where,)).fetchone()
         kept = commit if complete else before[1] if before is not None and before[0] == checkout else None
         db.execute("INSERT OR REPLACE INTO scheduled VALUES(?,?,?)", (where, checkout, kept))
-        if before is not None and before[0] != checkout:
+        if before is not None and before[0] is not None and before[0] != checkout:
             # The path now holds another repository. The old one's snapshots are released by
             # the run's cleanup, in batches, not inside this build's transaction.
             db.execute("INSERT OR IGNORE INTO orphans VALUES(?)", (before[0],))
@@ -614,7 +618,10 @@ def lookup(cache_dir, revision, terms, *, kinds=(), limit=24):
     cap = min(limit, 256)
     hits = []
     try:
-        with closing(sqlite3.connect(uri, uri=True, timeout=0.15)) as db:
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.15, isolation_level=None)) as db:
+            # One read transaction: the check below and every query see the same snapshot, so a
+            # build that expires and drains this revision meanwhile cannot show half of it.
+            db.execute("BEGIN")
             # A partial snapshot's misses would read as absent code; an expired one may be half deleted.
             if db.execute("SELECT 1 FROM partial WHERE revision=? UNION ALL SELECT 1 FROM expired WHERE revision=?",
                           (revision, revision)).fetchone():

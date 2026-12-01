@@ -952,3 +952,42 @@ class RepositoryIndexTest(unittest.TestCase):
         with patch.object(index.subprocess, "run", side_effect=subprocess.TimeoutExpired("git", 10)), \
                 self.assertRaises(index.ReviewError):
             index.partial_clone(args, env)
+
+    def test_lookup_reads_one_snapshot_of_the_cache(self):
+        head = self.commit(**{"a.py": "def payable(): pass\n", "b.py": "def payable_too(): pass\n"})
+        index.build(self.repo, head, self.cache)
+        real = sqlite3.connect
+
+        def connect(*args, **kwargs):
+            db = real(*args, **kwargs)
+            # A build expires and drains the revision while the lookup runs.
+            writer = real(self.cache / index.database(), isolation_level=None)
+            db.set_trace_callback(lambda sql: sql.lstrip().startswith("SELECT DISTINCT") and expire(writer))
+            return db
+
+        def expire(writer):
+            writer.execute("INSERT OR IGNORE INTO expired VALUES(?)", (head,))
+            writer.execute("DELETE FROM files WHERE revision=? AND path='b.py'", (head,))
+
+        with patch.object(index.sqlite3, "connect", connect):
+            found = index.lookup(self.cache, head, ["payable", "payable_too"])
+        self.assertEqual(found, [("a.py", 1, "definition"), ("b.py", 1, "definition")])
+
+    def test_a_stale_partial_clone_extension_needs_format_version_1(self):
+        self.commit(**{"a.py": "def payable(): pass\n"})
+        args, env = index.local_git(self.repo)
+        self.git("config", "extensions.partialclone", "origin")
+        self.git("config", "core.repositoryformatversion", "0")
+        self.assertFalse(index.partial_clone(args, env))
+        self.git("config", "core.repositoryformatversion", "1")
+        self.assertTrue(index.partial_clone(args, env))
+
+    def test_a_null_checkout_is_never_queued_for_release(self):
+        self.commit(**{"a.py": "def payable(): pass\n"})
+        index.build(self.repo, "HEAD", self.cache, scheduled=True)
+        with closing(sqlite3.connect(self.cache / index.database())) as db, db:
+            db.execute("UPDATE scheduled SET checkout=NULL")
+        index.build(self.repo, "HEAD", self.cache, scheduled=True)
+        with closing(sqlite3.connect(self.cache / index.database())) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM orphans").fetchone()[0], 0)
+        self.assertEqual(index.reconcile(self.cache, [], index.time.monotonic() + 5), 1)  # ends, and releases it
