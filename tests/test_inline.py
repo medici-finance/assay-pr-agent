@@ -339,8 +339,22 @@ class InlineTests(unittest.TestCase):
             report, *_ = self.exercise("github", "--post", "--inline-comments", findings=[FINDINGS[0], twin, *long])
         self.assertEqual([c["Path"] for c in self.calls[0]["review"]["Comments"]], ["src/app.py", "src/util.py"])
         self.assertEqual(self.calls[0]["review"]["Comments"][0]["DisplayPrefix"], "[High] ")
-        self.assertEqual(self.inline_keys(report), {"inline_publication": "posted", "inline_posted": 2, "inline_refused": 2})
-        self.assertIn("2 posted, 2 refused", logs.output[0])
+        # The exact twin is carried by the comment placed; the title whose tail the cap cut is left out.
+        self.assertEqual(self.inline_keys(report), {"inline_publication": "posted", "inline_posted": 2, "inline_refused": 1})
+        self.assertIn("2 posted, 1 refused", logs.output[0])
+        rows, refused = inline.comments({"findings": [FINDINGS[0], twin, FINDINGS[1]]})
+        self.assertEqual((len(rows), refused), (2, 0))
+        # A third copy of a cut title is no more left out than the second.
+        rows, refused = inline.comments({"findings": [*long, long[1]]})
+        self.assertEqual((len(rows), refused), (1, 1))
+        rows, refused = inline.comments({"findings": [FINDINGS[0], dict(FINDINGS[0])]})
+        self.assertEqual((len(rows), refused), (1, 0))
+        # A line break the comment shows as a space leaves nothing out.
+        rows, refused = inline.comments({"findings": [FINDINGS[0], dict(FINDINGS[0], title="Unchecked\ninput")]})
+        self.assertEqual((len(rows), refused), (1, 0))
+        # A folded twin does not hide a finding that is left out.
+        rows, refused = inline.comments({"findings": [FINDINGS[0], dict(FINDINGS[0]), UNPLACEABLE[0]]})
+        self.assertEqual((len(rows), refused), (1, 1))
 
     def test_severity_is_display_metadata_and_reuses_legacy_receipts(self):
         for provider in ("github", "gitlab"):
