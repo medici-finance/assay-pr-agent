@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import httpx
 
-from cursor_pr import cli, engine, forge_status, inline, source
+from cursor_pr import cli, edit_evidence, engine, forge_status, inline, source
 from cursor_pr.config import project_from
 from cursor_pr.scanners import fence
 
@@ -64,6 +64,8 @@ class InlineTests(unittest.TestCase):
         scanner = {"tool": "shellcheck", "path": "demo.py", "state": "complete",
                    "findings": [{"path": "demo.py", "rule": "SC2086", "line": 1, "message": "Quote it."}]}
         self.start(patch.object(cli, "scan_files", return_value=[scanner]))
+        # Regular's code evidence reads pinned blobs with git, which the guard below forbids; it has its own tests.
+        self.start(patch.object(edit_evidence, "select", return_value=[]))
         self.requests, self.events, self.calls = [], [], []
         self.head, self.comments, self.status, self.error = HEAD, [summary()], 200, None
         # What the library does with each comment, by path; posted unless named here.
