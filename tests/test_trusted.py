@@ -377,8 +377,10 @@ class RecipeTests(unittest.TestCase):
         # A description edit re-reads first, comes last, and any write after it reads and checks afresh.
         self.assertIn("--expect-digest <digest> --author-trusted", section)
         self.assertIn("Edit a description last in a loop's sequence of writes", section)
-        self.assertIn("any write after your own push or description edit needs a fresh read and a fresh `item` check",
-                      section)
+        # After its own write, a loop checks exactly what it wrote, and never adopts what someone else moved.
+        self.assertIn("`--expect-head <the SHA you pushed> --expect-digest <the digest you already checked>`", section)
+        self.assertIn("`--expect-digest <the digest of what you wrote>`", section)
+        self.assertIn("do not take the new head or text as your next expectation", section)
         self.assertIn("GitHub has no conditional write for a body, so that race remains", section)
         self.assertIn("`REVIEW_TRUSTED_FILE=<path> python3 <trusted copy>/ci/trusted.py ...`", section)
         self.assertIn("Run the copy from the default branch as fetched, never the copy of the branch you are checking",
@@ -386,7 +388,6 @@ class RecipeTests(unittest.TestCase):
         self.assertIn("`git fetch origin && git worktree add --detach <dir> origin/main`", section)
         self.assertNotIn("your own checkout of `main`", section)
         self.assertNotIn("main checkout>/ci/trusted.py", section)
-        self.assertIn("Act further only if your fresh read after the edit has that same digest", section)
         self.assertIn("Never copy in text from comments", section)
         # A description edit by an account off the list would make the pull request need an admission.
         self.assertIn("A loop that edits descriptions must run under an account on the trusted list", section)
@@ -833,7 +834,7 @@ class TrustedScriptTests(unittest.TestCase):
         self.assertEqual(self.item()[0], 0)  # admitted, for the new text
         code, output = self.run_script("item", "acme/api#5", "--expect-digest", text)
         self.assertEqual(code, 1)
-        self.assertIn("not what you read", output)
+        self.assertIn("not what you expected", output)
         # Likewise a pull request pushed and admitted again after the loop read its head.
         self.pull()
         self.answers["comments"] = [self.comment(self.LATE, f"/admit {HEAD}")]
@@ -842,7 +843,7 @@ class TrustedScriptTests(unittest.TestCase):
         self.answers["comments"] = [self.comment(self.LATE, f"/admit {'d' * 40}")]
         code, output = self.run_script("item", "acme/api#5", "--expect-head", HEAD, "--expect-digest", text)
         self.assertEqual(code, 1)
-        self.assertIn("read the item again", output)
+        self.assertIn("stop, and do not adopt", output)
 
     def test_the_output_says_whether_the_author_or_an_admission_is_trusted(self):
         self.pull(author=100)
@@ -910,7 +911,7 @@ class TrustedScriptTests(unittest.TestCase):
         self.pull(author=100, body="Injected.")
         code, output = self.run_script(*gate)
         self.assertEqual(code, 1, output)
-        self.assertIn("not what you read", output)
+        self.assertIn("not what you expected", output)
         # An admitted pull request passes the plain check, but never the gate for a trusted author.
         self.pull()
         self.answers["comments"] = [self.comment(self.LATE, f"/admit {HEAD}")]
@@ -943,6 +944,28 @@ class TrustedScriptTests(unittest.TestCase):
                 self.assertEqual(code, 2)
                 self.assertIn("usage:", output)  # refused by the parser, before any read
                 self.assertEqual(self.calls, [])
+
+    def test_after_its_own_push_a_loop_checks_the_sha_it_pushed_and_the_text_it_checked(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "item.json"
+        self.pull(author=100)
+        checked = self.read(path)  # the digest of the passing check before the push
+        pushed = "e" * 40
+        after = ("item", "acme/api#5", "--expect-head", pushed, "--expect-digest", checked)
+        # Exactly what the loop pushed, text unchanged: it passes, and gives the next expectation.
+        self.pull(author=100, headRefOid=pushed)
+        code, output = self.run_script(*after)
+        self.assertEqual(code, 0, output)
+        self.assertIn(f"act only on head {pushed}", output)
+        # Someone else pushed on top, or edited the text, meanwhile: refused, and nothing new is adopted.
+        for changes in (dict(headRefOid="f" * 40), dict(headRefOid=pushed, body="Changed meanwhile.")):
+            with self.subTest(changes=changes):
+                self.pull(author=100, **changes)
+                code, output = self.run_script(*after)
+                self.assertEqual(code, 1, output)
+                self.assertIn("stop, and do not adopt", output)
+                self.assertNotIn("; digest ", output)  # no new expectation is offered
 
     def test_validate_uses_the_reviewers_reader_and_never_prints_an_entry(self):
         tmp = tempfile.TemporaryDirectory()
