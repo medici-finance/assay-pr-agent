@@ -69,11 +69,12 @@ def dotenv_value(text):
     Other lines are left alone: the file may hold other settings. Only this variable's own line is
     read strictly."""
     found = None
-    for line in text.splitlines():
+    for line in text.removeprefix("\ufeff").splitlines():
         line = line.strip()
         match = ASSIGNMENT.fullmatch(line)
         if not match or match[1] != NAME:
-            if line.split("=", 1)[0].strip().removeprefix("export ").strip() == NAME:
+            # A line that mentions the variable but does not assign it plainly is a mistake in the list.
+            if NAME in line and not line.startswith("#"):
                 raise TrustError(f"{NAME} in the trusted file is not a NAME=value line")
             continue
         if found is not None:

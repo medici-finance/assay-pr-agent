@@ -90,6 +90,10 @@ class TrustedListTests(unittest.TestCase):
                 ("REVIEW_TRUSTED_SUBMITTERS=github:a:1 # trailing comment\n", frozenset()),
                 ("REVIEW_TRUSTED_SUBMITTERS=$LIST\n", frozenset()),
                 ("REVIEW_TRUSTED_SUBMITTERS\n", frozenset()),
+                ("\ufeffREVIEW_TRUSTED_SUBMITTERS=github:a:1\n", {1}),
+                ("REVIEW_TRUSTED_SUBMITTERS: github:a:1\n", frozenset()),
+                ("export\tREVIEW_TRUSTED_SUBMITTERS github:a:1\n", frozenset()),
+                ("OTHER_REVIEW_TRUSTED_SUBMITTERS=github:a:1\n", frozenset()),
                 ("REVIEW_TRUSTED_SUBMITTERS=\n", frozenset())):
             with self.subTest(text=text), patch("cursor_pr.trusted._reported", set()), \
                     self.assertLogs("cursor_pr.trusted", "ERROR") if expected == frozenset() else contextlib.nullcontext():
@@ -274,8 +278,8 @@ class TrustedScriptTests(unittest.TestCase):
         return dict(data=dict(repository=dict(issueOrPullRequest=node | changes)))
 
     @staticmethod
-    def comment(at, body="Admitted.", account=100):
-        return dict(author=dict(login="maintainer", databaseId=account), createdAt=at, body=body)
+    def comment(at, body="Admitted.", account=100, kind="User"):
+        return dict(author=dict(__typename=kind, login="maintainer", databaseId=account), createdAt=at, body=body)
 
     def test_item_accepts_a_trusted_author_and_never_reads_the_code(self):
         code, output, calls = self.run_script("item", "acme/api#5", answer=self.pull(author=100))
@@ -285,6 +289,9 @@ class TrustedScriptTests(unittest.TestCase):
         self.assertNotIn("committedDate", calls[0][4])
         self.assertEqual(calls[0][:3], ["gh", "api", "graphql"])
         self.assertIn("number=5", calls[0])
+        # Owner and name are strings even when they look like numbers or booleans to gh -F.
+        self.assertEqual(calls[0][calls[0].index("owner=acme") - 1], "-f")
+        self.assertEqual(calls[0][calls[0].index("name=api") - 1], "-f")
 
     def test_a_pull_request_is_admitted_by_a_later_trusted_comment_naming_its_head(self):
         late = "2026-11-03T10:00:00Z"
@@ -300,6 +307,8 @@ class TrustedScriptTests(unittest.TestCase):
             ([self.comment(late, f"ok {HEAD}", account=200)], 1, "no trusted account"),  # GitLab ID
             ([self.comment("2026-11-01T09:30:00Z", f"ok {HEAD}")], 1, "no trusted account"),
             ([dict(author=None, createdAt=late, body=HEAD)], 1, "no trusted account"),
+            # A trusted bot quoting the commit, such as a review or CI report, admits nothing.
+            ([self.comment(late, f"Review of {HEAD}", kind="Bot")], 1, "no trusted account"),
         )
         for comments, code, reason in cases:
             with self.subTest(comments=comments):
@@ -316,7 +325,8 @@ class TrustedScriptTests(unittest.TestCase):
         admitted = [self.comment(late, f"ok {HEAD}")]
         for later in (dict(lastEditedAt="2026-11-04T00:00:00Z"),
                       dict(renamed=dict(nodes=[dict(createdAt="2026-11-04T00:00:00Z")])),
-                      dict(pushed=dict(nodes=[dict(createdAt="2026-11-04T00:00:00Z")]))):
+                      dict(pushed=dict(nodes=[dict(createdAt="2026-11-04T00:00:00Z")])),
+                      dict(retargeted=dict(nodes=[dict(createdAt="2026-11-04T00:00:00Z")]))):
             with self.subTest(later=later):
                 self.assertEqual(self.run_script("item", "acme/api#5", answer=self.pull(admitted, **later))[0], 1)
 
