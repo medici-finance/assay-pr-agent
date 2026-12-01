@@ -40,7 +40,7 @@ def body(response):
 def unanswered(forge, response):
     """Raise when the forge did not answer the lookup, so it is not mistaken for an unknown user."""
     status = response.status_code
-    limited = response.headers.get("x-ratelimit-remaining") == "0"
+    limited = response.headers.get("x-ratelimit-remaining") == "0" or "retry-after" in response.headers
     if status == 429 or (status == 403 and limited):
         raise ValueError(f"{forge} is limiting requests, so the username lookup could not be done. {INSTEAD}")
     if status in (401, 403):
@@ -61,6 +61,8 @@ def github_id(login):
         if not response.is_success and response.status_code != 404:
             unanswered("GitHub", response)
         user = body(response)
+        if response.is_success and not isinstance(user, dict):
+            unanswered("GitHub", response)
         if not response.is_success or not isinstance(user, dict) or user.get("type") != "User" or type(user.get("id")) is not int:
             raise ValueError(f"GitHub has no user account named {login!r}")
         cache[key] = user["id"]

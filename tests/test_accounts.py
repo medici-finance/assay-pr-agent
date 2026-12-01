@@ -68,7 +68,7 @@ class AccountTests(unittest.TestCase):
         self.assertEqual([(c.url.host, c.url.path) for c in calls], [("api.github.com", "/users/torvalds")])
 
     def test_github_lookup_rejects_unknown_or_non_user_accounts(self):
-        for payload in ({"message": "Not Found"}, {"id": 1, "type": "Organization"}, {"id": "1", "type": "User"}, [1]):
+        for payload in ({"message": "Not Found"}, {"id": 1, "type": "Organization"}, {"id": "1", "type": "User"}):
             with self.subTest(payload=payload):
                 accounts.cache.clear()
                 _, stop = serve(404 if "message" in payload else 200, payload)
@@ -95,7 +95,11 @@ class AccountTests(unittest.TestCase):
         cases = [
             ("github", 403, {"message": "API rate limit exceeded for 203.0.113.9."}, "GitHub is limiting requests",
              {"X-RateLimit-Remaining": "0"}),
+            ("github", 403, {"message": "You have exceeded a secondary rate limit."}, "GitHub is limiting requests",
+             {"Retry-After": "60", "X-RateLimit-Remaining": "4999"}),
             ("github", 403, {"message": "Forbidden"}, r"^GitHub refused the username lookup\. Enter"),
+            ("github", 200, [1], "GitHub gave an unexpected answer"),
+            ("github", 200, "<html>proxy sign-in</html>", "GitHub gave an unexpected answer"),
             ("github", 401, {"message": "Bad credentials"}, r"^GitHub refused the username lookup\. Enter"),
             ("github", 429, {"message": "Too Many Requests"}, "GitHub is limiting requests"),
             ("github", 502, {"message": "Server Error"}, r"GitHub could not answer the username lookup \(HTTP 502\)"),
