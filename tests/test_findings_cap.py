@@ -5,7 +5,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from cursor_pr import cli, engine
+from cursor_pr import cli, engine, forge_status, inline, more_findings, security, source
+from cursor_pr.config import project_from
 
 
 def envelope(count):
@@ -18,13 +19,17 @@ def envelope(count):
 class FindingsCapTests(unittest.TestCase):
     anchors = {"app.py": set(range(1, 11))}
 
-    def test_answer_with_seven_findings_keeps_six_and_records_the_excess(self):
+    def test_an_answer_past_the_cap_keeps_every_finding_up_to_the_safety_limit(self):
         for count in (6, 7):
             with self.subTest(count=count):
                 answer = engine.parse_answer(envelope(count), self.anchors)
-                self.assertEqual([f["line"] for f in answer["findings"]], [1, 2, 3, 4, 5, 6])
-                self.assertEqual(answer["dropped"],
-                                 [{"path": "app.py", "line": 7, "reason": "over the finding limit"}] if count == 7 else [])
+                self.assertEqual([f["line"] for f in answer["findings"]], list(range(1, count + 1)))
+                self.assertEqual(answer["dropped"], [])
+        limit = engine.FINDINGS_SAFETY_LIMIT
+        anchors = {"app.py": set(range(1, limit + 2))}
+        answer = engine.parse_answer(envelope(limit + 1), anchors)
+        self.assertEqual(len(answer["findings"]), limit)
+        self.assertEqual(answer["dropped"], [{"path": "app.py", "line": limit + 1, "reason": "over the finding limit"}])
 
     def test_the_prompt_advertises_the_cap_the_parser_enforces(self):
         self.assertEqual(cli.DEFAULT_MAX_FINDINGS, engine.MAX_FINDINGS)  # The CLI's default is the engine's.
@@ -37,9 +42,10 @@ class FindingsCapTests(unittest.TestCase):
                 self.assertNotIn(f"(0-{other} issues)", prompt)  # No limit left from the other row.
                 self.assertEqual(prompt.count(" issues)"), 1, "the prompt states one limit")
                 self.assertIn("Only include issues you are confident about.", prompt)
+                # The cap is a request: a finding past it is kept for the summary to show.
                 answer = engine.parse_answer(envelope(cap + 1), self.anchors, **({"limit": cap} if options else {}))
-                self.assertEqual(len(answer["findings"]), cap)
-                self.assertEqual([row["reason"] for row in answer["dropped"]], ["over the finding limit"])
+                self.assertEqual(len(answer["findings"]), cap + 1)
+                self.assertEqual(answer["dropped"], [])
 
 
 class CacheKeyTests(unittest.TestCase):
@@ -237,6 +243,122 @@ class UpperBoundCommentTests(unittest.TestCase):
                 comment = post.call_args.args[3]
                 self.assertLessEqual(len(comment.encode("utf-8")), cli.FORGE_COMMENT_BYTES)
                 self.assertIn("Removing copied diff markers", comment)
+
+
+class MoreFindingsTests(unittest.TestCase):
+    head = "a" * 40
+
+    @staticmethod
+    def finding(n, message="A finding.", **extra):
+        return dict(path="src/app.py", line=n, end_line=n, title=f"Finding {n}", message=message, severity="medium",
+                    **extra)
+
+    def report(self, listed, more, message="A finding."):
+        findings = [self.finding(n, message) for n in range(1, listed + 1)]
+        findings += [self.finding(n, message, beyond_cap=True) for n in range(listed + 1, listed + more + 1)]
+        return {"provider": "cursor", "state": "reviewed", "tier": "regular", "findings": findings, "checks": [],
+                "omitted": [], "degraded": [], "max_findings": listed,
+                "severity_counts": dict(critical=0, high=0, medium=listed + more, low=0, unknown=0)}
+
+    def posts(self, report):
+        with patch.object(cli, "post_comment") as post:
+            cli.publish("org/repo#1", self.head, report)
+        return [call.args[3] for call in post.call_args_list]
+
+    def test_findings_past_the_cap_are_listed_in_the_summary(self):
+        report = self.report(6, 3)
+        bodies = self.posts(report)
+        self.assertEqual(len(bodies), 1)
+        body = bodies[0]
+        self.assertIn("<details><summary>More findings: 3 past the 6-finding cap</summary>", body)
+        for n in range(1, 10):
+            self.assertEqual(body.count(f"` Finding {n} `"), 1)
+        # The first six keep their place ahead of the section.
+        self.assertLess(body.index("` Finding 6 `"), body.index("More findings"), body.index("` Finding 7 `"))
+        self.assertNotIn("follow-up", body)
+        self.assertIn("Model severity counts: 0 critical, 0 high, 9 medium", body)
+
+    def test_findings_that_overflow_the_comment_continue_in_follow_ups(self):
+        report = self.report(6, 40, message="m" * 900)
+        bodies = self.posts(report)
+        self.assertGreater(len(bodies), 2)
+        for body in bodies:
+            self.assertLessEqual(cli.size_of(body), cli.FORGE_COMMENT_BYTES)
+        # Every finding is shown exactly once, whole, across the summary and its follow-ups.
+        joined = "".join(bodies)
+        for n in range(1, 47):
+            self.assertEqual(joined.count(f"` Finding {n} `. ` {'m' * 900} `"), 1, n)
+        summary, *follow = bodies
+        shown = sum(f"` Finding {n} `" in summary for n in range(7, 47))
+        self.assertGreater(shown, 0)
+        self.assertIn(f"{40 - shown} more findings in the follow-up comments below.", summary)
+        self.assertTrue(follow[0].startswith(f"Cursor review of {self.head}, continued (1 of {len(follow)})\n"
+                                             f"More findings {7 + shown} to "))
+        self.assertIn("of the 40 past the 6-finding cap, continued from the summary.", follow[0])
+        self.assertTrue(follow[-1].startswith(f"Cursor review of {self.head}, continued ({len(follow)} of {len(follow)})"))
+        self.assertIn(" to 46 of the 40 past", follow[-1])
+
+    def test_follow_ups_past_their_limit_say_how_many_findings_were_not_posted(self):
+        report = self.report(6, 40, message="m" * 900)
+        with patch.object(more_findings, "MAX_FOLLOW_UPS", 1):
+            summary, follow = self.posts(report)
+        posted = sum(f"` Finding {n} `" in summary + follow for n in range(1, 47))
+        self.assertIn(f"{46 - posted} more findings not posted: past the limit of 1 follow-up comments.", follow)
+
+    def test_a_replay_posts_the_follow_ups_an_interruption_left_out_and_nothing_twice(self):
+        report = self.report(6, 40, message="m" * 900)
+        sent, interrupted = [], []
+
+        def forge(verb, project, *, publication):
+            if not publication["AlreadyPosted"]:
+                if len(sent) == 2 and not interrupted:
+                    interrupted.append(publication["Body"])  # The second follow-up fails once.
+                    raise source.ReviewError("interrupted")
+                sent.append(publication["Body"])
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            project = project_from(dict(provider="github", url="https://github.com/acme/app", requester_ids=[7],
+                                        checkout=tmp))
+            with self.assertRaises(source.ForgeCommentError):
+                cli.publish("acme/app#1", self.head, report, project=project, state=Path(tmp))
+            cli.publish("acme/app#1", self.head, report, project=project, state=Path(tmp))
+            first = len(sent)
+            cli.publish("acme/app#1", self.head, report, project=project, state=Path(tmp))
+        self.assertEqual(len(sent), first)
+        self.assertEqual(len(set(sent)), len(sent))
+        self.assertEqual(sent, self.posts(report))
+
+    def test_a_security_review_shows_findings_past_its_cap(self):
+        rows = [{"file": "app.py", "line": n, "end_line": n, "relevant_code": f"line {n}", "severity": "high",
+                 "rule": "Rule", "title": f"Finding {n}", "introduced": "Introduced here.", "uncertain": "none"}
+                for n in range(1, 11)]
+        raw = json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                          "result": json.dumps({"security": {"findings": rows, "candidates": []}})})
+        anchors = {"app.py": {n: f"line {n}" for n in range(1, 11)}}
+        answer = security.parse_answer(raw, anchors)
+        self.assertEqual(answer["dropped"], [])
+        self.assertEqual([bool(row.get("beyond_cap")) for row in answer["findings"]], [False] * 8 + [True] * 2)
+        report = {"provider": "cursor", "state": "reviewed", "head": self.head, "findings": answer["findings"],
+                  "dropped": [], "omitted": [], "security": {"answered": True}}
+        with patch.object(cli, "post_comment") as post:
+            cli.publish("org/repo#1", self.head, report)
+        self.assertEqual(post.call_count, 1)
+        body = post.call_args.args[3]
+        self.assertIn("<details><summary>More findings: 2 past the 8-finding cap</summary>", body)
+        for n in range(1, 11):
+            self.assertEqual(body.count(f"` Finding {n} `"), 1, n)
+
+    def test_the_check_run_says_when_annotations_stop_short(self):
+        for count, noted in ((50, False), (51, True)):
+            with self.subTest(count=count):
+                report = dict(self.report(6, count - 6), head=self.head)
+                body = forge_status.github(report, "https://example.org", "reviewed", "Detail.", self.head)
+                self.assertEqual(len(body["output"]["annotations"]), 50)
+                self.assertEqual(f"the review comment lists all {count}." in body["output"]["summary"], noted)
+
+    def test_line_comments_stay_within_the_cap(self):
+        rows, left = inline.comments(self.report(6, 3))
+        self.assertEqual(([row[1] for row in rows], left), ([1, 2, 3, 4, 5, 6], 0))
 
 
 if __name__ == "__main__":

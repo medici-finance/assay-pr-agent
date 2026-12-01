@@ -36,6 +36,9 @@ REJECTION_DETAILS = 5
 # Rejections a diagnostic may try to explain, so that many near-copies cannot make the work unbounded.
 EXPLAIN_ATTEMPTS = 50
 OVER_LIMIT = "over the finding limit"
+# Findings one answer can contribute. The cap is what the prompt asks for and what a summary lists first;
+# every validated finding past it is still shown, up to this bound, which only keeps the work finite.
+FINDINGS_SAFETY_LIMIT = 48
 VERIFICATION_TEXT_LIMIT = 80
 VERIFICATION_QUOTE_LIMIT = 240
 VERIFICATION_QUOTE_CHOICES = 8
@@ -810,9 +813,11 @@ def bounded_drops(dropped):
     return rows
 
 
-def cap_findings(rows, limit, first_pass_keys, *, explain_dropped):
-    """Rank distinct findings and reserve the deep pass's cap for findings it adds."""
+def cap_findings(rows, first_pass_keys, *, explain_dropped):
+    """Rank distinct findings and keep them up to the safety limit. A finding the first pass already
+    reported is kept beside it: the deep pass's repeat of it takes no place."""
     distinct = merge_findings((), (valid for valid, why in rows if why is None))
+    limit = FINDINGS_SAFETY_LIMIT
     kept, excess = [], {}
     for issue in sorted(distinct, key=severity.rank):
         key = finding_key(issue)
@@ -852,7 +857,8 @@ def parse_answer(raw, anchors, limit=MAX_FINDINGS, *, verification=False, explai
         dropped = [why for _, why in rows if why is not None]
     else:
         rows = list(answer_findings(answer, anchors, explain_dropped=explain_dropped))
-        clean, dropped = cap_findings(rows, limit, first_pass_keys, explain_dropped=explain_dropped)
+        # The cap is the prompt's request and the summary's ranking: past it a finding is shown, not dropped.
+        clean, dropped = cap_findings(rows, first_pass_keys, explain_dropped=explain_dropped)
     result = {"findings": clean, "dropped": bounded_drops(dropped), "model_usage": usage}
     if pre_existing and not verification:
         result["pre_existing"] = pre_existing_candidates(answer, anchors)

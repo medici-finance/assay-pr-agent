@@ -1257,6 +1257,11 @@ class DeltaReviewTests(unittest.TestCase):
                 self.assertEqual(cli.auto_delta.complete(dict(state=state, omitted=omitted, degraded=degraded)), recorded)
         # Findings the tier's cap left out would never be reported again on files a later delta carries.
         self.assertFalse(cli.auto_delta.complete(dict(state="reviewed", omitted=[], omitted_findings=2)))
+        # A finding past the earlier review's cap is carried past it, so it stays out of the line comments.
+        past = dict(path="b.py", line=1, end_line=1, title="T", message="M", beyond_cap=True, note="dropped")
+        self.assertEqual(cli.auto_delta.carried_findings(
+            {"head": HEAD, "findings": [cli.auto_delta.stored_finding(past)]}, {"carried": ["b.py"]}),
+            [dict(path="b.py", line=1, end_line=1, title="T", message="M", beyond_cap=True, carried_from=HEAD)])
         # A name that is not UTF-8 is spelled the same by every Git read, so a moved base still sees it.
         self.assertEqual(cli.auto_delta.changed_paths(lambda *args: b"caf\xe9.py\0", HEAD, NEXT),
                          set(cli.auto_delta.fingerprints(

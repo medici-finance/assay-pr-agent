@@ -30,8 +30,9 @@ MAX_CARRIED_FINDINGS = 24
 # Unchanged files listed by name in the comment; the rest are counted.
 LISTED_FILES = 10
 RULE_PATHSPECS = (f":(top,literal){RULE_FILE}", f":(top,glob)**/{RULE_FILE}")
+# A carried finding keeps its place past the earlier review's cap, so it stays out of the line comments.
 FINDING_FIELDS = ("path", "line", "end_line", "title", "message", "severity", "verification_status",
-                  "evidence", "carried_from")
+                  "evidence", "carried_from", "beyond_cap")
 
 
 def short(sha):

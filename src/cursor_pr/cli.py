@@ -40,7 +40,7 @@ from .engine import (MAX_FINDINGS, ModelFailure, fit_verification, merge_finding
 from .source import (AutomaticIneligible, ForgeCommentError, ReviewError, automatic_git_change, automatic_snapshot,
                      ci_refs, classify_absent, commit, forge_change, local_change, open_change, post_comment,
                      receipt_state, replacement_receipt, valid_sha, withheld_identifiers)
-from . import auto_delta, buildinfo, failures, guidance_target, native_rerun, security, visual, walkthrough, f1
+from . import auto_delta, buildinfo, failures, guidance_target, more_findings, native_rerun, security, visual, walkthrough, f1
 
 
 MAX_DEGRADED_ROWS = 50
@@ -1099,6 +1099,11 @@ def publish(address, head, report, *, project=None, state=None, recovery=None):
         if len(text.encode("utf-8")) > security.MAX_COMMENT_BYTES:
             raise ReviewError("Security review exceeded the forge comment limit")
         post_comment(project, int(number), head, text, state, **options)
+        label = providers.LABELS[report.get("provider", "cursor")]
+        listed = sum(not issue.get("beyond_cap") for issue in report.get("findings", []))
+        post_follow_ups(project, int(number), head, state, f"{label} security review of {head}", text,
+                        [row for row in security.more_rows(report) if row is not None], security.MAX_FINDINGS,
+                        first=listed + 1)
         return
     label = providers.LABELS[report.get("provider", "cursor")]
     body = [f"{label} review of {head}", report["state"], *auto_delta.summary(report.get("delta"))]
@@ -1152,6 +1157,9 @@ def publish(address, head, report, *, project=None, state=None, recovery=None):
             body.append("The findings could not be verified by a second pass.")
         elif check["state"] == "filtered":
             body.append(f"A verification pass kept {check['after']} of {check['before']} findings.")
+            if unchecked := check.get("unchecked"):
+                body.append(f"{unchecked} more finding{'s were' if unchecked > 1 else ' was'} not verified: "
+                            "verification had room only for as many as the review passes asked for.")
             if any(finding.get("verification_status") == "unverified" for finding in report["findings"]):
                 body.append("Some retained findings are unverified.")
         if omitted_findings := report.get("omitted_findings"):
@@ -1166,8 +1174,13 @@ def publish(address, head, report, *, project=None, state=None, recovery=None):
     if severity_summary := severity.summary(report, withheld=withheld):
         header.append(severity_summary)
     header.extend(policy_rows(report, withheld=withheld))
-    findings = [finding_line(issue, withheld=withheld) for issue in report["findings"]]
-    verification = [verification_line(issue, position) for position, issue in enumerate(report["findings"], 1)
+    # Findings past the cap follow the others, under "More findings" and in follow-up comments.
+    listed = [issue for issue in report["findings"] if not issue.get("beyond_cap")]
+    more = [issue for issue in report["findings"] if issue.get("beyond_cap")]
+    more_rows = [more_row(issue, withheld) for issue in more]
+    cap = report.get("max_findings", len(listed))
+    findings = [finding_line(issue, withheld=withheld) for issue in listed]
+    verification = [verification_line(issue, position) for position, issue in enumerate([*listed, *more], 1)
                     if "verification_summary" in issue]
     # Keep the counts even when the comment needs to shorten its evidence.
     dropped_counts = Counter(item["reason"] for item in report.get("dropped", []))
@@ -1265,11 +1278,11 @@ def publish(address, head, report, *, project=None, state=None, recovery=None):
         if tier == "regular" and findings and size_of(text) > FORGE_COMMENT_BYTES:
             before = comment_text(intro + coverage + extra + header + ["Some findings were shortened to fit the forge comment."])
             after = comment_text(body + outside + footer)
-            rows = bounded_findings(report["findings"], FORGE_COMMENT_BYTES - size_of(before + after), withheld)
+            rows = bounded_findings(listed, FORGE_COMMENT_BYTES - size_of(before + after), withheld)
             if rows is not None:
                 text = before + "".join(rows) + after
         if size_of(text) > FORGE_COMMENT_BYTES:
-            text = fit_tier_comment(intro + header, report["findings"], coverage, extra_coverage, outside, body, footer,
+            text = fit_tier_comment(intro + header, listed, coverage, extra_coverage, outside, body, footer,
                                     coverage_label=coverage_label, withheld=withheld)
         # Verification details use spare bytes after the original comment has been fitted.
         spare = FORGE_COMMENT_BYTES - size_of(text)
@@ -1277,6 +1290,9 @@ def publish(address, head, report, *, project=None, state=None, recovery=None):
         ending = comment_text(footer)
         if verification and spare >= size_of(omission_notice(len(verification), label)):
             text = text.removesuffix(ending) + fit_comment_rows(verification, spare, label) + ending
+        # The findings past the cap come next: what does not fit here follows in the follow-up comments.
+        if section := more_findings.fitted_section(more_rows, cap, FORGE_COMMENT_BYTES - size_of(text)):
+            text = text.removesuffix(ending) + more_findings.text(section) + ending
         # Pre-existing advisories come next, from what is left: they never shorten a finding or verification row.
         # Each section keeps its order, so an item never shows without the heading that qualifies it.
         # The count is of lines (heading, items and omission reasons), not of advisories.
@@ -1299,6 +1315,29 @@ def publish(address, head, report, *, project=None, state=None, recovery=None):
     if recovery is not None:
         options["recovery"] = recovery
     post_comment(project, int(number), head, text, state, **options)
+    post_follow_ups(project, int(number), head, state, f"{label} review of {head}", text, more_rows, cap,
+                    first=len(listed) + 1)
+
+
+def post_follow_ups(project, number, head, state, heading, summary, rows, cap, *, first):
+    """Post the findings past the cap that the summary could not hold, after it and each once per head.
+
+    Each is published like the summary, so its receipt suppresses a repeat: a replay that finds the summary
+    posted still posts any follow-up an interruption left out, and none twice."""
+    shown = more_findings.shown_in(summary, rows, cap)
+    for body in more_findings.follow_ups(heading, rows[shown:], first=first + shown, total=len(rows), cap=cap):
+        if size_of(body) > FORGE_COMMENT_BYTES:
+            raise ReviewError("A follow-up comment exceeded the forge comment limit")
+        post_comment(project, number, head, body, state)
+
+
+def more_row(issue, withheld):
+    """One finding past the cap, whole when it fits a follow-up comment with room to spare."""
+    row = comment_text([finding_line(issue, withheld=withheld)])
+    if size_of(row) > more_findings.ROW_BYTES:
+        row = (shortened_finding(issue, more_findings.ROW_BYTES, withheld)
+               or comment_text([finding_line(issue, compact=True, shorten_path=True, withheld=withheld)]))
+    return row.removesuffix("\n")
 
 
 def findings_option(value):
@@ -2361,6 +2400,14 @@ def execute_review(args, verification_resources):
         report["verification"] = {"state": "unavailable", "before": before}
         comparison = context.verification_comparison(base_checkout, checkout, patch_base, change.head)
         check, size, summarized = fit_verification(findings, files, left, comparison, model=args.model)
+        unchecked, planned = [], caps[first_tier] * len(completed)
+        if check is None and len(findings) > planned:
+            # Verification is planned for as many findings as the passes asked for. When more do not fit,
+            # the most severe of that many are verified as before and the rest are shown unverified.
+            ranked = sorted(findings, key=severity.rank)
+            findings, unchecked = ranked[:planned], ranked[planned:]
+            before = report["verification"]["before"] = len(findings)
+            check, size, summarized = fit_verification(findings, files, left, comparison, model=args.model)
         reclaimed = None
         if check is None and guidance_tokens:
             # Guidance is optional and verification is not. When the findings' verification fits only in
@@ -2402,6 +2449,9 @@ def execute_review(args, verification_resources):
                 report["verification"] = {"state": "filtered", "before": before, "after": len(findings)}
         if report["verification"]["state"] == "unavailable":
             findings = [dict(finding, verification_status="unverified") for finding in findings]
+        if unchecked:
+            report["verification"]["unchecked"] = len(unchecked)
+            findings = [*findings, *(dict(finding, verification_status="unverified") for finding in unchecked)]
     # Recorded once every pass has settled what guidance it sent, so the digest names only rules
     # each completed pass actually carried.
     if "review_revisions" in report and review_rules.settled(rule_report):
@@ -2414,7 +2464,6 @@ def execute_review(args, verification_resources):
     findings.sort(key=severity.rank)
     cap = caps[tier]
     if len(findings) > cap:
-        report["omitted_findings"] = len(findings) - cap
         deep_order = {}
         for index, issue in enumerate(deep_findings):
             deep_order.setdefault(engine.finding_key(issue), index)
@@ -2423,7 +2472,10 @@ def execute_review(args, verification_resources):
         ranked = sorted(findings, key=lambda issue: (severity.rank(issue),
                                                      deep_order.get(engine.finding_key(issue), len(deep_order))))
         selected_keys = {engine.finding_key(issue) for issue in ranked[:cap]}
-        findings = [issue for issue in findings if engine.finding_key(issue) in selected_keys]
+        # The rest are shown too, after them: in the summary's "More findings" and its follow-up comments,
+        # never as a line comment.
+        findings = ([issue for issue in findings if engine.finding_key(issue) in selected_keys]
+                    + [dict(issue, beyond_cap=True) for issue in ranked[cap:]])
     model_findings = findings
     if carried:
         # Earlier findings on files whose change is byte for byte what that review saw. They follow the

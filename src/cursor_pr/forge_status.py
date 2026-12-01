@@ -116,10 +116,20 @@ def attribution(value):
     return "\n\n" + footer_line(receipt) if isinstance(receipt, dict) and "agent_version" in receipt else ""
 
 
+def limit_note(value):
+    """Fixed text and counts, when the model findings are more than GitHub's annotation limit."""
+    count = len(value["findings"])
+    if count <= ANNOTATIONS:
+        return ""
+    return (f"\n\nAnnotations mark the first {ANNOTATIONS} model findings by severity; the review comment "
+            f"lists all {count}.")
+
+
 def github(value, url, title, detail, head, *, withheld=(), external_id=None):
     body = {"name": NAME, "head_sha": head, "status": "completed",
             "conclusion": "success" if value["state"] in COMPLETE else "failure", "details_url": url,
-            "output": {"title": title, "summary": f"Assay PR Agent review of {head}\n\n{detail}{attribution(value)}",
+            "output": {"title": title, "summary": f"Assay PR Agent review of {head}\n\n{detail}{limit_note(value)}"
+                                                  f"{attribution(value)}",
                        "annotations": annotations(value, withheld=withheld)}}
     if external_id is not None:
         body["external_id"] = external_id  # Lets a failed rerun tell its own check from another review's.
