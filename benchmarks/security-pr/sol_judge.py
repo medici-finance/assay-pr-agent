@@ -13,8 +13,10 @@ import uuid
 from secprbench.judge.runner import SYSTEM_PROMPT, judge_run
 from secprbench.harnesses.codex.__main__ import startup_options
 
+from rig import PILOT_SHA
+
 MODEL = "gpt-6.2-sol"
-PILOT_SHA = "1261702185d7a1a197f1ea82856fc6c9db575b4f73f38018ba5940faec8a1db4"
+
 
 
 def main(login_dir):

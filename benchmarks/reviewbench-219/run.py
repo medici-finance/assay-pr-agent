@@ -1,5 +1,6 @@
 """Replay both tiers on frozen public PRs. Each PR has a disposable checkout."""
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -71,7 +72,16 @@ def review(index):
                 stop.set()
                 raise RuntimeError(f"case {index}, tier {tier} failed; see receipt")
 
-indices = list(range(1,len(cases))) if sys.argv[1:]==["--remaining"] else ([int(i) for i in sys.argv[1:]] if len(sys.argv)>1 else list(range(len(cases))))
+args = sys.argv[1:]
+indices = range(1, len(cases)) if args == ["--remaining"] else ([int(i) for i in args] if args else range(len(cases)))
+indices = list(dict.fromkeys(indices))
+if not all(0 <= index < len(cases) for index in indices):
+    sys.exit("case index outside frozen roster")
+lock = (root / "review.lock").open("a")
+try:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit("a reviewer is already using this run directory")
 with ThreadPoolExecutor(max_workers=3) as pool:
     futures = {pool.submit(review,i):i for i in indices}
     for f in as_completed(futures):

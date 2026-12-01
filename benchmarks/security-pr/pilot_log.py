@@ -8,6 +8,7 @@ from pathlib import Path
 
 from secprbench.report.runs import read_run
 from ledger import summarize
+from rig import PILOT_SHA
 
 TOKEN_KEYS = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens")
 
@@ -36,6 +37,11 @@ def validate_judge(verdict, matched, reports):
         raise ValueError("missing completed Sol judge receipt")
     if not reports and (matched or verdict.get("verification_method") != "empty-output"):
         raise ValueError("invalid empty judgment")
+
+
+def assignment_usage(receipts, key):
+    values = [(r.get("usage") or {}).get(key) for r in receipts]
+    return sum(values) if all(type(v) is int for v in values) else None
 
 
 def reviewer_receipt(run, record, judged):
@@ -69,6 +75,7 @@ def main():
     official = read_run(run)
     judge = read(run / "judge_summary.json")
     if not (check["passed"] and check["execution"]["image_id"] == meta["harness_image_id"]
+            and meta["roster_sha256"] == PILOT_SHA and meta["model"] == "gpt-6.2-sol"
             and summary["assigned"] == len(meta["tasks"]) == 28 and summary["pending"] == 0
             and not judge["errors"] and all(v["completed"] and not v["error"] for v in judge["evals"].values())
             and summary["judged"] + summary["failed"] == 28):
@@ -95,8 +102,8 @@ def main():
                                 files=meter.get("changed_files"), omitted=meter.get("omitted_files"),
                                 reviewable=meter.get("reviewable"), estimated_input=meter.get("estimated_input"),
                                 calls=meter.get("calls"), **{k: usage.get(k) for k in TOKEN_KEYS},
-                                judge_calls=len(judged), judge_input=sum((m["usage"] or {}).get("input_tokens", 0) for m in judged),
-                                judge_output=sum((m["usage"] or {}).get("output_tokens", 0) for m in judged)))
+                                judge_calls=len(judged), judge_input=assignment_usage(judged, "input_tokens"),
+                                judge_output=assignment_usage(judged, "output_tokens")))
     if sum(r["judge_calls"] for r in assignments) != len(judge_files):
         raise ValueError("judge receipt attribution mismatch")
     report = dict(summary, judge_model=meta["model"], judge_effort="high", judge_rubric=judge["prompt_version"],
@@ -108,6 +115,9 @@ def main():
                  target_match_f1=2 * hits / (predictions + positives))
     report.update(proxy)
     if args.prior_run:
+        prior_meta = read(args.prior_run / "manifest.json")
+        if prior_meta["roster_sha256"] != PILOT_SHA or prior_meta["model"] != meta["model"]:
+            raise ValueError("excluded setup run does not match the pilot")
         prior = [read(p) for p in args.prior_run.glob("*/out/assay-usage.json")]
         report["excluded_setup_attempt"] = totals(prior)
         prior_records = [read(p) for p in args.prior_run.glob("*/record.json")]

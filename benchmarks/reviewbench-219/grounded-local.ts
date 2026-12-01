@@ -31,7 +31,8 @@ async function ask(prompt:string):Promise<any> {
   });
   const result=JSON.parse(response);
   save(path.join(root, "judge-attempts", crypto.randomUUID()+".json"), {
-    fingerprint, model: "gpt-6.2-sol", usage: result.usage
+    fingerprint, model: "gpt-6.2-sol", usage: result.usage,
+    metering: ["input_tokens","output_tokens"].every(k=>Number.isInteger(result.usage?.[k])) ? "reported" : "incomplete"
   });
   return { ...result, cache };
 }

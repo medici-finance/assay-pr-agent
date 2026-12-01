@@ -44,3 +44,15 @@ class OfflineRegressions(unittest.TestCase):
                     verify_results.regular()
                 with self.assertRaises(ValueError):
                     verify_results.security()
+
+    def test_missing_published_token_field(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dest = root / "reviewbench-219/results"
+            shutil.copytree(verify_results.ROOT / "reviewbench-219/results", dest)
+            scores = dest / "results.json"
+            body = json.loads(scores.read_bytes())
+            del body["tiers"]["regular"]["reported_tokens"]["output_tokens"]
+            scores.write_text(json.dumps(body))
+            with patch.object(verify_results, "ROOT", root), self.assertRaises(KeyError):
+                verify_results.regular()

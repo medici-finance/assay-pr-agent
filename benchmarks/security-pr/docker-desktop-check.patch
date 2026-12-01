@@ -1,6 +1,6 @@
 --- a/secprbench/sandbox/check.py
 +++ b/secprbench/sandbox/check.py
-@@ -83,6 +83,30 @@
+@@ -83,6 +83,35 @@
 
 
  @contextmanager
@@ -11,6 +11,8 @@
 +            listener.listen(8)
 +            yield listener.getsockname()[1]
 +        return
++    import select
++
 +    # The Docker bridge belongs to the Linux VM. Bind only that address.
 +    name = f"secprbench-gateway-control-{run_id}"
 +    command = ["docker", "run", "--rm", "-i", "--name", name, "--network", "host",
@@ -20,10 +22,13 @@
 +               "s.listen(8); print(s.getsockname()[1]); sys.stdin.read()", gateway]
 +    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as listener:
 +        try:
++            if not select.select([listener.stdout], [], [], 30)[0]:
++                raise TimeoutError("Docker gateway listener did not become ready")
 +            port = int(listener.stdout.readline())
 +            yield port
 +        finally:
 +            listener.stdin.close()
++            listener.kill()
 +            subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=30)
 +
 +
@@ -31,7 +36,7 @@
  def _private_targets(network: str, image: str, run_id: str):
      """Prove a listening host and sibling are reachable before applying policy.
 
-@@ -92,10 +116,7 @@
+@@ -92,10 +121,7 @@
      config = _inspect(network, "network")
      gateway = next(item["Gateway"] for item in config["IPAM"]["Config"] if item.get("Gateway"))
      peer_name = f"secprbench-probe-peer-{run_id}"

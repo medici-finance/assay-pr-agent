@@ -1,7 +1,7 @@
 from pathlib import Path
 import tempfile
 import unittest
-from pilot_log import reviewer_receipt, totals, validate_judge
+from pilot_log import assignment_usage, reviewer_receipt, totals, validate_judge
 
 
 class Publication(unittest.TestCase):
@@ -34,3 +34,9 @@ class Publication(unittest.TestCase):
             out.mkdir()
             (out / "assay-usage.json").write_text('{"calls": 1}')
             self.assertEqual(reviewer_receipt(run, record, True)[1], {"calls": 1})
+
+
+    def test_per_assignment_missing_usage(self):
+        self.assertEqual(assignment_usage([], "input_tokens"), 0)
+        self.assertIsNone(assignment_usage([{"usage": {"output_tokens": 3}}], "input_tokens"))
+        self.assertIsNone(assignment_usage([{"usage": None}, {"usage": {"input_tokens": 1}}], "input_tokens"))

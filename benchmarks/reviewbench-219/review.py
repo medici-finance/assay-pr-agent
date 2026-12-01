@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import sys
 import time
+import uuid
 from unittest.mock import patch
 
 from cursor_pr import bench, cli, engine
@@ -43,6 +44,8 @@ with patch.object(sys, "argv", args), patch.object(engine, "login_env", subscrip
 report = json.loads(output.getvalue())
 report.update(benchmark={"model": model, "provider": "Codex CLI", "authentication": "ChatGPT subscription",
                          "requested_tier": tier, "assay_commit": "14d0db62bfb9", "elapsed_seconds": round(time.monotonic()-started, 2)})
+# Preserve each provider attempt, including a returned failure before a later retry.
+save(root / tier / "attempts" / key / (uuid.uuid4().hex + ".json"), report)
 save(root / tier / "receipts" / (key + ".json"), report)
 status = report.get("state")
 # A deterministic budget abstention is a real reviewer outcome on this PR.

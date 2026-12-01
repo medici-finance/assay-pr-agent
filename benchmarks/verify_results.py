@@ -36,9 +36,10 @@ def regular():
         published = summary["tiers"][tier]
         verify(total(selected, "findings"), published["paired_findings"], "findings")
         verify(total(selected, "calls"), published["paired_model_calls"], "calls")
-        for key, value in published["reported_tokens"].items():
-            verify(total(selected, key), value, key)
-        for severity, scores in published["grounded"].items():
+        for key in ("input_tokens", "cached_input_tokens", "output_tokens"):
+            verify(total(selected, key), published["reported_tokens"][key], key)
+        for severity in ("all", "high", "medium", "low"):
+            scores = published["grounded"][severity]
             for key in ("matchedTP", "matched", "coveredTP", "goldenTP"):
                 verify(total(selected, f"{severity}_{key}"), scores[key], key)
             p = scores["matchedTP"] / scores["matched"]
