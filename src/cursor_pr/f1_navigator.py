@@ -137,7 +137,7 @@ class Navigator:
             self.env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = '"' + ''.join(
                 f"\\{byte:03o}" for byte in objects.removesuffix(b"\n")) + '"'
         discovered = self.small("-C", str(Path(repo).resolve()), "rev-parse", "--absolute-git-dir")
-        self.command.extend(["--git-dir="+os.fsdecode(discovered.rstrip(b"\n"))])
+        self.command.extend(["--git-dir="+os.fsdecode(discovered.removesuffix(b"\n"))])
         self.trees = {"base": revision(base), "head": revision(head)}
         for oid in self.trees.values():
             if self.small("cat-file", "-t", oid).strip() != b"commit":
@@ -289,9 +289,15 @@ class Navigator:
                     more = seen
                     break
                 if seen >= offset:
+                    snippet = hit[0]
+                    while context_from > 1 and snippet and snippet[0] & 0xc0 == 0x80:
+                        snippet = snippet[1:]
+                        context_from += 1
+                    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                    text = decoder.decode(snippet, final=context_from - 1 + len(snippet) >= hit[1])
                     matches.append({"path":os.fsdecode(p[0][len(tree)+1:]), "line":int(line[0]),
                                     "column":int(col[0]), "text_from_column":context_from,
-                                    "text":hit[0].decode("utf-8","replace")})
+                                    "text":text})
                 seen += 1
         return {"revision":tree, "matches":matches, "next_offset":more}
 
@@ -367,7 +373,7 @@ def serve(nav, requests, output, diff_log):
             payload = result.get("result") or {}
             if isinstance(params, dict) and params.get("name") == "diff" and payload.get("isError") is False:
                 page = json.loads(payload["content"][0]["text"])
-                if page["rows"] and page["path"] not in served:
+                if page["path"] not in served and any(row["text"] for row in page["rows"]):
                     with open(diff_log, "a", encoding="utf-8") as log:
                         log.write(json.dumps(page["path"]) + "\n")
                     served.add(page["path"])

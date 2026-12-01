@@ -44,6 +44,8 @@ assert "old" in data[2]["content"][0]["text"] and "new" in data[3]["content"][0]
 failed = pathlib.Path(os.environ["HOME"], "fail-contracts").exists() and "Independent contract" in prompt
 print(json.dumps({"type":"item.completed","item":{"type":"mcp_tool_call","server":"repo","tool":"diff",
                   "status":"completed","arguments":{"path":"x.py"},"result":data[1]}}))
+if is_contracts and (options / "missing-usage").exists():
+    sys.exit(1)
 print(json.dumps({"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":20,"output_tokens":7}}))
 if failed:
     sys.exit(1)
@@ -180,13 +182,15 @@ class F1Tests(unittest.TestCase):
         import sys
         import time
         marker = self.root / "survived"
-        child = "import pathlib,sys,time;time.sleep(1.3);pathlib.Path(sys.argv[1]).touch()"
+        child = ("import pathlib,sys,time;marker=pathlib.Path(sys.argv[1]);"
+                 "marker.with_suffix('.started').touch();time.sleep(2);marker.touch()")
         launcher = "import subprocess,sys,time;subprocess.Popen(sys.argv[1:]);time.sleep(30)"
-        with patch.object(f1, "PASS_SECONDS", 0.5), tempfile.TemporaryFile() as events:
+        with patch.object(f1, "PASS_SECONDS", 1), tempfile.TemporaryFile() as events:
             status = f1.run_provider(self.root, [sys.executable, "-c", launcher, sys.executable, "-c", child,
                                                 str(marker)], "", os.environ.copy(), events)
             self.assertNotEqual(status, 0)
-        time.sleep(1.4)
+        self.assertTrue(marker.with_suffix(".started").exists())
+        time.sleep(2.1)
         self.assertFalse(marker.exists())
 
     def test_file_to_directory_has_exact_diff_even_with_glob_characters(self):
@@ -234,11 +238,39 @@ class F1Tests(unittest.TestCase):
             with self.assertRaises(BrokenPipeError):
                 f1_navigator.serve(nav, [json.dumps(call)], Disconnected(), log)
             self.assertFalse(log.exists())
+            call["params"]["arguments"]["column"] = 10000
+            f1_navigator.serve(nav, [json.dumps(call)], io.StringIO(), log)
+            self.assertFalse(log.exists())
             class LookupOnly(dict):
                 def __iter__(self):
                     raise AssertionError("rebuilding entire inventory for one page")
             nav.changes = LookupOnly(nav.changes)
             self.assertEqual(nav.call("list_changed", {"limit":1})["changes"][0]["path"], "x.py")
+
+    def test_missing_usage_is_a_subtotal(self):
+        os.environ["REVIEW_F1_ENABLED"] = "1"
+        profile = self.root / "login/codex"
+        profile.mkdir(parents=True)
+        (profile / "missing-usage").touch()
+        code, report = self.call()
+        self.assertEqual(code, 2)
+        self.assertEqual(report["missing_usage_passes"], ["contracts"])
+        self.assertEqual(report["model_usage"]["input_tokens"], 100)
+        with patch.object(cli, "post_comment") as posted:
+            cli.publish("acme/repo#1", report["head"], report)
+        self.assertIn("Reported subtotal only (missing usage for contracts)", posted.call_args.args[3])
+
+    def test_search_snippet_is_exact_in_bare_repo_with_newline(self):
+        line = "€" * 100 + "needle" + "€" * 400
+        (self.repo / "x.py").write_text(line + "\n")
+        self.git("commit", "-qam", "unicode")
+        bare = self.root / "bare\n"
+        subprocess.run(["git", "clone", "-q", "--bare", str(self.repo), str(bare)], check=True)
+        with contextlib.closing(f1_navigator.Navigator(bare, self.base, self.git("rev-parse", "HEAD"), str(self.root))) as nav:
+            hit = nav.call("search", {"query": "needle"})["matches"][0]
+            self.assertIn("needle", hit["text"])
+            self.assertNotIn("\ufffd", hit["text"])
+            self.assertTrue(line.encode()[hit["text_from_column"] - 1:].startswith(hit["text"].encode()))
 
     def test_settings_and_saved_setup(self):
         field = next(field for field in settings.FIELDS if field["name"] == "REVIEW_F1_ENABLED")

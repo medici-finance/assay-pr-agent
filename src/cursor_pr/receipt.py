@@ -158,6 +158,7 @@ def build(report):
         "model_calls": decisive.get("model_invocations", report.get("model_invocations")),
         "cache_hit": report.get("cache_hit"),
         "cached_passes": cached_passes,
+        **({"missing_usage_passes": report["missing_usage_passes"]} if report.get("missing_usage_passes") else {}),
         "estimated_input_tokens": report["estimated_input_tokens"],
         "max_input_tokens": report["max_input_tokens"],
         "prompt_limit": prompt_limit,
@@ -228,6 +229,9 @@ def render(receipt):
                     ("cache_write", "cache write"), ("output", "output"))
     if usage:
         head += "; the CLI reported " + " and ".join(f"{usage[key]:,} {label}" for key, label in usage_labels if key in usage) + " tokens"
+    if missing := receipt.get("missing_usage_passes"):
+        head += (". Reported subtotal only" if usage else ". Token usage unavailable")
+        head += " (missing usage for " + ", ".join(missing) + ")"
     coverage = receipt["coverage"]
     if "diff_paths_opened" in receipt:
         foot = f"Coverage: opened diffs for {receipt['diff_paths_opened']} of {receipt['changed']} changed paths."

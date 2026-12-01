@@ -8,7 +8,7 @@ import signal
 import sys
 import tempfile
 
-from . import engine, f1_navigator, monthly_budget, policy, providers, severity, supervise
+from . import engine, f1_navigator, monthly_budget, policy, providers, receipt, severity, supervise
 from .login import auth_mode, login_directory, login_env
 from .setup import saved_integer, state_dir
 from .source import ReviewError, valid_sha
@@ -205,6 +205,10 @@ def run(args, change, checkout, target, *, before_call, note_models):
             row["unopened"] = len(paths - opened)
             seen.update(opened)
         report["model_invocations"] = sum(row["model_invocations"] for row in report["passes"])
+        report["missing_usage_passes"] = [
+            row["name"] for row in report["passes"] if row["model_invocations"]
+            and not {"input", "output"} <= receipt.usage_totals(row.get("model_usage")).keys()
+        ]
         samples = [row["model_usage"] for row in report["passes"] if row.get("model_usage")]
         if samples:
             report["model_usage"] = {key: sum(s.get(key, 0) for s in samples)
