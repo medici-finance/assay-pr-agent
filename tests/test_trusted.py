@@ -370,6 +370,11 @@ class RecipeTests(unittest.TestCase):
     def test_loops_merge_only_what_a_trusted_author_wrote(self):
         section = self.section("AGENTS.md", "## Trusted submitters")
         self.assertIn("A loop must never post `/admit`", section)
+        # Scoped: a trusted author's PR description may be kept up to date, as AGENTS.md requires elsewhere.
+        self.assertNotIn("must never edit an item's title or body", section)
+        self.assertIn("A loop must not edit the title or body of an issue, or of a pull request whose author is "
+                      "not on the trusted list", section)
+        self.assertIn("`REVIEW_TRUSTED_FILE=<path> python3 ci/trusted.py ...`", section)
         self.assertIn("must not merge a pull request unless the check printed `author trusted: yes`", section)
         self.assertIn("`GH_HOST=github.com gh pr merge <N> --repo <owner/repo> --match-head-commit <head>`", section)
 
