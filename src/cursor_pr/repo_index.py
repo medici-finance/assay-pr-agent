@@ -465,6 +465,16 @@ def revive(db, objects, deadline):
 
 
 def delete_dead_postings(db, blob):
+    """One bounded step, inside the caller's write transaction. The marker is checked again
+    here, under the lock: another build may have revived and republished the blob since the
+    caller looked, and then its postings are live and must stay."""
+    if not db.execute("SELECT 1 FROM dead_blobs WHERE lang=? AND oid=?", blob).fetchone():
+        return
+    # Republished: a build writes the `blobs` row (with every posting) in the same transaction
+    # as the `files` rows that use it, and only after this marker is gone.
+    if db.execute("SELECT 1 FROM blobs WHERE lang=? AND oid=?", blob).fetchone():
+        db.execute("DELETE FROM dead_blobs WHERE lang=? AND oid=?", blob)  # in use again: not dead
+        return
     gone = db.execute("""DELETE FROM postings WHERE (lang, oid, term, line, kind) IN
                          (SELECT lang, oid, term, line, kind FROM postings WHERE lang=? AND oid=? LIMIT ?)""",
                       (*blob, POSTINGS_PER_STEP)).rowcount
