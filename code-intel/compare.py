@@ -213,6 +213,16 @@ def evidence_location(item):
     return (match[1], match[2], int(match[3])) if match else (None, None, None)
 
 
+def ask_scip(ci, status, sha, queries, timing):
+    """SCIP's answers to queries. A head SCIP could not index answers each one not_indexed, so its
+    questions stay in the comparison with the current answer, which may be the only one."""
+    if status["state"] != "ready":
+        return [{"ms": 0, "result": {"status": "not_indexed"}} for _ in queries]
+    load, answers = ci.query(sha, queries)
+    timing["scip_load_ms"] = load["load_ms"]
+    return answers
+
+
 def compare_merge(args, ci, merge):
     _lines.clear()  # file lines are cached per merge only
     checkout = Path(args.checkout)
@@ -246,9 +256,6 @@ def compare_merge(args, ci, merge):
     timing["scip"] = {"state": status["state"], "wall_s": status["wall_seconds"],
                       "indexers": [{k: r.get(k) for k in ("language", "state", "seconds", "bytes", "documents", "peak_rss")}
                                    for r in status.get("indexers", [])]}
-    if status["state"] != "ready":
-        return [], timing
-
     questions, queries = [], []
 
     def ask(question, *qs):
@@ -335,8 +342,7 @@ def compare_merge(args, ci, merge):
                                        "ms": (time.monotonic() - start) * 1000}
             ask(question, *({"kind": "enclosing", "path": f.path, "line": number} for number in added))
 
-    load, answers = ci.query(head, queries)
-    timing["scip_load_ms"] = load["load_ms"]
+    answers = ask_scip(ci, status, head, queries, timing)
     rows, at = [], 0
     followups = []
     for question, count in questions:
@@ -405,8 +411,6 @@ def compare_calls(args, ci, sha, count):
     timing["scip"] = {"state": status["state"], "wall_s": status["wall_seconds"],
                       "indexers": [{k: r.get(k) for k in ("language", "state", "seconds", "bytes", "documents", "peak_rss")}
                                    for r in status.get("indexers", [])]}
-    if status["state"] != "ready":
-        return [], timing
     # The directories the worker skips (code-intel/indexers.go): anywhere, or only at the top.
     anywhere = {".git", "node_modules", "__pycache__", ".venv", "venv", ".tox", "testdata"}
     at_top = {"dist", "build", "target", "vendor", "third_party"}
@@ -436,8 +440,7 @@ def compare_calls(args, ci, sha, count):
     for path, number, name, col, text in chosen:
         rows.append({"type": "definition", "path": path, "line": number, "term": name, "text": text, "head": sha})
         queries.append({"kind": "definition", "path": path, "line": number, "column": col})
-    load, answers = ci.query(sha, queries)
-    timing["scip_load_ms"] = load["load_ms"]
+    answers = ask_scip(ci, status, sha, queries, timing)
     for row, answer in zip(rows, answers):
         res = answer["result"]
         row["scip"] = {"status": res["status"], "symbol": res.get("symbol"), "external": res.get("external"),

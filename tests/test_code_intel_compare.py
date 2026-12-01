@@ -163,6 +163,18 @@ class MergeTests(unittest.TestCase):
         guards = [r for r in rows if r.get("kind") == "guard"]
         self.assertEqual([(g["term"], g["line"], g["scip_enclosing"]["status"]) for g in guards], [("helper", 1, "ok")])
 
+    def test_a_head_scip_could_not_index_keeps_its_rows(self):
+        # The current answer may be the only one: the rows stay, with SCIP's answer not_indexed.
+        for run, sha in ((compare.compare_merge, self.merge), (lambda *a: compare.compare_calls(*a, 5), self.merge)):
+            ci = self.code_intel("failed")
+            rows, timing = run(self.args, ci, sha)
+            definitions = [r for r in rows if r["type"] == "definition" and r["term"] == "helper"]
+            self.assertTrue(definitions, rows)
+            self.assertEqual(definitions[0]["scip"]["status"], "not_indexed")
+            self.assertEqual(definitions[0]["current"]["locations"], [("a.py", 1)])
+            self.assertEqual(timing["scip"]["state"], "failed")
+            ci.query.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
