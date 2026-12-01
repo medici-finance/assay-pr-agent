@@ -281,21 +281,16 @@ def local(root, head, tool, path, cache, *, timeout=90, offline=False):
         return result
 
 
-# Seconds one recovery of an unprofiled head scan (rescan and base scan) may spend.
-RECOVERY_SECONDS = 30
-
-
-def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, head=""):
+def compare_base(checks, files, head_root, base_root, base, cache, deadline):
     """Compare diagnostic inventories from identical scanner profiles, preserving all head evidence.
 
-    Local head scans without a profile need a rescan to be compared. They come last, each capped at
-    RECOVERY_SECONDS, so a slow recovery never costs a profiled file its comparison.
+    The head is never scanned again here. A head scan without a profile, or one whose profile moved
+    before the base scan (an advisory refresh in between), keeps its findings with the baseline
+    unavailable; a later review, once the archive is stable, compares it. The only scan this starts is
+    the base scan, and only while the static-check deadline has time left.
     """
     files = {file.path: file for file in files}
-    def recovery(item):
-        return item[1]["source"] == "local" and not item[1].get("profile")
-
-    for (tool, path), check in sorted(checks.items(), key=lambda item: (recovery(item), item[0])):
+    for (tool, path), check in sorted(checks.items()):
         if check["state"] != "complete" or not check["findings"]:
             continue
         check["comparison"] = "unavailable"
@@ -328,47 +323,14 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, 
             # scanners refuse anything but a regular file, so nothing was reported there before.
             baseline = []
         elif (entry.startswith((b"100644 blob ", b"100755 blob ")) and tool_for(old_path) == tool
-              and check["source"] == "local"):
-            # The head as compared. It replaces the check only once a baseline is in hand.
-            current = {"findings": check["findings"], "profile": check.get("profile")}
-            limit = deadline if current["profile"] else min(deadline, time.monotonic() + RECOVERY_SECONDS)
-
-            def rescan_head(expected=None):
-                # Scan the head again offline within the static-check budget. The rescan only aligns the
-                # snapshots: it is used only if it keeps every finding the head scan reported.
-                # Without a profile now (no scanner or advisory archive), a rescan could not help. The
-                # lookup can hash archives, so it waits for budget, which is measured again after it.
-                if not head or limit - time.monotonic() <= 0 or not scan_cache.profile(tool, cache):
-                    return False
-                # Measured after the profile lookup, which can hash archives: no scan starts past the limit.
-                remaining = limit - time.monotonic()
-                if remaining <= 0:
-                    return False
-                again = local(head_root, head, tool, path, cache, timeout=min(90, remaining), offline=True)
-                if (again["state"] != "complete" or not again.get("profile")
-                        or (expected and again["profile"] != expected)
-                        or Counter((r["rule"], r["message"], r["line"]) for r in check["findings"])
-                        - Counter((r["rule"], r["message"], r["line"]) for r in again["findings"])):
-                    return False
-                current.update(findings=again["findings"], profile=again["profile"])
-                return True
-
-            # A head scan without a profile: its refresh retry ran out of time, or another refresh raced it.
-            if not current["profile"] and not rescan_head():
-                continue
-            remaining = limit - time.monotonic()
+              and check["source"] == "local" and check.get("profile")):
+            remaining = deadline - time.monotonic()
             if remaining <= 0:
                 continue
             before = local(root, base, tool, old_path, cache, timeout=min(90, remaining), offline=True)
-            if before["state"] != "complete":
-                continue
-            # Another scan refreshed an advisory archive since the head was scanned: read both
-            # revisions against the same snapshot.
-            if before.get("profile") != current["profile"] and (not before.get("profile")
-                                                                or not rescan_head(before["profile"])):
+            if before["state"] != "complete" or before.get("profile") != check["profile"]:
                 continue
             baseline = before["findings"]
-            check["findings"], check["profile"] = current["findings"], current["profile"]
         else:
             # A CI artifact attests the head, but does not identify its rule set or advisory DB.
             continue
