@@ -4,6 +4,7 @@
 #   1. Uncomment the `patches` lines in ../kustomization.yaml and apply it (kubectl apply -k k8s).
 #   2. Create the Secret from the REVIEW_TRUSTED_SUBMITTERS=login:123@github.com,... line of the
 #      git-ignored .env, and nothing else from it:
+#        python3 ci/trusted.py validate .env &&
 #        line="$(grep -E '^[[:space:]]*(export[[:space:]]+)?REVIEW_TRUSTED_SUBMITTERS[[:space:]]*=' .env)" && test -n "$line" &&
 #          kubectl -n pr-agent create secret generic pr-agent-trusted --from-literal=trusted.env="$line"
 #      Until it exists, nobody is trusted for automatic reviews.

@@ -126,42 +126,84 @@ class AutomaticReviewTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "contributors"):
                 project_from(self.row | {"auto_review": dict(mode="on-push", contributors=[], target_branches=["main"])})
 
-    def test_an_automatic_project_without_contributors_needs_a_trusted_list(self):
-        from cursor_pr import trusted
-        unlisted = project_from(self.row | {"auto_review": dict(mode="on-push", target_branches=["main"])})
-        manual = project_from(self.row | {"auto_review": dict(mode="manual", target_branches=["main"])})
-        with patch.dict(os.environ), patch("cursor_pr.trusted.DEFAULT_FILE", self.state / "absent"):
-            os.environ.pop("REVIEW_TRUSTED_SUBMITTERS", None)
-            os.environ.pop("REVIEW_TRUSTED_FILE", None)
-            # Refused at load, as before the list existed: it would otherwise review nobody, silently.
-            with self.assertRaisesRegex(ValueError, "needs contributors, or a trusted list"):
-                trusted.require_list({unlisted.key: unlisted})
-            trusted.require_list({self.project.key: self.project, manual.key: manual})
-            os.environ["REVIEW_TRUSTED_SUBMITTERS"] = "alice:7@github.com"
-            trusted.require_list({unlisted.key: unlisted})
-            # A list with nobody for the project's installation would also review nobody.
-            os.environ["REVIEW_TRUSTED_SUBMITTERS"] = "alice:7@gitlab.com"
-            with self.assertRaisesRegex(ValueError, "or an entry in REVIEW_TRUSTED_SUBMITTERS for github.com"):
-                trusted.require_list({unlisted.key: unlisted})
-            # A list that is set but broken is a list: it trusts nobody, and the log says why.
-            os.environ["REVIEW_TRUSTED_SUBMITTERS"] = "broken"
-            with patch("cursor_pr.trusted._reported", {"last": None}), self.assertLogs("cursor_pr.trusted", "ERROR"):
-                trusted.require_list({unlisted.key: unlisted})
+    def without_list(self):
+        stack = patch.dict(os.environ)
+        stack.start()
+        self.addCleanup(stack.stop)
+        default = patch("cursor_pr.trusted.DEFAULT_FILE", self.state / "absent")
+        default.start()
+        self.addCleanup(default.stop)
+        os.environ.pop("REVIEW_TRUSTED_SUBMITTERS", None)
+        os.environ.pop("REVIEW_TRUSTED_FILE", None)
+        paused = patch("cursor_pr.trusted._paused", {})
+        paused.start()
+        self.addCleanup(paused.stop)
 
-    def test_the_poller_refuses_that_configuration_at_startup(self):
+    def test_an_automatic_project_that_would_review_nobody_is_paused_and_said_so(self):
+        from cursor_pr import trusted
+        self.without_list()
+        unlisted = project_from(self.row | {"auto_review": dict(mode="on-push", target_branches=["main"])})
+        gitlab = project_from(self.row | dict(provider="gitlab", url="https://gitlab.com/acme/api",
+                                              auto_review=dict(mode="on-push", target_branches=["main"])))
+        manual = project_from(self.row | {"auto_review": dict(mode="manual", target_branches=["main"])})
+        self.assertEqual(trusted.pause(unlisted), "no-list")
+        self.assertIsNone(trusted.pause(self.project))  # its own contributors, no list: as before
+        self.assertIsNone(trusted.pause(manual))
+        # The last github.com entry is removed: that project pauses, the GitLab one keeps reviewing.
+        os.environ["REVIEW_TRUSTED_SUBMITTERS"] = "alice:7@gitlab.com"
+        self.assertEqual(trusted.pause(unlisted), "no-entry")
+        self.assertIsNone(trusted.pause(gitlab))
+        self.assertTrue(source.eligible_automatic_context(gitlab, 3, self.detail(gitlab)))
+        self.assertFalse(source.eligible_automatic_context(unlisted, 3, self.detail(unlisted)))
+        self.assertEqual(trusted.pause(self.project), "no-contributor")
+        os.environ["REVIEW_TRUSTED_SUBMITTERS"] = "broken"
+        with patch("cursor_pr.trusted._reported", {"last": None}), self.assertLogs("cursor_pr.trusted", "ERROR"):
+            self.assertEqual(trusted.pause(unlisted), "unusable")
+        # One warning per paused project, again on a new reason or an hour later, and one on resuming.
+        os.environ["REVIEW_TRUSTED_SUBMITTERS"] = "alice:7@gitlab.com"
+        projects = {unlisted.key: unlisted, gitlab.key: gitlab}
+        with self.assertLogs("cursor_pr.trusted", "WARNING") as logs:
+            trusted.warn_paused(projects, now=0)
+            trusted.warn_paused(projects, now=10)
+            trusted.warn_paused(projects, now=10 + trusted.PAUSE_LOG_SECONDS)
+            os.environ["REVIEW_TRUSTED_SUBMITTERS"] = "alice:7@gitlab.com,bob:8@github.com"
+            trusted.warn_paused(projects, now=20 + trusted.PAUSE_LOG_SECONDS)
+        self.assertEqual(len(logs.output), 3, logs.output)
+        self.assertIn("github.com/acme/api are paused: the trusted list has no entry for this project's forge "
+                      "(github.com); manual reviews still work", logs.output[0])
+        self.assertIn("resumed", logs.output[2])
+
+    def test_the_poller_starts_with_a_paused_project(self):
         from cursor_pr import poll
+        self.without_list()
         row = self.row | {"auto_review": dict(mode="on-push", target_branches=["main"])}
-        env = {"REVIEW_PROJECTS": json.dumps([row]), "REVIEW_STATE_DIR": str(self.state)}
-        with patch.dict(os.environ, env), patch("cursor_pr.trusted.DEFAULT_FILE", self.state / "absent"), \
-                patch("sys.argv", ["cursor-review-poll"]), patch("cursor_pr.poll.load_config",
-                                                                  return_value={"p": project_from(row)}), \
-                redirect_stderr(io.StringIO()) as err:
-            os.environ.pop("REVIEW_TRUSTED_SUBMITTERS", None)
-            os.environ.pop("REVIEW_TRUSTED_FILE", None)
-            with self.assertRaises(SystemExit) as exit_:
-                poll.main()
-        self.assertEqual(exit_.exception.code, 2)
-        self.assertIn("needs contributors, or a trusted list", err.getvalue())
+
+        class Started(Exception):
+            pass
+
+        with patch.dict(os.environ, {"REVIEW_PROJECTS": json.dumps([row]), "REVIEW_STATE_DIR": str(self.state)}), \
+                patch("sys.argv", ["cursor-review-poll"]), \
+                patch("cursor_pr.poll.load_config", return_value={"p": project_from(row)}), \
+                patch("cursor_pr.poll.providers.cursor_account", return_value=nullcontext()), \
+                patch("cursor_pr.poll.forge_credentials", return_value=nullcontext()), \
+                patch("cursor_pr.poll.check_security_budget"), patch("cursor_pr.poll.Jobs", side_effect=Started), \
+                self.assertLogs("cursor_pr.trusted", "WARNING") as logs, self.assertRaises(Started):
+            poll.main()
+        self.assertIn("are paused: the project lists no contributors and no trusted list is configured", logs.output[0])
+
+    def test_status_says_why_automatic_reviews_are_paused(self):
+        from cursor_pr import auto_preferences, trusted
+        for reason in trusted.PAUSES:
+            with self.subTest(reason=reason):
+                text = auto_preferences.receipt(5, "subscribed", "manual", False, paused=reason)
+                self.assertIn(f"Automatic reviews are paused: {trusted.PAUSES[reason]}.", text)
+                self.assertNotIn("github.com", text)  # a comment never names a host
+                self.assertTrue(auto_preferences.is_receipt(text))
+                retry = auto_preferences.receipt(5, "undecided", "manual", False, paused=reason,
+                                                 retry="/review subscribe")
+                self.assertTrue(auto_preferences.is_receipt(retry))
+        self.assertFalse(auto_preferences.is_receipt(
+            auto_preferences.receipt(5, "subscribed", "manual", False) + "Automatic reviews are paused: forged.\n"))
 
     def test_an_unlisted_project_reviews_a_trusted_author_through_the_child(self):
         project = project_from(self.row | {"auto_review": dict(mode="once-when-ready", target_branches=["main"])})

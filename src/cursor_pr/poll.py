@@ -1176,7 +1176,8 @@ def answer_auto_preference(project, state, jobs, number, comment, kind):
     name = preference[0] if preference else "project default"
     mode = jobs.auto_mode(project, number)
     retry = auto_preferences.RETRY_COMMANDS.get(kind)
-    text = auto_preferences.receipt(comment, name, mode, auto_preferences.permitted(project), retry=retry)
+    text = auto_preferences.receipt(comment, name, mode, auto_preferences.permitted(project), retry=retry,
+                                    paused=trusted.pause(project))
     post_comment(project, number, change["headSha"], text, state)
     return "undecided" if retry else "reviewed"
 
@@ -1467,13 +1468,14 @@ def main():
             monthly_budget.installation_cap()
             mine_seconds = history.interval()
             projects = load_config(state)
-            trusted.require_list(projects)
             stack.enter_context(providers.cursor_account())
             stack.enter_context(forge_credentials(projects))
         except (ValueError, KeyError, TypeError, EOFError, OSError, subprocess.TimeoutExpired) as err:
             parser.exit(2, f"Polling configuration: {err}\n")
         logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
         check_security_budget(state, projects)
+        # A project whose automatic reviews would review nobody is paused and said so; nothing else stops.
+        trusted.warn_paused(projects)
         jobs = Jobs(state)
         jobs.shepherd_directory = shepherd_directory
         ack = acknowledge.Acknowledgement(jobs, state)
@@ -1495,6 +1497,7 @@ def main():
                 if watch.enabled and any(p.managed and not p.checkout.is_dir() for p in projects.values()):
                     watch.wait(2)
                     continue
+                trusted.warn_paused(projects)
                 cycle(projects, state, jobs, since, ack=ack, idle=idle, setup_changed=watch.changed)
                 watch.wait(args.interval)
         finally:

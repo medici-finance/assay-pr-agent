@@ -26,6 +26,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import time
 from urllib.parse import urlsplit
 
 NAME = "REVIEW_TRUSTED_SUBMITTERS"
@@ -215,18 +216,49 @@ def automatic_contributors(project, environ=None):
     return trusted if listed is None else listed & trusted
 
 
-def require_list(projects, environ=None):
-    """Refuse, as a configuration error, a project in an automatic mode that lists no contributors
-    while the trusted list has nobody for its installation: it would review nobody, without a word.
+# Why a project's automatic reviews are paused, as a fixed sentence a comment may carry: never a host.
+PAUSES = {
+    "no-list": "the project lists no contributors and no trusted list is configured",
+    "unusable": "the trusted list cannot be used",
+    "no-entry": "the trusted list has no entry for this project's forge",
+    "no-contributor": "none of the project's contributors is on the trusted list",
+}
+# How often a pause that lasts is logged again.
+PAUSE_LOG_SECONDS = 3600
+_paused = {}
 
-    A list that is set but cannot be used is not refused here: it trusts nobody, and says so in the log."""
+
+def pause(project, environ=None):
+    """The PAUSES key of why this automatic project reviews nobody, or None when it is not paused.
+
+    A paused project still polls and answers manual requests; only its automatic reviews wait."""
+    policy = project.auto_review
+    if policy.mode == "manual" or not policy.target_branches:
+        return None
     entries = submitters(environ)
+    if entries is None:
+        return "no-list" if policy.contributors is None else None
+    if not entries:
+        return "unusable"
+    if automatic_contributors(project, environ):
+        return None
+    return "no-entry" if policy.contributors is None else "no-contributor"
+
+
+def warn_paused(projects, environ=None, *, now=None):
+    """Log once for each project whose automatic reviews are paused, again when the reason changes or
+    every PAUSE_LOG_SECONDS while it lasts, and once when they resume. Called at startup and each cycle."""
+    now = time.monotonic() if now is None else now
     for key, project in projects.items():
-        if project.auto_review.mode == "manual" or project.auto_review.contributors is not None:
+        reason = pause(project, environ)
+        last = _paused.get(key)
+        if reason is None:
+            if last is not None:
+                del _paused[key]
+                log.warning("Automatic reviews of %s resumed", key)
             continue
-        if entries is None:
-            raise ValueError(f"{key}: auto_review mode {project.auto_review.mode} needs contributors, "
-                             f"or a trusted list in {NAME}")
-        if entries and not ids(project_installation(project), environ):
-            raise ValueError(f"{key}: auto_review mode {project.auto_review.mode} needs contributors, or an "
-                             f"entry in {NAME} for {project_installation(project)}")
+        if last is None or last[0] != reason or now - last[1] >= PAUSE_LOG_SECONDS:
+            _paused[key] = (reason, now)
+            detail = f" ({project_installation(project)})" if reason in ("no-entry", "no-contributor") else ""
+            log.warning("Automatic reviews of %s are paused: %s%s; manual reviews still work",
+                        key, PAUSES[reason], detail)

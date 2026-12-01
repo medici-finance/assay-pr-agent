@@ -3,6 +3,7 @@
 Usage: python3 ci/trusted.py check <login@github.com|id:numeric-id@installation>
        python3 ci/trusted.py item <owner/repo#N> [--expect-head SHA] [--expect-digest HEX]
        python3 ci/trusted.py digest <file.json>
+       python3 ci/trusted.py validate <dotenv file>
 
 Reads the operator's trusted list, REVIEW_TRUSTED_SUBMITTERS, from the environment or the local
 .env (see src/cursor_pr/trusted.py and AGENTS.md). Exits 0 when trusted, 1 when not, and 2 when
@@ -18,7 +19,8 @@ the digest of the title and body, and `author trusted: yes` when the author is o
 `author trusted: no, admitted` when a trusted person admitted the item. An admission grants
 automation, never a merge. A loop reads the item first, then passes what it read with
 `--expect-head` and `--expect-digest`; the answer is then 0 only if that is what was accepted, so
-an edit or a push between the read and the check, re-admitted or not, is refused. `digest` prints
+an edit or a push between the read and the check, re-admitted or not, is refused. `validate` reads a dotenv file with the reviewer's own reader and exits 0 only when it sets a
+usable list; it never prints an entry. `digest` prints
 the digest of a file holding the item's JSON as `gh issue view N --json title,body` or `gh pr view
 N --json title,body,headRefOid` prints it: sha256 of the UTF-8 JSON array [title, body], written
 without spaces and without escaping non-ASCII characters.
@@ -117,7 +119,8 @@ EDITS = """query($owner: String!, $name: String!, $number: Int!, $endCursor: Str
   }
 }"""
 USAGE = ("usage: trusted.py check <login@github.com|id:N@installation> | "
-         "trusted.py item <owner/repo#N> [--expect-head SHA] [--expect-digest HEX] | trusted.py digest <file.json>")
+         "trusted.py item <owner/repo#N> [--expect-head SHA] [--expect-digest HEX] | trusted.py digest <file.json> | "
+         "trusted.py validate <dotenv file>")
 
 
 class Undecided(Exception):
@@ -405,12 +408,18 @@ def options(argv):
 
 def main(argv):
     parsed = options(argv) if len(argv) >= 3 and argv[1] == "item" else None
-    if not (parsed or (len(argv) == 3 and argv[1] in ("check", "digest") and not argv[2].startswith("-"))):
+    if not (parsed or (len(argv) == 3 and argv[1] in ("check", "digest", "validate") and not argv[2].startswith("-"))):
         print(USAGE, file=sys.stderr)
         return 2
     try:
         if argv[1] == "digest":
             print(digest_file(argv[2]))
+            return 0
+        if argv[1] == "validate":
+            # The reviewer's own reader, on the file as it is: a recipe that copies the list elsewhere
+            # validates it first, so a duplicate or a malformed entry stops it.
+            entries = trusted.load({trusted.FILE: str(Path(argv[2]).resolve())})
+            print(f"valid: {len(entries)} entries")
             return 0
         entries = trusted_list()
         allowed, why = check(entries, argv[2]) if argv[1] == "check" else item(entries, *parsed)

@@ -327,11 +327,13 @@ class RecipeTests(unittest.TestCase):
     def test_the_kubernetes_recipe_stores_only_the_list_line_of_the_ignored_env(self):
         pattern = "'^[[:space:]]*(export[[:space:]]+)?REVIEW_TRUSTED_SUBMITTERS[[:space:]]*='"
         recipe = f'line="$(grep -E {pattern} .env)" && test -n "$line" &&'
+        validate = "python3 ci/trusted.py validate .env &&"
         for text in (self.section("README.md", "#### Trusted submitters"),
                      (ROOT / "k8s" / "opt-in" / "trusted-submitters.yaml").read_text()):
             with self.subTest(text=text[:40]):
                 self.assertNotIn("--from-file", text)
                 self.assertIn(recipe, text)
+                self.assertLess(text.index(validate), text.index(recipe))
                 self.assertIn('--from-literal=trusted.env="$line"', text)
         self.assertIn(".env", (ROOT / ".gitignore").read_text().splitlines())
         # The grep takes, from a .env with other settings, exactly the line in any form the reader
@@ -825,6 +827,22 @@ class TrustedScriptTests(unittest.TestCase):
         self.calls = []
         self.assertEqual(self.item()[0], 0)
         self.assertEqual(sum("issueOrPullRequest" in " ".join(call) for call in self.calls), 2)
+
+    def test_validate_uses_the_reviewers_reader_and_never_prints_an_entry(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / ".env"
+        for text, code in (("OTHER=1\nREVIEW_TRUSTED_SUBMITTERS=secret:1@github.com\n", 0),
+                           ("REVIEW_TRUSTED_SUBMITTERS=secret:1@github.com\nREVIEW_TRUSTED_SUBMITTERS=b:2@github.com\n", 2),
+                           ("REVIEW_TRUSTED_SUBMITTERS=secret:1@github.com,broken\n", 2),
+                           ("OTHER=1\n", 2), ("REVIEW_TRUSTED_SUBMITTERS=\n", 2)):
+            with self.subTest(text=text):
+                path.write_text(text)
+                code_, output = self.run_script("validate", str(path))
+                self.assertEqual(code_, code, output)
+                self.assertNotIn("secret", output)
+        self.assertEqual(self.run_script("validate", str(Path(tmp.name) / "missing"))[0], 2)
+        self.assertEqual(self.calls, [])
 
     def test_digest_refuses_a_file_it_cannot_read(self):
         tmp = tempfile.TemporaryDirectory()

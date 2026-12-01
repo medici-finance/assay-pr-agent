@@ -342,7 +342,7 @@ With a list:
 - The list follows the change's author, not the author of each commit on the branch. Anyone who can push to a pull request's branch already has write access to the base repository, which trusts them, or to the author's fork, which is the author's own responsibility.
 - Manual requests are not affected. Listed requesters can still ask for `/review`, `/review-mid`, `/review-max`, `/security-review` and `/visual-review` on any author's change, and an author outside `requester_ids` still cannot start one.
 - For an agent loop, a trusted person admits an untrusted issue with a comment that is exactly `/admit`. A pull request is admitted for one head commit only: submit `/admit` as a review, which GitHub records against the head, or comment `/admit <full commit ID>`. A plain `/admit` comment does not admit a pull request. A later change, closing or reopening included, lapses the admission.
-- An automatic mode (`on-push`, `once-when-ready`) on a project that omits `contributors` needs a trusted list. Without one, the reviewer refuses the configuration at startup, as it did before the list existed.
+- An automatic project that would review nobody is paused, not refused. That covers an `on-push` or `once-when-ready` project that omits `contributors` while there is no list, a list with no entry for its forge, an unusable list, or a contributors list with nobody on the trusted list. The reviewer still starts and still answers manual requests. Its other projects carry on. It logs one warning per paused project at startup, again when the reason changes or after an hour, and once when the project resumes. `/review status` on such a project says why its automatic reviews are paused, in a fixed sentence that names no host.
 
 Where the reviewer reads it:
 
@@ -360,6 +360,8 @@ The list is read again at every check, so a change to the file takes effect at t
   kubectl apply -k k8s
   # The git-ignored .env sets REVIEW_TRUSTED_SUBMITTERS=octocat:583231@github.com. Only that line goes into
   # the Secret, under the key trusted.env, so nothing else in .env reaches the cluster.
+  # The reviewer's own reader validates .env first: a duplicated or malformed line stops the recipe.
+  python3 ci/trusted.py validate .env &&
   line="$(grep -E '^[[:space:]]*(export[[:space:]]+)?REVIEW_TRUSTED_SUBMITTERS[[:space:]]*=' .env)" && test -n "$line" &&
     kubectl -n pr-agent create secret generic pr-agent-trusted --from-literal=trusted.env="$line"
   ```
