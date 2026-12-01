@@ -79,10 +79,10 @@ if [ "$run_suite" = 1 ]; then
     # running image so this also works with a remote Docker daemon.
     test_archive=$(mktemp)
     trap 'rm -f "$test_archive"' EXIT
-    tar --exclude='__pycache__' -cf "$test_archive" tests bench k8s ci/capture-prompt.py \
+    tar --exclude='__pycache__' -cf "$test_archive" tests bench k8s ci/capture-prompt.py ci/trusted.py \
         ci/smoke-laya.py ci/smoke-laya.sh ci/publish-image.sh ci/install-emulation.sh .github/workflows \
-        Dockerfile laya-service/Dockerfile compose.yaml compose.shepherd.yaml \
-        laya-service/cmd/laya-calibrate/questions.json
+        Dockerfile laya-service/Dockerfile compose.yaml compose.shepherd.yaml compose.trusted.yaml \
+        laya-service/cmd/laya-calibrate/questions.json .gitignore .dockerignore .env.example AGENTS.md README.md
 fi
 # Every check runs on every platform the push will publish, before any push. --pull never: the
 # platform's image must be the one just built, never a copy the registry already holds under

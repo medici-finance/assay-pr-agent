@@ -29,7 +29,7 @@ from .f1 import deadline as f1_deadline
 from .credentials import SETUP_INPUTS, forge_credentials
 from .discovery import (auto_preference_commands, discover_automatic, poll_project, refresh_auto_preferences,
                         refresh_shepherd_commands, retry_command, writer_reads)
-from . import discovery
+from . import discovery, trusted
 from .forge_status import review_outcome
 from .manager import ConfigurationWatch
 from .source import receipt_state, replacement_receipt, valid_sha
@@ -843,8 +843,8 @@ def run_review(project, number, state, tier="regular", comment=None, *, private_
         requester_policy=project.requester_policy, security_review=project.security_review,
         walkthrough=project.walkthrough,
         gitlab_base=project.url.removesuffix("/" + project.slug),
-        auto_review=dict(mode=policy.mode, contributors=sorted(policy.contributors),
-                         target_branches=sorted(policy.target_branches), scope=policy.scope)))
+        auto_review=dict(mode=policy.mode, target_branches=sorted(policy.target_branches), scope=policy.scope)
+        | ({} if policy.contributors is None else dict(contributors=sorted(policy.contributors)))))
     for key in ("REVIEW_PROJECTS", *SETUP_INPUTS):
         env.pop(key, None)
     for key in list(env):
@@ -1176,7 +1176,8 @@ def answer_auto_preference(project, state, jobs, number, comment, kind):
     name = preference[0] if preference else "project default"
     mode = jobs.auto_mode(project, number)
     retry = auto_preferences.RETRY_COMMANDS.get(kind)
-    text = auto_preferences.receipt(comment, name, mode, auto_preferences.permitted(project), retry=retry)
+    text = auto_preferences.receipt(comment, name, mode, auto_preferences.permitted(project), retry=retry,
+                                    paused=trusted.pause(project))
     post_comment(project, number, change["headSha"], text, state)
     return "undecided" if retry else "reviewed"
 
@@ -1473,6 +1474,8 @@ def main():
             parser.exit(2, f"Polling configuration: {err}\n")
         logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
         check_security_budget(state, projects)
+        # A project whose automatic reviews would review nobody is paused and said so; nothing else stops.
+        trusted.warn_paused(projects)
         jobs = Jobs(state)
         jobs.shepherd_directory = shepherd_directory
         ack = acknowledge.Acknowledgement(jobs, state)
@@ -1494,6 +1497,7 @@ def main():
                 if watch.enabled and any(p.managed and not p.checkout.is_dir() for p in projects.values()):
                     watch.wait(2)
                     continue
+                trusted.warn_paused(projects)
                 cycle(projects, state, jobs, since, ack=ack, idle=idle, setup_changed=watch.changed)
                 watch.wait(args.interval)
         finally:
