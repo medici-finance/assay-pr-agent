@@ -294,6 +294,34 @@ class ReviewTest(unittest.TestCase):
             report.write_text(json.dumps(dict(value, **mismatched)))
             self.assertEqual(cli.go_report(report, self.head)["state"], "could-not-check")
 
+    def test_malformed_go_report_is_could_not_check(self):
+        report = self.root/"go.json"
+        row = dict(path="example.go", line=4, rule="unused", analyzer="lint", disposition="new")
+        value = dict(schema="go-analysis/v1", source_sha=self.head, state="complete", errors=[],
+                     coverage=[{"state": "complete"}], expected_scans=1, findings=[row],
+                     totals=dict(new=1, worsened=0, existing=0, resolved=0), gate="fail", exit_code=1)
+        unchecked = {"tool": "go-analysis", "state": "could-not-check", "findings": [],
+                     "reason": "Could not read a valid Go analysis report"}
+        no_line = {k: v for k, v in row.items() if k != "line"}
+        for malformed in [[value], "report", dict(value, findings=["x"]), dict(value, findings=[no_line]),
+                          dict(value, findings=[no_line], totals={}),
+                          dict(value, findings=[dict(row, disposition=["new"])]), dict(value, findings={"x": 1}),
+                          dict(value, coverage=["s"])]:
+            with self.subTest(malformed=malformed):
+                report.write_text(json.dumps(malformed))
+                self.assertEqual(cli.go_report(report, self.head), unchecked)
+        for malformed in [b"{", b"\xff", b"[" * 100_000, json.dumps(dict(value, findings=[
+                dict(row, disposition="bogus"), dict(row, disposition=5)])).encode()]:
+            with self.subTest(malformed=malformed[:20]):
+                report.write_bytes(malformed)
+                self.assertEqual(cli.go_report(report, self.head), unchecked)
+        # A failed run that left no findings or coverage is incomplete, not malformed.
+        report.write_text(json.dumps(dict(value, state="failed", findings=None, coverage=None)))
+        self.assertEqual(cli.go_report(report, self.head), {k: v for k, v in unchecked.items() if k != "reason"})
+        report.write_text(json.dumps(dict(value, findings=[no_line])))
+        code, result = self.check("--base", self.base, "--go-report", str(report))
+        self.assertIn(unchecked, result["checks"], result)
+
     def test_ci_refs(self):
         event = self.root/"event"
         event.write_text(json.dumps({"pull_request":{"head":{"sha":self.head},"base":{"sha":self.base}}}))
@@ -307,6 +335,36 @@ class ReviewTest(unittest.TestCase):
                 code,report = self.check("--ci")
                 self.assertEqual((code,report["head"]),(0,self.head),report)
         self.assertEqual(len(self.calls.read_text().splitlines()),1)
+
+    def test_a_file_that_becomes_a_directory_is_reviewed_locally_and_in_ci(self):
+        # The file's own patch must not take in the diff of the files under the new directory.
+        path = self.root/"config[old]"
+        path.write_text("before = 1\n")
+        self.git("add", "--", path.name)
+        self.git("commit", "-qm", "file")
+        base = self.git("rev-parse", "HEAD")
+        path.unlink()
+        path.mkdir()
+        (path/"option.py").write_text("after = 1\n")
+        self.git("add", "-A", "--", path.name)
+        self.git("commit", "-qm", "directory")
+        head = self.git("rev-parse", "HEAD")
+        # Git settings in the environment must not turn the exact pathspecs back into plain names.
+        for env in ({}, {"GIT_LITERAL_PATHSPECS": "1"}, {"GIT_ICASE_PATHSPECS": "1"}):
+            with self.subTest(env=env), patch.dict(os.environ, env):
+                files = source.local_change(self.root, base, head).files
+                self.assertEqual([(f.path, f.status) for f in files],
+                                 [(path.name, "D"), (f"{path.name}/option.py", "A")])
+                self.assertIn("-before = 1", files[0].patch)
+                self.assertNotIn("after = 1", files[0].patch)
+                self.assertIn("+after = 1", files[1].patch)
+        event = self.root/"event"
+        event.write_text(json.dumps({"pull_request":{"head":{"sha":head},"base":{"sha":base}}}))
+        ci = {"GITHUB_ACTIONS":"true","GITHUB_EVENT_NAME":"pull_request","GITHUB_EVENT_PATH":str(event)}
+        for args, env in ((["--base", base, "--head", head], {}), (["--ci"], ci)):
+            with self.subTest(args=args), patch.dict(os.environ, env):
+                code, report = self.check(*args, "--estimate")
+                self.assertEqual((code, report["state"]), (0, "estimate"), report)
 
     def forge_fixture(self, provider):
         from cursor_pr.config import project_from
