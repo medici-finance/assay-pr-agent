@@ -130,7 +130,13 @@ def import_paths(path, spec, hint=""):
             package = posixpath.normpath(posixpath.join(posixpath.dirname(path), *([".."] * (dots-1))))
             roots = [posixpath.normpath(posixpath.join(package, module))] if module else [package]
         else:
-            roots = [module, "src/" + module]
+            # The import path is unknown. A module of that name beside the importer or in one of its
+            # ancestor directories makes the root module ambiguous, so they share one group.
+            parent, ancestors = posixpath.dirname(path), []
+            while parent and len(ancestors) < 8:
+                ancestors.append(posixpath.join(parent, module))
+                parent = posixpath.dirname(parent)
+            roots = [module, "src/" + module, *ancestors]
         roots = [root for root in roots if not root.startswith(("../", "/")) and root != ".."]
 
         def files(root, forms):
@@ -231,7 +237,8 @@ def signals(files, anchors):
                         # The enclosing declaration is above the hunk, unchanged: read it from the head
                         # blob. The hunk header is not used: Git takes it from the preimage.
                         batch.append(("guard", file.path, "", f"{max(hunk.target_start - 1, 1)}:{depth}"))
-                    if guard_at is None:
+                    # Where a removed def stood says nothing about its replacement: no nearby guard for it.
+                    if guard_at is None and not (owner and owner[1]):
                         guard_at = (max(previous, 0), indent(text))
                 if not line.is_added:
                     base_side.append((text, line.is_removed))
@@ -382,7 +389,9 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
                     if len(found) == 1:
                         target, oid = next(iter(found.items()))
                         if content := lines(oid):
-                            resolved.append((target, content, defining_line(content, hint, path.endswith(JS)), names_module))
+                            # A group naming the imported module binds the module itself: show its first line.
+                            number = None if names_module else defining_line(content, hint, path.endswith(JS))
+                            resolved.append((target, content, number, names_module))
                 # A package that binds the name while a submodule of that name exists is ambiguous:
                 # importing the submodule anywhere rebinds the attribute. Show neither.
                 if (len(resolved) > 1 and resolved[0][3] and not path.endswith(JS)

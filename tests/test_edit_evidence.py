@@ -467,6 +467,25 @@ class EditEvidenceTest(unittest.TestCase):
     def test_default_import_beside_a_namespace_import_is_checked(self):
         self.assertEqual(edit_evidence.js_names("import Foo, * as ns ", False), ["default", ""])
 
+    def test_guard_under_a_changed_def_gives_no_nearby_guard(self):
+        base = self.commit({"app.py": "def first(other):\n    if not other:\n        raise ValueError\n\n\n"
+                            "def fetch(x):\n    if not x:\n        return\n    return x\n"})
+        head = self.commit({"app.py": "def first(other):\n    if not other:\n        raise ValueError\n\n\n"
+                            "def fetch(x, y):\n    return x\n"})
+        self.assertNotIn("Nearby guard", str(self.evidence(base, head)))
+
+    def test_submodule_import_shows_the_module_not_a_same_named_function(self):
+        base = self.commit({"app.py": "pass\n", "pkg/__init__.py": "\n",
+                            "pkg/parse.py": '"""Parsing."""\nimport re\ndef parse(text, strict=False): pass\n'})
+        head = self.commit({"app.py": "from pkg import parse\n"})
+        self.assertEqual(self.evidence(base, head), ['Import target pkg/parse.py:1: """Parsing."""'])
+
+    def test_absolute_import_with_a_nearer_module_of_that_name_is_ambiguous(self):
+        base = self.commit({"services/billing/app.py": "pass\n", "services/billing/utils.py": "def charge(a, b): pass\n",
+                            "utils.py": "def charge(a): pass\n"})
+        head = self.commit({"services/billing/app.py": "from utils import charge\n"})
+        self.assertEqual(self.evidence(base, head), [])
+
 
 if __name__ == "__main__":
     unittest.main()
