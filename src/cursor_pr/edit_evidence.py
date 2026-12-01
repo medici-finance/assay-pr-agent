@@ -304,9 +304,15 @@ def defining_line(parsed, hint):
     if parsed is None or not hint:
         return None
     if parsed.python:
+        found = []
         for node in parsed.tree.body:
-            if isinstance(node, SCOPES) and node.name == hint:
-                return node.lineno
+            if isinstance(node, (ast.Import, ast.ImportFrom)) and any(
+                    (alias.asname or alias.name.split(".")[0]) == hint for alias in node.names):
+                found.append(None)  # A re-import rebinds it: which binding wins is not this line's.
+            if isinstance(node, SCOPES) and node.name == hint and not any(
+                    dotted_tail(item) == "overload" for item in node.decorator_list):
+                found.append(node.lineno)
+                continue
             # A bare annotation (helper: Callable) binds nothing at runtime.
             targets = (node.targets if isinstance(node, ast.Assign)
                        else [node.target] if isinstance(node, ast.AnnAssign) and node.value is not None
@@ -314,8 +320,9 @@ def defining_line(parsed, hint):
             names = [item for target in targets
                      for item in (target.elts if isinstance(target, (ast.Tuple, ast.List)) else [target])]
             if any(isinstance(item, ast.Name) and item.id == hint for item in names):
-                return node.lineno
-        return None
+                found.append(node.lineno)
+        # Bound once: that line. Bound again (a second def, charge = wrap(charge), a re-import): ambiguous.
+        return found[0] if len(found) == 1 else None
     for node in parsed.tree.root_node.named_children:
         if node.type != "export_statement":
             continue
@@ -438,9 +445,12 @@ def head_scope(chain, head):
 
 def find_scope(chain, head):
     node = head.tree
+    index = head.__dict__.setdefault("defs", {})
     for scope in chain:
         kind = FUNCTIONS if isinstance(scope, FUNCTIONS) else ast.ClassDef
-        matches = [item for item, inner, _ in statements(node) if not inner and isinstance(item, kind)
+        if id(node) not in index:  # The defs and classes directly in each scope, listed once per head.
+            index[id(node)] = [item for item, inner, _ in statements(node) if not inner and isinstance(item, SCOPES)]
+        matches = [item for item in index[id(node)] if isinstance(item, kind)
                    and item.name == scope.name and not any(dotted_tail(d) == "overload" for d in item.decorator_list)]
         if len(matches) != 1:
             return None
@@ -524,6 +534,10 @@ def scope_bindings(scope):
             found.setdefault(node.id, []).append(node)
         elif isinstance(node, ast.ExceptHandler) and node.name:
             found.setdefault(node.name, []).append(node)
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
+            found.setdefault(node.name, []).append(node)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            found.setdefault(node.rest, []).append(node)
         pending.extend(ast.iter_child_nodes(node))
     return found
 
@@ -555,9 +569,12 @@ def with_scopes(tree):
                     if isinstance(item, ast.Name):
                         targets.setdefault(item.id, []).append(item)
             inner = (targets,) + envs
-            first = node.generators[0].iter
-            for child in ast.iter_child_nodes(node):
-                stack.append((child, envs if child is first else inner))  # The first iterable runs outside.
+            for index, generator in enumerate(node.generators):
+                stack.append((generator.iter, envs if index == 0 else inner))  # The first iterable runs outside.
+                stack.append((generator.target, inner))
+                stack.extend((condition, inner) for condition in generator.ifs)
+            stack.extend((child, inner) for child in (getattr(node, "elt", None), getattr(node, "key", None),
+                                                      getattr(node, "value", None)) if child is not None)
         else:
             stack.extend((child, envs) for child in ast.iter_child_nodes(node))
 
@@ -568,9 +585,10 @@ def resolve(envs, name):
 
 
 def module_names(path):
-    """The dotted names a repository module can be imported by (with and without a src/ prefix)."""
-    dotted = path.removesuffix(".py").replace("/", ".").removesuffix(".__init__")
-    return {dotted, dotted.removeprefix("src.")}
+    """The dotted names a repository module can be imported by: its whole path, or any tail of two or
+    more parts (backend/app/config.py as app.config). A one-part tail (config) could be any module."""
+    parts = path.removesuffix(".py").removesuffix("/__init__").split("/")
+    return {".".join(parts)} | {".".join(parts[start:]) for start in range(1, len(parts) - 1)}
 
 
 def imported_module(alias, importer, parents):
@@ -607,6 +625,10 @@ def call_lines(parsed, name, source):
         index = parsed.calls = (parents, [(node, envs) for node, envs in with_scopes(parsed.tree)
                                           if isinstance(node, ast.Call)])
     parents, sites = index
+    # A star import from another module can bind any name: an unbound name there is not known to be ours.
+    stars = any(isinstance(statement, ast.ImportFrom) and any(item.name == "*" for item in statement.names)
+                and imported_module(statement.names[0], parsed.path, parents).removesuffix(".*") not in own
+                for statement in parsed.tree.body)  # Python allows a star import only at module level.
 
     def from_source(bindings, rest=None):
         """Imports of the source module itself (a dotted chain's root), or for a bare call, of that
@@ -628,9 +650,11 @@ def call_lines(parsed, name, source):
         if isinstance(function, ast.Name) and function.id == name:
             bindings = resolve(envs, name)
             if parsed.path == source:
-                ours = bindings is not None and all(isinstance(item, FUNCTIONS) for item in bindings)
+                # Only the module-level function: a nested def or a method of that name is another one.
+                ours = name not in {key for env in envs[:-1] for key in env} and bindings is not None and all(
+                    isinstance(item, FUNCTIONS) and item in parsed.tree.body for item in bindings)
             else:
-                ours = (bindings is None and not hasattr(builtins, name)) or from_source(bindings)
+                ours = (bindings is None and not hasattr(builtins, name) and not stars) or from_source(bindings)
             if ours:
                 found.add(function.lineno)
         elif (isinstance(function, ast.Attribute) and function.attr == name and stem.isidentifier()
@@ -643,7 +667,7 @@ def call_lines(parsed, name, source):
             rest = "".join("." + part for part in reversed(chain))
             if root.id in ("self", "cls"):
                 continue
-            if bindings is None or from_source(bindings, rest):  # Unbound: as before, by its module's name.
+            if (bindings is None and not stars) or from_source(bindings, rest):  # Unbound: by its module's name.
                 found.add(function.end_lineno)
     return found
 
@@ -656,6 +680,17 @@ def js_bindings(parsed):
     as something else (None: judged by its name)."""
     blocks = {}
     for node in preorder(parsed.tree.root_node):
+        if node.type in ("formal_parameters", "catch_clause", "for_in_statement"):
+            # A parameter, a catch name or a loop variable shadows outer names: judged by its own name.
+            owner = node.parent if node.type == "formal_parameters" else node
+            body = owner.child_by_field_name("body") if owner is not None else None
+            names = (node.named_children if node.type == "formal_parameters"
+                     else [node.child_by_field_name("parameter") or node.child_by_field_name("left")])
+            for item in names:
+                item = item.child_by_field_name("pattern") or item if item is not None and item.type.endswith("parameter") else item
+                if body is not None and item is not None and item.type == "identifier":
+                    blocks.setdefault(body.id, {})[parsed.node_text(item)] = None
+            continue
         if node.type != "variable_declarator":
             continue
         name, value = node.child_by_field_name("name"), node.child_by_field_name("value")
@@ -932,6 +967,9 @@ def signals_of(file, parsed, shown, blobs, deadline, hidden=frozenset()):
         return  # The base blob is not this patch's preimage: its line numbers would point elsewhere.
     # Names the base already imported in the same scope are not new, wherever they were: a moved
     # import is not looked up, but the same import added to another function is.
+    if deadline is not None and time.monotonic() >= deadline:
+        yield None  # The parses above may have used the share.
+        return
     known = {(scope, module, name) for _, _, module, name, scope, _ in imports(base)} if base else set()
     # Each new import statement, keyed by its first added line: one bisect per statement, so a hunk of
     # thousands of imports is read in n log n, and the deadline is checked as it goes.
@@ -942,8 +980,9 @@ def signals_of(file, parsed, shown, blobs, deadline, hidden=frozenset()):
             yield None
             return
         # A name written on a line the prompt does not show (another hunk of a long import) is not used.
-        # The module's own line must be shown too: `from .new import (` may sit in a hidden hunk.
-        if (scope, module, name) in known or line not in shown or first not in shown:
+        # The module's own line must be shown too, and may be in a hidden hunk: the first line in Python
+        # (`from .new import (`), the last in JS/TS (`} from "./new";`, `} = require("./new")`).
+        if (scope, module, name) in known or line not in shown or (first if head.python else last) not in shown:
             continue
         index = bisect_left(added, first)
         if index < len(added) and added[index] <= last:
@@ -1040,10 +1079,16 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
 
     callers = {}
 
+    def hidden(path, number):
+        """A line added in a hunk the prompt leaves out of a file whose other hunks it shows."""
+        locations = (overlay or {}).get(path)
+        return bool(anchors.get(path)) and number is not None and number in getattr(locations, "added", ()) \
+            and number not in anchors[path]
+
     def calls(target, term, source):
         """Lines of the head `target` that call `term` from `source`, computed once per file and name."""
         if (target, term, source) not in callers:
-            parsed = blobs.parsed(target)[1]
+            parsed = blobs.parsed(target)[1] if target.endswith(".py") else None
             callers[target, term, source] = (call_lines(parsed, term, source), parsed)
         return callers[target, term, source]
 
@@ -1061,9 +1106,11 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
             seen.add((path, number))
             return True
 
-        def eligible(path):
+        def eligible(path, number=None):
             # A Python function's callers are Python: a call of the same name in another language or a doc is not one.
-            return path != source and (path.lower().endswith(CONFIG) if is_route else path.endswith(".py"))
+            # Outside --path, or a line added in a hunk the prompt leaves out of a file it shows, is no candidate.
+            return (path != source and readable(path) and not hidden(path, number)
+                    and (path.lower().endswith(CONFIG) if is_route else path.endswith(".py")))
         # Include changed head lines even when the only warm index predates the edit.
         for path, locations in (overlay if overlay is not None else anchors).items():
             if eligible(path) and locations:
@@ -1071,6 +1118,7 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
                     # A line the prompt already shows would take the slot of one it cannot see.
                     # Checked as it would be shown, so lines that only mention the name take no candidate slot.
                     if (number in getattr(locations, "added", ()) and number not in anchors.get(path, ())
+                            and not hidden(path, number)
                             and (reference_pattern(term).search(text) if is_route
                                  else readable(path) and time.monotonic() < deadline
                                  and number in calls(path, term, source)[0])
@@ -1087,7 +1135,7 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
                     if group == ("caller",):
                         if path == source and number not in anchors[source] and fresh(path, number):
                             yield path, number
-                    elif eligible(path) and number not in anchors.get(path, ()) and fresh(path, number):
+                    elif eligible(path, number) and number not in anchors.get(path, ()) and fresh(path, number):
                         yield path, number
 
     try:
@@ -1118,6 +1166,8 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
                     if len(found) == 1:
                         target, blob = next(iter(found.items()))
                         # Kept even when empty: an empty file still exists. None: outside --path or unreadable.
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError
                         text = blobs.text(blob) if blob and readable(target) else None
                         parsed = blobs.parsed(target)[1] if text is not None else None
                         # A group naming the imported module binds the module itself: show its first line.
