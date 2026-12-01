@@ -362,7 +362,8 @@ def item(entries, address, expect_head=None, expect_digest=None, author_trusted=
     if author_trusted and node.get("__typename") != "PullRequest":
         # A misuse, not a judgement of the item: exit 2 whatever its trust, so a broken loop does not pass
         # for a cautious one.
-        raise ValueError(f"{address} is an issue, which a loop never writes to; --author-trusted is for pull requests")
+        raise ValueError(f"{address} is an issue, whose title and body a loop never edits; --author-trusted is "
+                         "for pull requests")
     if not allowed:
         return False, why
     # The item, its events, comments and reviews are separate reads. An edit or push between the
@@ -387,7 +388,9 @@ def item(entries, address, expect_head=None, expect_digest=None, author_trusted=
     # merge, so a loop merges only an item whose author is trusted (AGENTS.md).
     standing = "yes" if node.get("standing") == "author" else "no, admitted"
     if author_trusted and standing != "yes":
-        return False, f"{address}: the author is not on the trusted list (admitted only); this needs a trusted author"
+        return False, (f"{address}: it passes only by an admission, not as its trusted author's (an author off "
+                       "the list, a branch in someone else's fork, or an edit by an account off the list); this "
+                       "needs a trusted author")
     return True, f"{why}{base}; digest {text}; author trusted: {standing}"
 
 

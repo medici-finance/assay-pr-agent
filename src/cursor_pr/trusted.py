@@ -312,7 +312,8 @@ def note_configuration(state, environ=None):
 def remember_configuration(state, environ=None):
     """Each poll cycle: a list that appeared since startup is applied from now on, so remember it for the
     next start too. Never warns: a list gone while running is noted at the next start. Once the marker
-    exists this is one stat, and the list is not read."""
+    exists this is one stat. Until then it reads the list once per cycle, as the cycle's own trust
+    queries already do."""
     marker = Path(state) / MARKER
     try:
         if not marker.exists() and pinned(environ)[_PINNED] != (None, None):

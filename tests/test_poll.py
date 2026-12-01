@@ -4,6 +4,7 @@ import os
 import re
 import sqlite3
 import subprocess
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 import tempfile
@@ -16,6 +17,9 @@ from cursor_pr import buildinfo, history
 from cursor_pr.config import load_config, project_from
 from cursor_pr.discovery import is_request, public_gitlab_request
 from cursor_pr.poll import Jobs, cycle, run_review
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import trusted_env  # noqa: E402  (a helper beside the tests)
 
 
 class PollTests(unittest.TestCase):
@@ -133,8 +137,7 @@ class PollTests(unittest.TestCase):
 
     def test_a_list_that_appears_while_polling_is_remembered_for_the_next_start(self):
         from cursor_pr import trusted
-        from tests.trusted_env import isolate
-        isolate(self, self.state)
+        trusted_env.isolate(self, self.state)
         jobs = Jobs(self.state)
         trusted.note_configuration(self.state)  # started without a list
         self.assertFalse((self.state / trusted.MARKER).exists())

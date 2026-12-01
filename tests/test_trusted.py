@@ -424,6 +424,7 @@ class RecipeTests(unittest.TestCase):
         self.assertNotIn("your own checkout of `main`", section)
         self.assertNotIn("main checkout>/ci/trusted.py", section)
         self.assertIn("Never copy in text from comments", section)
+        self.assertIn("(an owner-approved policy), but never its title", section)
         # A description edit by an account off the list would make the pull request need an admission.
         self.assertIn("A loop that pushes work and keeps its pull requests' descriptions current runs under a listed account",
                       section)
@@ -958,6 +959,7 @@ class TrustedScriptTests(unittest.TestCase):
                                        "--author-trusted")
         self.assertEqual(code, 1, output)
         self.assertIn("needs a trusted author", output)
+        self.assertIn("passes only by an admission", output)  # not a claim about the list it cannot make
         # The gate binds a snapshot, and only a pull request's: without both expectations, or on an issue, it refuses.
         self.pull(author=100)
         # A misuse is exit 2, refused before any read, never the exit 1 of a cautious skip.
@@ -973,13 +975,13 @@ class TrustedScriptTests(unittest.TestCase):
         code, output = self.run_script("item", "acme/api#5", "--expect-head", HEAD, "--expect-digest", self.read(path),
                                        "--author-trusted")
         self.assertEqual(code, 2, output)
-        self.assertIn("a loop never writes to", output)
+        self.assertIn("whose title and body a loop never edits", output)
         # The misuse is exit 2 whatever the issue's trust: an untrusted issue too, never the exit 1 of a skip.
         self.issue()
         code, output = self.run_script("item", "acme/api#5", "--expect-head", HEAD, "--expect-digest", self.read(path),
                                        "--author-trusted")
         self.assertEqual(code, 2, output)
-        self.assertIn("a loop never writes to", output)
+        self.assertIn("whose title and body a loop never edits", output)
         # The flag takes no value and is given once.
         for argv in (["item", "acme/api#5", "--author-trusted", "yes"], ["item", "acme/api#5", "--author-trusted",
                                                                           "--author-trusted"]):
