@@ -245,7 +245,10 @@ def compare_calls(args, ci, sha, count):
     sha = git(checkout, "rev-parse", sha + "^{commit}").strip()
     timing = {"sample": sha}
     start = time.monotonic()
-    repo_index.build(checkout, sha, args.cache_dir)
+    try:
+        repo_index.build(checkout, sha, args.cache_dir)
+    except source.ReviewError as error:  # over the index's limits: the current answer is "none"
+        timing["repo_index_error"] = str(error)
     timing["repo_index_build_s"] = time.monotonic() - start
     status = ci.index(checkout, sha)
     timing["scip"] = {"state": status["state"], "wall_s": status["wall_seconds"],
