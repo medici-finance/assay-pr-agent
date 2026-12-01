@@ -801,5 +801,22 @@ class EditEvidenceTest(unittest.TestCase):
         head = self.commit({"app.py": "from lib import calculate\ndef broken(:\n"})
         self.assertEqual(self.evidence(base, head), [])
 
+    def test_go_router_call_and_typescript_import_equals_are_read(self):
+        base = self.commit({"main.go": "package m\n", "app.ts": "export {};\n", "x.ts": "export const a = 1;\n"})
+        head = self.commit({"main.go": 'package m\n\nfunc f() { r.Get("/orders", h) }\n',
+                            "app.ts": 'import x = require("./x");\n'})
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        found = edit_evidence.signals(files, anchors, self.blobs(base, head))
+        self.assertIn(("route", "main.go", "/orders", ""), found)
+        self.assertIn(("import", "app.ts", "./x", ""), found)
+
+    def test_changed_lines_that_only_contain_the_name_do_not_use_up_candidates(self):
+        base = self.commit({"config.py": "def load(path):\n    if not path:\n        return\n    return read(path)\n",
+                            "other.py": "pass\n"})
+        head = self.commit({"config.py": "def load(path):\n    return read(path)\n",
+                            "other.py": "".join(f"loader{i} = {i}\n" for i in range(14)) + "cfg = config.load(name)\n"})
+        self.assertIn("Possible caller other.py:15: cfg = config.load(name)", self.evidence(base, head, shown="config.py"))
+
 if __name__ == "__main__":
     unittest.main()

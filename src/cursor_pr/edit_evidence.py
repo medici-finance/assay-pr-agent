@@ -52,6 +52,7 @@ class Parsed:
         self.path, self.text, self.tree, self.data = path, text, tree, data
         self.lines = context.file_lines(text)
         self.python = path.endswith(".py")
+        self.go = path.endswith(".go")
 
     def node_text(self, node):
         return self.data[node.start_byte:node.end_byte].decode("utf8", "replace")
@@ -71,7 +72,7 @@ def parse(path, text):
                 return Parsed(path, text, ast.parse(text))
         except (SyntaxError, ValueError, RecursionError, MemoryError):
             return None
-    if path.endswith(JS):
+    if path.endswith((*JS, ".go")):  # Go is read for route calls only.
         language = repo_index.GRAMMARS.get(PurePosixPath(path).suffix.lower())
         if language is None:
             return None
@@ -117,9 +118,17 @@ def imports(parsed):
             elif isinstance(node, ast.Import):
                 rows.extend((node.lineno, node.end_lineno, alias.name, "") for alias in node.names)
         return sorted(rows, key=lambda row: (row[0], row[1]))  # sorted() is stable: names keep their order
+    if parsed.go:
+        return rows
     for node in preorder(parsed.tree.root_node):
         if node.type in ("import_statement", "export_statement"):
             source = node.child_by_field_name("source")
+            clause = next((child for child in node.named_children if child.type == "import_require_clause"), None)
+            if clause is not None:  # import x = require("./x") binds the whole module.
+                spec = js_specifier(parsed, clause.child_by_field_name("source"))
+                if spec is not None:
+                    rows.append((first_line(node), last_line(node), spec, ""))
+                continue
             spec = js_specifier(parsed, source)
             if spec is None:
                 continue
@@ -450,15 +459,16 @@ def routes(parsed):
         if function is None or arguments is None or not arguments.named_children:
             continue
         argument = arguments.named_children[0]
-        if argument.type != "string":
+        if argument.type not in ("string", "interpreted_string_literal", "raw_string_literal"):
             continue
         value = parsed.node_text(argument)[1:-1]
         if not ROUTE_PATH.fullmatch(value):
             continue
         if function.type == "identifier":
             named = parsed.node_text(function) in ROUTE_CALLS
-        elif function.type == "member_expression":
-            target, held = function.child_by_field_name("object"), function.child_by_field_name("property")
+        elif function.type in ("member_expression", "selector_expression"):  # JS/TS, Go
+            target = function.child_by_field_name("object") or function.child_by_field_name("operand")
+            held = function.child_by_field_name("property") or function.child_by_field_name("field")
             named = held is not None and parsed.node_text(held) in ROUTE_CALLS and (
                 (node.parent is not None and node.parent.type == "decorator")
                 or bool(ROUTE_RECEIVER.search(js_receiver(parsed, target))))
@@ -478,7 +488,8 @@ def js_receiver(parsed, node):
         return ""
     if node.type == "identifier":
         return parsed.node_text(node)
-    if node.type == "member_expression" and (held := node.child_by_field_name("property")) is not None:
+    held = node.child_by_field_name("property") or node.child_by_field_name("field")
+    if node.type in ("member_expression", "selector_expression") and held is not None:
         return parsed.node_text(held)
     return ""
 
@@ -583,7 +594,7 @@ def signals(files, anchors, blobs, deadline=None):
         if deadline is not None and time.monotonic() >= deadline:
             return result
         shown = anchors.get(file.path)
-        if not shown or not file.path.endswith((".py", *JS)):
+        if not shown or not file.path.endswith((".py", ".go", *JS)):
             continue
         try:
             parsed = shown_hunks(hunks(file), shown)
@@ -609,7 +620,9 @@ def signals_of(file, parsed, shown, blobs, deadline):
     previous = file.previous if file.previous and file.status in ("renamed", "R") else path
     if not blobs.roots["base"] and file.status not in ("added", "A"):
         return  # Without the patch base, nothing says which names and guards the file had.
-    base_exists, base = blobs.parsed(previous, "base") if blobs.roots["base"] else (False, None)
+    # An added file has no base to read, which also spares a lookup in a base the checkout may lack.
+    added_file = file.status in ("added", "A")
+    base_exists, base = blobs.parsed(previous, "base") if blobs.roots["base"] and not added_file else (False, None)
     if base_exists and base is None:
         return
     head_imports = imports(head)
@@ -726,7 +739,8 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
                 for number, text in locations.items():
                     # A line the prompt already shows would take the slot of one it cannot see.
                     if (number in getattr(locations, "added", ()) and number not in anchors.get(path, ())
-                            and any(word in text for word in words) and fresh(path, number)):
+                            and any(re.search(r"(?<!\w)" + re.escape(word) + r"(?!\w)", text) for word in words)
+                            and fresh(path, number)):
                         yield path, number
         terms = [max(words, key=len)]
         broad = ("text",) if is_route else ("reference", "text")
@@ -765,7 +779,7 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
                         target, blob = next(iter(found.items()))
                         # Kept even when empty: an empty file still exists. None: outside --path or unreadable.
                         text = blobs.text(blob) if blob and readable(target) else None
-                        parsed = parse(target, text) if text is not None and not names_module else None
+                        parsed = blobs.parsed(target)[1] if text is not None else None
                         # A group naming the imported module binds the module itself: show its first line.
                         number = None if names_module else defining_line(parsed, hint)
                         resolved.append((target, text, number, names_module, parsed))
@@ -776,7 +790,7 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
                     # The importer's own new lines (from . import helper in pkg/__init__.py) do not count.
                     own = getattr(anchors.get(path), "added", ())
                     if any(not item[3] and (not item[0].endswith("__init__.py") or item[1] is None
-                                            or mentions(parse(item[0], item[1]), hint, own if item[0] == path else ()))
+                                            or mentions(item[4], hint, own if item[0] == path else ()))
                            for item in resolved[1:]):
                         continue
                 # Without a definition, only the imported module itself is worth its first line.
