@@ -201,8 +201,8 @@ def js_scope(parsed, node):
             name = node.child_by_field_name("name")
             if name is None and node.parent is not None and node.parent.type == "variable_declarator":
                 name = node.parent.child_by_field_name("name")
-            # An anonymous one is told apart by where it starts.
-            names.append(parsed.node_text(name) if name is not None else f"@{first_line(node)}")
+            # An anonymous one has no name that survives an edit above it: "" (its line would shift).
+            names.append(parsed.node_text(name) if name is not None else "")
         node = node.parent
     return tuple(reversed(names))
 
@@ -703,6 +703,9 @@ def signals_of(file, parsed, shown, blobs, deadline):
     base_exists, base = blobs.parsed(previous, "base") if blobs.roots["base"] and not added_file else (False, None)
     if base_exists and base is None:
         return
+    if base is not None and any(base.lines[line.source_line_no - 1:line.source_line_no] != [line.value.removesuffix("\n")]
+                                for hunk in parsed for line in hunk if line.source_line_no is not None):
+        return  # The base blob is not this patch's preimage: its line numbers would point elsewhere.
     # Names the base already imported in the same scope are not new, wherever they were: a moved
     # import is not looked up, but the same import added to another function is.
     known = {(scope, module, name) for _, _, module, name, scope in imports(base)} if base else set()

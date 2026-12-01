@@ -974,5 +974,23 @@ class EditEvidenceTest(unittest.TestCase):
         head = self.commit({"app.py": "from pkg import helper\n"})
         self.assertEqual(self.evidence(base, head), [])
 
+    def test_a_base_that_is_not_the_preimage_gives_no_evidence_and_anonymous_scopes_are_stable(self):
+        base = self.commit({"lib.py": "def fetch(x):\n    if not x:\n        return\n    return x\n"})
+        head = self.commit({"lib.py": "def fetch(x):\n    return x\n"})
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        self.assertEqual(edit_evidence.signals(files, anchors, self.blobs(base, head)), [("guard", "lib.py", "fetch", "")])
+        moved = self.commit({"lib.py": "# a line added above\ndef fetch(x):\n    if not x:\n        return\n    return x\n"})
+        # The patch is base..head, but the base read is a later tip: its line numbers point elsewhere.
+        self.assertEqual(edit_evidence.signals(files, anchors, self.blobs(moved, head)), [])
+        crlf = self.commit({"win.py": "def fetch(x):\r\n    if not x:\r\n        return\r\n    return x\r\n"})
+        later = self.commit({"win.py": "def fetch(x):\r\n    return x\r\n"})
+        files = [f for f in local_change(self.repo, crlf, later).files if f.path == "win.py"]
+        _, anchors, _, _ = engine.pack(files, [])
+        self.assertEqual(edit_evidence.signals(files, anchors, self.blobs(crlf, later)), [("guard", "win.py", "fetch", "")])
+        base = self.commit({"db.js": "x;\n", "t.js": 'describe("a", () => {\n  const db = require("./db");\n});\n'})
+        head = self.commit({"t.js": 'const top = 1;\ndescribe("a", () => {\n  const db = require("./db"); // same\n});\n'})
+        self.assertEqual(self.evidence(base, head), [])
+
 if __name__ == "__main__":
     unittest.main()
