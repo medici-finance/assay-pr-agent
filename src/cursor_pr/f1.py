@@ -8,13 +8,17 @@ import signal
 import sys
 import tempfile
 
-from . import engine, f1_navigator, monthly_budget, policy, providers, receipt, severity, supervise
+from . import (engine, f1_navigator, guidance_target, monthly_budget, policy, providers, receipt, review_rules,
+               severity, supervise)
 from .login import auth_mode, login_directory, login_env
 from .setup import saved_integer, state_dir
 from .source import ReviewError, valid_sha
 
 
 MODEL = "gpt-6.2-sol"
+# An anchor longer than this does not tie a finding to the change by containing a changed line;
+# the finding must name its cause.
+ANCHOR_TIE_LINES = 40
 PASS_SECONDS = 3600
 SKILLS = {
     "general": """# General regression review
@@ -119,9 +123,9 @@ def validated(items, navigator):
     for item in items:
         try:
             # A malformed item costs only itself, not the pass's other findings.
-            path, start, end = item["file"], item["start_line"], item["end_line"]
+            path, start, end = navigator.real(item["file"]), item["start_line"], item["end_line"]
             message, level = item["message"].strip(), severity.normalized(item["severity"])
-            cause, cause_file = item.get("changed_line"), item.get("changed_file")
+            cause, cause_file = item.get("changed_line"), navigator.real(item.get("changed_file"))
         except (KeyError, TypeError, AttributeError, ValueError):
             dropped.append({"reason": "malformed finding"})
             continue
@@ -136,7 +140,8 @@ def validated(items, navigator):
             continue
         try:
             # A deletion or a file-mode change has no head line: naming the file is the link.
-            tied = (in_change(navigator, path, start, end) or
+            short = type(start) is int and type(end) is int and end - start < ANCHOR_TIE_LINES
+            tied = ((short and in_change(navigator, path, start, end)) or
                     in_change(navigator, cause_file, cause, cause) or
                     (type(cause) is int and cause == 0 and file_level(navigator, cause_file)))
         except (ValueError, OSError, subprocess.SubprocessError):
@@ -199,12 +204,13 @@ def invoke(work, argv, prompt, env, row, navigator):
             raise ReviewError("The F1 pass timed out.") from None
         finally:
             audit = work / "served.jsonl"
-            entries = [json.loads(line) for line in audit.read_text().splitlines()] if audit.exists() else []
-            row["diff_paths"] = sorted({entry["path"] for entry in entries if entry["complete"]})
+            entries = f1_navigator.receipts(audit.read_text()) if audit.exists() else []
+            complete, touched = f1_navigator.coverage(navigator, entries)
+            row["diff_paths"] = sorted(complete)
         row["model_invocations"] = 1
         inspect_events(events, row)
         # A pass that read part of a diff keeps its answer; its unopened count marks the review partial.
-        if not entries:
+        if not touched:
             raise ReviewError("Codex did not read a frozen diff.")
         answer = work / "answer"
         if status or not answer.is_file() or answer.stat().st_size > 1024 * 1024:
@@ -217,7 +223,17 @@ def invoke(work, argv, prompt, env, row, navigator):
         return findings, drops, response["evidence_complete"]
 
 
-def run(args, change, checkout, target, *, before_call, note_models):
+def guidance(args, change, root, checkout, target, paths):
+    """The target commit's repository rules for the changed paths, from the same source and under the
+    same default-branch condition as the regular review, with their report."""
+    rules, report = review_rules.load(target, checkout, change.base, paths)
+    found = rules or report["omitted"] or report["unread_matching_rules"] or report["timed_out"]
+    if found and (reason := guidance_target.withheld(args, change, root)):
+        return [], review_rules.withheld(report, reason)
+    return [rule for rule in rules if rule.applies(paths)], report
+
+
+def run(args, change, checkout, target, *, before_call, note_models, root=None):
     if not valid_sha(change.base) or not valid_sha(change.head):
         raise ReviewError("Assay F1 requires both frozen commit IDs.")
     model = args.model if args.model and args.model != "auto" else MODEL
@@ -232,6 +248,12 @@ def run(args, change, checkout, target, *, before_call, note_models):
                       patch_base=patch_base, model=model, max_input_tokens=None, estimated_input_tokens=0,
                       model_invocations=0, model_usage=None, cache_hit=False, checks=[], findings=[], dropped=[],
                       omitted=[], passes=[], policy_findings=policy.findings(change.files))
+        rules, report["review_rules"] = guidance(args, change, root or checkout, checkout, target, paths)
+        rubric = RUBRIC
+        if rules:
+            rubric = RUBRIC.replace("Use only the repository navigator.",
+                                    "Use only the repository navigator and " + review_rules.TRUSTED_NAME + ".", 1)
+            rubric += review_rules.guided("", "", "", rules)
         seen = set()
         env = None
         if paths and not args.estimate:
@@ -242,7 +264,7 @@ def run(args, change, checkout, target, *, before_call, note_models):
         for name, skill in SKILLS.items():
             if not paths:
                 break
-            prompt = "\n\n".join((skill, RUBRIC, metadata))
+            prompt = "\n\n".join((skill, rubric, metadata))
             estimate = engine.tokens(prompt, model)
             row = dict(name=name, state="planned", model_invocations=0, estimated_input_tokens=estimate)
             report["passes"].append(row)
@@ -262,6 +284,10 @@ def run(args, change, checkout, target, *, before_call, note_models):
             except (ReviewError, OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
                 row["state"] = "failed"
                 note_models(args, row, None)
+            if rules:
+                report["review_rules"]["passes"][name] = dict(
+                    applied=[rule.path for rule in rules], omitted=[],
+                    **({"state": "not sent"} if row["state"] == "failed" else {}))
             opened = set(row.get("diff_paths", ())) & paths
             row["unopened"] = len(paths - opened)
             seen.update(opened)

@@ -15,6 +15,10 @@ import time
 
 
 ROW_BYTES = 768
+# Git's own binary test: a NUL byte in the first 8000 bytes. diff, search and read all use it.
+BINARY_WINDOW = 8000
+# A patch shape is computed once per path, outside any tool call, so it may take longer than one page.
+SHAPE_SECONDS = 600
 GIT = shutil.which("git", path="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
 PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 HUNK = re.compile(rb"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
@@ -152,8 +156,25 @@ class Navigator:
         parts = raw.split(b"\0")
         self.changes = {os.fsdecode(p): status.decode("ascii") for status,p in zip(parts[::2],parts[1::2])}
         self.paths = tuple(self.changes)
+        # JSON for the client must be valid UTF-8. A path that is not is shown with its undecodable
+        # bytes escaped, and the shown form maps back to the real path on input.
+        self.aliases = {}
+        for path in self.paths:
+            self.shown(path)
         self.shapes = {}
         self.binary = {}
+
+    def shown(self, path):
+        try:
+            path.encode("utf-8")
+            return path
+        except UnicodeEncodeError:
+            display = os.fsencode(path).decode("utf-8", "backslashreplace")
+            self.aliases[display] = path
+            return display
+
+    def real(self, path):
+        return self.aliases.get(path, path) if isinstance(path, str) else path
 
     def small(self, *args):
         p = subprocess.run(self.command+list(args), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -173,7 +194,7 @@ class Navigator:
             timer.daemon = True
             timer.start()
             try:
-                initial = proc.stdout.read(8192) if binary_check else b""
+                initial = proc.stdout.read(BINARY_WINDOW) if binary_check else b""
                 if b"\0" in initial:
                     raise InputError("Binary file; source lines are unavailable")
                 r = Fields(proc.stdout, initial)
@@ -198,8 +219,8 @@ class Navigator:
         return oid.decode("ascii")
 
     def blob_binary(self, tree, path):
-        """Whether path at tree is a blob with a NUL byte in its first 8000 bytes, as Git judges binary
-        content. Decided here from the object alone, so no attribute can change the answer."""
+        """Whether path at tree is a blob with a NUL byte in its first BINARY_WINDOW bytes, as Git judges
+        binary content. Decided here from the object alone, so no attribute can change the answer."""
         if (tree, path) not in self.binary:
             found = False
             record = self.small("--literal-pathspecs", "ls-tree", "-z", "--full-tree", tree, "--", path).rstrip(b"\0")
@@ -209,7 +230,7 @@ class Navigator:
                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=self.env,
                                       cwd=self.cwd) as proc:
                     try:
-                        found = b"\0" in proc.stdout.read(8000)
+                        found = b"\0" in proc.stdout.read(BINARY_WINDOW)
                     finally:
                         proc.kill()
             self.binary[(tree, path)] = found
@@ -224,22 +245,25 @@ class Navigator:
             self.cursor.close()
         self.cursor = self.next_row = None
 
+    def diff_command(self, path):
+        if path not in self.changes:
+            raise InputError("Path is outside the pull request diff")
+        # A Git literal path also selects descendants. Exclude them so a file-to-directory
+        # replacement produces one patch per inventory entry, including metacharacter paths.
+        escaped = re.sub(r"([\\?*\[\]])", r"\\\1", path)
+        # --text keeps a "-diff" or "binary" attribute, from any source on any Git version, from
+        # replacing changed text with a summary. Only content that is actually binary gets one.
+        text = [] if self.has_binary_side(path) else ["--text"]
+        return ["diff", *text, "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
+                "--no-relative", "--ignore-submodules=none", "--unified=3",
+                self.trees["diff_base"], self.trees["head"], "--", f":(top,literal){path}",
+                f":(top,exclude,glob){escaped}/**"]
+
     def line_rows(self, name, path, tree, column):
         if name == "read":
             cmd = ["cat-file", "blob", self.resolve_file(tree, path)]
         else:
-            if path not in self.changes:
-                raise InputError("Path is outside the pull request diff")
-            # A Git literal path also selects descendants. Exclude them so a file-to-directory
-            # replacement produces one patch per inventory entry, including metacharacter paths.
-            escaped = re.sub(r"([\\?*\[\]])", r"\\\1", path)
-            # --text keeps a "-diff" or "binary" attribute, from any source on any Git version, from
-            # replacing changed text with a summary. Only content that is actually binary gets one.
-            text = [] if self.has_binary_side(path) else ["--text"]
-            cmd = ["diff", *text, "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
-                   "--no-relative", "--ignore-submodules=none", "--unified=3",
-                   self.trees["diff_base"], self.trees["head"], "--", f":(top,literal){path}",
-                   f":(top,exclude,glob){escaped}/**"]
+            cmd = self.diff_command(path)
         n = 0
         head = base = 0
         head_left = base_left = 0
@@ -272,34 +296,67 @@ class Navigator:
 
     def patch_shape(self, path):
         """Return the patch rows that add or remove a line, the head lines the edit touches, and
-        whether the patch changes the file mode.
+        whether the patch changes the file mode or type.
 
-        An added line is its own head line. A removed line touches the head lines on either side of the gap."""
-        if path not in self.shapes:
-            rows, heads, mode, every = set(), set(), False, set()
-            following, in_hunks = 1, False
-            for row in self.line_rows("diff", path, None, 1):
-                every.add(row["line"])
-                if "head_line" in row:
-                    following = row["head_line"] + 1
-                    if "base_line" not in row:
-                        rows.add(row["line"])
-                        heads.add(row["head_line"])
-                elif "base_line" in row:
-                    rows.add(row["line"])
-                    heads.update(line for line in (following - 1, following) if line >= 1)
-                elif h := HUNK.match(row["text"].encode()):
-                    # "+N,0" places a deletion after head line N; otherwise the hunk starts at line N.
-                    following = int(h[3]) + (h[4] == b"0")
-                    in_hunks = True
-                elif row["text"].startswith("diff --git "):
-                    in_hunks = False
-                elif not in_hunks and row["text"].startswith(("old mode ", "deleted file mode ")):
-                    # A mode change, or one side of a file-type change (regular file, symlink, gitlink).
-                    mode = mode or row["text"].startswith("old mode ") or self.changes[path] == "T"
-            # A patch without added or removed rows (binary, mode or type only) carries its change in
-            # the header rows, so a pass must receive all of them.
-            self.shapes[path] = (frozenset(rows or every), frozenset(heads), mode)
+        An added line is its own head line. A removed line touches the head line before the gap and,
+        when the head has one, the line after it. The patch is read once as raw lines, without the
+        per-row work of a page and under its own longer limit, so a very large diff still completes."""
+        if path in self.shapes:
+            return self.shapes[path]
+        rows, heads, mode, n = set(), set(), False, 0
+        head = base = head_left = base_left = 0
+        in_hunks, pending = False, None
+        with tempfile.TemporaryFile(dir=self.cwd) as diagnostics:
+            proc = subprocess.Popen(self.command + self.diff_command(path), stdout=subprocess.PIPE,
+                                    stderr=diagnostics, env=self.env, cwd=self.cwd)
+            timer = threading.Timer(SHAPE_SECONDS, proc.kill)
+            timer.daemon = True
+            timer.start()
+            try:
+                for raw in proc.stdout:
+                    n += 1
+                    marker = raw[:1]
+                    if marker == b"@" and (h := HUNK.match(raw)):
+                        base, base_left = int(h[1]), int(h[2] or b"1")
+                        head, head_left = int(h[3]), int(h[4] or b"1")
+                        in_hunks, pending = True, None
+                    elif base_left or head_left:
+                        if head_left and marker in (b"+", b" "):
+                            if pending is not None:
+                                heads.add(pending)  # The line after a removal exists.
+                                pending = None
+                            if marker == b"+":
+                                rows.add(n)
+                                heads.add(head)
+                            head += 1
+                            head_left -= 1
+                            if base_left and marker == b" ":
+                                base += 1
+                                base_left -= 1
+                        elif base_left and marker == b"-":
+                            rows.add(n)
+                            if head > 1:
+                                heads.add(head - 1)
+                            pending = head
+                            base += 1
+                            base_left -= 1
+                    elif raw.startswith(b"diff --git "):
+                        in_hunks, pending = False, None
+                    elif not in_hunks and raw.startswith((b"old mode ", b"deleted file mode ")):
+                        # A mode change, or one side of a file-type change (regular file, symlink, gitlink).
+                        mode = mode or raw.startswith(b"old mode ") or self.changes[path] == "T"
+                status = proc.wait()
+            finally:
+                timer.cancel()
+                if proc.poll() is None:
+                    proc.kill()
+                proc.stdout.close()
+                proc.wait()
+            if status or os.fstat(diagnostics.fileno()).st_size:
+                raise InputError("Git could not finish reading this frozen diff.")
+        # A patch without added or removed rows (binary, mode or type only) carries its change in
+        # the header rows, so a pass must receive all of them.
+        self.shapes[path] = (frozenset(rows or range(1, n + 1)), frozenset(heads), mode)
         return self.shapes[path]
 
     def lines(self, name, args):
@@ -329,7 +386,7 @@ class Navigator:
         more = self.next_row["line"] if self.next_row else None
         if more is None:
             self.close()
-        return {"path": path, "revisions": self.trees, "tree": args.get("tree", "head") if name == "read" else "diff_base...head",
+        return {"path": self.shown(path), "revisions": self.trees, "tree": args.get("tree", "head") if name == "read" else "diff_base...head",
                 "rows": rows, "next_start_line": more}
 
     def search(self, args):
@@ -366,7 +423,7 @@ class Navigator:
                         context_from += 1
                     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
                     text = decoder.decode(snippet, final=context_from - 1 + len(snippet) >= hit[1])
-                    matches.append({"path":os.fsdecode(p[0][len(tree)+1:]), "line":int(line[0]),
+                    matches.append({"path":self.shown(os.fsdecode(p[0][len(tree)+1:])), "line":int(line[0]),
                                     "column":int(col[0]), "text_from_column":context_from,
                                     "text":text})
                 seen += 1
@@ -374,11 +431,13 @@ class Navigator:
 
     def call(self, name, args):
         validate(name, args)
+        if "path" in args:
+            args = dict(args, path=self.real(args["path"]))
         if name == "list_changed":
             start, limit = args.get("offset",0), args.get("limit",40)
             paths = self.paths[start:start+limit]
             return {"revisions":self.trees, "total":len(self.changes),
-                    "changes":[{"path":p,"status":self.changes[p]} for p in paths],
+                    "changes":[{"path":self.shown(p),"status":self.changes[p]} for p in paths],
                     "next_offset":start+len(paths) if start+len(paths) < len(self.changes) else None}
         if name == "search":
             return self.search(args)
@@ -430,16 +489,16 @@ def main():
 def credit(progress, changed, rows, column):
     """Record the bytes of changed rows one diff page delivered; return whether every row is whole.
 
-    Each row keeps the union of the byte ranges delivered for it, in any order. A slice without
-    next_column reaches the end of its row. A row is whole once the union covers it from its first
-    byte to its end. An empty patch needs any non-empty row."""
+    rows holds (line, end, nonempty) receipts: end is the last byte delivered, or None when the slice
+    reached the end of its row. Each row keeps the union of the byte ranges delivered for it, in any
+    order, and is whole once the union covers it from its first byte to its end. An empty patch needs
+    any non-empty row."""
     if not changed:
-        return any(row["text"] for row in rows)
-    for row in rows:
-        line = row["line"]
+        return any(nonempty for _, _, nonempty in rows)
+    for line, end, _ in rows:
         if line not in changed or progress.get(line) is True:
             continue
-        end = row["next_column"] - 1 if "next_column" in row else float("inf")
+        end = float("inf") if end is None else end
         ranges = progress.get(line, [])
         if end >= column:
             ranges = sorted([*ranges, (column, end)])
@@ -453,10 +512,42 @@ def credit(progress, changed, rows, column):
     return sum(value is True for value in progress.values()) == len(changed)
 
 
+def coverage(nav, receipts):
+    """Replay a pass's diff receipts: the paths whose every changed row arrived whole, and the paths
+    of which any non-empty row arrived."""
+    complete, touched, progress = set(), set(), {}
+    for receipt in receipts:
+        path, column = nav.real(receipt["path"]), receipt["column"]
+        rows = [tuple(row) for row in receipt["rows"]]
+        if any(nonempty for _, _, nonempty in rows):
+            touched.add(path)
+        if path in complete:
+            continue
+        try:
+            changed = nav.patch_shape(path)[0]
+        except (ValueError, OSError, subprocess.SubprocessError):
+            continue
+        if credit(progress.setdefault(path, {}), changed, rows, column):
+            complete.add(path)
+    return complete, touched
+
+
+def receipts(text):
+    """The receipts in a diff log, without any whose response was not delivered."""
+    entries = []
+    for line in text.splitlines():
+        entry = json.loads(line)
+        if entry.get("retract"):
+            entries.pop()
+        else:
+            entries.append(entry)
+    return entries
+
+
 def serve(nav, requests, output, diff_log):
-    # A path counts as opened only once this pass has received every added and removed row of its
-    # patch in full, including the horizontal slices of a long line.
-    served, touched, received = set(), set(), {}
+    # Each delivered diff page is recorded as a receipt before its response is sent, so a client that
+    # shuts the server down on receiving it cannot lose the record. A response that could not be sent
+    # retracts its receipt. Coverage is computed from the receipts afterwards, outside any tool call.
     for line in requests:
         try:
             message = json.loads(line)
@@ -466,28 +557,25 @@ def serve(nav, requests, output, diff_log):
             result = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Invalid JSON"}}
         if result is None:
             continue
-        print(json.dumps(result, separators=(",", ":")), file=output, flush=True)
+        receipt = None
         if diff_log and isinstance(message, dict) and message.get("method") == "tools/call":
             params = message.get("params")
             payload = result.get("result") or {}
             if isinstance(params, dict) and params.get("name") == "diff" and payload.get("isError") is False:
                 page = json.loads(payload["content"][0]["text"])
-                path = page["path"]
-                if path in served or not page["rows"]:
-                    continue
-                try:
-                    changed = nav.patch_shape(path)[0]
-                except (ValueError, OSError, subprocess.SubprocessError):
-                    continue
-                complete = credit(received.setdefault(path, {}), changed, page["rows"],
-                                  params["arguments"].get("column", 1))
-                if complete or (path not in touched and any(row["text"] for row in page["rows"])):
+                if page["rows"]:
+                    receipt = {"path": page["path"], "column": params["arguments"].get("column", 1),
+                               "rows": [[row["line"], row["next_column"] - 1 if "next_column" in row else None,
+                                         bool(row["text"])] for row in page["rows"]]}
                     with open(diff_log, "a", encoding="utf-8") as log:
-                        log.write(json.dumps({"path": path, "complete": complete}) + "\n")
-                    touched.add(path)
-                if complete:
-                    served.add(path)
-                    del received[path]
+                        log.write(json.dumps(receipt) + "\n")
+        try:
+            print(json.dumps(result, separators=(",", ":")), file=output, flush=True)
+        except BaseException:
+            if receipt is not None:
+                with open(diff_log, "a", encoding="utf-8") as log:
+                    log.write(json.dumps({"retract": True}) + "\n")
+            raise
 
 
 if __name__=="__main__":

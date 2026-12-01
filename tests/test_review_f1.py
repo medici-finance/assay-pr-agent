@@ -83,6 +83,11 @@ class F1Tests(unittest.TestCase):
                               "REVIEW_STATE_DIR": str(self.root / "state"), "REVIEW_LOGIN_DIR": str(self.root / "login"),
                               "REVIEW_PROVIDER":"codex", "REVIEW_AUTH_MODE":"login", "GH_TOKEN":"fixture"}, clear=True))
 
+    @staticmethod
+    def opened(nav, log):
+        """The paths a pass's diff log shows as complete, and those it touched at all."""
+        return f1_navigator.coverage(nav, f1_navigator.receipts(log.read_text() if log.exists() else ""))
+
     def call(self, *options):
         argv = ["cursor-review", "--f1", "--repo", str(self.repo), "--base", self.base, *options]
         out, err = io.StringIO(), io.StringIO()
@@ -239,10 +244,11 @@ class F1Tests(unittest.TestCase):
             log = self.root / "served"
             with self.assertRaises(BrokenPipeError):
                 f1_navigator.serve(nav, [json.dumps(call)], Disconnected(), log)
-            self.assertFalse(log.exists())
+            # The receipt was written before sending and retracted when the send failed.
+            self.assertEqual(f1_navigator.receipts(log.read_text()), [])
             call["params"]["arguments"]["column"] = 10000
             f1_navigator.serve(nav, [json.dumps(call)], io.StringIO(), log)
-            self.assertFalse(log.exists())
+            self.assertEqual(self.opened(nav, log), (set(), set()))
             class LookupOnly(dict):
                 def __iter__(self):
                     raise AssertionError("rebuilding entire inventory for one page")
@@ -332,13 +338,11 @@ class F1Tests(unittest.TestCase):
                         "params":{"name":"diff","arguments":dict(path="x.py", **arguments)}}
                 return json.dumps(call)
             # Headers only, then the first hunk only: changed lines of the second hunk were never served.
-            def entries():
-                return [json.loads(line) for line in log.read_text().splitlines()]
             f1_navigator.serve(nav, [ask(limit=1), ask(limit=12)], io.StringIO(), log)
-            self.assertEqual(entries(), [{"path": "x.py", "complete": False}])
+            self.assertEqual(self.opened(nav, log), (set(), {"x.py"}))
             log.unlink()
             f1_navigator.serve(nav, [ask(limit=12), ask(start_line=13)], io.StringIO(), log)
-            self.assertEqual(entries(), [{"path": "x.py", "complete": False}, {"path": "x.py", "complete": True}])
+            self.assertEqual(self.opened(nav, log), ({"x.py"}, {"x.py"}))
 
     def test_long_changed_line_needs_every_horizontal_slice(self):
         (self.repo / "x.py").write_text("a" * 2000 + "\n")
@@ -349,23 +353,23 @@ class F1Tests(unittest.TestCase):
             def ask(**arguments):
                 return json.dumps({"jsonrpc":"2.0", "id":1, "method":"tools/call",
                                    "params":{"name":"diff","arguments":dict(path="x.py", **arguments)}})
-            def complete():
-                return [json.loads(line)["complete"] for line in log.read_text().splitlines()]
             first = nav.call("diff", {"path": "x.py"})
             row = next(r for r in first["rows"] if r["text"].startswith("+a"))
             f1_navigator.serve(nav, [ask()], io.StringIO(), log)
-            self.assertEqual(complete(), [False])
+            self.assertEqual(self.opened(nav, log)[0], set())
             # A slice that skips bytes does not count; contiguous slices to the end do.
             f1_navigator.serve(nav, [ask(column=row["next_column"] + 10)], io.StringIO(), log)
-            self.assertFalse(any(complete()[1:]))
+            self.assertEqual(self.opened(nav, log)[0], set())
             log.unlink()
             column, pages = 1, []
             while column:
                 pages.append(ask(start_line=row["line"], limit=1, column=column))
                 page = nav.call("diff", {"path": "x.py", "start_line": row["line"], "limit": 1, "column": column})
                 column = page["rows"][0].get("next_column")
-            f1_navigator.serve(nav, [ask()] + pages[1:], io.StringIO(), log)
-            self.assertEqual(complete(), [False, True])
+            f1_navigator.serve(nav, [ask()], io.StringIO(), log)
+            self.assertEqual(self.opened(nav, log)[0], set())
+            f1_navigator.serve(nav, pages[1:], io.StringIO(), log)
+            self.assertEqual(self.opened(nav, log)[0], {"x.py"})
 
     def test_mode_change_can_be_named_as_the_cause(self):
         (self.repo / "y.py").write_text("subprocess.run(['./x.py'])\n")
@@ -437,7 +441,7 @@ class F1Tests(unittest.TestCase):
             order = [ask()] + [ask(start_line=row["line"], limit=1, column=c) for c in columns[:0:-1]]
             log = self.root / "served"
             f1_navigator.serve(nav, order, io.StringIO(), log)
-            self.assertTrue(json.loads(log.read_text().splitlines()[-1])["complete"])
+            self.assertEqual(self.opened(nav, log)[0], {"x.py"})
 
     def test_malformed_item_drops_only_itself(self):
         with contextlib.closing(self.two_file_change()) as nav:
@@ -459,9 +463,9 @@ class F1Tests(unittest.TestCase):
                                    "params":{"name":"diff","arguments":dict(path="x.py", **arguments)}})
             log = self.root / "served"
             f1_navigator.serve(nav, [ask(limit=1)], io.StringIO(), log)
-            self.assertEqual([json.loads(l)["complete"] for l in log.read_text().splitlines()], [False])
+            self.assertEqual(self.opened(nav, log)[0], set())
             f1_navigator.serve(nav, [ask()], io.StringIO(), log)
-            self.assertTrue(json.loads(log.read_text().splitlines()[-1])["complete"])
+            self.assertEqual(self.opened(nav, log)[0], {"x.py"})
 
     def test_attributes_never_hide_search_matches(self):
         (self.repo / ".gitattributes").write_text("caller.py binary\n")
@@ -573,6 +577,158 @@ class F1Tests(unittest.TestCase):
         with patch.object(cli, "post_comment") as posted:
             cli.publish("acme/repo#1", report["head"], dict(report, state="model-unavailable"))
         self.assertIn("Assay F1", posted.call_args.args[3])
+
+    def test_f1_applies_the_target_repository_rules(self):
+        os.environ["REVIEW_F1_ENABLED"] = "1"
+        (self.repo / ".assay-review.md").write_text("Flag every unchecked return value.\n")
+        (self.repo / "x.py").write_text("old base\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "rules")
+        base = self.git("rev-parse", "HEAD")
+        (self.repo / "x.py").write_text("new head\n")
+        self.git("commit", "-qam", "change")
+        prompts = []
+        original = f1.invoke
+        def recording(work, argv, prompt, *rest):
+            prompts.append(prompt)
+            return original(work, argv, prompt, *rest)
+        def run(withheld):
+            prompts.clear()
+            argv = ["cursor-review", "--f1", "--repo", str(self.repo), "--base", base]
+            out = io.StringIO()
+            with (patch("sys.argv", argv), contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()),
+                  patch.object(f1, "invoke", recording),
+                  patch.object(f1.guidance_target, "withheld", return_value=withheld)):
+                cli.main()
+            return json.loads(out.getvalue())
+        report = run(None)
+        self.assertEqual(len(prompts), 2)
+        self.assertTrue(all("Flag every unchecked return value." in prompt for prompt in prompts))
+        self.assertTrue(all("the trusted repository review guidance" in prompt for prompt in prompts))
+        self.assertEqual(report["review_rules"]["passes"],
+                         {name: {"applied": [".assay-review.md"], "omitted": []} for name in ("general", "contracts")})
+        with patch.object(cli, "post_comment") as posted:
+            cli.publish("acme/repo#1", report["head"], report)
+        self.assertIn("Repository guidance, general", posted.call_args.args[3])
+        # Off the default branch, as for the regular review, the rules are withheld and say why.
+        report = run("not-default-branch")
+        self.assertFalse(any("Flag every unchecked return value." in prompt for prompt in prompts))
+        self.assertEqual(report["review_rules"]["state"], "not-default-branch")
+
+    def test_receipt_is_on_disk_before_the_response_is_sent(self):
+        with contextlib.closing(f1_navigator.Navigator(self.repo, self.base, self.git("rev-parse", "HEAD"),
+                                                      str(self.root))) as nav:
+            log = self.root / "served"
+            seen = []
+            class Watching(io.StringIO):
+                def write(self, text):
+                    seen.append(log.exists() and bool(f1_navigator.receipts(log.read_text())))
+                    return super().write(text)
+            call = {"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":"diff","arguments":{"path":"x.py"}}}
+            f1_navigator.serve(nav, [json.dumps(call)], Watching(), log)
+            self.assertTrue(seen and all(seen))
+            self.assertEqual(self.opened(nav, log)[0], {"x.py"})
+
+    def test_one_binary_window_for_read_diff_and_search(self):
+        late = b"late needle\n" + b"a" * 8100 + b"\0\n"
+        early = b"early needle\0\n"
+        (self.repo / "late.txt").write_bytes(late)
+        (self.repo / "early.bin").write_bytes(early)
+        self.git("add", ".")
+        self.git("commit", "-qm", "binary windows")
+        with contextlib.closing(f1_navigator.Navigator(self.repo, self.base, self.git("rev-parse", "HEAD"),
+                                                      str(self.root))) as nav:
+            self.assertEqual(nav.call("read", {"path": "late.txt", "limit": 1})["rows"][0]["text"], "late needle")
+            self.assertIn("+late needle", [row["text"] for row in nav.call("diff", {"path": "late.txt"})["rows"]])
+            self.assertEqual([m["path"] for m in nav.call("search", {"query": "needle"})["matches"]], ["late.txt"])
+            with self.assertRaises(f1_navigator.InputError):
+                nav.call("read", {"path": "early.bin"})
+
+    def test_deletion_at_the_end_cites_only_existing_head_lines(self):
+        self.git("checkout", "--", "x.py")
+        (self.repo / "x.py").write_text("".join(f"line {n}\n" for n in range(1, 6)))
+        (self.repo / "y.py").write_text("caller\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "five lines")
+        base = self.git("rev-parse", "HEAD")
+        (self.repo / "x.py").write_text("".join(f"line {n}\n" for n in range(1, 5)))
+        self.git("commit", "-qam", "drop the last line")
+        with contextlib.closing(f1_navigator.Navigator(self.repo, base, self.git("rev-parse", "HEAD"),
+                                                      str(self.root))) as nav:
+            self.assertEqual(nav.patch_shape("x.py")[1], {4})
+            def kept(line):
+                item = dict(file="y.py", start_line=1, end_line=1, message="m", severity="high",
+                            changed_file="x.py", changed_line=line)
+                return len(f1.validated([item], nav)[0])
+            self.assertEqual([kept(4), kept(5)], [1, 0])
+
+    def test_help_from_either_f1_setting_is_filtered_from_context(self):
+        from cursor_pr import context
+        for enabled, other in (("0", True), ("1", False)):
+            with patch.dict(os.environ, {"REVIEW_F1_ENABLED": enabled}):
+                self.assertTrue(context.is_review_summary(discovery.help_text(f1=other)))
+
+    def test_non_utf8_path_is_valid_json_and_round_trips(self):
+        raw = b"caf\xe9.py"
+        oid = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=self.repo, input=b"needle here\n",
+                             capture_output=True, check=True).stdout.strip()
+        subprocess.run([b"git", b"update-index", b"--add", b"--cacheinfo", b"100644," + oid + b"," + raw],
+                       cwd=self.repo, check=True)
+        self.git("commit", "-qm", "latin-1 name")
+        with contextlib.closing(f1_navigator.Navigator(self.repo, self.base, self.git("rev-parse", "HEAD"),
+                                                      str(self.root))) as nav:
+            def tool(name, arguments):
+                reply = f1_navigator.reply(nav, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                                 "params": {"name": name, "arguments": arguments}})
+                text = json.dumps(reply)
+                text.encode("utf-8")
+                self.assertNotIn("\\ud", text)
+                self.assertFalse(reply["result"]["isError"], text)
+                return json.loads(reply["result"]["content"][0]["text"])
+            shown = next(c["path"] for c in tool("list_changed", {})["changes"] if c["path"] != "x.py")
+            self.assertEqual(shown, "caf\\xe9.py")
+            self.assertIn("+needle here", [row["text"] for row in tool("diff", {"path": shown})["rows"]])
+            self.assertEqual(tool("read", {"path": shown})["rows"][0]["text"], "needle here")
+            self.assertIn(shown, [m["path"] for m in tool("search", {"query": "needle"})["matches"]])
+            item = dict(file=shown, start_line=1, end_line=1, message="m", severity="high",
+                        changed_file=shown, changed_line=1)
+            self.assertEqual(len(f1.validated([item], nav)[0]), 1)
+
+    def test_a_wide_anchor_must_name_its_cause(self):
+        self.git("checkout", "--", "x.py")
+        source = [f"line {n}" for n in range(1, 61)]
+        (self.repo / "x.py").write_text("\n".join(source) + "\n")
+        self.git("commit", "-qam", "sixty lines")
+        base = self.git("rev-parse", "HEAD")
+        source[2] = "changed"
+        (self.repo / "x.py").write_text("\n".join(source) + "\n")
+        self.git("commit", "-qam", "change line 3")
+        with contextlib.closing(f1_navigator.Navigator(self.repo, base, self.git("rev-parse", "HEAD"),
+                                                      str(self.root))) as nav:
+            def kept(start, end, cause):
+                item = dict(file="x.py", start_line=start, end_line=end, message="m", severity="high",
+                            changed_file="x.py", changed_line=cause)
+                return len(f1.validated([item], nav)[0])
+            self.assertEqual([kept(1, 60, 30), kept(1, 60, 3), kept(1, 10, 30)], [0, 1, 1])
+
+    def test_patch_shape_reads_a_large_diff_in_one_raw_pass(self):
+        import time
+        self.git("checkout", "--", "x.py")
+        (self.repo / "big.txt").write_text("".join(f"old {n}\n" for n in range(200_000)))
+        self.git("add", ".")
+        self.git("commit", "-qm", "big")
+        base = self.git("rev-parse", "HEAD")
+        (self.repo / "big.txt").write_text("".join(f"new {n}\n" for n in range(200_000)))
+        self.git("commit", "-qam", "rewrite")
+        with contextlib.closing(f1_navigator.Navigator(self.repo, base, self.git("rev-parse", "HEAD"),
+                                                      str(self.root))) as nav:
+            # Not the paged reader with its per-call limit and per-row decoding.
+            with patch.object(nav, "line_rows", side_effect=AssertionError("paged reader")):
+                started = time.monotonic()
+                rows, heads, mode = nav.patch_shape("big.txt")
+                elapsed = time.monotonic() - started
+            self.assertEqual((len(rows), len(heads), mode), (400_000, 200_000, False))
+            self.assertLess(elapsed, 30)
 
     def test_settings_and_saved_setup(self):
         field = next(field for field in settings.FIELDS if field["name"] == "REVIEW_F1_ENABLED")
