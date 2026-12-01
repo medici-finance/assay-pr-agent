@@ -149,6 +149,18 @@ class RepositoryIndexTest(unittest.TestCase):
             db.execute("INSERT INTO owners(checkout,revision) VALUES(?,?)", (key, "f" * 40))
             self.assertEqual(db.execute("SELECT revision FROM owners WHERE checkout=?", (key,)).fetchone(), ("f" * 40,))
 
+    def test_checkout_key_keeps_a_trailing_newline_in_the_path(self):
+        done = subprocess.CompletedProcess([], 0, stdout=b"/nonexistent-index-test/name\n\n")
+        with patch.object(index.subprocess, "run", return_value=done):
+            self.assertEqual(index.repository_key(["git"], {}), b"/nonexistent-index-test/name\n")
+
+    def test_javascript_var_in_a_top_level_block_is_a_definition(self):
+        values = index.postings("javascript", b"if (browser) { var payout = 1; let scoped = 2; }\n"
+                                              b"function run() { if (x) { var inner = 3; } }\n")
+        definitions = {term for term, _, kind in values if kind == "definition"}
+        self.assertIn("payout", definitions)
+        self.assertFalse({"scoped", "inner"} & definitions)
+
     def test_non_utf8_checkout_directory_is_indexed(self):
         odd = os.fsencode(self.repo.parent) + b"/odd\xff"
         try:
@@ -303,16 +315,15 @@ class RepositoryIndexTest(unittest.TestCase):
                            ((revision, f"f{n}.py", "python", f"{n:040x}") for n in range(1000)))
             db.executemany("INSERT INTO postings VALUES(?,?,?,?,?)",
                            (("python", f"{n:040x}", "self", line, "reference") for n in range(1000) for line in range(1, 101)))
-            db.execute("INSERT INTO postings VALUES('python',?,'zz_rare',7,'definition')", (f"{999:040x}",))
+            db.execute("INSERT INTO postings VALUES('python',?,'zz_rare',9,'definition')", (f"{998:040x}",))
             db.execute("INSERT INTO postings VALUES('python',?,'self',7,'definition')", (f"{999:040x}",))
         ticks = iter(range(10**9))
         with patch.object(index.time, "monotonic", lambda: next(ticks) / 1000):
             self.assertIn(("f999.py", 7, "definition"), index.lookup(self.cache, revision, ["self"]))
-            self.assertIn(("f999.py", 7, "definition"),
-                          index.lookup(self.cache, revision, ["self", "zz_rare"], kinds=["definition", "reference"]))
-        with patch.object(index.time, "monotonic", lambda: next(ticks) / 1000):
             found = index.lookup(self.cache, revision, ["self", "zz_rare"], kinds=["definition", "reference"])
+        # Each term's own location: `self` defined in f999.py, the rare term in f998.py.
         self.assertIn(("f999.py", 7, "definition"), found)
+        self.assertIn(("f998.py", 9, "definition"), found)
 
     def test_exact_identifier_and_multiline_import_anchors(self):
         name = b"x" * 96

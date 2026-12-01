@@ -38,8 +38,9 @@ VARIABLES = {"variable_declarator", "const_spec", "var_spec"}
 FUNCTION_BODIES = {"function_definition", "lambda", "function_declaration", "function_expression", "function",
                    "arrow_function", "method_definition", "generator_function_declaration", "generator_function",
                    "method_declaration", "constructor_declaration", "lambda_expression", "func_literal",
-                   # Blocks: Java initializers and statement blocks, JS static blocks, loops and braces.
-                   "static_initializer", "block", "class_static_block", "for_statement", "for_in_statement"}
+                   "static_initializer", "class_static_block"}
+# Block scopes (Java and Go blocks, JS loops and braces). A JS `var` in one is not local to it.
+BLOCKS = {"block", "for_statement", "for_in_statement"}
 # Python assignments at module or class level declare their plain names.
 BINDING_TARGETS = {"identifier", "pattern_list", "tuple_pattern"}
 # `shorthand_property_identifier_pattern` is the name bound by `const {payout} = ...`.
@@ -97,9 +98,9 @@ def syntax(language, data):
     result = {}
     uses = Counter()
     tree = parser(language).parse(data)
-    stack = [(tree.root_node, False, False, False)]
+    stack = [(tree.root_node, False, False, 0)]
     while stack:
-        node, in_import, definition, local = stack.pop()
+        node, in_import, definition, local = stack.pop()  # local: 0 none, 1 block, 2 function
         name = node.type
         # An inline exported declaration still has ordinary definition/reference children.
         in_import = in_import or (name in IMPORTS and
@@ -118,13 +119,14 @@ def syntax(language, data):
                 for word in WORD.finditer(line):
                     result[word[0].decode(), offset, kind] = None
         else:
-            declared = () if local and name in VARIABLES else declared_names(language, node)
+            block_local = local == 2 or local == 1 and node.parent is not None and node.parent.type != "variable_declaration"
+            declared = () if block_local and name in VARIABLES else declared_names(language, node)
             if name == "computed_property_name":
                 # `[methodKey]() {}` names its method with an expression: its parts are references.
                 definition, declared = False, ()
             # A namespace body holds exported declarations, not block locals.
-            local = local or name in FUNCTION_BODIES or name == "statement_block" and \
-                node.parent is not None and node.parent.type not in {"internal_module", "module"}
+            local = max(local, 2 if name in FUNCTION_BODIES else 1 if name in BLOCKS or name == "statement_block" and
+                        node.parent is not None and node.parent.type not in {"internal_module", "module"} else 0)
             # A declared name may be a pattern (`const {payout} = ...`) or dotted (`namespace A.B`):
             # its parts are definitions too, except a pattern's property keys and default values.
             stack.extend((child, in_import, child in declared or definition and
@@ -160,7 +162,7 @@ def repository_key(args, env):
     common = subprocess.run([*args, "rev-parse", "--path-format=absolute", "--git-common-dir"],
                             env=env, capture_output=True, check=True, timeout=1).stdout
     # Bytes, stored as a BLOB: a checkout path need not be UTF-8, and the key must stay lossless.
-    return os.fsencode(Path(os.fsdecode(common.rstrip(b"\n"))).resolve())
+    return os.fsencode(Path(os.fsdecode(common.removesuffix(b"\n"))).resolve())  # a name may end in "\n"
 
 
 def resolve(args, env, revision):
