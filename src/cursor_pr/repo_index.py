@@ -33,6 +33,11 @@ DECLARATIONS = {"function_definition", "class_definition", "function_declaration
                 "abstract_method_signature", "internal_module", "module", "generator_function_declaration",
                 "record_declaration", "annotation_type_declaration", "const_spec", "var_spec", "type_alias",
                 "method_elem", "field_definition", "public_field_definition", "property_signature", "enum_constant"}
+# Variables declared inside a function body are locals, not definitions other code can use.
+VARIABLES = {"variable_declarator", "const_spec", "var_spec"}
+FUNCTION_BODIES = {"function_definition", "lambda", "function_declaration", "function_expression", "function",
+                   "arrow_function", "method_definition", "generator_function_declaration", "generator_function",
+                   "method_declaration", "constructor_declaration", "lambda_expression", "func_literal"}
 # Python assignments at module or class level declare their plain names.
 BINDING_TARGETS = {"identifier", "pattern_list", "tuple_pattern"}
 # `shorthand_property_identifier_pattern` is the name bound by `const {payout} = ...`.
@@ -81,9 +86,9 @@ def postings(language, data):
 
 def syntax(language, data, result):
     tree = parser(language).parse(data)
-    stack = [(tree.root_node, False, False)]
+    stack = [(tree.root_node, False, False, False)]
     while stack and len(result) < MAX_RECORDS:
-        node, in_import, definition = stack.pop()
+        node, in_import, definition, local = stack.pop()
         name = node.type
         # An inline exported declaration still has ordinary definition/reference children.
         in_import = in_import or (name in IMPORTS and
@@ -102,11 +107,12 @@ def syntax(language, data, result):
                     if len(result) == MAX_RECORDS:
                         return
         else:
-            declared = declared_names(language, node)
+            declared = () if local and name in VARIABLES else declared_names(language, node)
+            local = local or name in FUNCTION_BODIES
             # A declared name may be a pattern (`const {payout} = ...`) or dotted (`namespace A.B`):
             # its parts are definitions too, except a pattern's property keys and default values.
             stack.extend((child, in_import, child in declared or definition and
-                          node.field_name_for_named_child(position) not in {"key", "right"})
+                          node.field_name_for_named_child(position) not in {"key", "right"}, local)
                          for position, child in reversed(list(enumerate(node.named_children))))
 
 
@@ -193,7 +199,7 @@ CREATE INDEX IF NOT EXISTS referenced_blobs ON files(lang,oid);
 CREATE TABLE IF NOT EXISTS blobs(lang TEXT, oid TEXT, count INTEGER, PRIMARY KEY(lang,oid)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS postings(lang TEXT, oid TEXT, term TEXT, line INTEGER, kind TEXT,
                                     PRIMARY KEY(lang,oid,term,line,kind)) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS terms ON postings(term,lang,oid);
+CREATE INDEX IF NOT EXISTS term_kinds ON postings(term,kind,lang,oid);
 """
 
 
@@ -239,6 +245,9 @@ def build(repo, revision, cache_dir):
     args, env = local_git(Path(repo).resolve(strict=True))
     checkout = repository_key(args, env)
     commit = resolve(args, env, revision)
+    # git-sync can replace and delete this worktree while the build runs. The commit is
+    # resolved; read its objects through the stable common Git directory.
+    args = ["git", "--no-replace-objects", "--git-dir=" + os.fsdecode(checkout)]
     path = Path(cache_dir) / DATABASE
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with closing(sqlite3.connect(path, timeout=60)) as db, db:
@@ -291,17 +300,16 @@ def lookup(cache_dir, revision, terms, *, kinds=(), limit=24):
     if not valid_sha(revision) or limit < 1:
         return []
     # Keep the caller's order: when more than 32 terms are given, the first ones are searched.
-    words = list(dict.fromkeys(v for v in terms if isinstance(v, str) and TERM.fullmatch(v.encode())))[:32]
+    words = list(dict.fromkeys(v for v in terms if isinstance(v, str) and v.isascii() and TERM.fullmatch(v.encode())))[:32]
     if not words:
         return []
-    selected = sorted(set(kinds) or {"definition", "reference", "caller", "import", "text"})
-    if not set(selected) <= {"definition", "reference", "caller", "import", "text"}:
+    ranked = ("definition", "caller", "import", "reference", "text")
+    if not set(kinds) <= set(ranked):
         raise ValueError("Unknown repository index location kind")
-    filters = ",".join("?" for _ in selected)
-    query = f"""SELECT DISTINCT f.path,p.line,p.kind FROM postings p JOIN files f
-                ON f.lang=p.lang AND f.oid=p.oid WHERE f.revision=? AND p.term=? AND p.kind IN ({filters})
-                ORDER BY CASE p.kind WHEN 'definition' THEN 0 WHEN 'caller' THEN 1 WHEN 'import' THEN 2
-                WHEN 'reference' THEN 3 ELSE 4 END, f.path, p.line LIMIT ?"""
+    selected = [kind for kind in ranked if not kinds or kind in kinds]
+    query = """SELECT DISTINCT f.path,p.line,p.kind FROM postings p JOIN files f
+               ON f.lang=p.lang AND f.oid=p.oid WHERE f.revision=? AND p.term=? AND p.kind=?
+               ORDER BY f.path, p.line LIMIT ?"""
     uri = (Path(cache_dir) / DATABASE).resolve().as_uri() + "?mode=ro"
     cap = min(limit, 256)
     hits = []
@@ -310,16 +318,23 @@ def lookup(cache_dir, revision, terms, *, kinds=(), limit=24):
             end = time.monotonic() + LOOKUP_SECONDS
             deadline = end
             db.set_progress_handler(lambda: time.monotonic() >= deadline, 1000)
-            # One query per term, each with an equal share of the time left, so a very
-            # common term that runs out of time does not discard the other terms' hits.
+            # Each term gets an equal share of the time left, so a very common term that runs
+            # out of time does not discard the other terms' hits. Within a term, one query per
+            # kind, definitions first: a term's many references cannot cost it its definition.
             for left, word in zip(range(len(words), 0, -1), words):
                 now = time.monotonic()
                 deadline = now + max(end - now, 0) / left
-                try:
-                    hits.append(db.execute(query, (revision, word, *selected, cap)).fetchall())
-                except sqlite3.OperationalError as error:
-                    if "interrupted" not in str(error):
-                        raise
+                rows = []
+                hits.append(rows)
+                for kind in selected:
+                    try:
+                        rows += db.execute(query, (revision, word, kind, cap - len(rows))).fetchall()
+                    except sqlite3.OperationalError as error:
+                        if "interrupted" not in str(error):
+                            raise
+                        break
+                    if len(rows) >= cap:
+                        break
     except sqlite3.Error:
         return []
     # Take each term's best rows in turn (definitions first), so one common term cannot

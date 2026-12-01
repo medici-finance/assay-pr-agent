@@ -188,6 +188,37 @@ class RepositoryIndexTest(unittest.TestCase):
         self.assertNotIn(("check", 2, "reference"), values)
         self.assertIn(("check", 3, "reference"), values)
 
+    def test_function_local_variables_are_not_definitions(self):
+        cases = {"javascript": b"const payout = 1;\nfunction run() {\n  const result = 2;\n  const f = () => { let other = 3; };\n}\n",
+                 "typescript": b"export const payout = 1;\nclass A { run(): void { const result = 2; let other = 3; } }\n",
+                 "go": b"package p\nvar payout = 1\nfunc run() {\n  var result = 2\n  f := func() { const other = 3 }\n}\n",
+                 "java": b"class A {\n  int payout = 1;\n  void run() { int result = 2; Runnable r = () -> { int other = 3; }; }\n}\n"}
+        for lang, data in cases.items():
+            with self.subTest(lang=lang):
+                definitions = {term for term, _, kind in index.postings(lang, data) if kind == "definition"}
+                self.assertIn("payout", definitions)
+                self.assertFalse({"result", "other"} & definitions)
+
+    def test_build_survives_worktree_replaced_during_the_build(self):
+        base = self.commit(**{"a.py": "def payable(): pass\n"})
+        worktree = self.repo.parent / "worktree"
+        self.git("worktree", "add", "-q", "--detach", str(worktree), base)
+        real = index.resolve
+
+        def resolve_then_remove(args, env, revision):
+            commit = real(args, env, revision)
+            subprocess.run(["git", "-C", str(self.repo), "worktree", "remove", "--force", str(worktree)], check=True)
+            return commit
+
+        with patch.object(index, "resolve", resolve_then_remove):
+            self.assertEqual(index.build(worktree, "HEAD", self.cache)[:2], (base, 1))
+        self.assertEqual(index.lookup(self.cache, base, ["payable"]), [("a.py", 1, "definition")])
+
+    def test_lookup_skips_terms_that_are_not_ascii_text(self):
+        base = self.commit(**{"a.py": "def payable(): pass\n"})
+        index.build(self.repo, base, self.cache)
+        self.assertEqual(index.lookup(self.cache, base, ["bad\udcff", "payable"]), [("a.py", 1, "definition")])
+
     def test_destructured_and_dotted_names_are_definitions(self):
         values = index.postings("javascript", b"const { payout, rename: alias_name, deflt = fallback_value } = load();\n")
         self.assertTrue({("payout", 1, "definition"), ("alias_name", 1, "definition"),
@@ -207,7 +238,12 @@ class RepositoryIndexTest(unittest.TestCase):
             db.executemany("INSERT INTO postings VALUES(?,?,?,?,?)",
                            (("python", f"{n:040x}", "self", line, "reference") for n in range(1000) for line in range(1, 101)))
             db.execute("INSERT INTO postings VALUES('python',?,'zz_rare',7,'definition')", (f"{999:040x}",))
+            db.execute("INSERT INTO postings VALUES('python',?,'self',7,'definition')", (f"{999:040x}",))
         ticks = iter(range(10**9))
+        with patch.object(index.time, "monotonic", lambda: next(ticks) / 1000):
+            self.assertIn(("f999.py", 7, "definition"), index.lookup(self.cache, revision, ["self"]))
+            self.assertIn(("f999.py", 7, "definition"),
+                          index.lookup(self.cache, revision, ["self", "zz_rare"], kinds=["definition", "reference"]))
         with patch.object(index.time, "monotonic", lambda: next(ticks) / 1000):
             found = index.lookup(self.cache, revision, ["self", "zz_rare"], kinds=["definition", "reference"])
         self.assertIn(("f999.py", 7, "definition"), found)
