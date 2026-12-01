@@ -161,6 +161,27 @@ class RepositoryIndexTest(unittest.TestCase):
         self.assertEqual(index.build(repo, "HEAD", self.cache)[0], base)
         self.assertEqual(index.indexed_ancestor(self.cache, repo, base), base)
 
+    def test_lookup_shares_the_limit_between_terms_and_ranks_definitions_first(self):
+        files = {f"a{n:02}.py": "from service import payout\nconfig = payout()\n" for n in range(30)}
+        files["z.py"] = "def payout(): pass\ndef validate_payout(): pass\n"
+        head = self.commit(**files)
+        index.build(self.repo, head, self.cache)
+        self.assertIn(("z.py", 2, "definition"), index.lookup(self.cache, head, ["config", "validate_payout"]))
+        self.assertIn(("z.py", 1, "definition"), index.lookup(self.cache, head, ["payout"]))
+        found = index.lookup(self.cache, head, ["config", "validate_payout"], limit=4)
+        self.assertEqual(found, sorted(found))
+        self.assertEqual(len(found), 4)
+        many = ["validate_payout"] + [f"aaa_{n:02}" for n in range(40)]
+        self.assertEqual(index.lookup(self.cache, head, many), [("z.py", 2, "definition")])
+
+    def test_destructured_and_dotted_names_are_definitions(self):
+        values = index.postings("javascript", b"const { payout, rename: alias_name, deflt = fallback_value } = load();\n")
+        self.assertTrue({("payout", 1, "definition"), ("alias_name", 1, "definition"),
+                         ("deflt", 1, "definition")} <= values)
+        self.assertIn(("rename", 1, "reference"), values)
+        self.assertIn(("fallback_value", 1, "reference"), values)
+        self.assertIn(("Payable", 1, "definition"), index.postings("typescript", b"namespace Outer.Payable {}\n"))
+
     def test_lookup_keeps_rare_terms_when_a_common_term_runs_out_of_time(self):
         revision = "a" * 40
         path = self.cache / index.DATABASE

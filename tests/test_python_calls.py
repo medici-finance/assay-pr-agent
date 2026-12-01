@@ -1,4 +1,7 @@
 import unittest
+from unittest.mock import patch
+
+from cursor_pr import python_calls
 
 from cursor_pr.python_calls import local_calls
 
@@ -51,6 +54,14 @@ class Late:
     def test_lone_carriage_return_keeps_git_line_numbers(self):
         self.assertEqual(local_calls(b"def check(): pass\nx = 1 # note\rmore = 2\ncheck()\r\ncheck()\n"),
                          {("check", 3, "caller"), ("check", 4, "caller")})
+
+    def test_crlf_file_maps_lines_once(self):
+        source = b"def check(): pass\r\n" + b"check()\r\n" * 50
+        real = python_calls.re.finditer
+        with patch.object(python_calls.re, "finditer", side_effect=real) as scan:
+            found = local_calls(source)
+        self.assertEqual(found, {("check", n, "caller") for n in range(2, 52)})
+        self.assertEqual(scan.call_count, 1)
 
     def test_invalid_source_leaves_syntax_index_available(self):
         for data in (b"def broken(:", b"\xff", b"a\x00b"):

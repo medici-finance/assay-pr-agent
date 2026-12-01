@@ -32,6 +32,8 @@ DECLARATIONS = {"function_definition", "class_definition", "function_declaration
                 "abstract_class_declaration", "function_signature", "method_signature",
                 "abstract_method_signature", "internal_module", "module", "generator_function_declaration",
                 "record_declaration", "annotation_type_declaration", "const_spec", "var_spec"}
+# `shorthand_property_identifier_pattern` is the name bound by `const {payout} = ...`.
+IDENTIFIERS = ("identifier", "identifier_pattern")
 IMPORTS = {"import_statement", "import_from_statement", "import_declaration", "import_spec",
            "export_statement"}
 MAX_FILE = 128 * 1024
@@ -81,10 +83,10 @@ def syntax(language, data, result):
         # An inline exported declaration still has ordinary definition/reference children.
         in_import = in_import or (name in IMPORTS and
                                   (name != "export_statement" or node.child_by_field_name("source") is not None))
-        if not node.named_child_count and (name.endswith("identifier") or in_import and "string" in name):
+        if not node.named_child_count and (name.endswith(IDENTIFIERS) or in_import and "string" in name):
             kind = "definition" if definition else "import" if in_import else "reference"
             token = data[node.start_byte:node.end_byte]
-            if name.endswith("identifier"):
+            if name.endswith(IDENTIFIERS):
                 # `$total`, `total$net` and `#total` are other names than `total`.
                 if TERM.fullmatch(token):
                     result.add((token.decode(), node.start_point.row + 1, kind))
@@ -96,7 +98,11 @@ def syntax(language, data, result):
                         return
         else:
             declared = node.children_by_field_name("name") if name in DECLARATIONS else ()
-            stack.extend((child, in_import, child in declared) for child in reversed(node.named_children))
+            # A declared name may be a pattern (`const {payout} = ...`) or dotted (`namespace A.B`):
+            # its parts are definitions too, except a pattern's property keys and default values.
+            stack.extend((child, in_import, child in declared or definition and
+                          node.field_name_for_named_child(position) not in {"key", "right"})
+                         for position, child in reversed(list(enumerate(node.named_children))))
 
 
 def local_git(repo):
@@ -265,7 +271,8 @@ def lookup(cache_dir, revision, terms, *, kinds=(), limit=24):
     """Find exact identifier matches in one prewarmed commit. A missing/busy cache is a normal miss."""
     if not valid_sha(revision) or limit < 1:
         return []
-    words = sorted({v for v in terms if isinstance(v, str) and re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]{2,95}", v)})[:32]
+    # Keep the caller's order: when more than 32 terms are given, the first ones are searched.
+    words = list(dict.fromkeys(v for v in terms if isinstance(v, str) and TERM.fullmatch(v.encode())))[:32]
     if not words:
         return []
     selected = sorted(set(kinds) or {"definition", "reference", "caller", "import", "text"})
@@ -274,9 +281,11 @@ def lookup(cache_dir, revision, terms, *, kinds=(), limit=24):
     filters = ",".join("?" for _ in selected)
     query = f"""SELECT DISTINCT f.path,p.line,p.kind FROM postings p JOIN files f
                 ON f.lang=p.lang AND f.oid=p.oid WHERE f.revision=? AND p.term=? AND p.kind IN ({filters})
-                ORDER BY f.path,p.line,p.kind LIMIT ?"""
+                ORDER BY CASE p.kind WHEN 'definition' THEN 0 WHEN 'caller' THEN 1 WHEN 'import' THEN 2
+                WHEN 'reference' THEN 3 ELSE 4 END, f.path, p.line LIMIT ?"""
     uri = (Path(cache_dir) / DATABASE).resolve().as_uri() + "?mode=ro"
-    found = set()
+    cap = min(limit, 256)
+    hits = []
     try:
         with closing(sqlite3.connect(uri, uri=True, timeout=0.15)) as db:
             end = time.monotonic() + LOOKUP_SECONDS
@@ -288,13 +297,22 @@ def lookup(cache_dir, revision, terms, *, kinds=(), limit=24):
                 now = time.monotonic()
                 deadline = now + max(end - now, 0) / left
                 try:
-                    found.update(db.execute(query, (revision, word, *selected, min(limit, 256))).fetchall())
+                    hits.append(db.execute(query, (revision, word, *selected, cap)).fetchall())
                 except sqlite3.OperationalError as error:
                     if "interrupted" not in str(error):
                         raise
     except sqlite3.Error:
         return []
-    return sorted(found)[:min(limit, 256)]
+    # Take each term's best rows in turn (definitions first), so one common term cannot
+    # fill the result, then return them in path order.
+    found = set()
+    for rank in range(cap):
+        for rows in hits:
+            if len(found) >= cap:
+                return sorted(found)
+            if rank < len(rows):
+                found.add(rows[rank])
+    return sorted(found)
 
 
 def main():

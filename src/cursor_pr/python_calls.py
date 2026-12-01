@@ -81,13 +81,16 @@ def local_calls(data):
                         (not eager or (node.lineno, node.col_offset) >= defined[name]):
                     found.add((name, node.func.lineno, "caller"))
             pending.extend(ast.iter_child_nodes(node))
-    return {(name, git_line(text, line), kind) for name, line, kind in found}
-
-
-def git_line(text, line):
-    """The compiler also ends a line at a lone carriage return; Git counts only line feeds."""
     if "\r" not in text:
-        return line
-    breaks = [m.end() for m in re.finditer(r"\r\n|\r|\n", text)]
-    start = breaks[line - 2] if line > 1 else 0
-    return text.count("\n", 0, start) + 1
+        return found
+    lines = git_lines(text)
+    return {(name, lines[line - 1], kind) for name, line, kind in found}
+
+
+def git_lines(text):
+    """Git's line for each compiler line. The compiler also ends a line at a lone CR; Git does not."""
+    result, number = [1], 1
+    for match in re.finditer(r"\r\n|\r|\n", text):
+        number += match[0] != "\r"
+        result.append(number)
+    return result
