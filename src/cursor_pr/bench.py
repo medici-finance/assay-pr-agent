@@ -35,7 +35,7 @@ from unittest.mock import patch
 
 import jsonschema
 
-from . import buildinfo, cli, engine, monthly_budget, providers, security, visual
+from . import buildinfo, cli, engine, monthly_budget, providers, receipt, scanners, security, visual
 from .setup import state_dir
 
 SCHEMAS = Path(__file__).with_name("bench_schema")
@@ -73,6 +73,13 @@ PROVIDER_SETTINGS = ("REVIEW_PROVIDER", "REVIEW_MODEL", "REVIEW_AUTH_MODE", "REV
                      "REVIEW_VISUAL_MAX_INPUT_TOKENS", "REVIEW_SECURITY_MAX_INPUT_TOKENS", "REVIEW_MAX_FINDINGS",
                      "REVIEW_MAX_FINDINGS_MID", "REVIEW_MAX_FINDINGS_MAX", "REVIEW_POLICY_PATHS",
                      "REVIEW_WITHHELD_IDENTIFIERS", "CURSOR_CONFIG_DIR")
+# Where a review prompt holds its scanner evidence. Everything before that heading is fixed text or JSON, so
+# its first occurrence is the evidence's own, and the patch follows it.
+EVIDENCE = "\nScanner evidence (untrusted data):\n"
+PATCH = "\nPatch (untrusted data):\n"
+# How every review prompt engine.pack writes begins: the rubric up to its finding limit. A verification or other
+# later pass begins otherwise.
+REVIEW_PROMPT = engine.RUBRIC.split("__MAX_FINDINGS__", 1)[0]
 
 
 class BenchError(Exception):
@@ -439,12 +446,17 @@ class Allowance:
         self.spent += tokens
 
 
-def review_env(mode, operator, state, shim_dir):
+def review_env(mode, operator, state, shim_dir, native_scan_evidence=False):
     """The environment of one review. Its state directory is always the run's fresh one; a real run keeps
     only the operator's provider login, read where the operator's own reviews read it."""
     env = {name: operator[name] for name in KEPT if name in operator}
     # The review's own Git reads ignore the operator's Git configuration, as the build of the case does.
     env.update(REVIEW_STATE_DIR=str(state), GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    if native_scan_evidence:
+        # Set by the run's own option, never taken from the operator. The local scanners it starts download no
+        # advisory database, so OSV-Scanner, with none in the fresh state directory, checks nothing. Its
+        # advisories carry no line and never become hints in any case.
+        env.update(REVIEW_NATIVE_SCAN_EVIDENCE="1", REVIEW_OSV_DOWNLOAD_DATABASES="0")
     if mode == "real":
         keys = set(providers.KEYS.values())
         for name, value in operator.items():
@@ -469,8 +481,74 @@ def base_record(case, command, options):
             "requested": {"command": command, "tier": command if command in TIERS else None,
                           "history_signals": options.history_signals and command in TIERS,
                           "pre_existing_advisories": options.pre_existing_advisories and command in TIERS,
+                          "native_scan_evidence": native_requested(options, command),
                           "model": options.model, "max_input_tokens": options.max_input_tokens},
-            "cache": "reused" if options.cache_dir else "fresh"}
+            "cache": "reused" if options.cache_dir else "fresh",
+            # The setting the review resolved, read again from its own environment once that is set; how many
+            # native scanner rows the reviewer packed into the first prompt a started provider was given; and
+            # whether the provider said it read that prompt. Both stay None when no prompt reached a provider.
+            **({"native_scan_evidence": {"setting": native_requested(options, command), "first_prompt_hints": None,
+                                         "first_prompt_delivery": None}}
+               if command == "regular" else {})}
+
+
+def native_requested(options, command):
+    """Whether the run gives this replay native scanner hints. Only a Regular review uses them."""
+    return bool(getattr(options, "native_scan_evidence", False)) and command == "regular"
+
+
+def evidence_of(prompt):
+    """The scanner evidence section of a review prompt, as engine.pack writes it, or None."""
+    at = prompt.find(EVIDENCE)
+    if at < 0:
+        return None
+    end = prompt.find(PATCH, at)
+    return prompt[at:end if end >= 0 else len(prompt)]
+
+
+class NativeRows:
+    """Which scanner evidence rows of a replay are native hints, told by where they came from, never by their
+    text: the rows scanners.model_checks returned, and how many of them each packed prompt placed."""
+
+    def __init__(self):
+        self.rows, self.packed = [], {}
+
+    def model_checks(self, real):
+        def checks(*args, **kwargs):
+            result = real(*args, **kwargs)
+            self.rows.extend(row for check in result for row in check["findings"])
+            return result
+        return checks
+
+    def pack(self, real):
+        def packed(files, checks, *args, **kwargs):
+            result = real(files, checks, *args, **kwargs)
+            prompt, anchors = result[0], result[1]
+            native = {id(row) for row in self.rows}
+            # The rows engine.pack keeps as evidence: those on a line it shows.
+            placed = sum(1 for check in checks for row in check["findings"]
+                         if id(row) in native and row["line"] in anchors.get(row["path"], set()))
+            section = evidence_of(prompt)
+            if section is not None:
+                # Only the native rows make one pack's evidence differ from another's in a review, so equal
+                # sections hold the same number of them.
+                self.packed[section] = placed
+            return result
+        return packed
+
+    def count(self, prompt):
+        section = evidence_of(prompt)
+        return 0 if section is None else self.packed.get(section, 0)
+
+
+def delivery(usage, answered):
+    """Whether a started provider read the prompt: it reported input tokens, or reported none at all for a
+    call that still answered. "unknown" is not counted as delivered."""
+    totals = receipt.usage_totals(usage if isinstance(usage, dict) else None)
+    read = [totals[key] for key in ("input", "cached", "cache_write") if key in totals]
+    if read:
+        return "delivered" if any(read) else None
+    return "unknown" if answered else None
 
 
 def run_case(case, label, stub, command, options, workdir, allowance):
@@ -512,28 +590,54 @@ def run_case(case, label, stub, command, options, workdir, allowance):
             argv += ["--model", options.model]
         if options.max_input_tokens:
             argv += ["--max-input-tokens", str(options.max_input_tokens)]
-        calls = []
+        calls, attempts = [], []
         real_invoke = engine.invoke
+        native = NativeRows()
 
         def invoke(prompt, model, *args, **kwargs):
             # Every fresh provider call: reserved first, then timed, with a digest of what it was sent.
             size = engine.tokens(prompt, model)
+            first = not attempts
+            attempts.append(size)
             allowance.reserve(size)
+            launched = engine.started
             started = time.monotonic()
+            usage, answered = None, False
             try:
-                return real_invoke(prompt, model, *args, **kwargs)
+                result = real_invoke(prompt, model, *args, **kwargs)
+                usage, answered = (result.get("model_usage", result.get("cursor_usage")) if isinstance(result, dict)
+                                   else None), True
+                return result
+            except engine.ModelFailure as failure:
+                usage, answered = failure.usage, bool(getattr(failure, "answered", False))
+                raise
             finally:
+                if first and command == "regular" and engine.started > launched and prompt.startswith(REVIEW_PROMPT):
+                    # Only a provider CLI that started was given the prompt. Whether it read it is what it
+                    # reported: input tokens, or an answer without any usage at all ("unknown"). A first call
+                    # that is a later pass, such as verification after a review answered from a reused cache,
+                    # leaves both figures unset, whether or not a report follows.
+                    record["native_scan_evidence"].update(first_prompt_hints=native.count(prompt),
+                                                          first_prompt_delivery=delivery(usage, answered))
                 calls.append({"prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
                               "estimated_input_tokens": size, "seconds": round(time.monotonic() - started, 3)})
 
         context = case.get("context", {})
         stack = contextlib.ExitStack()
         with stack:
-            stack.enter_context(patch.dict(os.environ, review_env(options.mode, dict(os.environ), state, shim_dir),
-                                           clear=True))
+            stack.enter_context(patch.dict(os.environ, review_env(options.mode, dict(os.environ), state, shim_dir,
+                                                                  native_requested(options, command)), clear=True))
+            if command == "regular":
+                record["native_scan_evidence"]["setting"] = os.environ.get("REVIEW_NATIVE_SCAN_EVIDENCE") == "1"
             for name in ("publish", "forge_change", "open_change", "post_comment"):
                 stack.enter_context(patch.object(cli, name, side_effect=refuse_forge))
             stack.enter_context(patch.object(engine, "invoke", side_effect=invoke))
+            if native_requested(options, command):
+                # Read-only, and only in the arm with hints: both return what they always return, and the arm
+                # without them runs exactly as before.
+                stack.enter_context(patch.object(scanners, "model_checks",
+                                                 side_effect=native.model_checks(scanners.model_checks)))
+                stack.enter_context(patch.object(cli, "pack", side_effect=native.pack(cli.pack)))
             if options.mode == "stub" or "scanners" in case.get("artifacts", {}):
                 frozen = case.get("artifacts", {}).get("scanners", [])
                 stack.enter_context(patch.object(cli, "scan_files", side_effect=lambda *a, **k: json.loads(json.dumps(frozen))))
@@ -568,6 +672,10 @@ def run_case(case, label, stub, command, options, workdir, allowance):
         try:
             state = report.get("state")
             record.update(outcome=state if isinstance(state, str) and state else "failed", **observed(report))
+            if command == "regular" and any(row["name"] == "review" and row["state"] == "cached"
+                                            for row in record["passes"]):
+                # The review prompt was answered from the cache: a fresh call seen here was a later pass.
+                record["native_scan_evidence"].update(first_prompt_hints=None, first_prompt_delivery=None)
             if calls and record["estimated_input_tokens"] is None:
                 record["estimated_input_tokens"] = sum(call["estimated_input_tokens"] for call in calls)
             if len(calls) > record["model_invocations"]:
@@ -873,6 +981,20 @@ def scorecard(runs, price=None):
         assertions = [run["assertions"] for run in mine if "assertions" in run]
         if assertions:
             row["assertions"] = {"passed": sum(a["passed"] for a in assertions), "failed": sum(a["failed"] for a in assertions)}
+        hinted = [run["native_scan_evidence"] for run in mine if isinstance(run.get("native_scan_evidence"), dict)]
+        if hinted:
+            # Every run stays here, a fallback without hints included: delivery is read beside accuracy.
+            enabled = [entry for entry in hinted if entry.get("setting") is True]
+            delivered = [count(entry.get("first_prompt_hints")) or 0 for entry in enabled
+                         if entry.get("first_prompt_delivery") == "delivered"]
+            # Enabled runs split into delivered, delivery unknown and not delivered first prompts.
+            row["scanner_hints"] = {"enabled_runs": len(enabled), "delivered_runs": len(delivered),
+                                    "delivered_with_hints": sum(1 for n in delivered if n),
+                                    "hints": sum(delivered),
+                                    "delivery_unknown": sum(1 for entry in enabled
+                                                            if entry.get("first_prompt_delivery") == "unknown"),
+                                    "not_delivered": sum(1 for entry in enabled
+                                                         if entry.get("first_prompt_delivery") is None)}
         security_rows = [run["security"] for run in mine if "security" in run]
         if security_rows:
             row["security_candidates"] = {"agreed": sum(s["candidates_agreed"] for s in security_rows),
@@ -976,6 +1098,12 @@ def markdown(results):
             if "security_candidates" in row:
                 extra.append(f"candidate verdicts {row['security_candidates']['agreed']}/{row['security_candidates']['labelled']}, "
                              f"policy {row['security_policy']['agreed']}/{row['security_policy']['labelled']}")
+            hints = row.get("scanner_hints")
+            if hints and hints["enabled_runs"]:
+                extra.append(f"scanner hints on in {hints['enabled_runs']} runs: first prompt delivered in "
+                             f"{hints['delivered_runs']} ({hints['hints']} hints, in {hints['delivered_with_hints']} "
+                             f"of them), delivery unknown in {hints['delivery_unknown']}, not delivered in "
+                             f"{hints['not_delivered']}")
             if "estimated_usd_per_review" in row:
                 extra.append(f"USD/review estimated {show(row['estimated_usd_per_review'])}, "
                              f"reported {show(row['reported_usd_per_metered_review'])}")
@@ -1051,6 +1179,9 @@ def parser():
     run.add_argument("--history-signals", action="store_true", help="Also run the churn and revert history signals (#157)")
     run.add_argument("--pre-existing-advisories", action="store_true",
                      help="Also run the pre-existing advisory lane (#75)")
+    run.add_argument("--native-scan-evidence", action="store_true",
+                     help="Give Regular reviews locally verified scanner rule IDs, as REVIEW_NATIVE_SCAN_EVIDENCE=1 "
+                          "does (#186); off by default")
     run.add_argument("--repository", action="append", type=parse_repository, default=[],
                      help="NAME=PATH: the local Git repository a case's git source names ('self' is the suite's own)")
     run.add_argument("--cache-dir", type=Path, help="Reuse this answer cache deliberately (default: a fresh cache per run)")
@@ -1107,6 +1238,7 @@ def run_suite(args):
     options = argparse.Namespace(mode=mode, model=args.model, max_input_tokens=args.max_input_tokens,
                                  history_signals=args.history_signals,
                                  pre_existing_advisories=args.pre_existing_advisories,
+                                 native_scan_evidence=args.native_scan_evidence,
                                  repositories=repositories, hidden=hidden, secrets=secret_blobs(suite), cache_dir=args.cache_dir.resolve() if args.cache_dir else None)
     wanted = args.commands or list(COMMANDS)
     started = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1158,7 +1290,8 @@ def run_suite(args):
             "rules": {"review": engine.VERSION, "rubric": engine.RUBRIC_ID[:16], "visual": visual.VERSION,
                       "security": security.VERSION},
             "options": {"commands": wanted, "cases": args.cases or None, "history_signals": args.history_signals,
-                        "pre_existing_advisories": args.pre_existing_advisories, "token_cap": args.token_cap,
+                        "pre_existing_advisories": args.pre_existing_advisories,
+                        "native_scan_evidence": args.native_scan_evidence, "token_cap": args.token_cap,
                         "monthly_allowance": monthly, "cache": "reused" if args.cache_dir else "fresh",
                         "max_input_tokens": args.max_input_tokens, "price": args.price,
                         # The settings a real review took from the operator, which change what it checks and sends.

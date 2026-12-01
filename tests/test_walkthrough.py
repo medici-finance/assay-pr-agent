@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -27,6 +28,19 @@ def records(directory):
     """The files a review left in the record directory, apart from the writers' shared lock."""
     return sorted(path.name for path in Path(directory).iterdir() if path.name != ".lock")
 ATOMS = walkthrough.atoms
+PARSED = walkthrough.parsed
+
+
+def added_patch(lines):
+    return f"@@ -0,0 +1,{len(lines)} @@\n" + "".join(f"+{line}\n" for line in lines)
+
+
+def whole(head, base=None):
+    """A `plan` reader over whole files given as lists of lines; it leaves out a file it does not hold."""
+    def read(side, paths):
+        files = head if side == "head" else base or {}
+        return {path: "\n".join(files[path]) + "\n" for path in paths if path in files}
+    return read
 
 
 class PlanTests(unittest.TestCase):
@@ -356,8 +370,331 @@ class PlanTests(unittest.TestCase):
         plan = walkthrough.plan([config, DOCS, test, left, right], HEAD)
         self.assertEqual([row["path"] for row in plan["steps"]], ["a.py", "b.py", "tests/test_a.py", "app.toml", "README.md"])
 
+    def test_the_whole_file_tells_a_docstring_after_a_wrapped_or_commented_header(self):
+        # Issue 213: the docstring after these headers was read as code, so `class Invoice:` in it defined
+        # a name and ordered totals.py after format.py.
+        body = ['    """Format an order.', "", "    Example:", "", "    class Invoice:", "        pass", '    """',
+                "    return str(order)"]
+        user = File("app/totals.py", added_patch(["from billing import Invoice", "", "def total(invoice: Invoice):",
+                                                  "    return invoice.amount"]), "added")
+        for header in (["def render(order, *, currency):"], ["def render(order):  # pragma: no cover"],
+                       ["def render(", "    order,", "    *,", "    currency,", "):"],
+                       ["def render(", "    order: Order,", ") -> dict[str, int]:  # cached"],
+                       ["async def render(order,", "                 currency) -> str:"]):
+            with self.subTest(header=header):
+                lines = header + body
+                f = File("app/format.py", added_patch(lines), "added")
+                plan = walkthrough.plan([f, user], HEAD, "", whole({"app/format.py": lines}))
+                self.assertEqual([row["after"] for row in plan["steps"]], [[], []])
+                self.assertFalse(plan["meaningful"])
+        # The same change with no whole file to read is read from the hunk alone, as before.
+        wrapped = File("app/format.py", added_patch(["def render(", "    order,", "):"] + body), "added")
+        self.assertEqual(walkthrough.plan([wrapped, user], HEAD)["steps"][-1]["after"], ["app/format.py"])
+
+    def test_the_whole_file_says_where_a_hunk_that_opens_inside_a_string_starts(self):
+        # The review findings on this change: a hunk that starts inside a module docstring holding an
+        # example header (commented, plain or wrapped) or keyword prose, with the closing quotes after it at
+        # any indent. The class after the closing quotes is code.
+        prefix = ['"""Notes.', "", "Example:", ""]
+        for example in (["def render():  # example"], ["def render():"], ["def demo(", "    order,", "):"],
+                        ["for each order (paid or", "refunded):"], ["if the order (the customer's) is paid"],
+                        ["if retries are set (see the guide."]):
+            for closer in ('"""', '    """'):
+                with self.subTest(example=example, closer=closer):
+                    lines = prefix + example + [closer, "", "class Real:", "    pass"]
+                    shown = lines[len(prefix):]
+                    start = len(prefix) + 1
+                    f = File("src/notes.py", f"@@ -{start},{len(shown) - 2} +{start},{len(shown)} @@\n"
+                             + "".join(f" {line}\n" for line in shown[:-2])
+                             + "".join(f"+{line}\n" for line in shown[-2:]), "modified")
+                    user = File("src/use.py", added_patch(["Real()"]), "added")
+                    read = whole({"src/notes.py": lines})
+                    plan = walkthrough.plan([f, user], HEAD, OTHER, read)
+                    self.assertEqual(plan["steps"][-1]["after"], ["src/notes.py"])
+        # And an example inside a docstring the hunk starts in defines nothing.
+        lines = ['"""Notes.', "", "class Invoice:", "    pass", '"""']
+        f = File("src/notes.py", "@@ -2,1 +2,3 @@\n \n+class Invoice:\n+    pass\n", "modified")
+        user = File("src/use.py", added_patch(["Invoice()"]), "added")
+        plan = walkthrough.plan([f, user], HEAD, OTHER, whole({"src/notes.py": lines}))
+        self.assertEqual(plan["steps"][-1]["after"], [])
+
+    def test_string_lines_reads_the_file_with_the_python_tokenizer(self):
+        lines = walkthrough.string_lines
+        text = ("def f(\n    x,\n):  # note\n    '''Doc.\n    class Doc:\n    '''\nclass Code:\n"
+                '    y = f"""\n{x}\n"""\n')
+        self.assertEqual(lines(text, {}), [False, False, False, False, True, True, False, False, True, True])
+        # One-line strings inside a signature (one holding an apostrophe, a raw one holding `#`) and a
+        # multi-line one: only the lines inside the multi-line string start inside a string.
+        text = ('def f(\n    a: Annotated[str, """The customer\'s order."""],\n    b=r"""#""",\n'
+                '    c="""see note 1)\n    more""",\n) -> str:\n    """Doc.\n    class Doc:\n    """\n')
+        self.assertEqual(lines(text, {}), [False, False, False, False, True, False, False, True, True])
+        # A file that is not what the patch shows, or that does not tokenize, gives nothing.
+        self.assertIsNone(lines("x = 1\n", {1: "x = 2"}))
+        self.assertIsNone(lines("x = 1\n", {2: "y = 2"}))
+        self.assertIsNone(lines('x = """never closed\n', {}))
+        self.assertIsNone(lines("if x:\n    a = 1\n  b = 2\n", {}))
+        # A lone carriage return inside a line moves no tokenizer row: the flags stay on their lines.
+        self.assertEqual(lines('x = 1  # a\rb\ny = """\nclass A:\n"""\n', {}), [False, False, True, True])
+        # A file that starts with a byte-order mark tokenizes like any other.
+        self.assertEqual(lines('\ufeffx = """\nclass A:\n"""\n', {}), [False, True, True])
+        # Template strings (3.14) and f-strings come in parts; the lines between them are inside.
+        self.assertEqual(lines('y = f"""\n{x}\nclass A:\n"""\nclass B:\n', {}), [False, True, True, True, False])
+
+    def test_a_file_that_differs_from_the_patch_or_is_not_python_is_read_from_the_hunk(self):
+        body = ["def render(", "    order,", "):", '    """', "    class Invoice:", '    """']
+        f = File("app/format.py", added_patch(body), "added")
+        user = File("app/totals.py", added_patch(["Invoice()"]), "added")
+        self.assertEqual(walkthrough.plan([f, user], HEAD, "", whole({"app/format.py": body}))["steps"][-1]["after"],
+                         [])
+        stale = whole({"app/format.py": body[:-1] + ["    pass"]})
+        self.assertEqual(walkthrough.plan([f, user], HEAD, "", stale)["steps"][-1]["after"], ["app/format.py"])
+        calls = []
+        walkthrough.plan([File("app/a.ts", added_patch(["export class Ledger {}"]), "added")], HEAD, "",
+                         lambda side, paths: calls.append(paths) or {})
+        self.assertEqual(calls, [])
+        # A reader that fails leaves no walkthrough rather than one read from fewer files.
+        def broken(side, paths):
+            raise subprocess.TimeoutExpired("git", 30)
+        with self.assertRaises(walkthrough.Unread):
+            walkthrough.plan([f, user], HEAD, "", broken)
+
+        def refused(side, paths):
+            raise source.ReviewError("git cat-file exited 128: fatal: detected dubious ownership")
+        # What git said is kept, so the log says what to fix.
+        with self.assertRaisesRegex(walkthrough.Unread, "dubious ownership"):
+            walkthrough.plan([f, user], HEAD, "", refused)
+
+    def test_removed_lines_are_read_against_the_base_file_at_the_base_commit(self):
+        inside = ['"""Notes.', "class Gone:", "    pass", '"""']
+        user = File("src/use.py", added_patch(["Gone()"]), "added")
+        f = File("src/old.py", "@@ -1,4 +1,2 @@\n \"\"\"Notes.\n-class Gone:\n-    pass\n \"\"\"\n", "modified")
+        read = whole({"src/old.py": [inside[0], inside[3]]}, base={"src/old.py": inside})
+        self.assertEqual(walkthrough.plan([f, user], HEAD, OTHER, read)["steps"][-1]["after"], [])
+        # A deleted file and a renamed one are read at the base by their old path.
+        gone = File("src/old.py", "@@ -1,4 +0,0 @@\n" + "".join(f"-{line}\n" for line in inside), "removed")
+        self.assertEqual(walkthrough.plan([gone, user], HEAD, OTHER, whole({}, base={"src/old.py": inside}))
+                         ["steps"][-1]["after"], [])
+        moved = File("src/new.py", "@@ -1,4 +1,2 @@\n \"\"\"Notes.\n-class Gone:\n-    pass\n \"\"\"\n", "renamed",
+                     previous="src/old.py")
+        read = whole({"src/new.py": [inside[0], inside[3]]}, base={"src/old.py": inside})
+        self.assertEqual(walkthrough.plan([moved, user], HEAD, OTHER, read)["steps"][-1]["after"], [])
+        # A base the checkouts do not hold (a shallow clone) leaves the removed lines to the hunk alone.
+        self.assertEqual(walkthrough.plan([gone, user], HEAD, OTHER, whole({}))["steps"][-1]["after"], ["src/old.py"])
+
+    def test_a_partial_patch_never_rebuilds_a_base(self):
+        # The deployed review of b5a086d3: a patch that leaves out an edit keeping the line count. The base
+        # is the real file at the base commit, whose docstring is still open there: `class Gone:` is in it.
+        base = ['"""Notes.', "", "class Gone:", "    pass", '"""']
+        head = ["# Notes.", "", "x = 1", '"""']
+        f = File("src/old.py", "@@ -3,2 +3,1 @@\n-class Gone:\n-    pass\n+x = 1\n", "modified")
+        user = File("src/use.py", added_patch(["Gone()"]), "added")
+        plan = walkthrough.plan([f, user], HEAD, OTHER, whole({"src/old.py": head}, base={"src/old.py": base}))
+        self.assertEqual(plan["steps"][-1]["after"], [])
+
+    def test_each_side_is_read_and_tokenized_within_its_own_limits(self):
+        # The deployed review of b5a086d3: a head over the read limit dropped the base too. Now the base is
+        # read and tokenized on its own.
+        inside = ['"""Notes.', "class Gone:", "    pass", '"""']
+        f = File("src/old.py", "@@ -1,4 +1,2 @@\n \"\"\"Notes.\n-class Gone:\n-    pass\n \"\"\"\n", "modified")
+        user = File("src/use.py", added_patch(["Gone()"]), "added")
+        self.assertEqual(walkthrough.plan([f, user], HEAD, OTHER, whole({}, base={"src/old.py": inside}))
+                         ["steps"][-1]["after"], [])
+        # A base that does not tokenize gives up only the base: the head's docstring is still a string.
+        g = File("src/a.py", '@@ -1,1 +1,4 @@\n-y = """\n+y = 1\n+"""Doc.\n+class Invoice:\n+"""\n', "modified")
+        uses = File("src/use.py", added_patch(["Invoice()"]), "added")
+        read = whole({"src/a.py": ["y = 1", '"""Doc.', "class Invoice:", '"""']}, base={"src/a.py": ['y = """']})
+        self.assertEqual(walkthrough.plan([g, uses], HEAD, OTHER, read)["steps"][-1]["after"], [])
+
+    def test_reader_reads_blobs_by_commit_on_each_side(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def git(*args):
+                return subprocess.run(["git", "-C", tmp, *args], check=True, capture_output=True,
+                                      text=True).stdout.strip()
+            git("init", "-q", "-b", "main")
+            git("config", "user.email", "t@example.com")
+            git("config", "user.name", "t")
+            git("config", "commit.gpgsign", "false")
+            Path(tmp, "a.py").write_text("x = 1\n")
+            git("add", ".")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            Path(tmp, "a.py").write_text("x = 2\n")
+            Path(tmp, "my module.py").write_text("z = 4\n")
+            Path(tmp, "big.py").write_text("#" * (walkthrough.MAX_READ + 1))
+            Path(tmp, "bin.py").write_bytes(b"\0")
+            Path(tmp, "c.py").write_text("y = 3\n")
+            git("add", ".")
+            git("commit", "-qm", "head")
+            head = git("rev-parse", "HEAD")
+            # The base branch moves on: the base is still read at its commit, not at the branch.
+            Path(tmp, "a.py").write_text("x = 3\n")
+            git("commit", "-qam", "later")
+            read = walkthrough.reader(tmp, head, base)
+            self.assertEqual(read("head", ["a.py", "big.py", "bin.py", "no ne.py", "my module.py", "a.py"]),
+                             {"a.py": "x = 2\n", "my module.py": "z = 4\n"})
+            self.assertEqual(read("base", ["a.py", "c.py"]), {"a.py": "x = 1\n"})
+            self.assertEqual(walkthrough.reader(tmp, "not-a-sha", base)("head", ["a.py"]), {})
+            self.assertEqual(walkthrough.reader(tmp, head, "")("base", ["a.py"]), {})
+            self.assertEqual(walkthrough.reader(None, head, base)("head", ["a.py"]), {})
+            # A base commit the checkout lacks (a shallow clone) is read from the next root that has it.
+            with tempfile.TemporaryDirectory() as shallow:
+                subprocess.run(["git", "init", "-q", shallow], check=True)
+                self.assertEqual(walkthrough.reader(shallow, head, base)("base", ["a.py"]), {})
+                self.assertEqual(walkthrough.reader(shallow, head, base, (tmp,))("base", ["a.py"]), {"a.py": "x = 1\n"})
+            # A directory that is no repository gives nothing, read through the real git.
+            with tempfile.TemporaryDirectory() as plain:
+                self.assertEqual(walkthrough.reader(plain, head, base)("head", ["a.py"]), {})
+            # The files of one side share one byte budget, taken in the order asked.
+            with patch.object(walkthrough, "READ_TOTAL", 7):
+                self.assertEqual(walkthrough.reader(tmp, head, base)("head", ["c.py", "a.py"]), {"c.py": "y = 3\n"})
+                self.assertEqual(walkthrough.reader(tmp, head, base)("head", ["a.py", "c.py"]), {"a.py": "x = 2\n"})
+            # A git read that times out is not taken for a missing file, through the real `run` too.
+            with patch.object(source.subprocess, "run", side_effect=subprocess.TimeoutExpired("git", 30)), \
+                    self.assertRaises(subprocess.TimeoutExpired):
+                walkthrough.reader(tmp, head, base)("head", ["a.py"])
+
+    def test_reader_charges_the_budget_in_the_order_asked_whichever_root_holds_a_file(self):
+        sha = "c" * 40
+        blobs = {"first": {"b.py": ("2" * 40, b"y = 2\n")},
+                 "second": {"a.py": ("1" * 40, b"x = 1\n"), "b.py": ("2" * 40, b"y = 2\n"),
+                            "app/my module.py": ("3" * 40, b"z = 4\n")}}
+
+        def git(args, *, data=None, timeout=None, env=None):
+            root, mode = args[2], args[4]
+            held = blobs[Path(root).name]
+            if mode.startswith("--batch-check"):
+                rows = []
+                for spec in data.decode().splitlines():
+                    path = spec.split(":", 1)[1]
+                    rows.append(f"{held[path][0]} blob {len(held[path][1])}" if path in held else f"{spec} missing")
+                return ("\n".join(rows) + "\n").encode()
+            by_oid = {oid: text for oid, text in held.values()}
+            return b"".join(f"{oid} blob {len(by_oid[oid])}\n".encode() + by_oid[oid] + b"\n"
+                            for oid in data.decode().split())
+        with tempfile.TemporaryDirectory() as tmp, patch.object(walkthrough, "run", side_effect=git), \
+                patch.object(walkthrough, "READ_TOTAL", 6):
+            for name in ("first", "second"):
+                Path(tmp, name, ".git").mkdir(parents=True)
+            read = walkthrough.reader(Path(tmp, "first"), sha, sha, (Path(tmp, "second"),))
+            # a.py comes first and only the second root has it: it takes the budget, not b.py from the first.
+            self.assertEqual(read("base", ["a.py", "b.py"]), {"a.py": "x = 1\n"})
+            # A path with a space that the first root lacks is looked for in the next.
+            self.assertEqual(walkthrough.reader(Path(tmp, "first"), sha, sha, (Path(tmp, "second"),))(
+                "base", ["app/my module.py"]), {"app/my module.py": "z = 4\n"})
+
+    def test_reader_raises_when_git_refuses_or_fails_in_a_repository(self):
+        with tempfile.TemporaryDirectory() as repo:
+            Path(repo, ".git").mkdir()
+            for reason in ("fatal: detected dubious ownership in repository at '/r'",
+                           "fatal: bad config line 1 in file .git/config",
+                           "fatal: not a git repository: /r/.git/worktrees/gone"):
+                def git(args, *, data=None, timeout=None, env=None, reason=reason):
+                    raise source.ReviewError(f"git cat-file exited 128: {reason}")
+                with self.subTest(reason=reason), patch.object(walkthrough, "run", side_effect=git), \
+                        self.assertRaises(source.ReviewError):
+                    walkthrough.reader(repo, "c" * 40)("head", ["a.py"])
+            # No git on the host gives nothing, as no repository does.
+            with patch.object(walkthrough, "run", side_effect=FileNotFoundError("git")):
+                self.assertEqual(walkthrough.reader(repo, "c" * 40)("head", ["a.py"]), {})
+            clock = iter([0, 0, 31])
+            ok = lambda args, *, data=None, timeout=None, env=None: b"1111111111111111111111111111111111111111 blob 1\n"
+            with patch.object(walkthrough, "run", side_effect=ok), \
+                    patch.object(walkthrough.time, "monotonic", side_effect=lambda: next(clock)), \
+                    self.assertRaises(subprocess.TimeoutExpired):
+                walkthrough.reader(repo, "c" * 40)("head", ["a.py"])
+        # Through the real git, in any locale: a `.git` file pointing nowhere is a broken repository.
+        with tempfile.TemporaryDirectory() as broken:
+            Path(broken, ".git").write_text("gitdir: /nonexistent/.git/worktrees/gone\n")
+            with self.assertRaises(source.ReviewError):
+                walkthrough.reader(broken, "c" * 40)("head", ["a.py"])
+
+    def test_a_last_line_without_a_newline_is_read_with_the_whole_file(self):
+        f = File("src/a.py", "@@ -1,2 +1,2 @@\n x = 1\n-y = 2\n\\ No newline at end of file\n+class Ledger: pass\n"
+                             "\\ No newline at end of file\n", "modified")
+        user = File("src/use.py", added_patch(["Ledger()"]), "added")
+        read = lambda side, paths: {"src/a.py": "x = 1\nclass Ledger: pass"} if side == "head" else {}
+        self.assertEqual(walkthrough.plan([f, user], HEAD, OTHER, read)["steps"][-1]["after"], ["src/a.py"])
+
+    def test_a_type_change_with_two_patches_for_one_path_keeps_each_its_own(self):
+        removed = File("src/a.py", "@@ -1,2 +0,0 @@\n-x = 1\n-y = 2\n", "removed")
+        added = File("src/a.py", "@@ -0,0 +1 @@\n+target.py\n", "added")
+        plan = walkthrough.plan([removed, added], HEAD, OTHER, whole({"src/a.py": ["target.py"]}))
+        self.assertEqual([(row["added"], row["removed"]) for row in plan["steps"]], [(0, 2), (1, 0)])
+
+    def test_reader_reads_a_checkout_inside_a_repository_and_passes_over_a_host_without_git(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def git(*args):
+                return subprocess.run(["git", "-C", tmp, *args], check=True, capture_output=True,
+                                      text=True).stdout.strip()
+            git("init", "-q")
+            git("config", "user.email", "t@example.com")
+            git("config", "user.name", "t")
+            git("config", "commit.gpgsign", "false")
+            Path(tmp, "sub").mkdir()
+            Path(tmp, "sub", "a.py").write_text("x = 1\n")
+            git("add", ".")
+            git("commit", "-qm", "head")
+            head = git("rev-parse", "HEAD")
+            self.assertEqual(walkthrough.reader(Path(tmp, "sub"), head)("head", ["sub/a.py"]), {"sub/a.py": "x = 1\n"})
+            # A symlink to the repository is the repository; a directory git will not search up from
+            # (GIT_CEILING_DIRECTORIES) is no repository, whatever lies above it.
+            with tempfile.TemporaryDirectory() as links:
+                Path(links, "repo").symlink_to(tmp)
+                self.assertEqual(walkthrough.reader(Path(links, "repo"), head)("head", ["sub/a.py"]), {"sub/a.py": "x = 1\n"})
+            with patch.dict(os.environ, {"GIT_CEILING_DIRECTORIES": str(Path(tmp).resolve())}):
+                self.assertEqual(walkthrough.reader(Path(tmp, "sub"), head)("head", ["sub/a.py"]), {})
+            with patch.object(source.subprocess, "run", side_effect=FileNotFoundError("git")):
+                self.assertEqual(walkthrough.reader(tmp, head)("head", ["sub/a.py"]), {})
+                # A checkout without its own `.git` asks git to find one: no git means no repository.
+                self.assertEqual(walkthrough.reader(Path(tmp, "sub"), head)("head", ["sub/a.py"]), {})
+            # A git that cannot start for want of resources is raised, not taken for no git.
+            with patch.object(source.subprocess, "run", side_effect=OSError(11, "Resource temporarily unavailable")), \
+                    self.assertRaises(OSError):
+                walkthrough.reader(tmp, head)("head", ["sub/a.py"])
+            # A git that is there but cannot run is no git, for either kind of checkout.
+            with patch.object(source.subprocess, "run", side_effect=PermissionError("git")):
+                self.assertEqual(walkthrough.reader(tmp, head)("head", ["sub/a.py"]), {})
+                self.assertEqual(walkthrough.reader(Path(tmp, "sub"), head)("head", ["sub/a.py"]), {})
+
+    def test_reader_skips_a_blob_gone_between_its_two_reads(self):
+        def git(args, *, data=None, timeout=None, env=None):
+            if args[4].startswith("--batch-check"):
+                return b"1111111111111111111111111111111111111111 blob 6\n2222222222222222222222222222222222222222 blob 6\n"
+            return (b"1111111111111111111111111111111111111111 missing\n"
+                    b"2222222222222222222222222222222222222222 blob 6\ny = 2\n\n")
+        with tempfile.TemporaryDirectory() as repo, patch.object(walkthrough, "run", side_effect=git):
+            Path(repo, ".git").mkdir()
+            self.assertEqual(walkthrough.reader(repo, "c" * 40)("head", ["a.py", "b.py"]), {"b.py": "y = 2\n"})
+
+    def test_only_files_to_order_are_read_and_none_past_the_file_limit(self):
+        asked = []
+
+        def read(side, paths):
+            asked.append(list(paths))
+            return {}
+        generated = File("src/app/schema_pb2.py", added_patch(["# @generated", "class Generated: pass"]), "added")
+        walkthrough.plan([STORE, TEST, generated, DOCS], HEAD, "", read)
+        self.assertEqual(asked, [["src/app/store.py"]])
+        asked.clear()
+        with patch.object(walkthrough, "MAX_FILES", 1), self.assertRaises(ValueError):
+            walkthrough.plan([STORE, API], HEAD, "", read)
+        self.assertEqual(asked, [])
+
+    def test_each_patch_is_parsed_once(self):
+        # The deployed review of #220: a TypeScript file was parsed for string flags it never gets.
+        calls = []
+
+        def counted(f):
+            calls.append(f.path)
+            return PARSED(f)
+        ts = File("app/a.ts", added_patch(["export class Ledger {}"]), "added")
+        with patch.object(walkthrough, "parsed", side_effect=counted):
+            walkthrough.plan([ts, STORE, API], HEAD, "", whole({"src/app/store.py": ["import os", "def save_record(x):",
+                                                                  "    return x", "", "def other():"]}))
+        self.assertEqual(sorted(calls), ["app/a.ts", "src/app/api.py", "src/app/store.py"])
+
     def test_a_walkthrough_that_misplaces_a_line_is_refused(self):
-        with patch.object(walkthrough, "atoms", side_effect=lambda f: ATOMS(f) * 2), \
+        with patch.object(walkthrough, "atoms", side_effect=lambda f, strings=None, hunks=None: ATOMS(f) * 2), \
                 self.assertRaisesRegex(ValueError, "exactly once"):
             walkthrough.plan([STORE], HEAD)
 
@@ -642,6 +979,46 @@ class RequestTests(unittest.TestCase):
         self.assertNotIn("walkthrough", later)
         self.assertNotIn("Suggested reading order", later_posts[0])
         self.assertEqual(later["findings"], first["findings"])
+
+    def test_the_review_reads_whole_files_from_its_own_checkout_at_its_head(self):
+        made, asked = [], []
+
+        def reader(*args):
+            made.append(args)
+            return lambda side, paths: asked.append((side, sorted(paths))) or {}
+        with patch.object(walkthrough, "reader", side_effect=reader):
+            result, _, _, _ = self.review("always")
+        self.assertIn("walkthrough", result)
+        self.assertEqual([(Path(args[0]).resolve(), args[1]) for args in made], [(self.tmp.resolve(), HEAD)])
+        # The Python files whose definitions order others are read once per side: the head where lines
+        # were added, the base where lines were removed (a deleted file has only a base).
+        self.assertEqual(asked, [("head", ["src/app/api.py", "src/app/store.py"]),
+                                 ("base", ["src/app/api.py", "src/app/old.py"])])
+
+    def test_files_that_could_not_be_read_leave_the_offer_for_the_next_review(self):
+        def reader(*args):
+            def read(side, paths):
+                raise subprocess.TimeoutExpired("git", 30)
+            return read
+        with patch.object(walkthrough, "reader", side_effect=reader):
+            unread, _, posts, _ = self.review("always")
+        self.assertNotIn("walkthrough", unread)
+        self.assertNotIn("Suggested reading order", posts[0])
+        # The next review, at a later head, is still offered it.
+        later, _, later_posts, _ = self.review("always", OTHER)
+        self.assertIn("walkthrough", later)
+        self.assertIn("Suggested reading order", later_posts[0])
+
+    def test_a_git_failure_reading_the_files_ends_the_offer_like_any_failure(self):
+        def reader(*args):
+            def read(side, paths):
+                raise source.ReviewError("git cat-file exited 128: fatal: detected dubious ownership")
+            return read
+        with patch.object(walkthrough, "reader", side_effect=reader):
+            failed, _, _, _ = self.review("always")
+        self.assertNotIn("walkthrough", failed)
+        later, _, _, _ = self.review("always", OTHER)
+        self.assertNotIn("walkthrough", later)
 
     def test_a_routine_first_review_in_auto_mode_ends_the_offer(self):
         result, _, posts, _ = self.review("auto", HEAD, [STORE])
