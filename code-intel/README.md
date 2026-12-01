@@ -40,12 +40,18 @@ indexes, and a result cap (`CODE_INTEL_MAX_RESULTS`, 100; a request may ask for 
 
 - `ok`, with results;
 - `not_indexed`: the head is not ready, its index could not be loaded (a failed load is
-  retried after a minute), or the indexer for this file's language failed;
+  retried after a minute; a head over 6 million occurrences is refused), or no unit that
+  indexed successfully covers this file;
 - `timeout`: the deadline passed (authorization has its own 3 s budget before it). No partial result is returned. A load that outlives the
   request continues, so the next query usually finds the head loaded;
 - `not_found`: no occurrence at that position, or no file of that path in the index;
 - `no_enclosing_ranges`: `enclosing` on a file whose indexer recorded no enclosing ranges, so
   the service cannot tell a top-level line from one in a function.
+
+When some of a head's units failed (one Go module timed out, say), every answer from that head
+lists them in `incomplete`, so a references answer is never mistaken for the complete list.
+A file no successful unit covers answers `not_indexed`. A failed head, or a ready head with
+failed units, is queued again by a new request after 10 minutes, at most three times in all.
 
 The service never falls back to a name search.
 
@@ -78,10 +84,12 @@ credentials. See [k8s/code-intel](../k8s/code-intel) and the
 
 For each request the worker:
 
-1. `git archive`s the commit from the read-only checkout and unpacks it into its scratch
-   volume. Only regular files and directories are written: symbolic and hard links are left
-   out, so no indexer can be pointed outside the snapshot. Limits: 100,000 files, 2 GiB, 32 MiB
-   per file (larger files are skipped).
+1. Reads the commit's tree from the read-only checkout (`git ls-tree`, then the blobs with
+   `git cat-file --batch`) and writes it into its scratch volume. Not `git archive`: that
+   applies the commit's own `.gitattributes`, so `export-ignore` could hide files from the
+   index. Only regular files and directories are written: symbolic links are left out, so no
+   indexer can be pointed outside the snapshot, and so are names holding a control character.
+   Limits: 100,000 files, 2 GiB, 32 MiB per file (larger files are skipped unread).
 2. Detects the units to index: Python, TypeScript/JavaScript and Java once per repository;
    each Go module (`go.mod`); each outermost Cargo workspace or crate.
 3. Runs one indexer at a time as a child process in its own process group, with an environment

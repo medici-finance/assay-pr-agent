@@ -134,7 +134,7 @@ def compare_merge(args, ci, merge):
     # 1. The reviewer's own signals.
     for signal in found:
         kind, path, term, hint = signal
-        lines = anchors.get(path) or {}
+        lines = anchors.get(path) or engine.DiffAnchors([])
         if kind == "import":
             name = hint or term.rsplit(".", 1)[-1].rsplit("/", 1)[-1]
             for number in sorted(lines.added):
@@ -156,7 +156,9 @@ def compare_merge(args, ci, merge):
 
     # 2. Definitions of names called on added lines.
     for f in files:
-        lines = anchors.get(f.path) or {}
+        lines = anchors.get(f.path)
+        if not getattr(lines, "added", None):
+            continue
         asked = 0
         for number in sorted(lines.added):
             text = lines[number]
@@ -173,7 +175,9 @@ def compare_merge(args, ci, merge):
     # 3. The function around a changed line: the first of a file's added lines (up to 20) that
     # is inside one.
     for f in files[:MAX_CALLERS * 3]:
-        lines = anchors.get(f.path) or {}
+        lines = anchors.get(f.path)
+        if not getattr(lines, "added", None):
+            continue
         added = sorted(lines.added)[:20]
         if added:
             ask({"type": "callers", "path": f.path, "lines": added},

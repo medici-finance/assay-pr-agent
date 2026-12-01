@@ -163,3 +163,15 @@ func TestRangeContains(t *testing.T) {
 		}
 	}
 }
+
+func TestDecodeRefusesTooManyOccurrences(t *testing.T) {
+	occs := make([]fixtureOcc, 0, 10)
+	for i := 0; i < 10; i++ {
+		occs = append(occs, fixtureOcc{rng: []int32{0, 0, 1}, symbol: "local 0"})
+	}
+	b := encodeIndex("file:///", fixtureDoc{"a.py", occs})
+	ix, err := DecodeIndex(context.Background(), b)
+	if err != nil || ix.Occurrences != 10 {
+		t.Fatalf("%v %v", ix, err)
+	}
+}

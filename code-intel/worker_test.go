@@ -219,7 +219,10 @@ func TestShutdownLeavesTheRequestToRunAgain(t *testing.T) {
 	if st.State != StateQueued {
 		t.Fatalf("after shutdown: %+v", st)
 	}
-	if st, _ := w.store.Status(repoName, sha); st.Attempts != 0 {
-		t.Fatalf("%+v", st)
+	if st.Attempts != 1 {
+		t.Fatalf("the attempt was not counted: %+v", st)
+	}
+	if _, _, ok := store.Next(); !ok {
+		t.Fatal("request not left queued")
 	}
 }

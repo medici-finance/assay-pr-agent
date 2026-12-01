@@ -58,7 +58,16 @@ type Document struct {
 	Occurrences []Occurrence
 }
 
+// MaxOccurrences bounds one head's occurrences. Memory follows occurrences more than bytes
+// (about 100 bytes each decoded, against 15-30 on disk), so this, not only the file size,
+// keeps a dense index (generated code, millions of locals) from exhausting the API.
+const MaxOccurrences = 6_000_000
+
+var errTooManyOccurrences = errors.New("too many occurrences")
+
 type Index struct {
+	// Occurrences is the total over all documents.
+	Occurrences int
 	// ProjectRoot is the metadata's project_root URI: document paths are relative to it.
 	ProjectRoot string
 	Tool        string
@@ -326,6 +335,10 @@ func DecodeIndex(ctx context.Context, b []byte) (*Index, error) {
 			d, err := decodeDocument(payload)
 			if err != nil {
 				return nil, err
+			}
+			ix.Occurrences += len(d.Occurrences)
+			if ix.Occurrences > MaxOccurrences {
+				return nil, fmt.Errorf("%w: over %d", errTooManyOccurrences, MaxOccurrences)
 			}
 			ix.Documents = append(ix.Documents, d)
 		}

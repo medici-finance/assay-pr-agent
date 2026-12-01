@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -176,10 +177,13 @@ func (a *API) postIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch {
-	case st.State == StateReady || st.State == StateRunning || st.State == StateQueued,
+	case st.State == StateRunning || st.State == StateQueued,
 		// A failed head is retried, but not more often than failedRetry, and not after
 		// maxAttempts: a commit that kills the worker would otherwise stall the queue for good.
-		st.State == StateFailed && (time.Since(st.Updated) < failedRetry || st.Attempts >= maxAttempts):
+		st.State == StateFailed && (time.Since(st.Updated) < failedRetry || st.Attempts >= maxAttempts),
+		// A ready head whose other units failed is retried on the same terms.
+		st.State == StateReady && (len(a.failedUnits(body.Repo, body.SHA)) == 0 ||
+			time.Since(st.Updated) < failedRetry || st.Attempts >= maxAttempts):
 		writeJSON(w, http.StatusOK, st)
 		return
 	}
@@ -278,11 +282,28 @@ func (a *API) answer(ctx context.Context, kind string, q queryRequest, limit int
 		return Result{Status: StatusTimeout}
 	}
 	if res.Status == StatusNotFound && q.Path != "" && a.unindexed(q.Repo, q.SHA, q.Path) {
-		// The head is ready, but the indexer for this file's language failed: say so rather
-		// than "nothing there".
+		// The head is ready, but no indexer covered this file, or its indexer failed: say so
+		// rather than "nothing there".
 		return Result{Status: StatusNotIndexed}
 	}
+	// Some units failed: references (or a symbol's definition) there are missing, so the
+	// answer says which, rather than passing for complete.
+	res.Incomplete = a.failedUnits(q.Repo, q.SHA)
 	return res
+}
+
+func (a *API) failedUnits(repo, sha string) []string {
+	st, err := a.store.Status(repo, sha)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, run := range st.Indexers {
+		if run.State != "ok" {
+			out = append(out, run.Language)
+		}
+	}
+	return out
 }
 
 var languageOf = map[string]string{".py": "python", ".pyi": "python", ".ts": "typescript", ".tsx": "typescript",
@@ -306,7 +327,9 @@ func (a *API) unindexed(repo, sha, file string) bool {
 			best, bestDir = run.State, len(dir)
 		}
 	}
-	return bestDir >= 0 && best != "ok"
+	// A source file no run covers (outside every Go module, a language the toolset lacks, a
+	// file the snapshot skipped) was not indexed either.
+	return bestDir < 0 || best != "ok"
 }
 
 // failedLoad is how long a head whose load failed answers not_indexed before it is tried again.
@@ -329,10 +352,9 @@ func (a *API) head(ctx context.Context, repo, sha string) (*Head, string, error)
 	}
 	l, ok := a.loaded[key]
 	if !ok {
-		a.evict()
-		// Every slot holds a head or a load still to finish: start no more loads until one does.
-		// Bounds memory to MaxLoaded heads plus one load, and the backlog to MaxLoaded+1.
-		if len(a.order) > a.cfg.MaxLoaded {
+		// One load runs and one waits; a third new head is turned away (timeout) until one
+		// finishes. Waiting entries hold no memory and evict nothing.
+		if a.pending() >= maxPending {
 			a.mu.Unlock()
 			return nil, "", context.DeadlineExceeded
 		}
@@ -353,8 +375,11 @@ func (a *API) head(ctx context.Context, repo, sha string) (*Head, string, error)
 				if len(a.failures) >= 1024 {
 					a.failures = map[string]failure{}
 				}
-				a.failures[key] = failure{time.Now(), err}
+				// Not a deadline error any more: the caller is told not_indexed, not to retry.
+				a.failures[key] = failure{time.Now(), fmt.Errorf("loading the head: %v", err)}
 				a.drop(key)
+			} else {
+				a.touch(key)
 			}
 			a.evict()
 			a.mu.Unlock()
@@ -371,15 +396,33 @@ func (a *API) head(ctx context.Context, repo, sha string) (*Head, string, error)
 	}
 }
 
-// evict drops the least recently used finished heads until at most MaxLoaded entries remain,
-// leaving room for one more. Called with mu held.
+// maxPending bounds the heads waiting for or running a load.
+const maxPending = 2
+
+// pending counts entries whose load has not finished. Called with mu held.
+func (a *API) pending() int {
+	n := 0
+	for _, l := range a.loaded {
+		select {
+		case <-l.done:
+		default:
+			n++
+		}
+	}
+	return n
+}
+
+// evict drops the least recently used loaded heads beyond MaxLoaded, so memory holds at most
+// MaxLoaded heads plus the one load running. Called with mu held.
 func (a *API) evict() {
-	for i := 0; len(a.order) >= a.cfg.MaxLoaded+1 && i < len(a.order); {
+	finished := len(a.order) - a.pending()
+	for i := 0; finished > a.cfg.MaxLoaded && i < len(a.order); {
 		select {
 		case <-a.loaded[a.order[i]].done:
 			a.drop(a.order[i])
+			finished--
 		default:
-			i++ // still loading: its memory is in use either way
+			i++
 		}
 	}
 }
@@ -434,6 +477,13 @@ func (a *API) load(ctx context.Context, dir string, st Status) (*Head, error) {
 		}
 		ix.Documents = inside(ix.Documents, run.Prefix)
 		indexes = append(indexes, ix)
+	}
+	occurrences := 0
+	for _, ix := range indexes {
+		occurrences += ix.Occurrences
+	}
+	if occurrences > MaxOccurrences {
+		return nil, fmt.Errorf("%d occurrences, over the %d limit", occurrences, MaxOccurrences)
 	}
 	return NewHead(ctx, indexes, total)
 }

@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"time"
 )
@@ -81,6 +82,13 @@ func (w *Worker) Index(ctx context.Context, req Request) Status {
 	if err := os.MkdirAll(head, 0o750); err != nil {
 		return fail(err)
 	}
+	// Indexes an earlier attempt left are not this attempt's: a unit that fails now must not
+	// leave its old file behind, unlisted and never deleted.
+	if old, err := filepath.Glob(filepath.Join(head, "*.scip")); err == nil {
+		for _, f := range old {
+			os.Remove(f)
+		}
+	}
 	var total int64
 	for i, u := range units {
 		if ctx.Err() != nil {
@@ -89,13 +97,9 @@ func (w *Worker) Index(ctx context.Context, req Request) Status {
 		tool, _ := w.store.toolset.Tool(u.Language)
 		work := filepath.Join(job, fmt.Sprintf("unit-%d", i))
 		out := filepath.Join(head, u.OutputName())
-		res := w.runUnit(ctx, u, tool, req, src, work, out)
-		// The API loads a head's indexes together: keep their sum within what it loads.
-		if res.State == "ok" && total+res.Bytes > w.limits.MaxOutput {
-			os.Remove(out)
-			res.State, res.File, res.Error = "failed", "", "the head's indexes are over the size limit"
-		}
-		total += res.Bytes * int64(map[bool]int{true: 1}[res.State == "ok"])
+		// The API loads a head's indexes together: each unit gets what the others left.
+		res := w.runUnit(ctx, u, tool, req, src, work, out, w.limits.MaxOutput-total)
+		total += res.Bytes
 		st.Indexers = append(st.Indexers, res)
 		os.RemoveAll(work)
 		w.logf("%s@%s %s:%s %s in %.1fs (%d documents, %d bytes, peak %d MiB)%s", req.Repo, req.SHA[:12],
@@ -120,7 +124,7 @@ func suffix(s string) string {
 	return ": " + s
 }
 
-func (w *Worker) runUnit(ctx context.Context, u Unit, tool Tool, req Request, src, work, out string) (res IndexerRun) {
+func (w *Worker) runUnit(ctx context.Context, u Unit, tool Tool, req Request, src, work, out string, budget int64) (res IndexerRun) {
 	res = IndexerRun{Language: u.Language, Indexer: tool.Name, Version: tool.Version}
 	if u.Dir != "." {
 		res.Language += ":" + u.Dir
@@ -160,9 +164,10 @@ func (w *Worker) runUnit(ctx context.Context, u Unit, tool Tool, req Request, sr
 		res.State, res.Error = "failed", "no index written"
 		return res
 	}
-	if info.Size() > w.limits.MaxOutput {
+	if info.Size() > budget {
 		os.Remove(tmp)
-		res.State, res.Error = "failed", fmt.Sprintf("index of %d bytes is over the %d byte limit", info.Size(), w.limits.MaxOutput)
+		res.State, res.Error = "failed", fmt.Sprintf("index of %d bytes is over what is left of the head's %d byte limit",
+			info.Size(), w.limits.MaxOutput)
 		return res
 	}
 	b, err := os.ReadFile(tmp)
@@ -174,9 +179,14 @@ func (w *Worker) runUnit(ctx context.Context, u Unit, tool Tool, req Request, sr
 			res.Prefix, err = documentPrefix(ix.ProjectRoot, src)
 		}
 	}
+	debug.FreeOSMemory() // the decoded copy is garbage now; give it back before the next indexer
 	if err != nil {
 		os.Remove(tmp)
 		res.State, res.Error = "failed", "unreadable index: "+err.Error()
+		return res
+	}
+	if res.Documents == 0 {
+		res.State, res.Error = "failed", "the index has no documents"
 		return res
 	}
 	if err := publish(tmp, out); err != nil {
@@ -184,10 +194,6 @@ func (w *Worker) runUnit(ctx context.Context, u Unit, tool Tool, req Request, sr
 		return res
 	}
 	res.State, res.Bytes, res.File = "ok", info.Size(), filepath.Base(out)
-	if res.Documents == 0 {
-		res.State, res.File, res.Error = "failed", "", "the index has no documents"
-		os.Remove(out)
-	}
 	return res
 }
 
@@ -243,7 +249,8 @@ func (w *Worker) Loop(ctx context.Context, poll time.Duration) {
 		}
 		// A head still marked running was being indexed when the worker died, most likely
 		// killed for memory. Running it again would kill it again and block the queue.
-		if st, err := w.store.Status(req.Repo, req.SHA); err == nil && st.State == StateRunning {
+		if st, err := w.store.Status(req.Repo, req.SHA); err == nil && (st.State == StateRunning ||
+			st.Attempts >= maxAttempts && st.State != StateReady) {
 			st.State, st.Updated = StateFailed, time.Now().UTC()
 			st.Error = "the worker stopped while indexing this commit (out of memory or time?)"
 			if err := w.store.WriteStatus(st); err != nil {
@@ -259,9 +266,13 @@ func (w *Worker) Loop(ctx context.Context, poll time.Duration) {
 		}
 		st := w.Index(ctx, req)
 		if ctx.Err() != nil {
-			// Shutting down: the request stays queued and runs again. Its running status goes,
-			// so the next worker does not take it for a run that killed the worker.
-			os.Remove(filepath.Join(w.store.HeadDir(req.Repo, req.SHA), "status.json"))
+			// Shutting down: the request stays queued and runs again. Its status says queued,
+			// keeping the attempt count, so the next worker neither takes it for a run that
+			// killed the worker nor retries it past maxAttempts.
+			st.State, st.Indexers, st.Error, st.Updated = StateQueued, nil, "", time.Now().UTC()
+			if err := w.store.WriteStatus(st); err != nil {
+				log.Printf("status for %s@%s: %v", req.Repo, req.SHA, err)
+			}
 			return
 		}
 		if err := w.store.WriteStatus(st); err != nil {

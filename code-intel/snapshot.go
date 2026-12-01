@@ -1,12 +1,13 @@
 package main
 
-// An immutable snapshot of one commit: `git archive` of the read-only checkout, unpacked into the
+// An immutable snapshot of one commit: its tree read from the read-only checkout, unpacked into the
 // worker's scratch directory. Only regular files and directories are written. Symbolic links are
 // left out, so an indexer can never be pointed at a file outside the snapshot (another
 // repository on the same volume, or the worker's own files).
 
 import (
 	"archive/tar"
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -91,7 +93,7 @@ func Extract(r io.Reader, dir string, lim SnapshotLimits) (Snapshot, error) {
 			snap.Files++
 			snap.Bytes += n
 		default:
-			// Symbolic and hard links, devices, FIFOs, and git archive's pax global header.
+			// Symbolic and hard links, devices, FIFOs, and a pax global header.
 			if hdr.Typeflag != tar.TypeXGlobalHeader {
 				snap.Skipped++
 			}
@@ -115,68 +117,153 @@ func gitEnv(home string) []string {
 	}
 }
 
-// TakeSnapshot writes the tree of sha into dir. Git only reads objects here: `git archive`
-// starts no hook, and the checkout is mounted read-only.
+// TakeSnapshot writes the tree of sha into dir. It reads the tree with `git ls-tree` and the
+// blobs with `git cat-file --batch`, not `git archive`: archive applies the tree's own
+// .gitattributes (export-ignore would let a commit hide files from the index, and text/eol
+// rules rewrite content). Git only reads objects here and starts no hook; the checkout is
+// mounted read-only.
 func TakeSnapshot(ctx context.Context, checkout, sha, dir, home string, lim SnapshotLimits) (Snapshot, error) {
 	start := time.Now()
 	if !fullSHA.MatchString(sha) {
 		return Snapshot{}, fmt.Errorf("not a full commit id")
 	}
-	cmd := exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-c", "core.fsmonitor=false",
-		"-C", checkout, "archive", "--format=tar", sha+"^{tree}")
-	cmd.Env = gitEnv(home)
-	var stderr strings.Builder
-	cmd.Stderr = &limitedWriter{w: &stderr, left: 4096}
-	out, err := cmd.StdoutPipe()
+	entries, err := treeEntries(ctx, checkout, sha, home)
 	if err != nil {
 		return Snapshot{}, err
 	}
-	if err := cmd.Start(); err != nil {
-		return Snapshot{}, err
-	}
-	snap, xerr := Extract(out, dir, lim)
-	if xerr != nil {
-		_ = cmd.Process.Kill()
-	}
-	// Drain what is left so git can exit, then wait.
-	_, _ = io.Copy(io.Discard, out)
-	werr := cmd.Wait()
+	pr, pw := io.Pipe()
+	errc := make(chan error, 1)
+	go func() {
+		err := writeTar(ctx, pw, checkout, home, entries, lim)
+		pw.CloseWithError(err)
+		errc <- err
+	}()
+	snap, xerr := Extract(pr, dir, lim)
+	pr.CloseWithError(errors.New("extraction stopped"))
+	werr := <-errc
 	snap.Seconds = time.Since(start).Seconds()
 	if xerr != nil {
 		return snap, xerr
 	}
 	if werr != nil {
-		return snap, fmt.Errorf("git archive: %v: %s", werr, strings.TrimSpace(stderr.String()))
-	}
-	// git archive honours the tree's own .gitattributes, so export-ignore can leave files out.
-	// A snapshot with fewer files than the tree is refused: missing code would read as absent.
-	blobs, err := treeFiles(ctx, checkout, sha, home)
-	if err != nil {
-		return snap, err
-	}
-	if snap.Files+snap.Skipped < blobs {
-		return snap, fmt.Errorf("git archive wrote %d of the tree's %d files (export-ignore attributes?)",
-			snap.Files+snap.Skipped, blobs)
+		return snap, werr
 	}
 	return snap, nil
 }
 
-// treeFiles counts the regular files and links in a commit's tree: what git archive should emit.
-func treeFiles(ctx context.Context, checkout, sha, home string) (int, error) {
+type treeEntry struct {
+	mode, oid, path string
+	size            int64
+}
+
+// treeEntries lists the blobs and links of a commit's tree.
+func treeEntries(ctx context.Context, checkout, sha, home string) ([]treeEntry, error) {
 	cmd := exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", checkout, "ls-tree", "-r", "-z",
-		"--format=%(objectmode)", sha+"^{tree}")
+		"--format=%(objectmode) %(objecttype) %(objectname) %(objectsize)%x09%(path)", sha+"^{tree}")
 	cmd.Env = gitEnv(home)
+	var stderr strings.Builder
+	cmd.Stderr = &limitedWriter{w: &stderr, left: 4096}
 	out, err := cmd.Output()
 	if err != nil {
-		return 0, fmt.Errorf("git ls-tree: %v", err)
+		return nil, fmt.Errorf("git ls-tree: %v: %s", err, strings.TrimSpace(stderr.String()))
 	}
-	n := 0
-	for _, mode := range strings.Split(string(out), "\x00") {
-		if mode == "100644" || mode == "100755" || mode == "120000" {
-			n++
+	var entries []treeEntry
+	for _, rec := range strings.Split(string(out), "\x00") {
+		meta, name, ok := strings.Cut(rec, "\t")
+		if !ok {
+			continue
+		}
+		f := strings.Fields(meta)
+		if len(f) != 4 || f[1] != "blob" {
+			continue // submodules (commit entries)
+		}
+		size, _ := strconv.ParseInt(f[3], 10, 64)
+		entries = append(entries, treeEntry{mode: f[0], oid: f[2], path: name, size: size})
+	}
+	return entries, nil
+}
+
+// writeTar streams the entries as a tar archive for Extract: links as links (Extract skips
+// them), and files over the per-file limit as headers only (Extract skips those too), so their
+// content is never read.
+func writeTar(ctx context.Context, w io.Writer, checkout, home string, entries []treeEntry, lim SnapshotLimits) error {
+	cmd := exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", checkout, "cat-file", "--batch")
+	cmd.Env = gitEnv(home)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	defer cmd.Wait()
+	defer cmd.Process.Kill()
+	var wanted []treeEntry
+	for _, e := range entries {
+		if e.mode != "120000" && e.size <= lim.MaxFile {
+			wanted = append(wanted, e)
 		}
 	}
-	return n, nil
+	go func() {
+		bw := bufio.NewWriter(stdin)
+		for _, e := range wanted {
+			fmt.Fprintln(bw, e.oid)
+		}
+		bw.Flush()
+		stdin.Close()
+	}()
+	br := bufio.NewReaderSize(stdout, 64<<10)
+	tw := tar.NewWriter(w)
+	next := 0
+	for _, e := range entries {
+		hdr := &tar.Header{Name: e.path, Mode: 0o644, Size: e.size, Typeflag: tar.TypeReg, Format: tar.FormatPAX}
+		if e.mode == "120000" {
+			hdr.Typeflag, hdr.Size, hdr.Linkname = tar.TypeSymlink, 0, "?"
+		}
+		big := hdr.Typeflag == tar.TypeReg && e.size > lim.MaxFile
+		if big {
+			hdr.Size = e.size
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			return err
+		}
+		if hdr.Typeflag != tar.TypeReg {
+			continue
+		}
+		if big {
+			// Extract skips a file over the limit without reading it; write zeros it discards.
+			if _, err := io.CopyN(tw, zeros{}, e.size); err != nil {
+				return err
+			}
+			continue
+		}
+		head, err := br.ReadString('\n')
+		if err != nil {
+			return fmt.Errorf("git cat-file: %v", err)
+		}
+		if f := strings.Fields(head); len(f) != 3 || f[0] != wanted[next].oid || f[1] != "blob" {
+			return fmt.Errorf("git cat-file: unexpected %q", strings.TrimSpace(head))
+		}
+		next++
+		if _, err := io.CopyN(tw, br, e.size); err != nil {
+			return err
+		}
+		if _, err := br.Discard(1); err != nil { // the newline after the content
+			return err
+		}
+	}
+	return tw.Close()
+}
+
+type zeros struct{}
+
+func (zeros) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), nil
 }
 
 type limitedWriter struct {

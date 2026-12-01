@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
@@ -139,18 +138,34 @@ func TestTakeSnapshot(t *testing.T) {
 	}
 }
 
-func TestSnapshotRefusesExportIgnore(t *testing.T) {
+func TestSnapshotIgnoresExportIgnore(t *testing.T) {
 	repo, _ := gitRepo(t)
-	os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("pkg/a.py export-ignore\n"), 0o640)
+	os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("pkg/a.py export-ignore\n* text eol=crlf\n"), 0o640)
+	exec.Command("git", "-C", repo, "add", ".gitattributes").Run()
 	cmd := exec.Command("git", "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qam", "hide")
 	cmd.Dir = repo
-	exec.Command("git", "-C", repo, "add", ".gitattributes").Run()
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("%v %s", err, out)
 	}
 	sha, _ := exec.Command("git", "-C", repo, "rev-parse", "HEAD").Output()
-	_, err := TakeSnapshot(context.Background(), repo, string(bytes.TrimSpace(sha)), t.TempDir(), t.TempDir(), DefaultSnapshotLimits)
-	if err == nil || !strings.Contains(err.Error(), "export-ignore") {
-		t.Fatalf("got %v", err)
+	dir := t.TempDir()
+	snap, err := TakeSnapshot(context.Background(), repo, string(bytes.TrimSpace(sha)), dir, t.TempDir(), DefaultSnapshotLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The commit's attributes neither hide the file nor rewrite its line endings.
+	if b, err := os.ReadFile(filepath.Join(dir, "pkg", "a.py")); err != nil || string(b) != "def f():\n    return 1\n" {
+		t.Fatalf("%q %v", b, err)
+	}
+	if snap.Files != 2 {
+		t.Fatalf("%+v", snap)
+	}
+}
+
+func TestSnapshotSkipsLargeFilesUnread(t *testing.T) {
+	repo, sha := gitRepo(t)
+	snap, err := TakeSnapshot(context.Background(), repo, sha, t.TempDir(), t.TempDir(), SnapshotLimits{MaxFiles: 10, MaxBytes: 1 << 20, MaxFile: 4})
+	if err != nil || snap.Files != 0 || snap.Skipped != 2 {
+		t.Fatalf("%+v %v", snap, err)
 	}
 }

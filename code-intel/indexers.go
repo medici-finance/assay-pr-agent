@@ -146,7 +146,11 @@ func (u Unit) OutputName() string {
 	}
 	// The hash keeps a/b, a_b and a.b apart; the readable part is only for people.
 	sum := sha256.Sum256([]byte(u.Dir))
-	return u.Language + "-" + strings.NewReplacer("/", "_", ".", "_").Replace(u.Dir) + "-" + hex.EncodeToString(sum[:4]) + ".scip"
+	readable := strings.NewReplacer("/", "_", ".", "_").Replace(u.Dir)
+	if len(readable) > 96 { // file names stop at 255 bytes
+		readable = readable[len(readable)-96:]
+	}
+	return u.Language + "-" + readable + "-" + hex.EncodeToString(sum[:4]) + ".scip"
 }
 
 // step is one child process.
@@ -351,6 +355,9 @@ func run(ctx context.Context, s step, log *limitedWriter) (int64, error) {
 	}
 	// Whatever the indexer left running in its group goes too.
 	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	if errors.Is(err, exec.ErrWaitDelay) {
+		err = nil // the indexer exited; only a leftover descendant held the pipe
+	}
 	if err != nil && !tolerate {
 		return peakRSS(cmd), err
 	}

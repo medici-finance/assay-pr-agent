@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -270,7 +271,7 @@ func TestFailedLanguageAnswersNotIndexed(t *testing.T) {
 	st, _ := store.Status(repoName, sha1)
 	st.Indexers = append(st.Indexers, IndexerRun{Language: "go:svc", State: "timeout"})
 	store.WriteStatus(st)
-	for file, want := range map[string]string{"svc/main.go": StatusNotIndexed, "other/main.go": StatusNotFound,
+	for file, want := range map[string]string{"svc/main.go": StatusNotIndexed, "other/main.go": StatusNotIndexed, // no run covers it
 		"pkg/missing.py": StatusNotFound} {
 		_, out := call(t, api.Handler(), "POST", "/v1/definition", "good",
 			`{"repo":"`+repoName+`","sha":"`+sha1+`","path":"`+file+`","line":1,"column":1}`)
@@ -362,5 +363,32 @@ func TestRepeatedFailuresStand(t *testing.T) {
 		Updated: time.Now().Add(-time.Hour)})
 	if w, _ := call(t, api.Handler(), "POST", "/v1/index", "good", `{"repo":"`+repoName+`","sha":"`+sha1+`"}`); w.Code != 200 {
 		t.Fatalf("a head that failed %d times was queued again: %d", maxAttempts, w.Code)
+	}
+}
+
+func TestAnswersNameFailedUnits(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	ready(t, store) // its typescript run failed
+	_, out := call(t, api.Handler(), "POST", "/v1/references", "good", `{"repo":"`+repoName+`","sha":"`+sha1+`","symbol":"`+symHelper+`"}`)
+	if out["status"] != StatusOK || fmt.Sprint(out["incomplete"]) != "[typescript]" {
+		t.Fatalf("%v", out)
+	}
+}
+
+func TestReadyHeadWithFailedUnitsIsRetriedLater(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	run := []IndexerRun{{Language: "python", State: "ok", File: "python.scip"}, {Language: "go", State: "timeout"}}
+	body := `{"repo":"` + repoName + `","sha":"` + sha1 + `"}`
+	store.WriteStatus(Status{Repo: repoName, SHA: sha1, State: StateReady, Indexers: run, Updated: time.Now()})
+	if w, _ := call(t, api.Handler(), "POST", "/v1/index", "good", body); w.Code != 200 {
+		t.Fatalf("requeued at once: %d", w.Code)
+	}
+	store.WriteStatus(Status{Repo: repoName, SHA: sha1, State: StateReady, Indexers: run, Updated: time.Now().Add(-time.Hour)})
+	if w, _ := call(t, api.Handler(), "POST", "/v1/index", "good", body); w.Code != 202 {
+		t.Fatalf("not requeued: %d", w.Code)
+	}
+	store.WriteStatus(Status{Repo: repoName, SHA: sha1, State: StateReady, Indexers: run[:1], Updated: time.Now().Add(-time.Hour)})
+	if w, _ := call(t, api.Handler(), "POST", "/v1/index", "good", `{"repo":"`+repoName+`","sha":"`+strings.Repeat("e", 40)+`"}`); w.Code != 202 {
+		t.Fatalf("%d", w.Code)
 	}
 }

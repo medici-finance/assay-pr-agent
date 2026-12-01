@@ -130,6 +130,9 @@ type Result struct {
 	External  bool       `json:"external,omitempty"`
 	Results   []Location `json:"results,omitempty"`
 	Truncated bool       `json:"truncated,omitempty"`
+	// Incomplete lists the units (language, or language:module) that failed to index: an
+	// answer drawn from the others may lack locations there.
+	Incomplete []string `json:"incomplete,omitempty"`
 	// Enclosing is set by the enclosing query.
 	Enclosing *Definition `json:"enclosing,omitempty"`
 }
