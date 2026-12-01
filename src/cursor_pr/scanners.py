@@ -168,20 +168,21 @@ def ci_results(url, head, root, wanted, settings):
             raw, success = fetch_report(url, row["producer"], head, root, scanner=row)
             native = native_report(tool, json.loads(raw))
             by_path = defaultdict(list)
-            unmapped = False
+            skipped, unmapped = False, False
             for path, findings in native.items():
                 try:
                     path = ci_path(path, url, row["source_root"])
                 except ValueError:
                     # A file outside the checkout, such as a tool cache, can never be a wanted path.
-                    # Findings there may belong to a changed file under an unexpected checkout root,
-                    # so the report then vouches for no clean file, as from a failed producer.
-                    unmapped = unmapped or bool(findings)
+                    # It may also be a changed file under an unexpected checkout root, so the report
+                    # then covers no file it does not list, and none at all once that path has
+                    # findings, as from a failed producer.
+                    skipped, unmapped = True, unmapped or bool(findings)
                     continue
                 by_path[path].extend(findings)
             vouches = success and not unmapped
             for t, path in wanted:
-                if t == tool and ((vouches and row["all_paths"]) or
+                if t == tool and ((vouches and row["all_paths"] and not skipped) or
                                   (path in by_path and (vouches or by_path[path]))):
                     results[t, path] = completed(tool, path, "ci", by_path[path])
         except READ_ERRORS:

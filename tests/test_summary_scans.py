@@ -149,7 +149,13 @@ class SummaryScannerTests(unittest.TestCase):
             got = scanners.ci_results(url, self.head, self.root, wanted, {})
             self.assertEqual(set(got), {("osv-scanner", LOCK)})
             self.assertEqual(got["osv-scanner", LOCK]["findings"][0]["rule"], "OSV-FIXTURE-1")
-            self.assertEqual(set(scanners.ci_results(url, self.head, self.root, wanted, all_paths)), wanted)
+            # A path outside the checkout may be a changed file under another root: the report
+            # covers only the paths it lists.
+            self.assertEqual(set(scanners.ci_results(url, self.head, self.root, wanted, all_paths)),
+                             {("osv-scanner", LOCK)})
+            mapped = report["results"].pop(0)
+            self.assertFalse(scanners.ci_results(url, self.head, self.root, wanted, all_paths))
+            report["results"].insert(0, mapped)
             # Findings at an unmappable path might belong to a changed file under another root: only
             # listed paths with findings of their own are reused, as from a failed producer.
             report["results"][1]["packages"] = vuln
