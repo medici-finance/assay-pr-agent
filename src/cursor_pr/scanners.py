@@ -198,7 +198,10 @@ def local(root, head, tool, path, cache, *, timeout=90, offline=False):
         if int(git(root, "cat-file", "-s", spec)) > LIMIT:
             raise ValueError("Input exceeds size limit")
         refresh = tool == "osv-scanner" and not offline and os.getenv("REVIEW_OSV_DOWNLOAD_DATABASES", "1") == "1"
-        profile = scan_cache.profile(tool, cache)
+        program = scan_cache.executable(tool)
+        if not program:
+            raise ValueError("Scanner unavailable")
+        profile = scan_cache.profile(tool, cache, program=program)
         fingerprint = scan_cache.digest([profile, path, tree.split(b"\t", 1)[0].split()[-1].decode()])
         cached = cache.parent / "scanner-results" / fingerprint[:2] / (fingerprint + ".json")
         if profile and not refresh:
@@ -233,6 +236,7 @@ def local(root, head, tool, path, cache, *, timeout=90, offline=False):
                 argv = [tool, "scan", "source", "--offline", "--format", "json", "--lockfile", "./" + path]
                 if refresh:
                     argv.append("--download-offline-databases")
+            argv[0] = program
             with tempfile.TemporaryFile() as out:
                 proc = subprocess.run(argv, cwd=base, env=env, stdin=subprocess.DEVNULL, stdout=out,
                                       stderr=subprocess.DEVNULL, timeout=timeout)
@@ -255,7 +259,7 @@ def local(root, head, tool, path, cache, *, timeout=90, offline=False):
                 (str(candidate.relative_to(home)), scan_cache.file_digest(candidate))
                 for candidate in scan_cache.hadolint_discovery(home, base) if candidate.is_file()]
         result = completed(tool, path, "local", findings)
-        after = scan_cache.profile(tool, cache)
+        after = scan_cache.profile(tool, cache, program=program)
         if profile and profile == after:
             if discovered:
                 result["profile"] = scan_cache.digest([profile, discovered])
@@ -308,28 +312,41 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, 
         elif entry.startswith((b"100644 blob ", b"100755 blob ")) and file.previous and tool_for(old_path) != tool:
             # Renamed into this scanner's scope from a path it does not check: nothing was reported before.
             baseline = []
+        elif entry and not entry.startswith((b"100644 blob ", b"100755 blob ")) and tool_for(old_path) == tool:
+            # A symlink, submodule or directory on base: the local scanners refuse anything but a regular
+            # file, so nothing was reported there before.
+            baseline = []
         elif (entry.startswith((b"100644 blob ", b"100755 blob ")) and tool_for(old_path) == tool
-              and check.get("profile") and check["source"] == "local"):
+              and check["source"] == "local"):
+            def rescan_head(expected=None):
+                # Scan the head again offline within the static-check budget. The rescan only aligns the
+                # snapshots: it is used only if it keeps every finding the head scan reported.
+                remaining = deadline - time.monotonic()
+                if not head or remaining <= 0:
+                    return False
+                again = local(head_root, head, tool, path, cache, timeout=min(90, remaining), offline=True)
+                if (again["state"] != "complete" or not again.get("profile")
+                        or (expected and again["profile"] != expected)
+                        or not ({(r["rule"], r["message"]) for r in check["findings"]}
+                                <= {(r["rule"], r["message"]) for r in again["findings"]})):
+                    return False
+                check["findings"], check["profile"] = again["findings"], again["profile"]
+                return True
+
+            # A head scan without a profile: its refresh retry ran out of time, or another refresh raced it.
+            if not check.get("profile") and not rescan_head():
+                continue
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 continue
             before = local(root, base, tool, old_path, cache, timeout=min(90, remaining), offline=True)
             if before["state"] != "complete":
                 continue
-            if before.get("profile") != check["profile"]:
-                # Another scan refreshed an advisory archive since the head was scanned. Scan the head
-                # again offline, so both revisions are read against the same snapshot.
-                remaining = deadline - time.monotonic()
-                if not before.get("profile") or not head or remaining <= 0:
-                    continue
-                again = local(head_root, head, tool, path, cache, timeout=min(90, remaining), offline=True)
-                if again["state"] != "complete" or again.get("profile") != before["profile"]:
-                    continue
-                # The rescan only aligns the snapshots: it never drops a finding the head scan reported.
-                if not ({(r["rule"], r["message"]) for r in check["findings"]}
-                        <= {(r["rule"], r["message"]) for r in again["findings"]}):
-                    continue
-                check["findings"], check["profile"] = again["findings"], again["profile"]
+            # Another scan refreshed an advisory archive since the head was scanned: read both
+            # revisions against the same snapshot.
+            if before.get("profile") != check["profile"] and (not before.get("profile")
+                                                              or not rescan_head(before["profile"])):
+                continue
             baseline = before["findings"]
         else:
             # A CI artifact attests the head, but does not identify its rule set or advisory DB.
