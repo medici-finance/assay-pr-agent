@@ -47,21 +47,23 @@ def indent(text):
 
 
 def defining_line(content, hint, js=False):
-    """First line that exports or declares the imported name, matched as a whole word."""
+    """First line that binds the imported name at the top level, matched as a whole name."""
     if not hint:
         return None
-    if js and hint == "default":
-        default = re.compile(r"^\s*(?:export\s+default\b|module\.exports\s*=)")
-        return next((i for i, line in enumerate(content, 1) if default.match(line)), None)
     name = re.escape(hint) + r"(?![\w$])"
-    # Only a line that binds the name at the top level: not a call, a nested method or a mention.
-    binds = re.compile(
-        r"^(?:\s*export\s+(?:declare\s+)?(?:default\s+)?(?:abstract\s+)?(?:async\s+)?"
-        r"(?:function\*?|class|const|let|var|interface|type|enum|namespace)\s+" + name
-        + r"|\s*export\s*\{[^}]*(?<![\w$])" + name
-        + r"|\s*(?:module\.)?exports\." + name + r"\s*="
-        + r"|class\s+" + name + r"\s*[(:{]"
-        + r"|" + name + r"\s*(?::[^=]*)?=(?!=))")
+    if js:
+        # Only an explicit export of exactly this name. Anything else (a non-exported function, a
+        # default export, an alias) is what a broken import looks like, so nothing is shown for it.
+        if hint == "default":
+            pattern = re.compile(r"^\s*export\s+default\b")
+        else:
+            pattern = re.compile(r"^\s*export\s+(?:declare\s+)?(?:async\s+)?"
+                                 r"(?:function\*?|class|const|let|var|interface|type|enum)\s+" + name)
+        braces = re.compile(r"^\s*export\s*(?:type\s*)?\{([^}]*)\}")
+        return next((i for i, line in enumerate(content, 1) if pattern.match(line)
+                     or (hint != "default" and (match := braces.match(line))
+                         and any(item.split() == [hint] for item in match[1].split(",")))), None)
+    binds = re.compile(r"^(?:class\s+" + name + r"\s*[(:]|" + name + r"\s*(?::[^=]*)?=(?!=))")
     return next((i for i, line in enumerate(content, 1)
                  if binds.match(line) or (declaration(line) == hint and not indent(line))), None)
 
@@ -147,9 +149,22 @@ def import_paths(path, spec, hint=""):
     return [([prefix + ext for prefix in (name, name + "/index") for ext in JS], not hint)]
 
 
+def partial_import(path, text):
+    """Module of a line that is only part of a multi-line import, whose names are on other lines."""
+    if path.endswith(".py") and (match := PY_IMPORT.search(text)) and match["from"]:
+        names = match["names"].strip()
+        return match["from"] if names.startswith("(") and ")" not in names else None
+    if path.endswith(JS) and (match := IMPORT.search(text)):
+        prefix = text[:match.start()]
+        return match[1] if "}" in prefix and "{" not in prefix else None
+    return None
+
+
 def import_signals(path, text):
     if path.endswith(JS) and (match := IMPORT.search(text)):
         required = text[match.start():match.end()].startswith("require")
+        if partial_import(path, text):
+            return []
         return [("import", path, match[1], hint) for hint in js_names(text[:match.start()], required)]
     if path.endswith(".py") and (match := PY_IMPORT.search(text)):
         return [("import", path, module, hint) for module, hint in python_imports(match)]
@@ -168,12 +183,16 @@ def signals(files, anchors):
         if not anchors.get(file.path):
             continue
         for hunk in hunks(file):
+            removed = [line.value[:1000] for line in hunk if line.is_removed]
             # Names an edited import line already had are not new; only the added ones are looked up.
-            existing = {signal for line in hunk if line.is_removed
-                        for signal in import_signals(file.path, line.value[:1000])}
-            header = hunk.section_header or ""
+            # A removed multi-line import hides which names it had, so its module is left out.
+            existing = {signal for text in removed for signal in import_signals(file.path, text)}
+            reformatted = {module for text in removed if (module := partial_import(file.path, text))}
+            # Guards are followed only in Python, where every function is declared with def and
+            # indentation shows which one encloses a line. Other languages' methods have no keyword.
+            python = file.path.endswith(".py")
+            head_names = {declaration(line.value[:1000]) for line in hunk if not line.is_removed} - {None}
             base_side = []  # Context and removed lines so far: the preimage the guard was part of.
-            renamed = {}  # Indentation of a removed declaration whose guard awaits the replacement's name.
             previous = hunk.target_start - 1  # Last head line seen, which a removed line follows.
             guard_at = None
             for line in hunk:
@@ -181,9 +200,7 @@ def signals(files, anchors):
                 batch = []
                 if line.target_line_no is not None:
                     previous = line.target_line_no
-                if line.is_added and (definition := declaration(text)) and renamed.pop(indent(text), False):
-                    batch.append(("guard", file.path, definition, ""))
-                if line.is_removed and GUARD.search(text):
+                if python and line.is_removed and GUARD.search(text):
                     # Walk up the indentation: the first less-indented line that declares something encloses it.
                     depth, owner = indent(text), None
                     for earlier, removed in reversed(base_side):
@@ -194,21 +211,22 @@ def signals(files, anchors):
                                 break
                             if not depth:
                                 break
-                    if owner and owner[1]:
-                        renamed[owner[2]] = True  # Its name no longer exists in head.
-                    elif owner:
-                        batch.append(("guard", file.path, owner[0], ""))
-                    elif depth and (name := declaration(header)) and indent(header) < depth:
-                        batch.append(("guard", file.path, name, ""))
+                    if owner:
+                        # A removed declaration counts only if the hunk declares the same name again
+                        # (a changed signature). A renamed function's callers are not looked up.
+                        if not owner[1] or owner[0] in head_names:
+                            batch.append(("guard", file.path, owner[0], ""))
                     elif depth:
-                        # The enclosing declaration is above the hunk: find it in the head blob.
+                        # The enclosing declaration is above the hunk, unchanged: read it from the head
+                        # blob. The hunk header is not used: Git takes it from the preimage.
                         batch.append(("guard", file.path, "", f"{max(hunk.target_start - 1, 1)}:{depth}"))
                     if guard_at is None:
                         guard_at = max(previous, 0)
                 if not line.is_added:
                     base_side.append((text, line.is_removed))
                 elif line.is_added:
-                    added = [signal for signal in import_signals(file.path, text) if signal not in existing]
+                    added = [signal for signal in import_signals(file.path, text)
+                             if signal not in existing and signal[2] not in reformatted]
                     batch.extend(added[:NAMES_PER_IMPORT])
                 if not batch and (line.is_added or line.is_removed) and (match := ROUTE.search(text)):
                     batch.append(("route", file.path, match[1], ""))

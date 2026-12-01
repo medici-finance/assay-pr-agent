@@ -298,8 +298,8 @@ class EditEvidenceTest(unittest.TestCase):
     def test_only_names_added_to_an_import_line_are_looked_up(self):
         base = self.commit({"pkg/__init__.py": "\n", "pkg/a.py": "def a(): pass\n", "pkg/b.py": "def b(): pass\n",
                             "pkg/c.py": "def c(): pass\n", "pkg/new.py": "def new(): pass\n",
-                            "pkg/use.py": "from . import a, b, c\nfrom . import (a,\n    b)\n"})
-        head = self.commit({"pkg/use.py": "from . import a, b, c, new\nfrom . import (a, new,\n    b)\n"})
+                            "pkg/use.py": "from . import a, b, c\nfrom .a import (a,\n    b)\n"})
+        head = self.commit({"pkg/use.py": "from . import a, b, c, new\nfrom .a import (a, new,\n    b)\n"})
         self.assertEqual(self.evidence(base, head), ["Import target pkg/new.py:1: def new(): pass"])
 
     def test_call_or_nested_method_is_not_the_imported_definition(self):
@@ -311,13 +311,60 @@ class EditEvidenceTest(unittest.TestCase):
         self.assertEqual(self.evidence(base, head), ["Import target pkg/helper.py:2: def helper(): pass",
                                                      "Import target api.ts:2: export function save() {}"])
 
-    def test_renamed_function_guard_uses_the_new_name(self):
-        base = self.commit({"lib.py": "def fetch(x):\n    if not x:\n        return\n    return x\n"})
-        head = self.commit({"lib.py": "def fetch_all(x):\n    return x\n"})
+    def guards(self, base, head):
         files = local_change(self.repo, base, head).files
         _, anchors, _, _ = engine.pack(files, [])
-        found = [signal for signal in edit_evidence.signals(files, anchors) if signal[0] == "guard"]
-        self.assertEqual(found, [("guard", "lib.py", "fetch_all", "")])
+        return [signal for signal in edit_evidence.signals(files, anchors) if signal[0] == "guard"]
+
+    def test_renamed_function_guard_gives_no_callers(self):
+        base = self.commit({"lib.py": "def fetch(x):\n    if not x:\n        return\n    return x\n"})
+        head = self.commit({"lib.py": "def fetch_all(x):\n    return x\n"})
+        self.assertEqual(self.guards(base, head), [])
+
+    def test_signature_change_keeps_the_guard_and_takes_no_later_function(self):
+        base = self.commit({"lib.py": 'def fetch(x):\n    """Doc."""\n    if not x:\n        return\n    return x\n'})
+        head = self.commit({"lib.py": 'def fetch(x, y):\n    """Doc."""\n    return x\n\n\ndef helper():\n    pass\n'})
+        self.assertEqual(self.guards(base, head), [("guard", "lib.py", "fetch", "")])
+
+    def test_guard_in_a_renamed_function_is_not_given_to_a_later_one(self):
+        base = self.commit({"lib.py": "def old(x):\n    if not x:\n        return\n    return x\n"})
+        head = self.commit({"lib.py": "def other(x):\n    return x\n\n\ndef helper():\n    pass\n"})
+        self.assertEqual(self.guards(base, head), [])
+
+    def test_guard_header_from_the_preimage_is_not_used(self):
+        body = "".join(f"    x{i} = 1\n" for i in range(12))
+        base = self.commit({"lib.py": "def old(x):\n" + body + "    if not x:\n        return\n    return x\n"})
+        head = self.commit({"lib.py": "def new(x):\n" + body + "    return x\n"})
+        files = local_change(self.repo, base, head).files
+        headers = [h.section_header for f in files for h in edit_evidence.hunks(f)]
+        self.assertTrue(any("def old" in header for header in headers), headers)
+        found = self.guards(base, head)
+        self.assertNotIn(("guard", "lib.py", "old", ""), found)
+        self.assertEqual([signal[2] for signal in found], [""])  # Resolved from the head blob, as new().
+
+    def test_guards_are_followed_in_python_only(self):
+        base = self.commit({"svc.ts": "class Service {\n  async deliver(data) {\n    if (!data) {\n      return;\n"
+                            "    }\n    return send(data);\n  }\n}\n"})
+        head = self.commit({"svc.ts": "class Service {\n  async deliver(data) {\n    return send(data);\n  }\n}\n"})
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        self.assertEqual(edit_evidence.signals(files, anchors), [])
+
+    def test_collapsed_multi_line_import_skips_its_module(self):
+        base = self.commit({"pkg/__init__.py": "\n", "pkg/x.py": "def a(): pass\ndef b(): pass\ndef c(): pass\ndef d(): pass\n",
+                            "pkg/use.py": "from .x import (\n    a,\n    b,\n    c,\n)\n",
+                            "web/x.ts": "export const a = 1;\nexport const d = 2;\n", "web/app.ts": 'import {\n  a,\n} from "./x";\n'})
+        head = self.commit({"pkg/use.py": "from .x import a, b, c, d\n", "web/app.ts": 'import { a, d } from "./x";\n'})
+        self.assertEqual(self.evidence(base, head), [])
+
+    def test_named_javascript_import_needs_that_exact_export(self):
+        base = self.commit({"app.ts": "export {};\n",
+                            "a.ts": "export default function save() {}\n", "b.ts": "function save() {}\n",
+                            "c.ts": "function persist() {}\nexport { persist as save };\n",
+                            "d.ts": "function save() {}\nexport { load, save };\n"})
+        head = self.commit({"app.ts": 'import { save } from "./a";\nimport { save } from "./b";\n'
+                            'import { save } from "./c";\nimport { save } from "./d";\n'})
+        self.assertEqual(self.evidence(base, head), ["Import target d.ts:2: export { load, save };"])
 
     def test_module_level_guard_is_not_given_to_the_header_function(self):
         body = "".join(f"    x{i} = 1\n" for i in range(6))
