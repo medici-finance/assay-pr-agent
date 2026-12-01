@@ -349,6 +349,13 @@ class PlanTests(unittest.TestCase):
                         ") -> str:"], ['def strip(text, marker=r"""#"""):']):
             with self.subTest(header=header):
                 self.assertEqual(code("a.py", header + doc)[len(header):], [True, False, False, True])
+        # The same hunks with the prose on the closing line, or an apostrophe hiding the closing quotes.
+        self.assertEqual(code("a.py", ['if retries are set (see the guide."""', "        for item in items:",
+                                       "            def render():", '                """', "                class Invoice:",
+                                       '                """']), [True, True, True, True, False, False])
+        self.assertEqual(code("a.py", ["if the order (paid or", "refunded, see the customer's notes.\x22\x22\x22",
+                                       "    def render(self):", '        """', "        class Invoice:", '        """']),
+                         [True, True, True, True, False, False])
         # Prose of a docstring opened out of view, with an unbalanced `)` before its colon, is no header:
         # the quotes after it close that docstring, and the definition after them is code.
         self.assertEqual(code("a.py", ["    1) Load the order:", '    """', "class After:"]), [True, True, True])

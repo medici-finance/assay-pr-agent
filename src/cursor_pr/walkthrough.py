@@ -147,16 +147,23 @@ def python_scan(lines):
     quote opens a string only where the opening is plain: right after a block header (a docstring), or
     after an assignment, an argument or a return on its line. Any other triple quote is taken to close a
     string out of view, and the lines around it stay code. A definition is then dropped only inside a
-    string that visibly opened, never by a guess about what came before the hunk.
+    string that visibly opened, never by a guess about what came before the hunk. A docstring opens only
+    where its quotes are indented past the header's first line: in a docstring that opened out of view,
+    an example header and the closing quotes below it share one indent.
 
     A block header may carry a trailing comment or be wrapped over several lines, as black writes a long
     signature, or continued with a backslash: its last line, `):` or `) -> str:`, ends it. A header counts
-    only from its first line: a hunk that starts inside a signature shows none, and a bare `):` there may
-    as well be an example in a docstring that opened out of view. A docstring opens only where its quotes
-    are indented past the header's first line: in a docstring that opened out of view, an example header
-    and the closing quotes below it share one indent.
+    only from its first line. That reading needs lines that are code. A hunk that shows a string closing
+    out of view, or a quote left open at the end of a line, shows prose read as code, whose brackets and
+    keywords mean nothing; such a hunk is read again with only one-line headers ending in `:`, as before.
     """
-    flags, state, header, pending, depth, indent = [], None, False, False, 0, 0
+    flags, plain = _python_scan(lines, wrapped=True)
+    return flags if plain else _python_scan(lines, wrapped=False)[0]
+
+
+def _python_scan(lines, wrapped):
+    """The flags of `python_scan`, and whether the hunk shows only code and strings that open in view."""
+    flags, state, header, pending, depth, indent, plain = [], None, False, False, 0, 0, True
     for text in lines:
         flags.append(state is None)
         i, cut, delta, closers = 0, len(text), 0, 0
@@ -178,8 +185,6 @@ def python_scan(lines):
             if char in "\"'":
                 if text.startswith(char * 3, i):
                     before = text[:i].rstrip()
-                    # A docstring is indented past its header; quotes at the header's own indent close a
-                    # string that opened out of view, with an example header or prose above them.
                     if (not before and header and i > indent) or OPENS_STRING.search(before):
                         state = char * 3
                     else:
@@ -189,26 +194,31 @@ def python_scan(lines):
                 i += 1
                 while i < len(text) and text[i] != char:
                     i += 2 if text[i] == "\\" else 1
+                if i >= len(text) and not text.rstrip().endswith("\\"):
+                    # A quote left open at the end of a line, such as an apostrophe: prose, not code.
+                    plain = False
             i += 1
+        # A pair of triple quotes on one line is a string; an odd one out closes a string out of view.
+        if closers % 2:
+            plain = False
         # Blank and comment-only lines leave the last header in place: a docstring may follow them.
         code = text[:cut].rstrip()
-        if closers % 2:
-            # Quotes that close a string out of view: what came before them was no header. A pair on one line,
-            # such as a one-line string argument inside a wrapped signature, closes nothing.
+        if not code.strip():
+            continue
+        margin = len(code) - len(code.lstrip())
+        if not wrapped:
+            header, indent = bool(HEADER.match(text)) and text.rstrip().endswith(":"), margin
+            continue
+        # A keyword line inside an open header's brackets is indented past it and starts no new header.
+        if flags[-1] and HEADER.match(code) and (not pending or margin <= indent):
+            pending, depth, indent = True, 0, margin
+        if pending:
+            depth += delta
+        header = code.endswith(":") and pending and depth <= 0
+        # A backslash continues the header on the next line, as an open bracket does.
+        if depth <= 0 and not code.endswith("\\"):
             pending = False
-        if code.strip():
-            # A keyword line inside an open header's brackets is indented past it; one that is not starts a
-            # new header, so brackets left open by prose taken for code hold no later header back.
-            margin = len(code) - len(code.lstrip())
-            if flags[-1] and HEADER.match(code) and (not pending or margin <= indent):
-                pending, depth, indent = True, 0, margin
-            if pending:
-                depth += delta
-            header = code.endswith(":") and pending and depth <= 0
-            # A backslash continues the header on the next line, as an open bracket does.
-            if depth <= 0 and not code.endswith("\\"):
-                pending = False
-    return flags
+    return flags, plain
 
 
 def used(text):
