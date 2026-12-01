@@ -347,6 +347,9 @@ class InlineTests(unittest.TestCase):
         self.assertEqual((len(rows), refused), (1, 1))
         rows, refused = inline.comments({"findings": [FINDINGS[0], dict(FINDINGS[0])]})
         self.assertEqual((len(rows), refused), (1, 0))
+        # A line break the comment shows as a space leaves nothing out.
+        rows, refused = inline.comments({"findings": [FINDINGS[0], dict(FINDINGS[0], title="Unchecked\ninput")]})
+        self.assertEqual((len(rows), refused), (1, 0))
         # A folded twin does not hide a finding that is left out.
         rows, refused = inline.comments({"findings": [FINDINGS[0], dict(FINDINGS[0]), UNPLACEABLE[0]]})
         self.assertEqual((len(rows), refused), (1, 1))

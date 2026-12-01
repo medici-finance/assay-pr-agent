@@ -64,7 +64,7 @@ def comments(value, *, withheld=()):
         # or titles share the capped prefix. A severity label does not create a new thread. A twin
         # whose own title and message the placed comment already carries is neither refused nor
         # left out; one whose text was cut to match is left out.
-        text = (f["path"], line, f["title"], f["message"])
+        text = (f["path"], line, *(fence(part) for part in (f["title"], f["message"])))
         if identity in seen:
             left += text not in placed
             placed.add(text)
