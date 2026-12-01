@@ -325,15 +325,19 @@ def build(repo, revision, cache_dir, *, scheduled=False, deadline=None):
         file_count, = db.execute("SELECT count(*) FROM files WHERE revision=?", (commit,)).fetchone()
         db.execute("INSERT OR REPLACE INTO owners(checkout,revision) VALUES(?,?)", (checkout, commit))
         complete = not db.execute("SELECT 1 FROM partial WHERE revision=?", (commit,)).fetchone()
-        if scheduled and complete:
+        if scheduled:
+            # Record which checkout the path holds even for a partial build, so it can be released;
+            # only a complete snapshot becomes the protected scheduled revision.
             where = os.fsencode(os.path.abspath(repo))
-            before = db.execute("SELECT checkout FROM scheduled WHERE path=?", (where,)).fetchone()
-            db.execute("INSERT OR REPLACE INTO scheduled VALUES(?,?,?)", (where, checkout, commit))
+            before = db.execute("SELECT checkout, revision FROM scheduled WHERE path=?", (where,)).fetchone()
+            kept = commit if complete else before[1] if before is not None and before[0] == checkout else None
+            db.execute("INSERT OR REPLACE INTO scheduled VALUES(?,?,?)", (where, checkout, kept))
             if before is not None and before[0] != checkout:
                 release_checkouts(db, [before[0]])  # the configured path now holds another repository
         # Keep the two latest complete snapshots, the latest partial one and the scheduled one:
         # a partial snapshot, which reviews never use, must not evict a complete one.
-        drop_owners(db, """checkout=? AND revision NOT IN (SELECT revision FROM scheduled WHERE checkout=?)
+        drop_owners(db, """checkout=? AND revision NOT IN (SELECT revision FROM scheduled WHERE checkout=? AND
+                                                            revision IS NOT NULL)
                            AND seq NOT IN (SELECT seq FROM owners WHERE checkout=? AND
                                            revision NOT IN (SELECT revision FROM partial) ORDER BY seq DESC LIMIT 2)
                            AND seq NOT IN (SELECT seq FROM owners WHERE checkout=? AND
@@ -380,8 +384,13 @@ def reconcile(cache_dir, configured, deadline=None):
     keep = {os.fsencode(os.path.abspath(repo)) for repo in configured}
     wait = LOCK_SECONDS if deadline is None else max(deadline - time.monotonic(), 1)
     with closing(sqlite3.connect(path, timeout=wait)) as db, db:
-        db.executescript(SCHEMA)
-        db.execute("BEGIN IMMEDIATE")
+        try:
+            db.executescript(SCHEMA)
+            db.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as error:
+            if deadline is None or "locked" not in str(error):
+                raise
+            raise IndexLimit("another build holds the cache") from error
         gone = [(where, checkout) for where, checkout in db.execute("SELECT path, checkout FROM scheduled")
                 if where not in keep]
         db.executemany("DELETE FROM scheduled WHERE path=?", ((where,) for where, _ in gone))
@@ -520,6 +529,9 @@ def main():
     if scheduled:
         try:
             released = reconcile(options.cache_dir, repos, None if end is None else end + RESERVE_SECONDS)
+        except IndexLimit as error:  # the next daily run releases them
+            print(f"index cleanup deferred ({error})")
+            return int(failed)
         except (OSError, sqlite3.Error) as error:
             print(f"index cleanup unavailable ({type(error).__name__})")
             return 1

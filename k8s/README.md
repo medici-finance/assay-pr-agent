@@ -718,8 +718,9 @@ direct unshadowed calls to supported same-file module-level functions
 whose names are not Python builtins. Other references are candidate locations; an
 identifier match alone cannot establish which implementation is called. A new
 snapshot reuses parsing of unchanged blobs, with a separate parse per language.
-Each local repository retains its two most recently indexed revisions, and also the
-revision the daily job last indexed, so explicit runs do not evict it. The lookup can
+Each local repository retains its two most recently indexed complete revisions, the
+latest partial one (see below), and the complete revision the daily job last indexed, so
+explicit runs do not evict it: at most four. The lookup can
 select the nearest available snapshot on a newer base's first-parent chain (up to 512
 commits), restricted to the same Git common directory. Run the command for
 a PR's base commit explicitly if it needs a different revision. When a project leaves

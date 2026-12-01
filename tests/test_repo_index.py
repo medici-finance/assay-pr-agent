@@ -609,3 +609,30 @@ class RepositoryIndexTest(unittest.TestCase):
         holder.execute("BEGIN IMMEDIATE")
         with self.assertRaises(index.IndexLimit):
             index.build(self.repo, head, self.cache, deadline=index.time.monotonic() + 0.2)
+
+    def test_a_partial_scheduled_checkout_is_still_released(self):
+        self.commit(**{"a.py": "def payable(): pass\n"})
+        self.git("config", "uploadpack.allowFilter", "true")
+        clone = self.repo.parent / "blobless"
+        subprocess.run(["git", "clone", "-q", "--filter=blob:none", "--no-checkout", self.repo.as_uri(), str(clone)],
+                       check=True, stderr=subprocess.DEVNULL)
+        index.build(clone, "HEAD", self.cache, scheduled=True)
+        self.assertEqual(self.counts()["owners"], 1)
+        self.assertEqual(index.reconcile(self.cache, []), 1)
+        self.assertEqual(self.counts()["owners"], 0)
+
+    def test_cleanup_held_up_by_another_build_does_not_fail_the_scheduled_run(self):
+        self.commit(**{"a.py": "def payable(): pass\n"})
+        index.build(self.repo, "HEAD", self.cache, scheduled=True)
+        holder = sqlite3.connect(self.cache / index.DATABASE, isolation_level=None)
+        self.addCleanup(holder.close)
+        holder.execute("BEGIN IMMEDIATE")
+        with self.assertRaises(index.IndexLimit):
+            index.reconcile(self.cache, [], index.time.monotonic())
+        projects = self.repo.parent / "projects.json"
+        projects.write_text(json.dumps({"projects": []}))
+        argv = ["cursor-review-index", "--projects", str(projects), "--cache-dir", str(self.cache), "--time-limit", "0"]
+        with patch.object(sys, "argv", argv), patch.object(index, "RESERVE_SECONDS", 0), \
+                patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(index.main(), 0)
+        self.assertIn("index cleanup deferred", out.getvalue())
