@@ -226,14 +226,17 @@ class RepositoryIndexTest(unittest.TestCase):
         self.assertIn(("run", 1, "definition"), values)
         self.assertIn(("payable", index.MAX_RECORDS + 2, "definition"), values)
 
-    def test_blobless_clone_skips_unfetched_blobs(self):
+    def test_blobless_clone_publishes_no_incomplete_snapshot(self):
         self.commit(**{"a.py": "def payable(): pass\n"})
         self.git("config", "uploadpack.allowFilter", "true")
         clone = self.repo.parent / "blobless"
         subprocess.run(["git", "clone", "-q", "--filter=blob:none", "--no-checkout", self.repo.as_uri(), str(clone)],
                        check=True, stderr=subprocess.DEVNULL)
-        commit, files, _ = index.build(clone, "HEAD", self.cache)
-        self.assertEqual(files, 0)
+        with self.assertRaises(index.ReviewError):
+            index.build(clone, "HEAD", self.cache)
+        if (self.cache / index.DATABASE).exists():
+            with closing(sqlite3.connect(self.cache / index.DATABASE)) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM owners").fetchone()[0], 0)
 
     def test_cli_continues_after_any_error_in_one_repository(self):
         argv = ["cursor-review-index", "--repo", str(self.repo), "--cache-dir", str(self.cache)]
@@ -241,6 +244,24 @@ class RepositoryIndexTest(unittest.TestCase):
                 patch("sys.stdout", new_callable=io.StringIO) as out:
             self.assertEqual(index.main(), 1)
         self.assertIn("index unavailable (ValueError)", out.getvalue())
+
+    def test_block_locals_bom_chained_assignment_and_typescript_module_files(self):
+        java = index.postings("java", b"class Box { int payout = 1; static { int count = 0; } { int other = 1; } }\n")
+        script = index.postings("javascript", b"class Box { static { const res = 1; } }\nfor (let idx = 0;;) {}\n"
+                                              b"if (flag) { const tmp = 1; }\nconst payout = 1;\n")
+        space = index.postings("typescript", b"namespace Api { export const payout = 1; }\n")
+        for values in (java, script, space):
+            definitions = {term for term, _, kind in values if kind == "definition"}
+            self.assertIn("payout", definitions)
+            self.assertFalse({"count", "other", "res", "idx", "tmp"} & definitions)
+        self.assertEqual(index.postings("text", b"\xef\xbb\xbfroute: dispatch\n"),
+                         {("route", 1, "text"), ("dispatch", 1, "text")})
+        self.assertTrue({("FIRST", 1, "definition"), ("SECOND", 1, "definition")} <=
+                        index.postings("python", b"FIRST = SECOND = None\n"))
+        head = self.commit(**{"api.mts": "export function payable() {}\n", "cjs.cts": "export function settle() {}\n"})
+        index.build(self.repo, head, self.cache)
+        self.assertEqual(index.lookup(self.cache, head, ["payable", "settle"], kinds=["definition"]),
+                         [("api.mts", 1, "definition"), ("cjs.cts", 1, "definition")])
 
     def test_destructured_and_dotted_names_are_definitions(self):
         values = index.postings("javascript", b"const { payout, rename: alias_name, deflt = fallback_value } = load();\n")

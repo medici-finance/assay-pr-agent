@@ -18,7 +18,7 @@ from .source import ReviewError, child_env, command_prefix, valid_sha
 # Bump the cache namespace when changing grammars, extraction rules or limits.
 DATABASE = Path("repository-index/v1.sqlite3")
 GRAMMARS = {".py": "python", ".js": "javascript", ".jsx": "javascript", ".mjs": "javascript",
-            ".cjs": "javascript", ".ts": "typescript", ".tsx": "tsx", ".go": "go", ".java": "java"}
+            ".cjs": "javascript", ".ts": "typescript", ".mts": "typescript", ".cts": "typescript", ".tsx": "tsx", ".go": "go", ".java": "java"}
 TEXT = {".conf", ".cfg", ".ini", ".json", ".yaml", ".yml", ".toml", ".properties", ".xml", ".tf",
         ".sh", ".md", ".txt", ".rs", ".rb", ".cs", ".kt", ".c", ".cpp", ".h", ".php"}
 IGNORE_DIRS = {".git", "node_modules", "vendor", "dist", "build", "__pycache__", ".venv", "target"}
@@ -37,7 +37,9 @@ DECLARATIONS = {"function_definition", "class_definition", "function_declaration
 VARIABLES = {"variable_declarator", "const_spec", "var_spec"}
 FUNCTION_BODIES = {"function_definition", "lambda", "function_declaration", "function_expression", "function",
                    "arrow_function", "method_definition", "generator_function_declaration", "generator_function",
-                   "method_declaration", "constructor_declaration", "lambda_expression", "func_literal"}
+                   "method_declaration", "constructor_declaration", "lambda_expression", "func_literal",
+                   # Blocks: Java initializers and statement blocks, JS static blocks, loops and braces.
+                   "static_initializer", "block", "class_static_block", "for_statement", "for_in_statement"}
 # Python assignments at module or class level declare their plain names.
 BINDING_TARGETS = {"identifier", "pattern_list", "tuple_pattern"}
 # `shorthand_property_identifier_pattern` is the name bound by `const {payout} = ...`.
@@ -66,6 +68,7 @@ def postings(language, data):
     if b"\x00" in data:
         return result
     if language == "text":
+        data = data.removeprefix(b"\xef\xbb\xbf")  # the BOM's bytes would hide the first word
         for number, line in enumerate(data.split(b"\n"), 1):
             for word in WORD.finditer(line):
                 result.add((word[0].decode(), number, "text"))
@@ -110,7 +113,9 @@ def syntax(language, data):
                     result[word[0].decode(), offset, kind] = None
         else:
             declared = () if local and name in VARIABLES else declared_names(language, node)
-            local = local or name in FUNCTION_BODIES
+            # A namespace body holds exported declarations, not block locals.
+            local = local or name in FUNCTION_BODIES or name == "statement_block" and \
+                node.parent is not None and node.parent.type not in {"internal_module", "module"}
             # A declared name may be a pattern (`const {payout} = ...`) or dotted (`namespace A.B`):
             # its parts are definitions too, except a pattern's property keys and default values.
             stack.extend((child, in_import, child in declared or definition and
@@ -125,6 +130,8 @@ def declared_names(language, node):
         return node.children_by_field_name("name") or node.children_by_field_name("property")
     if language == "python" and node.type == "assignment":
         left, statement = node.child_by_field_name("left"), node.parent
+        while statement is not None and statement.type == "assignment":  # `A = B = None`
+            statement = statement.parent
         scope = statement.parent if statement is not None and statement.type == "expression_statement" else None
         if scope is not None and (scope.type == "module" or scope.type == "block" and
                                   scope.parent is not None and scope.parent.type == "class_definition") and \
@@ -166,8 +173,11 @@ def inventory(commit, args, env):
             continue
         meta, _, path_bytes = entry.partition(b"\t")
         mode, kind, oid, size = meta.split()
-        # A blobless partial clone reports an unfetched blob's size as `BAD`: skip it.
-        if mode not in (b"100644", b"100755") or kind != b"blob" or not size.isdigit() or int(size) > MAX_FILE:
+        if mode in (b"100644", b"100755") and kind == b"blob" and not size.isdigit():
+            # A blobless partial clone reports an unfetched blob's size as `BAD`. Publish no
+            # snapshot of this commit rather than one that later builds would reuse incomplete.
+            raise ReviewError("Repository blobs are not available locally")
+        if mode not in (b"100644", b"100755") or kind != b"blob" or int(size) > MAX_FILE:
             continue
         try:
             path = path_bytes.decode()
