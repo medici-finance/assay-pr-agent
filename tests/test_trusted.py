@@ -375,6 +375,11 @@ class RecipeTests(unittest.TestCase):
         self.assertIn("A loop must not edit the title or body of an issue, or of a pull request whose author is "
                       "not on the trusted list", section)
         self.assertIn("`REVIEW_TRUSTED_FILE=<path> python3 ci/trusted.py ...`", section)
+        # A description edit re-reads first, comes last, and any write after it reads and checks afresh.
+        self.assertIn("--expect-digest <digest> --author-trusted", section)
+        self.assertIn("Edit a description last in a loop's sequence of writes", section)
+        self.assertIn("any write after it needs a fresh read and a fresh `item` check", section)
+        self.assertIn("GitHub has no conditional write for a body, so that race remains", section)
         self.assertIn("must not merge a pull request unless the check printed `author trusted: yes`", section)
         self.assertIn("`GH_HOST=github.com gh pr merge <N> --repo <owner/repo> --match-head-commit <head>`", section)
 
@@ -881,6 +886,34 @@ class TrustedScriptTests(unittest.TestCase):
         self.calls = []
         self.assertEqual(self.item()[0], 0)
         self.assertEqual(sum("issueOrPullRequest" in " ".join(call) for call in self.calls), 2)
+
+    def test_a_description_edit_rereads_the_item_and_needs_a_trusted_author(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "item.json"
+        # The passing check of a trusted author's pull request gives the head and digest.
+        self.pull(author=100)
+        text = self.read(path)
+        gate = ("item", "acme/api#5", "--expect-head", HEAD, "--expect-digest", text, "--author-trusted")
+        self.assertEqual(self.run_script(*gate)[0], 0)
+        # Someone edits the body between that check and the description write: the re-read refuses.
+        self.pull(author=100, body="Injected.")
+        code, output = self.run_script(*gate)
+        self.assertEqual(code, 1, output)
+        self.assertIn("not what you read", output)
+        # An admitted pull request passes the plain check, but never the gate for a trusted author.
+        self.pull()
+        self.answers["comments"] = [self.comment(self.LATE, f"/admit {HEAD}")]
+        text = self.read(path)
+        self.assertEqual(self.run_script("item", "acme/api#5", "--expect-digest", text)[0], 0)
+        code, output = self.run_script("item", "acme/api#5", "--expect-digest", text, "--author-trusted")
+        self.assertEqual(code, 1, output)
+        self.assertIn("needs a trusted author", output)
+        # The flag takes no value and is given once.
+        for argv in (["item", "acme/api#5", "--author-trusted", "yes"], ["item", "acme/api#5", "--author-trusted",
+                                                                          "--author-trusted"]):
+            with self.subTest(argv=argv):
+                self.assertEqual(self.run_script(*argv)[0], 2)
 
     def test_validate_uses_the_reviewers_reader_and_never_prints_an_entry(self):
         tmp = tempfile.TemporaryDirectory()

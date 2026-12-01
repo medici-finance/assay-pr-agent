@@ -1,7 +1,7 @@
 """Say whether an agent loop may act on an account or a GitHub issue or pull request.
 
 Usage: python3 ci/trusted.py check <login@github.com|id:numeric-id@installation>
-       python3 ci/trusted.py item <owner/repo#N> [--expect-head SHA] [--expect-digest HEX]
+       python3 ci/trusted.py item <owner/repo#N> [--expect-head SHA] [--expect-digest HEX] [--author-trusted]
        python3 ci/trusted.py digest <file.json>
        python3 ci/trusted.py validate <dotenv file>
 
@@ -19,7 +19,10 @@ the digest of the title and body, and `author trusted: yes` when the author is o
 `author trusted: no, admitted` when a trusted person admitted the item. An admission grants
 automation, never a merge. A loop reads the item first, then passes what it read with
 `--expect-head` and `--expect-digest`; the answer is then 0 only if that is what was accepted, so
-an edit or a push between the read and the check, re-admitted or not, is refused. `validate` reads a dotenv file with the reviewer's own reader and exits 0 only when it sets a
+an edit or a push between the read and the check, re-admitted or not, is refused.
+`--author-trusted` also refuses an item that passes only by an admission: the gate for writes that
+need a trusted author, such as a merge or an edit to the description. Run immediately before such a
+write with the head and digest from the passing check, it is the re-read that write needs. `validate` reads a dotenv file with the reviewer's own reader and exits 0 only when it sets a
 usable list; it never prints an entry. `digest` prints
 the digest of a file holding the item's JSON as `gh issue view N --json title,body` or `gh pr view
 N --json title,body,headRefOid` prints it: sha256 of the UTF-8 JSON array [title, body], written
@@ -119,7 +122,7 @@ EDITS = """query($owner: String!, $name: String!, $number: Int!, $endCursor: Str
   }
 }"""
 USAGE = ("usage: trusted.py check <login@github.com|id:N@installation> | "
-         "trusted.py item <owner/repo#N> [--expect-head SHA] [--expect-digest HEX] | trusted.py digest <file.json> | "
+         "trusted.py item <owner/repo#N> [--expect-head SHA] [--expect-digest HEX] [--author-trusted] | trusted.py digest <file.json> | "
          "trusted.py validate <dotenv file>")
 
 
@@ -353,7 +356,7 @@ def digest(title, body):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def item(entries, address, expect_head=None, expect_digest=None):
+def item(entries, address, expect_head=None, expect_digest=None, author_trusted=False):
     """decide(), bound to the snapshot it judged: the head and the digest of the title and body."""
     allowed, why, node = decide(entries, address)
     if not allowed:
@@ -375,6 +378,8 @@ def item(entries, address, expect_head=None, expect_digest=None):
     # Whether the author is on the list, not merely admitted: an admission grants automation, never a
     # merge, so a loop merges only an item whose author is trusted (AGENTS.md).
     standing = "yes" if node.get("standing") == "author" else "no, admitted"
+    if author_trusted and standing != "yes":
+        return False, f"{address}: the author is not on the trusted list (admitted only); this needs a trusted author"
     return True, f"{why}{base}; digest {text}; author trusted: {standing}"
 
 
@@ -396,6 +401,10 @@ def options(argv):
     expected = {}
     rest = argv[3:]
     while rest:
+        if rest[0] == "--author-trusted" and rest[0] not in expected:
+            expected[rest[0]] = True
+            rest = rest[1:]
+            continue
         if len(rest) < 2 or rest[0] not in ("--expect-head", "--expect-digest") or rest[0] in expected:
             return None
         expected[rest[0]] = rest[1]
@@ -403,7 +412,7 @@ def options(argv):
     head, text = expected.get("--expect-head"), expected.get("--expect-digest")
     if (head is not None and not FULL_SHA.fullmatch(head)) or (text is not None and not DIGEST.fullmatch(text)):
         return None
-    return argv[2], head, text
+    return argv[2], head, text, bool(expected.get("--author-trusted"))
 
 
 def main(argv):
