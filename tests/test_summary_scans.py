@@ -406,6 +406,19 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
             sources[0].write_text("# release 2 parses messages differently\n")
             self.assertNotEqual(old, scanners.scan_cache.profile("hadolint", self.root))
 
+    def test_storing_a_result_prunes_expired_entries_in_its_shard(self):
+        shard = self.root/"scanner-results"/"ab"
+        shard.mkdir(parents=True)
+        stale, recent = shard/("ab"+"0"*62+".json"), shard/("ab"+"1"*62+".json")
+        for entry in (stale, recent):
+            entry.write_text("{}")
+        old = time.time() - scanners.scan_cache.RETENTION - 60
+        os.utime(stale, (old, old))
+        scanners.scan_cache.store(shard/("ab"+"2"*62+".json"), [])
+        self.assertFalse(stale.exists())
+        self.assertTrue(recent.exists())
+        self.assertEqual(scanners.scan_cache.load(shard/("ab"+"2"*62+".json")), [])
+
     def test_summary_keeps_dependency_advisories_ahead_of_new_lint(self):
         lint = [dict(rule="DL3008",line=n,message="pin versions",change="introduced") for n in range(1,41)]
         dockerfile = dict(scanners.completed("hadolint",DOCKER,"local",lint),comparison="complete")

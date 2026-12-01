@@ -7,6 +7,11 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
+import time
+
+# Entries orphaned by a new advisory archive or release are removed after this many seconds. A live one
+# removed with them is only scanned again.
+RETENTION = 30 * 86400
 
 
 def digest(value):
@@ -73,6 +78,12 @@ def store(path, findings):
             tmp = Path(stream.name)
             json.dump({"key": path.stem, "findings": findings}, stream)
         os.replace(tmp, path)
+        # Prune the shard just written to: every shard receives writes, so the whole cache stays bounded.
+        cutoff = time.time() - RETENTION
+        for entry in path.parent.glob("*.json"):
+            with contextlib.suppress(OSError):
+                if entry.stat().st_mtime < cutoff:
+                    entry.unlink()
     except OSError:
         pass
     finally:
