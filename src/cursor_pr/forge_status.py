@@ -121,8 +121,8 @@ def limit_note(value):
     count = len(value["findings"])
     if count <= ANNOTATIONS:
         return ""
-    return (f"\n\nAnnotations mark the first {ANNOTATIONS} model findings by severity; the review comment "
-            f"lists all {count}.")
+    return (f"\n\nAnnotations mark {ANNOTATIONS} of the {count} model findings, the most severe first; the review "
+            "comment lists the others.")
 
 
 def github(value, url, title, detail, head, *, withheld=(), external_id=None):

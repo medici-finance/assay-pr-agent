@@ -293,10 +293,10 @@ class MoreFindingsTests(unittest.TestCase):
         self.assertGreater(shown, 0)
         self.assertIn(f"{40 - shown} more findings in the follow-up comments below.", summary)
         self.assertTrue(follow[0].startswith(f"Cursor review of {self.head}, continued (1 of {len(follow)})\n"
-                                             f"More findings {7 + shown} to "))
+                                             f"More findings {1 + shown} to "))
         self.assertIn("of the 40 past the 6-finding cap, continued from the summary.", follow[0])
         self.assertTrue(follow[-1].startswith(f"Cursor review of {self.head}, continued ({len(follow)} of {len(follow)})"))
-        self.assertIn(" to 46 of the 40 past", follow[-1])
+        self.assertIn(" to 40 of the 40 past", follow[-1])
 
     def test_follow_ups_past_their_limit_say_how_many_findings_were_not_posted(self):
         report = self.report(6, 40, message="m" * 900)
@@ -348,13 +348,27 @@ class MoreFindingsTests(unittest.TestCase):
         for n in range(1, 11):
             self.assertEqual(body.count(f"` Finding {n} `"), 1, n)
 
+    def test_the_section_shows_every_row_when_that_drops_its_pointer_and_fits(self):
+        rows = ["- " + "r" * 60, "- s"]
+        whole = more_findings.size_of(more_findings.text(more_findings.section(rows, 6, 2)))
+        self.assertGreater(more_findings.size_of(more_findings.text(more_findings.section(rows, 6, 1))), whole)
+        self.assertEqual(more_findings.fitted_section(rows, 6, whole), more_findings.section(rows, 6, 2))
+
+    def test_a_security_row_always_fits_a_follow_up(self):
+        wide = "\U0001F600"
+        issue = {"path": wide * 5000, "line": 99999, "end_line": 100000, "severity": "critical", "title": wide * 5000,
+                 "rule": wide * 5000, "message": wide * 5000, "uncertain": wide * 5000}
+        bounded = {key: value[:security.LIMITS[key if key != "message" else "introduced"]]
+                   if key in ("title", "rule", "message", "uncertain") else value for key, value in issue.items()}
+        self.assertLess(more_findings.size_of(security.finding_row(bounded)), more_findings.ROW_BYTES)
+
     def test_the_check_run_says_when_annotations_stop_short(self):
         for count, noted in ((50, False), (51, True)):
             with self.subTest(count=count):
                 report = dict(self.report(6, count - 6), head=self.head)
                 body = forge_status.github(report, "https://example.org", "reviewed", "Detail.", self.head)
                 self.assertEqual(len(body["output"]["annotations"]), 50)
-                self.assertEqual(f"the review comment lists all {count}." in body["output"]["summary"], noted)
+                self.assertEqual(f"Annotations mark 50 of the {count} model findings" in body["output"]["summary"], noted)
 
     def test_line_comments_stay_within_the_cap(self):
         rows, left = inline.comments(self.report(6, 3))

@@ -39,13 +39,12 @@ def section(rows, cap, shown):
 
 def fitted_section(rows, cap, spare):
     """The section with as many leading rows as fit in `spare` bytes, or no lines when not even its pointer fits."""
-    best = None
+    best = []
     for shown in range(len(rows) + 1 if rows else 0):
-        lines = section(rows, cap, shown)
-        if size_of(text(lines)) > spare:
-            break
-        best = lines
-    return best or []
+        # Not a break at the first miss: showing every row drops the pointer line, so it can be the shorter.
+        if size_of(text(lines := section(rows, cap, shown))) <= spare:
+            best = lines
+    return best
 
 
 def shown_in(body, rows, cap):
@@ -57,7 +56,7 @@ def shown_in(body, rows, cap):
 
 
 def follow_ups(heading, rows, *, first, total, cap):
-    """The follow-up comments for `rows`, the findings past the cap from number `first` (1-based, of `total`)."""
+    """The follow-up comments for `rows`: the findings past the cap from the `first` of them (1-based) of `total`."""
     room = COMMENT_BYTES - FOLLOW_UP_RESERVE
     chunks, current, used = [], [], 0
     for row in rows:

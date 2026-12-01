@@ -1100,10 +1100,8 @@ def publish(address, head, report, *, project=None, state=None, recovery=None):
             raise ReviewError("Security review exceeded the forge comment limit")
         post_comment(project, int(number), head, text, state, **options)
         label = providers.LABELS[report.get("provider", "cursor")]
-        listed = sum(not issue.get("beyond_cap") for issue in report.get("findings", []))
         post_follow_ups(project, int(number), head, state, f"{label} security review of {head}", text,
-                        [row for row in security.more_rows(report) if row is not None], security.MAX_FINDINGS,
-                        first=listed + 1)
+                        [row for row in security.more_rows(report) if row is not None], security.MAX_FINDINGS)
         return
     label = providers.LABELS[report.get("provider", "cursor")]
     body = [f"{label} review of {head}", report["state"], *auto_delta.summary(report.get("delta"))]
@@ -1315,17 +1313,16 @@ def publish(address, head, report, *, project=None, state=None, recovery=None):
     if recovery is not None:
         options["recovery"] = recovery
     post_comment(project, int(number), head, text, state, **options)
-    post_follow_ups(project, int(number), head, state, f"{label} review of {head}", text, more_rows, cap,
-                    first=len(listed) + 1)
+    post_follow_ups(project, int(number), head, state, f"{label} review of {head}", text, more_rows, cap)
 
 
-def post_follow_ups(project, number, head, state, heading, summary, rows, cap, *, first):
+def post_follow_ups(project, number, head, state, heading, summary, rows, cap):
     """Post the findings past the cap that the summary could not hold, after it and each once per head.
 
     Each is published like the summary, so its receipt suppresses a repeat: a replay that finds the summary
     posted still posts any follow-up an interruption left out, and none twice."""
     shown = more_findings.shown_in(summary, rows, cap)
-    for body in more_findings.follow_ups(heading, rows[shown:], first=first + shown, total=len(rows), cap=cap):
+    for body in more_findings.follow_ups(heading, rows[shown:], first=shown + 1, total=len(rows), cap=cap):
         if size_of(body) > FORGE_COMMENT_BYTES:
             raise ReviewError("A follow-up comment exceeded the forge comment limit")
         post_comment(project, number, head, body, state)
