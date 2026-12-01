@@ -44,6 +44,8 @@ ROUTE_RECEIVER = re.compile(r"(?i)^(?:r|bp|blueprint|server|srv|web|routes?|fast
 BARE_ROUTES = {"route", "path", "Route"}
 # A receiver bound in the same file to one of these is an app or a router, whatever it is called:
 # const api = express.Router(), api = Blueprint("api", __name__).
+# A call that makes a client, not an app: httpx.Client(), requests.Session(), redis.Redis(), supertest(app).
+CLIENT = re.compile(r"(?i)(?:client|session|redis|agent|pool|connection|supertest|request)$")
 ROUTER_FACTORIES = {"express", "Router", "fastify", "Fastify", "Hono", "Elysia", "Flask", "Blueprint", "FastAPI",
                     "APIRouter", "Sanic", "Quart", "Starlette"}
 IDENTIFIER = re.compile(r"[A-Za-z_]\w{1,80}")
@@ -53,6 +55,8 @@ SCOPES = (*FUNCTIONS, ast.ClassDef)
 BLOCK_FIELDS = ("body", "orelse", "finalbody", "handlers", "cases")
 # How far past a hunk's edges a replacement guard may sit.
 NEARBY = 14
+# Seconds for the whole selection; reading and parsing changed files may use all but 0.8 of them.
+BUDGET = 2
 
 
 class Parsed:
@@ -306,7 +310,7 @@ def defining_line(parsed, hint):
             # A bare annotation (helper: Callable) binds nothing at runtime.
             targets = (node.targets if isinstance(node, ast.Assign)
                        else [node.target] if isinstance(node, ast.AnnAssign) and node.value is not None
-                       else [node.name] if isinstance(node, ast.TypeAlias) else [])
+                       else [node.name] if isinstance(node, getattr(ast, "TypeAlias", ())) else [])
             names = [item for target in targets
                      for item in (target.elts if isinstance(target, (ast.Tuple, ast.List)) else [target])]
             if any(isinstance(item, ast.Name) and item.id == hint for item in names):
@@ -535,13 +539,25 @@ def with_scopes(tree):
         yield node, envs
         if isinstance(node, (*FUNCTIONS, ast.Lambda)):
             inner = (scope_bindings(node),) + envs
+            body = {id(item) for item in (node.body if isinstance(node.body, list) else [node.body])}
             for child in ast.iter_child_nodes(node):
-                in_body = child in (node.body if isinstance(node.body, list) else [node.body])
-                stack.append((child, inner if in_body else envs))  # Decorators and defaults run outside.
+                stack.append((child, inner if id(child) in body else envs))  # Decorators and defaults run outside.
         elif isinstance(node, ast.ClassDef):
             own = (scope_bindings(node),) + envs
+            body = {id(item) for item in node.body}
             for child in ast.iter_child_nodes(node):
-                stack.append((child, envs if isinstance(child, SCOPES) or child not in node.body else own))
+                stack.append((child, envs if isinstance(child, SCOPES) or id(child) not in body else own))
+        elif isinstance(node, EXPRESSION_SCOPES[1:]):
+            # A comprehension's targets are its own: [load() for load in loaders] calls the loop variable.
+            targets = {}
+            for generator in node.generators:
+                for item in ast.walk(generator.target):
+                    if isinstance(item, ast.Name):
+                        targets.setdefault(item.id, []).append(item)
+            inner = (targets,) + envs
+            first = node.generators[0].iter
+            for child in ast.iter_child_nodes(node):
+                stack.append((child, envs if child is first else inner))  # The first iterable runs outside.
         else:
             stack.extend((child, envs) for child in ast.iter_child_nodes(node))
 
@@ -584,25 +600,37 @@ def call_lines(parsed, name, source):
         return set()
     stem = module_stem(source)
     own = module_names(source)
-    parents = {id(alias): node for node in ast.walk(parsed.tree)
-               if isinstance(node, (ast.Import, ast.ImportFrom)) for alias in node.names}
+    index = parsed.__dict__.get("calls")
+    if index is None:  # Walked once per file, whatever names are looked up in it.
+        parents = {id(alias): node for node in ast.walk(parsed.tree)
+                   if isinstance(node, (ast.Import, ast.ImportFrom)) for alias in node.names}
+        index = parsed.calls = (parents, [(node, envs) for node, envs in with_scopes(parsed.tree)
+                                          if isinstance(node, ast.Call)])
+    parents, sites = index
 
-    def from_source(bindings, rest=""):
-        modules = [imported_module(item, parsed.path, parents) for item in bindings if isinstance(item, ast.alias)]
-        return len(modules) == len(bindings) and all(
-            module is not None and (module + rest in own or (not rest and module.rsplit(".", 1)[0] in own))
-            for module in modules)
+    def from_source(bindings, rest=None):
+        """Imports of the source module itself (a dotted chain's root), or for a bare call, of that
+        very name from the source module (from config import load, not import reload as load)."""
+        if not bindings or not all(isinstance(item, ast.alias) for item in bindings):
+            return False
+        for item in bindings:
+            module = imported_module(item, parsed.path, parents)
+            if module is None:
+                return False
+            if rest is not None and module + rest not in own:
+                return False
+            if rest is None and (item.name.rsplit(".", 1)[-1] != name or module.rsplit(".", 1)[0] not in own):
+                return False
+        return True
     found = set()
-    for node, envs in with_scopes(parsed.tree):
-        if not isinstance(node, ast.Call):
-            continue
+    for node, envs in sites:
         function = node.func
         if isinstance(function, ast.Name) and function.id == name:
             bindings = resolve(envs, name)
             if parsed.path == source:
                 ours = bindings is not None and all(isinstance(item, FUNCTIONS) for item in bindings)
             else:
-                ours = (bindings is None and not hasattr(builtins, name)) or (bindings is not None and from_source(bindings))
+                ours = (bindings is None and not hasattr(builtins, name)) or from_source(bindings)
             if ours:
                 found.add(function.lineno)
         elif (isinstance(function, ast.Attribute) and function.attr == name and stem.isidentifier()
@@ -615,48 +643,72 @@ def call_lines(parsed, name, source):
             rest = "".join("." + part for part in reversed(chain))
             if root.id in ("self", "cls"):
                 continue
-            if bindings is None or from_source(bindings, rest):
+            if bindings is None or from_source(bindings, rest):  # Unbound: as before, by its module's name.
                 found.add(function.end_lineno)
     return found
 
 
 # Routes -------------------------------------------------------------------------------------------
 
-def route_receivers(parsed):
-    """JS/TS: name -> whether this file binds it at module level to an app or router factory call
-    (express(), express.Router()) or to something else (axios.create(), an object)."""
-    bound = {}
-    top = [child for statement in parsed.tree.root_node.named_children
-           for child in ([statement] + ([statement.child_by_field_name("declaration")]
-                                         if statement.type == "export_statement" else []))
-           if child is not None and child.type in ("lexical_declaration", "variable_declaration")]
-    for node in (item for statement in top for item in statement.named_children):
+def js_bindings(parsed):
+    """JS/TS: id of each block (the program, a function body) -> name -> whether that block declares
+    the name as an app or router (express(), express.Router()), as a client or a literal (False), or
+    as something else (None: judged by its name)."""
+    blocks = {}
+    for node in preorder(parsed.tree.root_node):
         if node.type != "variable_declarator":
             continue
         name, value = node.child_by_field_name("name"), node.child_by_field_name("value")
         if name is None or value is None or name.type != "identifier":
             continue
+        holder = node.parent
+        while holder is not None and holder.type not in ("program", "statement_block"):
+            holder = holder.parent
+        if holder is None:
+            continue
         callee = (value.child_by_field_name("function") if value.type == "call_expression"
                   else value.child_by_field_name("constructor") if value.type == "new_expression" else None)
-        key = parsed.node_text(name)
-        bound[key] = bound.get(key, False) or (callee is not None and js_receiver(parsed, callee) in ROUTER_FACTORIES)
-    return bound
+        made = js_receiver(parsed, callee) if callee is not None else ""
+        verdict = (True if made in ROUTER_FACTORIES
+                   else False if value.type in ("object", "array") or CLIENT.search(made)
+                   or (made == "create" and parsed.node_text(callee).startswith("axios.")) else None)
+        names = blocks.setdefault(holder.id, {})
+        names[parsed.node_text(name)] = True if True in (names.get(parsed.node_text(name)), verdict) else verdict
+    return blocks
+
+
+def js_binding(parsed, blocks, node, name):
+    """The verdict of the nearest enclosing block that declares `name`, or None when none does."""
+    holder = node.parent
+    while holder is not None:
+        if holder.type in ("program", "statement_block") and name in blocks.get(holder.id, {}):
+            return blocks[holder.id][name]
+        holder = holder.parent
+    return None
 
 
 def routes(parsed):
     """(line, route) for each route call: route("/x"), app.get("/x"), @Get("/x")."""
     rows = []
-    bound = route_receivers(parsed) if not parsed.go and not parsed.python else {}
+    blocks = js_bindings(parsed) if not parsed.go and not parsed.python else {}
 
     def router(name, bindings=None):
         """Bound to an app or router factory, or unbound and named like one. Bound to anything else
         (a client, a dict, a test app) it is not a router."""
         if bindings is not None:
-            return any(isinstance(item, (ast.Assign, ast.AnnAssign)) and isinstance(item.value, ast.Call)
-                       and dotted_tail(item.value.func) in ROUTER_FACTORIES for item in bindings)
-        if name in bound:
-            return bound[name]
+            values = [item.value for item in bindings if isinstance(item, (ast.Assign, ast.AnnAssign))]
+            if any(isinstance(value, ast.Call) and dotted_tail(value.func) in ROUTER_FACTORIES for value in values):
+                return True
+            # Assigned a client or a literal, it is not a router. A parameter, an import or any other
+            # value (app = create_app()) is judged by its name, as an unbound one is.
+            if values and all(isinstance(value, (ast.Dict, ast.List, ast.Set, ast.Constant)) or (
+                    isinstance(value, ast.Call) and CLIENT.search(dotted_tail(value.func) or "")) for value in values):
+                return False
         return bool(ROUTE_RECEIVER.search(name))
+    def js_router(target):
+        name = js_receiver(parsed, target)
+        verdict = js_binding(parsed, blocks, target, name) if target is not None and target.type == "identifier" else None
+        return verdict if verdict is not None else router(name)
     if parsed.python:
         decorators = {id(item) for node in ast.walk(parsed.tree) if isinstance(node, SCOPES)
                       for item in node.decorator_list}
@@ -696,7 +748,7 @@ def routes(parsed):
             held = function.child_by_field_name("property") or function.child_by_field_name("field")
             named = held is not None and parsed.node_text(held) in ROUTE_CALLS and (
                 (node.parent is not None and node.parent.type == "decorator")
-                or router(js_receiver(parsed, target)))
+                or js_router(target))
         else:
             named = False
         if named:
@@ -767,6 +819,7 @@ class Blobs:
                 break
             else:
                 if error is not None:
+                    self.roots[side] = []  # No checkout has this revision: later reads fail without git.
                     raise error
                 self.listed[key] = {}
         return self.listed[key]
@@ -840,7 +893,12 @@ def signals(files, anchors, blobs, deadline=None, allowed=None):
             continue
         try:
             # Streamed: a file with hundreds of removed guards stops at the cap, not after all of them.
-            for signal in signals_of(file, shown_hunks(hunks(file), shown), shown, blobs, deadline):
+            every = hunks(file)
+            visible = shown_hunks(every, shown)
+            # Lines added in hunks the prompt leaves out: unreviewed code, never shown as a nearby guard.
+            seen = {id(hunk) for hunk in visible}
+            hidden = {line.target_line_no for hunk in every if id(hunk) not in seen for line in hunk if line.is_added}
+            for signal in signals_of(file, visible, shown, blobs, deadline, hidden):
                 if signal is None:
                     return result  # The deadline passed.
                 if found(signal):
@@ -850,7 +908,7 @@ def signals(files, anchors, blobs, deadline=None, allowed=None):
     return result
 
 
-def signals_of(file, parsed, shown, blobs, deadline):
+def signals_of(file, parsed, shown, blobs, deadline, hidden=frozenset()):
     """One file's signals in patch order. Yields None when the deadline passes."""
     path = file.path
     if not parsed:
@@ -884,7 +942,8 @@ def signals_of(file, parsed, shown, blobs, deadline):
             yield None
             return
         # A name written on a line the prompt does not show (another hunk of a long import) is not used.
-        if (scope, module, name) in known or line not in shown:
+        # The module's own line must be shown too: `from .new import (` may sit in a hidden hunk.
+        if (scope, module, name) in known or line not in shown or first not in shown:
             continue
         index = bisect_left(added, first)
         if index < len(added) and added[index] <= last:
@@ -900,6 +959,7 @@ def signals_of(file, parsed, shown, blobs, deadline):
     if deadline is not None and time.monotonic() >= deadline:
         yield None
         return
+    unseen = set(shown) | hidden  # Lines a nearby guard may not come from.
     for hunk in parsed:
         previous_line = hunk.target_start - 1  # Last head line seen, which a removed line follows.
         first_guard = None
@@ -932,7 +992,7 @@ def signals_of(file, parsed, shown, blobs, deadline):
             if deadline is not None and time.monotonic() >= deadline:
                 yield None
                 return
-            number = nearby_guard(guard, chain, block, base, head, start, end, at, shown)
+            number = nearby_guard(guard, chain, block, base, head, start, end, at, unseen)
             if number is not None:
                 yield ("nearby guard", path, str(number), "")
 
@@ -946,7 +1006,7 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
     """Use the index only for locations. Validate every excerpt against a regular pinned head blob."""
     if not valid_sha(head):
         return []
-    deadline = time.monotonic() + 2
+    deadline = time.monotonic() + BUDGET
     blobs = Blobs(checkout, base, head, base_checkout=base_checkout, deadline=deadline)
     output = []
 
@@ -1033,7 +1093,11 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
     try:
         # Reading and parsing changed files may use at most 1.2 s of the 2 s, so the signals found
         # still have time to be resolved.
-        found_signals = signals(files, anchors, blobs, deadline - 0.8, allowed)
+        blobs.deadline = deadline - 0.8  # Git reads during signals keep to that share as well.
+        try:
+            found_signals = signals(files, anchors, blobs, deadline - 0.8, allowed)
+        finally:
+            blobs.deadline = deadline
     except (ReviewError, UnicodeError, ValueError):
         return output
     for kind, path, term, hint in found_signals:
@@ -1098,7 +1162,7 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
                         if 1 <= number <= len(content) and pattern.search(content[number-1]):
                             add("Route config", target, number, content[number-1])
                             break
-                    else:
+                    elif time.monotonic() < deadline:
                         lines, parsed = calls(target, term, path)
                         if number in lines:
                             add("Possible caller", target, number, parsed.lines[number-1])

@@ -14,6 +14,10 @@ class EditEvidenceTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.repo = Path(tmp.name)
         self.git("init", "-q")
+        # Tests check what is selected, not how fast: a loaded machine must not cut the 2 s budget short.
+        budget = patch.object(edit_evidence, "BUDGET", 120)
+        budget.start()
+        self.addCleanup(budget.stop)
 
     def git(self, *args):
         return subprocess.check_output(["git", "-C", str(self.repo), *args], text=True).strip()
@@ -1191,7 +1195,13 @@ class EditEvidenceTest(unittest.TestCase):
         self.assertEqual(routes("a.py", 'def create_app():\n    api = Flask(__name__)\n    api.add_url_rule("/x", view_func=v)\n'),
                          [(3, "/x")])
         self.assertEqual(routes("a.py", 'routes = {}\nroutes.get("/orders")\nserver = httpx.Client()\nserver.get("/status")\n'), [])
-        self.assertEqual(routes("t.py", 'def test(app):\n    app.get("/orders")\n'), [])  # A parameter.
+        # A parameter is judged by its name: register_routes(app) registers on an app.
+        self.assertEqual(routes("t.py", 'def register(app):\n    app.get("/orders")\n'), [(2, "/orders")])
+        self.assertEqual(routes("f.py", 'app = FastAPI()\nrouter = APIRouter()\n@router.get("/a")\ndef a(): pass\n'
+                                        'app.post("/b")\nweb = create_app()\nweb.get("/c")\nfrom .main import api\napi.get("/d")\n'),
+                         [(3, "/a"), (5, "/b"), (7, "/c")])
+        self.assertEqual(routes("s.js", 'const server = Fastify();\nserver.get("/e", h);\n'
+                                        'function t() { const app = supertest(server); app.get("/f"); }\n'), [(2, "/e")])
         self.assertEqual(routes("a.js", 'const server = axios.create();\nserver.get("/status");\n'), [])
         self.assertEqual(routes("b.js", 'const app = express();\napp.get("/users", h);\n'), [(2, "/users")])
 
@@ -1242,6 +1252,104 @@ class EditEvidenceTest(unittest.TestCase):
             found = edit_evidence.signals(files, anchors, blobs)
         self.assertEqual(found, [("import", "a.py", "lib", "calc"), ("import", "b.py", "lib", "calc")])
         self.assertEqual(sum(1 for call in git.call_args_list if call.args[0] == other), 1)
+
+    # Round 3 of the owner-requested review of revision 2.
+
+    def test_a_typescript_file_that_does_not_parse_gives_no_evidence(self):
+        base = self.commit({"app.ts": "export {};\n", "x.ts": "export const a = 1;\n"})
+        head = self.commit({"app.ts": 'import { a } from "./x";\nfunction (\n'})
+        self.assertIsNone(edit_evidence.parse("app.ts", 'import { a } from "./x";\nfunction (\n'))
+        self.assertEqual(self.evidence(base, head), [])
+
+    def test_loop_with_except_walrus_and_comprehension_names_are_not_callers(self):
+        def calls(text, source="config.py", name="load"):
+            return edit_evidence.call_lines(edit_evidence.parse("x.py", text), name, source)
+        self.assertEqual(calls("for load in loaders:\n    load(x)\n"), set())
+        self.assertEqual(calls("with opener() as load:\n    load(x)\n"), set())
+        self.assertEqual(calls("try:\n    pass\nexcept E as load:\n    load(x)\n"), set())
+        self.assertEqual(calls("if (load := make()):\n    load(x)\n"), set())
+        self.assertEqual(calls("[load() for load in loaders]\n"), set())
+        self.assertEqual(calls("[plugin.load() for plugin in plugins]\n", source="plugin.py"), set())
+        self.assertEqual(calls("[load(x) for x in xs]\n"), {1})  # Only x is the comprehension's own.
+
+    def test_an_import_counts_only_for_its_own_name_and_module(self):
+        def calls(text, source, name, path="pkg/use.py"):
+            return edit_evidence.call_lines(edit_evidence.parse(path, text), name, source)
+        # An object named like its module is not the module: logger.warning() is a method call.
+        self.assertEqual(calls("from .logger import logger\nlogger.warning(x)\n", "pkg/logger.py", "warning"), set())
+        self.assertEqual(calls("from pkg import logger\nlogger.warning(x)\n", "pkg/logger.py", "warning"), {2})
+        # reload imported as load is not load.
+        self.assertEqual(calls("from pkg.config import reload as load\nload()\n", "pkg/config.py", "load"), set())
+        self.assertEqual(calls("from pkg.config import load\nload()\n", "pkg/config.py", "load"), {2})
+
+    def test_an_import_whose_module_line_is_in_a_hidden_hunk_is_not_used(self):
+        names = [f"n{i}" for i in range(12)]
+        body = "".join(f"    {name},\n" for name in names)
+        base = self.commit({"old.py": "", "new.py": "".join(f"{name} = 1\n" for name in names + ["last"]),
+                            "app.py": "from old import (\n" + body + ")\n"})
+        head = self.commit({"app.py": "from new import (\n" + body + "    last,\n)\n"})
+        files = local_change(self.repo, base, head).files
+        parsed = edit_evidence.hunks(files[0])
+        self.assertEqual(len(parsed), 2)
+        self.assertEqual(edit_evidence.signals(files, {"app.py": engine.DiffAnchors(parsed[1:])}, self.blobs(base, head)), [])
+
+    def test_a_guard_added_in_a_hidden_hunk_is_not_a_nearby_guard(self):
+        middle = "".join(f"    y{i} = {i}\n" for i in range(8))
+        base = self.commit({"app.py": "def f(x):\n    if not x:\n        return\n" + middle + "    return x\n"})
+        head = self.commit({"app.py": "def f(x):\n" + middle + "    if x is None:\n        return\n    return x\n"})
+        files = local_change(self.repo, base, head).files
+        parsed = edit_evidence.hunks(files[0])
+        self.assertEqual(len(parsed), 2)
+        shown = {"app.py": engine.DiffAnchors(parsed[:1])}
+        self.assertNotIn("nearby guard", [signal[0] for signal in edit_evidence.signals(files, shown, self.blobs(base, head))])
+        whole = {"app.py": engine.DiffAnchors(parsed)}
+        self.assertNotIn("nearby guard", [signal[0] for signal in edit_evidence.signals(files, whole, self.blobs(base, head))])
+
+    def test_a_base_no_checkout_has_is_asked_once(self):
+        base = self.commit({"a.py": "pass\n", "b.py": "pass\n", "lib.py": "def calc(): pass\n"})
+        head = self.commit({"a.py": "from lib import calc\n", "b.py": "from lib import calc\n"})
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        blobs = edit_evidence.Blobs(self.repo, "0" * 40, head)
+        with patch.object(blobs, "git", wraps=blobs.git) as git:
+            self.assertEqual(edit_evidence.signals(files, anchors, blobs), [])
+        self.assertEqual(sum(1 for call in git.call_args_list if "0" * 40 in call.args), 1)
+
+    def test_git_reads_during_signals_keep_to_their_share_of_the_budget(self):
+        base = self.commit({"app.py": "pass\n", "lib.py": "def calc(): pass\n"})
+        head = self.commit({"app.py": "from lib import calc\n"})
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        seen = []
+        real = edit_evidence.signals
+
+        def spy(files, anchors, blobs, deadline=None, allowed=None):
+            seen.append((blobs.deadline, deadline))
+            return real(files, anchors, blobs, deadline, allowed)
+        with patch.object(edit_evidence, "signals", side_effect=spy):
+            edit_evidence.select(self.repo, base, head, self.repo/"cache", files, anchors)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0][0], seen[0][1])
+
+    def test_a_class_with_thousands_of_statements_is_walked_in_linear_time(self):
+        size = 4000
+        text = "class Table:\n" + "".join(f"    c{i} = {i}\n" for i in range(size)) + "load(x)\n"
+        parsed = edit_evidence.parse("big.py", text)
+        with patch.object(edit_evidence.ast, "iter_child_nodes", wraps=edit_evidence.ast.iter_child_nodes) as children:
+            self.assertEqual(edit_evidence.call_lines(parsed, "load", "config.py"), {size + 2})
+        self.assertLess(children.call_count, 10 * size)
+
+    def test_a_changed_caller_outside_the_path_scope_is_not_shown(self):
+        base = self.commit({"config.py": "def load(path):\n    if not path:\n        return\n    return read(path)\n",
+                            "other.py": "pass\n"})
+        head = self.commit({"config.py": "def load(path):\n    return read(path)\n",
+                            "other.py": "cfg = config.load(name)\n"})
+        files = local_change(self.repo, base, head).files
+        overlay = {path: lines for path, (_, lines) in engine.render_sections(files).items()}
+        _, anchors, _, _ = engine.pack([f for f in files if f.path == "config.py"], [])
+        args = (self.repo, base, head, self.repo/"cache", files, anchors)
+        self.assertIn("Possible caller other.py:1: cfg = config.load(name)", edit_evidence.select(*args, overlay=overlay))
+        self.assertEqual(edit_evidence.select(*args, overlay=overlay, allowed={"config.py"}), [])
 
 if __name__ == "__main__":
     unittest.main()
