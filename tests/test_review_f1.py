@@ -49,7 +49,7 @@ if failed:
     sys.exit(1)
 finding = {"file":"x.py","start_line":1,"end_line":1,"message":"The caller breaks.","severity":"high"}
 pathlib.Path(argv[argv.index("--output-last-message")+1]).write_text(json.dumps(
-    {"findings":[finding, dict(finding, end_line=99)]}))
+    {"evidence_complete":not (options / "missing-evidence").exists(), "findings":[finding, dict(finding, end_line=99)]}))
 '''
 
 
@@ -206,6 +206,39 @@ class F1Tests(unittest.TestCase):
             self.assertEqual(sum(row["text"].startswith("diff --git") for row in removed["rows"]), 1)
             self.assertFalse(any("head_line" in row for row in removed["rows"]))
             self.assertIn("+new child", [row["text"] for row in nav.call("diff", {"path": "a[1]/child"})["rows"]])
+
+    def test_model_reports_incomplete_evidence_after_opening_all_diffs(self):
+        os.environ["REVIEW_F1_ENABLED"] = "1"
+        profile = self.root / "login/codex"
+        profile.mkdir(parents=True)
+        (profile / "missing-evidence").touch()
+        code, report = self.call()
+        self.assertEqual((code, report["state"]), (2, "partial"))
+        self.assertTrue(all(row["state"] == "incomplete-evidence" for row in report["passes"]))
+        self.assertEqual(report["omitted"], [])
+        self.assertEqual(len(report["findings"]), 1)
+
+    def test_separate_target_objects_and_disconnected_client(self):
+        target = self.root / "team:one"
+        subprocess.run(["git", "clone", "-q", str(self.repo), str(target)], check=True)
+        subprocess.run(["git", "-C", str(target), "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                        "commit", "-q", "--allow-empty", "-m", "separate target"], check=True)
+        other = subprocess.check_output(["git", "-C", str(target), "rev-parse", "HEAD"], text=True).strip()
+        with contextlib.closing(f1_navigator.Navigator(self.repo, other, self.git("rev-parse", "HEAD"),
+                                                      str(self.root), target, self.base)) as nav:
+            call = {"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":"diff","arguments":{"path":"x.py"}}}
+            class Disconnected(io.StringIO):
+                def flush(self):
+                    raise BrokenPipeError
+            log = self.root / "served"
+            with self.assertRaises(BrokenPipeError):
+                f1_navigator.serve(nav, [json.dumps(call)], Disconnected(), log)
+            self.assertFalse(log.exists())
+            class LookupOnly(dict):
+                def __iter__(self):
+                    raise AssertionError("rebuilding entire inventory for one page")
+            nav.changes = LookupOnly(nav.changes)
+            self.assertEqual(nav.call("list_changed", {"limit":1})["changes"][0]["path"], "x.py")
 
     def test_settings_and_saved_setup(self):
         field = next(field for field in settings.FIELDS if field["name"] == "REVIEW_F1_ENABLED")

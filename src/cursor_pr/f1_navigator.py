@@ -133,7 +133,9 @@ class Navigator:
                         "-c", "color.ui=false", "-c", "diff.suppressBlankEmpty=false", "-c", "submodule.recurse=false"]
         if target_repo and Path(target_repo).resolve() != Path(repo).resolve():
             objects = self.small("-C", str(target_repo), "rev-parse", "--path-format=absolute", "--git-path", "objects")
-            self.env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = os.fsdecode(objects.rstrip(b"\n"))
+            # Git accepts a C-quoted entry, including colons, quotes and non-UTF-8 path bytes.
+            self.env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = '"' + ''.join(
+                f"\\{byte:03o}" for byte in objects.removesuffix(b"\n")) + '"'
         discovered = self.small("-C", str(Path(repo).resolve()), "rev-parse", "--absolute-git-dir")
         self.command.extend(["--git-dir="+os.fsdecode(discovered.rstrip(b"\n"))])
         self.trees = {"base": revision(base), "head": revision(head)}
@@ -147,6 +149,7 @@ class Navigator:
                          "--no-textconv", "--name-status", "-z", self.trees["diff_base"], self.trees["head"], "--")
         parts = raw.split(b"\0")
         self.changes = {os.fsdecode(p): status.decode("ascii") for status,p in zip(parts[::2],parts[1::2])}
+        self.paths = tuple(self.changes)
 
     def small(self, *args):
         p = subprocess.run(self.command+list(args), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -296,7 +299,7 @@ class Navigator:
         validate(name, args)
         if name == "list_changed":
             start, limit = args.get("offset",0), args.get("limit",40)
-            paths = list(self.changes)[start:start+limit]
+            paths = self.paths[start:start+limit]
             return {"revisions":self.trees, "total":len(self.changes),
                     "changes":[{"path":p,"status":self.changes[p]} for p in paths],
                     "next_offset":start+len(paths) if start+len(paths) < len(self.changes) else None}
@@ -344,24 +347,30 @@ def main():
     args=parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="pr-navigator-") as scratch, closing(
             Navigator(args.repo, args.base, args.head, scratch, args.target_repo, args.patch_base)) as nav:
-        served = set()
-        for line in sys.stdin.buffer:
-            try:
-                message = json.loads(line)
-                result = reply(nav, message)
-                if args.diff_log and result and isinstance(message, dict) and message.get("method") == "tools/call":
-                    params = message.get("params") or {}
-                    payload = result.get("result") or {}
-                    if isinstance(params, dict) and params.get("name") == "diff" and payload.get("isError") is False:
-                        page = json.loads(payload["content"][0]["text"])
-                        if page["rows"] and page["path"] not in served:
-                            with open(args.diff_log, "a", encoding="utf-8") as log:
-                                log.write(json.dumps(page["path"]) + "\n")
-                            served.add(page["path"])
-            except (ValueError,UnicodeError):
-                result={"jsonrpc":"2.0","id":None,"error":{"code":-32700,"message":"Invalid JSON"}}
-            if result is not None:
-                print(json.dumps(result,separators=(",",":")),flush=True)
+        serve(nav, sys.stdin.buffer, sys.stdout, args.diff_log)
+
+
+def serve(nav, requests, output, diff_log):
+    served = set()
+    for line in requests:
+        try:
+            message = json.loads(line)
+            result = reply(nav, message)
+        except (ValueError, UnicodeError):
+            message = {}
+            result = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Invalid JSON"}}
+        if result is None:
+            continue
+        print(json.dumps(result, separators=(",", ":")), file=output, flush=True)
+        if diff_log and isinstance(message, dict) and message.get("method") == "tools/call":
+            params = message.get("params")
+            payload = result.get("result") or {}
+            if isinstance(params, dict) and params.get("name") == "diff" and payload.get("isError") is False:
+                page = json.loads(payload["content"][0]["text"])
+                if page["rows"] and page["path"] not in served:
+                    with open(diff_log, "a", encoding="utf-8") as log:
+                        log.write(json.dumps(page["path"]) + "\n")
+                    served.add(page["path"])
 
 
 if __name__=="__main__":
