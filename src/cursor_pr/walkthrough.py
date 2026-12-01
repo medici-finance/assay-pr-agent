@@ -119,32 +119,20 @@ def code_lines(path, hunk):
 
 # A line that opens a Python block: a docstring's opening quotes follow one.
 HEADER = re.compile(r"^\s*(?:async\s+)?(?:def|class|if|elif|else|for|while|with|try|except|finally|match|case)\b.*:\s*$")
-# The characters after which a JavaScript `/` starts a regular expression rather than dividing.
-REGEX_AFTER = set("(=,:[!&|?{};") | {""}
 
 
 def defining_lines(path, lines):
-    """For each line of one side of a hunk, whether it starts as code: not inside a string or a comment,
-    and not a whole-line comment. A hunk cut inside brackets still reads: nothing here parses the code."""
+    """For each line of one side of a hunk, whether it can define a name.
+
+    Python lines inside a string that visibly opens, and whole-line `#` comments, cannot. Every other
+    language is read line by line, as before: tracking its strings, comments and regular expressions
+    by hand was a lexer per language, so a definition inside a block comment there still counts.
+    """
     name = path.rsplit("/", 1)[-1].lower()
     extension = name.rsplit(".", 1)[-1] if "." in name else name
-    if extension in ("py", "pyi", "pyx"):
-        flags = python_scan(lines)
-        marks, pair = ("#",), None
-    else:
-        marks, pair = visual.SYNTAX.get(extension) or ((), None)
-        # Markup has no string syntax worth following; in Rust a lone quote is a lifetime.
-        quotes = "" if not marks else '"`' if extension == "rs" else '"`\''
-        regex = extension in ("js", "mjs", "cjs", "jsx", "ts", "tsx", "mts", "cts")
-        flags = block_scan(lines, None, marks, pair, quotes, regex) if pair else [True] * len(lines)
-        if pair and block_scan(lines, None, marks, pair, quotes, regex, stray=True):
-            # A closer before any opener: the hunk opens inside a block comment.
-            flags = block_scan(lines, pair[1], marks, pair, quotes, regex)
-    def comment(text):
-        stripped = text.strip()
-        return bool(marks and stripped.startswith(marks) or pair and stripped.startswith(pair[0])
-                    and stripped.endswith(pair[1]))
-    return [code and not comment(text) for text, code in zip(lines, flags, strict=True)]
+    if extension not in ("py", "pyi", "pyx"):
+        return [True] * len(lines)
+    return [code and not text.lstrip().startswith("#") for text, code in zip(lines, python_scan(lines), strict=True)]
 
 
 # What comes right before a triple quote that opens a string: an assignment, an argument, a return.
@@ -188,45 +176,6 @@ def python_scan(lines):
         if text.strip():
             previous = text
     return flags
-
-
-def block_scan(lines, state, marks, pair, quotes, regex, *, stray=False):
-    """Whether each line starts outside a block comment, given the comment's closer if one is open. With
-    `stray`, whether a closer comes before any opener instead."""
-    flags, opened = [], False
-    for text in lines:
-        flags.append(state is None)
-        i = 0
-        while i < len(text):
-            if state:
-                end = text.find(pair[1], i)
-                if end < 0:
-                    break
-                i, state = end + len(pair[1]), None
-                continue
-            char = text[i]
-            if char in quotes:
-                # A string literal hides comment marks; a quote that does not close on the line is no string.
-                end = text.find(char, i + 1)
-                i = end + 1 if end > i else i + 1
-                continue
-            if regex and char == "/" and text[i + 1:i + 2] not in ("/", "*") and text[:i].rstrip()[-1:] in REGEX_AFTER:
-                # A regular expression literal: `/\/*$/` holds no comment.
-                i, klass = i + 1, False
-                while i < len(text) and (klass or text[i] != "/"):
-                    klass = (klass and text[i] != "]") or (not klass and text[i] == "[")
-                    i += 2 if text[i] == "\\" else 1
-                i += 1
-                continue
-            if any(text.startswith(mark, i) for mark in marks):
-                break
-            if stray and not opened and text.startswith(pair[1], i):
-                return True
-            if text.startswith(pair[0], i):
-                i, state, opened = i + len(pair[0]), pair[1], True
-                continue
-            i += 1
-    return False if stray else flags
 
 
 def used(text):

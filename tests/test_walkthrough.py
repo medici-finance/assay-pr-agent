@@ -245,10 +245,6 @@ class PlanTests(unittest.TestCase):
         # A definition between two strings that each open and close is code.
         self.assertEqual(walkthrough.defining_lines("src/ok.py", ["x = \"\"\" a \"\"\"", "class Kept:", "y = 1"]),
                          [True, True, True])
-        # A block comment in a C-like file.
-        block = File("src/a.ts", "@@ -0,0 +1,3 @@\n+/*\n+class Shadow {\n+*/\n", "added")
-        uses = File("src/b.ts", "@@ -0,0 +1 @@\n+new Shadow()\n", "added")
-        self.assertEqual([row["after"] for row in walkthrough.plan([block, uses], HEAD)["steps"]], [[], []])
         # Removed lines are read on the base side the same way.
         removed = File("src/gone.py", "@@ -1,4 +1,1 @@\n def f():\n-    \"\"\"\n-    class Invoice:\n-    \"\"\"\n", "modified")
         self.assertEqual([row["after"] for row in walkthrough.plan([removed, user], HEAD)["steps"]], [[], []])
@@ -269,11 +265,6 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(code("a.py", lines), [True, True, True, True, True, False, False])
         # Strings that open and close on one line, and comments, change nothing.
         self.assertEqual(code("a.py", ["x = 'it''s'  # don't", "class Real:"]), [True, True])
-        # A block comment opened after code, and a hunk that opens inside a JSDoc block.
-        self.assertEqual(code("a.ts", ["let x = 0; /* note", "class Hidden {", "*/", "class Shown {"]),
-                         [True, False, False, True])
-        self.assertEqual(code("a.ts", [" * Renders the invoice for each", " * customer in the list.", " */",
-                                       "export class Shown {"]), [False, False, False, True])
 
     def test_comment_lines_and_string_literals_do_not_hide_definitions(self):
         code = walkthrough.defining_lines
@@ -281,27 +272,14 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(code("a.py", ["# Compute the tenant budget for each", "# region in the plan and", "# return totals",
                                        "def budget(region):", "    return totals[region]"]),
                          [False, False, False, True, True])
-        self.assertEqual(code("a.ts", ["// Compute the tenant budget for each", "// region in the plan and",
-                                       "// return totals", "function budget(region) {", "  return 1;"]),
-                         [False, False, False, True, True])
-        # A comment opener or line-comment mark inside a string literal is no comment.
-        self.assertEqual(code("a.ts", ['app.use("/api/*", handler);', "export function handler() {"]), [True, True])
-        self.assertEqual(code("a.ts", ['const u = "http://x"; /* note', "class Hidden {", "*/"]), [True, False, False])
 
     def test_docstring_sections_regex_literals_lifetimes_and_comment_lines(self):
         code = walkthrough.defining_lines
         # A Google-style docstring closing above a definition: the definition is code.
         self.assertEqual(code("a.py", ["        path (str): the file to read.", "    Args:", '    """', "    def load(path):"]),
                          [True, True, True, True])
-        # A regular expression holding `/*` opens no comment.
-        self.assertEqual(code("a.ts", ['const u = url.replace(/\\/*$/, "");', "export function load() {"]), [True, True])
-        self.assertEqual(code("a.ts", ['path.replace(/^\\/*/, "")', "class Router {"]), [True, True])
-        # A Rust lifetime is no string, so a comment after it is found.
-        self.assertEqual(code("a.rs", ["let s: &'a str = x; /* the 'static case", "fn old() {}", "*/", "fn new() {}"]),
-                         [True, False, False, True])
         # A whole-line comment is never code.
         self.assertEqual(code("a.py", ["# def old_handler(path):", "def handler(path):"]), [False, True])
-        self.assertEqual(code("a.ts", ["// export function legacyLoad() {", "export function load() {"]), [False, True])
 
     def test_a_string_counts_only_where_it_visibly_opens(self):
         code = walkthrough.defining_lines
@@ -315,9 +293,16 @@ class PlanTests(unittest.TestCase):
                          [True, True, False, False, True])
         self.assertEqual(code("a.py", ['SQL = """', "class NotCode:", '"""', "class Code:"]), [True, False, False, True])
         self.assertEqual(code("a.py", ['run(f"""', "def not_code():", '""")', "def code():"]), [True, False, False, True])
-        # A regular expression with a character class, and a one-line block comment.
-        self.assertEqual(code("a.ts", ['s.replace(/[^/]*/, "");', "export function load() {"]), [True, True])
-        self.assertEqual(code("a.ts", ["/* export function legacy() {} */", "export function load() {"]), [False, True])
+
+    def test_other_languages_are_read_line_by_line_without_string_or_comment_state(self):
+        # Only Python tracks strings and comments. Elsewhere every line is read as it stands: a definition
+        # inside a block comment still counts (a documented limit), and nothing a string or a regular
+        # expression holds can hide a later definition.
+        code = walkthrough.defining_lines
+        self.assertEqual(code("a.ts", ["/*", "class Shadow {", "*/"]), [True, True, True])
+        self.assertEqual(code("a.ts", ['const q = "quote: \\" /*";', "export function load() {"]), [True, True])
+        self.assertEqual(code("a.ts", ["function ok(value) {", "  return /[*/]/.test(value);", "}"]), [True, True, True])
+        self.assertEqual(walkthrough.symbols(["// export function legacyLoad() {"]), set())
 
     def test_a_cycle_that_waits_on_another_cycle_is_broken_after_it(self):
         def logic(name, defines, uses):
