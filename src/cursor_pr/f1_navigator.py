@@ -39,7 +39,9 @@ PAGE = {"offset": integer("Number of results to skip. Defaults to zero.", 0, 214
 LINES = {"start_line": integer("First line in this file or patch, starting at 1.", 1, 2147483647),
          "limit": integer("Maximum lines in this page. Defaults to 50.", 1, 100),
          "column": integer("First byte of each line to display, starting at 1. Use next_column to read long lines.", 1, 2147483647)}
-PATH = {"type": "string", "description": "Exact repository-relative path. No pathspecs or globs."}
+PATH = {"type": "string", "description": "Exact repository-relative path, as the tools show it. No pathspecs or "
+        "globs. A path with a backslash or with bytes that are not UTF-8 is shown escaped: \\\\ for a "
+        "backslash and \\xNN for such a byte."}
 TREE = {"type": "string", "enum": ["head", "base", "diff_base"],
         "description": "Frozen revision. Defaults to head. diff_base is the merge base."}
 
@@ -158,55 +160,47 @@ class Navigator:
         parts = raw.split(b"\0")
         self.changes = {os.fsdecode(p): status.decode("ascii") for status,p in zip(parts[::2],parts[1::2])}
         self.paths = tuple(self.changes)
-        # JSON for the client must be valid UTF-8. A path that is not is shown with its undecodable
-        # bytes escaped, and the shown form maps back to the real path on input.
-        self.aliases = {}
-        for path in self.paths:
-            self.shown(path)
         self.shapes = {}
         self.shape_failures = set()
         self.binary = {}
 
-    def shown(self, path, register=True):
-        """The name a client sees. A changed path gets a unique alias; any other path, such as a search
-        result, gets its plain escaped form, which real() resolves the same way in every process."""
+    @staticmethod
+    def shown(path, register=None):
+        """The name a client sees, the same in every process and for every tool.
+
+        JSON for the client must be valid UTF-8, and two paths must never print the same. A path
+        that is valid UTF-8 and holds no backslash is shown as it is. Any other path is escaped:
+        a backslash as two backslashes and each byte that is not UTF-8 as \\xNN. Every escaped name
+        holds a backslash and no plain name does, so the encoding is reversible without any state."""
         try:
             path.encode("utf-8")
-            return path
+            if "\\" not in path:
+                return path
         except UnicodeEncodeError:
             pass
-        for display, target in self.aliases.items():
-            if target == path:
-                return display
-        if not register:
-            return os.fsencode(path).decode("utf-8", "backslashreplace")
-        escaped = display = os.fsencode(path).decode("utf-8", "backslashreplace")
-        # Never the name of another changed or tracked path, or of another alias: a file can be literally
-        # named "caf\xe9.py".
-        number = 1
-        while display in self.changes or display in self.aliases or self.tracked(display):
-            number += 1
-            display = f"{escaped} [non-UTF-8 {number}]"
-        self.aliases[display] = path
-        return display
+        return "".join("\\\\" if char == "\\" else char
+                       for char in os.fsencode(path).decode("utf-8", "surrogateescape")).encode(
+            "utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
 
-    def real(self, path):
-        """The path a shown name stands for. A name this process has not shown, such as a search result
-        from the navigator server, is unescaped only when it is not itself a tracked path."""
-        if not isinstance(path, str):
+    @staticmethod
+    def real(path):
+        """The path a shown name stands for. A name that does not follow the encoding names no path."""
+        if not isinstance(path, str) or "\\" not in path:
             return path
-        if path in self.aliases or path in self.changes or "\\x" not in path:
-            return self.aliases.get(path, path)
-        # backslashreplace escapes only bytes that are not ASCII, so only those escapes are reversed.
-        raw = re.sub(rb"\\x([89a-f][0-9a-f])", lambda m: bytes([int(m[1], 16)]), path.encode("utf-8"))
-        candidate = os.fsdecode(raw)
-        if candidate == path or self.tracked(path) or not self.tracked(candidate):
-            return path
-        return candidate
-
-    def tracked(self, path):
-        return any(self.small("--literal-pathspecs", "ls-tree", "-z", "--full-tree", "--name-only", tree, "--", path)
-                   for tree in (self.trees["head"], self.trees["base"]))
+        raw, index, data = bytearray(), 0, path.encode("utf-8")
+        while index < len(data):
+            if data[index:index+2] == b"\\\\":
+                raw += b"\\"
+                index += 2
+            elif (data[index:index+2] == b"\\x" and re.fullmatch(rb"[89a-f][0-9a-f]", data[index+2:index+4])):
+                raw.append(int(data[index+2:index+4], 16))
+                index += 4
+            elif data[index:index+1] == b"\\":
+                raise InputError("Not a path as the tools show it: write a backslash as \\\\")
+            else:
+                raw.append(data[index])
+                index += 1
+        return os.fsdecode(bytes(raw))
 
     def small(self, *args):
         p = subprocess.run(self.command+list(args), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -387,9 +381,11 @@ class Navigator:
                 proc.stdout.close()
                 proc.wait()
             if status or os.fstat(diagnostics.fileno()).st_size:
-                # A diff that failed or outran its limit is not tried again: each later attempt would
-                # cost as long again. The path then stays unopened and cannot be cited by line.
-                self.shape_failures.add(path)
+                # A Git error, or a diff that outran the full shape limit, is not tried again: each later
+                # attempt would cost as long again. Running out of a shorter budget, such as what is left
+                # of a replay deadline, is not a failure of the diff, and a later call may finish it.
+                if status >= 0 or seconds >= SHAPE_SECONDS:
+                    self.shape_failures.add(path)
                 raise InputError("Git could not finish reading this frozen diff.")
         # A patch without added or removed rows (binary, mode or type only) carries its change in
         # the header rows, so a pass must receive all of them.
@@ -423,7 +419,7 @@ class Navigator:
         more = self.next_row["line"] if self.next_row else None
         if more is None:
             self.close()
-        return {"path": self.shown(path, register=False), "revisions": self.trees, "tree": args.get("tree", "head") if name == "read" else "diff_base...head",
+        return {"path": self.shown(path), "revisions": self.trees, "tree": args.get("tree", "head") if name == "read" else "diff_base...head",
                 "rows": rows, "next_start_line": more}
 
     def search(self, args):
@@ -460,7 +456,7 @@ class Navigator:
                         context_from += 1
                     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
                     text = decoder.decode(snippet, final=context_from - 1 + len(snippet) >= hit[1])
-                    matches.append({"path":self.shown(os.fsdecode(p[0][len(tree)+1:]), register=False), "line":int(line[0]),
+                    matches.append({"path":self.shown(os.fsdecode(p[0][len(tree)+1:])), "line":int(line[0]),
                                     "column":int(col[0]), "text_from_column":context_from,
                                     "text":text})
                 seen += 1
@@ -577,8 +573,9 @@ def coverage(nav, receipts, seconds=SHAPE_SECONDS):
 
 
 def receipts(text):
-    """The receipts in a diff log, without any whose response was not delivered."""
-    entries = {}
+    """The receipts of pages whose response was confirmed sent. A receipt still pending when the
+    server stopped counts as unread: coverage can be understated, never overstated."""
+    pending, confirmed = {}, []
     for line in text.splitlines():
         try:
             entry = json.loads(line)
@@ -586,18 +583,20 @@ def receipts(text):
             continue  # A line cut short when the server was stopped mid-write records nothing.
         if not isinstance(entry, dict):
             continue
-        if "retract" in entry:
-            entries.pop(entry["retract"], None)
-        else:
-            entries[entry.get("id", len(entries))] = entry
-    return list(entries.values())
+        if "confirm" in entry:
+            if entry["confirm"] in pending:
+                confirmed.append(pending.pop(entry["confirm"]))
+        elif "id" in entry:
+            pending[entry["id"]] = entry
+    return confirmed
 
 
 def serve(nav, requests, output, diff_log):
-    # Each delivered diff page is recorded as a receipt before its response is sent, so a client that
-    # shuts the server down on receiving it cannot lose the record. A response that could not be sent
-    # retracts its receipt by id. Coverage is computed from the receipts afterwards, outside any tool call.
-    # Each record starts on a fresh line, so one cut short by a stopped server cannot swallow the next.
+    # Two phases for each diff page: a pending receipt is written before the response is sent and
+    # confirmed only after the response has been flushed. A server stopped in between leaves the page
+    # pending, which counts as unread. Coverage is computed from the confirmed receipts afterwards,
+    # outside any tool call. Each record starts on a fresh line, so one cut short by a stopped server
+    # cannot swallow the next.
     for line in requests:
         try:
             message = json.loads(line)
@@ -620,13 +619,10 @@ def serve(nav, requests, output, diff_log):
                                          bool(row["text"])] for row in page["rows"]]}
                     with open(diff_log, "a", encoding="utf-8") as log:
                         log.write("\n" + json.dumps(receipt) + "\n")
-        try:
-            print(json.dumps(result, separators=(",", ":")), file=output, flush=True)
-        except BaseException:
-            if receipt is not None:
-                with open(diff_log, "a", encoding="utf-8") as log:
-                    log.write("\n" + json.dumps({"retract": receipt["id"]}) + "\n")
-            raise
+        print(json.dumps(result, separators=(",", ":")), file=output, flush=True)
+        if receipt is not None:
+            with open(diff_log, "a", encoding="utf-8") as log:
+                log.write("\n" + json.dumps({"confirm": receipt["id"]}) + "\n")
 
 
 if __name__=="__main__":

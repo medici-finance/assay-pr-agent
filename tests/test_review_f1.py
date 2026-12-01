@@ -615,19 +615,36 @@ class F1Tests(unittest.TestCase):
         self.assertFalse(any("Flag every unchecked return value." in prompt for prompt in prompts))
         self.assertEqual(report["review_rules"]["state"], "not-default-branch")
 
-    def test_receipt_is_on_disk_before_the_response_is_sent(self):
+    def test_receipt_is_pending_before_the_send_and_confirmed_after_the_flush(self):
         with contextlib.closing(f1_navigator.Navigator(self.repo, self.base, self.git("rev-parse", "HEAD"),
                                                       str(self.root))) as nav:
             log = self.root / "served"
             seen = []
             class Watching(io.StringIO):
                 def write(self, text):
-                    seen.append(log.exists() and bool(f1_navigator.receipts(log.read_text())))
+                    records = [json.loads(line) for line in log.read_text().splitlines() if line] if log.exists() else []
+                    seen.append(([r for r in records if "id" in r] != [], [r for r in records if "confirm" in r]))
                     return super().write(text)
             call = {"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":"diff","arguments":{"path":"x.py"}}}
             f1_navigator.serve(nav, [json.dumps(call)], Watching(), log)
-            self.assertTrue(seen and all(seen))
+            # While the response was written the receipt was on disk, pending; it was confirmed after.
+            self.assertTrue(seen and all(pending and not confirmed for pending, confirmed in seen))
             self.assertEqual(self.opened(nav, log)[0], {"x.py"})
+
+    def test_a_page_pending_at_shutdown_counts_as_unread(self):
+        with contextlib.closing(f1_navigator.Navigator(self.repo, self.base, self.git("rev-parse", "HEAD"),
+                                                      str(self.root))) as nav:
+            log = self.root / "served"
+            call = {"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":"diff","arguments":{"path":"x.py"}}}
+            class Killed(io.StringIO):
+                def write(self, text):
+                    raise SystemExit("killed between the receipt and the send")
+            with self.assertRaises(SystemExit):
+                f1_navigator.serve(nav, [json.dumps(call)], Killed(), log)
+            self.assertEqual(self.opened(nav, log), (set(), set()))
+            # Torn records and confirmations of unknown receipts count for nothing either.
+            text = log.read_text() + '\n{"confirm":"9:9"}\n\n{"id":"7:1","path":"x.'
+            self.assertEqual(f1_navigator.receipts(text), [])
 
     def test_one_binary_window_for_read_diff_and_search(self):
         late = b"late needle\n" + b"a" * 8100 + b"\0\n"
@@ -748,7 +765,6 @@ class F1Tests(unittest.TestCase):
     def test_non_utf8_findings_report_shown_paths_and_resolve_search_results(self):
         self.add_raw(b"caf\xe9.py", b"changed\n")
         self.git("commit", "-qm", "changed latin-1 name")
-        base = self.git("rev-parse", "HEAD")
         self.add_raw(b"other\xe9.py", b"unchanged caller\n")
         self.git("commit", "-qm", "unchanged latin-1 name")
         middle = self.git("rev-parse", "HEAD")
@@ -756,27 +772,27 @@ class F1Tests(unittest.TestCase):
         self.git("commit", "-qm", "change")
         with contextlib.closing(f1_navigator.Navigator(self.repo, middle, self.git("rev-parse", "HEAD"),
                                                       str(self.root))) as nav:
-            # The server shows a search result; the parent has never shown that name.
             item = dict(file="other\\xe9.py", start_line=1, end_line=1, message="m", severity="high",
                         changed_file="caf\\xe9.py", changed_line=1)
-            original = nav.shown
-            def shown(path, register=True):
-                # The parent registers nothing: no git call or alias can come from a reported path.
-                self.assertFalse(register)
-                return original(path, register)
-            with patch.object(nav, "shown", shown):
-                findings = f1.validated([item], nav)[0]
+            findings = f1.validated([item], nav)[0]
             self.assertEqual([f["path"] for f in findings], ["other\\xe9.py"])
             json.dumps(findings, ensure_ascii=False).encode("utf-8")
 
-    def test_receipts_survive_a_torn_line_and_coverage_is_bounded(self):
-        self.assertEqual(f1_navigator.receipts('{"path":"x.py","column":1,"rows":[]}\n{"path":"x.'),
-                         [{"path": "x.py", "column": 1, "rows": []}])
+    def test_coverage_is_bounded(self):
         with contextlib.closing(f1_navigator.Navigator(self.repo, self.base, self.git("rev-parse", "HEAD"),
                                                       str(self.root))) as nav:
             receipt = {"path": "x.py", "column": 1, "rows": [[n, None, True] for n in range(1, 8)]}
             self.assertEqual(f1_navigator.coverage(nav, [receipt], seconds=-1), (set(), {"x.py"}))
             self.assertEqual(f1_navigator.coverage(nav, [receipt])[0], {"x.py"})
+            calls = []
+            original = nav.patch_shape
+            def shape(path, seconds=f1_navigator.SHAPE_SECONDS):
+                calls.append(seconds)
+                return original(path, seconds=seconds)
+            nav.shapes.clear()
+            with patch.object(nav, "patch_shape", shape):
+                f1_navigator.coverage(nav, [receipt], seconds=5)
+            self.assertTrue(calls and all(seconds <= 5 for seconds in calls))
 
     def test_failed_pass_after_its_prompt_was_sent_still_received_the_rules(self):
         os.environ["REVIEW_F1_ENABLED"] = "1"
@@ -799,77 +815,61 @@ class F1Tests(unittest.TestCase):
         self.assertEqual([row["state"] for row in report["passes"]], ["called", "failed"])
         self.assertNotIn("state", report["review_rules"]["passes"]["contracts"])
 
-    def test_search_results_resolve_the_same_in_server_and_parent(self):
-        self.add_raw(b"caf\\xe9.py", b"needle literal\n")
-        self.add_raw(b"caf\xe9.py", b"needle latin\n")
-        self.git("commit", "-qm", "unchanged names")
-        base = self.git("rev-parse", "HEAD")
-        (self.repo / "z.py").write_text("changed\n")
-        self.git("add", "z.py")
-        self.git("commit", "-qm", "change")
-        head = self.git("rev-parse", "HEAD")
-        with (contextlib.closing(f1_navigator.Navigator(self.repo, base, head, str(self.root))) as server,
-              contextlib.closing(f1_navigator.Navigator(self.repo, base, head, str(self.root))) as parent):
-            shown = {m["path"] for m in server.call("search", {"query": "needle"})["matches"]}
-            self.assertEqual(shown, {"caf\\xe9.py"})
-            self.assertEqual(server.call("read", {"path": "caf\\xe9.py"})["rows"][0]["text"], "needle literal")
-            self.assertEqual(server.real("caf\\xe9.py"), parent.real("caf\\xe9.py"))
-
-    def test_retract_names_its_receipt_and_torn_lines_do_not_join(self):
-        torn = '\n{"id":"1:0","path":"x.py","column":1,"rows":[]}\n\n{"id":"1:1","path":"x.'
-        later = '\n{"id":"2:0","path":"x.py","column":1,"rows":[]}\n\n{"retract":"2:0"}\n\n{"retract":"9:9"}\n'
-        self.assertEqual([e["id"] for e in f1_navigator.receipts(torn + later)], ["1:0"])
-        with contextlib.closing(f1_navigator.Navigator(self.repo, self.base, self.git("rev-parse", "HEAD"),
-                                                      str(self.root))) as nav:
-            item = dict(file="a\\xff.py", start_line=1, end_line=1, message="m", severity="high",
-                        changed_file="x.py", changed_line=1)
-            good = dict(item, file="x.py")
-            with patch.object(nav, "tracked", side_effect=subprocess.TimeoutExpired("git", 45)):
-                findings, dropped = f1.validated([item, good], nav)
-            self.assertEqual((len(findings), len(dropped)), (1, 1))
-            calls = []
-            original = nav.patch_shape
-            def shape(path, seconds=f1_navigator.SHAPE_SECONDS):
-                calls.append(seconds)
-                return original(path, seconds=seconds)
-            with patch.object(nav, "patch_shape", shape):
-                f1_navigator.coverage(nav, [{"path": "x.py", "column": 1, "rows": [[1, None, True]]}], seconds=5)
-            self.assertTrue(calls and all(seconds <= 5 for seconds in calls))
-
-    def test_changed_alias_avoids_unchanged_literal_names(self):
+    def test_literal_backslash_and_escaped_bytes_never_print_the_same(self):
         self.add_raw(b"caf\\xe9.py", b"needle literal\n")
         self.git("commit", "-qm", "literal name")
         base = self.git("rev-parse", "HEAD")
+        self.add_raw(b"other\\xe9.py", b"needle other literal\n")
+        self.add_raw(b"other\xe9.py", b"needle other latin\n")
         self.add_raw(b"caf\xe9.py", b"needle latin\n")
         self.git("commit", "-qm", "changed latin-1 name")
-        with contextlib.closing(f1_navigator.Navigator(self.repo, base, self.git("rev-parse", "HEAD"),
-                                                      str(self.root))) as nav:
-            changed = [c["path"] for c in nav.call("list_changed", {})["changes"]]
-            self.assertNotIn("caf\\xe9.py", changed)
-            texts = {m["path"]: nav.call("read", {"path": m["path"]})["rows"][0]["text"]
-                     for m in nav.call("search", {"query": "needle"})["matches"]}
-            self.assertEqual(sorted(texts.values()), ["needle latin", "needle literal"])
-            self.assertEqual(texts["caf\\xe9.py"], "needle literal")
+        head = self.git("rev-parse", "HEAD")
+        with (contextlib.closing(f1_navigator.Navigator(self.repo, base, head, str(self.root))) as server,
+              contextlib.closing(f1_navigator.Navigator(self.repo, base, head, str(self.root))) as parent):
+            matches = server.call("search", {"query": "needle"})["matches"]
+            texts = {m["path"]: server.call("read", {"path": m["path"]})["rows"][0]["text"] for m in matches}
+            self.assertEqual(texts, {"caf\\\\xe9.py": "needle literal", "caf\\xe9.py": "needle latin",
+                                     "other\\\\xe9.py": "needle other literal", "other\\xe9.py": "needle other latin"})
+            self.assertEqual({c["path"] for c in server.call("list_changed", {})["changes"]} - {"x.py"},
+                             {"caf\\xe9.py", "other\\\\xe9.py", "other\\xe9.py"})
+            for name in texts:
+                self.assertEqual(server.real(name), parent.real(name))
+            with self.assertRaises(f1_navigator.InputError):
+                server.real("a\\x41.py")  # Not the encoding: a backslash is always doubled.
+            item = dict(file="a\\q.py", start_line=1, end_line=1, message="m", severity="high",
+                        changed_file="caf\\xe9.py", changed_line=1)
+            findings, dropped = f1.validated([item, dict(item, file="caf\\xe9.py")], server)
+            self.assertEqual((len(findings), len(dropped)), (1, 1))
 
-    def test_failed_shape_is_not_retried_and_ascii_escapes_stay_literal(self):
+    def test_only_genuine_shape_failures_are_cached(self):
         with contextlib.closing(f1_navigator.Navigator(self.repo, self.base, self.git("rev-parse", "HEAD"),
                                                       str(self.root))) as nav:
+            # A Git error is not retried.
             with patch.object(nav, "diff_command", return_value=["diff", "--no-such-option"]) as command:
                 for _ in range(3):
                     with self.assertRaises(f1_navigator.InputError):
                         nav.patch_shape("x.py")
                 self.assertEqual(command.call_count, 1)
-            # A shape that outran a short replay deadline is not retried either.
-            with patch.object(nav, "diff_command", return_value=["diff", "--no-such-option"]) as command:
+            nav.shape_failures.clear()
+            # Running out of what is left of a replay deadline is retried later, with a fresh budget.
+            command = nav.command
+            nav.command = ["/bin/sleep"]
+            with patch.object(nav, "diff_command", return_value=["5"]):
                 receipt = {"path": "x.py", "column": 1, "rows": [[1, None, True]]}
-                nav.shape_failures.clear()
-                f1_navigator.coverage(nav, [receipt], seconds=5)
+                self.assertEqual(f1_navigator.coverage(nav, [receipt], seconds=0.2), (set(), {"x.py"}))
                 with self.assertRaises(f1_navigator.InputError):
-                    nav.patch_shape("x.py")
-                self.assertEqual(command.call_count, 1)
-            with patch.object(nav, "tracked", return_value=True) as tracked:
-                self.assertEqual(nav.real("a\\x41.py"), "a\\x41.py")
-                tracked.assert_not_called()
+                    nav.patch_shape("x.py", seconds=0.2)
+            self.assertEqual(nav.shape_failures, set())
+            nav.command = command
+            self.assertTrue(nav.patch_shape("x.py")[0])
+            # Outrunning the full limit is cached.
+            nav.shapes.clear()
+            nav.command = ["/bin/sleep"]
+            with (patch.object(f1_navigator, "SHAPE_SECONDS", 0.2),
+                  patch.object(nav, "diff_command", return_value=["5"])):
+                with self.assertRaises(f1_navigator.InputError):
+                    nav.patch_shape("x.py", seconds=0.2)
+            self.assertEqual(nav.shape_failures, {"x.py"})
 
     def test_settings_and_saved_setup(self):
         field = next(field for field in settings.FIELDS if field["name"] == "REVIEW_F1_ENABLED")
