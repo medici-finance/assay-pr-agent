@@ -272,9 +272,16 @@ def reader(checkout, head):
         return run(["git", "-C", str(checkout), *args], data=data, timeout=remaining, env=env)
 
     def repository(root):
-        # A `.git` in the checkout or a directory above it, as git itself would find.
-        here = Path(root).absolute()
-        return any(os.path.lexists(folder / ".git") for folder in (here, *here.parents))
+        # A checkout with its own `.git` is a repository: whatever git then fails at is raised. Anywhere
+        # else git's own discovery decides (a parent's `.git`, GIT_DIR, ceilings, filesystem boundaries),
+        # by its exit status alone, so no message is read and a refusal there reads as no repository.
+        if os.path.lexists(Path(root).resolve() / ".git"):
+            return True
+        try:
+            git(None, "rev-parse", "--git-dir")
+            return True
+        except ReviewError:
+            return False
 
     def read(paths):
         paths = [path for path in dict.fromkeys(paths) if "\n" not in path and "\0" not in path]

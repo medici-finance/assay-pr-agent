@@ -601,6 +601,13 @@ class PlanTests(unittest.TestCase):
             git("commit", "-qm", "head")
             head = git("rev-parse", "HEAD")
             self.assertEqual(walkthrough.reader(Path(tmp, "sub"), head)(["sub/a.py"]), {"sub/a.py": "x = 1\n"})
+            # A symlink to the repository is the repository; a directory git will not search up from
+            # (GIT_CEILING_DIRECTORIES) is no repository, whatever lies above it.
+            with tempfile.TemporaryDirectory() as links:
+                Path(links, "repo").symlink_to(tmp)
+                self.assertEqual(walkthrough.reader(Path(links, "repo"), head)(["sub/a.py"]), {"sub/a.py": "x = 1\n"})
+            with patch.dict(os.environ, {"GIT_CEILING_DIRECTORIES": str(Path(tmp).resolve())}):
+                self.assertEqual(walkthrough.reader(Path(tmp, "sub"), head)(["sub/a.py"]), {})
             with patch.object(source.subprocess, "run", side_effect=FileNotFoundError("git")):
                 self.assertEqual(walkthrough.reader(tmp, head)(["sub/a.py"]), {})
 
