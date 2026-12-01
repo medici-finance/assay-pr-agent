@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from datetime import datetime, timezone
@@ -1037,13 +1038,36 @@ class F1Tests(unittest.TestCase):
                 with self.assertRaises(f1_navigator.InputError):
                     nav.patch_shape("many.txt")
             self.assertEqual((nav.shape_failures, nav.shapes), ({"many.txt"}, {}))
-            # The cap is one total for the review, not one per path.
+            # The cap is per path, so one large diff never uses up what another needs.
             nav.shape_failures.clear()
             with patch.object(f1_navigator, "MAX_SHAPE_ROWS", 50):
                 self.assertEqual(len(nav.patch_shape("many.txt")[0]), 40)
                 nav.shapes["other.txt"] = nav.shapes.pop("many.txt")
-                with self.assertRaises(f1_navigator.InputError):
-                    nav.patch_shape("many.txt")
+                self.assertEqual(len(nav.patch_shape("many.txt")[0]), 40)
+
+    def test_a_cached_shape_costs_a_few_bytes_per_row(self):
+        import tracemalloc
+        self.git("checkout", "--", "x.py")
+        (self.repo / "big.txt").write_text("".join(f"old {n}\n" for n in range(100_000)))
+        self.git("add", ".")
+        self.git("commit", "-qm", "big")
+        base = self.git("rev-parse", "HEAD")
+        (self.repo / "big.txt").write_text("".join(f"new {n}\n" for n in range(100_000)))
+        self.git("commit", "-qam", "rewrite")
+        with contextlib.closing(f1_navigator.Navigator(self.repo, base, self.git("rev-parse", "HEAD"),
+                                                      str(self.root))) as nav:
+            tracemalloc.start()
+            try:
+                rows, heads, mode = nav.patch_shape("big.txt")
+                held = tracemalloc.get_traced_memory()[0]
+            finally:
+                tracemalloc.stop()
+            # 200,000 rows and 100,000 head lines, held in well under 16 bytes each.
+            self.assertEqual((len(rows), len(heads)), (200_000, 100_000))
+            self.assertLess(held, 300_000 * 16)
+            first, last = min(rows), max(rows)
+            self.assertTrue(first in rows and first - 1 not in rows and last + 1 not in rows
+                            and 100_000 in heads and 100_001 not in heads and "1" not in heads)
 
     def test_a_timed_out_git_call_is_an_input_error(self):
         with contextlib.closing(f1_navigator.Navigator(self.repo, self.base, self.git("rev-parse", "HEAD"),
@@ -1062,6 +1086,11 @@ class F1Tests(unittest.TestCase):
             self.assertEqual(len(list(f1_navigator.receipts(io.StringIO("".join(page(n) for n in range(5)))))), 2)
             # Lines that are not receipts count toward the bound as well.
             self.assertEqual(list(f1_navigator.receipts(io.StringIO("junk\n" * 1000 + page(0)))), [])
+        # Receipts never confirmed are not all kept: only the newest few wait for a confirmation.
+        unconfirmed = "".join(json.dumps({"id": f"1:{n}", "path": "x.py", "column": 1, "rows": []}) + "\n"
+                              for n in range(100))
+        self.assertEqual(list(f1_navigator.receipts(unconfirmed + json.dumps({"confirm": "1:0"}) + "\n")), [])
+        self.assertEqual(len(list(f1_navigator.receipts(unconfirmed + json.dumps({"confirm": "1:99"}) + "\n"))), 1)
 
     def test_an_interrupt_skips_the_coverage_replay(self):
         work = self.root / "work"
@@ -1084,6 +1113,22 @@ class F1Tests(unittest.TestCase):
             with self.assertRaises(f1.ReviewError):
                 f1.invoke(work, [], "", {}, row, SimpleNamespace(shown=str))
         self.assertEqual((row["model_invocations"], row["diff_paths"]), (1, []))
+        # Any failure of the replay on the error path leaves the pass's own error.
+        with (patch.object(f1, "run_provider", side_effect=RuntimeError("provider")),
+              patch.object(f1_navigator, "coverage", side_effect=KeyError("receipt"))):
+            with self.assertRaisesRegex(RuntimeError, "provider"):
+                f1.invoke(work, [], "", {}, {}, SimpleNamespace(shown=str))
+
+    def test_a_complete_binary_window_is_trusted_after_the_deadline(self):
+        with contextlib.closing(f1_navigator.Navigator(self.repo, self.base, self.git("rev-parse", "HEAD"),
+                                                      str(self.root))) as nav:
+            # The deadline passes just after the read returned the whole (short) blob.
+            class Late(threading.Timer):
+                def cancel(self):
+                    self.function()
+                    super().cancel()
+            with patch.object(f1_navigator.threading, "Timer", Late):
+                self.assertFalse(nav.blob_binary(nav.trees["head"], "x.py"))
 
     def test_settings_and_saved_setup(self):
         field = next(field for field in settings.FIELDS if field["name"] == "REVIEW_F1_ENABLED")

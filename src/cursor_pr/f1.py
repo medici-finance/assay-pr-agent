@@ -135,8 +135,7 @@ def in_change(navigator, path, start, end, budget=None):
         return False
     if navigator.changes[path] == "D":
         return False  # A deleted file has no head lines; it is named as a cause with line 0.
-    heads = shape(navigator, path, budget)[1]
-    return any(start <= line <= end for line in heads)
+    return shape(navigator, path, budget)[1].between(start, end)
 
 
 def validated(items, navigator, budget=None):
@@ -259,8 +258,8 @@ def invoke(work, argv, prompt, env, row, navigator, opened=None, replay=None):
                 row["diff_paths"] = []
                 try:
                     complete, _ = replayed()
-                except (ValueError, OSError, subprocess.SubprocessError):
-                    complete = set()
+                except Exception:
+                    complete = set()  # The replay only adds to the report here; the pass's error stands.
                 row["diff_paths"] = sorted(navigator.shown(path) for path in complete)
                 if opened is not None:
                     opened.update(complete)

@@ -1,5 +1,7 @@
 """Read-only stdio MCP server for one frozen pull request. Python stdlib only."""
 import argparse
+import array
+import bisect
 import functools
 import itertools
 import codecs
@@ -21,9 +23,11 @@ ROW_BYTES = 768
 BINARY_WINDOW = 8000
 # A patch shape is computed once per path, outside any tool call, so it may take longer than one page.
 SHAPE_SECONDS = 600
-# Changed rows the shapes of one review may hold in total. A diff that would pass this total has no
-# shape: its coverage is not credited and its lines cannot be cited, so memory stays bounded.
+# Changed rows one path's shape may hold. A diff with more has no shape: its coverage is not credited
+# and its lines cannot be cited. The cap is per path, so no diff uses up what another needs.
 MAX_SHAPE_ROWS = 1_000_000
+# Receipts kept waiting for their confirmation. The server confirms each page right after sending it.
+PENDING_RECEIPTS = 16
 # Receipts counted for one pass. The server writes no more, and the parent reads no more, nor more than
 # a few lines for each or longer lines than a receipt needs, so the replay's input stays bounded.
 MAX_RECEIPTS = 10_000
@@ -36,6 +40,33 @@ HUNK = re.compile(rb"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 class InputError(ValueError):
     pass
+
+
+class Lines:
+    """A sorted set of line numbers, four bytes each, for the shapes kept for a whole review."""
+    __slots__ = ("values",)
+
+    def __init__(self, values):
+        # An array is taken as built, already sorted and unique; anything else is sorted here.
+        self.values = values if isinstance(values, array.array) else array.array("I", sorted(set(values)))
+
+    def __contains__(self, line):
+        index = bisect.bisect_left(self.values, line) if type(line) is int and line >= 0 else len(self.values)
+        return index < len(self.values) and self.values[index] == line
+
+    def __len__(self):
+        return len(self.values)
+
+    def __iter__(self):
+        return iter(self.values)
+
+    def __eq__(self, other):
+        return set(self.values) == set(other)
+
+    def between(self, start, end):
+        """Whether any line lies in start..end."""
+        index = bisect.bisect_left(self.values, max(start, 0))
+        return index < len(self.values) and self.values[index] <= end
 
 
 def integer(description, minimum, maximum):
@@ -170,7 +201,6 @@ class Navigator:
         self.paths = tuple(self.changes)
         self.shapes = {}
         self.shape_failures = set()
-        self.shape_rows = 0
         self.binary = {}
 
     @staticmethod
@@ -271,18 +301,15 @@ class Navigator:
         binary content. Decided here from the object alone, so no attribute can change the answer."""
         if (tree, path) not in self.binary:
             found = False
-            record = self.small("--literal-pathspecs", "ls-tree", "-z", "--full-tree", tree, "--", path,
+            record = self.small("--literal-pathspecs", "ls-tree", "-z", "-l", "--full-tree", tree, "--", path,
                                 timeout=self.left(deadline)).rstrip(b"\0")
             metadata, _, name = record.partition(b"\t")
             if record and name == os.fsencode(path) and metadata.split()[1] == b"blob":
+                size = int(metadata.split()[3])
                 with subprocess.Popen(self.command + ["cat-file", "blob", metadata.split()[2].decode("ascii")],
                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=self.env,
                                       cwd=self.cwd) as proc:
-                    expired = threading.Event()
-                    def expire():
-                        expired.set()
-                        proc.kill()
-                    timer = threading.Timer(self.left(deadline), expire)
+                    timer = threading.Timer(self.left(deadline), proc.kill)
                     timer.daemon = True
                     timer.start()
                     try:
@@ -290,8 +317,9 @@ class Navigator:
                     finally:
                         timer.cancel()
                         proc.kill()
-                    # A read cut short by the deadline answers nothing and is not cached.
-                    if b"\0" not in window and expired.is_set():
+                    # A read cut short by the deadline answers nothing and is not cached. The blob's size
+                    # says whether the read is whole, whenever the deadline passed.
+                    if b"\0" not in window and len(window) < min(size, BINARY_WINDOW):
                         raise InputError("The time for this frozen diff ran out.")
                     found = b"\0" in window
             self.binary[(tree, path)] = found
@@ -366,7 +394,8 @@ class Navigator:
             return self.shapes[path]
         if path in self.shape_failures:
             raise InputError("Git could not finish reading this frozen diff.")
-        rows, heads, mode, n = set(), set(), False, 0
+        # Rows arrive in order, so they are appended; head lines are sorted once at the end.
+        rows, heads, mode, n = array.array("I"), array.array("I"), False, 0
         head = base = head_left = base_left = 0
         in_hunks, pending, too_many = False, None, False
         # One deadline from the start covers the tree lookups and binary checks as well as the diff.
@@ -394,26 +423,26 @@ class Navigator:
                     elif base_left or head_left:
                         if head_left and marker in (b"+", b" "):
                             if pending is not None:
-                                heads.add(pending)  # The line after a removal exists.
+                                heads.append(pending)  # The line after a removal exists.
                                 pending = None
                             if marker == b"+":
-                                rows.add(n)
-                                if len(rows) + self.shape_rows > MAX_SHAPE_ROWS:
+                                rows.append(n)
+                                if len(rows) > MAX_SHAPE_ROWS:
                                     too_many = True
                                     break
-                                heads.add(head)
+                                heads.append(head)
                             head += 1
                             head_left -= 1
                             if base_left and marker == b" ":
                                 base += 1
                                 base_left -= 1
                         elif base_left and marker == b"-":
-                            rows.add(n)
-                            if len(rows) + self.shape_rows > MAX_SHAPE_ROWS:
+                            rows.append(n)
+                            if len(rows) > MAX_SHAPE_ROWS:
                                 too_many = True
                                 break
                             if head > 1:
-                                heads.add(head - 1)
+                                heads.append(head - 1)
                             pending = head
                             base += 1
                             base_left -= 1
@@ -444,8 +473,7 @@ class Navigator:
                 raise InputError("Git could not finish reading this frozen diff.")
         # A patch without added or removed rows (binary, mode or type only) carries its change in
         # the header rows, so a pass must receive all of them.
-        self.shape_rows += len(rows)
-        self.shapes[path] = (frozenset(rows or range(1, n + 1)), frozenset(heads), mode)
+        self.shapes[path] = (Lines(rows) if rows else range(1, n + 1), Lines(set(heads)), mode)
         return self.shapes[path]
 
     def lines(self, name, args):
@@ -655,6 +683,8 @@ def receipts(lines):
                     return
         elif "id" in entry:
             pending[entry["id"]] = entry
+            if len(pending) > PENDING_RECEIPTS:
+                del pending[next(iter(pending))]
 
 
 def serve(nav, requests, output, diff_log):
