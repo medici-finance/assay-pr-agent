@@ -105,10 +105,12 @@ def eventually(condition, seconds=3):
     return condition()
 
 
-def recover_late_and_large(*args):
-    # Finishes just before the parent stops waiting, with a large but allowed result.
-    time.sleep(max(0, float(os.environ["RECOVERY_DEADLINE"]) - scanners.REAP_SECONDS - 0.4 - time.monotonic()))
-    return {"findings": list(args[8]), "profile": "snapshot", "baseline": [], "padding": "x" * (6 * 1024 * 1024)}
+def recover_then_stall_before_exit(*args):
+    # The result is written in time, then the child hangs instead of ending its session: the parent
+    # must kill it at the cutoff and still read the result, a large one made of many findings.
+    patch.object(scanners.os, "killpg", side_effect=lambda *a: time.sleep(30)).start()
+    many = [dict(rule="PYSEC-%d" % n, line=None, message="package%d 1.0.0" % n) for n in range(20000)]
+    return {"findings": list(args[8]) + many, "profile": "snapshot", "baseline": []}
 
 
 def recover_too_much(*args):
@@ -1117,6 +1119,9 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
                                  LOCK, LOCK, self.root / "db", []), time.monotonic() + 60)
         grandchild = int(marker.with_suffix(".grandchild").read_text())
         self.assertTrue(eventually(lambda: not_running(grandchild)), "the grandchild outlived the interrupt")
+        self.assertTrue(eventually(lambda: not_running(int(marker.read_text()))), "the child outlived the interrupt")
+        scratch = Path(marker.with_suffix(".tmp-root").read_text())
+        self.assertTrue(eventually(lambda: not scratch.exists()), "the scratch directory was left behind")
 
     def test_a_given_base_scan_means_only_the_head_is_rescanned(self):
         advisory = dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0")
@@ -1161,18 +1166,18 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         self.assertEqual(unprofiled["comparison"], "complete")
         self.assertLess(max(sizes), 4096)
 
-    def test_a_large_result_near_the_cutoff_is_read_without_overrunning(self):
+    def test_a_large_result_is_read_after_a_kill_at_the_cutoff(self):
         advisory = dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0")
         unprofiled = scanners.completed("osv-scanner", LOCK, "local", [dict(advisory)])
         file = source.File(LOCK, "@@ -1 +1 @@\n-a\n+b\n", "modified")
         deadline = time.monotonic() + 5
-        with patch.dict(os.environ, {"RECOVERY_DEADLINE": repr(deadline)}), \
-                patch.object(scanners.scan_cache, "reachable", return_value=True), \
-                patch.object(scanners, "recover", recover_late_and_large):
+        with patch.object(scanners.scan_cache, "reachable", return_value=True), \
+                patch.object(scanners, "recover", recover_then_stall_before_exit):
             scanners.compare_base({("osv-scanner", LOCK): unprofiled}, [file], self.root, self.root, self.head,
                                   self.root, deadline, head=self.head)
         self.assertLessEqual(time.monotonic(), deadline)
         self.assertEqual(unprofiled["comparison"], "complete")
+        self.assertEqual(len(unprofiled["findings"]), 20001)
 
     def test_an_oversized_result_is_not_read(self):
         advisory = dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0")
@@ -1228,6 +1233,39 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
                                   self.root, deadline, head=self.head)
         self.assertLessEqual(time.monotonic(), deadline)
         self.assertEqual(unprofiled["comparison"], "complete")
+
+    def test_a_forged_result_is_data_never_code(self):
+        scratch = self.root / "forged"
+        scratch.mkdir()
+        (scratch / "result.json").write_text(json.dumps({"profile": "p", "findings": [{"rule": 1}], "baseline": []}))
+        self.assertIsNone(scanners._result(str(scratch / "result.json")))
+        (scratch / "result.json").write_text("cos\nsystem\n(S'true'\ntR.")
+        with self.assertRaises(ValueError):
+            scanners._result(str(scratch / "result.json"))
+
+    def test_capped_recoveries_run_before_head_only_ones(self):
+        advisory = dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0")
+        moved = dict(scanners.completed("osv-scanner", "a/requirements.txt", "local", [dict(advisory)]),
+                     profile="snapshot1")
+        unprofiled = scanners.completed("osv-scanner", LOCK, "local", [dict(advisory)])
+        base_scan = dict(scanners.completed("osv-scanner", "a/requirements.txt", "local", []), profile="snapshot2")
+        files = [source.File(path, "@@ -1 +1 @@\n-a\n+b\n", "modified") for path in ("a/requirements.txt", LOCK)]
+        with patch.object(scanners.scan_cache, "reachable", return_value=True), \
+                patch.object(scanners, "git", return_value=b"100644 blob 0000000000000000000000000000000000000000\tx"), \
+                patch.object(scanners, "local", return_value=base_scan), \
+                patch.object(scanners, "bounded", return_value=None) as run:
+            scanners.compare_base({("osv-scanner", "a/requirements.txt"): moved, ("osv-scanner", LOCK): unprofiled},
+                                  files, self.root, self.root, self.head, self.root, time.monotonic() + 60,
+                                  head=self.head)
+        self.assertEqual([call.args[1][5] for call in run.call_args_list], [LOCK, "a/requirements.txt"])
+
+    def test_no_reachability_probe_without_a_head_revision(self):
+        unprofiled = scanners.completed("osv-scanner", LOCK, "local", [dict(rule="PYSEC-1", line=None, message="x 1")])
+        file = source.File(LOCK, "@@ -1 +1 @@\n-a\n+b\n", "modified")
+        with patch.object(scanners.scan_cache, "reachable", side_effect=AssertionError("probed for nothing")):
+            scanners.compare_base({("osv-scanner", LOCK): unprofiled}, [file], self.root, self.root, self.head,
+                                  self.root, time.monotonic() + 30)
+        self.assertEqual(unprofiled["comparison"], "unavailable")
 
     def test_a_fast_recovery_restores_the_comparison(self):
         advisory = dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0")
