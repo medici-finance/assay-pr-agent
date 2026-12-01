@@ -500,6 +500,22 @@ class MoreFindingsTests(unittest.TestCase):
             self.assertTrue(context.is_review_summary(body), body[:120])
         self.assertFalse(context.is_review_summary(f"Cursor review of {self.head}, continued (1 of 2)\nI disagree."))
 
+    def test_a_refused_shape_split_by_a_line_break_past_the_cap_gets_no_annotation(self):
+        report = dict(self.report(6, 3), head=self.head)
+        report["findings"][7]["message"] = "Call +1\n2025550123 for access."
+        body = forge_status.github(report, "https://example.org", "reviewed", "Detail.", self.head)
+        self.assertNotIn("2025550123", json.dumps(body))
+
+    def test_findings_past_the_cap_take_no_annotation_slot_from_a_policy_finding(self):
+        report = dict(self.report(6, 60), head=self.head)
+        report["policy_findings"] = [dict(path="ci/policy.yml", line=1, end_line=1, title="Policy changed",
+                                          message="A review policy file changed.")]
+        body = forge_status.github(report, "https://example.org", "reviewed", "Detail.", self.head)
+        annotations = body["output"]["annotations"]
+        self.assertEqual(len(annotations), 50)
+        self.assertEqual(annotations[6]["path"], "ci/policy.yml")
+        self.assertIn("Annotations mark 49 of the 66 model findings with a line", body["output"]["summary"])
+
     def test_line_comments_stay_within_the_cap(self):
         rows, left = inline.comments(self.report(6, 3))
         self.assertEqual(([row[1] for row in rows], left), ([1, 2, 3, 4, 5, 6], 0))

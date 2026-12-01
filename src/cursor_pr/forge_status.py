@@ -92,16 +92,27 @@ def annotation_rows(findings, withheld):
 
 def annotated(findings):
     """The model findings an annotation may carry. One past the cap whose text the forge helper refuses is left
-    out, as the comment leaves it out: the helper refuses the whole check for one such annotation."""
+    out, as the comment leaves it out: the helper refuses the whole check for one such annotation. The text is
+    tested as the annotation quotes it, with its line breaks joined, as the helper reads it."""
     return [f for f in findings if not (f.get("beyond_cap") and any(
-        isinstance(f.get(key), str) and refused(f[key]) for key in ("path", "title", "message")))]
+        isinstance(f.get(key), str) and refused(fence(f[key])) for key in ("path", "title", "message")))]
+
+
+def annotation_groups(value, withheld=()):
+    """(model rows within the cap, policy rows, model rows past the cap), each in the slots the ones before
+    leave: findings past the cap never take a slot the policy findings had before they were shown."""
+    findings = annotated(value["findings"])
+    capped = annotation_rows([f for f in findings if not f.get("beyond_cap")], withheld)[:ANNOTATIONS]
+    policy = annotation_rows(value.get("policy_findings", []), withheld)[:ANNOTATIONS - len(capped)]
+    past = annotation_rows([f for f in findings if f.get("beyond_cap")], withheld)
+    return capped, policy, past[:ANNOTATIONS - len(capped) - len(policy)]
 
 
 def annotations(value, *, withheld=()):
-    """Model annotations ranked and capped as they always were; policy findings take only the slots left over."""
-    rows = annotation_rows(annotated(value["findings"]), withheld)[:ANNOTATIONS]
-    spare = ANNOTATIONS - len(rows)
-    return rows + annotation_rows(value.get("policy_findings", []), withheld)[:spare]
+    """Model annotations within the cap ranked as they always were, then policy findings, then the model findings
+    past the cap, each in the slots left over."""
+    capped, policy, past = annotation_groups(value, withheld)
+    return capped + policy + past
 
 
 def rerun_external_id(check, head):
@@ -124,11 +135,12 @@ def attribution(value):
 
 
 def limit_note(value):
-    """Fixed text and counts, when the model findings with a line are more than GitHub's annotation limit."""
+    """Fixed text and counts, when GitHub's annotation limit leaves out model findings with a line."""
     count = len(annotation_rows(annotated(value["findings"]), ()))  # Those with a line an annotation can mark.
-    if count <= ANNOTATIONS:
+    capped, _, past = annotation_groups(value)
+    if count <= (marked := len(capped) + len(past)):
         return ""
-    return (f"\n\nAnnotations mark {ANNOTATIONS} of the {count} model findings with a line, the most severe "
+    return (f"\n\nAnnotations mark {marked} of the {count} model findings with a line, those within the cap "
             "first; the JSON report and SARIF log list every finding.")
 
 
