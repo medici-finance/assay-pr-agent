@@ -1319,6 +1319,14 @@ def publish(address, head, report, *, project=None, state=None, recovery=None):
     post_follow_ups(project, int(number), head, state, f"{label} review of {head}", text, more_rows, cap)
 
 
+def deep_ranks(deep_findings):
+    """Each deep finding's place in the deep pass's own order, by finding key."""
+    order = {}
+    for index, issue in enumerate(deep_findings):
+        order.setdefault(engine.finding_key(issue), index)
+    return order
+
+
 def post_follow_ups(project, number, head, state, heading, summary, rows, cap):
     """Post the findings past the cap that the summary could not hold, after it and each once per head.
 
@@ -2405,7 +2413,11 @@ def execute_review(args, verification_resources):
         if check is None and len(findings) > planned:
             # Verification is planned for as many findings as the passes asked for. When more do not fit,
             # the most severe of that many are verified as before and the rest are shown unverified.
-            ranked = sorted(findings, key=severity.rank)
+            # Ranked as the cap ranks them below, so the findings verified are the ones the cap prefers, and
+            # one verification had no room for never displaces an equally severe verified one.
+            order = deep_ranks(deep_findings)
+            ranked = sorted(findings, key=lambda issue: (severity.rank(issue),
+                                                         order.get(engine.finding_key(issue), len(order))))
             findings, unchecked = ranked[:planned], ranked[planned:]
             before = report["verification"]["before"] = len(findings)
             check, size, summarized = fit_verification(findings, files, left, comparison, model=args.model)
@@ -2465,14 +2477,10 @@ def execute_review(args, verification_resources):
     findings.sort(key=severity.rank)
     cap = caps[tier]
     if len(findings) > cap:
-        deep_order = {}
-        for index, issue in enumerate(deep_findings):
-            deep_order.setdefault(engine.finding_key(issue), index)
+        deep_order = deep_ranks(deep_findings)
         # Prefer deep findings at the cap when their severity is equal, in the deep pass's own order,
         # so that a repeat of a first-pass finding cannot displace a new one the deep pass ranked first.
-        # A finding verification had no room for never takes a place ahead of an equally severe verified one.
-        skipped = {engine.finding_key(issue) for issue in unchecked}
-        ranked = sorted(findings, key=lambda issue: (severity.rank(issue), engine.finding_key(issue) in skipped,
+        ranked = sorted(findings, key=lambda issue: (severity.rank(issue),
                                                      deep_order.get(engine.finding_key(issue), len(deep_order))))
         selected_keys = {engine.finding_key(issue) for issue in ranked[:cap]}
         # The rest are shown too, after them: in the summary's "More findings" and its follow-up comments,

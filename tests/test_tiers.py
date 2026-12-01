@@ -1194,20 +1194,20 @@ class TierTests(unittest.TestCase):
         self.assertIn("1 more finding was not verified: verification had room only for as many as the review "
                       "passes asked for.", post.call_args.args[3])
 
-    def test_a_finding_verification_skipped_never_displaces_an_equally_severe_verified_one(self):
+    def test_verification_with_room_for_fewer_keeps_the_deep_findings_the_cap_prefers(self):
         os.environ.update(REVIEW_MAX_FINDINGS_MID="1", REVIEW_MAX_FINDINGS_MAX="2")
-        first = finding(41, "First") | {"severity": "medium"}
-        deep = [finding(42, "Deep one") | {"severity": "medium"}, finding(43, "Deep two") | {"severity": "medium"}]
-        self.answers(review=answer(first), deep=answer(*deep), verification=verified_answer(first, deep[0]))
+        first = [finding(41, "First A") | {"severity": "medium"}, finding(42, "First B") | {"severity": "medium"}]
+        deep = finding(43, "Deep") | {"severity": "medium"}
+        self.answers(review=answer(*first), deep=answer(deep), verification=verified_answer(first[0], deep))
         fit = cli.fit_verification
         with patch.object(cli, "fit_verification",
                           side_effect=lambda found, *a, **k: (None, 0, False) if len(found) > 2 else fit(found, *a, **k)):
-            code, report = self.check("--tier", "max")
-        self.assertEqual(report["verification"]["unchecked"], 1)
-        # A deep finding wins a tie at the cap, but not one the verifier never saw.
-        self.assertEqual([(f["title"], f["verification_status"], f.get("beyond_cap", False)) for f in report["findings"]],
-                         [("First", "confirmed", False), ("Deep one", "confirmed", False),
-                          ("Deep two", "unverified", True)])
+            _, report = self.check("--tier", "max")
+        self.assertEqual({f["title"]: f["verification_status"] for f in report["findings"]},
+                         {"Deep": "confirmed", "First A": "confirmed", "First B": "unverified"})
+        # The verified ones take the cap: the one verification had no room for follows them.
+        self.assertEqual({f["title"] for f in report["findings"] if not f.get("beyond_cap")}, {"First A", "Deep"})
+        self.assertEqual(self.prompts()[-1][1].count("First B"), 0)
 
     def test_max_preserves_severity_and_counts_before_the_tier_cap(self):
         os.environ["REVIEW_MAX_FINDINGS_MAX"] = "1"
