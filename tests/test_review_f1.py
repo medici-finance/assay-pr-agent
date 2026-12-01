@@ -830,6 +830,33 @@ class F1Tests(unittest.TestCase):
                 f1_navigator.coverage(nav, [{"path": "x.py", "column": 1, "rows": [[1, None, True]]}], seconds=5)
             self.assertTrue(calls and all(seconds <= 5 for seconds in calls))
 
+    def test_changed_alias_avoids_unchanged_literal_names(self):
+        self.add_raw(b"caf\\xe9.py", b"needle literal\n")
+        self.git("commit", "-qm", "literal name")
+        base = self.git("rev-parse", "HEAD")
+        self.add_raw(b"caf\xe9.py", b"needle latin\n")
+        self.git("commit", "-qm", "changed latin-1 name")
+        with contextlib.closing(f1_navigator.Navigator(self.repo, base, self.git("rev-parse", "HEAD"),
+                                                      str(self.root))) as nav:
+            changed = [c["path"] for c in nav.call("list_changed", {})["changes"]]
+            self.assertNotIn("caf\\xe9.py", changed)
+            texts = {m["path"]: nav.call("read", {"path": m["path"]})["rows"][0]["text"]
+                     for m in nav.call("search", {"query": "needle"})["matches"]}
+            self.assertEqual(sorted(texts.values()), ["needle latin", "needle literal"])
+            self.assertEqual(texts["caf\\xe9.py"], "needle literal")
+
+    def test_failed_shape_is_not_retried_and_ascii_escapes_stay_literal(self):
+        with contextlib.closing(f1_navigator.Navigator(self.repo, self.base, self.git("rev-parse", "HEAD"),
+                                                      str(self.root))) as nav:
+            with patch.object(nav, "diff_command", return_value=["diff", "--no-such-option"]) as command:
+                for _ in range(3):
+                    with self.assertRaises(f1_navigator.InputError):
+                        nav.patch_shape("x.py")
+                self.assertEqual(command.call_count, 1)
+            with patch.object(nav, "tracked", return_value=True) as tracked:
+                self.assertEqual(nav.real("a\\x41.py"), "a\\x41.py")
+                tracked.assert_not_called()
+
     def test_settings_and_saved_setup(self):
         field = next(field for field in settings.FIELDS if field["name"] == "REVIEW_F1_ENABLED")
         self.assertEqual(field["default"], "0")

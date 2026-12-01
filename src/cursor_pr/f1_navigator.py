@@ -164,6 +164,7 @@ class Navigator:
         for path in self.paths:
             self.shown(path)
         self.shapes = {}
+        self.shape_failures = set()
         self.binary = {}
 
     def shown(self, path, register=True):
@@ -174,15 +175,16 @@ class Navigator:
             return path
         except UnicodeEncodeError:
             pass
-        if not register:
-            return os.fsencode(path).decode("utf-8", "backslashreplace")
         for display, target in self.aliases.items():
             if target == path:
                 return display
+        if not register:
+            return os.fsencode(path).decode("utf-8", "backslashreplace")
         escaped = display = os.fsencode(path).decode("utf-8", "backslashreplace")
-        # Never the name of a changed path or of another alias: a file can be literally named "caf\xe9.py".
+        # Never the name of another changed or tracked path, or of another alias: a file can be literally
+        # named "caf\xe9.py".
         number = 1
-        while display in self.changes or display in self.aliases:
+        while display in self.changes or display in self.aliases or self.tracked(display):
             number += 1
             display = f"{escaped} [non-UTF-8 {number}]"
         self.aliases[display] = path
@@ -195,7 +197,8 @@ class Navigator:
             return path
         if path in self.aliases or path in self.changes or "\\x" not in path:
             return self.aliases.get(path, path)
-        raw = re.sub(rb"\\x([0-9a-f]{2})", lambda m: bytes([int(m[1], 16)]), path.encode("utf-8"))
+        # backslashreplace escapes only bytes that are not ASCII, so only those escapes are reversed.
+        raw = re.sub(rb"\\x([89a-f][0-9a-f])", lambda m: bytes([int(m[1], 16)]), path.encode("utf-8"))
         candidate = os.fsdecode(raw)
         if candidate == path or self.tracked(path) or not self.tracked(candidate):
             return path
@@ -332,6 +335,8 @@ class Navigator:
         per-row work of a page and under its own longer limit, so a very large diff still completes."""
         if path in self.shapes:
             return self.shapes[path]
+        if path in self.shape_failures:
+            raise InputError("Git could not finish reading this frozen diff.")
         rows, heads, mode, n = set(), set(), False, 0
         head = base = head_left = base_left = 0
         in_hunks, pending = False, None
@@ -382,6 +387,9 @@ class Navigator:
                 proc.stdout.close()
                 proc.wait()
             if status or os.fstat(diagnostics.fileno()).st_size:
+                # A diff that failed or outran the full limit is not tried again by later findings.
+                if seconds >= SHAPE_SECONDS:
+                    self.shape_failures.add(path)
                 raise InputError("Git could not finish reading this frozen diff.")
         # A patch without added or removed rows (binary, mode or type only) carries its change in
         # the header rows, so a pass must receive all of them.
