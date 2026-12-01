@@ -28,11 +28,12 @@ def validate(name, pem):
 def certificates(pem):
     # Python ssl and OpenSSL skip text outside PEM blocks, such as "# Issuer:" comments or
     # `openssl x509 -text` output. Accept that, but return only the certificates, re-encoded.
-    # Each marker must be alone on its line and a block may hold only base64 lines. Any other
-    # line that mentions a marker (a private key, a commented-out certificate) refuses the input.
+    # Each marker must be alone on its line, at its start, and a block may hold only base64 lines.
+    # Any other line that mentions a marker (a private key, a commented-out or indented certificate)
+    # refuses the input.
     bodies, body = [], None
     for line in pem.split("\n"):  # as OpenSSL reads PEM: str.splitlines() also breaks at \f, \u2028 and more
-        text = line.strip(" \t\r")
+        text = line.rstrip(" \t\r")  # OpenSSL and Go see a marker only at the start of a line
         if body is None and text == "-----BEGIN CERTIFICATE-----":
             body = []
         elif body is not None and text == "-----END CERTIFICATE-----":

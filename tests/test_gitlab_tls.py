@@ -197,6 +197,8 @@ class CertificateBundleTests(unittest.TestCase):
                        *("# retired CA:" + sep + "-----BEGIN CERTIFICATE-----" + sep + body + sep + "-----END CERTIFICATE-----\n"
                          + self.pem["root"] for sep in ("\u2028", "\x0c", "\x0b", "\x85", "\x1c")),
                        self.pem["root"].replace("\n", "\x0c\n", 2),
+                       self.pem["root"] + "".join("   " + line + "\n" for line in self.pem["intermediate"].splitlines()),
+                       self.pem["root"].replace("-----END", " -----END"),
                        self.pem["root"] + "-----END CERTIFICATE-----\n"):
             with self.subTest(bundle=bundle[:60]), self.assertRaisesRegex(ValueError, "Expected PEM CERTIFICATE data"):
                 gitlab_tls.validate(gitlab_tls.CA, bundle)
