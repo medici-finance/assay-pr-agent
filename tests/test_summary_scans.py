@@ -569,6 +569,32 @@ print(json.dumps([dict(file=sys.argv[-1],code='DL3026',message=config,line=1)]))
         scanners.scan_cache.store(results/"ab"/("ab"+"3"*62+".json"), [])
         self.assertTrue(stale.exists())
 
+    def test_the_daily_sweep_stops_at_its_time_limit(self):
+        results = self.root/"scanner-results"
+        stale = []
+        for name in ("cd", "ef"):
+            (results/name).mkdir(parents=True)
+            stale.append(results/name/(name+"0"*62+".json"))
+            stale[-1].write_text("{}")
+            old = time.time() - scanners.scan_cache.RETENTION - 60
+            os.utime(stale[-1], (old, old))
+        with patch.object(scanners.scan_cache, "SWEEP_SECONDS", 0):
+            scanners.scan_cache.store(results/"ab"/("ab"+"2"*62+".json"), [])
+        # The shard written to is always pruned; with no time left no other shard is visited.
+        self.assertTrue(all(entry.exists() for entry in stale))
+        self.assertTrue((results/".swept").exists())
+
+    def test_an_unreadable_hadolint_config_is_reported_as_configuration(self):
+        binary = self.root / "bin" / "hadolint"
+        binary.parent.mkdir()
+        binary.write_text("#!/bin/sh\necho '[]'\n")
+        binary.chmod(0o700)
+        with patch.dict(os.environ, {"PATH": str(binary.parent) + os.pathsep + os.environ["PATH"],
+                                     "REVIEW_HADOLINT_CONFIG": str(self.root / "missing.yaml")}):
+            result = scanners.local(self.root, self.head, "hadolint", DOCKER, self.root / "state" / "osv-db")
+        self.assertEqual(result["state"], "could-not-check")
+        self.assertIn("REVIEW_HADOLINT_CONFIG", result["reason"])
+
     def test_native_hints_keep_an_interrupted_regular_review_retryable(self):
         base = subprocess.check_output(["git", "-C", str(self.root), "mktree"], input=b"").decode().strip()
         empty = subprocess.check_output(["git", "-C", str(self.root), "-c", "user.name=Test", "-c",

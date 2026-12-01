@@ -4,6 +4,7 @@ import contextlib
 import hashlib
 import json
 import os
+import random
 from pathlib import Path
 import shutil
 import tempfile
@@ -13,6 +14,9 @@ import time
 # removed with them is only scanned again.
 RETENTION = 30 * 86400
 SWEEP_INTERVAL = 86400
+# The daily sweep runs inside a review: it stops after this many seconds and visits shards in random
+# order, so later sweeps reach the rest.
+SWEEP_SECONDS = 2
 
 
 def digest(value):
@@ -108,8 +112,14 @@ def store(path, findings):
         if due:
             marker.touch()
             os.utime(marker, (now, now))
-            shards = [entry for entry in path.parent.parent.iterdir() if entry.is_dir() and not entry.is_symlink()]
-        for shard in shards:
+            others = [entry for entry in path.parent.parent.iterdir()
+                      if entry.is_dir() and not entry.is_symlink() and entry != path.parent]
+            random.shuffle(others)
+            shards += others
+        stop = time.monotonic() + SWEEP_SECONDS
+        for index, shard in enumerate(shards):
+            if index and time.monotonic() >= stop:
+                break
             # A write cut off by a hard kill leaves a .tmp file behind; it expires the same way.
             for entry in [*shard.glob("*.json"), *shard.glob("*.tmp")]:
                 with contextlib.suppress(OSError):

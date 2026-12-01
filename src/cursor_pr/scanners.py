@@ -217,7 +217,11 @@ def local(root, head, tool, path, cache, *, timeout=90, offline=False):
                 # Ignore ambient system or user rules: only the built-in rules or the operator's
                 # REVIEW_HADOLINT_CONFIG apply, and the profile carries that file's digest.
                 config = home / "hadolint.yaml"
-                config.write_bytes(scan_cache.hadolint_config())
+                try:
+                    config.write_bytes(scan_cache.hadolint_config())
+                except OSError:
+                    result["reason"] = "REVIEW_HADOLINT_CONFIG is unreadable or over 64 KiB"
+                    return result
                 argv = [tool, "--config", str(config), "--format", "json", "--no-fail", "./" + path]
             elif tool == "zizmor":
                 argv = [tool, "--offline", "--no-exit-codes", "--format", "sarif", "./" + path]
