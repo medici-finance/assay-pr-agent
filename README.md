@@ -168,7 +168,7 @@ When a review cannot finish, the reviewer names the reason as one of a few fixed
 | `provider-quota` | The provider reports the account is out of credits, over its usage limit or has a billing problem. | The model provider reports this account is out of credits or over its usage limit. |
 | `provider-rate-limited` | The provider rate limited the call (429 or "rate limit"). | The model provider is rate limiting this account; try again later. |
 | `provider-timeout` | The model call ran past its time limit. | The model provider did not answer within the time limit. |
-| `monthly-allowance` | This deployment's own monthly input-token allowance is used up. | This deployment's monthly model allowance is used up. |
+| `monthly-allowance` | This deployment's own monthly input-token allowance is used up: the call's estimate is more than the installation or repository allowance has left this month. A refusal for any other reason (an invalid setting, an unreadable allowance ledger, an estimate that cannot be reserved) is `internal`, with that reason as its detail. | This deployment's monthly model allowance is used up. |
 | `repository-unavailable` | The local checkout or sync of the repository failed. | Assay PR Agent could not fetch the repository's code. |
 | `internal` | Anything else. | The generic text, as before. |
 
@@ -693,7 +693,7 @@ The request adds about a hundred input tokens to the first pass and stays within
 
 ### Monthly input allowances
 
-Set `REVIEW_MONTHLY_INPUT_TOKENS` in the reviewer environment to cap estimated input tokens across each configured forge installation. An optional positive `monthly_input_tokens` on a project entry adds a repository allocation inside that limit. Keep one persistent reviewer state volume per set of installations. The allowance resets on the first day of each UTC month.
+Set `REVIEW_MONTHLY_INPUT_TOKENS` in the reviewer environment to cap estimated input tokens across each configured forge installation. An optional positive `monthly_input_tokens` on a project entry adds a repository allocation inside that limit. Keep one persistent reviewer state volume per set of installations. The allowance resets on the first day of each UTC month. The poller refuses to start when `REVIEW_MONTHLY_INPUT_TOKENS` is set to anything but a whole number from 1 to 2^63-1 (`1e6` is refused; write `1000000`).
 
 Each fresh provider call reserves its full estimated prompt before it starts, within both applicable allowances. Cache hits use no new allowance. Interrupted or failed calls keep their reservation. The report identifies passes skipped for the monthly limit. The allowance measures estimated input tokens rather than provider invoices, and estimation requests make no reservation.
 
