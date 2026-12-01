@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import sqlite3
 import subprocess
+import sys
 import time
 
 from .python_calls import call_counts
@@ -17,9 +18,12 @@ from .source import ReviewError, child_env, command_prefix, valid_sha
 
 # Bump the cache namespace when changing the database layout.
 DATABASE = Path("repository-index/v1.sqlite3")
-# Bump when grammars, extraction rules or limits change. A cache built by other rules is
-# not read, and the next build discards it and indexes again.
+# Bump when extraction rules or limits change. The grammar packages and the Python version
+# (its symbol tables and annotation rules) are part of the key too. A cache built under another
+# key is not read, and the next build discards it and indexes again.
 EXTRACTOR = 2
+GRAMMAR_PACKAGES = ("tree-sitter", "tree-sitter-go", "tree-sitter-java", "tree-sitter-javascript",
+                    "tree-sitter-python", "tree-sitter-typescript")
 GRAMMARS = {".py": "python", ".js": "javascript", ".jsx": "javascript", ".mjs": "javascript",
             ".cjs": "javascript", ".ts": "typescript", ".mts": "typescript", ".cts": "typescript", ".tsx": "tsx", ".go": "go", ".java": "java"}
 TEXT = {".conf", ".cfg", ".ini", ".json", ".yaml", ".yml", ".toml", ".properties", ".xml", ".tf",
@@ -262,16 +266,28 @@ CREATE INDEX IF NOT EXISTS term_kinds ON postings(term,kind,lang,oid);
 CREATE TABLE IF NOT EXISTS scheduled(path BLOB PRIMARY KEY, checkout BLOB, revision TEXT);
 -- Revisions indexed without some blobs (a partial clone). A later build indexes them again.
 CREATE TABLE IF NOT EXISTS partial(revision TEXT PRIMARY KEY) WITHOUT ROWID;
--- `extractor`: the EXTRACTOR version that built every row.
-CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value INTEGER) WITHOUT ROWID;
+-- `extractor`: the extractor_key() that built every row.
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID;
 """
+
+
+def extractor_key():
+    from importlib.metadata import PackageNotFoundError, version
+
+    def installed(name):
+        try:
+            return version(name)
+        except PackageNotFoundError:
+            return "-"
+    python = "{}.{}".format(*sys.version_info[:2])
+    return ";".join([str(EXTRACTOR), python, *(f"{name}={installed(name)}" for name in GRAMMAR_PACKAGES)])
 
 
 def current(db):
     """Whether the cache was built by this version's extraction rules. A cache from before the
     `meta` table raises sqlite3.Error, which readers treat as a miss."""
     row = db.execute("SELECT value FROM meta WHERE key='extractor'").fetchone()
-    return row is not None and row[0] == EXTRACTOR
+    return row is not None and row[0] == extractor_key()
 
 
 def discard_stale(db):
@@ -282,7 +298,7 @@ def discard_stale(db):
     for table in ("owners", "files", "blobs", "postings", "partial"):
         db.execute(f"DELETE FROM {table}")
     db.execute("UPDATE scheduled SET revision=NULL")
-    db.execute("INSERT OR REPLACE INTO meta VALUES('extractor', ?)", (EXTRACTOR,))
+    db.execute("INSERT OR REPLACE INTO meta VALUES('extractor', ?)", (extractor_key(),))
 
 
 def index_blobs(db, objects, args, env, deadline=None):
@@ -491,7 +507,8 @@ def lookup(cache_dir, revision, terms, *, kinds=(), limit=24):
     hits = []
     try:
         with closing(sqlite3.connect(uri, uri=True, timeout=0.15)) as db:
-            if not current(db):
+            # Built by other rules, or partial: a partial snapshot's misses would read as absent code.
+            if not current(db) or db.execute("SELECT 1 FROM partial WHERE revision=?", (revision,)).fetchone():
                 return []
             end = time.monotonic() + LOOKUP_SECONDS
             deadline = end

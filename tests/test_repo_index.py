@@ -256,6 +256,7 @@ class RepositoryIndexTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT revision FROM partial").fetchall(), [(base,)])
         # Its misses would read as absent code, so the review never picks a partial snapshot.
         self.assertIsNone(index.indexed_ancestor(self.cache, clone, base))
+        self.assertEqual(index.lookup(self.cache, base, ["payable"]), [])
         # A build of the same commit where its blobs are present completes the snapshot.
         self.assertEqual(index.build(self.repo, base, self.cache), (base, 1, 1))
         self.assertEqual(index.lookup(self.cache, base, ["payable"]), [("a.py", 1, "definition")])
@@ -323,7 +324,7 @@ class RepositoryIndexTest(unittest.TestCase):
         path.parent.mkdir(parents=True)
         with closing(sqlite3.connect(path)) as db, db:
             db.executescript(index.SCHEMA)
-            db.execute("INSERT INTO meta VALUES('extractor', ?)", (index.EXTRACTOR,))
+            db.execute("INSERT INTO meta VALUES('extractor', ?)", (index.extractor_key(),))
             db.executemany("INSERT INTO files VALUES(?,?,?,?)",
                            ((revision, f"f{n}.py", "python", f"{n:040x}") for n in range(1000)))
             db.executemany("INSERT INTO postings VALUES(?,?,?,?,?)",
@@ -599,8 +600,10 @@ class RepositoryIndexTest(unittest.TestCase):
         for n in range(3):
             self.commit(**{f"b{n}.py": f"def later_{n}(): pass\n"})
             subprocess.run(["git", "-C", str(clone), "fetch", "-q", "origin"], check=True, stderr=subprocess.DEVNULL)
-            index.build(clone, "origin/HEAD", self.cache, scheduled=True)
+            partial = index.build(clone, "origin/HEAD", self.cache, scheduled=True)[0]
         self.assertEqual(index.indexed_ancestor(self.cache, clone, complete), complete)
+        # a.py's blob is present, but a lookup does not answer from a partial snapshot either.
+        self.assertEqual(index.lookup(self.cache, partial, ["payable"]), [])
         self.assertEqual(self.counts()["owners"], 2)
 
     def test_a_lock_held_past_the_deadline_is_an_expected_refusal(self):
@@ -653,6 +656,18 @@ class RepositoryIndexTest(unittest.TestCase):
             self.assertEqual(index.indexed_ancestor(self.cache, self.repo, base), base)
             self.assertEqual(index.reconcile(self.cache, []), 1)
         self.assertEqual(self.counts(), {"owners": 0, "files": 0, "blobs": 0, "postings": 0})
+        # A new Python version or grammar package is another key too.
+        base = self.commit(**{"a.py": "def refundable(): pass\n"})
+        index.build(self.repo, base, self.cache)
+        self.assertIn(";3.", index.extractor_key())
+        for package in ("version_info", "tree-sitter-python"):
+            with self.subTest(package=package):
+                if package == "version_info":
+                    change = patch.object(index.sys, "version_info", (3, 99, 0))
+                else:
+                    change = patch.object(index, "GRAMMAR_PACKAGES", index.GRAMMAR_PACKAGES + ("not-a-grammar",))
+                with change:
+                    self.assertEqual(index.lookup(self.cache, base, ["refundable"]), [])
 
     def test_a_cache_from_before_extraction_versions_is_not_served(self):
         base = self.commit(**{"a.py": "def payable(): pass\n"})
