@@ -1964,6 +1964,36 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
                          ["complete", "unavailable", "complete", "unavailable", "complete"])
         self.assertEqual(alive(), 0)
 
+    def test_the_results_waiting_for_the_base_scans_are_bounded(self):
+        # Fails when every finished result is held until the base scans are done: a change with many
+        # lockfiles could make the reviewer hold one large result for each.
+        row = dict(rule="PYSEC-1", line=None, message="x" * 400)
+
+        def recovery(work, args, limit, ended=None):
+            return {"findings": [dict(row)], "profile": "snapshot", "baseline": [dict(row)]}
+
+        with patch.object(scanners, "bounded", side_effect=recovery), patch.object(scanners, "RESULT_BACKLOG", 2000):
+            lane = scanners._Lane(time.monotonic() + 30)
+            for n in range(5):
+                lane.add(n, (n,))
+            # All five finish before the base scans are done (results() is not yet asked for).
+            self.assertTrue(eventually(lambda: len(lane.done) == 5, 10))
+            self.assertLessEqual(lane.held, 2000)
+            taken = list(lane.results())
+        self.assertEqual([job for job, _ in taken], [0, 1, 2, 3, 4])
+        self.assertEqual([result is not None for _, result in taken], [True, True, False, False, False])
+        self.assertEqual(lane.held, 0)
+
+    def test_a_single_result_over_the_backlog_is_still_kept(self):
+        row = dict(rule="PYSEC-1", line=None, message="x" * 4000)
+        with patch.object(scanners, "bounded", return_value={"findings": [row], "profile": "p", "baseline": []}), \
+                patch.object(scanners, "RESULT_BACKLOG", 2000):
+            lane = scanners._Lane(time.monotonic() + 30)
+            lane.add(0, (0,))
+            taken = list(lane.results())
+        self.assertEqual(len(taken), 1)
+        self.assertIsNotNone(taken[0][1])
+
     def test_a_lane_that_cannot_start_leaves_the_baseline_unavailable(self):
         _, unprofiled = self._unprofiled()
         with patch.object(scanners.threading.Thread, "start", side_effect=RuntimeError("can't start new thread")):

@@ -325,6 +325,9 @@ PARSE_SECONDS = 0.25
 REAP_MARGIN = 0.05
 # Largest recovery result read back, in bytes of JSON.
 RESULT_LIMIT = 8 * 1024 * 1024
+# Most row text, in characters, of the recovery results a comparison holds before the reviewer takes them.
+# Past it, a further result is refused and its baseline stays unavailable; the first is always kept.
+RESULT_BACKLOG = RESULT_LIMIT
 
 
 def recover(head_root, head, base_root, base, tool, path, old_path, cache, base_profile=None):
@@ -703,6 +706,15 @@ def bounded(work, args, deadline, ended=None):
                     end.close()
 
 
+def _size(result):
+    """The row text of a recovery result, in characters: what holding it costs, roughly in proportion."""
+    if not isinstance(result, dict):
+        return 0
+    return sum(len(row.get("rule", "")) + len(row.get("message", "")) + len(row.get("advisory_summary", "")) + 64
+               for rows in (result.get("findings"), result.get("baseline")) if isinstance(rows, list)
+               for row in rows if isinstance(row, dict))
+
+
 class _Lane:
     """The recoveries of one comparison, beside its base scans.
 
@@ -729,6 +741,7 @@ class _Lane:
         self.waiting, self.done = deque(), deque()
         self.closed = self.stopped = self.ended = False
         self.failure = self.thread = self.closed_at = None
+        self.held = 0  # Row text of the results in done (see _size).
 
     def add(self, job, args):
         """Hand a recovery over: recover(*args), whose result results() yields with job."""
@@ -764,8 +777,17 @@ class _Lane:
                     job, args = self.waiting.popleft()
                 result = bounded(recover, args, self.deadline, lambda started=time.monotonic(), args=args: (
                     self.stopped or self._had_its_time(started, args)))
+                size = _size(result)
                 with self.state:
-                    self.done.append((job, result))
+                    # The results not yet taken are bounded, whatever the number of recoveries: past
+                    # RESULT_BACKLOG a result is refused, as one that failed, and its baseline stays
+                    # unavailable.
+                    if self.held and self.held + size > RESULT_BACKLOG:
+                        print("cursor-review: a scanner recovery result was not kept: too many results waited "
+                              "to be compared", file=sys.stderr)
+                        result, size = None, 0
+                    self.held += size
+                    self.done.append((job, result, size))
                     self.state.notify_all()
         except Exception as error:
             # A defect, not a recovery that failed: raised in the reviewer's thread by results().
@@ -790,7 +812,8 @@ class _Lane:
         """The base scans are done: yield each recovery's job and result as it finishes, waiting until
         none is left or the deadline has come; what has finished by then is yielded all the same. A result
         is given away as it is yielded: the lane keeps only those not yet taken, which are the ones that
-        finished while the base scans still ran or while an earlier result was being applied."""
+        finished while the base scans still ran or while an earlier result was being applied. Those are
+        bounded by RESULT_BACKLOG."""
         with self.state:
             self.closed_at = time.monotonic()
             self.closed = True
@@ -805,8 +828,9 @@ class _Lane:
                     if self.failure is not None:
                         raise self.failure
                     return
-                taken = self.done.popleft()
-            yield taken
+                job, result, size = self.done.popleft()
+                self.held -= size
+            yield job, result
 
     def stop(self):
         """Start no further recovery and end the one that runs. Waits for that only while the deadline
