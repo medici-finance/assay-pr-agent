@@ -122,13 +122,33 @@ class ArtifactTests(unittest.TestCase):
                 self.assertEqual(self.exercise(forge, budget=1)[0]["state"], "over-budget")
                 model.assert_called_once()
 
+    def test_forge_and_local_reports_share_one_validation(self):
+        # A malformed report the forge path would otherwise import without an exception, and the
+        # precedence of a partial run over a malformed finding, as on the local path.
+        unchecked = {"tool": "go-analysis", "state": "could-not-check", "findings": [],
+                     "reason": "Could not read a valid Go analysis report"}
+        incomplete = {k: v for k, v in unchecked.items() if k != "reason"}
+        row = fixture_report()["findings"][0]
+        url = "https://gitlab.example/" + SLUG + "/-/merge_requests/7"
+        for report, expected in [
+                (fixture_report() | {"findings": [row | {"line": "1"}]}, unchecked),
+                (fixture_report() | {"findings": [row | {"path": ""}]}, unchecked),
+                (fixture_report() | {"coverage": ["s"]}, unchecked),
+                (fixture_report() | {"expected_scans": 2, "findings": [row | {"line": "1"}]}, incomplete)]:
+            with self.subTest(report=report), patch.object(self, "report", report):
+                local = self.root / "go.json"
+                local.write_text(json.dumps(report))
+                self.assertEqual(artifacts.forge_go_report(url, "assay-go", HEAD, self.root), expected)
+                self.assertEqual(cli.go_report(local, HEAD), expected)
+
     def test_unavailable_evidence_is_partial_and_other_review_still_posts(self):
         for provider, attr, value in [
                 ("github", "expired", True), ("github", "invalid_zip", True),
                 ("gitlab", "pipeline_project", 99), ("gitlab", "job_status", "running"),
                 ("gitlab", "report", fixture_report() | {"source_sha": "0"*40}),
                 ("github", "report", fixture_report() | {"repository": "other/repo"}),
-                ("github", "report", fixture_report() | {"expected_scans": 2})]:
+                ("github", "report", fixture_report() | {"expected_scans": 2}),
+                ("gitlab", "report", fixture_report() | {"findings": ["x"]})]:
             with self.subTest(provider=provider, attr=attr), patch.object(self, attr, value), \
                  patch.object(engine, "invoke", return_value={"findings": [], "cursor_usage": None}):
                 result, status, post = self.exercise(provider)
