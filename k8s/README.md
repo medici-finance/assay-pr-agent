@@ -718,12 +718,23 @@ direct unshadowed calls to supported same-file module-level functions
 whose names are not Python builtins. Other references are candidate locations; an
 identifier match alone cannot establish which implementation is called. A new
 snapshot reuses parsing of unchanged blobs, with a separate parse per language.
-Each local repository retains its two most recently indexed revisions. The lookup can
+Each local repository retains its two most recently indexed revisions, and also the
+revision the daily job last indexed, so explicit runs do not evict it. The lookup can
 select the nearest available snapshot on a newer base's first-parent chain (up to 512
 commits), restricted to the same Git common directory. Run the command for
-a PR's base commit explicitly if it needs a different revision.
+a PR's base commit explicitly if it needs a different revision. When a project leaves
+`projects.json`, the next daily run deletes its snapshots and the blobs only they used.
+Checkouts indexed only by explicit `--repo` runs are not affected.
+
+The daily job shares `--time-limit` (3300 s, below the Job's deadline) between the
+repositories, keeping a minute for each one still to come where time allows, so one large
+repository cannot use up the run. A repository over the limits, out of time or not yet
+cloned is reported in the log and does not fail the Job; any other error does. A second
+build waits up to 30 minutes for the first to release the cache rather than failing.
 
 The index skips symlinks, submodules, generated directories, unsupported file types,
 and files larger than 128 KiB. It records up to 8,192 locations per blob, definitions and imports first, and limits
 a snapshot to 25,000 eligible paths, 256 MiB of source and one million locations.
 If a snapshot cannot be completed, the last published snapshots remain available.
+In a partial clone, blobs Git has not fetched are left out (the index never fetches), and
+the snapshot is marked partial; any later build of the same commit indexes it again.

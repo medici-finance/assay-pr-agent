@@ -5,6 +5,7 @@ import sqlite3
 import sys
 import subprocess
 import tempfile
+import threading
 import unittest
 from contextlib import closing
 from pathlib import Path
@@ -94,7 +95,8 @@ class RepositoryIndexTest(unittest.TestCase):
         with patch.object(sys, "argv", argv), patch.object(index, "build", return_value=("f" * 40, 5, 2)) as build, \
                 patch("sys.stdout", new_callable=io.StringIO):
             self.assertEqual(index.main(), 0)
-            build.assert_called_once_with(Path("/repos/github/github.com/example/demo/current"), "HEAD", self.cache)
+            build.assert_called_once_with(Path("/repos/github/github.com/example/demo/current"), "HEAD", self.cache,
+                                          scheduled=True)
 
     def test_schedule_uses_the_reviewers_persistent_storage(self):
         root = Path(__file__).resolve().parents[1] / "k8s"
@@ -112,6 +114,8 @@ class RepositoryIndexTest(unittest.TestCase):
         self.assertEqual(mounts["/cache"]["subPath"], "cache")
         self.assertTrue(mounts["/repos"]["readOnly"])
         self.assertTrue(mounts["/config/projects.json"]["readOnly"])
+        args = job["containers"][0]["args"]
+        self.assertLess(float(args[args.index("--time-limit") + 1]), cron["jobTemplate"]["spec"]["activeDeadlineSeconds"])
 
     def test_index_job_has_writable_tmp_for_sqlite_temporary_files(self):
         root = Path(__file__).resolve().parents[1] / "k8s"
@@ -238,17 +242,21 @@ class RepositoryIndexTest(unittest.TestCase):
         self.assertIn(("run", 1, "definition"), values)
         self.assertIn(("payable", index.MAX_RECORDS + 2, "definition"), values)
 
-    def test_blobless_clone_publishes_no_incomplete_snapshot(self):
-        self.commit(**{"a.py": "def payable(): pass\n"})
+    def test_blobless_clone_publishes_a_partial_snapshot_that_a_later_build_completes(self):
+        base = self.commit(**{"a.py": "def payable(): pass\n", "big.py": "x = 1\n" * (index.MAX_FILE // 5)})
         self.git("config", "uploadpack.allowFilter", "true")
         clone = self.repo.parent / "blobless"
         subprocess.run(["git", "clone", "-q", "--filter=blob:none", "--no-checkout", self.repo.as_uri(), str(clone)],
                        check=True, stderr=subprocess.DEVNULL)
-        with self.assertRaises(index.ReviewError):
-            index.build(clone, "HEAD", self.cache)
-        if (self.cache / index.DATABASE).exists():
-            with closing(sqlite3.connect(self.cache / index.DATABASE)) as db:
-                self.assertEqual(db.execute("SELECT count(*) FROM owners").fetchone()[0], 0)
+        # Unfetched blobs, even one over the size limit, are left out; the index never fetches.
+        self.assertEqual(index.build(clone, "HEAD", self.cache), (base, 0, 0))
+        with closing(sqlite3.connect(self.cache / index.DATABASE)) as db:
+            self.assertEqual(db.execute("SELECT revision FROM partial").fetchall(), [(base,)])
+        # A build of the same commit where its blobs are present completes the snapshot.
+        self.assertEqual(index.build(self.repo, base, self.cache), (base, 1, 1))
+        self.assertEqual(index.lookup(self.cache, base, ["payable"]), [("a.py", 1, "definition")])
+        with closing(sqlite3.connect(self.cache / index.DATABASE)) as db:
+            self.assertFalse(db.execute("SELECT revision FROM partial").fetchall())
         # An unfetched blob at a path the index would skip anyway (an unsupported type) does not matter.
         head = self.commit(**{"image.png": "x" * (index.MAX_FILE + 1)})
         limited = self.repo.parent / "limited"
@@ -358,3 +366,189 @@ class RepositoryIndexTest(unittest.TestCase):
                 with self.subTest(lang=lang, source=source):
                     self.assertTrue(any(s == "Payable" and k == "definition"
                                         for s, n, k in index.postings(lang, source)))
+
+    def second_repository(self, name="second"):
+        other = self.repo.parent / name
+        other.mkdir()
+        subprocess.run(["git", "-C", str(other), "init", "-q"], check=True)
+        for key, value in (("user.name", "Fixture"), ("user.email", "fixture@example.test")):
+            subprocess.run(["git", "-C", str(other), "config", key, value], check=True)
+        return other
+
+    def commit_in(self, repo, **files):
+        for name, data in files.items():
+            (repo / name).write_text(data)
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-qm", "fixture"], check=True)
+        return subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"]).decode().strip()
+
+    def counts(self):
+        with closing(sqlite3.connect(self.cache / index.DATABASE)) as db:
+            return {table: db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+                    for table in ("owners", "files", "blobs", "postings")}
+
+    def test_snapshots_of_projects_removed_from_the_configuration_are_released(self):
+        shared = "def shared_helper(): pass\n"
+        kept = self.commit(**{"a.py": "def payable(): pass\n", "s.py": shared})
+        removed_repo = self.second_repository()
+        removed = self.commit_in(removed_repo, **{"b.py": "def refundable(): pass\n", "s.py": shared})
+        explicit_repo = self.second_repository("explicit")
+        explicit = self.commit_in(explicit_repo, **{"c.py": "def operator_only(): pass\n"})
+        index.build(self.repo, "HEAD", self.cache, scheduled=True)
+        index.build(removed_repo, "HEAD", self.cache, scheduled=True)
+        index.build(explicit_repo, "HEAD", self.cache)
+        self.assertEqual(index.reconcile(self.cache, [self.repo]), 1)
+        self.assertFalse(index.lookup(self.cache, removed, ["refundable"]))
+        self.assertEqual(index.lookup(self.cache, kept, ["payable", "shared_helper"]),
+                         [("a.py", 1, "definition"), ("s.py", 1, "definition")])
+        self.assertEqual(index.lookup(self.cache, explicit, ["operator_only"]), [("c.py", 1, "definition")])
+        # Only the removed checkout's unique blob (b.py) is gone; the shared s.py blob stays.
+        self.assertEqual(self.counts()["blobs"], 3)
+        self.assertEqual(index.reconcile(self.cache, [self.repo]), 0)
+        # The daily Job reconciles after its builds.
+        projects = self.repo.parent / "projects.json"
+        projects.write_text(json.dumps({"projects": []}))
+        argv = ["cursor-review-index", "--projects", str(projects), "--cache-dir", str(self.cache)]
+        with patch.object(sys, "argv", argv), patch("sys.stdout", new_callable=io.StringIO):
+            self.assertEqual(index.main(), 0)
+        self.assertFalse(index.lookup(self.cache, kept, ["payable"]))
+        self.assertEqual(self.counts(), {"owners": 1, "files": 1, "blobs": 1, "postings": 1})
+
+    def test_a_configured_path_that_now_holds_another_repository_releases_the_old_one(self):
+        old = self.commit(**{"a.py": "def payable(): pass\n"})
+        other = self.second_repository()
+        new = self.commit_in(other, **{"b.py": "def refundable(): pass\n"})
+        configured = self.repo.parent / "current"
+        configured.symlink_to(self.repo)
+        index.build(configured, "HEAD", self.cache, scheduled=True)
+        configured.unlink()
+        configured.symlink_to(other)
+        index.build(configured, "HEAD", self.cache, scheduled=True)
+        self.assertFalse(index.lookup(self.cache, old, ["payable"]))
+        self.assertEqual(index.lookup(self.cache, new, ["refundable"]), [("b.py", 1, "definition")])
+
+    def test_release_queries_are_keyed_by_what_they_release(self):
+        statements = []
+        real = sqlite3.connect
+
+        def traced(*args, **kwargs):
+            db = real(*args, **kwargs)
+            db.set_trace_callback(statements.append)
+            return db
+
+        other = self.second_repository()
+        self.commit_in(other, **{"b.py": "def refundable(): pass\n"})
+        with patch.object(index.sqlite3, "connect", traced):
+            index.build(other, "HEAD", self.cache, scheduled=True)
+            for n in range(3):
+                self.commit(**{"a.py": f"def payable_{n}(): pass\n"})
+                index.build(self.repo, "HEAD", self.cache, scheduled=True)
+            self.assertEqual(index.reconcile(self.cache, [self.repo]), 1)
+        self.assertEqual(self.counts()["owners"], 2)
+        plans = []
+        with closing(real(self.cache / index.DATABASE)) as db:
+            for statement in statements:
+                if statement.lstrip().upper().startswith(("SELECT", "DELETE")):
+                    plans += [row[-1] for row in db.execute("EXPLAIN QUERY PLAN " + statement)]
+        self.assertTrue(any("postings" in plan for plan in plans))
+        self.assertFalse([plan for plan in plans if plan.startswith("SCAN") and
+                          any(table in plan for table in ("postings", "blobs", "files"))])
+
+    def test_explicit_base_runs_keep_the_scheduled_snapshot(self):
+        daily = self.commit(**{"a.py": "def payable(): pass\n"})
+        index.build(self.repo, "HEAD", self.cache, scheduled=True)
+        for n in range(2):
+            base = self.commit(**{"b.py": f"def base_{n}(): pass\n"})
+            index.build(self.repo, base, self.cache)
+        self.assertEqual(index.lookup(self.cache, daily, ["payable"]), [("a.py", 1, "definition")])
+        self.assertEqual(index.indexed_ancestor(self.cache, self.repo, daily), daily)
+        # The next scheduled build replaces it; the snapshot count stays bounded.
+        index.build(self.repo, "HEAD", self.cache, scheduled=True)
+        self.assertFalse(index.lookup(self.cache, daily, ["payable"]))
+        self.assertEqual(self.counts()["owners"], 2)
+
+    def test_time_limit_leaves_time_for_later_repositories(self):
+        self.commit(**{"a.py": "def payable(): pass\n"})
+        with self.assertRaisesRegex(index.ReviewError, "time limit"):
+            index.build(self.repo, "HEAD", self.cache, deadline=index.time.monotonic() - 1)
+        projects = self.repo.parent / "projects.json"
+        projects.write_text(json.dumps({"projects": [
+            {"managed": True, "provider": "github", "url": f"https://github.com/example/{name}", "requester_ids": [17]}
+            for name in ("first", "second", "third")]}))
+        argv = ["cursor-review-index", "--projects", str(projects), "--cache-dir", str(self.cache),
+                "--time-limit", "1000"]
+        deadlines = []
+
+        def build(repo, revision, cache, *, scheduled, deadline):
+            deadlines.append(deadline - index.time.monotonic())
+            raise index.ReviewError("Repository index time limit reached")
+
+        with patch.object(sys, "argv", argv), patch.object(index, "build", build), \
+                patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(index.main(), 0)
+        self.assertLess(deadlines[0], 1000 - 2 * index.RESERVE_SECONDS + 1)
+        self.assertGreater(deadlines[2], 1000 - 5)
+        self.assertIn("index unavailable (Repository index time limit reached)", out.getvalue())
+
+    def test_a_scheduled_run_does_not_fail_on_expected_refusals(self):
+        projects = self.repo.parent / "projects.json"
+        projects.write_text(json.dumps({"projects": [{"managed": True, "provider": "github",
+            "url": "https://github.com/example/demo", "requester_ids": [17]}]}))
+        scheduled = ["cursor-review-index", "--projects", str(projects), "--cache-dir", str(self.cache)]
+        explicit = ["cursor-review-index", "--repo", str(self.repo), "--cache-dir", str(self.cache)]
+        for argv, error, code in ((scheduled, index.ReviewError("Indexable source exceeds repository index limit"), 0),
+                                  (scheduled, FileNotFoundError(2, "missing"), 0),
+                                  (scheduled, ValueError("bad"), 1),
+                                  (explicit, index.ReviewError("Indexable source exceeds repository index limit"), 1)):
+            with self.subTest(argv=argv[1], error=error), patch.object(sys, "argv", argv), \
+                    patch.object(index, "build", side_effect=error), patch("sys.stdout", new_callable=io.StringIO):
+                self.assertEqual(index.main(), code)
+
+    def test_a_second_writer_waits_for_the_first(self):
+        self.commit(**{"a.py": "def payable(): pass\n"})
+        index.build(self.repo, "HEAD", self.cache)
+        head = self.commit(**{"a.py": "def refundable(): pass\n"})
+        waits = []
+        real = sqlite3.connect
+
+        def connect(*args, timeout=5.0, **kwargs):
+            waits.append(timeout)
+            return real(*args, timeout=timeout, **kwargs)
+
+        holder = real(self.cache / index.DATABASE, isolation_level=None, check_same_thread=False)
+        holder.execute("BEGIN IMMEDIATE")
+        timer = threading.Timer(0.5, holder.execute, ("COMMIT",))
+        timer.start()
+        self.addCleanup(holder.close)
+        self.addCleanup(timer.join)
+        with patch.object(index.sqlite3, "connect", connect):
+            self.assertEqual(index.build(self.repo, "HEAD", self.cache)[:2], (head, 1))
+        self.assertGreaterEqual(waits[0], 1800)
+
+    def test_nested_declarations_are_locals(self):
+        cases = {"python": b"def payable():\n    def inner(): pass\n    class Local: pass\n    type Alias = int\n",
+                 "javascript": b"function payable() { function inner() {} class Local {} }\n",
+                 "typescript": b"export function payable() { interface Local {} function inner(): void {} }\n",
+                 "go": b"package p\nfunc payable() { type Local struct{ inner int } }\n",
+                 "java": b"class A { void payable() { class Local { void inner() {} } } }\n"}
+        for lang, data in cases.items():
+            with self.subTest(lang=lang):
+                definitions = {term for term, _, kind in index.postings(lang, data) if kind == "definition"}
+                self.assertIn("payable", definitions)
+                self.assertFalse({"inner", "Local", "Alias"} & definitions)
+        values = index.postings("python", b"class Outer:\n    def method(self): pass\n    class Inner: pass\n")
+        self.assertTrue({("Outer", 1, "definition"), ("method", 2, "definition"), ("Inner", 3, "definition")} <= values)
+
+    def test_more_declaration_forms(self):
+        for lang, data in {"typescript": [b"declare global { interface Payable {} }",
+                                          b"declare global { const Payable: number; }",
+                                          b"enum Kind { Payable }", b"enum Kind { Other, Payable = 2 }"],
+                           "go": [b"package p\ntype S struct { Payable int }", b"package p\ntype S struct { a, Payable string }"],
+                           "python": [b"type Payable = int\n", b"type Payable[T] = list[T]\n",
+                                      b"class Box:\n    type Payable = int\n"]}.items():
+            for source in data:
+                with self.subTest(lang=lang, source=source):
+                    self.assertTrue(any(s == "Payable" and k == "definition"
+                                        for s, n, k in index.postings(lang, source)))
+        values = index.postings("python", b"type Payable[Param] = list[Param]\n")
+        self.assertNotIn(("Param", 1, "definition"), values)

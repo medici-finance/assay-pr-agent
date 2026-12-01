@@ -2,7 +2,7 @@
 import ast
 import builtins
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 import symtable
 import warnings
 
@@ -11,6 +11,10 @@ SCOPES = (*FUNCTIONS, ast.ClassDef)
 # The spellings the repository index can look up; other names would only take up room.
 LOOKUP_NAME = re.compile(r"[A-Za-z_][A-Za-z_0-9]{2,95}")
 EXPRESSIONS_WITH_SCOPES = (ast.Lambda, ast.GeneratorExp, ast.ListComp, ast.SetComp, ast.DictComp)
+COMPREHENSIONS = (ast.GeneratorExp, ast.ListComp, ast.SetComp, ast.DictComp)
+# The compiler's name for each expression scope's symbol table.
+TABLE_NAMES = {ast.Lambda: "lambda", ast.GeneratorExp: "genexpr", ast.ListComp: "listcomp",
+               ast.SetComp: "setcomp", ast.DictComp: "dictcomp"}
 
 
 def module_bindings(tree):
@@ -36,12 +40,18 @@ def module_bindings(tree):
     return bindings
 
 
-def enclosing_parts(node):
+def enclosing_parts(node, eager_annotations):
     """The parts of a nested scope that the enclosing scope evaluates, as it reaches the node."""
     parts = list(getattr(node, "decorator_list", ()))
     if isinstance(node, (*FUNCTIONS, ast.Lambda)):
         # Defaults are evaluated here even for a generic function.
         parts += [*node.args.defaults, *filter(None, node.args.kw_defaults)]
+        if eager_annotations and isinstance(node, FUNCTIONS) and not node.type_params:
+            # Without `from __future__ import annotations`, annotations run when `def` does.
+            arguments = [*node.args.posonlyargs, *node.args.args, node.args.vararg,
+                         *node.args.kwonlyargs, node.args.kwarg]
+            parts += [a.annotation for a in arguments if a is not None and a.annotation is not None]
+            parts += [node.returns] if node.returns is not None else []
     elif getattr(node, "type_params", None):
         pass  # a generic class's bases are evaluated in its annotation scope
     elif isinstance(node, ast.ClassDef):
@@ -49,6 +59,22 @@ def enclosing_parts(node):
     elif hasattr(node, "generators"):
         parts.append(node.generators[0].iter)
     return parts
+
+
+def inner_parts(node):
+    """The parts of a function, lambda or comprehension its own scope evaluates."""
+    if isinstance(node, ast.Lambda):
+        return [node.body]
+    if isinstance(node, COMPREHENSIONS):
+        first, *rest = node.generators
+        values = [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
+        return [*values, first.target, *first.ifs, *rest]
+    return list(node.body)
+
+
+def comprehension_targets(node):
+    return {name.id for generator in node.generators for name in ast.walk(generator.target)
+            if isinstance(name, ast.Name)}
 
 
 def local_calls(data):
@@ -90,32 +116,49 @@ def call_counts(data):
         elif isinstance(node, ast.ImportFrom) and any(a.name == "*" for a in node.names):
             return Counter()
 
+    eager = not any(isinstance(node, ast.ImportFrom) and node.module == "__future__" and
+                    any(a.name == "annotations" for a in node.names) for node in tree.body)
     found = Counter()
     scopes = [(tree, table)]
     while scopes and targets:
         scope, symbols = scopes.pop()
-        children = {(s.get_name(), s.get_lineno()): s for s in symbols.get_children()}
+        children = defaultdict(list)
+        for child in symbols.get_children():
+            children[child.get_name(), child.get_lineno()].append(child)
         names = set(symbols.get_identifiers())
-        pending = list(scope.body)
+        in_function = symbols.get_type() == "function"
+        # Each pending node carries the names an enclosing inlined comprehension binds.
+        pending = [(node, frozenset()) for node in inner_parts(scope)]
         while pending:
-            node = pending.pop()
+            node, shadowed = pending.pop()
             if isinstance(node, (*SCOPES, *EXPRESSIONS_WITH_SCOPES, ast.TypeAlias)):
-                pending.extend(enclosing_parts(node))
-            if isinstance(node, SCOPES):
-                child = children.get((node.name, node.lineno))
-                if child is not None and not node.type_params:
-                    scopes.append((node, child))
+                pending.extend((part, shadowed) for part in enclosing_parts(node, eager))
+            if isinstance(node, (*SCOPES, *EXPRESSIONS_WITH_SCOPES)):
+                key = node.name if isinstance(node, SCOPES) else TABLE_NAMES[type(node)]
+                tables = children.get((key, node.lineno), [])
+                if len(tables) == 1 and not getattr(node, "type_params", None):
+                    scopes.append((node, tables[0]))
+                elif not tables and isinstance(node, COMPREHENSIONS):
+                    # Python 3.12 inlines list, set and dict comprehensions into this scope's
+                    # table. Their loop targets hide module names inside them.
+                    inner = shadowed | comprehension_targets(node)
+                    pending.extend((part, inner) for part in inner_parts(node))
+                continue  # two scopes on one line cannot be told apart: leave them out
+            if isinstance(node, ast.TypeAlias):
                 continue
-            if isinstance(node, (*EXPRESSIONS_WITH_SCOPES, ast.TypeAlias)):
+            if isinstance(node, ast.AnnAssign) and (in_function or not eager):
+                # A function body never evaluates its variable annotations.
+                pending.extend((part, shadowed) for part in (node.target, node.value) if part is not None)
                 continue
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in targets:
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in targets \
+                    and node.func.id not in shadowed:
                 name = node.func.id
                 func = node.func
                 spelled = source[func.lineno - 1][func.col_offset:func.end_col_offset] \
                     if func.lineno == func.end_lineno else b""
                 if name in names and symbols.lookup(name).is_global() and spelled == name.encode():
                     found[name, func.lineno, "caller"] += 1
-            pending.extend(ast.iter_child_nodes(node))
+            pending.extend((child, shadowed) for child in ast.iter_child_nodes(node))
     if "\r" not in text:
         return found
     lines = git_lines(text)
