@@ -5,6 +5,7 @@ from collections import defaultdict
 from contextlib import closing
 from functools import lru_cache
 import importlib
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -21,10 +22,16 @@ GRAMMARS = {".py": "python", ".js": "javascript", ".jsx": "javascript", ".mjs": 
 TEXT = {".conf", ".cfg", ".ini", ".json", ".yaml", ".yml", ".toml", ".properties", ".xml", ".tf",
         ".sh", ".md", ".txt", ".rs", ".rb", ".cs", ".kt", ".c", ".cpp", ".h", ".php"}
 IGNORE_DIRS = {".git", "node_modules", "vendor", "dist", "build", "__pycache__", ".venv", "target"}
-WORD = re.compile(rb"(?<![A-Za-z_0-9])[A-Za-z_][A-Za-z_0-9]{2,95}(?![A-Za-z_0-9])")
+# Bytes >= 0x80 belong to a non-ASCII character, so they are not word boundaries.
+WORD = re.compile(rb"(?<![A-Za-z_0-9\x80-\xff])[A-Za-z_][A-Za-z_0-9]{2,95}(?![A-Za-z_0-9\x80-\xff])")
+# The spellings lookup() accepts. A syntax identifier is indexed only when its whole token is one.
+TERM = re.compile(rb"[A-Za-z_][A-Za-z_0-9]{2,95}")
 DECLARATIONS = {"function_definition", "class_definition", "function_declaration", "method_declaration",
                 "class_declaration", "interface_declaration", "method_definition", "type_spec",
-                "type_alias_declaration", "variable_declarator", "constructor_declaration", "enum_declaration"}
+                "type_alias_declaration", "variable_declarator", "constructor_declaration", "enum_declaration",
+                "abstract_class_declaration", "function_signature", "method_signature",
+                "abstract_method_signature", "internal_module", "module", "generator_function_declaration",
+                "record_declaration", "annotation_type_declaration", "const_spec", "var_spec"}
 IMPORTS = {"import_statement", "import_from_statement", "import_declaration", "import_spec",
            "export_statement"}
 MAX_FILE = 128 * 1024
@@ -32,6 +39,7 @@ MAX_TREE = 16 * 1024 * 1024
 MAX_RECORDS = 8192
 MAX_BYTES = 256 * 1024 * 1024
 MAX_POSTINGS = 1_000_000
+LOOKUP_SECONDS = 0.25
 
 
 @lru_cache(maxsize=len(GRAMMARS))
@@ -54,8 +62,17 @@ def postings(language, data):
                 if len(result) == MAX_RECORDS:
                     return result
         return result
+    syntax(language, data, result)
     if language == "python":
-        result.update(sorted(local_calls(data))[:MAX_RECORDS])
+        # Calls fill what the syntax walk left, so a call-heavy file keeps its definitions.
+        for row in sorted(local_calls(data)):
+            if len(result) >= MAX_RECORDS:
+                break
+            result.add(row)
+    return result
+
+
+def syntax(language, data, result):
     tree = parser(language).parse(data)
     stack = [(tree.root_node, False, False)]
     while stack and len(result) < MAX_RECORDS:
@@ -66,15 +83,20 @@ def postings(language, data):
                                   (name != "export_statement" or node.child_by_field_name("source") is not None))
         if not node.named_child_count and (name.endswith("identifier") or in_import and "string" in name):
             kind = "definition" if definition else "import" if in_import else "reference"
+            token = data[node.start_byte:node.end_byte]
+            if name.endswith("identifier"):
+                # `$total`, `total$net` and `#total` are other names than `total`.
+                if TERM.fullmatch(token):
+                    result.add((token.decode(), node.start_point.row + 1, kind))
+                continue
             for offset, line in enumerate(data[node.start_byte:node.end_byte].split(b"\n"), node.start_point.row + 1):
                 for word in WORD.finditer(line):
                     result.add((word[0].decode(), offset, kind))
                     if len(result) == MAX_RECORDS:
-                        return result
+                        return
         else:
-            declared = node.child_by_field_name("name") if name in DECLARATIONS else None
-            stack.extend((child, in_import, child == declared) for child in reversed(node.named_children))
-    return result
+            declared = node.children_by_field_name("name") if name in DECLARATIONS else ()
+            stack.extend((child, in_import, child in declared) for child in reversed(node.named_children))
 
 
 def local_git(repo):
@@ -87,7 +109,8 @@ def repository_key(args, env):
     # git-sync replaces the current worktree path; its common Git directory is stable.
     common = subprocess.run([*args, "rev-parse", "--path-format=absolute", "--git-common-dir"],
                             env=env, capture_output=True, check=True, timeout=1).stdout
-    return str(Path(common.decode().rstrip("\n")).resolve())
+    # Bytes, stored as a BLOB: a checkout path need not be UTF-8, and the key must stay lossless.
+    return os.fsencode(Path(os.fsdecode(common.rstrip(b"\n"))).resolve())
 
 
 def resolve(args, env, revision):
@@ -248,19 +271,30 @@ def lookup(cache_dir, revision, terms, *, kinds=(), limit=24):
     selected = sorted(set(kinds) or {"definition", "reference", "caller", "import", "text"})
     if not set(selected) <= {"definition", "reference", "caller", "import", "text"}:
         raise ValueError("Unknown repository index location kind")
-    params = ",".join("?" for _ in words)
     filters = ",".join("?" for _ in selected)
     query = f"""SELECT DISTINCT f.path,p.line,p.kind FROM postings p JOIN files f
-                ON f.lang=p.lang AND f.oid=p.oid WHERE f.revision=? AND p.term IN ({params}) AND p.kind IN ({filters})
+                ON f.lang=p.lang AND f.oid=p.oid WHERE f.revision=? AND p.term=? AND p.kind IN ({filters})
                 ORDER BY f.path,p.line,p.kind LIMIT ?"""
     uri = (Path(cache_dir) / DATABASE).resolve().as_uri() + "?mode=ro"
+    found = set()
     try:
         with closing(sqlite3.connect(uri, uri=True, timeout=0.15)) as db:
-            deadline = time.monotonic() + 0.25
+            end = time.monotonic() + LOOKUP_SECONDS
+            deadline = end
             db.set_progress_handler(lambda: time.monotonic() >= deadline, 1000)
-            return db.execute(query, (revision, *words, *selected, min(limit, 256))).fetchall()
+            # One query per term, each with an equal share of the time left, so a very
+            # common term that runs out of time does not discard the other terms' hits.
+            for left, word in zip(range(len(words), 0, -1), words):
+                now = time.monotonic()
+                deadline = now + max(end - now, 0) / left
+                try:
+                    found.update(db.execute(query, (revision, word, *selected, min(limit, 256))).fetchall())
+                except sqlite3.OperationalError as error:
+                    if "interrupted" not in str(error):
+                        raise
     except sqlite3.Error:
         return []
+    return sorted(found)[:min(limit, 256)]
 
 
 def main():
@@ -280,10 +314,11 @@ def main():
         repos = [p.checkout for p in parse_projects(managed).values()] if managed else []
     failed = False
     for repo in repos:
+        shown = str(repo).encode("utf-8", "backslashreplace").decode()
         try:
             commit, files, parsed = build(repo, options.revision, options.cache_dir)
-            print(f"{repo}: {commit} ({files} files, {parsed} new blobs)")
-        except (OSError, ReviewError, sqlite3.Error, subprocess.SubprocessError) as error:
-            print(f"{repo}: index unavailable ({type(error).__name__})")
+            print(f"{shown}: {commit} ({files} files, {parsed} new blobs)")
+        except (OSError, ReviewError, sqlite3.Error, subprocess.SubprocessError, UnicodeError) as error:
+            print(f"{shown}: index unavailable ({type(error).__name__})")
             failed = True
     return int(failed)

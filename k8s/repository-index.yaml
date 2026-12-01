@@ -48,10 +48,15 @@ spec:
                 capabilities:
                   drop: ["ALL"]
               volumeMounts:
+                # SQLite spills sorts and statement journals to temporary files.
+                - {name: tmp, mountPath: /tmp}
                 - {name: state, mountPath: /config/projects.json, subPath: projects.json, readOnly: true}
                 - {name: state, mountPath: /cache, subPath: cache}
                 - {name: repos, mountPath: /repos, readOnly: true}
           volumes:
+            - name: tmp
+              emptyDir:
+                sizeLimit: 1Gi
             - name: state
               persistentVolumeClaim: {claimName: pr-agent-state}
             - name: repos

@@ -1,5 +1,6 @@
 """Locate direct calls to module-level Python functions using the compiler's scope tables."""
 import ast
+import re
 from collections import Counter
 import symtable
 
@@ -39,7 +40,11 @@ def local_calls(data):
         table = symtable.symtable(text, "<index>", "exec")
     except (SyntaxError, UnicodeError, ValueError, RecursionError):
         return set()
-    targets = {node.name for node in tree.body if isinstance(node, FUNCTIONS) and not node.decorator_list}
+    # Where each definition ends. Module and class bodies run as the module loads, so a call
+    # there before the definition reaches a builtin or another binding, not this function.
+    defined = {node.name: (node.end_lineno, node.end_col_offset)
+               for node in tree.body if isinstance(node, FUNCTIONS) and not node.decorator_list}
+    targets = set(defined)
     if not targets:
         return set()
     bindings = module_bindings(tree)
@@ -55,9 +60,9 @@ def local_calls(data):
             return set()
 
     found = set()
-    scopes = [(tree, table)]
+    scopes = [(tree, table, True)]
     while scopes and targets:
-        scope, symbols = scopes.pop()
+        scope, symbols, eager = scopes.pop()
         children = {(s.get_name(), s.get_lineno()): s for s in symbols.get_children()}
         names = set(symbols.get_identifiers())
         pending = list(scope.body)
@@ -66,13 +71,23 @@ def local_calls(data):
             if isinstance(node, SCOPES):
                 child = children.get((node.name, node.lineno))
                 if child is not None and not node.type_params:
-                    scopes.append((node, child))
+                    scopes.append((node, child, eager and isinstance(node, ast.ClassDef)))
                 continue
             if isinstance(node, (*EXPRESSIONS_WITH_SCOPES, ast.TypeAlias)):
                 continue
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in targets:
                 name = node.func.id
-                if name in names and symbols.lookup(name).is_global():
+                if name in names and symbols.lookup(name).is_global() and \
+                        (not eager or (node.lineno, node.col_offset) >= defined[name]):
                     found.add((name, node.func.lineno, "caller"))
             pending.extend(ast.iter_child_nodes(node))
-    return found
+    return {(name, git_line(text, line), kind) for name, line, kind in found}
+
+
+def git_line(text, line):
+    """The compiler also ends a line at a lone carriage return; Git counts only line feeds."""
+    if "\r" not in text:
+        return line
+    breaks = [m.end() for m in re.finditer(r"\r\n|\r|\n", text)]
+    start = breaks[line - 2] if line > 1 else 0
+    return text.count("\n", 0, start) + 1

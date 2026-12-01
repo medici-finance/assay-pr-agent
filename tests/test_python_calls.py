@@ -32,6 +32,26 @@ def attr(obj):
         self.assertEqual(local_calls(b"def run(): pass\n[run() for run in choices]\n"
                                     b"callback = lambda run: run()\nrun()\n"), {("run", 4, "caller")})
 
+    def test_module_body_call_before_definition_reaches_another_binding(self):
+        source = b"""data = open('f')
+class Early:
+    handle = open('g')
+    def later(self):
+        return open('h')
+def open(path): pass
+def use():
+    return open('x')
+open('y')
+class Late:
+    handle = open('z')
+"""
+        self.assertEqual(local_calls(source), {("open", 5, "caller"), ("open", 8, "caller"),
+                                               ("open", 9, "caller"), ("open", 11, "caller")})
+
+    def test_lone_carriage_return_keeps_git_line_numbers(self):
+        self.assertEqual(local_calls(b"def check(): pass\nx = 1 # note\rmore = 2\ncheck()\r\ncheck()\n"),
+                         {("check", 3, "caller"), ("check", 4, "caller")})
+
     def test_invalid_source_leaves_syntax_index_available(self):
         for data in (b"def broken(:", b"\xff", b"a\x00b"):
             self.assertEqual(local_calls(data), set())
