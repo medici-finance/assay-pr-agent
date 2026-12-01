@@ -169,12 +169,36 @@ class Navigator:
             path.encode("utf-8")
             return path
         except UnicodeEncodeError:
-            display = os.fsencode(path).decode("utf-8", "backslashreplace")
-            self.aliases[display] = path
-            return display
+            pass
+        for display, target in self.aliases.items():
+            if target == path:
+                return display
+        escaped = display = os.fsencode(path).decode("utf-8", "backslashreplace")
+        # Never the name of a changed path or of another alias: a file can be literally named "caf\xe9.py".
+        number = 1
+        while display in self.changes or display in self.aliases:
+            number += 1
+            display = f"{escaped} [non-UTF-8 {number}]"
+        self.aliases[display] = path
+        return display
 
     def real(self, path):
-        return self.aliases.get(path, path) if isinstance(path, str) else path
+        """The path a shown name stands for. A name this process has not shown, such as a search result
+        from the navigator server, is unescaped only when it is not itself a tracked path."""
+        if not isinstance(path, str):
+            return path
+        if path in self.aliases or path in self.changes or "\\x" not in path:
+            return self.aliases.get(path, path)
+        raw = re.sub(rb"\\x([0-9a-f]{2})", lambda m: bytes([int(m[1], 16)]), path.encode("utf-8"))
+        candidate = os.fsdecode(raw)
+        if candidate == path or self.tracked(path) or not self.tracked(candidate):
+            return path
+        self.aliases.setdefault(path, candidate)
+        return candidate
+
+    def tracked(self, path):
+        return any(self.small("--literal-pathspecs", "ls-tree", "-z", "--full-tree", "--name-only", tree, "--", path)
+                   for tree in (self.trees["head"], self.trees["base"]))
 
     def small(self, *args):
         p = subprocess.run(self.command+list(args), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -512,16 +536,18 @@ def credit(progress, changed, rows, column):
     return sum(value is True for value in progress.values()) == len(changed)
 
 
-def coverage(nav, receipts):
+def coverage(nav, receipts, seconds=SHAPE_SECONDS):
     """Replay a pass's diff receipts: the paths whose every changed row arrived whole, and the paths
-    of which any non-empty row arrived."""
+    of which any non-empty row arrived. Patch shapes not already known are computed only within
+    seconds; a path left without one counts as not opened."""
     complete, touched, progress = set(), set(), {}
+    deadline = time.monotonic() + seconds
     for receipt in receipts:
         path, column = nav.real(receipt["path"]), receipt["column"]
         rows = [tuple(row) for row in receipt["rows"]]
         if any(nonempty for _, _, nonempty in rows):
             touched.add(path)
-        if path in complete:
+        if path in complete or (path not in nav.shapes and time.monotonic() > deadline):
             continue
         try:
             changed = nav.patch_shape(path)[0]
@@ -536,7 +562,10 @@ def receipts(text):
     """The receipts in a diff log, without any whose response was not delivered."""
     entries = []
     for line in text.splitlines():
-        entry = json.loads(line)
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue  # A line cut short when the server was stopped mid-write records nothing.
         if entry.get("retract"):
             entries.pop()
         else:

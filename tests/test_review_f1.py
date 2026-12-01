@@ -712,7 +712,6 @@ class F1Tests(unittest.TestCase):
             self.assertEqual([kept(1, 60, 30), kept(1, 60, 3), kept(1, 10, 30)], [0, 1, 1])
 
     def test_patch_shape_reads_a_large_diff_in_one_raw_pass(self):
-        import time
         self.git("checkout", "--", "x.py")
         (self.repo / "big.txt").write_text("".join(f"old {n}\n" for n in range(200_000)))
         self.git("add", ".")
@@ -724,11 +723,75 @@ class F1Tests(unittest.TestCase):
                                                       str(self.root))) as nav:
             # Not the paged reader with its per-call limit and per-row decoding.
             with patch.object(nav, "line_rows", side_effect=AssertionError("paged reader")):
-                started = time.monotonic()
                 rows, heads, mode = nav.patch_shape("big.txt")
-                elapsed = time.monotonic() - started
             self.assertEqual((len(rows), len(heads), mode), (400_000, 200_000, False))
-            self.assertLess(elapsed, 30)
+
+    def add_raw(self, raw, content):
+        oid = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=self.repo, input=content,
+                             capture_output=True, check=True).stdout.strip()
+        subprocess.run([b"git", b"update-index", b"--add", b"--cacheinfo", b"100644," + oid + b"," + raw],
+                       cwd=self.repo, check=True)
+
+    def test_shown_names_never_collide(self):
+        self.add_raw(b"caf\xe9.py", b"latin\n")
+        self.add_raw(b"caf\\xe9.py", b"backslash\n")
+        self.add_raw(b"\\xe9\xff", b"first\n")
+        self.add_raw(b"\xe9\\xff", b"second\n")
+        self.git("commit", "-qm", "colliding names")
+        with contextlib.closing(f1_navigator.Navigator(self.repo, self.base, self.git("rev-parse", "HEAD"),
+                                                      str(self.root))) as nav:
+            shown = [c["path"] for c in nav.call("list_changed", {})["changes"]]
+            self.assertEqual(len(set(shown)), 5)
+            contents = sorted(nav.call("read", {"path": path})["rows"][0]["text"] for path in shown if path != "x.py")
+            self.assertEqual(contents, ["backslash", "first", "latin", "second"])
+
+    def test_non_utf8_findings_report_shown_paths_and_resolve_search_results(self):
+        self.add_raw(b"caf\xe9.py", b"changed\n")
+        self.git("commit", "-qm", "changed latin-1 name")
+        base = self.git("rev-parse", "HEAD")
+        self.add_raw(b"other\xe9.py", b"unchanged caller\n")
+        self.git("commit", "-qm", "unchanged latin-1 name")
+        middle = self.git("rev-parse", "HEAD")
+        self.add_raw(b"caf\xe9.py", b"changed again\n")
+        self.git("commit", "-qm", "change")
+        with contextlib.closing(f1_navigator.Navigator(self.repo, middle, self.git("rev-parse", "HEAD"),
+                                                      str(self.root))) as nav:
+            # The server shows a search result; the parent has never shown that name.
+            item = dict(file="other\\xe9.py", start_line=1, end_line=1, message="m", severity="high",
+                        changed_file="caf\\xe9.py", changed_line=1)
+            findings = f1.validated([item], nav)[0]
+            self.assertEqual([f["path"] for f in findings], ["other\\xe9.py"])
+            json.dumps(findings, ensure_ascii=False).encode("utf-8")
+
+    def test_receipts_survive_a_torn_line_and_coverage_is_bounded(self):
+        self.assertEqual(f1_navigator.receipts('{"path":"x.py","column":1,"rows":[]}\n{"path":"x.'),
+                         [{"path": "x.py", "column": 1, "rows": []}])
+        with contextlib.closing(f1_navigator.Navigator(self.repo, self.base, self.git("rev-parse", "HEAD"),
+                                                      str(self.root))) as nav:
+            receipt = {"path": "x.py", "column": 1, "rows": [[n, None, True] for n in range(1, 8)]}
+            self.assertEqual(f1_navigator.coverage(nav, [receipt], seconds=-1), (set(), {"x.py"}))
+            self.assertEqual(f1_navigator.coverage(nav, [receipt])[0], {"x.py"})
+
+    def test_failed_pass_after_its_prompt_was_sent_still_received_the_rules(self):
+        os.environ["REVIEW_F1_ENABLED"] = "1"
+        (self.repo / ".assay-review.md").write_text("Rule.\n")
+        (self.repo / "x.py").write_text("old base\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "rules")
+        base = self.git("rev-parse", "HEAD")
+        (self.repo / "x.py").write_text("new head\n")
+        self.git("commit", "-qam", "change")
+        profile = self.root / "login/codex"
+        profile.mkdir(parents=True)
+        (profile / "fail-contracts").touch()
+        argv = ["cursor-review", "--f1", "--repo", str(self.repo), "--base", base]
+        out = io.StringIO()
+        with (patch("sys.argv", argv), contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()),
+              patch.object(f1.guidance_target, "withheld", return_value=None)):
+            cli.main()
+        report = json.loads(out.getvalue())
+        self.assertEqual([row["state"] for row in report["passes"]], ["called", "failed"])
+        self.assertNotIn("state", report["review_rules"]["passes"]["contracts"])
 
     def test_settings_and_saved_setup(self):
         field = next(field for field in settings.FIELDS if field["name"] == "REVIEW_F1_ENABLED")

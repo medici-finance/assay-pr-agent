@@ -149,7 +149,7 @@ def validated(items, navigator):
         if not tied:
             dropped.append({"reason": "not tied to a changed hunk"})
             continue
-        findings.append(dict(path=path, line=start, end_line=end, message=message, title="Regression",
+        findings.append(dict(path=navigator.shown(path), line=start, end_line=end, message=message, title="Regression",
                              severity=level, evidence="head-range"))
     return findings, dropped
 
@@ -206,7 +206,7 @@ def invoke(work, argv, prompt, env, row, navigator):
             audit = work / "served.jsonl"
             entries = f1_navigator.receipts(audit.read_text()) if audit.exists() else []
             complete, touched = f1_navigator.coverage(navigator, entries)
-            row["diff_paths"] = sorted(complete)
+            row["diff_paths"] = sorted(navigator.shown(path) for path in complete)
         row["model_invocations"] = 1
         inspect_events(events, row)
         # A pass that read part of a diff keeps its answer; its unopened count marks the review partial.
@@ -287,8 +287,9 @@ def run(args, change, checkout, target, *, before_call, note_models, root=None):
             if rules:
                 report["review_rules"]["passes"][name] = dict(
                     applied=[rule.path for rule in rules], omitted=[],
-                    **({"state": "not sent"} if row["state"] == "failed" else {}))
-            opened = set(row.get("diff_paths", ())) & paths
+                    # A pass whose prompt reached the provider was sent its rules, even if it then failed.
+                    **({} if row["model_invocations"] else {"state": "not sent"}))
+            opened = {navigator.real(path) for path in row.get("diff_paths", ())} & paths
             row["unopened"] = len(paths - opened)
             seen.update(opened)
         report["model_invocations"] = sum(row["model_invocations"] for row in report["passes"])
@@ -300,7 +301,7 @@ def run(args, change, checkout, target, *, before_call, note_models, root=None):
         if samples:
             report["model_usage"] = usage_sum(samples)
         report["coverage"] = dict(changed=len(paths), diff_paths_opened=len(seen))
-        report["omitted"] = sorted(paths - seen) if not args.estimate else []
+        report["omitted"] = sorted(navigator.shown(path) for path in paths - seen) if not args.estimate else []
         failed = sum(row["state"] == "failed" for row in report["passes"])
         if args.estimate:
             return dict(report, state="estimate"), 0
