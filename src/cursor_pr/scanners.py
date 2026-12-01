@@ -1,12 +1,24 @@
 """Native scanner summaries and opt-in, anchored rule IDs for Regular."""
 from collections import Counter, defaultdict
+import contextlib
+import ctypes
 import json
+import multiprocessing
 import os
 from pathlib import Path, PurePosixPath
+import pickle
 import re
+import secrets
+import select
+import selectors
+import shutil
+import signal
 import subprocess
+import sys
 import tempfile
+import threading
 import time
+import traceback
 from urllib.parse import unquote, urlsplit
 import zipfile
 import zlib
@@ -225,9 +237,10 @@ def local(root, head, tool, path, cache, *, timeout=90, offline=False):
             target = base / path
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(blob)
-            env = {"PATH": os.environ["PATH"], "HOME": tmp, "XDG_CONFIG_HOME": tmp, "XDG_CONFIG_DIRS": tmp}
+            # TMPDIR too, so a scanner's own temporary files stay in the directory removed after the scan.
+            env = {"PATH": os.environ["PATH"], "HOME": tmp, "TMPDIR": tmp, "XDG_CONFIG_HOME": tmp, "XDG_CONFIG_DIRS": tmp}
             if tool == "hadolint":
-                env = {"PATH": os.environ["PATH"], "HOME": tmp}
+                env = {"PATH": os.environ["PATH"], "HOME": tmp, "TMPDIR": tmp}
                 argv = [tool, "--format", "json", "--no-fail", "./" + path]
                 if os.getenv("REVIEW_HADOLINT_CONFIG"):
                     # The operator's policy file; the profile carries its digest.
@@ -291,21 +304,284 @@ def local(root, head, tool, path, cache, *, timeout=90, offline=False):
         return result
 
 
-# Seconds one recovery of an unprofiled head scan (rescan and base scan) may spend.
+# Seconds a recovery without a base scan (see compare_base) may take, within the deadline.
 RECOVERY_SECONDS = 30
+# Seconds reserved before a deadline to kill and reap a recovery child.
+REAP_SECONDS = 0.25
+# Seconds reserved, before that, for checking a result that arrived just in time.
+PARSE_SECONDS = 0.25
+# Of that, what is kept back for returning on time once the child is reaped.
+REAP_MARGIN = 0.05
+# Largest recovery result read back, in bytes of JSON.
+RESULT_LIMIT = 8 * 1024 * 1024
+
+
+def recover(head_root, head, base_root, base, tool, path, old_path, cache, base_profile=None):
+    """Scan the head again offline, and the base unless base_profile is the rescan's own profile.
+
+    Runs in a child process. Returns the head findings, their profile and the baseline (None when the
+    caller's base scan of base_profile stands), or None. The caller checks that every head occurrence
+    is kept.
+    """
+    again = local(head_root, head, tool, path, cache, offline=True)
+    if again["state"] != "complete" or not again.get("profile"):
+        return None
+    if base_profile and base_profile == again["profile"]:
+        return {"findings": again["findings"], "profile": again["profile"], "baseline": None}
+    # No base scan, or one of another snapshot (the archive moved again): scan the base here as well.
+    before = local(base_root, base, tool, old_path, cache, offline=True)
+    if before["state"] != "complete" or before.get("profile") != again["profile"]:
+        return None
+    return {"findings": again["findings"], "profile": again["profile"], "baseline": before["findings"]}
+
+
+def _group_running(group):
+    """Whether a live process is left in the group. Zombies, which a PID 1 that does not reap may keep,
+    write nothing: where /proc exists they do not count."""
+    if os.path.isdir("/proc/self"):
+        for entry in os.listdir("/proc"):
+            try:
+                with open("/proc/%s/stat" % entry) as stream:
+                    fields = stream.read().rsplit(")", 1)[1].split()
+            except (OSError, ValueError, IndexError):
+                continue
+            if fields[2] == str(group) and fields[0] != "Z":
+                return True
+        return False
+    try:
+        os.killpg(group, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+def _remove_after_group(scratch, group):
+    end = time.monotonic() + 10
+    while _group_running(group) and time.monotonic() < end:
+        time.sleep(0.05)
+    shutil.rmtree(scratch, ignore_errors=True)
+
+
+def _kill_own_group():
+    # Only a group this process leads: never the reviewer's, if making its own group did not happen.
+    if os.getpgrp() == os.getpid():
+        os.killpg(0, signal.SIGKILL)
+    os._exit(1)
+
+
+def _abandoned(scratch):
+    """The reviewer is gone, or the limit passed while scanners may still run: a helper outside the group
+    removes the scratch directory once the group is gone, then the group is ended."""
+    group = os.getpgrp()  # Read now: once the group is killed, nothing names it any more.
+    try:
+        with contextlib.suppress(OSError):
+            ready, told = os.pipe()
+            if os.fork() == 0:
+                try:
+                    os.setsid()
+                    os.write(told, b"x")  # Out of the group: the kill below cannot reach it now.
+                    _remove_after_group(scratch, group)
+                finally:
+                    os._exit(0)
+            os.close(told)
+            select.select([ready], [], [], 1)
+            os.close(ready)
+    finally:
+        _kill_own_group()
+
+
+def _bounded_child(send, work, args, limit, scratch, parent):
+    """The recovery's process, in a group of its own with the scanners and Git commands it runs.
+
+    It ends that group itself when it is done or fails, and the reviewer reaps it. At its limit, or as
+    soon as the reviewer is gone (a group kill of the review no longer reaches it), it first forks one
+    helper outside the group that removes its temporary directory once the group is gone (after 10 s at
+    most) and then exits. Its temporary files go to an unpredictable directory the reviewer named.
+    """
+    try:
+        os.setpgid(0, 0)
+        signal.signal(signal.SIGALRM, lambda *_: _abandoned(scratch))
+        signal.setitimer(signal.ITIMER_REAL, max(0.01, limit - time.monotonic()))
+
+        def watch():
+            while os.getppid() == parent:
+                time.sleep(0.1)
+            _abandoned(scratch)
+
+        threading.Thread(target=watch, daemon=True).start()
+        os.mkdir(scratch, 0o700)
+        os.environ["TMPDIR"] = scratch
+        tempfile.tempdir = scratch
+        try:
+            data = json.dumps(work(*args)).encode()
+        except Exception:
+            with contextlib.suppress(Exception):
+                traceback.print_exc()
+            data = b"null"
+        # Raw bytes, read by the reviewer with its own deadline; it never waits on a framed message.
+        view = memoryview(data)
+        while view:
+            view = view[os.write(send.fileno(), view):]
+    finally:
+        # Done or failed: remove scratch, then end the group and anything a scanner left behind. A
+        # scanner helper that outlived a subprocess.run timeout may still write here; the reviewer
+        # removes the directory again once the group is gone.
+        with contextlib.suppress(Exception):
+            send.close()
+        shutil.rmtree(scratch, ignore_errors=True)
+        _kill_own_group()
+
+
+def _end_session(child):
+    """SIGKILL the child's process group, or the child if it has no group yet. Called only while the
+    child is not yet reaped, so its process ID (and so its group ID) cannot belong to anyone else."""
+    try:
+        os.killpg(child.pid, signal.SIGKILL)
+    except OSError:
+        with contextlib.suppress(OSError):
+            child.kill()
+        # The child may have made its group between the two calls; its ID is still held.
+        with contextlib.suppress(OSError):
+            os.killpg(child.pid, signal.SIGKILL)
+
+
+def _reap_group(group, deadline):
+    """Reap what is left of a killed group (Linux, where this process is a subreaper for it)."""
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            pid, _ = os.waitpid(-group, os.WNOHANG)
+        except ChildProcessError:
+            return
+        if not pid:
+            time.sleep(min(0.01, remaining))
+
+
+def _subreaper(on):
+    """On Linux, adopt orphaned descendants while a recovery runs, so its killed scanners are reaped here
+    and do not pile up as zombies under a PID 1 that does not reap."""
+    if sys.platform.startswith("linux"):
+        with contextlib.suppress(Exception):
+            ctypes.CDLL(None, use_errno=True).prctl(36, int(on), 0, 0, 0)  # PR_SET_CHILD_SUBREAPER
+
+
+def _rows(rows):
+    return isinstance(rows, list) and all(
+        isinstance(row, dict) and {"rule", "message", "line"} <= row.keys() <= {"rule", "message", "line", "advisory_summary"}
+        and isinstance(row["rule"], str) and isinstance(row["message"], str)
+        and (row["line"] is None or type(row["line"]) is int)
+        and isinstance(row.get("advisory_summary", ""), str) for row in rows)
+
+
+def _result(data):
+    """The recovery result, if small and of the expected shape: JSON, checked, never code."""
+    if len(data) > RESULT_LIMIT:
+        print(f"cursor-review: a scanner recovery result over {RESULT_LIMIT} bytes was not read", file=sys.stderr)
+        return None
+    value = json.loads(data)
+    if value is None:
+        return None  # The recovery found nothing to compare, or failed and said why.
+    if (not isinstance(value, dict) or not isinstance(value.get("profile"), str) or not _rows(value.get("findings"))
+            or "baseline" not in value or not (value["baseline"] is None or _rows(value["baseline"]))):
+        print("cursor-review: a scanner recovery result of an unexpected shape was not used", file=sys.stderr)
+        return None
+    return value
+
+
+def _read(fd, deadline):
+    """Everything written to fd until it closes, or None at the deadline. Reading stops once more than
+    RESULT_LIMIT bytes arrived; the caller rejects such a result by its length."""
+    os.set_blocking(fd, False)
+    chunks, size = [], 0
+    # A selector, not select(): it has no limit on the descriptor's number.
+    with selectors.DefaultSelector() as selector:
+        selector.register(fd, selectors.EVENT_READ)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not selector.select(remaining):
+                return None
+            try:
+                chunk = os.read(fd, 65536)
+            except BlockingIOError:
+                continue
+            if not chunk:
+                return b"".join(chunks)
+            chunks.append(chunk)
+            size += len(chunk)
+            if size > RESULT_LIMIT:
+                return b"".join(chunks)
+
+
+def bounded(work, args, deadline):
+    """work(*args) in a spawned child process, or None; it returns before the absolute deadline.
+
+    Only small arguments go to the child, and its result comes back as raw bytes the reviewer reads until
+    REAP_SECONDS + PARSE_SECONDS before the deadline (no child starts with less time than that left).
+    A child still running then has its process group (the scanners and Git commands it started included)
+    killed, and the reviewer reaps it.
+    """
+    cutoff = deadline - REAP_SECONDS - PARSE_SECONDS
+    if cutoff - time.monotonic() <= 0:
+        return None
+    child = receive = send = None
+    try:
+        _subreaper(True)
+        # Named here, without touching the disk, so the reviewer can remove it; unpredictable, so no
+        # other user of the temporary directory can claim it first.
+        scratch = os.path.join(tempfile.gettempdir(), "review-recovery-" + secrets.token_hex(16))
+        context = multiprocessing.get_context("spawn")
+        receive, send = context.Pipe(duplex=False)
+        child = context.Process(target=_bounded_child, daemon=True,
+                                # The child's own timer fires at the deadline: a bound for a reviewer that
+                                # is alive but late. A reviewer that is gone is seen by its watch thread.
+                                args=(send, work, args, deadline, scratch, os.getpid()))
+        child.start()
+        send.close()
+        data = _read(receive.fileno(), cutoff)
+        return None if data is None else _result(data)
+    except (OSError, ValueError, TypeError, pickle.PickleError, AttributeError, RecursionError, AssertionError):
+        # AssertionError: multiprocessing refuses to start a child from a daemonic process.
+        return None
+    finally:
+        # Also on an interrupt, even one that came while the child was starting.
+        try:
+            if child is not None and child.pid is not None:
+                # Not yet reaped (returncode is set only by reaping), so the group ID is still held: kill
+                # the group whether the child is running or already dead, then reap.
+                if child._popen.returncode is None:
+                    _end_session(child)
+                # A stuck process (uninterruptible I/O) holds the review no longer than REAP_SECONDS.
+                reap = min(deadline - REAP_MARGIN, time.monotonic() + REAP_SECONDS)
+                child.join(max(0, reap - time.monotonic()))
+                if child.exitcode is not None:
+                    _reap_group(child.pid, reap)
+                # Removed in the background once the group is gone: a dying scanner may still be writing,
+                # and a scanner can leave many files, while the review goes on now.
+                try:
+                    threading.Thread(target=_remove_after_group, args=(scratch, child.pid), daemon=True).start()
+                except RuntimeError:
+                    shutil.rmtree(scratch, ignore_errors=True)
+        finally:
+            _subreaper(False)
+            for end in (receive, send):
+                if end is not None:
+                    end.close()
 
 
 def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, head=""):
     """Compare diagnostic inventories from identical scanner profiles, preserving all head evidence.
 
-    Local head scans without a profile need a rescan to be compared. They come last, each capped at
-    RECOVERY_SECONDS, so a slow recovery never costs a profiled file its comparison.
+    Profiled local scans are compared first, each with one base scan while the deadline has time left.
+    Then recoveries, each in one child process ended at its limit (see bounded): a local head scan without
+    a profile has its head and base rescanned, within RECOVERY_SECONDS; then a head whose profile moved
+    before its base scan (an advisory refresh in between) has the head rescanned, and the base as well
+    unless that base scan read the same archive, with what is left of the deadline. A recovery that does not finish, or loses a head
+    occurrence, leaves the head's findings unchanged with the baseline unavailable.
     """
     files = {file.path: file for file in files}
-    def recovery(item):
-        return item[1]["source"] == "local" and not item[1].get("profile")
-
-    for (tool, path), check in sorted(checks.items(), key=lambda item: (recovery(item), item[0])):
+    recoveries = []
+    for (tool, path), check in sorted(checks.items()):
         if check["state"] != "complete" or not check["findings"]:
             continue
         check["comparison"] = "unavailable"
@@ -337,71 +613,73 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, 
             # A symlink, submodule or directory on base, at this path or renamed from another: the local
             # scanners refuse anything but a regular file, so nothing was reported there before.
             baseline = []
-        elif (entry.startswith((b"100644 blob ", b"100755 blob ")) and tool_for(old_path) == tool
-              and check["source"] == "local"):
-            # The head as compared. It replaces the check only once a baseline is in hand.
-            current = {"findings": check["findings"], "profile": check.get("profile")}
-            limit = deadline if current["profile"] else min(deadline, time.monotonic() + RECOVERY_SECONDS)
-
-            def rescan_head(expected=None):
-                # Scan the head again offline within the static-check budget. The rescan only aligns the
-                # snapshots: it is used only if it keeps every finding the head scan reported.
-                # Without a profile now (no scanner or advisory archive), a rescan could not help. The
-                # lookup can hash archives, so it waits for budget, which is measured again after it.
-                if not head or limit - time.monotonic() <= 0 or not scan_cache.profile(tool, cache):
-                    return False
-                # Measured after the profile lookup, which can hash archives: no scan starts past the limit.
-                remaining = limit - time.monotonic()
-                if remaining <= 0:
-                    return False
-                again = local(head_root, head, tool, path, cache, timeout=min(90, remaining), offline=True)
-                if (again["state"] != "complete" or not again.get("profile")
-                        or (expected and again["profile"] != expected)
-                        or Counter((r["rule"], r["message"], r["line"]) for r in check["findings"])
-                        - Counter((r["rule"], r["message"], r["line"]) for r in again["findings"])):
-                    return False
-                current.update(findings=again["findings"], profile=again["profile"])
-                return True
-
-            # A head scan without a profile: its refresh retry ran out of time, or another refresh raced it.
-            if not current["profile"] and not rescan_head():
+        elif entry.startswith((b"100644 blob ", b"100755 blob ")) and tool_for(old_path) == tool and check["source"] == "local":
+            if not check.get("profile"):
+                # Only when a profile could be reached at all, and only while there is time: the probe
+                # reads no file contents, but it does touch the advisory store.
+                if head and deadline - time.monotonic() > 0 and scan_cache.reachable(tool, cache):
+                    recoveries.append((tool, path, check, file, old_path, root, None))
                 continue
-            remaining = limit - time.monotonic()
+            remaining = deadline - time.monotonic()
             if remaining <= 0:
                 continue
             before = local(root, base, tool, old_path, cache, timeout=min(90, remaining), offline=True)
             if before["state"] != "complete":
                 continue
-            # Another scan refreshed an advisory archive since the head was scanned: read both
-            # revisions against the same snapshot.
-            if before.get("profile") != current["profile"] and (not before.get("profile")
-                                                                or not rescan_head(before["profile"])):
+            if before.get("profile") != check["profile"]:
+                # A base scan without a profile cannot be matched however often it runs.
+                if head and before.get("profile"):
+                    # The base is done: the recovery rescans only the head, if its snapshot matches.
+                    recoveries.append((tool, path, check, file, old_path, root, before))
                 continue
             baseline = before["findings"]
-            check["findings"], check["profile"] = current["findings"], current["profile"]
         else:
             # A CI artifact attests the head, but does not identify its rule set or advisory DB.
             continue
-        def identity(row):
-            # An advisory affecting the same dependency before and after a version bump is already present.
-            message = row["message"].rsplit(" ", 1)[0] if tool == "osv-scanner" else row["message"]
-            return row["rule"], message
+        label(tool, file, check, baseline)
+    # Capped recoveries first: a head-only one may use all that is left of the budget.
+    for tool, path, check, file, old_path, root, base_scan in sorted(recoveries, key=lambda r: r[6] is not None):
+        # With the base scan done, the head rescan may use what is left of the review's budget.
+        limit = deadline if base_scan else min(deadline, time.monotonic() + RECOVERY_SECONDS)
+        result = bounded(recover, (head_root, head, root, base, tool, path, old_path, cache,
+                                   base_scan and base_scan["profile"]), limit)
+        # The rescan must keep every head occurrence: it aligns snapshots, it never drops a finding.
+        if result is None or (Counter((r["rule"], r["message"], r["line"]) for r in check["findings"])
+                              - Counter((r["rule"], r["message"], r["line"]) for r in result["findings"])):
+            continue
+        # Reuse the saved base scan only for the very snapshot the rescan read.
+        if result["baseline"] is None and base_scan and base_scan["profile"] == result["profile"]:
+            baseline = base_scan["findings"]
+        else:
+            baseline = result["baseline"]
+        if baseline is None:
+            continue
+        check["findings"], check["profile"] = result["findings"], result["profile"]
+        label(tool, file, check, baseline)
 
-        pending = located(file, baseline, check["findings"], identity)
-        by_issue = Counter(identity(r) for r in baseline if pending is None or id(r) in pending)
-        head_counts = Counter(identity(r) for r in check["findings"] if "change" not in r)
-        for row in check["findings"]:
-            if "change" in row:
-                continue
-            issue = identity(row)
-            if issue not in by_issue:
-                row["change"] = "introduced"
-            elif head_counts[issue] > by_issue[issue]:
-                # At least one extra occurrence, but line numbers alone cannot identify it.
-                row["change"] = "increased count"
-            else:
-                row["change"] = "also reported on base"
-        check["comparison"] = "complete"
+
+def label(tool, file, check, baseline):
+    """Mark each head finding against the baseline and the comparison complete."""
+    def identity(row):
+        # An advisory affecting the same dependency before and after a version bump is already present.
+        message = row["message"].rsplit(" ", 1)[0] if tool == "osv-scanner" else row["message"]
+        return row["rule"], message
+
+    pending = located(file, baseline, check["findings"], identity)
+    by_issue = Counter(identity(r) for r in baseline if pending is None or id(r) in pending)
+    head_counts = Counter(identity(r) for r in check["findings"] if "change" not in r)
+    for row in check["findings"]:
+        if "change" in row:
+            continue
+        issue = identity(row)
+        if issue not in by_issue:
+            row["change"] = "introduced"
+        elif head_counts[issue] > by_issue[issue]:
+            # At least one extra occurrence, but line numbers alone cannot identify it.
+            row["change"] = "increased count"
+        else:
+            row["change"] = "also reported on base"
+    check["comparison"] = "complete"
 
 
 def located(file, baseline, rows, identity):
