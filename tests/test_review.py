@@ -309,6 +309,11 @@ class ReviewTest(unittest.TestCase):
             with self.subTest(malformed=malformed):
                 report.write_text(json.dumps(malformed))
                 self.assertEqual(cli.go_report(report, self.head), unchecked)
+        for malformed in [b"{", b"\xff", b"[" * 100_000, json.dumps(dict(value, findings=[
+                dict(row, disposition="bogus"), dict(row, disposition=5)])).encode()]:
+            with self.subTest(malformed=malformed[:20]):
+                report.write_bytes(malformed)
+                self.assertEqual(cli.go_report(report, self.head), unchecked)
         # A failed run that left no findings or coverage is incomplete, not malformed.
         report.write_text(json.dumps(dict(value, state="failed", findings=None, coverage=None)))
         self.assertEqual(cli.go_report(report, self.head), {k: v for k, v in unchecked.items() if k != "reason"})

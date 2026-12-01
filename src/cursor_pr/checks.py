@@ -22,7 +22,12 @@ RELATED_LOCATION = re.compile(r"(at line:)([0-9]+)(?=,col:[0-9]+)")
 
 
 def go_report(path, head):
-    return import_go_report(json.loads(Path(path).read_bytes()), head)
+    data = Path(path).read_bytes()  # A missing file is a usage error and still stops the review.
+    try:
+        value = json.loads(data)
+    except (ValueError, RecursionError):
+        value = None  # Not JSON: unreadable, as on the CI path.
+    return import_go_report(value, head)
 
 
 GO_REPORT_INVALID = "Could not read a valid Go analysis report"
@@ -42,7 +47,8 @@ def import_go_report(value, head, *, repository=None):
     if value.get("state") != "complete" or value.get("errors") != []:
         return incomplete
     coverage, rows = value.get("coverage"), value.get("findings")
-    if (not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows)
+    if (not isinstance(rows, list)
+            or not all(isinstance(row, dict) and isinstance(row.get("disposition"), str) for row in rows)
             or not isinstance(coverage, list) or not all(isinstance(scan, dict) for scan in coverage)):
         return unreadable
     if (type(value.get("expected_scans")) is not int or len(coverage) != value["expected_scans"]
@@ -52,8 +58,6 @@ def import_go_report(value, head, *, repository=None):
     counts = dict.fromkeys(dispositions, 0)
     for item in rows:
         disposition = item.get("disposition")
-        if not isinstance(disposition, str):
-            return unreadable
         if disposition not in counts:
             return incomplete
         counts[disposition] += 1
