@@ -19,7 +19,8 @@ from .providers import LABELS
 from .scanners import fence, tool_for, withheld
 from .source import ReviewError, command_prefix, hunks, valid_sha
 
-VERSION = "security-1"
+# security-2: an answer keeps its findings past the cap, which a cached security-1 result dropped.
+VERSION = "security-2"
 POLICY_FILE = ".assay-security.md"
 MAX_POLICY_BYTES = 8 * 1024
 MAX_FINDINGS = 8

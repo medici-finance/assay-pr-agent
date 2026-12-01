@@ -26,7 +26,8 @@ from .providers import KEYS, LABELS, provider, public_model
 from .vendor.patch import evidence_line, numbered, one_line
 from .vendor.tokens import encoding
 
-VERSION = "2"
+# 3: an answer keeps its findings past the cap, which a cached result of 2 dropped.
+VERSION = "3"
 RUBRIC = Path(__file__).with_name("vendor").joinpath("pr_review_prompt.system.txt").read_text(encoding="utf-8")
 RUBRIC_ID = hashlib.sha256(RUBRIC.encode("utf-8")).hexdigest()
 MAX_FINDINGS = DEFAULT_MAX_FINDINGS

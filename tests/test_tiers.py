@@ -1171,28 +1171,39 @@ class TierTests(unittest.TestCase):
         self.assertEqual(([row[2].split("`")[1].strip() for row in rows], left), (titles[:6], 0))
 
     def test_findings_past_the_planned_verification_are_shown_unverified(self):
+        # Verification checks what each pass was asked for (the mid cap of one), even when more would fit:
+        # its one call copies back every finding it keeps within a fixed time.
         os.environ["REVIEW_MAX_FINDINGS_MID"] = "1"
         high = finding(41, "High") | {"severity": "high"}
         medium = finding(42, "Medium") | {"severity": "medium"}
         low = finding(43, "Low") | {"severity": "low"}
-        self.answers(review=answer(low, high, medium), deep=answer(), verification=verified_answer(high, medium))
-        fit = cli.fit_verification
-
-        def tight(findings, *args, **kwargs):
-            # Room for the two findings the passes asked for (the mid cap of one, twice), not for three.
-            return (None, 0, False) if len(findings) > 2 else fit(findings, *args, **kwargs)
-
-        with patch.object(cli, "fit_verification", side_effect=tight):
-            code, report = self.check("--tier", "max")
+        self.answers(review=answer(low, high, medium), deep=answer(), verification=verified_answer(high))
+        code, report = self.check("--tier", "max")
         self.assertEqual((code, report["state"]), (0, "reviewed"))
-        self.assertEqual(report["verification"], {"state": "filtered", "before": 2, "after": 2, "unchecked": 1})
-        self.assertEqual([(f["title"], f["verification_status"]) for f in report["findings"]],
-                         [("High", "confirmed"), ("Medium", "confirmed"), ("Low", "unverified")])
-        self.assertEqual(len(self.prompts()[-1][1].split("Low detail.")), 1, "the verifier never saw it")
+        self.assertEqual(report["verification"], {"state": "filtered", "before": 1, "after": 1, "unchecked": 2})
+        self.assertEqual([(f["title"], f["verification_status"], bool(f.get("beyond_cap")))
+                          for f in report["findings"]],
+                         [("High", "confirmed", False), ("Medium", "unverified", True), ("Low", "unverified", True)])
+        verifier = self.prompts()[-1][1]
+        self.assertNotIn("Medium detail.", verifier)
+        self.assertNotIn("Low detail.", verifier)
         with patch.object(cli, "post_comment") as post:
             cli.publish("org/repo#1", self.head, report)
-        self.assertIn("1 more finding was not verified: verification had room only for as many as the review "
-                      "passes asked for.", post.call_args.args[3])
+        self.assertIn("2 more findings were not verified: verification checks only the findings each review "
+                      "pass was asked for.", post.call_args.args[3])
+
+    def test_a_finding_verification_never_saw_takes_no_place_a_rejected_one_left(self):
+        os.environ.update(REVIEW_MAX_FINDINGS_MID="1", REVIEW_MAX_FINDINGS_MAX="2")
+        a = finding(41, "A") | {"severity": "high"}
+        b = finding(42, "B") | {"severity": "high"}
+        c = finding(43, "C") | {"severity": "medium"}
+        self.answers(review=answer(a, b), deep=answer(c), verification=verified_answer(a))
+        code, report = self.check("--tier", "max")
+        self.assertEqual(code, 0)
+        self.assertEqual([(f["title"], f["verification_status"], bool(f.get("beyond_cap")))
+                          for f in report["findings"]], [("A", "confirmed", False), ("B", "unverified", True)])
+        rows, _ = cli.inline.comments(report)
+        self.assertEqual([row[2].split("`")[1].strip() for row in rows], ["A"])
 
     def test_verification_with_room_for_fewer_keeps_the_deep_findings_the_cap_prefers(self):
         os.environ.update(REVIEW_MAX_FINDINGS_MID="1", REVIEW_MAX_FINDINGS_MAX="2")
@@ -1249,9 +1260,12 @@ class TierTests(unittest.TestCase):
                      verification=verified_answer(high, medium))
         code, report = self.check("--tier", "max")
         self.assertEqual((code, report["state"]), (0, "reviewed"))
-        # The verifier saw the excess deep finding too, and dropped it.
-        self.assertEqual([f["title"] for f in report["findings"]], ["First", "Distinct"])
-        self.assertNotIn("beyond_cap", report["findings"][1])
+        # The excess deep finding past what the pass was asked for is shown unverified, past the cap.
+        self.assertEqual([(f["title"], f["verification_status"], bool(f.get("beyond_cap")))
+                          for f in report["findings"]],
+                         [("First", "confirmed", False), ("Distinct", "confirmed", False),
+                          ("Excess", "unverified", True)])
+        self.assertEqual(report["verification"], {"state": "filtered", "before": 2, "after": 2, "unchecked": 1})
         self.assertEqual(report["dropped"], [])
         code, cached = self.check("--tier", "max")
         self.assertEqual((code, cached["cache_hit"], cached["model_invocations"]), (0, True, 0))
@@ -1278,11 +1292,13 @@ class TierTests(unittest.TestCase):
                      verification=verified_answer(critical, reassessed))
         code, report = self.check("--tier", "max")
         self.assertEqual((code, report["state"]), (0, "reviewed"))
-        self.assertEqual([(f["title"], f["severity"]) for f in report["findings"]],
-                         [("Highest new finding", "critical"), ("First", "medium")])
-        # The excess new finding reached the verifier, which did not keep it.
+        self.assertEqual([(f["title"], f["severity"], bool(f.get("beyond_cap"))) for f in report["findings"]],
+                         [("Highest new finding", "critical", False), ("First", "medium", False),
+                          ("Excess new finding", "high", True)])
+        # The excess new finding is past what the deep pass was asked for: shown, never sent to the verifier.
         self.assertEqual(report["dropped"], [])
-        self.assertEqual(report["verification"], {"state": "filtered", "before": 3, "after": 2})
+        self.assertEqual(report["verification"], {"state": "filtered", "before": 2, "after": 2, "unchecked": 1})
+        self.assertNotIn("Excess new finding detail.", self.prompts()[-1][1])
 
     def test_deep_pass_can_review_a_file_the_first_pass_cannot_fit(self):
         self.write("src/data.py", "".join(f"VALUE_{n} = {n}  # generated row\n" for n in range(250)))

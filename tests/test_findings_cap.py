@@ -72,6 +72,18 @@ class CacheKeyTests(unittest.TestCase):
             self.assertEqual(engine.review(*args), (invalid, False))
             self.assertEqual(model.call_count, 2)
 
+    def test_an_answer_cached_by_the_parser_that_dropped_findings_past_the_cap_is_reviewed_again(self):
+        for module, old in ((engine, "2"), (security, "security-1")):
+            with self.subTest(module=module.__name__):
+                self.assertNotEqual(module.VERSION, old)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(engine, "provider", return_value="cursor"), \
+                patch.object(engine, "invoke", return_value={"findings": [], "cursor_usage": None}) as model:
+            args = ("same prompt", None, {}, Path(tmp), "same source")
+            with patch.object(engine, "VERSION", "2"):
+                engine.review(*args)
+            engine.review(*args)
+            self.assertEqual(model.call_count, 2)
+
     def test_an_answer_cached_under_another_cap_is_not_reused(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=False), \
                 patch.object(engine, "provider", return_value="cursor"), \
@@ -274,7 +286,8 @@ class MoreFindingsTests(unittest.TestCase):
         for n in range(1, 10):
             self.assertEqual(body.count(f"` Finding {n} `"), 1)
         # The first six keep their place ahead of the section.
-        self.assertLess(body.index("` Finding 6 `"), body.index("More findings"), body.index("` Finding 7 `"))
+        self.assertLess(body.index("` Finding 6 `"), body.index("More findings"))
+        self.assertLess(body.index("More findings"), body.index("` Finding 7 `"))
         self.assertNotIn("follow-up", body)
         self.assertIn("Model severity counts: 0 critical, 0 high, 9 medium", body)
 
@@ -312,7 +325,7 @@ class MoreFindingsTests(unittest.TestCase):
         summary, *follow = bodies
         shown = sum(f"` Finding {n} `" in summary for n in range(7, 47))
         self.assertGreater(shown, 0)
-        self.assertIn(f"{40 - shown} more findings in the follow-up comments below.", summary)
+        self.assertIn(f"{40 - shown} more findings in the follow-up comments below (at most 5; ", summary)
         self.assertTrue(follow[0].startswith(f"Cursor review of {self.head}, continued (1 of {len(follow)})\n"
                                              f"More findings {1 + shown} to "))
         self.assertIn("of the 40 past the 6-finding cap, continued from the summary.", follow[0])
@@ -340,9 +353,12 @@ class MoreFindingsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
             project = project_from(dict(provider="github", url="https://github.com/acme/app", requester_ids=[7],
                                         checkout=tmp))
-            with self.assertRaises(source.ForgeCommentError):
-                cli.publish("acme/app#1", self.head, report, project=project, state=Path(tmp))
+            # The summary is public: a follow-up that fails is recorded, not a failed publication.
             cli.publish("acme/app#1", self.head, report, project=project, state=Path(tmp))
+            self.assertEqual({key: report["follow_ups"][key] for key in ("state", "posted")},
+                             {"state": "failed", "posted": 1})
+            cli.publish("acme/app#1", self.head, report, project=project, state=Path(tmp))
+            self.assertEqual(report["follow_ups"]["state"], "posted-or-already-present")
             first = len(sent)
             cli.publish("acme/app#1", self.head, report, project=project, state=Path(tmp))
         self.assertEqual(len(sent), first)
@@ -392,6 +408,63 @@ class MoreFindingsTests(unittest.TestCase):
                 body = forge_status.github(report, "https://example.org", "reviewed", "Detail.", self.head)
                 self.assertEqual(len(body["output"]["annotations"]), 50)
                 self.assertEqual(f"Annotations mark 50 of the {count} model findings with a line" in body["output"]["summary"], noted)
+
+    def test_an_overflowing_summary_with_a_file_without_text_still_posts(self):
+        report = self.report(6, 3, message="m" * 4000)
+        report["not_reviewable"] = ["img.png"]
+        summary, *_ = self.posts(report)
+        self.assertLessEqual(cli.size_of(summary), cli.FORGE_COMMENT_BYTES)
+        self.assertIn("- Not reviewed, no text to review: ` img.png `.", summary)
+        for n in range(1, 7):
+            self.assertIn(f"` Finding {n} `", summary)
+
+    def test_a_finding_past_the_cap_with_text_the_forge_refuses_is_counted_not_posted(self):
+        report = self.report(6, 3)
+        report["findings"][7]["message"] = "Mail admin@example.com for access."
+        bodies = self.posts(report)
+        joined = "".join(bodies)
+        self.assertNotIn("admin@example.com", joined)
+        self.assertIn("1 more finding past the cap left out: they held text the forge does not publish.", bodies[0])
+        self.assertIn("<details><summary>More findings: 2 past the 6-finding cap</summary>", bodies[0])
+        for n in (7, 9):
+            self.assertEqual(joined.count(f"` Finding {n} `"), 1, n)
+
+    def test_a_follow_up_that_fails_leaves_the_summary_published(self):
+        report = self.report(6, 40, message="m" * 900)
+        calls = []
+
+        def post(project, number, head, body, state, **options):
+            calls.append(body)
+            if len(calls) == 2:
+                raise source.ForgeCommentError("refused")
+
+        with patch.object(cli, "post_comment", side_effect=post):
+            cli.publish("org/repo#1", self.head, report)
+        self.assertEqual(len(calls), 2, "the follow-ups after the failed one are not attempted")
+        self.assertEqual(report["follow_ups"]["state"], "failed")
+        self.assertEqual(report["follow_ups"]["posted"], 0)
+
+    def test_an_automatic_review_rechecks_eligibility_before_each_follow_up(self):
+        report = self.report(6, 40, message="m" * 900)
+        checks = []
+
+        def before_post():
+            checks.append(True)
+            if len(checks) == 2:
+                raise source.AutomaticIneligible("automatic review was turned off")
+
+        with patch.object(cli, "post_comment") as post:
+            cli.publish("org/repo#1", self.head, report, before_post=before_post)
+        self.assertEqual(post.call_count, 2, "the summary and the first follow-up only")
+        self.assertEqual(report["follow_ups"]["state"], "failed")
+
+    def test_a_follow_up_is_the_reviewers_own_comment_not_discussion(self):
+        from cursor_pr import context
+        bodies = self.posts(self.report(6, 40, message="m" * 900))
+        self.assertGreater(len(bodies), 1)
+        for body in bodies:
+            self.assertTrue(context.is_review_summary(body), body[:120])
+        self.assertFalse(context.is_review_summary(f"Cursor review of {self.head}, continued (1 of 2)\nI disagree."))
 
     def test_line_comments_stay_within_the_cap(self):
         rows, left = inline.comments(self.report(6, 3))
