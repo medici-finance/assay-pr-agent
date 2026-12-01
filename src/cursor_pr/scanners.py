@@ -318,6 +318,9 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, 
             baseline = []
         elif (entry.startswith((b"100644 blob ", b"100755 blob ")) and tool_for(old_path) == tool
               and check["source"] == "local"):
+            # The head as compared. It replaces the check only once a baseline is in hand.
+            current = {"findings": check["findings"], "profile": check.get("profile")}
+
             def rescan_head(expected=None):
                 # Scan the head again offline within the static-check budget. The rescan only aligns the
                 # snapshots: it is used only if it keeps every finding the head scan reported.
@@ -331,11 +334,11 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, 
                         or Counter((r["rule"], r["message"], r["line"]) for r in check["findings"])
                         - Counter((r["rule"], r["message"], r["line"]) for r in again["findings"])):
                     return False
-                check["findings"], check["profile"] = again["findings"], again["profile"]
+                current.update(findings=again["findings"], profile=again["profile"])
                 return True
 
             # A head scan without a profile: its refresh retry ran out of time, or another refresh raced it.
-            if not check.get("profile") and not rescan_head():
+            if not current["profile"] and not rescan_head():
                 continue
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -345,10 +348,11 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, 
                 continue
             # Another scan refreshed an advisory archive since the head was scanned: read both
             # revisions against the same snapshot.
-            if before.get("profile") != check["profile"] and (not before.get("profile")
-                                                              or not rescan_head(before["profile"])):
+            if before.get("profile") != current["profile"] and (not before.get("profile")
+                                                                or not rescan_head(before["profile"])):
                 continue
             baseline = before["findings"]
+            check["findings"], check["profile"] = current["findings"], current["profile"]
         else:
             # A CI artifact attests the head, but does not identify its rule set or advisory DB.
             continue

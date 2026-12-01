@@ -79,10 +79,13 @@ def hadolint_discovery(home, cwd):
 
 
 def executable(tool):
-    """The absolute path of the scanner the reviewer runs. The scan runs in another directory, so a
-    relative PATH entry is resolved here, once, for both the fingerprint and the command."""
-    found = shutil.which(tool)
-    return os.path.abspath(found) if found else None
+    """The absolute path of the scanner the reviewer runs, used for both the fingerprint and the command.
+
+    Only absolute PATH entries are searched: a relative or empty entry would resolve against whatever
+    directory the reviewer runs in, which can be a checkout of the change under review.
+    """
+    search = os.pathsep.join(entry for entry in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(entry))
+    return shutil.which(tool, path=search) or None
 
 
 def profile(tool, db, *, program=None):

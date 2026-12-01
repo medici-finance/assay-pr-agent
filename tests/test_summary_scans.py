@@ -771,12 +771,17 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         previous = os.getcwd()
         os.chdir(self.root)
         self.addCleanup(os.chdir, previous)
-        # A relative PATH entry resolves against the reviewer's directory, not the scan's.
-        with patch.dict(os.environ, {"PATH": "bin" + os.pathsep + str(self.root / "other") + os.pathsep
-                                     + os.environ["PATH"]}):
+        # A relative PATH entry is never searched: the reviewer's directory can be the change's checkout.
+        # The binary that is fingerprinted is the one that runs.
+        path = os.pathsep.join(("bin", "", ".", str(self.root / "other"), os.environ["PATH"]))
+        with patch.dict(os.environ, {"PATH": path}):
             result = scanners.local(self.root, self.head, "hadolint", DOCKER, self.root / "state" / "osv-db")
+            fingerprinted = scanners.scan_cache.profile("hadolint", self.root / "state" / "osv-db")
         self.assertEqual(result["state"], "complete")
-        self.assertEqual(result["findings"][0]["rule"], "bin")
+        self.assertEqual(result["findings"][0]["rule"], "other")
+        self.assertEqual(result["profile"], fingerprinted)
+        self.assertEqual(fingerprinted, scanners.scan_cache.profile(
+            "hadolint", self.root / "state" / "osv-db", program=str(self.root / "other" / "hadolint")))
 
     def test_a_symlink_replaced_by_a_regular_file_has_an_empty_baseline(self):
         (self.root / "link-target").write_text("FROM scratch\n")
@@ -876,6 +881,23 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
                 patch.object(scanners,"local",side_effect=AssertionError("no rescan without a profile")):
             scanners.compare_base({("osv-scanner",LOCK):head},[file],self.root,self.root,self.head,self.root,
                                   time.monotonic()+15, head=self.head)
+        self.assertEqual(head["comparison"], "unavailable")
+
+    def test_a_head_rescan_is_kept_only_with_a_baseline(self):
+        def advisory(name):
+            return dict(rule=name, line=None, message="fixturelib 1.0.0")
+        head = scanners.completed("osv-scanner",LOCK,"local",[advisory("PYSEC-1")])
+        again = dict(scanners.completed("osv-scanner",LOCK,"local",[advisory("PYSEC-1"),advisory("PYSEC-2")]),
+                     profile="snapshot")
+        timed_out = scanners.completed("osv-scanner",LOCK,"local",[])
+        timed_out["state"] = "could-not-check"
+        file = source.File(LOCK, "@@ -1 +1 @@\n-a\n+b\n", "modified")
+        with patch.object(scanners.scan_cache, "profile", return_value="snapshot"), \
+                patch.object(scanners,"local",side_effect=[again, timed_out]):
+            scanners.compare_base({("osv-scanner",LOCK):head},[file],self.root,self.root,self.head,self.root,
+                                  time.monotonic()+15, head=self.head)
+        self.assertEqual([r["rule"] for r in head["findings"]], ["PYSEC-1"])
+        self.assertNotIn("profile", head)
         self.assertEqual(head["comparison"], "unavailable")
 
     def test_native_hints_keep_an_interrupted_regular_review_retryable(self):
