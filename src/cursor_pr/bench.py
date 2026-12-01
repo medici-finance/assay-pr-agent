@@ -450,8 +450,9 @@ def review_env(mode, operator, state, shim_dir, native_scan_evidence=False):
     # The review's own Git reads ignore the operator's Git configuration, as the build of the case does.
     env.update(REVIEW_STATE_DIR=str(state), GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
     if native_scan_evidence:
-        # Set by the run's own option, never taken from the operator. The local scanners it starts read the
-        # advisory database already in the fresh state directory and download none.
+        # Set by the run's own option, never taken from the operator. The local scanners it starts download no
+        # advisory database, so OSV-Scanner, with none in the fresh state directory, checks nothing. Its
+        # advisories carry no line and never become hints in any case.
         env.update(REVIEW_NATIVE_SCAN_EVIDENCE="1", REVIEW_OSV_DOWNLOAD_DATABASES="0")
     if mode == "real":
         keys = set(providers.KEYS.values())
@@ -607,6 +608,10 @@ def run_case(case, label, stub, command, options, workdir, allowance):
         try:
             state = report.get("state")
             record.update(outcome=state if isinstance(state, str) and state else "failed", **observed(report))
+            if command == "regular" and any(row["name"] == "review" and row["state"] == "cached"
+                                            for row in record["passes"]):
+                # The review prompt was answered from the cache: a fresh call seen here was a later pass.
+                record["native_scan_evidence"]["first_prompt_hints"] = None
             if calls and record["estimated_input_tokens"] is None:
                 record["estimated_input_tokens"] = sum(call["estimated_input_tokens"] for call in calls)
             if len(calls) > record["model_invocations"]:

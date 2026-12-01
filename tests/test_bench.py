@@ -795,6 +795,23 @@ class NativeScanEvidenceTests(unittest.TestCase):
         self.assertEqual(record["native_scan_evidence"], {"setting": True, "first_prompt_hints": None})
         self.assertEqual(bench.scorecard([record])["regular"]["scanner_hints"]["first_prompt_unseen"], 1)
 
+    def test_a_cached_review_prompt_is_not_seen_through_a_later_fresh_pass(self):
+        def review():
+            # The review pass came from a reused cache; only its verification called the provider.
+            engine.invoke("verification prompt" + bench.EVIDENCE + "[]", None, {})
+            print(json.dumps({"state": "reviewed", "model_invocations": 1,
+                              "passes": [{"name": "review", "state": "cached"},
+                                         {"name": "verification", "state": "complete"}]}))
+            return 0
+
+        row = case("docker", source={"files": {"base": {"Dockerfile": "FROM a\n"}, "head": {"Dockerfile": "FROM b\n"}}})
+        with patch.object(cli, "main", side_effect=review), \
+                patch.object(engine, "invoke", return_value={"findings": [], "cursor_usage": None}):
+            record = bench.run_case(row, label("docker"), None, "regular", options(native_scan_evidence=True),
+                                    self.root, bench.Allowance(None))
+        self.assertEqual(len(record["calls"]), 1)
+        self.assertEqual(record["native_scan_evidence"], {"setting": True, "first_prompt_hints": None})
+
     def test_the_option_sets_only_the_hints_and_an_offline_advisory_database(self):
         operator = {"PATH": "/usr/bin", "HOME": "/home/x", "REVIEW_NATIVE_SCAN_EVIDENCE": "1",
                     "REVIEW_OSV_DOWNLOAD_DATABASES": "1", "REVIEW_HADOLINT_CONFIG": "/etc/h.yaml"}
