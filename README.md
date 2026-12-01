@@ -323,6 +323,52 @@ An automatic review refreshes its commands before recording the attempt, before 
 
 After a confirmed close, automatic reviews wait for a complete, verified read of the reopened conversation. Any preference command already present in that read could have preceded closure. The reply names the command to repost after the conversation has been checked. An undecided unsubscribe pauses automatic reviews until a newer confirmed command. A GitLab command from before the reopening that cannot be verified is tried three times after it; an unverified subscribe never holds the reopened change back, and after the third failure the command is dropped and the project default applies. GitLab preference checks run after ordinary review and shepherd work. Each pass shares one five-second deadline, and each verified note response is limited to 128 KiB. When verification runs out of time, the next poll can continue with other threads and notes. Preference replies can arrive on a later poll.
 
+#### Trusted submitters
+
+The trusted list is optional, and off unless you set it. It is one global filter on top of each project's own settings. `requester_ids` is untouched. A project's `auto_review.contributors` list is narrowed to the trusted authors on its forge installation. Only a project that lists no `contributors` takes the trusted list as its contributors, which is the one way the list starts automatic reviews, or subscriptions, where there were none. Agent loops working on this repository check the same list with `ci/trusted.py` before they act on an issue or pull request (see [AGENTS.md](AGENTS.md#trusted-submitters)). Without the list, nothing changes.
+
+The list is `REVIEW_TRUSTED_SUBMITTERS`, a comma-separated list of `login:numeric-id@installation` entries, for example `octocat:583231@github.com,jdoe:12@git.example.com:8443/gitlab`.
+
+- **The installation** is the forge's base URL without `https://`: the host in lowercase, then a port if it is not 443, then the path prefix the forge is served under, with no trailing slash. For a project it is the project URL less its `owner/project` path, so `https://git.example.com:8443/gitlab/acme/api` belongs to `git.example.com:8443/gitlab`, and `https://github.com/acme/api` to `github.com`.
+- **An entry applies only on its own installation.** An account ID means something only there, so two forges on one host, told apart by port or by path, are two installations with separate accounts.
+- **Older forms** (`github:login:id`, `github.com:login:id`) are refused, with a message saying what to write instead.
+- **The numeric ID is what the reviewer checks.** The login is for the people who read the list.
+
+With a list:
+
+- An automatic review also requires the change author to be on it for the project's installation, and this holds for subscribed changes too.
+- A project that omits `contributors` from `auto_review` takes the trusted list for its installation as its contributors. A project that lists them reviews only those that are also trusted on its installation, so the list never widens a project's own contributors. Without a list, a project without `contributors` gets no automatic reviews and no subscriptions, as before.
+- A list that is set but cannot be used trusts nobody, and automatic reviews stop until it is fixed. That covers a named file that is missing, unreadable or does not set the variable, an empty value and a malformed entry. The log says what is wrong, without quoting the entries, when the problem appears and again when it is fixed.
+- The list follows the change's author, not the author of each commit on the branch. Anyone who can push to a pull request's branch already has write access to the base repository, which trusts them, or to the author's fork, which is the author's own responsibility.
+- Manual requests are not affected. Listed requesters can still ask for `/review`, `/review-mid`, `/review-max`, `/security-review` and `/visual-review` on any author's change, and an author outside `requester_ids` still cannot start one.
+- For an agent loop, a trusted person admits an untrusted issue with a comment that is exactly `/admit`. A pull request is admitted for one head commit only: submit `/admit` as a review, which GitHub records against the head, or comment `/admit <full commit ID>`. A plain `/admit` comment does not admit a pull request. A later change, closing or reopening included, lapses the admission.
+- An automatic project that would review nobody is paused, not refused. That covers an `on-push` or `once-when-ready` project that omits `contributors` while there is no list, a list with no entry for its forge, an unusable list, or a contributors list with nobody on the trusted list. The reviewer still starts and still answers manual requests. Its other projects carry on. It logs one warning per paused project at startup, again when the reason changes or after an hour, and once when the project resumes. `/review status` on such a project says why its automatic reviews are paused, in a fixed sentence that names no host.
+
+Where the reviewer reads it:
+
+- The process environment wins.
+- Otherwise the file named by `REVIEW_TRUSTED_FILE`, an absolute path. Setting both is refused, and nobody is trusted.
+- Otherwise `.env` at the root of a source checkout, never the current directory. `.env` is git-ignored and left out of the image: copy [`.env.example`](.env.example), and never commit the list.
+
+The list is read again at every check, so a change to the file takes effect at the next poll without a restart. A list set in the environment changes only when the process restarts.
+
+- **Compose:** `compose.yaml` does not use the list. To opt in, put the one line `REVIEW_TRUSTED_SUBMITTERS=…` in `trusted/trusted.env` beside it, readable by the container's UID 10001, and add [`compose.trusted.yaml`](compose.trusted.yaml): `docker compose -f compose.yaml -f compose.trusted.yaml up -d`. That file mounts the `trusted/` directory read-only into the reviewer, which reads and validates the file itself. A malformed or duplicated line therefore trusts nobody. Because the directory is mounted, not the file, an edit takes effect at the next check without recreating the container, even one that replaces the file (`sed -i`, an editor's safe save). Removing the file also takes effect: nobody is trusted. `trusted/` is git-ignored, and Compose refuses to start if it is missing. The list is not passed through Compose's own variable interpolation, which would silently take the last of two assignments.
+- **Other deployments:** set `REVIEW_TRUSTED_SUBMITTERS` in the reviewer's environment, or mount a file and point `REVIEW_TRUSTED_FILE` at it. A value in the environment is read when the process starts, so a change needs the process restarted and, for a container, recreated.
+- **Kubernetes:** the bundled manifest does not use the list. To opt in, uncomment the `patches` lines in `k8s/kustomization.yaml`, which enable [`k8s/opt-in/trusted-submitters.yaml`](k8s/opt-in/trusted-submitters.yaml), apply, and create the Secret. With your own Kustomization, copy the patch into it instead, and set its namespace to yours.
+
+  ```sh
+  kubectl apply -k k8s
+  # The git-ignored .env sets REVIEW_TRUSTED_SUBMITTERS=octocat:583231@github.com. Only that line goes into
+  # the Secret, under the key trusted.env, so nothing else in .env reaches the cluster.
+  # The reviewer's own reader validates .env first: a duplicated or malformed line stops the recipe.
+  # Save .env without a byte-order mark, or grep misses a first-line assignment and the recipe stops.
+  python3 ci/trusted.py validate .env &&
+  line="$(grep -E '^[[:space:]]*(export[[:space:]]+)?REVIEW_TRUSTED_SUBMITTERS[[:space:]]*=' .env)" && test -n "$line" &&
+    kubectl -n pr-agent create secret generic pr-agent-trusted --from-literal=trusted.env="$line"
+  ```
+
+  The patch mounts the Secret as a file and points `REVIEW_TRUSTED_FILE` at it. Kubernetes updates a mounted Secret in place, so adding or removing an account takes effect within a minute or two, without a rollout. Once the patch is applied, a missing Secret means nobody is trusted for automatic reviews, so create it right after. The filter lives in your deployment configuration: a redeploy from a tree without the patch, a fresh checkout for example, removes it again without notice. Keep the change where you keep your other site settings.
+
 #### Review only what changed since the last automatic review
 
 Add `"scope": "delta"` to a project's `auto_review` to have each automatic review cover only what changed since the last complete automatic review of the change. The default, `"full"`, reviews the whole change every time, as before. A delta review sees less of the change at once, so it can miss a defect that only shows across files, and it repeats an earlier finding on an unchanged file even when a change elsewhere resolved it; a `/review` comment always reviews the whole change and is not affected by this setting.
@@ -478,6 +524,8 @@ Mount the checkout for each project read-only and a writable volume at `/state` 
 | `REVIEW_GITLAB_BASE_URL` | HTTPS GitLab installation URL, including optional port and path prefix. An entry in `REVIEW_PROJECTS` can specify `gitlab_base`. |
 | `REVIEW_GITLAB_CA_FILE`, `REVIEW_GITLAB_CRL_FILE` | Optional absolute paths to a PEM private CA bundle and PEM CRL. The corresponding variables without `_FILE` accept inline PEM. Supply the same paths to setup, sync and reviewer. |
 | `REVIEW_WITHHELD_IDENTIFIERS` | Optional comma-separated identifiers to block in comments on internal and public projects. |
+| `REVIEW_TRUSTED_SUBMITTERS` | Optional, off by default: a comma-separated `login:numeric-id@installation` list of trusted submitters, a global filter that narrows automatic reviews to their changes on top of each project's settings. See [Trusted submitters](#trusted-submitters). |
+| `REVIEW_TRUSTED_FILE` | Optional absolute path of a dotenv file that sets `REVIEW_TRUSTED_SUBMITTERS`, read at every check when the environment does not set it. A missing file trusts nobody. |
 | `REVIEW_PROJECTS` | JSON project list. Each entry has a forge, full HTTPS URL, checkout path, allowed human account IDs and optional `visibility` (`private` by default, `internal`, or `public`). Set the actual visibility to authorize posting on public or internal projects. |
 
 Interval settings, such as `REVIEW_POLL_SECONDS`, `REVIEW_POLL_IDLE_MAX_SECONDS`, `REVIEW_SYNC_SECONDS` and `REVIEW_QUALGEN_INTERVAL_SECONDS`, take at most 31536000 seconds (one year). Token counts, such as `REVIEW_MAX_INPUT_TOKENS` and `SHEPHERD_MAX_INPUT_TOKENS`, take at most 2^63-1, the largest integer SQLite stores. The settings page refuses a larger value, and a service started with one stops with a message naming the setting.
