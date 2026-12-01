@@ -1255,6 +1255,7 @@ def dispatch_review(project, state, jobs, job, runner, ack, *, allowed):
 
 
 def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None, *, setup_changed=lambda: False):
+    trusted.remember_configuration(state)  # a list that appeared while running applies from this cycle on
     if ack is not None:
         ack.settle(projects)
     queue = jobs.shepherd

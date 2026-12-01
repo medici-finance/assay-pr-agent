@@ -307,3 +307,15 @@ def note_configuration(state, environ=None):
             marker.unlink()
     except OSError:
         log.warning("Could not record whether %s is configured", NAME)
+
+
+def remember_configuration(state, environ=None):
+    """Each poll cycle: a list that appeared since startup is applied from now on, so remember it for the
+    next start too. Never warns: a list gone while running is noted at the next start. Once the marker
+    exists this is one stat, and the list is not read."""
+    marker = Path(state) / MARKER
+    try:
+        if not marker.exists() and pinned(environ)[_PINNED] != (None, None):
+            marker.touch()
+    except OSError:
+        pass  # said at startup if it fails there; a cycle is not the place to repeat it
