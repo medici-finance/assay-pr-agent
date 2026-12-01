@@ -261,10 +261,11 @@ def reader(checkout, head):
 
     `read(paths)` returns `{path: text}` for the paths it could read. Only blobs up to MAX_READ are read,
     and no more than READ_TOTAL bytes in all, taken in the order asked, so the same change always gets the
-    same files, without fetching. A checkout with its own `.git` is a repository: any git failure there
-    (a refusal such as `safe.directory`, a corrupt repository) raises. Any other checkout is one only if
-    git's own discovery finds a repository; when it does not, is refused there, or git is missing, the
-    reader gives nothing and the hunks are read on their own. A commit or file the checkout lacks gives
+    same files, without fetching. A host where git is missing or cannot run gives nothing, for any
+    checkout. A checkout with its own `.git` is a repository: any failure git reports there (a refusal
+    such as `safe.directory`, a corrupt repository) raises. Any other checkout is one only if git's own
+    discovery finds a repository; when it does not or is refused there, the reader gives nothing and the
+    hunks are read on their own. A commit or file the checkout lacks gives
     nothing, and reads that together take more than READ_TIMEOUT seconds raise; a raise leaves the
     walkthrough out rather than made from fewer files. Nothing depends on the wording of git's messages.
     """
@@ -287,7 +288,7 @@ def reader(checkout, head):
         try:
             git(None, "rev-parse", "--git-dir")
             return True
-        except (ReviewError, FileNotFoundError):  # Not found, refused there, or no git on this host.
+        except (ReviewError, OSError):  # Not found, refused there, or git missing or not runnable here.
             return False
 
     def read(paths):
@@ -298,8 +299,8 @@ def reader(checkout, head):
         try:
             rows = git("".join(f"{head}:{path}\n" for path in paths).encode(), "cat-file",
                        "--batch-check=%(objectname) %(objecttype) %(objectsize)").decode().split("\n")
-        except FileNotFoundError:
-            return {}  # No git on this host.
+        except OSError:
+            return {}  # Git missing or not runnable on this host.
         chosen, used = {}, 0
         for path, row in zip(paths, rows):
             parts = row.split()

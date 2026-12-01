@@ -620,6 +620,10 @@ class PlanTests(unittest.TestCase):
                 self.assertEqual(walkthrough.reader(tmp, head)(["sub/a.py"]), {})
                 # A checkout without its own `.git` asks git to find one: no git means no repository.
                 self.assertEqual(walkthrough.reader(Path(tmp, "sub"), head)(["sub/a.py"]), {})
+            # A git that is there but cannot run is no git, for either kind of checkout.
+            with patch.object(source.subprocess, "run", side_effect=PermissionError("git")):
+                self.assertEqual(walkthrough.reader(tmp, head)(["sub/a.py"]), {})
+                self.assertEqual(walkthrough.reader(Path(tmp, "sub"), head)(["sub/a.py"]), {})
 
     def test_reader_skips_a_blob_gone_between_its_two_reads(self):
         def git(args, *, data=None, timeout=None, env=None):
