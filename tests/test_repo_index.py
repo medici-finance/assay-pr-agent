@@ -973,14 +973,18 @@ class RepositoryIndexTest(unittest.TestCase):
             found = index.lookup(self.cache, head, ["payable", "payable_too"])
         self.assertEqual(found, [("a.py", 1, "definition"), ("b.py", 1, "definition")])
 
-    def test_a_stale_partial_clone_extension_needs_format_version_1(self):
+    def test_the_partial_clone_extension_counts_only_from_the_repositorys_own_config(self):
         self.commit(**{"a.py": "def payable(): pass\n"})
         args, env = index.local_git(self.repo)
-        self.git("config", "extensions.partialclone", "origin")
+        # Git honours it in a format-0 repository too (older Git wrote it there).
         self.git("config", "core.repositoryformatversion", "0")
-        self.assertFalse(index.partial_clone(args, env))
-        self.git("config", "core.repositoryformatversion", "1")
+        self.git("config", "extensions.partialclone", "origin")
         self.assertTrue(index.partial_clone(args, env))
+        self.git("config", "--unset", "extensions.partialclone")
+        # A user-level setting is not the repository's.
+        user = self.repo.parent / "user.gitconfig"
+        user.write_text("[extensions]\n\tpartialclone = origin\n")
+        self.assertFalse(index.partial_clone(args, env | {"GIT_CONFIG_GLOBAL": str(user)}))
 
     def test_a_null_checkout_is_never_queued_for_release(self):
         self.commit(**{"a.py": "def payable(): pass\n"})

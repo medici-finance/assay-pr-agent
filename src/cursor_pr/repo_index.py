@@ -276,16 +276,17 @@ def partial_clone(args, env, deadline=None):
         except subprocess.TimeoutExpired:
             check_deadline(deadline)
             raise ReviewError("Git configuration unavailable") from None
-    found = git("-z", "--name-only", "--get-regexp", r"^(extensions\.partialclone|remote\..*\.promisor)$")
+    # Git reads extensions from the repository's own config only, and honours this one at any
+    # repository format version (it predates version 1).
+    extension = git("--local", "--get", "extensions.partialclone")
+    if extension.returncode == 0:
+        return True
+    if extension.returncode != 1:
+        raise ReviewError("Git configuration unavailable")
+    found = git("-z", "--name-only", "--get-regexp", r"^remote\..*\.promisor$")
     if found.returncode not in (0, 1):
         raise ReviewError("Git configuration unavailable")
-    for name in filter(None, found.stdout.split(b"\0")):
-        if name == b"extensions.partialclone":
-            # Git honours extensions only from repository format version 1.
-            version = git("--type=int", "--get", "core.repositoryformatversion")
-            if version.returncode == 0 and version.stdout.strip() not in (b"", b"0"):
-                return True
-            continue
+    for name in set(filter(None, found.stdout.split(b"\0"))):
         # Every entry, not only the last: Git registers a promisor if any of them is true.
         values = git("--type=bool", "--get-all", os.fsdecode(name))
         if values.returncode == 0 and b"true" in values.stdout.split():
