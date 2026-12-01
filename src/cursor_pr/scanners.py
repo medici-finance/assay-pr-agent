@@ -432,17 +432,20 @@ def _hand_over(scratch, group):
         os.close(ready)
 
 
-def _abandoned(scratch, group):
+def _abandoned(scratch, group, waited=True):
     """The reviewer is gone, or the limit passed while scanners may still run: a helper outside the group
     removes the scratch directory once the group is gone, then the group is ended."""
     if _ending:
-        # Told again while it reaps a group it has already ended, as by SIGTERM from a reviewer that
-        # exits: nobody is kept waiting for the reaping. The directory is still handed over, since the
-        # reviewer that would remove it may be gone.
+        # Told again while it reaps a group it has already ended. The directory is handed over, since the
+        # reviewer that would remove it may be gone. If someone waits for this process, as a reviewer that
+        # exits does after its SIGTERM, it exits at once; if not (the reviewer is gone), the reaping
+        # goes on to its own bound.
         try:
             _hand_over(scratch, group)
         finally:
-            os._exit(1)
+            if waited:
+                os._exit(1)
+        return
     try:
         _hand_over(scratch, group)
     finally:
@@ -454,7 +457,7 @@ def _watch(parent, scratch, group):
     def watch():
         while os.getppid() == parent:
             time.sleep(0.1)
-        _abandoned(scratch, group)
+        _abandoned(scratch, group, waited=False)
 
     threading.Thread(target=watch, daemon=True).start()
 

@@ -1392,6 +1392,34 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
                               timeout=60)
         self.assertEqual(done.stdout.strip(), "closed", done.stderr)
 
+    def test_a_recovery_process_whose_reviewer_dies_while_it_reaps_goes_on_reaping(self):
+        # Fails when the watch thread's call exits at once like a SIGTERM's: nobody waits for this process
+        # then, and members still dying would be left unreaped.
+        marker = self.root / "orphaned"
+        script = ("import os, sys, time; sys.path.insert(0, sys.argv[1])\n"
+                  "from cursor_pr import scanners\n"
+                  "marker = sys.argv[2]\n"
+                  "def slow(group, deadline):\n"
+                  "    open(marker + '.reaping', 'w').close()\n"
+                  "    time.sleep(2)  # A member that dies slowly.\n"
+                  "    open(marker, 'w').close()\n"
+                  "scanners._reap_group = slow\n"
+                  "scanners._subreaper = lambda: None\n"
+                  "read, write = os.pipe()\n"
+                  "class Send:\n"
+                  "    fileno = staticmethod(lambda: write)\n"
+                  "    close = staticmethod(lambda: os.close(write))\n"
+                  "scanners._bounded_child(Send(), int, (), time.monotonic() + 60, marker + '.scratch', os.getppid())\n")
+        # The shell stands in for the reviewer, the recovery process's parent.
+        reviewer = subprocess.Popen(["sh", "-c", '"$0" -c "$1" "$2" "$3" & wait', sys.executable, script,
+                                     str(Path(__file__).resolve().parent.parent / "src"), str(marker)],
+                                    start_new_session=True)
+        self.addCleanup(lambda: (reviewer.poll() is None and reviewer.kill(), reviewer.wait()))
+        self.assertTrue(eventually(Path(str(marker) + ".reaping").exists, 60), "the recovery's process never reaped")
+        reviewer.kill()
+        reviewer.wait()
+        self.assertTrue(eventually(marker.exists, 10), "the reaping was cut short when the reviewer died")
+
     def test_a_recovery_ends_itself_when_the_reviewers_whole_group_is_killed(self):
         # The recovery's own process is in the reviewer's group and dies with it here, as when the poller
         # ends a supervisor's group at once: the worker sees it gone, ends the recovery's group and has
