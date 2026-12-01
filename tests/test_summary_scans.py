@@ -832,12 +832,16 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         head = dict(scanners.completed("osv-scanner",LOCK,"local",[advisory("PYSEC-1")]), profile="snapshot1")
         base = dict(scanners.completed("osv-scanner",LOCK,"local",[]), profile="snapshot2")
         file = source.File(LOCK, "@@ -1 +1 @@\n-a\n+b\n", "modified")
+        # A base revision distinct from the head, holding the same lockfile.
+        base_revision = subprocess.check_output(["git", "-C", str(self.root), "-c", "user.name=Test", "-c",
+            "user.email=t@example.org", "commit-tree", "HEAD^{tree}", "-m", "base"], text=True).strip()
         # Only the base is scanned; the head is never scanned again.
         with patch.object(scanners,"local",side_effect=[base]) as scan:
-            scanners.compare_base({("osv-scanner",LOCK):head},[file],self.root,self.root,self.head,self.root,
+            scanners.compare_base({("osv-scanner",LOCK):head},[file],self.root,self.root,base_revision,self.root,
                                   time.monotonic()+15)
         self.assertEqual(scan.call_count, 1)
-        self.assertEqual(scan.call_args.args[1], self.head)
+        self.assertEqual(scan.call_args.args[1], base_revision)
+        self.assertNotEqual(base_revision, self.head)
         self.assertEqual(head["comparison"], "unavailable")
         self.assertEqual((head["profile"], [r["rule"] for r in head["findings"]]), ("snapshot1", ["PYSEC-1"]))
 
@@ -851,10 +855,11 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         self.assertEqual(head["comparison"], "unavailable")
         self.assertEqual([r["rule"] for r in head["findings"]], ["PYSEC-1"])
 
-    def test_no_comparison_work_starts_after_the_deadline_whatever_step_was_slow(self):
+    def test_no_scan_starts_after_the_deadline_whatever_step_was_slow(self):
         def advisory(name):
             return dict(rule=name, line=None, message="fixturelib 1.0.0")
-        first, second = "a/requirements.txt", LOCK
+        # Compared in this order: a/, b/ (unprofiled), c/.
+        first, second = "a/requirements.txt", "c/requirements.txt"
         checks = {("osv-scanner", path): dict(scanners.completed("osv-scanner", path, "local", [advisory("PYSEC-1")]),
                                               profile="snapshot")
                   for path in (first, second)}

@@ -332,7 +332,8 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline):
                 continue
             baseline = before["findings"]
         else:
-            # A CI artifact attests the head, but does not identify its rule set or advisory DB.
+            # A CI artifact attests the head, but does not identify its rule set or advisory DB. A local
+            # head scan without a profile cannot be matched to a base scan either.
             continue
         def identity(row):
             # An advisory affecting the same dependency before and after a version bump is already present.
