@@ -94,6 +94,19 @@ class TierContextTests(unittest.TestCase):
         self.assertNotIn("Rejection details", context_text)
         self.assertNotIn("/review-dropped", context_text)
 
+    def test_a_comment_that_only_starts_with_a_review_command_is_conversation(self):
+        # Every exact command the poller accepts is a request, not conversation, padded or not.
+        commands = ["/review", "/review-regular", "/review-mid", "/review-max", "/review-dropped",
+                    "/review-dropped mid", "/review-dropped max", "/review subscribe", "/review unsubscribe",
+                    "/review status", "/visual-review", "/security-review", "/help"]
+        self.assertEqual(set(commands), set(discovery.COMMANDS))
+        notes = [{"body": command} for command in commands] + [{"body": f"  {command}\n"} for command in commands]
+        notes += [{"body": "/review missed the retry path in cache.py"}, {"body": "/review-max read the old base"},
+                  {"body": "Please look at the retry path."}]
+        self.assertEqual(context.earlier_comments(notes), "## Comment 1\n/review missed the retry path in cache.py\n\n"
+                                                          "## Comment 2\n/review-max read the old base\n\n"
+                                                          "## Comment 3\nPlease look at the retry path.")
+
     def test_verification_preserves_distinct_findings_at_the_same_location(self):
         issue = dict(path="app.py", line=1, end_line=1, title="First issue", message="First defect")
         other = dict(issue, title="Other issue", message="Different defect")
