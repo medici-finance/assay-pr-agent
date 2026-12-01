@@ -168,7 +168,7 @@ When a review cannot finish, the reviewer names the reason as one of a few fixed
 | `provider-quota` | The provider reports the account is out of credits, over its usage limit or has a billing problem. | The model provider reports this account is out of credits or over its usage limit. |
 | `provider-rate-limited` | The provider rate limited the call (429 or "rate limit"). | The model provider is rate limiting this account; try again later. |
 | `provider-timeout` | The model call ran past its time limit. | The model provider did not answer within the time limit. |
-| `monthly-allowance` | This deployment's own monthly input-token allowance is used up. | This deployment's monthly model allowance is used up. |
+| `monthly-allowance` | This deployment's own monthly input-token allowance is used up: the call's estimate is more than the installation or repository allowance has left this month. A refusal for any other reason (an invalid setting, an unreadable allowance ledger, an estimate that cannot be reserved) is `internal`, with that reason as its detail. | This deployment's monthly model allowance is used up. |
 | `repository-unavailable` | The local checkout or sync of the repository failed. | Assay PR Agent could not fetch the repository's code. |
 | `internal` | Anything else. | The generic text, as before. |
 
@@ -449,7 +449,7 @@ docker run --rm -it \
   -v review-state:/state -v /path/to/checkouts:/repos:ro assay-pr-agent setup
 ```
 
-Enter the projects, checkout paths inside the container, visibility, the GitHub or GitLab usernames (or numeric IDs) allowed to request reviews, and the responsible operator’s username. Setup looks the numeric account IDs up on the forge; GitLab lookups use the reviewer token. With both forges configured, enter the operator as `username:numeric-id`. Setup asks for the selected authentication method and credentials for the forges you selected. For GitHub, have the App ID, installation ID and private PEM ready. For GitLab, have the reviewer token ready. You can accept the defaults of 120 seconds between polls, 6,000 estimated input tokens per review, 12,000 per visual review and the selected CLI’s default model.
+Enter the projects, checkout paths inside the container, visibility, the GitHub or GitLab usernames (or numeric IDs) allowed to request reviews, and the responsible operator’s username. Setup looks the numeric account IDs up on the forge; GitLab lookups use the reviewer token. If a lookup cannot be done, because the forge is limiting requests, is unavailable or refuses the token, setup says so instead of calling the account unknown; enter the numeric ID instead. With both forges configured, enter the operator as `username:numeric-id`. Setup asks for the selected authentication method and credentials for the forges you selected. For GitHub, have the App ID, installation ID and private PEM ready. For GitLab, have the reviewer token ready. You can accept the defaults of 120 seconds between polls, 6,000 estimated input tokens per review, 12,000 per visual review and the selected CLI’s default model.
 
 For each credential, choose **paste** to enter it with terminal echo disabled, **import** to copy a readable file into the volume, or **mount** to keep using an external file. For import or mount, add the source volume to the setup command (for example, `-v /path/to/secrets:/run/secrets:ro`) and enter the file’s absolute path **inside** the container. With **mount**, provide the same file path when running the service. With **import**, the source mount is only needed during setup.
 
@@ -693,7 +693,7 @@ The request adds about a hundred input tokens to the first pass and stays within
 
 ### Monthly input allowances
 
-Set `REVIEW_MONTHLY_INPUT_TOKENS` in the reviewer environment to cap estimated input tokens across each configured forge installation. An optional positive `monthly_input_tokens` on a project entry adds a repository allocation inside that limit. Keep one persistent reviewer state volume per set of installations. The allowance resets on the first day of each UTC month.
+Set `REVIEW_MONTHLY_INPUT_TOKENS` in the reviewer environment to cap estimated input tokens across each configured forge installation. An optional positive `monthly_input_tokens` on a project entry adds a repository allocation inside that limit. Keep one persistent reviewer state volume per set of installations. The allowance resets on the first day of each UTC month. The poller refuses to start when `REVIEW_MONTHLY_INPUT_TOKENS` is set to anything Python's `int()` does not read as an integer from 1 to 2^63-1 (`1e6` and `1.5` are refused; write `1000000`).
 
 Each fresh provider call reserves its full estimated prompt before it starts, within both applicable allowances. Cache hits use no new allowance. Interrupted or failed calls keep their reservation. The report identifies passes skipped for the monthly limit. The allowance measures estimated input tokens rather than provider invoices, and estimation requests make no reservation.
 
