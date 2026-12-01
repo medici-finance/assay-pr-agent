@@ -411,19 +411,21 @@ def _end_group(group):
     os._exit(1)
 
 
-def _hand_over(scratch, group):
+def _hand_over(scratch, group, held=()):
     """Fork a helper outside the group that removes the scratch directory once the group is gone, and
-    wait for it to be out of the group, 1 s at most."""
+    wait for it to be out of the group, 1 s at most. The helper closes the descriptors in held."""
     with contextlib.suppress(OSError):
         ready, told = os.pipe()
         if os.fork() == 0:
             try:
-                # Nothing else of the recovery's is held: the result pipe above all, so that the reviewer
-                # sees it close when the recovery ends and does not wait for this helper.
-                os.closerange(3, told)
-                os.closerange(told + 1, os.sysconf("SC_OPEN_MAX"))
                 os.setsid()
                 os.write(told, b"x")  # Out of the group: a kill of the group cannot reach it now.
+                # Not the result pipe: the reviewer must see it close when the recovery ends, not when
+                # this helper does. Only the named descriptors, which takes no time whatever the limit.
+                for fd in held:
+                    if fd != told:
+                        with contextlib.suppress(OSError):
+                            os.close(fd)
                 _remove_after_group(scratch, group)
             finally:
                 os._exit(0)
@@ -432,7 +434,7 @@ def _hand_over(scratch, group):
         os.close(ready)
 
 
-def _abandoned(scratch, group, waited=True):
+def _abandoned(scratch, group, waited=True, held=()):
     """The reviewer is gone, or the limit passed while scanners may still run: a helper outside the group
     removes the scratch directory once the group is gone, then the group is ended."""
     if _ending:
@@ -441,23 +443,23 @@ def _abandoned(scratch, group, waited=True):
         # exits does after its SIGTERM, it exits at once; if not (the reviewer is gone), the reaping
         # goes on to its own bound.
         try:
-            _hand_over(scratch, group)
+            _hand_over(scratch, group, held)
         finally:
             if waited:
                 os._exit(1)
         return
     try:
-        _hand_over(scratch, group)
+        _hand_over(scratch, group, held)
     finally:
         _end_group(group)
 
 
-def _watch(parent, scratch, group):
+def _watch(parent, scratch, group, held=()):
     """End the recovery as soon as this process's parent is gone."""
     def watch():
         while os.getppid() == parent:
             time.sleep(0.1)
-        _abandoned(scratch, group, waited=False)
+        _abandoned(scratch, group, waited=False, held=held)
 
     threading.Thread(target=watch, daemon=True).start()
 
@@ -514,7 +516,7 @@ def _recovery_work(send, work, args, scratch, group):
     """The recovery's worker, in the group: it runs work(*args) and writes the result. Its temporary files
     go to an unpredictable directory the reviewer named. It never returns."""
     try:
-        _watch(group, scratch, group)  # The group is named by the process ID of the worker's parent.
+        _watch(group, scratch, group, (send.fileno(),))  # The group is named by the process ID of the worker's parent.
         os.mkdir(scratch, 0o700)
         os.environ["TMPDIR"] = scratch
         tempfile.tempdir = scratch

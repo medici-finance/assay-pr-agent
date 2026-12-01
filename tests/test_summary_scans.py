@@ -1380,17 +1380,19 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         # helper, up to 10 s, instead of seeing the recovery end.
         group = subprocess.Popen(["sleep", "8"], start_new_session=True)
         self.addCleanup(lambda: (group.poll() is None and group.kill(), group.wait()))
+        answer = self.root / "helper.answer"
         script = ("import os, select, sys; sys.path.insert(0, sys.argv[1])\n"
                   "from cursor_pr import scanners\n"
                   "read, write = os.pipe()\n"
-                  "scanners._hand_over(sys.argv[2], int(sys.argv[3]))\n"
+                  "scanners._hand_over(sys.argv[2], int(sys.argv[3]), (write,))\n"
                   "os.close(write)\n"
                   "ready = select.select([read], [], [], 4)[0]\n"
-                  "print('closed' if ready and os.read(read, 1) == b'' else 'held')\n")
+                  "open(sys.argv[4], 'w').write('closed' if ready and os.read(read, 1) == b'' else 'held')\n")
+        # No pipe for its output: the helper keeps the standard descriptors.
         done = subprocess.run([sys.executable, "-c", script, str(Path(__file__).resolve().parent.parent / "src"),
-                               str(self.root / "helper.scratch"), str(group.pid)], capture_output=True, text=True,
-                              timeout=60)
-        self.assertEqual(done.stdout.strip(), "closed", done.stderr)
+                               str(self.root / "helper.scratch"), str(group.pid), str(answer)],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+        self.assertEqual((done.returncode, answer.read_text()), (0, "closed"))
 
     def test_a_recovery_process_whose_reviewer_dies_while_it_reaps_goes_on_reaping(self):
         # Fails when the watch thread's call exits at once like a SIGTERM's: nobody waits for this process
