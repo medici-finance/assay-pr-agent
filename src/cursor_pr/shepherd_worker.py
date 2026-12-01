@@ -20,7 +20,7 @@ from . import buildinfo, failures, gitlab_tls, providers, receipt, shepherd_beha
 from .setting_references import repeated_notice, resolved_groups
 from .config import load_config
 from .credentials import private_directory, durable_private_file, validate_token
-from .setup import max_input_tokens, state_dir
+from .setup import max_input_tokens, saved_integer, state_dir
 from .shepherd_evidence import FIELDS, complete_review, corroborated, open_policy_findings
 from .shepherd_forge import Budget, Forge, Handoff
 from .shepherd_git import Workspace
@@ -583,8 +583,14 @@ def main():
     args = parser.parse_args()
     if args.recheck and not all(positive(n) for n in args.recheck):
         parser.error("--recheck expects positive GitHub change and adoption comment IDs")
-    directory = private_directory(os.environ["SHEPHERD_STATE_DIR"])
     state = state_dir()
+    if not (args.once or args.recheck):
+        # Only the continuous loop waits; a single poll or a recheck never reads the interval.
+        try:
+            interval = saved_integer(state, "REVIEW_POLL_SECONDS", 120)
+        except ValueError as err:
+            parser.exit(2, f"Shepherd configuration: {err}\n")
+    directory = private_directory(os.environ["SHEPHERD_STATE_DIR"])
     project = load_config(state)[os.environ["SHEPHERD_PROJECT"]]
     prefix = os.environ["SHEPHERD_BRANCH_PREFIX"]
     if not prefix.endswith("/") or prefix.startswith("/") or prefix == "refs/heads/":
@@ -663,7 +669,7 @@ def main():
                     raise
             if args.once:
                 break
-            time.sleep(max(1, int(os.getenv("REVIEW_POLL_SECONDS", "120"))))
+            time.sleep(interval)
 
 
 if __name__ == "__main__":
