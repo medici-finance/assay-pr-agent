@@ -248,10 +248,11 @@ def import_paths(path, spec, hint=""):
         module = spec[dots:].replace(".", "/")
         if dots:
             package = posixpath.normpath(posixpath.join(posixpath.dirname(path), *([".."] * (dots-1))))
+            if package == ".." or package.startswith("../"):
+                return []  # More dots than the importer has directories: no path in the repository.
             roots = [posixpath.normpath(posixpath.join(package, module))] if module else [package]
         else:
             roots = [module, "src/" + module]
-        roots = [root for root in roots if not root.startswith(("../", "/")) and root != ".."]
 
         def files(root, forms):
             return [(posixpath.normpath(root + form) if root != "." else form.lstrip("/")) for form in forms]
@@ -307,31 +308,25 @@ def import_paths(path, spec, hint=""):
 def defining_line(parsed, hint):
     """The line that binds the imported name at the top level, or None.
 
-    Python: a module-level def, class or assignment. JS/TS: only an explicit export of exactly this
-    name. Anything else (a non-exported function, a default export, an alias) is what a broken
-    import looks like, so nothing is shown for it."""
+    Python: the module's one binding of the name (a def, a class, an assignment), also when it sits
+    in an if or a try. JS/TS: only an explicit export of exactly this name. Anything else (a
+    non-exported function, a default export, an alias) is what a broken import looks like, so
+    nothing is shown for it."""
     if parsed is None or not hint:
         return None
     if parsed.python:
-        found = []
-        for node in parsed.tree.body:
-            if isinstance(node, (ast.Import, ast.ImportFrom)) and any(
-                    (alias.asname or alias.name.split(".")[0]) == hint for alias in node.names):
-                found.append(None)  # A re-import rebinds it: which binding wins is not this line's.
-            if isinstance(node, SCOPES) and node.name == hint and not any(
-                    dotted_tail(item) == "overload" for item in node.decorator_list):
-                found.append(node.lineno)
-                continue
-            # A bare annotation (helper: Callable) binds nothing at runtime.
-            targets = (node.targets if isinstance(node, ast.Assign)
-                       else [node.target] if isinstance(node, ast.AnnAssign) and node.value is not None
-                       else [node.name] if isinstance(node, getattr(ast, "TypeAlias", ())) else [])
-            names = [item for target in targets
-                     for item in (target.elts if isinstance(target, (ast.Tuple, ast.List)) else [target])]
-            if any(isinstance(item, ast.Name) and item.id == hint for item in names):
-                found.append(node.lineno)
-        # Bound once: that line. Bound again (a second def, charge = wrap(charge), a re-import): ambiguous.
-        return found[0] if len(found) == 1 else None
+        if "bound" not in parsed.__dict__:
+            parsed.bound = scope_bindings(parsed.tree)
+        # A bare annotation (helper: Callable) binds nothing at runtime, and an overload only declares.
+        found = [node for node in parsed.bound.get(hint, ())
+                 if not (isinstance(node, ast.AnnAssign) and node.value is None)
+                 and not (isinstance(node, SCOPES) and any(dotted_tail(item) == "overload" for item in node.decorator_list))]
+        # Bound once: that line. Bound again (a second def, charge = wrap(charge), a fallback in a try),
+        # re-imported, or followed by a star import: which binding wins is not this line's.
+        if len(found) != 1 or isinstance(found[0], ast.alias) or any(
+                alias.lineno > found[0].lineno for alias in parsed.bound.get("*", ())):
+            return None
+        return found[0].lineno
     for node in parsed.tree.root_node.named_children:
         if node.type != "export_statement":
             continue
@@ -555,22 +550,23 @@ def scope_bindings(scope):
 def with_scopes(tree):
     """Each node with the binding maps that resolve its names, innermost first.
 
-    A class body sees its own names; the functions inside it do not."""
+    A class body sees its own names, and so do the decorators and defaults of its methods; the
+    bodies of the functions, lambdas and comprehensions inside it do not."""
     module = scope_bindings(tree)
-    stack = [(child, (module,)) for child in tree.body]
+    stack = [(child, (module,), (module,)) for child in tree.body]
     while stack:
-        node, envs = stack.pop()
+        node, envs, outer = stack.pop()  # outer: the scopes a function defined here closes over, which no class body is.
         yield node, envs
         if isinstance(node, (*FUNCTIONS, ast.Lambda)):
-            inner = (scope_bindings(node),) + envs
+            inner = (scope_bindings(node),) + outer
             body = {id(item) for item in (node.body if isinstance(node.body, list) else [node.body])}
-            for child in ast.iter_child_nodes(node):
-                stack.append((child, inner if id(child) in body else envs))  # Decorators and defaults run outside.
+            for child in ast.iter_child_nodes(node):  # Decorators and defaults run where the def is.
+                stack.append((child, inner, inner) if id(child) in body else (child, envs, outer))
         elif isinstance(node, ast.ClassDef):
-            own = (scope_bindings(node),) + envs
+            own = (scope_bindings(node),) + outer
             body = {id(item) for item in node.body}
             for child in ast.iter_child_nodes(node):
-                stack.append((child, envs if isinstance(child, SCOPES) or id(child) not in body else own))
+                stack.append((child, own if id(child) in body else envs, outer))
         elif isinstance(node, EXPRESSION_SCOPES[1:]):
             # A comprehension's targets are its own: [load() for load in loaders] calls the loop variable.
             targets = {}
@@ -578,15 +574,16 @@ def with_scopes(tree):
                 for item in ast.walk(generator.target):
                     if isinstance(item, ast.Name):
                         targets.setdefault(item.id, []).append(item)
-            inner = (targets,) + envs
+            inner = (targets,) + outer
             for index, generator in enumerate(node.generators):
-                stack.append((generator.iter, envs if index == 0 else inner))  # The first iterable runs outside.
-                stack.append((generator.target, inner))
-                stack.extend((condition, inner) for condition in generator.ifs)
-            stack.extend((child, inner) for child in (getattr(node, "elt", None), getattr(node, "key", None),
-                                                      getattr(node, "value", None)) if child is not None)
+                # The first iterable runs outside.
+                stack.append((generator.iter, envs, outer) if index == 0 else (generator.iter, inner, inner))
+                stack.append((generator.target, inner, inner))
+                stack.extend((condition, inner, inner) for condition in generator.ifs)
+            stack.extend((child, inner, inner) for child in (getattr(node, "elt", None), getattr(node, "key", None),
+                                                             getattr(node, "value", None)) if child is not None)
         else:
-            stack.extend((child, envs) for child in ast.iter_child_nodes(node))
+            stack.extend((child, envs, outer) for child in ast.iter_child_nodes(node))
 
 
 def resolve(envs, name):
@@ -650,20 +647,19 @@ def call_lines(parsed, name, source):
         or a method of that name is another function. Elsewhere it must be imported under that very
         name from the source (from config import load, not import reload as load). A chain's root
         must be an import of the source module itself.
-        Judged once per binding list: a name bound and called thousands of times is not rescanned.
-        The lists stay alive in the file's cached call sites, so an id names one list throughout."""
-        key = id(bindings), rest
-        if key not in verdicts:
-            if rest is None and parsed.path == source:
-                verdicts[key] = all(isinstance(item, FUNCTIONS) and id(item) in top for item in bindings)
-            else:
-                modules = [imported_module(item, parsed.path, parents) if isinstance(item, ast.alias) else None
-                           for item in bindings]
-                verdicts[key] = all(module is not None and (
-                    module + rest in own if rest is not None
-                    else item.name.rsplit(".", 1)[-1] == name and module.rsplit(".", 1)[0] in own)
-                    for item, module in zip(bindings, modules))
-        return verdicts[key]
+        Read once per binding list: a name bound thousands of times is not rescanned for each call
+        or each chain through it. The lists stay alive in the file's cached call sites, so an id
+        names one list throughout."""
+        if id(bindings) not in verdicts:
+            modules = [imported_module(item, parsed.path, parents) if isinstance(item, ast.alias) else None
+                       for item in bindings]
+            verdicts[id(bindings)] = set(modules), (
+                all(isinstance(item, FUNCTIONS) and id(item) in top for item in bindings) if parsed.path == source
+                else all(module is not None and item.name.rsplit(".", 1)[-1] == name and module.rsplit(".", 1)[0] in own
+                         for item, module in zip(bindings, modules)))
+        modules, bare = verdicts[id(bindings)]
+        # Every module the root may be, followed by the rest of the chain, must be a name of the source.
+        return bare if rest is None else modules <= {module.removesuffix(rest) for module in own if module.endswith(rest)}
     found = set()
     for node, envs in sites:
         function = node.func
@@ -822,7 +818,7 @@ class Blobs:
                       if valid_sha(base) else []}
         self.deadline = deadline
         self.env = dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_NO_REPLACE_OBJECTS="1")
-        self.listed, self.texts, self.parsed_files = {}, {}, {}
+        self.listed, self.texts, self.parsed_files, self.failed = {}, {}, {}, {}
 
     def git(self, root, *args):
         remaining = 30 if self.deadline is None else self.deadline - time.monotonic()
@@ -837,6 +833,8 @@ class Blobs:
         if not paths:
             return {}  # ls-tree with no path would list the whole root.
         if key not in self.listed:
+            if side in self.failed:
+                raise self.failed[side]  # Asked once. Nothing on that side is then read as absent.
             error = None
             for root, revision in self.roots[side]:
                 try:
@@ -859,7 +857,7 @@ class Blobs:
                 break
             else:
                 if error is not None:
-                    self.roots[side] = []  # No checkout has this revision: later reads fail without git.
+                    self.failed[side] = error  # No checkout has this revision: later reads fail without git.
                     raise error
                 self.listed[key] = {}
         return self.listed[key]
@@ -1080,6 +1078,18 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
             callers[target, term, source] = (call_lines(parsed, term, source), parsed)
         return callers[target, term, source]
 
+    def shadowed(target, source):
+        """Whether a module nearer the caller answers to a name the source is imported by: services/b/app/config.py
+        for a caller in services/b of app.config, when the function changed in services/a/app/config.py."""
+        names = [name.replace(".", "/") for name in module_names(source)]
+        parent, near = posixpath.dirname(target), []
+        for _ in range(32):
+            near.extend(posixpath.join(parent, name) + form for name in names for form in (".py", "/__init__.py"))
+            if not parent:
+                break
+            parent = posixpath.dirname(parent)
+        return any(path != source for path in entries(near))
+
     def related(kind, source, term):
         is_route = kind == "route"
         words = IDENTIFIER.findall(term) if is_route else [term]
@@ -1107,12 +1117,14 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
             added = getattr(locations, "added", ())
             if anchors.get(path) or not added or not eligible(path):
                 continue
-            called = None if is_route else calls(path, term, source)[0]
             for number, text in locations.items():
                 if time.monotonic() >= deadline:
                     return  # A lockfile of a million lines is not read to its end.
                 # Checked as it would be shown, so lines that only mention the name take no candidate slot.
-                if number in added and (pattern.search(text) if is_route else number in called) and fresh(path, number):
+                # A file is read and parsed only once one of its changed lines spells the function's name.
+                if (number in added and (pattern.search(text) if is_route
+                                         else term in text and number in calls(path, term, source)[0])
+                        and fresh(path, number)):
                     yield path, number
         terms = [max(words, key=len)]
         broad = ("text",) if is_route else ("reference", "text")
@@ -1157,9 +1169,10 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
                         target, blob = next(iter(found.items()))
                         # Kept even when empty: an empty file still exists. None: outside --path or unreadable.
                         text = blobs.text(blob) if blob and readable(target) else None
-                        parsed = blobs.parsed(target)[1] if text is not None else None
-                        # A group naming the imported module binds the module itself: show its first line.
-                        number = None if names_module else defining_line(parsed, hint)
+                        # A group naming the imported module binds the module itself: its first line is
+                        # shown, and it is not parsed.
+                        parsed = blobs.parsed(target)[1] if text is not None and not names_module else None
+                        number = defining_line(parsed, hint)
                         resolved.append((target, text, number, names_module, parsed))
                 # A submodule of that name beside the parent is ambiguous when the parent is a module
                 # file (pkg.py is what loads, not the pkg/ directory) or mentions the name at all
@@ -1200,7 +1213,7 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
                             break
                     else:
                         lines, parsed = calls(target, term, path)
-                        if number in lines:
+                        if number in lines and not shadowed(target, path):
                             add("Possible caller", target, number, parsed.lines[number-1])
                             break
         except (ReviewError, subprocess.SubprocessError, OSError, UnicodeError, ValueError, IndexError):
