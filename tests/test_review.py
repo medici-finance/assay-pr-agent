@@ -304,6 +304,7 @@ class ReviewTest(unittest.TestCase):
                      "reason": "Could not read a valid Go analysis report"}
         no_line = {k: v for k, v in row.items() if k != "line"}
         for malformed in [[value], "report", dict(value, findings=["x"]), dict(value, findings=[no_line]),
+                          dict(value, findings=[no_line], totals={}),
                           dict(value, findings=[dict(row, disposition=["new"])]), dict(value, findings={"x": 1}),
                           dict(value, coverage=["s"])]:
             with self.subTest(malformed=malformed):

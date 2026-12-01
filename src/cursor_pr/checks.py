@@ -51,6 +51,12 @@ def import_go_report(value, head, *, repository=None):
             or not all(isinstance(row, dict) and isinstance(row.get("disposition"), str) for row in rows)
             or not isinstance(coverage, list) or not all(isinstance(scan, dict) for scan in coverage)):
         return unreadable
+    findings = [{key: row.get(key) for key in ("path", "line", "rule", "analyzer", "disposition")}
+                for row in rows if row["disposition"] in ("new", "worsened")]
+    if any(type(f["line"]) is not int or f["line"] < 1
+           or any(not isinstance(f[k], str) or not f[k] for k in ("path", "rule", "analyzer"))
+           for f in findings):
+        return unreadable
     if (type(value.get("expected_scans")) is not int or len(coverage) != value["expected_scans"]
             or any(scan.get("state") != "complete" for scan in coverage)):
         return incomplete
@@ -65,12 +71,6 @@ def import_go_report(value, head, *, repository=None):
     if (value.get("totals") != counts or value.get("exit_code") != int(failed)
             or value.get("gate") != ("fail" if failed else "pass")):
         return incomplete
-    findings = [{key: row.get(key) for key in ("path", "line", "rule", "analyzer", "disposition")}
-                for row in rows if row["disposition"] in ("new", "worsened")]
-    if any(type(f["line"]) is not int or f["line"] < 1
-           or any(not isinstance(f[k], str) or not f[k] for k in ("path", "rule", "analyzer"))
-           for f in findings):
-        return unreadable
     return {"tool": "go-analysis", "state": "complete", "findings": findings}
 
 
