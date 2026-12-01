@@ -68,7 +68,7 @@ class AccountTests(unittest.TestCase):
         self.assertEqual([(c.url.host, c.url.path) for c in calls], [("api.github.com", "/users/torvalds")])
 
     def test_github_lookup_rejects_unknown_or_non_user_accounts(self):
-        for payload in ({"message": "Not Found"}, {"id": 1, "type": "Organization"}, {"id": "1", "type": "User"}):
+        for payload in ({"message": "Not Found"}, {"id": 1, "type": "Organization"}):
             with self.subTest(payload=payload):
                 accounts.cache.clear()
                 _, stop = serve(404 if "message" in payload else 200, payload)
@@ -97,7 +97,15 @@ class AccountTests(unittest.TestCase):
              {"X-RateLimit-Remaining": "0"}),
             ("github", 403, {"message": "You have exceeded a secondary rate limit."}, "GitHub is limiting requests",
              {"Retry-After": "60", "X-RateLimit-Remaining": "4999"}),
+            ("github", 403, {"message": "You have exceeded a secondary rate limit. Please wait a few minutes before you try again.",
+                             "documentation_url": "https://docs.github.com/rest/overview/rate-limits-for-the-rest-api#about-secondary-rate-limits"},
+             "GitHub is limiting requests", {"X-RateLimit-Remaining": "4999"}),
+            ("github", 403, {"message": "Forbidden",
+                             "documentation_url": "https://docs.github.com/rest/overview/rate-limits-for-the-rest-api#about-secondary-rate-limits"},
+             "GitHub is limiting requests"),
             ("github", 403, {"message": "Forbidden"}, r"^GitHub refused the username lookup\. Enter"),
+            ("github", 200, {"id": "1", "type": "User"}, "GitHub gave an unexpected answer"),
+            ("gitlab", 200, [{"id": "7", "username": "alice"}], "GitLab gave an unexpected answer"),
             ("github", 200, [1], "GitHub gave an unexpected answer"),
             ("github", 200, {"message": "Please sign in to the proxy"}, "GitHub gave an unexpected answer"),
             ("github", 200, "<html>proxy sign-in</html>", "GitHub gave an unexpected answer"),
