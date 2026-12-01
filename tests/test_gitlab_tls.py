@@ -160,6 +160,11 @@ class CertificateBundleTests(unittest.TestCase):
         self.assertNotIn("Issuer", value)
         self.assertNotIn("trailing", value)
 
+    def test_spaces_inside_a_base64_line_are_accepted(self):
+        lines = self.pem["root"].splitlines()
+        lines[1] = lines[1][:10] + " \t" + lines[1][10:]
+        self.assertEqual(self.stored("\n".join(lines))[1], [self.der["root"]])
+
     def test_crlf_line_endings_are_accepted(self):
         value, loaded = self.stored(self.pem["root"].replace("\n", "\r\n"))
         self.assertEqual(loaded, [self.der["root"]])
@@ -189,6 +194,9 @@ class CertificateBundleTests(unittest.TestCase):
                        "-----BEGIN CERTIFICATE-----" + body + "-----END CERTIFICATE-----",
                        self.pem["root"].replace("-----\n", "----- trailing\n", 1),
                        self.pem["root"].replace("-----BEGIN", "x -----BEGIN"),
+                       *("# retired CA:" + sep + "-----BEGIN CERTIFICATE-----" + sep + body + sep + "-----END CERTIFICATE-----\n"
+                         + self.pem["root"] for sep in ("\u2028", "\x0c", "\x0b", "\x85", "\x1c")),
+                       self.pem["root"].replace("\n", "\x0c\n", 2),
                        self.pem["root"] + "-----END CERTIFICATE-----\n"):
             with self.subTest(bundle=bundle[:60]), self.assertRaisesRegex(ValueError, "Expected PEM CERTIFICATE data"):
                 gitlab_tls.validate(gitlab_tls.CA, bundle)

@@ -31,15 +31,15 @@ def certificates(pem):
     # Each marker must be alone on its line and a block may hold only base64 lines. Any other
     # line that mentions a marker (a private key, a commented-out certificate) refuses the input.
     bodies, body = [], None
-    for line in pem.splitlines():
-        text = line.strip()
+    for line in pem.split("\n"):  # as OpenSSL reads PEM: str.splitlines() also breaks at \f, \u2028 and more
+        text = line.strip(" \t\r")
         if body is None and text == "-----BEGIN CERTIFICATE-----":
             body = []
         elif body is not None and text == "-----END CERTIFICATE-----":
             bodies.append("".join(body))
             body = None
-        elif body is not None and re.fullmatch(r"[A-Za-z0-9+/=]*", text):
-            body.append(text)
+        elif body is not None and re.fullmatch(r"[A-Za-z0-9+/= \t]*", text):
+            body.append(re.sub(r"[ \t]", "", text))
         elif body is not None or "-----BEGIN" in line or "-----END" in line:
             raise ValueError("Expected PEM CERTIFICATE data")
     if body is not None or not bodies:
