@@ -872,21 +872,42 @@ class F1Tests(unittest.TestCase):
                     nav.patch_shape("x.py", seconds=0.2)
             self.assertEqual(nav.shape_failures, {"x.py"})
 
-    def test_reported_paths_name_the_real_file_when_they_can(self):
-        self.assertEqual(f1.reported("dir\\file.py"), "dir\\file.py")
-        self.assertEqual(f1.reported(os.fsdecode(b"caf\xe9.py")), "caf\\xe9.py")
-        with contextlib.closing(self.two_file_change()) as nav:
-            item = dict(file="x.py", start_line=3, end_line=3, message="m", severity="high",
-                        changed_file="src\\util.py", changed_line=7)
-            self.assertEqual(len(f1.validated([item], nav)[0]), 1)
-            calls = []
-            def shape(path, seconds=f1_navigator.SHAPE_SECONDS):
-                calls.append(seconds)
-                return (frozenset(), frozenset(), False)
-            nav.shapes.clear()
-            with patch.object(nav, "patch_shape", shape):
-                f1_navigator.coverage(nav, [{"path": "x.py", "column": 1, "rows": [[1, None, True]]}])
-            self.assertEqual(calls, [f1_navigator.SHAPE_SECONDS])
+    def test_one_path_form_and_unanchored_publication(self):
+        from cursor_pr import forge_status, inline
+        self.add_raw(b"dir\\file.py", b"backslash\n")
+        self.add_raw(b"caf\xe9.py", b"latin\n")
+        self.git("commit", "-qm", "names a forge cannot take")
+        with contextlib.closing(f1_navigator.Navigator(self.repo, self.base, self.git("rev-parse", "HEAD"),
+                                                      str(self.root))) as nav:
+            def item(name):
+                return dict(file=name, start_line=1, end_line=1, message="m", severity="high",
+                            changed_file=name, changed_line=1)
+            # The escaped name goes to the navigator unchanged: it is decoded once, not twice.
+            findings, dropped = f1.validated([item("dir\\\\file.py"), item("caf\\xe9.py"), item("x.py")], nav)
+            self.assertEqual(dropped, [])
+            self.assertEqual([(f["path"], f.get("anchored", True)) for f in findings],
+                             [("dir\\\\file.py", False), ("caf\\xe9.py", False), ("x.py", True)])
+        value = {"findings": [dict(f, title="Regression") for f in findings]}
+        rows, left = inline.comments(value)
+        self.assertEqual(([row[0] for row in rows], left), (["x.py"], 2))
+        self.assertEqual([row["path"] for row in forge_status.annotation_rows(value["findings"], ())], ["x.py"])
+
+    def test_a_proven_cause_survives_a_spent_budget_for_the_anchor(self):
+        self.git("checkout", "--", "x.py")
+        (self.repo / "x.py").write_text("".join(f"line {n}\n" for n in range(1, 21)))
+        (self.repo / "z.py").write_text("z\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "files")
+        base = self.git("rev-parse", "HEAD")
+        (self.repo / "x.py").write_text("".join(f"line {n}\n" if n != 3 else "changed\n" for n in range(1, 21)))
+        (self.repo / "z.py").write_text("z changed\n")
+        self.git("commit", "-qam", "both")
+        with contextlib.closing(f1_navigator.Navigator(self.repo, base, self.git("rev-parse", "HEAD"),
+                                                      str(self.root))) as nav:
+            nav.patch_shape("x.py")  # The cause's shape is known; the anchor's is not, and the budget is spent.
+            item = dict(file="z.py", start_line=1, end_line=1, message="m", severity="high",
+                        changed_file="x.py", changed_line=3)
+            self.assertEqual(len(f1.validated([item], nav, {"seconds": 0})[0]), 1)
 
     def test_coverage_replay_shares_one_budget_inside_the_poller_deadline(self):
         from cursor_pr import supervise

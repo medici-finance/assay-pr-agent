@@ -137,56 +137,55 @@ def in_change(navigator, path, start, end, budget=None):
     return any(start <= line <= end for line in heads)
 
 
-def reported(path):
-    """A finding's path: the real path when it is valid UTF-8, which a forge needs to anchor the finding,
-    otherwise the navigator's escaped form. Report lists use the escaped form throughout."""
-    try:
-        path.encode("utf-8")
-        return path
-    except UnicodeEncodeError:
-        return f1_navigator.Navigator.shown(path)
-
-
 def validated(items, navigator, budget=None):
     # Unchanged lines may be the anchor (a caller's regression can surface in an unchanged callee),
     # but a finding must overlap a changed hunk itself or name the changed head line behind it.
+    # Inside F1 a path has one form, the navigator's escaped name; it is decoded only where a real
+    # path is needed. A finding whose path is not plain UTF-8 without a backslash is published
+    # unanchored: no forge ever receives an escaped name as a real path.
     findings, dropped = [], []
     for item in items:
         try:
             # A malformed item costs only itself, not the pass's other findings.
-            path, start, end = navigator.real(item["file"]), item["start_line"], item["end_line"]
+            name, start, end = item["file"], item["start_line"], item["end_line"]
             message, level = item["message"].strip(), severity.normalized(item["severity"])
-            cause = item.get("changed_line")
-        except (KeyError, TypeError, AttributeError, ValueError, OSError, subprocess.SubprocessError):
+            cause, cause_name = item.get("changed_line"), item.get("changed_file")
+            if not isinstance(name, str):
+                raise TypeError
+        except (KeyError, TypeError, AttributeError, ValueError):
             dropped.append({"reason": "malformed finding"})
             continue
         try:
             if type(start) is not int or type(end) is not int or not 1 <= start <= end or not message:
                 raise ValueError
-            lines = navigator.call("read", {"path": path, "start_line": end, "limit": 1})
+            lines = navigator.call("read", {"path": name, "start_line": end, "limit": 1})
             if not lines["rows"]:
                 raise ValueError
+            path = navigator.real(name)
         except (ValueError, OSError, subprocess.SubprocessError):
             dropped.append({"reason": "invalid head anchor or message"})
             continue
-        try:
-            # An unreadable cause name only loses the cause: the anchor may tie the finding by itself.
-            cause_file = navigator.real(item.get("changed_file"))
-        except (ValueError, OSError, subprocess.SubprocessError):
-            cause_file = None
+        # The cause and the anchor are checked apart: a lookup that fails for one, such as a shape the
+        # spent budget can no longer compute, does not hide what the other already proves.
+        tied = False
         try:
             # A deletion or a file-mode change has no head line: naming the file is the link.
-            short = type(start) is int and type(end) is int and end - start < ANCHOR_TIE_LINES
-            tied = ((short and in_change(navigator, path, start, end, budget)) or
-                    in_change(navigator, cause_file, cause, cause, budget) or
+            cause_file = navigator.real(cause_name)
+            tied = (in_change(navigator, cause_file, cause, cause, budget) or
                     (type(cause) is int and cause == 0 and file_level(navigator, cause_file, budget)))
         except (ValueError, OSError, subprocess.SubprocessError):
-            tied = False
+            pass
+        if not tied and end - start < ANCHOR_TIE_LINES:
+            try:
+                tied = in_change(navigator, path, start, end, budget)
+            except (ValueError, OSError, subprocess.SubprocessError):
+                pass
         if not tied:
             dropped.append({"reason": "not tied to a changed hunk"})
             continue
-        findings.append(dict(path=reported(path), line=start, end_line=end, message=message, title="Regression",
-                             severity=level, evidence="head-range"))
+        shown = navigator.shown(path)
+        findings.append(dict(path=shown, line=start, end_line=end, message=message, title="Regression",
+                             severity=level, evidence="head-range", **({} if shown == path else {"anchored": False})))
     return findings, dropped
 
 
