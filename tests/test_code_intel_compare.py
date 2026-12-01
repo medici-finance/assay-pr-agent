@@ -134,22 +134,26 @@ class GuardLineTests(unittest.TestCase):
         # nested function of the same name earlier in the file is not it.
         lines = ["class A:", "    def check(self):", "        return 1", "", "def check(x):", "    return x",
                  "async def f(y):", "    return y"]
-        self.assertEqual(compare.module_function_line(lines, "check"), 5)
-        self.assertEqual(compare.module_function_line(lines, "f"), 7)  # a one-letter name too
-        self.assertIsNone(compare.module_function_line(lines, "missing"))
+        self.assertEqual(compare.module_function_line("m.py", lines, "check"), 5)
+        self.assertEqual(compare.module_function_line("m.py", lines, "f"), 7)  # a one-letter name too
+        self.assertIsNone(compare.module_function_line("m.py", lines, "missing"))
 
     def test_the_implementation_after_overload_stubs(self):
         # edit_evidence does not count typing.overload stubs, which come before the implementation.
         lines = ["@overload", "def g(x: int) -> int: ...", "@overload", "def g(x: str) -> str: ...",
                  "def g(x):", "    return x"]
-        self.assertEqual(compare.module_function_line(lines, "g"), 5)
+        self.assertEqual(compare.module_function_line("m.py", lines, "g"), 5)
 
     def test_a_def_inside_a_later_string_is_not_the_function(self):
         lines = ["def helper(x):", "    return x", "", 'EXAMPLE = """', "def helper(x):", "    pass", '"""']
-        self.assertEqual(compare.module_function_line(lines, "helper"), 1)
+        self.assertEqual(compare.module_function_line("m.py", lines, "helper"), 1)
+
+    def test_a_file_with_a_byte_order_mark(self):
+        self.assertEqual(compare.module_function_line("m.py", ["\ufeffimport os", "def helper(x):", "    return x"],
+                                                      "helper"), 2)
 
     def test_a_file_that_does_not_parse_is_not_asked(self):
-        self.assertIsNone(compare.module_function_line(["def helper(x:", "    return x"], "helper"))
+        self.assertIsNone(compare.module_function_line("m.py", ["def helper(x:", "    return x"], "helper"))
 
 
 class MergeTests(unittest.TestCase):

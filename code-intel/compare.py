@@ -191,20 +191,17 @@ def declared(path, line):
     return None
 
 
-def module_function_line(lines, name):
-    """Line of the def of the module-level Python function name, read as edit_evidence reads it:
-    the only kind it names in a guard signal, and only when it has one such def apart from
-    typing.overload stubs. None when the file does not parse or has no such def."""
-    try:
-        tree = ast.parse("\n".join(lines))
-    except (SyntaxError, ValueError):
+def module_function_line(path, lines, name):
+    """Line of the def of the module-level Python function name, with the file parsed by
+    edit_evidence's own parser (a byte-order mark, a lone CR, a file that does not parse): the
+    only kind of function it names in a guard signal, and only when it has one such def apart
+    from typing.overload stubs. None when the file does not parse or has no such def."""
+    parsed = edit_evidence.parse(path, "\n".join(lines))
+    if parsed is None:
         return None
-
-    def stub(node):
-        return any((d.attr if isinstance(d, ast.Attribute) else getattr(d, "id", None)) == "overload"
-                   for d in node.decorator_list)
-    found = [node.lineno for node in tree.body
-             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name and not stub(node)]
+    found = [node.lineno for node in parsed.tree.body
+             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name
+             and not any(edit_evidence.dotted_tail(d) == "overload" for d in node.decorator_list)]
     return found[-1] if found else None
 
 
@@ -315,7 +312,7 @@ def compare_merge(args, ci, merge):
             # cannot place still counts when the current evidence shows a caller.
             question = {"type": "signal", "kind": "guard", "path": path, "term": term,
                         "current": [evidence_location(i)[1:] for i in current[signal]]}
-            line = module_function_line(head_lines(checkout, head, path), term)
+            line = module_function_line(path, head_lines(checkout, head, path), term)
             if line:
                 ask({**question, "line": line}, {"kind": "enclosing", "path": path, "line": line})
             else:
