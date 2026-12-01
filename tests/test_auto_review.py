@@ -1,4 +1,4 @@
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 import io
 import json
 from dataclasses import replace
@@ -77,6 +77,51 @@ class AutomaticReviewTests(unittest.TestCase):
         with patch("cursor_pr.discovery.run_forge") as forge:
             self.assertIsNone(automatic_head(replace(self.project, auto_review=AutoReview()), 3))
             forge.assert_not_called()
+
+    def test_a_trusted_list_narrows_the_contributors_and_fills_them_when_the_project_lists_none(self):
+        unlisted = project_from(self.row | {"auto_review": dict(mode="on-push", target_branches=["main"])})
+        self.assertIsNone(unlisted.auto_review.contributors)
+        # With no trusted list, the project's own contributors decide, and a project without them reviews nobody.
+        with patch.dict(os.environ), patch("cursor_pr.trusted.DEFAULT_FILE", self.state / "absent"):
+            os.environ.pop("REVIEW_TRUSTED_SUBMITTERS", None)
+            os.environ.pop("REVIEW_TRUSTED_FILE", None)
+            self.assertTrue(source.eligible_automatic_context(self.project, 3, self.detail()))
+            self.assertFalse(source.eligible_automatic_context(unlisted, 3, self.detail()))
+        gitlab = project_from(self.row | dict(provider="gitlab", url="https://gitlab.com/acme/api"))
+        cases = [
+            ("github:alice:7", self.project, True),
+            ("github:bob:8", self.project, False),         # listed contributor, not trusted
+            ("gitlab:alice:7", self.project, False),       # trusted on the other forge only
+            ("github:alice:7", gitlab, False),
+            ("gitlab:alice:7", gitlab, True),
+            ("github:alice:7,github:bob:8", unlisted, True),
+            ("github:bob:8", unlisted, False),
+            ("github:alice:7,broken", self.project, False),  # a malformed list trusts nobody
+            ("", self.project, False),
+        ]
+        for value, project, eligible in cases:
+            with self.subTest(value=value, provider=project.provider), \
+                    patch.dict(os.environ, {"REVIEW_TRUSTED_SUBMITTERS": value}), patch("cursor_pr.trusted._reported", set()):
+                with self.assertLogs("cursor_pr.trusted", "ERROR") if value in ("", "github:alice:7,broken") else nullcontext():
+                    self.assertIs(bool(source.eligible_automatic_context(project, 3, self.detail(project))), eligible)
+        with patch.dict(os.environ, {"REVIEW_TRUSTED_SUBMITTERS": "github:alice:7"}):
+            self.assertEqual(project_from(self.row | {"auto_review": dict(
+                mode="on-push", contributors=[7, 8], target_branches=["main"])}).auto_review.contributors, {7, 8})
+            with self.assertRaisesRegex(ValueError, "contributors"):
+                project_from(self.row | {"auto_review": dict(mode="on-push", contributors=None, target_branches=["main"])})
+            # An explicit empty list is still refused: it would review nobody.
+            with self.assertRaisesRegex(ValueError, "contributors"):
+                project_from(self.row | {"auto_review": dict(mode="on-push", contributors=[], target_branches=["main"])})
+
+    def test_an_unlisted_project_reviews_a_trusted_author_through_the_child(self):
+        project = project_from(self.row | {"auto_review": dict(mode="once-when-ready", target_branches=["main"])})
+        base, first, _ = self.history()
+        with patch.dict(os.environ, {"REVIEW_TRUSTED_SUBMITTERS": "github:alice:7"}):
+            self.discover(first, project=project)
+            detail = self.detail(project, headSha=first, baseSha=base, changedFiles=0)
+            output, failure = self.cli_dispatch(detail, detail, project)
+        self.assertEqual(json.loads(output)["head"], first, failure)
+        self.assertTrue(self.jobs.automatic_spent(project.key, 3))
 
     def discover(self, head=HEAD, project=None, **changes):
         project = project or self.project

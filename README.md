@@ -323,6 +323,18 @@ An automatic review refreshes its commands before recording the attempt, before 
 
 After a confirmed close, automatic reviews wait for a complete, verified read of the reopened conversation. Any preference command already present in that read could have preceded closure. The reply names the command to repost after the conversation has been checked. An undecided unsubscribe pauses automatic reviews until a newer confirmed command. A GitLab command from before the reopening that cannot be verified is tried three times after it; an unverified subscribe never holds the reopened change back, and after the third failure the command is dropped and the project default applies. GitLab preference checks run after ordinary review and shepherd work. Each pass shares one five-second deadline, and each verified note response is limited to 128 KiB. When verification runs out of time, the next poll can continue with other threads and notes. Preference replies can arrive on a later poll.
 
+#### Trusted submitters
+
+Keep a list of the accounts you trust in `REVIEW_TRUSTED_SUBMITTERS`, a comma-separated list of `provider:login:numeric-id` entries, for example `github:octocat:583231,gitlab:jdoe:12`. The numeric ID is what the reviewer checks; the login is for the people who read the list. The process environment wins. Otherwise the reviewer reads the variable from the file named by `REVIEW_TRUSTED_FILE`, an absolute path, or from `.env` at the root of a source checkout, never from the current directory. `.env` is git-ignored and left out of the image: copy [`.env.example`](.env.example), and never commit the list. Compose passes the variable to the `reviewer` service when your shell or the `.env` beside `compose.yaml` sets it. The Kubernetes manifest reads it from the optional Secret `pr-agent-trusted`, key `submitters`:
+
+```sh
+kubectl create secret generic pr-agent-trusted --from-literal=submitters='github:octocat:583231'
+```
+
+With a list, an automatic review also requires the change author to be on it for the project's forge, and this holds for subscribed changes too. A project that omits `contributors` from `auto_review` takes the trusted list as its contributors; a project that lists them reviews only those that are also trusted, so the list never widens a project's own contributors. Without a list, nothing changes, and a project without `contributors` gets no automatic reviews. A list that is set but cannot be used, because the file cannot be read or one entry is malformed, trusts nobody: automatic reviews stop until it is fixed, and the log says once what is wrong without quoting the entries. The list is read again on each check, so an edit takes effect without a restart.
+
+The list governs only automatic reviews. Listed requesters can still ask for `/review`, `/review-mid`, `/review-max`, `/security-review` and `/visual-review` on any author's change, and an author outside `requester_ids` still cannot start one. Agent loops working on this repository check the same list before they act (see [AGENTS.md](AGENTS.md#trusted-submitters)).
+
 #### Review only what changed since the last automatic review
 
 Add `"scope": "delta"` to a project's `auto_review` to have each automatic review cover only what changed since the last complete automatic review of the change. The default, `"full"`, reviews the whole change every time, as before. A delta review sees less of the change at once, so it can miss a defect that only shows across files, and it repeats an earlier finding on an unchanged file even when a change elsewhere resolved it; a `/review` comment always reviews the whole change and is not affected by this setting.
@@ -478,6 +490,8 @@ Mount the checkout for each project read-only and a writable volume at `/state` 
 | `REVIEW_GITLAB_BASE_URL` | HTTPS GitLab installation URL, including optional port and path prefix. An entry in `REVIEW_PROJECTS` can specify `gitlab_base`. |
 | `REVIEW_GITLAB_CA_FILE`, `REVIEW_GITLAB_CRL_FILE` | Optional absolute paths to a PEM private CA bundle and PEM CRL. The corresponding variables without `_FILE` accept inline PEM. Supply the same paths to setup, sync and reviewer. |
 | `REVIEW_WITHHELD_IDENTIFIERS` | Optional comma-separated identifiers to block in comments on internal and public projects. |
+| `REVIEW_TRUSTED_SUBMITTERS` | Optional comma-separated `provider:login:numeric-id` list of trusted submitters, which narrows automatic reviews to their changes. See [Trusted submitters](#trusted-submitters). |
+| `REVIEW_TRUSTED_FILE` | Optional absolute path of a dotenv file that sets `REVIEW_TRUSTED_SUBMITTERS`, read when the environment does not set it. |
 | `REVIEW_PROJECTS` | JSON project list. Each entry has a forge, full HTTPS URL, checkout path, allowed human account IDs and optional `visibility` (`private` by default, `internal`, or `public`). Set the actual visibility to authorize posting on public or internal projects. |
 
 Interval settings, such as `REVIEW_POLL_SECONDS`, `REVIEW_POLL_IDLE_MAX_SECONDS`, `REVIEW_SYNC_SECONDS` and `REVIEW_QUALGEN_INTERVAL_SECONDS`, take at most 31536000 seconds (one year). Token counts, such as `REVIEW_MAX_INPUT_TOKENS` and `SHEPHERD_MAX_INPUT_TOKENS`, take at most 2^63-1, the largest integer SQLite stores. The settings page refuses a larger value, and a service started with one stops with a message naming the setting.

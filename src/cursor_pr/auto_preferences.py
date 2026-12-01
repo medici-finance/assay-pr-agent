@@ -2,6 +2,8 @@
 from dataclasses import replace
 from datetime import datetime
 
+from . import trusted
+
 COMMANDS = {"/review subscribe": "auto-subscribe", "/review unsubscribe": "auto-unsubscribe",
             "/review status": "auto-status"}
 RETRY_COMMANDS = {"auto-retry-subscribe": "/review subscribe", "auto-retry-unsubscribe": "/review unsubscribe"}
@@ -53,8 +55,7 @@ def is_receipt(body):
 
 
 def permitted(project):
-    policy = project.auto_review
-    return bool(policy.contributors and policy.target_branches)
+    return bool(trusted.automatic_contributors(project) and project.auto_review.target_branches)
 
 
 def read(db, project, number):

@@ -42,6 +42,9 @@ services:
     environment:
       REVIEW_WATCH_SETUP: "1"
       REVIEW_LOGIN_DIR: /model-auth
+      # The trusted submitters (README), passed through only when the shell or the git-ignored .env
+      # beside this file sets it. Unset, the container has no list.
+      REVIEW_TRUSTED_SUBMITTERS:
     restart: unless-stopped
     volumes: ["state:/state", "repos:/repos:ro", "provider-login:/model-auth"]
     depends_on:
