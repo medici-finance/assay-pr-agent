@@ -305,8 +305,6 @@ class PlanTests(unittest.TestCase):
                        ["def render(", "    order: Order,", ") -> dict[str, int]:  # cached"],
                        ["async def render(order,", "                 currency) -> str:"],
                        ["class Render(", "    Base,", "):"],
-                       # A hunk that starts inside the signature shows only its closing line.
-                       ["    currency,", ") -> str:"],
                        # A comment line between the header and its docstring.
                        ["def render(order):", "    # A note."]):
             with self.subTest(header=header):
@@ -326,6 +324,12 @@ class PlanTests(unittest.TestCase):
         # Prose of a docstring opened out of view that leaves a bracket open holds no later header back.
         self.assertEqual(code("a.py", ["    with an amount (the order's total).", '    """', "def g(x):", '    """',
                                        "    class Invoice:", '    """']), [True, True, True, True, False, False])
+        # A hunk that starts inside a signature shows no header: the docstring after its closing line reads as
+        # code, as before. A bare `):` in a docstring opened out of view is then no header either, so the
+        # quotes after it close that docstring and the definition after them is code.
+        self.assertEqual(code("a.py", ["    currency,", ") -> str:", '    """', "    class Doc:"]), [True] * 4)
+        self.assertEqual(code("a.py", ["    render(", "        order,", "    ):", '    """', "class After:"]),
+                         [True] * 5)
         # Prose of a docstring opened out of view, with an unbalanced `)` before its colon, is no header:
         # the quotes after it close that docstring, and the definition after them is code.
         self.assertEqual(code("a.py", ["    1) Load the order:", '    """', "class After:"]), [True, True, True])

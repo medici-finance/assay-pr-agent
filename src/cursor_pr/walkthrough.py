@@ -120,8 +120,6 @@ def code_lines(path, hunk):
 # The start of a Python block header. The header ends at the first line, this one or a later one, that
 # closes its brackets and ends with `:` before any comment; a docstring's opening quotes follow it.
 HEADER = re.compile(r"^\s*(?:async\s+)?(?:def|class|if|elif|else|for|while|with|try|except|finally|match|case)\b")
-# The closing line of a wrapped signature, `):` or `) -> str:`, whose first line the hunk does not show.
-CLOSER = re.compile(r"^\s*[)\]]")
 
 
 def defining_lines(path, lines):
@@ -152,9 +150,9 @@ def python_scan(lines):
     string that visibly opened, never by a guess about what came before the hunk.
 
     A block header may carry a trailing comment or be wrapped over several lines, as black writes a long
-    signature, or continued with a backslash: its last line, `):` or `) -> str:`, ends it. A line that
-    starts with a closing bracket, closes more than it opens and ends with `:` is taken to end a header
-    whose first line the hunk does not show; prose such as `1) Load the order:` is not.
+    signature, or continued with a backslash: its last line, `):` or `) -> str:`, ends it. A header counts
+    only from its first line: a hunk that starts inside a signature shows none, and a bare `):` there may
+    as well be an example in a docstring that opened out of view.
     """
     flags, state, header, pending, depth, indent = [], None, False, False, 0, 0
     for text in lines:
@@ -196,7 +194,7 @@ def python_scan(lines):
                 pending, depth, indent = True, 0, margin
             if pending:
                 depth += delta
-            header = code.endswith(":") and ((pending and depth <= 0) or (flags[-1] and delta < 0 and CLOSER.match(code)))
+            header = code.endswith(":") and pending and depth <= 0
             # A backslash continues the header on the next line, as an open bracket does.
             if depth <= 0 and not code.endswith("\\"):
                 pending = False
