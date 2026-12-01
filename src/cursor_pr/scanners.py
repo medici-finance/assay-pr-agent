@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 from urllib.parse import unquote, urlsplit
 import zipfile
 import zlib
@@ -418,6 +419,9 @@ def _bounded_child(work, scratch, parent, deadline):
             json.dump(result, stream)
         # Complete or absent: a child killed while writing leaves only the partial file.
         os.replace(partial, os.path.join(scratch, "result.json"))
+    except BaseException:
+        # Reported before the session ends, which would otherwise swallow it.
+        traceback.print_exc()
     finally:
         # Done or failed: end the whole session, this process, the watcher and anything a scanner left.
         os.killpg(0, signal.SIGKILL)
@@ -441,7 +445,9 @@ def _remove_later(scratch, group, deadline):
     waiting after 30 s). Started through a shell that exits at once; it is waited for only until the
     deadline, and a shell still starting then is reaped by a later subprocess call."""
     try:
+        # A session of its own from the start, so a group kill of the review cannot reach the cleaner.
         shell = subprocess.Popen(["sh", "-c", '"$@" &', "sh", sys.executable, "-I", "-c", CLEANER, scratch, str(group)],
+                                 start_new_session=True,
                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except OSError:
         # Nothing can wait for the group: removing now may race a dying scanner, which is the lesser leak.
@@ -472,6 +478,7 @@ def _result(path):
             return None
         data = stream.read(RESULT_LIMIT + 1)
     if len(data) > RESULT_LIMIT:
+        print(f"cursor-review: a scanner recovery result over {RESULT_LIMIT} bytes was not read", file=sys.stderr)
         return None
     value = json.loads(data)
     if value is None:
@@ -507,7 +514,8 @@ def bounded(work, args, deadline):
             # Bounded by the deadline itself, so reading a small file is all that follows it.
             child.join(max(0, min(REAP_SECONDS, deadline - CLEANUP_SECONDS - time.monotonic())))
         return _result(os.path.join(scratch, "result.json"))
-    except (OSError, ValueError, TypeError, pickle.PickleError, AttributeError, RecursionError):
+    except (OSError, ValueError, TypeError, pickle.PickleError, AttributeError, RecursionError, AssertionError):
+        # AssertionError: multiprocessing refuses to start a child from a daemonic process.
         return None
     finally:
         # Also on an interrupt, even one that came while the child was starting.
@@ -515,7 +523,7 @@ def bounded(work, args, deadline):
         if started and child.exitcode is None:
             _end_session(child)
             # Reaped if possible, so the group the cleaner waits on can empty; never past the deadline.
-            child.join(max(0, deadline - time.monotonic()))
+            child.join(max(0, deadline - CLEANUP_SECONDS - time.monotonic()))
         if scratch is not None:
             if started:
                 _remove_later(scratch, child.pid, deadline)
@@ -597,7 +605,9 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, 
         limit = deadline if base_scan else min(deadline, time.monotonic() + RECOVERY_SECONDS)
         result = bounded(recover, (head_root, head, root, base, tool, path, old_path, cache, check["findings"],
                                    base_scan), limit)
-        if result is None:
+        # Checked here too: the result file is data a process in the recovery session could rewrite.
+        if result is None or (Counter((r["rule"], r["message"], r["line"]) for r in check["findings"])
+                              - Counter((r["rule"], r["message"], r["line"]) for r in result["findings"])):
             continue
         check["findings"], check["profile"] = result["findings"], result["profile"]
         label(tool, file, check, result["baseline"])

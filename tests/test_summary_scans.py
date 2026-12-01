@@ -1284,6 +1284,32 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
             result.write_text(json.dumps({"profile": "p", "findings": rows, "baseline": []}))
             self.assertEqual(scanners._result(str(result)) is not None, ok, rows)
 
+    def test_rows_scanners_produce_pass_the_result_check(self):
+        osv = {"results": [{"source": {"path": "./x"}, "packages": [{"package": {"name": "a", "version": "1"},
+               "vulnerabilities": [{"id": "PYSEC-1", "summary": "A flaw"}, {"id": "PYSEC-2"}]}]}]}
+        hadolint = [dict(file="./Dockerfile", code="DL3007", message="pin it", line=1)]
+        rows = [*scanners.native_report("osv-scanner", osv)["./x"],
+                *scanners.native_report("hadolint", hadolint)["./Dockerfile"]]
+        result = self.root / "result.json"
+        result.write_text(json.dumps({"profile": "p", "findings": rows, "baseline": rows}))
+        self.assertIsNotNone(scanners._result(str(result)))
+
+    def test_a_result_that_drops_a_head_finding_is_not_used(self):
+        advisory = dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0")
+        unprofiled = scanners.completed("osv-scanner", LOCK, "local", [dict(advisory)])
+        file = source.File(LOCK, "@@ -1 +1 @@\n-a\n+b\n", "modified")
+        forged = {"findings": [], "profile": "snapshot", "baseline": []}
+        with patch.object(scanners.scan_cache, "reachable", return_value=True), \
+                patch.object(scanners, "bounded", return_value=forged):
+            scanners.compare_base({("osv-scanner", LOCK): unprofiled}, [file], self.root, self.root, self.head,
+                                  self.root, time.monotonic() + 30, head=self.head)
+        self.assertEqual((unprofiled["comparison"], unprofiled["findings"]), ("unavailable", [advisory]))
+
+    def test_a_refused_child_start_leaves_the_baseline_unavailable(self):
+        with patch.object(scanners.multiprocessing.context.SpawnProcess, "start",
+                          side_effect=AssertionError("daemonic processes are not allowed to have children")):
+            self.assertIsNone(scanners.bounded(recover_quickly, (), time.monotonic() + 30))
+
     def test_a_fast_recovery_restores_the_comparison(self):
         advisory = dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0")
         unprofiled = scanners.completed("osv-scanner", LOCK, "local", [dict(advisory)])
