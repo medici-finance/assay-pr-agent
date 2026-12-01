@@ -1176,8 +1176,10 @@ def answer_auto_preference(project, state, jobs, number, comment, kind):
     name = preference[0] if preference else "project default"
     mode = jobs.auto_mode(project, number)
     retry = auto_preferences.RETRY_COMMANDS.get(kind)
-    text = auto_preferences.receipt(comment, name, mode, auto_preferences.permitted(project), retry=retry,
-                                    paused=trusted.pause(project))
+    # One read of the list for both answers, so the receipt cannot say permitted and paused at once.
+    once = trusted.pinned()
+    text = auto_preferences.receipt(comment, name, mode, auto_preferences.permitted(project, once), retry=retry,
+                                    paused=trusted.pause(project, once))
     post_comment(project, number, change["headSha"], text, state)
     return "undecided" if retry else "reviewed"
 
@@ -1475,6 +1477,7 @@ def main():
         logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
         check_security_budget(state, projects)
         # A project whose automatic reviews would review nobody is paused and said so; nothing else stops.
+        trusted.note_configuration(state)
         trusted.warn_paused(projects)
         jobs = Jobs(state)
         jobs.shepherd_directory = shepherd_directory

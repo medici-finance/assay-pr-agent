@@ -96,9 +96,6 @@ def parse(value):
         if match[3].split("/", 1)[0].endswith(":443") or match[3] != installation("https://" + match[3]):
             raise TrustError(f"{NAME} entry {position} names its installation in a form other than "
                              "host[:port][/path], with no default port and no trailing slash")
-        if re.split(r"[:/]", match[3], maxsplit=1)[0] in ("github", "gitlab"):
-            raise TrustError(f"{NAME} entry {position} names a forge, not its installation: "
-                             "write its host, such as login:123@github.com")
         entries.append(Submitter(match[3], match[1], int(match[2])))
     ids = [(entry.installation, entry.id) for entry in entries]
     if len(set(ids)) != len(ids):
@@ -135,9 +132,27 @@ def dotenv_value(text):
     return found
 
 
+# The key under which pinned() keeps one read of the list for several answers.
+_PINNED = object()
+
+
+def pinned(environ=None):
+    """One read of the list, as an environment for the functions here: answers derived from it
+    agree with each other even when the file changes meanwhile."""
+    try:
+        return {_PINNED: (source(environ), None)}
+    except TrustError as err:
+        return {_PINNED: (None, err)}
+
+
 def source(environ=None):
     """The list's raw value, or None when no list is configured. TrustError when one cannot be read."""
     environ = os.environ if environ is None else environ
+    if type(environ) is dict and _PINNED in environ:  # os.environ takes string keys only
+        value, error = environ[_PINNED]
+        if error is not None:
+            raise error
+        return value
     if NAME in environ and FILE in environ:
         # Two lists, one of which would silently shadow the other's edits.
         raise TrustError(f"both {NAME} and {FILE} are set; set one")
@@ -262,3 +277,23 @@ def warn_paused(projects, environ=None, *, now=None):
             detail = f" ({project_installation(project)})" if reason in ("no-entry", "no-contributor") else ""
             log.warning("Automatic reviews of %s are paused: %s%s; manual reviews still work",
                         key, PAUSES[reason], detail)
+
+
+# Where the poller notes that it ran with a trusted list, to say so when one is gone at a later start.
+MARKER = "trusted-list-configured"
+
+
+def note_configuration(state, environ=None):
+    """At poller startup: remember that a list is configured, and warn when one was before and is not
+    now. Dropping the Compose or Kubernetes opt-in removes the filter, so it should not pass unnoticed."""
+    marker = Path(state) / MARKER
+    configured = pinned(environ)[_PINNED] != (None, None)
+    try:
+        if configured:
+            marker.touch()
+        elif marker.exists():
+            log.warning("%s was configured at an earlier start and is not now: automatic reviews are no "
+                        "longer filtered by it. If that is intended, nothing else is needed; this is said once", NAME)
+            marker.unlink()
+    except OSError:
+        log.warning("Could not record whether %s is configured", NAME)

@@ -331,7 +331,8 @@ The list is `REVIEW_TRUSTED_SUBMITTERS`, a comma-separated list of `login:numeri
 
 - **The installation** is the forge's base URL without `https://`: the host in lowercase, then a port if it is not 443, then the path prefix the forge is served under, with no trailing slash. For a project it is the project URL less its `owner/project` path, so `https://git.example.com:8443/gitlab/acme/api` belongs to `git.example.com:8443/gitlab`, and `https://github.com/acme/api` to `github.com`.
 - **An entry applies only on its own installation.** An account ID means something only there, so two forges on one host, told apart by port or by path, are two installations with separate accounts.
-- **Older forms** (`github:login:id`, `github.com:login:id`) are refused, with a message saying what to write instead.
+- **Older forms** (`github:login:id`, `github.com:login:id`) are refused, with a message saying what to write instead. A single-label host is a valid installation, even one named like a forge, such as `gitlab` or `gitlab:8443` for a GitLab container on an internal network.
+- **A list that goes away is noted.** The poller records in its state directory that it ran with a list. If a later start has none, because the Compose or Kubernetes opt-in was dropped, it logs once that automatic reviews are no longer filtered by the list.
 - **The numeric ID is what the reviewer checks.** The login is for the people who read the list.
 
 With a list:

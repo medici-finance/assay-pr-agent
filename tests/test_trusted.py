@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -67,10 +68,14 @@ class TrustedListTests(unittest.TestCase):
                 trusted.parse(value)
         with self.assertRaisesRegex(trusted.TrustError, "more than once"):
             trusted.parse("a:1@github.com,b:1@github.com")
-        # A bare forge name is a typo for its host, not an installation.
-        for value in ("a:1@github", "a:1@gitlab:8443", "a:1@gitlab/x"):
-            with self.subTest(value=value), self.assertRaisesRegex(trusted.TrustError, "names a forge"):
-                trusted.parse(value)
+        # A single-label host named like a forge, such as a GitLab container called `gitlab` on an
+        # internal network, is a valid installation; only the old colon form is refused as legacy.
+        for value, key in (("a:1@gitlab", "gitlab"), ("a:1@gitlab:8443", "gitlab:8443"), ("a:1@github", "github"),
+                           ("a:1@gitlab/x", "gitlab/x")):
+            with self.subTest(value=value):
+                self.assertEqual(trusted.parse(value), {trusted.Submitter(key, "a", 1)})
+        project = SimpleNamespace(url="https://gitlab:8443/acme/api", slug="acme/api")
+        self.assertEqual(trusted.project_installation(project), "gitlab:8443")
         # A single-label host, such as an internal GitLab, is a host like any other.
         self.assertEqual(trusted.parse("a:1@git"), {trusted.Submitter("git", "a", 1)})
         # The same number on two installations is two accounts.
@@ -144,6 +149,36 @@ class TrustedListTests(unittest.TestCase):
         with patch.dict(os.environ, {trusted.NAME: "a:1@github.com", trusted.FILE: str(named)}), \
                 self.assertRaisesRegex(trusted.TrustError, "set one"):
             trusted.load()
+
+    def test_a_pinned_read_answers_alike_while_the_file_changes(self):
+        named = self.dir / "trusted.env"
+        named.write_text("REVIEW_TRUSTED_SUBMITTERS=a:1@github.com\n")
+        with patch.dict(os.environ, {trusted.FILE: str(named)}):
+            once = trusted.pinned()
+            named.write_text("REVIEW_TRUSTED_SUBMITTERS=b:2@github.com\n")
+            self.assertEqual(trusted.ids("github.com", once), {1})
+            self.assertEqual(trusted.ids("github.com"), {2})
+            named.unlink()
+            self.assertEqual(trusted.ids("github.com", once), {1})
+            broken = trusted.pinned()
+        with patch("cursor_pr.trusted._reported", {"last": None}), self.assertLogs("cursor_pr.trusted", "ERROR"):
+            self.assertEqual(trusted.ids("github.com", broken), frozenset())
+
+    def test_a_list_gone_since_an_earlier_start_is_said_once(self):
+        state = self.dir / "state"
+        state.mkdir()
+        with patch.dict(os.environ, {trusted.NAME: "a:1@github.com"}):
+            trusted.note_configuration(state)
+        self.assertTrue((state / trusted.MARKER).exists())
+        with self.assertLogs("cursor_pr.trusted", "WARNING") as logs:
+            trusted.note_configuration(state)  # the opt-in was dropped: no list now
+        self.assertIn("was configured at an earlier start and is not now", logs.output[0])
+        with self.assertNoLogs("cursor_pr.trusted", "WARNING"):
+            trusted.note_configuration(state)  # said once
+        # A list that is set but broken is still configured: it trusts nobody, and that is logged elsewhere.
+        with patch.dict(os.environ, {trusted.NAME: "broken"}):
+            trusted.note_configuration(state)
+        self.assertTrue((state / trusted.MARKER).exists())
 
     def test_the_environment_wins_over_the_file(self):
         (self.dir / ".env").write_text("OTHER=1\nREVIEW_TRUSTED_SUBMITTERS=file:1@github.com\n")
