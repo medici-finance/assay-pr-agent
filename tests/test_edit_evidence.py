@@ -200,11 +200,11 @@ class EditEvidenceTest(unittest.TestCase):
         (self.repo/".git/objects"/oid[:2]/oid[2:]).unlink()
         self.assertEqual(self.evidence(base, head), ["Import target good.ts:1: export const ok = 1;"])
 
-    def test_package_attribute_wins_over_a_submodule_of_the_same_name(self):
+    def test_package_binding_and_submodule_of_the_same_name_are_ambiguous(self):
         base = self.commit({"app.py": "pass\n", "pkg/__init__.py": "VALUE = 1\ndef helper(): return 1\n",
                             "pkg/helper.py": "OTHER = 2\n"})
         head = self.commit({"app.py": "from pkg import helper\n"})
-        self.assertEqual(self.evidence(base, head), ["Import target pkg/__init__.py:2: def helper(): return 1"])
+        self.assertEqual(self.evidence(base, head), [])
 
     def test_package_reexport_still_shows_the_submodule_definition(self):
         base = self.commit({"app.py": "pass\n", "pkg/__init__.py": "from .helper import helper\n",
@@ -263,11 +263,14 @@ class EditEvidenceTest(unittest.TestCase):
         head = self.commit({"app.py": "from pkg import helper\n"})
         self.assertEqual(self.evidence(base, head), ["Import target pkg/helper.py:2: def helper(): pass"])
 
-    def test_sibling_import_prefers_the_package_definition(self):
+    def test_sibling_import_shows_the_package_definition_without_a_submodule(self):
         base = self.commit({"pkg/use.py": "pass\n", "pkg/__init__.py": "def helper(): return 1\n",
                             "pkg/other.py": "pass\n"})
         head = self.commit({"pkg/use.py": "from . import helper\n"})
         self.assertEqual(self.evidence(base, head), ["Import target pkg/__init__.py:1: def helper(): return 1"])
+        base = self.commit({"pkg/helper.py": "def helper(): return 2\n"})
+        head = self.commit({"pkg/use.py": "from . import helper\nfrom pkg import helper\n"})
+        self.assertEqual(self.evidence(base, head), [])
 
     def test_nearby_guard_stops_at_the_next_function(self):
         base = self.commit({"app.py": "def first(data):\n    if not data:\n        return\n    use(data)\n"
@@ -325,6 +328,48 @@ class EditEvidenceTest(unittest.TestCase):
         _, anchors, _, _ = engine.pack(files, [])
         self.assertIn("def run", local_change(self.repo, base, head).files[0].patch)
         self.assertNotIn(("guard", "main.py", "run", ""), edit_evidence.signals(files, anchors))
+
+    def test_nearby_guard_skips_the_previous_function(self):
+        base = self.commit({"app.py": "def first(other):\n    if not other:\n        raise ValueError\n\n\n"
+                            "def second(data):\n    a(data)\n    b(data)\n    c(data)\n    if not data:\n"
+                            "        return\n    use(data)\n"})
+        head = self.commit({"app.py": "def first(other):\n    if not other:\n        raise ValueError\n\n\n"
+                            "def second(data):\n    a(data)\n    b(data)\n    c(data)\n    use(data)\n"})
+        self.assertNotIn("Nearby guard", str(self.evidence(base, head)))
+
+    def test_explicit_path_scope_limits_evidence_reads(self):
+        base = self.commit({"app.py": "import os\n", "internal.py": "def secret(): return 1\n",
+                            "lib.py": "def calculate(): return 9\n"})
+        head = self.commit({"app.py": "from internal import secret\nfrom lib import calculate\n",
+                            "internal.py": "def secret(): return 2\n"})
+        args = cli.parser().parse_args(["--repo", str(self.repo), "--base", base, "--head", head, "--path", "app.py",
+                                        "--cache-dir", str(self.repo/"cache"), "--max-input-tokens", "6000"])
+        with patch.object(cli, "review", return_value=({"findings": [], "dropped": []}, False)) as model:
+            report, code = cli.execute(args)
+        self.assertEqual((code, report["state"], report["omitted"]), (2, "partial", ["internal.py"]))
+        self.assertNotIn("regular_evidence_excerpts", report)
+        self.assertNotIn("Import target", model.call_args.args[0])
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        self.assertEqual(edit_evidence.select(self.repo, base, head, self.repo/"cache", files, anchors,
+                                              allowed={"app.py", "lib.py"}),
+                         ["Import target lib.py:1: def calculate(): return 9"])
+
+    def test_evidence_keeps_room_for_an_interrupted_retry(self):
+        base = self.commit({"app.py": "import previous\n", "lib.py": "def calculate(): return 9\n"})
+        head = self.commit({"app.py": "from lib import calculate\n"})
+
+        def estimate(*extra, budget=6000):
+            args = cli.parser().parse_args(["--repo", str(self.repo), "--base", base, "--head", head, "--estimate",
+                                            "--cache-dir", str(self.repo/"cache"), "--max-input-tokens", str(budget), *extra])
+            return cli.execute(args)[0]
+        with patch.object(edit_evidence, "select", return_value=[]):
+            size = estimate()["estimated_input_tokens"]
+        budget = 2 * size + 2
+        self.assertEqual(estimate(budget=budget)["regular_evidence_excerpts"], 1)
+        retrying = estimate("--retry-interrupted", budget=budget)
+        self.assertNotIn("regular_evidence_excerpts", retrying)
+        self.assertLessEqual(2 * retrying["estimated_input_tokens"], budget)
 
 
 if __name__ == "__main__":

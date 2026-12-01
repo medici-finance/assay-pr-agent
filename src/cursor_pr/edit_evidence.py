@@ -230,7 +230,7 @@ def reference_pattern(kind, term):
     return re.compile(r"\b" + re.escape(term) + r"\s*\(")
 
 
-def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=None, overlay=None):
+def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=None, overlay=None, allowed=None):
     """Use the index only for locations. Validate every excerpt against a regular pinned head blob."""
     if not valid_sha(head):
         return []
@@ -251,8 +251,10 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
             if entry:
                 meta, name = entry.split(b"\t", 1)
                 mode, kind, oid, size = meta.split()
-                if mode in (b"100644", b"100755") and kind == b"blob" and int(size) <= context.MAX_BLOB:
-                    found[os.fsdecode(name)] = oid.decode("ascii")
+                path = os.fsdecode(name)
+                if (mode in (b"100644", b"100755") and kind == b"blob" and int(size) <= context.MAX_BLOB
+                        and (allowed is None or path in allowed)):
+                    found[path] = oid.decode("ascii")
         return found
 
     @lru_cache(maxsize=16)
@@ -351,7 +353,10 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
                         target, oid = next(iter(found.items()))
                         if content := lines(oid):
                             resolved.append((target, content, defining_line(content, hint, path.endswith(JS)), names_module))
-                # Python prefers an attribute the package defines over a submodule of the same name.
+                # A package that binds the name while a submodule of that name exists is ambiguous:
+                # importing the submodule anywhere rebinds the attribute. Show neither.
+                if len(resolved) > 1 and resolved[0][3] and any(item[2] and not item[3] for item in resolved[1:]):
+                    continue
                 # Without a definition, only the imported module itself is worth its first line.
                 choice = (next((item for item in reversed(resolved) if item[2]), None)
                           or next((item for item in resolved if item[3]), None))

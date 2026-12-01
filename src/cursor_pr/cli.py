@@ -2154,12 +2154,19 @@ def execute_review(args, verification_resources):
     regular_evidence = 0
     if tier == "regular" and plans:
         row, prompt, locations, blocks = plans[0]
-        if row["estimated_input_tokens"] < limit:
+        ceiling = limit
+        retry = args.retry_interrupted and not args.request and expected_head is None
+        if retry and 2 * row["estimated_input_tokens"] <= budget:
+            # run_pass admits a retry only if a second attempt fits what the first leaves: keep that room.
+            ceiling = min(limit, budget // 2)
+        if row["estimated_input_tokens"] < ceiling:
+            # An explicit --path is the review's scope: evidence reads no file outside it, as context does not.
             snippets = edit_evidence.select(checkout, patch_base, change.head, args.cache_dir, files, locations,
                                             base_checkout=base_checkout,
-                                            overlay={path: lines for path, (_, lines) in rendered.items()})
+                                            overlay={path: lines for path, (_, lines) in rendered.items()},
+                                            allowed=selected if args.path else None)
             prompt, row["estimated_input_tokens"], regular_evidence = edit_evidence.attach(
-                prompt, row["estimated_input_tokens"], limit, args.model, snippets)
+                prompt, row["estimated_input_tokens"], ceiling, args.model, snippets)
             plans[0] = row, prompt, locations, blocks
     counts["skipped"] = len(degraded) if plans else len(reviewable)
     unavailable = {f.path for f in files if f.patch_unavailable}
