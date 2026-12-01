@@ -52,13 +52,20 @@ func (w *Worker) Index(ctx context.Context, req Request) Status {
 	if err := w.store.WriteStatus(st); err != nil {
 		return fail(err)
 	}
+	parent := ctx
 	ctx, cancel := context.WithTimeout(ctx, w.total)
 	defer cancel()
 	job, err := os.MkdirTemp(w.scratch, "job-")
 	if err != nil {
 		return fail(err)
 	}
-	defer os.RemoveAll(job)
+	defer func() {
+		// On shutdown the status comes first: Loop removes leftover job directories on start,
+		// and a large snapshot can take longer to delete than the grace period.
+		if parent.Err() == nil {
+			os.RemoveAll(job)
+		}
+	}()
 	src := filepath.Join(job, "src")
 	if err := os.Mkdir(src, 0o750); err != nil {
 		return fail(err)
@@ -159,6 +166,14 @@ func (w *Worker) runUnit(ctx context.Context, u Unit, tool Tool, req Request, sr
 	for _, s := range steps {
 		rss, err := run(uctx, s, logw)
 		res.PeakRSS = max(res.PeakRSS, rss)
+		if err != nil && uctx.Err() == nil && withGoFlag(&s, "-mod=vendor", "-mod=mod") {
+			// A vendor tree that does not match go.mod fails the whole module in vendor mode;
+			// without it the module's own packages still index.
+			w.logf("%s %s: vendor mode failed, retrying with -mod=mod", req.Repo, u.Language)
+			os.Remove(tmp)
+			rss, err = run(uctx, s, logw)
+			res.PeakRSS = max(res.PeakRSS, rss)
+		}
 		if err != nil {
 			res.State = "failed"
 			if errors.Is(err, context.DeadlineExceeded) {
@@ -183,13 +198,18 @@ func (w *Worker) runUnit(ctx context.Context, u Unit, tool Tool, req Request, sr
 			info.Size(), w.limits.MaxOutput)
 		return res
 	}
+	occurrences := 0
 	b, err := os.ReadFile(tmp)
 	if err == nil {
 		var ix *Index
 		// The head's occurrences are loaded together: each unit gets what the others left.
-		ix, err = DecodeIndexLimit(ctx, b, occurrenceBudget)
+		// Checked on its own clock: an indexer that finished is not lost to the commit's deadline
+		// passing during the check.
+		dctx, dcancel := context.WithTimeout(context.Background(), time.Minute)
+		ix, err = DecodeIndexLimit(dctx, b, occurrenceBudget)
+		dcancel()
 		if err == nil {
-			res.Documents, res.occurrences = len(ix.Documents), ix.Occurrences
+			res.Documents, occurrences = len(ix.Documents), ix.Occurrences
 			res.Prefix, err = documentPrefix(ix.ProjectRoot, src)
 		}
 	}
@@ -207,7 +227,8 @@ func (w *Worker) runUnit(ctx context.Context, u Unit, tool Tool, req Request, sr
 		res.State, res.Error = "failed", err.Error()
 		return res
 	}
-	res.State, res.Bytes, res.File = "ok", info.Size(), filepath.Base(out)
+	// Only a published index counts against the head's budgets.
+	res.State, res.Bytes, res.File, res.occurrences = "ok", info.Size(), filepath.Base(out), occurrences
 	return res
 }
 
@@ -263,8 +284,12 @@ func (w *Worker) Loop(ctx context.Context, poll time.Duration) {
 		}
 		// A head still marked running was being indexed when the worker died, most likely
 		// killed for memory. Running it again would kill it again and block the queue.
+		if st, err := w.store.Status(req.Repo, req.SHA); err == nil && st.State == StateReady {
+			os.Remove(path) // already indexed: a leftover entry must not rebuild it
+			continue
+		}
 		if st, err := w.store.Status(req.Repo, req.SHA); err == nil && (st.State == StateRunning ||
-			st.Attempts >= maxAttempts && st.State != StateReady) {
+			st.Attempts >= maxAttempts) {
 			st.State, st.Updated = StateFailed, time.Now().UTC()
 			st.Error = "the worker stopped while indexing this commit (out of memory or time?)"
 			if err := w.store.WriteStatus(st); err != nil {
@@ -328,4 +353,17 @@ func documentPrefix(projectRoot, src string) (string, error) {
 		return "", nil
 	}
 	return filepath.ToSlash(rel), nil
+}
+
+// withGoFlag replaces GOFLAGS=from with GOFLAGS=to in a step's environment, reporting whether it did.
+func withGoFlag(s *step, from, to string) bool {
+	for i, e := range s.env {
+		if e == "GOFLAGS="+from {
+			env := append([]string(nil), s.env...)
+			env[i] = "GOFLAGS=" + to
+			s.env = env
+			return true
+		}
+	}
+	return false
 }

@@ -20,7 +20,9 @@ subjects:
     namespace: pr-agent
 ---
 # The caller's identity: the reviewer runs as this ServiceAccount once reviewer-client.yaml is
-# applied. Nothing else in the namespace may use it.
+# applied. Nothing here stops another pod in the namespace from running as it (and taking the
+# pr-agent label the NetworkPolicy admits): whoever may create pods in pr-agent can call the
+# service. An admission policy that pins this ServiceAccount to the pr-agent Deployment closes it.
 apiVersion: v1
 kind: ServiceAccount
 metadata:

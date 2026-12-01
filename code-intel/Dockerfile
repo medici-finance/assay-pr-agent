@@ -104,8 +104,14 @@ COPY --from=build /usr/local/go /opt/code-intel/go
 COPY --from=rust /out/cargo /opt/code-intel/rust/bin/cargo
 COPY --from=build /out/code-intel /usr/local/bin/code-intel
 # The toolset file names every indexer's version; its hash is part of every index's storage key.
-RUN printf '{"tools":[{"language":"python","name":"scip-python","version":"%s"},{"language":"typescript","name":"scip-typescript","version":"%s"},{"language":"go","name":"scip-go","version":"%s"},{"language":"java","name":"scip-java","version":"%s"},{"language":"rust","name":"rust-analyzer","version":"%s"}]}\n' \
-        "$SCIP_PYTHON_VERSION" "$SCIP_TYPESCRIPT_VERSION" "$SCIP_GO_VERSION" "$SCIP_JAVA_VERSION" "$RUST_ANALYZER_VERSION" \
+# runtime: what else shapes an index. Bump INDEXING_REVISION when the worker's indexing
+# rules change (flags, detection), so indexes made under the old rules are not reused.
+ARG INDEXING_REVISION=2
+RUN runtime="$(/opt/code-intel/go/bin/go version | cut -d' ' -f3) $(/opt/code-intel/jdk/bin/javac -version 2>&1 | tr ' ' '-')" \
+    && runtime="$runtime node-$(/opt/code-intel/node/bin/node --version) $(/opt/code-intel/rust/bin/cargo --version | cut -d' ' -f1-2 | tr ' ' '-')" \
+    && runtime="$runtime indexing-$INDEXING_REVISION" \
+    && printf '{"runtime":"%s","tools":[{"language":"python","name":"scip-python","version":"%s"},{"language":"typescript","name":"scip-typescript","version":"%s"},{"language":"go","name":"scip-go","version":"%s"},{"language":"java","name":"scip-java","version":"%s"},{"language":"rust","name":"rust-analyzer","version":"%s"}]}\n' \
+        "$runtime" "$SCIP_PYTHON_VERSION" "$SCIP_TYPESCRIPT_VERSION" "$SCIP_GO_VERSION" "$SCIP_JAVA_VERSION" "$RUST_ANALYZER_VERSION" \
         > /opt/code-intel/toolset.json \
     && grep -Eq "\"version\": ?\"$SCIP_PYTHON_VERSION\"" /opt/code-intel/npm/node_modules/@sourcegraph/scip-python/package.json \
     && grep -Eq "\"version\": ?\"$SCIP_TYPESCRIPT_VERSION\"" /opt/code-intel/npm/node_modules/@sourcegraph/scip-typescript/package.json

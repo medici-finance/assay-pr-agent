@@ -201,3 +201,38 @@ func TestSnapshotKeepsUnusualNamesAndRefusesPartialClones(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 }
+
+func TestSnapshotRefusesOversizedTreesBeforeReading(t *testing.T) {
+	repo, sha := gitRepo(t)
+	dir := t.TempDir()
+	_, err := TakeSnapshot(context.Background(), repo, sha, dir, t.TempDir(), SnapshotLimits{MaxFiles: 10, MaxBytes: 4, MaxFile: 1 << 20})
+	if !errors.Is(err, errSnapshotLimit) {
+		t.Fatalf("got %v", err)
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+		t.Fatalf("wrote %v before refusing", entries)
+	}
+}
+
+func TestSnapshotRefusesCommitsOffTheRepositorysRefs(t *testing.T) {
+	repo, sha := gitRepo(t)
+	run := func(args ...string) string {
+		out, err := exec.Command("git", append([]string{"-C", repo}, args...)...).Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(bytes.TrimSpace(out))
+	}
+	tree := run("rev-parse", sha+"^{tree}")
+	dangling := run("-c", "user.name=t", "-c", "user.email=t@e", "commit-tree", tree, "-m", "loose")
+	for _, id := range []string{tree, dangling} {
+		if _, err := TakeSnapshot(context.Background(), repo, id, t.TempDir(), t.TempDir(), DefaultSnapshotLimits); err == nil {
+			t.Errorf("%s accepted", id[:8])
+		}
+	}
+	run("config", "remote.origin.promisor", "true")
+	if _, err := TakeSnapshot(context.Background(), repo, sha, t.TempDir(), t.TempDir(), DefaultSnapshotLimits); err == nil ||
+		!strings.Contains(err.Error(), "partial clone") {
+		t.Fatalf("promisor remote: %v", err)
+	}
+}

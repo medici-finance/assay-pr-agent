@@ -2,8 +2,11 @@
 # Smoke test of a built code-intel image (code-intel/Dockerfile) with its real indexers: index a
 # small repository with one module in each language, inside the hardened runtime with no
 # network, and check that a call site in each language resolves to its definition in another
-# file. The fixture also carries a Cargo build script and a .cargo/config.toml rustc wrapper
-# that would leave a marker if anything ran them.
+# file. The fixture also carries a Cargo build script, a .cargo/config.toml rustc wrapper and a
+# rust-analyzer.toml build-script command that would leave a marker if anything ran them. With
+# no rustc in the image and the wrapper variables cleared, these markers guard against a later
+# image or rust-analyzer that would run them; the removal of those files is covered by the Go
+# unit tests (TestRustPlanDisablesRepositoryCode).
 #
 # Usage: ci/smoke-code-intel.sh IMAGE
 set -eu

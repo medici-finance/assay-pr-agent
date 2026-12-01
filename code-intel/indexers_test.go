@@ -219,3 +219,23 @@ func TestDetectsStubOnlyPython(t *testing.T) {
 		t.Fatalf("%v", units)
 	}
 }
+
+func TestVendoredCodeIsNoUnit(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, "go.mod", "vendor/example.com/dep/go.mod", "third_party/rust/x/Cargo.toml", "crates/app/Cargo.toml")
+	units, _ := Detect(root, func(string) bool { return true })
+	if !reflect.DeepEqual(units, []Unit{{"go", "."}, {"rust", "crates/app"}}) {
+		t.Fatalf("%v", units)
+	}
+}
+
+func TestWithGoFlag(t *testing.T) {
+	s := step{env: []string{"A=1", "GOFLAGS=-mod=vendor"}}
+	orig := s.env
+	if !withGoFlag(&s, "-mod=vendor", "-mod=mod") || s.env[1] != "GOFLAGS=-mod=mod" || orig[1] != "GOFLAGS=-mod=vendor" {
+		t.Fatalf("%v %v", s.env, orig)
+	}
+	if withGoFlag(&s, "-mod=vendor", "-mod=mod") {
+		t.Fatal("replaced twice")
+	}
+}

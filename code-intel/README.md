@@ -40,7 +40,7 @@ indexes, and a result cap (`CODE_INTEL_MAX_RESULTS`, 100; a request may ask for 
 
 - `ok`, with results;
 - `not_indexed`: the head is not ready, its index could not be loaded (a failed load is
-  retried after a minute; a head over 6 million occurrences, counted across its units, is
+  retried after a minute; a head over 4 million occurrences, counted across its units, is
   refused by the worker), or no unit that
   indexed successfully covers this file;
 - `timeout`: the deadline passed (authorization has its own 3 s budget before it). No partial result is returned. A load that outlives the
@@ -94,9 +94,12 @@ For each request the worker:
    indexer can be pointed outside the snapshot, and so are names holding a control character.
    Limits: 100,000 files (the listing stops there), 2 GiB, 32 MiB per file (larger files are
    skipped unread, and then answer `not_found`, not `not_indexed`). A partial clone is refused:
-   the pinned git 2.39 cannot be told not to fetch missing objects.
+   the pinned git 2.39 cannot be told not to fetch missing objects. The commit must be on one of
+   the checkout's own refs: a commit reachable only through shared object stores, or a tree or
+   tag id, is refused.
 2. Detects the units to index: Python (`.py`, `.pyi`), TypeScript/JavaScript and Java once per repository;
-   each Go module (`go.mod`); each outermost Cargo workspace or crate.
+   each Go module (`go.mod`); each outermost Cargo workspace or crate. `vendor/` and
+   `third_party/` hold dependencies, not units.
 3. Runs one indexer at a time as a child process in its own process group, with an environment
    built from nothing (no variable is inherited), a deadline per run
    (`CODE_INTEL_INDEX_TIMEOUT_SECONDS`, 900) and per commit (`CODE_INTEL_REQUEST_TIMEOUT_SECONDS`,
@@ -105,12 +108,15 @@ For each request the worker:
    rust-analyzer and scip-go have no heap flag: one that outgrows the limit gets the container
    killed, and on restart the worker marks that head failed instead of running it again. It
    also removes job directories a killed worker left in scratch. A head's indexes over
-   160 MiB, or 6 million occurrences, together are refused unit by unit; the api container
+   160 MiB, or 4 million occurrences, together are refused unit by unit; the api container
    never loads more for one head. Indexer output goes to the
    worker's log only: a status shows callers the exit status, never the indexer's messages.
 4. Checks each index decodes and has documents, then publishes it under
    `indexes/<repo>/<sha>/<toolset>/`, where the toolset id hashes every indexer's name and
-   version: an index is stored by (repository, commit, indexer versions).
+   version, plus the runtimes they run on (Go toolchain, JDK, Node, Cargo) and a revision of the
+   worker's indexing rules: an index is stored by (repository, commit, indexer versions). Queue
+   entries an image with another toolset left are moved to this toolset's queue, unless this
+   toolset already has that head.
 
 Files whose names hold a control character are left out of the snapshot (a newline could
 split a name into extra javac arguments in the `@argfile`).

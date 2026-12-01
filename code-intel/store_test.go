@@ -12,7 +12,8 @@ func TestToolsetIDFollowsVersions(t *testing.T) {
 	a, _ := NewToolset([]Tool{{"python", "scip-python", "0.6.8"}, {"go", "scip-go", "0.2.9"}})
 	b, _ := NewToolset([]Tool{{"go", "scip-go", "0.2.9"}, {"python", "scip-python", "0.6.8"}})
 	c, _ := NewToolset([]Tool{{"go", "scip-go", "0.2.10"}, {"python", "scip-python", "0.6.8"}})
-	if a.ID() != b.ID() || a.ID() == c.ID() {
+	d, _ := NewToolset([]Tool{{"go", "scip-go", "0.2.9"}, {"python", "scip-python", "0.6.8"}}, "go1.28.0 worker2")
+	if a.ID() != b.ID() || a.ID() == c.ID() || a.ID() == d.ID() {
 		t.Fatalf("%s %s %s", a.ID(), b.ID(), c.ID())
 	}
 	for _, bad := range [][]Tool{{{"Py", "x", "1"}}, {{"go", "", "1"}}, {{"go", "x", "1"}, {"go", "y", "2"}}} {
@@ -89,6 +90,18 @@ func TestQueueFromAnotherToolset(t *testing.T) {
 		}
 	}
 	if st, _ := cur.Status(repoName, ready); st.State != StateReady {
+		t.Fatalf("%+v", st)
+	}
+}
+
+func TestQueuedStatusWithoutEntryIsNotQueued(t *testing.T) {
+	store := testStore(t)
+	store.WriteStatus(Status{Repo: repoName, SHA: sha1, State: StateQueued, Attempts: 1})
+	if st, _ := store.Status(repoName, sha1); st.State != StatusNotIndexed || st.Attempts != 1 {
+		t.Fatalf("%+v", st)
+	}
+	store.Enqueue(repoName, sha1, 4, time.Now())
+	if st, _ := store.Status(repoName, sha1); st.State != StateQueued {
 		t.Fatalf("%+v", st)
 	}
 }

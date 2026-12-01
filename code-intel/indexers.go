@@ -64,7 +64,10 @@ type Limits struct {
 }
 
 var skipDirs = map[string]bool{".git": true, "node_modules": true, "__pycache__": true, ".venv": true, "venv": true,
-	"dist": true, "build": true, "target": true, ".tox": true}
+	"dist": true, "build": true, "target": true, ".tox": true,
+	// Vendored dependencies are indexed only as the dependencies of the module that vendors
+	// them (-mod=vendor), never as units of their own.
+	"vendor": true, "third_party": true}
 
 // maxModules bounds the Go modules and Cargo workspaces one snapshot is indexed as.
 const maxModules = 64

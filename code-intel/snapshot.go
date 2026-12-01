@@ -132,9 +132,22 @@ func TakeSnapshot(ctx context.Context, checkout, sha, dir, home string, lim Snap
 	if partialClone(ctx, checkout, home) {
 		return Snapshot{}, errors.New("the checkout is a partial clone; its missing objects would be fetched")
 	}
+	if err := ownCommit(ctx, checkout, sha, home); err != nil {
+		return Snapshot{}, err
+	}
 	entries, err := treeEntries(ctx, checkout, sha, home, lim.MaxFiles)
 	if err != nil {
 		return Snapshot{}, err
+	}
+	// The sizes are known: refuse a tree over the byte limit before reading any of it.
+	var total int64
+	for _, e := range entries {
+		if e.mode != "120000" && e.size <= lim.MaxFile {
+			total += e.size
+		}
+	}
+	if total > lim.MaxBytes {
+		return Snapshot{}, fmt.Errorf("%w: %d bytes of files, over %d", errSnapshotLimit, total, lim.MaxBytes)
 	}
 	pr, pw := io.Pipe()
 	errc := make(chan error, 1)
@@ -218,10 +231,32 @@ func treeEntries(ctx context.Context, checkout, sha, home string, max int) ([]tr
 // partialClone reports whether the checkout may be missing objects. git 2.39 has no way to
 // forbid lazy fetching, so such a checkout is refused rather than read.
 func partialClone(ctx context.Context, checkout, home string) bool {
-	cmd := exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", checkout, "config", "--get", "extensions.partialclone")
+	for _, args := range [][]string{{"--get", "extensions.partialclone"}, {"--get-regexp", `^remote\..*\.promisor$`}} {
+		cmd := exec.CommandContext(ctx, "git", append([]string{"-c", "safe.directory=*", "-C", checkout, "config"}, args...)...)
+		cmd.Env = gitEnv(home)
+		if out, err := cmd.Output(); err == nil && strings.TrimSpace(string(out)) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// ownCommit reports whether sha is a commit reachable from one of the checkout's own refs. A
+// commit the object store holds only through alternates shared with another repository, or a
+// tree or tag id, is not this repository's to index.
+func ownCommit(ctx context.Context, checkout, sha, home string) error {
+	cmd := exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", checkout, "cat-file", "-t", sha)
 	cmd.Env = gitEnv(home)
-	out, err := cmd.Output()
-	return err == nil && strings.TrimSpace(string(out)) != ""
+	if out, err := cmd.Output(); err != nil || strings.TrimSpace(string(out)) != "commit" {
+		return errors.New("not a commit in this repository")
+	}
+	cmd = exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", checkout, "for-each-ref", "--contains", sha,
+		"--count=1", "--format=%(refname)")
+	cmd.Env = gitEnv(home)
+	if out, err := cmd.Output(); err != nil || strings.TrimSpace(string(out)) == "" {
+		return errors.New("the commit is on none of the repository's refs")
+	}
+	return nil
 }
 
 // writeTar streams the entries as a tar archive for Extract: links as links (Extract skips

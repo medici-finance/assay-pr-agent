@@ -33,14 +33,17 @@ type Tool struct {
 
 type Toolset struct {
 	Tools []Tool `json:"tools"`
-	id    string
+	// Runtime names what else shapes an index: the Go toolchain, JDK, Node and Cargo the
+	// indexers run on, and a revision of the worker's own indexing rules. It is part of the id.
+	Runtime string `json:"runtime,omitempty"`
+	id      string
 }
 
 func (t *Toolset) ID() string { return t.id }
 
 // NewToolset sorts the tools and derives the id.
-func NewToolset(tools []Tool) (*Toolset, error) {
-	ts := &Toolset{Tools: append([]Tool(nil), tools...)}
+func NewToolset(tools []Tool, runtime ...string) (*Toolset, error) {
+	ts := &Toolset{Tools: append([]Tool(nil), tools...), Runtime: strings.Join(runtime, " ")}
 	sort.Slice(ts.Tools, func(i, j int) bool { return ts.Tools[i].Language < ts.Tools[j].Language })
 	seen := map[string]bool{}
 	for _, t := range ts.Tools {
@@ -50,6 +53,9 @@ func NewToolset(tools []Tool) (*Toolset, error) {
 		seen[t.Language] = true
 	}
 	b, _ := json.Marshal(ts.Tools)
+	if ts.Runtime != "" {
+		b = append(b, ts.Runtime...)
+	}
 	sum := sha256.Sum256(b)
 	ts.id = hex.EncodeToString(sum[:])[:16]
 	return ts, nil
@@ -64,7 +70,7 @@ func LoadToolset(path string) (*Toolset, error) {
 	if err := json.Unmarshal(b, &raw); err != nil {
 		return nil, fmt.Errorf("toolset %s: %w", path, err)
 	}
-	return NewToolset(raw.Tools)
+	return NewToolset(raw.Tools, raw.Runtime)
 }
 
 func (t *Toolset) Tool(language string) (Tool, bool) {
@@ -220,11 +226,14 @@ func (s *Store) Status(repo, sha string) (Status, error) {
 		if err := json.Unmarshal(b, &st); err != nil {
 			return Status{}, err
 		}
-		// A failed head queued again reads as queued until the worker takes it.
-		if st.State == StateFailed {
-			if _, err := os.Stat(s.queuePath(repo, sha)); err == nil {
-				st.State = StateQueued
-			}
+		_, qerr := os.Stat(s.queuePath(repo, sha))
+		switch {
+		case st.State == StateFailed && qerr == nil:
+			st.State = StateQueued // a failed head queued again, until the worker takes it
+		case st.State == StateQueued && qerr != nil:
+			// Written by a worker that shut down mid-run, but its request is gone (moved to
+			// another toolset's queue, say): not queued, so a new request queues it.
+			st.State = StatusNotIndexed
 		}
 		return st, nil
 	}
@@ -310,21 +319,22 @@ func (s *Store) next(rescanned bool) (Request, string, bool) {
 // requeue moves a request another toolset queued to this toolset's queue, unless this toolset
 // already has a status for that head, and removes the old entry.
 func (s *Store) requeue(path string) {
-	defer os.Remove(path)
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return
+		return // left for the next scan
 	}
 	var r Request
 	if json.Unmarshal(b, &r) != nil || !fullSHA.MatchString(r.SHA) || r.Repo == "" {
+		os.Remove(path)
 		return
 	}
-	if _, err := os.Stat(filepath.Join(s.HeadDir(r.Repo, r.SHA), "status.json")); err == nil {
-		return
+	_, statusErr := os.Stat(filepath.Join(s.HeadDir(r.Repo, r.SHA), "status.json"))
+	_, queuedErr := os.Stat(s.queuePath(r.Repo, r.SHA))
+	if statusErr != nil && queuedErr != nil {
+		b, _ = json.Marshal(r) // keeps its place: Requested is unchanged
+		if writeAtomic(s.queuePath(r.Repo, r.SHA), b) != nil {
+			return // the old entry stays, so the request is not lost
+		}
 	}
-	if _, err := os.Stat(s.queuePath(r.Repo, r.SHA)); err == nil {
-		return
-	}
-	b, _ = json.Marshal(r) // keeps its place: Requested is unchanged
-	_ = writeAtomic(s.queuePath(r.Repo, r.SHA), b)
+	os.Remove(path)
 }

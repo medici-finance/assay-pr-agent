@@ -46,7 +46,9 @@ MAX_CALLERS = 3
 
 
 def git(checkout, *args):
-    return subprocess.run(["git", "-C", str(checkout), *args], check=True, capture_output=True, text=True).stdout
+    # errors="replace": a source file in another encoding must not stop the run.
+    return subprocess.run(["git", "-C", str(checkout), *args], check=True, capture_output=True).stdout.decode(
+        "utf-8", errors="replace")
 
 
 def symbol_name(symbol):
@@ -219,8 +221,11 @@ def compare_merge(args, ci, merge):
             if question["type"] == "callers":
                 question["line"] = question.pop("lines")[answer.index(chosen)]
             question["scip_enclosing"] = {"status": res["status"], "symbol": res.get("symbol"), "ms": chosen["ms"]}
-            if res["status"] == "ok":
+            if res["status"] == "ok" and not (res["symbol"] or "").startswith("local "):
                 followups.append((question, res["symbol"]))
+            elif res["status"] == "ok":
+                # A document-local symbol (a nested function) cannot be asked for by name.
+                question["scip_enclosing"]["status"] = "local_symbol"
         elif question["type"] == "definition":
             res = answer[0]["result"]
             question["scip"] = {"status": res["status"], "symbol": res.get("symbol"), "external": res.get("external"),
@@ -270,7 +275,7 @@ def compare_calls(args, ci, sha, count):
                                    for r in status.get("indexers", [])]}
     if status["state"] != "ready":
         return [], timing
-    paths = [p for p in git(checkout, "ls-tree", "-r", "--name-only", sha).splitlines()
+    paths = [p for p in git(checkout, "ls-tree", "-r", "-z", "--name-only", sha).split("\0")
              if Path(p).suffix in SOURCE and not any(part in ("vendor", "node_modules", "testdata") for part in p.split("/"))]
     # One call site from each of `count` files, so one large file cannot dominate the sample.
     rng = random.Random(235)
@@ -279,7 +284,8 @@ def compare_calls(args, ci, sha, count):
         if len(chosen) >= count:
             break
         candidates = []
-        text = git(checkout, "show", f"{sha}:{path}").splitlines()
+        # split("\n"): indexers count lines by newline only, not by form feed or U+2028.
+        text = git(checkout, "show", f"{sha}:{path}").split("\n")
         for number, line in enumerate(text, 1):
             if line.lstrip().startswith(("#", "//", "*", "/*")):
                 continue

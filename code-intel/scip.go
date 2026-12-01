@@ -60,8 +60,10 @@ type Document struct {
 
 // MaxOccurrences bounds one head's occurrences. Memory follows occurrences more than bytes
 // (about 100 bytes each decoded, against 15-30 on disk), so this, not only the file size,
-// keeps a dense index (generated code, millions of locals) from exhausting the API.
-const MaxOccurrences = 6_000_000
+// keeps a dense index (generated code, millions of locals) from exhausting the API: at 4M a
+// head stays near the ~550 MB per head the API's memory limit is sized for (estimated, with
+// the lookup tables; not measured on a head at the cap).
+const MaxOccurrences = 4_000_000
 
 var errTooManyOccurrences = errors.New("too many occurrences")
 

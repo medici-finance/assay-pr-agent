@@ -226,3 +226,26 @@ func TestShutdownLeavesTheRequestToRunAgain(t *testing.T) {
 		t.Fatal("request not left queued")
 	}
 }
+
+func TestLeftoverEntryDoesNotRebuildAReadyHead(t *testing.T) {
+	repo, sha := gitRepo(t)
+	w, store := testWorker(t, repo, Tools{ScipPython: stubTool(t, "fail")}, 10*time.Second)
+	store.WriteStatus(Status{Repo: repoName, SHA: sha, State: StateReady, Indexers: []IndexerRun{{Language: "python", State: "ok", File: "python.scip"}}})
+	store.Enqueue(repoName, sha, 4, time.Now())
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { w.Loop(ctx, 10*time.Millisecond); close(done) }()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if _, _, ok := store.Next(); !ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("entry not consumed")
+		}
+	}
+	cancel()
+	<-done
+	if st, _ := store.Status(repoName, sha); st.State != StateReady {
+		t.Fatalf("a ready head was rebuilt: %+v", st)
+	}
+}
