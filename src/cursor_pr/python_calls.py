@@ -53,6 +53,11 @@ def enclosing_parts(node):
 
 def local_calls(data):
     """Return source locations as lookup hints. Dynamic Python dispatch still needs review."""
+    return set(call_counts(data))
+
+
+def call_counts(data):
+    """Each caller location, with how many target calls it holds."""
     try:
         text = data.decode("utf-8-sig")
         # Repository source is data: an invalid escape must not print a SyntaxWarning to the job log.
@@ -61,14 +66,18 @@ def local_calls(data):
             tree = ast.parse(text)
             table = symtable.symtable(text, "<index>", "exec")
     except (SyntaxError, UnicodeError, ValueError, RecursionError, MemoryError):
-        return set()  # 3.12's parser raises MemoryError for source nested too deeply
+        return Counter()  # 3.12's parser raises MemoryError for source nested too deeply
     # A function named like a builtin is left out: any call that runs before its definition,
     # directly or through a helper, reaches the builtin. For any other name such a call
     # fails with NameError, so a call that runs at all reaches this function.
+    # The compiler folds identifiers to NFKC (`ｃｈｅｃｋ` is `check`); Git and lookup see the
+    # source spelling, so a definition and a call count only as spelled. Encode each line once.
+    source = [line.encode() for line in re.split(r"\r\n|\r|\n", text)]
     targets = {node.name for node in tree.body if isinstance(node, FUNCTIONS) and not node.decorator_list
-               and LOOKUP_NAME.fullmatch(node.name) and not hasattr(builtins, node.name)}
+               and LOOKUP_NAME.fullmatch(node.name) and not hasattr(builtins, node.name)
+               and spelled_definition(source[node.lineno - 1], node.name)}
     if not targets:
-        return set()
+        return Counter()
     bindings = module_bindings(tree)
     targets = {name for name in targets if bindings[name] == 1}
     # Global declarations or assignment expressions can rebind a module name from
@@ -79,11 +88,9 @@ def local_calls(data):
         elif isinstance(node, ast.NamedExpr):
             targets.discard(node.target.id)
         elif isinstance(node, ast.ImportFrom) and any(a.name == "*" for a in node.names):
-            return set()
+            return Counter()
 
-    found = set()
-    # The compiler folds identifiers to NFKC (`ｃｈｅｃｋ` is `check`); Git and lookup see the source spelling.
-    source = re.split(r"\r\n|\r|\n", text)
+    found = Counter()
     scopes = [(tree, table)]
     while scopes and targets:
         scope, symbols = scopes.pop()
@@ -104,15 +111,23 @@ def local_calls(data):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in targets:
                 name = node.func.id
                 func = node.func
-                spelled = source[func.lineno - 1].encode()[func.col_offset:func.end_col_offset] \
+                spelled = source[func.lineno - 1][func.col_offset:func.end_col_offset] \
                     if func.lineno == func.end_lineno else b""
                 if name in names and symbols.lookup(name).is_global() and spelled == name.encode():
-                    found.add((name, func.lineno, "caller"))
+                    found[name, func.lineno, "caller"] += 1
             pending.extend(ast.iter_child_nodes(node))
     if "\r" not in text:
         return found
     lines = git_lines(text)
-    return {(name, lines[line - 1], kind) for name, line, kind in found}
+    mapped = Counter()
+    for (name, line, kind), count in found.items():
+        mapped[name, lines[line - 1], kind] += count
+    return mapped
+
+
+def spelled_definition(line, name):
+    found = re.match(rb"\s*(?:async\s+)?def\s+([^\s(\[]+)", line)
+    return found is not None and found[1] == name.encode()
 
 
 def git_lines(text):

@@ -1,7 +1,7 @@
 """Build and query local, commit-specific source indexes without executing repository code."""
 import argparse
 import json
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import closing
 from functools import lru_cache
 import importlib
@@ -12,7 +12,7 @@ import sqlite3
 import subprocess
 import time
 
-from .python_calls import local_calls
+from .python_calls import call_counts
 from .source import ReviewError, child_env, command_prefix, valid_sha
 
 # Bump the cache namespace when changing grammars, extraction rules or limits.
@@ -75,11 +75,13 @@ def postings(language, data):
                 if len(result) == MAX_RECORDS:
                     return result
         return result
-    rows = syntax(language, data)
+    rows, uses = syntax(language, data)
     if language == "python":
-        # A caller row replaces the plain reference at the same place.
-        for term, line, kind in sorted(local_calls(data), key=lambda row: (row[1], row[0])):
-            rows.pop((term, line, "reference"), None)
+        # A caller row replaces the plain reference at the same place, unless the line also
+        # uses the name otherwise (`handlers.append(check); check()`).
+        for (term, line, kind), calls in sorted(call_counts(data).items(), key=lambda item: (item[0][1], item[0][0])):
+            if uses[term, line] <= calls:
+                rows.pop((term, line, "reference"), None)
             rows[term, line, kind] = None
     # When a large file has more rows than fit, keep definitions and imports, then callers,
     # then references, each in file order, so a late definition is not lost behind them.
@@ -90,8 +92,10 @@ def postings(language, data):
 
 
 def syntax(language, data):
-    """Every identifier location in the file, in file order. The file size bounds the walk."""
+    """Every identifier location in the file, in file order, and how often each name is used
+    as a plain reference on each line. The file size bounds the walk."""
     result = {}
+    uses = Counter()
     tree = parser(language).parse(data)
     stack = [(tree.root_node, False, False, False)]
     while stack:
@@ -107,12 +111,17 @@ def syntax(language, data):
                 # `$total`, `total$net` and `#total` are other names than `total`.
                 if TERM.fullmatch(token):
                     result[token.decode(), node.start_point.row + 1, kind] = None
+                    if kind == "reference":
+                        uses[token.decode(), node.start_point.row + 1] += 1
                 continue
             for offset, line in enumerate(data[node.start_byte:node.end_byte].split(b"\n"), node.start_point.row + 1):
                 for word in WORD.finditer(line):
                     result[word[0].decode(), offset, kind] = None
         else:
             declared = () if local and name in VARIABLES else declared_names(language, node)
+            if name == "computed_property_name":
+                # `[methodKey]() {}` names its method with an expression: its parts are references.
+                definition, declared = False, ()
             # A namespace body holds exported declarations, not block locals.
             local = local or name in FUNCTION_BODIES or name == "statement_block" and \
                 node.parent is not None and node.parent.type not in {"internal_module", "module"}
@@ -121,7 +130,7 @@ def syntax(language, data):
             stack.extend((child, in_import, child in declared or definition and
                           node.field_name_for_named_child(position) not in {"key", "right"}, local)
                          for position, child in reversed(list(enumerate(node.named_children))))
-    return result
+    return result, uses
 
 
 def declared_names(language, node):
