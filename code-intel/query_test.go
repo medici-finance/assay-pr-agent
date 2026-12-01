@@ -139,3 +139,40 @@ func TestQueriesStopAtDeadline(t *testing.T) {
 		t.Fatal("enclosing ignored a cancelled context")
 	}
 }
+
+// expiring reports the deadline after a number of checks, to stop a query part way.
+type expiring struct {
+	context.Context
+	left int
+}
+
+func (e *expiring) Err() error {
+	if e.left--; e.left < 0 {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+func TestReferencesPastTheDeadlineAreATimeout(t *testing.T) {
+	h := demoHead(t)
+	for checks := 0; checks < 6; checks++ {
+		ctx := &expiring{Context: context.Background(), left: checks}
+		res, err := h.References(ctx, Position{Symbol: symHelper}, 10)
+		if err == nil && checks < 4 {
+			t.Fatalf("after %d checks: ok %+v instead of a timeout", checks, res)
+		}
+	}
+}
+
+func TestLineOnlyEnclosingExcludesARangeEndingAtColumnZero(t *testing.T) {
+	ix, _ := DecodeIndex(context.Background(), encodeIndex("file:///src", fixtureDoc{"k.py", []fixtureOcc{
+		{rng: []int32{0, 4, 5}, symbol: "f().", roles: RoleDefinition, enclosing: []int32{0, 0, 3, 0}},
+	}}))
+	h, _ := NewHead(context.Background(), []*Index{ix}, 0)
+	if res, _ := h.Enclosing(context.Background(), Position{Path: "k.py", Line: 3}); res.Symbol != "f()." {
+		t.Fatalf("line 3: %+v", res)
+	}
+	if res, _ := h.Enclosing(context.Background(), Position{Path: "k.py", Line: 4}); res.Status != StatusNotFound {
+		t.Fatalf("line 4 is past the range: %+v", res)
+	}
+}

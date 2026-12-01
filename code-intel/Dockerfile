@@ -83,6 +83,8 @@ RUN mkdir -p /out && cp "$(rustup which cargo)" /out/cargo
 FROM eclipse-temurin:21.0.13.1_2-jdk-noble@sha256:ebc309f37978067412a3c572b0c1ecc9f9ac265ca995013bcbda64d115295600 AS jdk
 
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+# The toolset step below pipes command output: a failing command must fail the build.
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ARG SCIP_GO_VERSION
 ARG SCIP_JAVA_VERSION
 ARG RUST_ANALYZER_VERSION

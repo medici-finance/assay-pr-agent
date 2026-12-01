@@ -183,14 +183,21 @@ func (h *Head) resolve(p Position) (string, string, bool) {
 }
 
 // enclosingIn is the innermost definition in document d whose enclosing range holds the
-// zero-based position. A negative char compares lines only.
-func (h *Head) enclosingIn(d int, line, char int32) (*Definition, bool) {
+// zero-based position. A negative char compares lines only. It stops with ctx's error.
+func (h *Head) enclosingIn(ctx context.Context, d int, line, char int32) (*Definition, bool, error) {
 	var best *Occurrence
-	for _, o := range h.spans[d] {
+	for i, o := range h.spans[d] {
+		if i%256 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, false, err
+			}
+		}
 		occ := &h.docs[d].Occurrences[o]
 		inside := occ.Enclosing.Contains(line, char)
 		if char < 0 {
-			inside = line >= occ.Enclosing[0] && line <= occ.Enclosing[2]
+			// Line only. A range that ends at column 0 of a line holds nothing on that line.
+			e := occ.Enclosing
+			inside = line >= e[0] && (line < e[2] || line == e[2] && e[3] > 0)
 		}
 		if !inside {
 			continue
@@ -200,19 +207,18 @@ func (h *Head) enclosingIn(d int, line, char int32) (*Definition, bool) {
 		}
 	}
 	if best == nil {
-		return nil, false
+		return nil, false, nil
 	}
 	loc := location(h.docs[d].Path, best.Enclosing)
-	return &Definition{Symbol: best.Symbol, Range: &loc}, true
+	return &Definition{Symbol: best.Symbol, Range: &loc}, true, nil
 }
 
 func (h *Head) collect(ctx context.Context, refs []occRef, limit int, enclose bool) ([]Location, bool, error) {
 	out := make([]Location, 0, min(len(refs), limit))
-	for i, r := range refs {
-		if i%16 == 0 {
-			if err := ctx.Err(); err != nil {
-				return nil, false, err
-			}
+	for _, r := range refs {
+		// Every result: past the deadline the answer is timeout, never a partial ok.
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
 		}
 		if len(out) >= limit {
 			return out, true, nil
@@ -220,11 +226,18 @@ func (h *Head) collect(ctx context.Context, refs []occRef, limit int, enclose bo
 		occ := h.docs[r.doc].Occurrences[r.occ]
 		loc := location(h.docs[r.doc].Path, occ.Range)
 		if enclose {
-			if def, ok := h.enclosingIn(r.doc, occ.Range[0], occ.Range[1]); ok {
+			def, ok, err := h.enclosingIn(ctx, r.doc, occ.Range[0], occ.Range[1])
+			if err != nil {
+				return nil, false, err
+			}
+			if ok {
 				loc.Enclosing = def
 			}
 		}
 		out = append(out, loc)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
 	}
 	return out, false, nil
 }
@@ -271,7 +284,11 @@ func (h *Head) Enclosing(ctx context.Context, p Position) (Result, error) {
 			return Result{}, err
 		}
 		anySpans = anySpans || len(h.spans[d]) > 0
-		if def, ok := h.enclosingIn(d, p.Line-1, char); ok {
+		def, ok, err := h.enclosingIn(ctx, d, p.Line-1, char)
+		if err != nil {
+			return Result{}, err
+		}
+		if ok {
 			return Result{Status: StatusOK, Symbol: def.Symbol, Enclosing: def}, nil
 		}
 	}

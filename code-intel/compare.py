@@ -74,7 +74,10 @@ class CodeIntel:
 
     def query(self, sha, queries):
         lines = "".join(json.dumps(q) + "\n" for q in queries)
-        out = subprocess.run([self.binary, "query", "--data", str(self.data), "--repo", self.repo, "--sha", sha],
+        args = [self.binary, "query", "--data", str(self.data), "--repo", self.repo, "--sha", sha]
+        if self.languages:
+            args += ["--languages", self.languages]  # a filtered index is stored apart
+        out = subprocess.run(args,
                              input=lines, check=True, capture_output=True, text=True).stdout.splitlines()
         load = json.loads(out[0])
         return load, [json.loads(line) for line in out[1:]]
@@ -100,6 +103,13 @@ def column(path, text, name):
 
 def locations(result):
     return sorted({(r["path"], r["line"]) for r in result.get("results") or []})
+
+
+def reference_rows(result):
+    """(path, line, enclosing symbol or None) per reference, sorted; a module-level reference has
+    no enclosing symbol, and None must not be compared with a string."""
+    rows = {(r["path"], r["line"], (r.get("enclosing") or {}).get("symbol")) for r in result.get("results") or []}
+    return sorted(rows, key=lambda row: (row[0], row[1], row[2] or ""))
 
 
 def evidence_location(item):
@@ -242,7 +252,7 @@ def compare_merge(args, ci, merge):
         _, answers = ci.query(head, [{"kind": "references", "symbol": symbol, "limit": 100} for _, symbol in followups])
         for (question, symbol), answer in zip(followups, answers):
             res = answer["result"]
-            callers = sorted({(r["path"], r["line"], (r.get("enclosing") or {}).get("symbol")) for r in res.get("results") or []})
+            callers = reference_rows(res)
             question["scip"] = {"status": res["status"], "symbol": symbol, "references": callers,
                                 "truncated": res.get("truncated", False), "ms": answer["ms"]}
             name = symbol_name(symbol)

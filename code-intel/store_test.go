@@ -105,3 +105,15 @@ func TestQueuedStatusWithoutEntryIsNotQueued(t *testing.T) {
 		t.Fatalf("%+v", st)
 	}
 }
+
+func TestFilteredRunsAreStoredApart(t *testing.T) {
+	full, _ := NewToolset([]Tool{{"python", "scip-python", "0.6.8"}, {"go", "scip-go", "0.2.9"}}, "rt")
+	only, err := filteredToolset(full, "python")
+	if err != nil || only.ID() == full.ID() || len(only.Tools) != 1 {
+		t.Fatalf("%+v %v", only, err)
+	}
+	a, b := &Store{root: "/d", toolset: full}, &Store{root: "/d", toolset: only}
+	if a.HeadDir(repoName, sha1) == b.HeadDir(repoName, sha1) {
+		t.Fatal("a python-only run would overwrite the full index")
+	}
+}

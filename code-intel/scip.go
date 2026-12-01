@@ -253,7 +253,9 @@ func decodeOccurrence(b []byte) (Occurrence, error) {
 	return o, nil
 }
 
-func decodeDocument(b []byte) (Document, error) {
+// decodeDocument stops with an error once the document holds more than budget occurrences,
+// and with ctx's error, so one dense document cannot overshoot the head's budget.
+func decodeDocument(ctx context.Context, b []byte, budget int) (Document, error) {
 	var d Document
 	r := reader{b: b}
 	for !r.done() {
@@ -267,6 +269,14 @@ func decodeDocument(b []byte) (Document, error) {
 				return d, err
 			}
 		case 2:
+			if len(d.Occurrences) >= budget {
+				return d, fmt.Errorf("%w: over the budget", errTooManyOccurrences)
+			}
+			if len(d.Occurrences)%4096 == 4095 {
+				if err := ctx.Err(); err != nil {
+					return d, err
+				}
+			}
 			o, err := decodeOccurrence(payload)
 			if err != nil {
 				return d, err
@@ -339,14 +349,14 @@ func DecodeIndexLimit(ctx context.Context, b []byte, limit int) (*Index, error) 
 				return nil, err
 			}
 		case 2:
-			d, err := decodeDocument(payload)
+			d, err := decodeDocument(ctx, payload, limit-ix.Occurrences)
 			if err != nil {
+				if errors.Is(err, errTooManyOccurrences) {
+					return nil, fmt.Errorf("%w: over %d", errTooManyOccurrences, limit)
+				}
 				return nil, err
 			}
 			ix.Occurrences += len(d.Occurrences)
-			if ix.Occurrences > limit {
-				return nil, fmt.Errorf("%w: over %d", errTooManyOccurrences, limit)
-			}
 			ix.Documents = append(ix.Documents, d)
 		}
 	}

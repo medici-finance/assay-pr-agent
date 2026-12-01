@@ -233,9 +233,14 @@ func indexLocal(args []string) error {
 	}
 	w.scratch = *scratch
 	if *only != "" {
+		// A filtered run is another index: it gets a toolset of just those languages, so it is
+		// stored apart and never replaces (or deletes files of) the full index of the commit.
 		w.only = map[string]bool{}
 		for _, l := range strings.Split(*only, ",") {
 			w.only[l] = true
+		}
+		if store.toolset, err = filteredToolset(store.toolset, *only); err != nil {
+			return err
 		}
 	}
 	st := w.Index(context.Background(), Request{Repo: *name, SHA: *sha, Requested: time.Now()})
@@ -254,12 +259,18 @@ func queryLocal(args []string) error {
 	sha := fs.String("sha", "", "full commit id")
 	timeout := fs.Duration("timeout", 2*time.Second, "per-query deadline")
 	file := fs.String("index", "", "query this one .scip file instead of a stored head")
+	only := fs.String("languages", "", "the --languages of the index run to query")
 	fs.Parse(args)
 	store := &Store{root: *data, toolset: &Toolset{}}
 	if *file == "" {
 		var err error
 		if store, err = openStore(*data); err != nil {
 			return err
+		}
+		if *only != "" {
+			if store.toolset, err = filteredToolset(store.toolset, *only); err != nil {
+				return err
+			}
 		}
 	}
 	api := NewAPI(DefaultAPIConfig, store, Repos{*name: {Name: *name}}, nil)
@@ -314,4 +325,16 @@ func queryLocal(args []string) error {
 		out.Encode(map[string]any{"ms": float64(time.Since(t).Microseconds()) / 1000, "result": res})
 	}
 	return in.Err()
+}
+
+// filteredToolset is the toolset of a run restricted to some languages: its own id, so its
+// indexes live apart from the commit's full index.
+func filteredToolset(ts *Toolset, only string) (*Toolset, error) {
+	var tools []Tool
+	for _, l := range strings.Split(only, ",") {
+		if t, ok := ts.Tool(l); ok {
+			tools = append(tools, t)
+		}
+	}
+	return NewToolset(tools, ts.Runtime, "only:"+only)
 }

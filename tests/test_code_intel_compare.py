@@ -28,5 +28,16 @@ class ColumnTests(unittest.TestCase):
         self.assertIsNone(compare.column("a.py", "x = 1", "helper"))
 
 
+class ReferenceRowTests(unittest.TestCase):
+    def test_module_level_and_enclosed_references_sort_together(self):
+        result = {"results": [
+            {"path": "a.py", "line": 3, "enclosing": {"symbol": "m().f()."}},
+            {"path": "a.py", "line": 3},  # module level: no enclosing symbol
+            {"path": "a.py", "line": 1, "enclosing": None},
+        ]}
+        self.assertEqual(compare.reference_rows(result),
+                         [("a.py", 1, None), ("a.py", 3, None), ("a.py", 3, "m().f().")])
+
+
 if __name__ == "__main__":
     unittest.main()

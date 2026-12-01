@@ -60,7 +60,8 @@ out=$(docker run -i --rm --pull "${SMOKE_PULL:-never}" ${SMOKE_PLATFORM:+--platf
 printf '%s\n' "$out"
 fail=0
 # Each answer is checked on its own, in query order: the status line, the load line, then one
-# line per query.
+# line per query. The program is single-quoted on purpose: the shell must not expand it.
+# shellcheck disable=SC2016
 if ! printf '%s\n' "$out" | python3 -c '
 import json, sys
 lines = [l for l in sys.stdin.read().splitlines() if l.startswith("{")]

@@ -175,3 +175,20 @@ func TestDecodeRefusesTooManyOccurrences(t *testing.T) {
 		t.Fatalf("%v %v", ix, err)
 	}
 }
+
+func TestOccurrenceBudgetStopsInsideADocument(t *testing.T) {
+	occs := make([]fixtureOcc, 10)
+	for i := range occs {
+		occs[i] = fixtureOcc{rng: []int32{0, 0, 1}, symbol: "local 0"}
+	}
+	b := encodeIndex("file:///", fixtureDoc{"a.py", occs})
+	if _, err := DecodeIndexLimit(context.Background(), b, 5); !errors.Is(err, errTooManyOccurrences) {
+		t.Fatalf("got %v", err)
+	}
+	if _, err := decodeDocument(context.Background(), pb(nil).str(1, "a.py").bytes(2, encodeOcc(occs[0])).bytes(2, encodeOcc(occs[1])), 1); !errors.Is(err, errTooManyOccurrences) {
+		t.Fatalf("document: %v", err)
+	}
+	if ix, err := DecodeIndexLimit(context.Background(), b, 10); err != nil || ix.Occurrences != 10 {
+		t.Fatalf("%v %v", ix, err)
+	}
+}
