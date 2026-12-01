@@ -89,8 +89,8 @@ EVENTS = """query($owner: String!, $name: String!, $number: Int!, $endCursor: St
   }
 }"""
 PULL_EVENTS = """... on HeadRefForcePushedEvent { createdAt afterCommit { oid } }
-          ... on BaseRefChangedEvent { createdAt }
-          ... on AutomaticBaseChangeSucceededEvent { createdAt }
+          ... on BaseRefChangedEvent { createdAt actor { __typename ... on User { databaseId } ... on Bot { databaseId } } }
+          ... on AutomaticBaseChangeSucceededEvent { createdAt actor { __typename ... on User { databaseId } ... on Bot { databaseId } } }
           ... on HeadRefDeletedEvent { createdAt }
           ... on HeadRefRestoredEvent { createdAt }"""
 CONNECTION = """query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
@@ -253,14 +253,15 @@ def editors(owner, name, number, field):
 
 
 def edited_by_others(node, timeline, ids, history):
-    """Whether someone not on the list ever edited the body or renamed the title. Anyone with write
-    access can do either, so the text is no longer only what trusted people wrote. A later edit by
+    """Whether someone not on the list ever edited the body, renamed the title or changed the base.
+    Anyone with write access can do each of these, so the text is no longer only what trusted people wrote. A later edit by
     a trusted person does not undo an earlier one: the history is read, not only the last editor."""
     if node.get("lastEditedAt") is not None and (
             account_id(node.get("editor")) not in ids or any(row.get("id") not in ids for row in history())):
         return True
-    return any(e.get("__typename") == "RenamedTitleEvent" and account_id(e.get("actor")) not in ids
-               for e in timeline)
+    # Anyone with write access can rename it or change its base, not only its author.
+    return any(e.get("__typename") in ("RenamedTitleEvent", "BaseRefChangedEvent", "AutomaticBaseChangeSucceededEvent")
+               and account_id(e.get("actor")) not in ids for e in timeline)
 
 
 def why_not(author, ids, own):

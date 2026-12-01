@@ -347,12 +347,12 @@ With a list:
 Where the reviewer reads it:
 
 - The process environment wins.
-- Otherwise the file named by `REVIEW_TRUSTED_FILE`, an absolute path.
+- Otherwise the file named by `REVIEW_TRUSTED_FILE`, an absolute path. Setting both is refused, and nobody is trusted.
 - Otherwise `.env` at the root of a source checkout, never the current directory. `.env` is git-ignored and left out of the image: copy [`.env.example`](.env.example), and never commit the list.
 
 The list is read again at every check, so a change to the file takes effect at the next poll without a restart. A list set in the environment changes only when the process restarts.
 
-- **Compose:** `compose.yaml` does not use the list. To opt in, put the one line `REVIEW_TRUSTED_SUBMITTERS=…` in `trusted.env` beside it, readable by the container's UID 10001, and add [`compose.trusted.yaml`](compose.trusted.yaml): `docker compose -f compose.yaml -f compose.trusted.yaml up -d`. That file mounts `trusted.env` read-only into the reviewer, which reads and validates the file itself. A malformed or duplicated line therefore trusts nobody, and an edit takes effect at the next check without recreating the container. `trusted.env` is git-ignored, and Compose refuses to start if it is missing. The list is not passed through Compose's own variable interpolation, which would silently take the last of two assignments.
+- **Compose:** `compose.yaml` does not use the list. To opt in, put the one line `REVIEW_TRUSTED_SUBMITTERS=…` in `trusted/trusted.env` beside it, readable by the container's UID 10001, and add [`compose.trusted.yaml`](compose.trusted.yaml): `docker compose -f compose.yaml -f compose.trusted.yaml up -d`. That file mounts the `trusted/` directory read-only into the reviewer, which reads and validates the file itself. A malformed or duplicated line therefore trusts nobody. Because the directory is mounted, not the file, an edit takes effect at the next check without recreating the container, even one that replaces the file (`sed -i`, an editor's safe save). Removing the file also takes effect: nobody is trusted. `trusted/` is git-ignored, and Compose refuses to start if it is missing. The list is not passed through Compose's own variable interpolation, which would silently take the last of two assignments.
 - **Other deployments:** set `REVIEW_TRUSTED_SUBMITTERS` in the reviewer's environment, or mount a file and point `REVIEW_TRUSTED_FILE` at it. A value in the environment is read when the process starts, so a change needs the process restarted and, for a container, recreated.
 - **Kubernetes:** the bundled manifest does not use the list. To opt in, uncomment the `patches` lines in `k8s/kustomization.yaml`, which enable [`k8s/opt-in/trusted-submitters.yaml`](k8s/opt-in/trusted-submitters.yaml), apply, and create the Secret. With your own Kustomization, copy the patch into it instead, and set its namespace to yours.
 

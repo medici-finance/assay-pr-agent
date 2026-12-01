@@ -137,6 +137,9 @@ def dotenv_value(text):
 def source(environ=None):
     """The list's raw value, or None when no list is configured. TrustError when one cannot be read."""
     environ = os.environ if environ is None else environ
+    if NAME in environ and FILE in environ:
+        # Two lists, one of which would silently shadow the other's edits.
+        raise TrustError(f"both {NAME} and {FILE} are set; set one")
     if NAME in environ:
         return environ[NAME]
     named = environ.get(FILE)

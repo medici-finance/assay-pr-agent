@@ -1,19 +1,21 @@
 # Opt-in: the trusted submitters list for the reviewer (README, "Trusted submitters"). compose.yaml
 # does not use it, so without this file nothing changes. Use it alongside compose.yaml:
 #   docker compose -f compose.yaml -f compose.trusted.yaml up -d
-# It mounts trusted.env, a git-ignored file beside this one that holds only the line
+# It mounts the git-ignored directory trusted/ beside this one read-only into the reviewer. The
+# directory holds trusted.env, a file with only the line
 #   REVIEW_TRUSTED_SUBMITTERS=login:123@github.com,...
-# read-only into the reviewer, which reads and validates that file itself at every check: a broken
-# or duplicated line trusts nobody, and an edit takes effect without recreating the container.
-# Compose refuses to start if trusted.env is missing. Make it readable by the container's UID 10001.
+# The reviewer reads and validates that file itself at every check: a broken or duplicated line
+# trusts nobody. The directory, not the file, is mounted, so an edit that replaces the file (sed -i,
+# an editor's safe save) or removes it takes effect at the next check without recreating the
+# container. Compose refuses to start if trusted/ is missing. Make it readable by UID 10001.
 services:
   reviewer:
     environment:
       REVIEW_TRUSTED_FILE: /run/pr-agent-trusted/trusted.env
     volumes:
       - type: bind
-        source: ./trusted.env
-        target: /run/pr-agent-trusted/trusted.env
+        source: ./trusted
+        target: /run/pr-agent-trusted
         read_only: true
         bind:
           create_host_path: false

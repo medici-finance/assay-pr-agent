@@ -138,6 +138,13 @@ class TrustedListTests(unittest.TestCase):
                                           auto_review=SimpleNamespace(contributors=contributors))
                 self.assertEqual(trusted.automatic_contributors(project), contributors or frozenset())
 
+    def test_a_list_in_both_the_environment_and_a_named_file_is_refused(self):
+        named = self.dir / "trusted.env"
+        named.write_text("REVIEW_TRUSTED_SUBMITTERS=a:1@github.com\n")
+        with patch.dict(os.environ, {trusted.NAME: "a:1@github.com", trusted.FILE: str(named)}), \
+                self.assertRaisesRegex(trusted.TrustError, "set one"):
+            trusted.load()
+
     def test_the_environment_wins_over_the_file(self):
         (self.dir / ".env").write_text("OTHER=1\nREVIEW_TRUSTED_SUBMITTERS=file:1@github.com\n")
         self.assertEqual(trusted.ids("github.com"), {1})
@@ -234,10 +241,12 @@ class DeploymentTests(unittest.TestCase):
         # reviewer reads the file itself and refuses a duplicated or malformed line.
         self.assertNotIn(trusted.NAME, reviewer["environment"])
         path = reviewer["environment"][trusted.FILE]
-        mount = next(v for v in reviewer["volumes"] if v["target"] == path)
-        self.assertEqual((mount["type"], mount["source"], mount["read_only"]), ("bind", "./trusted.env", True))
-        self.assertIs(mount["bind"]["create_host_path"], False)  # a missing file stops Compose, not trust
-        self.assertIn("trusted.env", (ROOT / ".gitignore").read_text().splitlines())
+        # A directory, not the file: a bind-mounted file keeps its old inode when an editor replaces it.
+        mount = next(v for v in reviewer["volumes"] if path.startswith(v["target"] + "/"))
+        self.assertEqual((mount["type"], mount["source"], mount["read_only"]), ("bind", "./trusted", True))
+        self.assertEqual(path, mount["target"] + "/trusted.env")
+        self.assertIs(mount["bind"]["create_host_path"], False)  # a missing directory stops Compose
+        self.assertIn("trusted/", (ROOT / ".gitignore").read_text().splitlines())
         with self.assertRaisesRegex(trusted.TrustError, "more than once"):
             trusted.dotenv_value("REVIEW_TRUSTED_SUBMITTERS=a:1@github.com\nREVIEW_TRUSTED_SUBMITTERS=b:2@github.com\n")
 
@@ -313,7 +322,7 @@ class RecipeTests(unittest.TestCase):
     def test_loops_merge_only_what_a_trusted_author_wrote(self):
         section = self.section("AGENTS.md", "## Trusted submitters")
         self.assertIn("must not merge a pull request unless the check printed `author trusted: yes`", section)
-        self.assertIn("`gh pr merge --match-head-commit <head>`", section)
+        self.assertIn("`GH_HOST=github.com gh pr merge <N> --repo <owner/repo> --match-head-commit <head>`", section)
 
     def test_the_kubernetes_recipe_stores_only_the_list_line_of_the_ignored_env(self):
         pattern = "'^[[:space:]]*(export[[:space:]]+)?REVIEW_TRUSTED_SUBMITTERS[[:space:]]*='"
@@ -529,7 +538,14 @@ class TrustedScriptTests(unittest.TestCase):
                 (dict(), [dict(__typename="RenamedTitleEvent", createdAt="2026-11-02T00:00:00Z",
                                actor=dict(databaseId=100))], 0),
                 (dict(), [dict(__typename="RenamedTitleEvent", createdAt="2026-11-02T00:00:00Z",
-                               actor=dict(databaseId=7))], 1)):
+                               actor=dict(databaseId=7))], 1),
+                # A collaborator off the list retargets the trusted author's pull request.
+                (dict(), [dict(__typename="BaseRefChangedEvent", createdAt="2026-11-02T00:00:00Z",
+                               actor=dict(databaseId=7))], 1),
+                (dict(), [dict(__typename="AutomaticBaseChangeSucceededEvent", createdAt="2026-11-02T00:00:00Z",
+                               actor=dict(databaseId=7))], 1),
+                (dict(), [dict(__typename="BaseRefChangedEvent", createdAt="2026-11-02T00:00:00Z",
+                               actor=dict(databaseId=100))], 0)):
             with self.subTest(meta=meta, events=events):
                 self.pull(author=100, **meta)
                 self.answers["events"] = events
