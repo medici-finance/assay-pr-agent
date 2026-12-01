@@ -1,17 +1,19 @@
 """Summary-only scanners. Native reports never enter the model prompt or cache key."""
-from collections import defaultdict
+from collections import Counter, defaultdict
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import tempfile
+import time
 from urllib.parse import unquote, urlsplit
 import zipfile
 import zlib
 
 import httpx
 
+from . import scan_cache
 from .artifacts import LIMIT, fetch_report
 from .source import ReviewError, git
 
@@ -182,7 +184,7 @@ def completed(tool, path, origin, findings):
     return {"tool": tool, "path": path, "source": origin, "state": "complete", "findings": findings}
 
 
-def local(root, head, tool, path, cache, *, timeout=90):
+def local(root, head, tool, path, cache, *, timeout=90, offline=False):
     result = {"tool": tool, "path": path, "source": "local", "state": "could-not-check", "findings": []}
     try:
         if not safe_path(path):
@@ -194,22 +196,34 @@ def local(root, head, tool, path, cache, *, timeout=90):
         spec = head + ":" + path
         if int(git(root, "cat-file", "-s", spec)) > LIMIT:
             raise ValueError("Input exceeds size limit")
+        refresh = tool == "osv-scanner" and not offline and os.getenv("REVIEW_OSV_DOWNLOAD_DATABASES", "1") == "1"
+        profile = scan_cache.profile(tool, cache)
+        fingerprint = scan_cache.digest([profile, path, tree.split(b"\t", 1)[0].split()[-1].decode()])
+        cached = cache.parent / "scanner-results" / fingerprint[:2] / (fingerprint + ".json")
+        if profile and not refresh:
+            rows = scan_cache.load(cached)
+            if rows is not None:
+                return dict(completed(tool, path, "local", rows), profile=profile, cache_hit=True)
         blob = git(root, "cat-file", "blob", spec)
         with tempfile.TemporaryDirectory(prefix="review-scan-") as tmp:
-            base = Path(tmp)
+            home = Path(tmp).resolve()
+            base = home / "src"
             target = base / path
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(blob)
-            env = {"PATH": os.environ["PATH"], "HOME": tmp}
+            env = {"PATH": os.environ["PATH"], "HOME": tmp, "XDG_CONFIG_HOME": tmp, "XDG_CONFIG_DIRS": tmp}
             if tool == "hadolint":
-                argv = [tool, "--format", "json", "--no-fail", "./" + path]
+                # Ignore ambient system or user rules. This is the published built-in profile.
+                config = home / "hadolint.yaml"
+                config.write_text("{}")
+                argv = [tool, "--config", str(config), "--format", "json", "--no-fail", "./" + path]
             elif tool == "zizmor":
                 argv = [tool, "--offline", "--no-exit-codes", "--format", "sarif", "./" + path]
             else:
                 cache.mkdir(parents=True, exist_ok=True)
                 env["OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY"] = str(cache.resolve())
                 argv = [tool, "scan", "source", "--offline", "--format", "json", "--lockfile", "./" + path]
-                if os.getenv("REVIEW_OSV_DOWNLOAD_DATABASES", "1") == "1":
+                if refresh:
                     argv.append("--download-offline-databases")
             with tempfile.TemporaryFile() as out:
                 proc = subprocess.run(argv, cwd=base, env=env, stdin=subprocess.DEVNULL, stdout=out,
@@ -227,10 +241,83 @@ def local(root, head, tool, path, cache, *, timeout=90):
                 findings.extend(rows)
             if proc.returncode and not findings:
                 raise ValueError("Unclassified scanner exit")
-        return completed(tool, path, "local", findings)
+        result = completed(tool, path, "local", findings)
+        if profile and profile == scan_cache.profile(tool, cache):
+            result["profile"] = profile
+            scan_cache.store(cached, findings)
+        return result
     except READ_ERRORS:
         result["reason"] = "source, scanner or advisory database unavailable" if tool == "osv-scanner" else "source unavailable or scanner failed"
         return result
+
+
+def compare_base(checks, files, head_root, base_root, base, cache, deadline):
+    """Compare diagnostic inventories from identical scanner profiles, preserving all head evidence."""
+    files = {file.path: file for file in files}
+    for (tool, path), check in sorted(checks.items()):
+        if check["state"] != "complete" or not check["findings"]:
+            continue
+        check["comparison"] = "unavailable"
+        file = files[path]
+        if not base or time.monotonic() >= deadline:
+            continue
+        old_path = file.previous or path
+        if not safe_path(old_path) or (not file.previous and file.status in ("renamed", "R")):
+            continue
+        for root in dict.fromkeys((base_root, head_root)):
+            try:
+                entry = git(root, "ls-tree", "-z", "--full-tree", base, "--", old_path,
+                            timeout=max(0.01, deadline - time.monotonic()))
+                break
+            except READ_ERRORS:
+                continue
+        else:
+            continue
+        if not entry and file.status in ("added", "A") and not file.previous:
+            baseline = []
+        elif (entry.startswith((b"100644 blob ", b"100755 blob ")) and tool_for(old_path) == tool
+              and check.get("profile") and check["source"] == "local"):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                continue
+            before = local(root, base, tool, old_path, cache, timeout=min(90, remaining), offline=True)
+            if before["state"] != "complete" or before.get("profile") != check["profile"]:
+                continue
+            baseline = before["findings"]
+        else:
+            # A CI artifact attests the head, but does not identify its rule set or advisory DB.
+            continue
+        def identity(row):
+            # An advisory affecting the same dependency before and after a version bump is already present.
+            message = row["message"].rsplit(" ", 1)[0] if tool == "osv-scanner" else row["message"]
+            return row["rule"], message
+
+        by_issue = Counter(identity(r) for r in baseline)
+        head_counts = Counter(identity(r) for r in check["findings"])
+        for row in check["findings"]:
+            issue = identity(row)
+            if issue not in by_issue:
+                row["change"] = "introduced"
+            elif head_counts[issue] > by_issue[issue]:
+                # At least one extra occurrence, but line numbers alone cannot identify it.
+                row["change"] = "increased count"
+            else:
+                row["change"] = "also reported on base"
+        check["comparison"] = "complete"
+
+
+def model_checks(checks):
+    """Only local, introduced, line-anchored rule IDs; pack() applies the final shown-line mask."""
+    findings = []
+    for (tool, path), check in sorted(checks.items()):
+        if check["source"] != "local" or check.get("comparison") != "complete":
+            continue
+        for row in check["findings"]:
+            if (row.get("change") == "introduced" and type(row["line"]) is int and row["line"] > 0
+                    and re.fullmatch(r"[A-Za-z0-9_./-]{1,80}", row["rule"]) and not withheld(row["rule"])):
+                findings.append(dict(path=path, line=row["line"], rule=row["rule"],
+                                     message=f"{tool} reports this rule on the head only; check its impact."))
+    return [{"findings": findings}] if findings else []
 
 
 def fence(value, limit=None):
@@ -277,15 +364,19 @@ def with_description(finding, text):
 
 def summary(checks):
     lines = ["Static checks"]
-    unavailable, advisories, findings = [], [], []
+    introduced, unavailable, advisories, findings = [], [], [], []
     for check in checks:
         label = f"{check['tool']} ({check['source']})"
         if check["state"] != "complete":
             unavailable.append(f"{label} {check['path']} — could not check: {check['reason']}")
         for row in check["findings"]:
             location = check["path"] + (f":{row['line']}" if row["line"] else "")
-            finding = f"{label} {location} — {row['rule']} {row['message']}"
-            if check["tool"] == "osv-scanner":
+            change = row.get("change") or ("baseline unavailable" if check.get("comparison") == "unavailable" else "")
+            scope = f" [{change}]" if change else ""
+            finding = f"{label}{scope} {location} — {row['rule']} {row['message']}"
+            if row.get("change") == "introduced":
+                introduced.append(with_description(finding, row.get("advisory_summary")))
+            elif check["tool"] == "osv-scanner":
                 advisories.append(with_description(finding, row.get("advisory_summary")))
             else:
                 findings.append(finding)
@@ -296,7 +387,7 @@ def summary(checks):
             count = sum(len(c["findings"]) for c in group)
             incomplete = sum(c["state"] != "complete" for c in group)
             lines.append(f"- {tool}: {ci} CI, {len(group)-ci} local, {count} findings, {incomplete} incomplete.")
-    entries = unavailable + advisories + findings
+    entries = unavailable + introduced + advisories + findings
     for finding in entries[:30]:
         lines.append(f"- {fence(finding, ROW_LIMIT)}")
     if len(entries) > 30:

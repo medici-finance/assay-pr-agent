@@ -1,0 +1,73 @@
+"""Reusable results for the isolated, single-blob invocation of a native scanner."""
+from functools import lru_cache
+import contextlib
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import tempfile
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+@lru_cache(maxsize=128)
+def _file_digest(path, identity):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def file_digest(path):
+    stat = path.stat()
+    return _file_digest(path, (stat.st_dev, stat.st_ino, stat.st_size, stat.st_ctime_ns, stat.st_mtime_ns))
+
+
+def profile(tool, db):
+    """The local runner supplies one file and built-in rules. CI profiles are unknown."""
+    executable = shutil.which(tool)
+    if not executable:
+        return None
+    try:
+        archives = []
+        if tool == "osv-scanner":
+            for path in sorted((db / "osv-scalibr").glob("*/all.zip")):
+                archives.append((path.parent.name, file_digest(path)))
+            if not archives:
+                return None
+        return digest(["isolated-scan-v1", tool, file_digest(Path(executable)), archives,
+                       os.getenv("REVIEW_WITHHELD_IDENTIFIERS", ""),
+                       os.getenv("REVIEW_PRIVATE_REPOSITORIES", "")])
+    except OSError:
+        # The scanner can still run directly if its inputs can't be fingerprinted.
+        return None
+
+
+def load(path):
+    try:
+        data = json.loads(path.read_bytes())
+        rows = data["findings"]
+        if data["key"] == path.stem and isinstance(rows, list) and all(
+                isinstance(row, dict) and isinstance(row.get("rule"), str) and isinstance(row.get("message"), str)
+                and "line" in row and (row["line"] is None or type(row["line"]) is int) for row in rows):
+            return rows
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        pass
+    return None
+
+
+def store(path, findings):
+    tmp = None
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w") as stream:
+            tmp = Path(stream.name)
+            json.dump({"key": path.stem, "findings": findings}, stream)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+    finally:
+        if tmp is not None:
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)

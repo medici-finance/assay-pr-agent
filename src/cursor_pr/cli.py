@@ -1961,6 +1961,7 @@ def execute_review(args, verification_resources):
             else:
                 static[tool, path] = {"tool": tool, "path": path, "source": "local", "state": "could-not-check",
                                       "findings": [], "reason": "static check time budget exhausted"}
+        scanners.compare_base(static, scanned, checkout, base_checkout, patch_base, state_dir() / "osv-db", deadline)
         if automatic_checkout is not None:
             drifted = drift.check(base_checkout, change.head, change.base, files,
                                   head_repo=None if checkout == base_checkout else checkout)
@@ -2034,7 +2035,10 @@ def execute_review(args, verification_resources):
     if tier == "regular":
         regular_options = dict(title=change.title, description=change.description, advisories=advisories,
                                commit_messages=not args.change, description_truncated=change.description_truncated)
-    first_pack, estimated, full, dropped = fit(files, checks, limit, cap, rendered=rendered, scoped=scoped,
+    first_checks = checks
+    if tier == "regular" and os.getenv("REVIEW_NATIVE_SCAN_EVIDENCE") == "1":
+        first_checks = [*checks, *scanners.model_checks(static)]
+    first_pack, estimated, full, dropped = fit(files, first_checks, limit, cap, rendered=rendered, scoped=scoped,
                                               model=args.model, **regular_options)
     prompt, anchors, unseen, has_text = first_pack
     plans = []
