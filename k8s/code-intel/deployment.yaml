@@ -68,13 +68,14 @@ spec:
               value: "2000"
             - name: CODE_INTEL_MAX_RESULTS
               value: "100"
-            # Heads kept decoded in memory; a large Python repository's head can take a few
-            # hundred MiB. Keep the memory limit in step.
+            # Heads kept decoded in memory, besides the one load that may run. A head's indexes
+            # are at most 256 MiB and take up to about 3.4 times that while loading (measured);
+            # keep the memory limit in step if you raise this.
             - name: CODE_INTEL_MAX_LOADED
-              value: "4"
+              value: "3"
           resources:
             requests: {cpu: 250m, memory: 512Mi}
-            limits: {cpu: "1", memory: 2Gi}
+            limits: {cpu: "1", memory: 3Gi}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -100,10 +101,14 @@ spec:
               value: "900"
             - name: CODE_INTEL_REQUEST_TIMEOUT_SECONDS
               value: "3600"
-            # Heap given to Node (--max-old-space-size) and the JVM (-Xmx): below the limit, so
-            # the indexer fails on its own heap before the kernel kills the container.
+            # Heap given to Node (--max-old-space-size) and the JVM (-Xmx), half the limit: the
+            # rest covers what those flags do not cap (V8 young space and buffers, metaspace)
+            # and the worker itself. rust-analyzer and scip-go have no heap flag; if one
+            # outgrows the limit the kernel kills the container, and the worker marks that
+            # head failed on restart instead of running it again. Measured peaks: 1.6 GiB
+            # (scip-go, 3,082 files), 1.4 GiB (scip-python, this repository).
             - name: CODE_INTEL_MEMORY_MB
-              value: "3072"
+              value: "2048"
           resources:
             requests: {cpu: "1", memory: 2Gi}
             limits: {cpu: "2", memory: 4Gi}

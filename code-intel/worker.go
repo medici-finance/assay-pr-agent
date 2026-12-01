@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/url"
 	"os"
@@ -111,8 +112,9 @@ func (w *Worker) runUnit(ctx context.Context, u Unit, tool Tool, req Request, sr
 	}
 	start := time.Now()
 	defer func() { res.Seconds = time.Since(start).Seconds() }()
-	tmp := out + ".partial"
-	os.Remove(tmp)
+	// The indexer writes into scratch, not the index volume: a runaway output fills the
+	// emptyDir (and gets the pod evicted) rather than the volume every head shares.
+	tmp := filepath.Join(work, "out.scip")
 	steps, err := plan(u, w.tools, w.limits, req.Repo, req.SHA, src, work, tmp)
 	if err != nil {
 		res.State, res.Error = "failed", err.Error()
@@ -130,14 +132,17 @@ func (w *Worker) runUnit(ctx context.Context, u Unit, tool Tool, req Request, sr
 			if errors.Is(err, context.DeadlineExceeded) {
 				res.State = "timeout"
 			}
-			res.Error = strings.TrimSpace(err.Error() + " " + lastLine(output.String()))
+			// Callers see only the exit status; the indexer's own output can name files outside
+			// the snapshot, so it goes to the worker's log only.
+			res.Error = err.Error()
+			w.logf("%s %s output: %s", req.Repo, u.Language, lastLine(output.String()))
 			os.Remove(tmp)
 			return res
 		}
 	}
 	info, err := os.Stat(tmp)
 	if err != nil {
-		res.State, res.Error = "failed", "no index written "+lastLine(output.String())
+		res.State, res.Error = "failed", "no index written"
 		return res
 	}
 	if info.Size() > w.limits.MaxOutput {
@@ -159,13 +164,13 @@ func (w *Worker) runUnit(ctx context.Context, u Unit, tool Tool, req Request, sr
 		res.State, res.Error = "failed", "unreadable index: "+err.Error()
 		return res
 	}
-	if err := os.Rename(tmp, out); err != nil {
+	if err := publish(tmp, out); err != nil {
 		res.State, res.Error = "failed", err.Error()
 		return res
 	}
 	res.State, res.Bytes, res.File = "ok", info.Size(), filepath.Base(out)
 	if res.Documents == 0 {
-		res.State, res.File, res.Error = "failed", "", "the index has no documents "+lastLine(output.String())
+		res.State, res.File, res.Error = "failed", "", "the index has no documents"
 		os.Remove(out)
 	}
 	return res
@@ -182,8 +187,36 @@ func lastLine(s string) string {
 	return s
 }
 
+// publish copies an index from scratch into the head directory, atomically.
+func publish(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	tmp, err := os.CreateTemp(filepath.Dir(dst), ".tmp-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := io.Copy(tmp, in); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), dst)
+}
+
 // Loop processes requests until ctx ends, polling the queue.
 func (w *Worker) Loop(ctx context.Context, poll time.Duration) {
+	// A worker that was killed leaves its job directory behind; the emptyDir outlives it.
+	if old, err := filepath.Glob(filepath.Join(w.scratch, "job-*")); err == nil {
+		for _, dir := range old {
+			os.RemoveAll(dir)
+		}
+	}
 	for ctx.Err() == nil {
 		req, path, ok := w.store.Next()
 		if !ok {
@@ -193,12 +226,29 @@ func (w *Worker) Loop(ctx context.Context, poll time.Duration) {
 			}
 			continue
 		}
+		// A head still marked running was being indexed when the worker died, most likely
+		// killed for memory. Running it again would kill it again and block the queue.
+		if st, err := w.store.Status(req.Repo, req.SHA); err == nil && st.State == StateRunning {
+			st.State, st.Updated = StateFailed, time.Now().UTC()
+			st.Error = "the worker stopped while indexing this commit (out of memory or time?)"
+			if err := w.store.WriteStatus(st); err != nil {
+				log.Printf("status for %s@%s: %v", req.Repo, req.SHA, err)
+			}
+			os.Remove(path)
+			continue
+		}
 		st := w.Index(ctx, req)
 		if ctx.Err() != nil {
 			return // shutting down: the request stays queued and runs again
 		}
 		if err := w.store.WriteStatus(st); err != nil {
+			// Left queued: the next pass finds it running and records it failed.
 			log.Printf("status for %s@%s: %v", req.Repo, req.SHA, err)
+			select {
+			case <-ctx.Done():
+			case <-time.After(poll):
+			}
+			continue
 		}
 		os.Remove(path)
 	}

@@ -3,11 +3,13 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -259,5 +261,67 @@ func TestFailedHeadsAreRetriedLater(t *testing.T) {
 	store.WriteStatus(Status{Repo: repoName, SHA: sha1, State: StateFailed, Updated: time.Now().Add(-time.Hour)})
 	if w, _ := call(t, api.Handler(), "POST", "/v1/index", "good", body); w.Code != 202 {
 		t.Fatalf("old failure not requeued: %d", w.Code)
+	}
+}
+
+func TestFailedLanguageAnswersNotIndexed(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	ready(t, store)
+	st, _ := store.Status(repoName, sha1)
+	st.Indexers = append(st.Indexers, IndexerRun{Language: "go:svc", State: "timeout"})
+	store.WriteStatus(st)
+	for file, want := range map[string]string{"svc/main.go": StatusNotIndexed, "other/main.go": StatusNotFound,
+		"pkg/missing.py": StatusNotFound} {
+		_, out := call(t, api.Handler(), "POST", "/v1/definition", "good",
+			`{"repo":"`+repoName+`","sha":"`+sha1+`","path":"`+file+`","line":1,"column":1}`)
+		if out["status"] != want {
+			t.Errorf("%s: %v", file, out)
+		}
+	}
+}
+
+func TestLoadsAreBoundedAndFailuresRemembered(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoaded = 1
+	var loads atomic.Int32
+	release := make(chan struct{})
+	api.loader = func(ctx context.Context, dir string, st Status) (*Head, error) {
+		loads.Add(1)
+		<-release
+		return nil, errors.New("broken")
+	}
+	ready(t, store)
+	other := strings.Repeat("c", 40)
+	os.MkdirAll(store.HeadDir(repoName, other), 0o750)
+	store.WriteStatus(Status{Repo: repoName, SHA: other, State: StateReady})
+	short, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	api.head(short, repoName, sha1)
+	api.head(short, repoName, other) // over MaxLoaded, but the first is still loading
+	api.mu.Lock()
+	kept := len(api.loaded)
+	api.mu.Unlock()
+	if kept != 2 {
+		t.Fatalf("a head still loading was evicted: %d kept", kept)
+	}
+	close(release)
+	for i := 0; i < 3; i++ {
+		if _, _, err := api.head(context.Background(), repoName, sha1); err == nil {
+			t.Fatal("no error")
+		}
+	}
+	if n := loads.Load(); n != 2 {
+		t.Fatalf("%d loads: a failed load was retried at once", n)
+	}
+}
+
+func TestLoadRefusesBeforeReading(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	ready(t, store)
+	api.cfg.MaxLoadBytes = 10
+	st, _ := store.Status(repoName, sha1)
+	if _, err := api.load(context.Background(), store.HeadDir(repoName, sha1), st); err == nil ||
+		!strings.Contains(err.Error(), "load limit") {
+		t.Fatal(err)
 	}
 }

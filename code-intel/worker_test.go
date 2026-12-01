@@ -166,3 +166,34 @@ func TestDocumentPrefix(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkerDoesNotRetryAHeadThatKilledIt(t *testing.T) {
+	repo, sha := gitRepo(t)
+	w, store := testWorker(t, repo, Tools{ScipPython: stubTool(t, "ok")}, 10*time.Second)
+	leftover := filepath.Join(w.scratch, "job-123")
+	os.MkdirAll(filepath.Join(leftover, "src"), 0o750)
+	// The previous worker died mid-run: status running, request still queued.
+	store.WriteStatus(Status{Repo: repoName, SHA: sha, State: StateRunning})
+	store.Enqueue(repoName, sha, 4, time.Now())
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { w.Loop(ctx, 10*time.Millisecond); close(done) }()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, _, ok := store.Next(); !ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("request not consumed")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	if st, _ := store.Status(repoName, sha); st.State != StateFailed || !strings.Contains(st.Error, "stopped") {
+		t.Fatalf("%+v", st)
+	}
+	if _, err := os.Stat(leftover); err == nil {
+		t.Fatal("leftover job directory kept")
+	}
+}

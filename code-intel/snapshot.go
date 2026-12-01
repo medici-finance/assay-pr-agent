@@ -51,7 +51,10 @@ func Extract(r io.Reader, dir string, lim SnapshotLimits) (Snapshot, error) {
 			return snap, err
 		}
 		name := path.Clean(strings.TrimPrefix(hdr.Name, "./"))
-		if name == "." || path.IsAbs(name) || name == ".." || strings.HasPrefix(name, "../") || strings.ContainsRune(name, 0) {
+		// A name with a control character (Git allows a newline) could split into several
+		// arguments where an indexer's file list is line-based, such as javac's @argfile.
+		if name == "." || path.IsAbs(name) || name == ".." || strings.HasPrefix(name, "../") ||
+			strings.IndexFunc(name, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
 			snap.Skipped++
 			continue
 		}

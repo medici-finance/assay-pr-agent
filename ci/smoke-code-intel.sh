@@ -27,6 +27,8 @@ printf 'fn main() { std::fs::write("/tmp/ran-build-script", "").unwrap(); }\n' >
 printf '#!/bin/sh\ntouch /tmp/ran-rustc-wrapper\nexec "$@"\n' > "$fixture/rust/wrapper.sh"
 chmod +x "$fixture/rust/wrapper.sh"
 printf '[build]\nrustc-wrapper = "/tmp/repo/rust/wrapper.sh"\n' > "$fixture/rust/.cargo/config.toml"
+# rust-analyzer.toml can name a build-script command; it is removed from the snapshot.
+printf '[cargo.buildScripts]\nenable = true\noverrideCommand = ["/bin/sh", "-c", "touch /tmp/ran-ra-config"]\n' > "$fixture/rust/rust-analyzer.toml"
 
 queries='{"kind":"definition","path":"py/pkg/app.py","line":5,"column":12}
 {"kind":"definition","path":"web/main.ts","line":2,"column":18}
@@ -46,7 +48,7 @@ out=$(docker run -i --rm --pull "${SMOKE_PULL:-never}" ${SMOKE_PLATFORM:+--platf
         mkdir -p /tmp/data /tmp/scratch
         code-intel index --data /tmp/data --repo fixture --checkout /tmp/repo --sha "$sha" --scratch /tmp/scratch
         printf "%s\n" "$0" | code-intel query --data /tmp/data --repo fixture --sha "$sha"
-        for marker in /tmp/ran-build-script /tmp/ran-rustc-wrapper; do
+        for marker in /tmp/ran-build-script /tmp/ran-rustc-wrapper /tmp/ran-ra-config; do
             if [ -e "$marker" ]; then echo "MARKER $marker"; fi
         done' "$queries")
 printf '%s\n' "$out"

@@ -92,7 +92,7 @@ func newWorker(store *Store, repos Repos) (*Worker, error) {
 	collect(err)
 	total, err := envSeconds("CODE_INTEL_REQUEST_TIMEOUT_SECONDS", 3600)
 	collect(err)
-	mem, err := envInt("CODE_INTEL_MEMORY_MB", 3072)
+	mem, err := envInt("CODE_INTEL_MEMORY_MB", 2048)
 	collect(err)
 	javaFiles, err := envInt("CODE_INTEL_MAX_JAVA_FILES", 20000)
 	collect(err)
@@ -101,7 +101,7 @@ func newWorker(store *Store, repos Repos) (*Worker, error) {
 	}
 	return &Worker{
 		store: store, repos: repos, tools: toolsFromEnv(),
-		limits:   Limits{Timeout: timeout, MemoryMB: mem, MaxOutput: 1 << 30, MaxJavaFiles: javaFiles},
+		limits:   Limits{Timeout: timeout, MemoryMB: mem, MaxOutput: MaxIndexBytes, MaxJavaFiles: javaFiles},
 		snapshot: DefaultSnapshotLimits,
 		scratch:  env("CODE_INTEL_SCRATCH", "/scratch"),
 		total:    total,

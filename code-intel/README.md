@@ -39,8 +39,9 @@ indexes, and a result cap (`CODE_INTEL_MAX_RESULTS`, 100; a request may ask for 
 `truncated` says when more exist). A query answers `status`:
 
 - `ok`, with results;
-- `not_indexed`: the head is not ready (or its index could not be loaded);
-- `timeout`: the deadline passed. No partial result is returned. A load that outlives the
+- `not_indexed`: the head is not ready, its index could not be loaded (a failed load is
+  retried after a minute), or the indexer for this file's language failed;
+- `timeout`: the deadline passed (authorization has its own 3 s budget before it). No partial result is returned. A load that outlives the
   request continues, so the next query usually finds the head loaded;
 - `not_found`: no occurrence at that position, or no file of that path in the index;
 - `no_enclosing_ranges`: `enclosing` on a file whose indexer recorded no enclosing ranges, so
@@ -57,8 +58,8 @@ The service never falls back to a name search.
    and a code-intel token cannot be used against the API server.
 2. **SubjectAccessReview** for the reviewed user: verb `get` or `create` on resource `indexes`
    of API group `code-intel.assay.medici-finance.dev`, in the service's namespace, with the
-   repository as the resource name. No API server serves that group; RBAC grants it anyway, and
-   only the `code-intel-client` Role does, bound to the reviewer's `pr-agent` ServiceAccount.
+   repository as the resource name. No API server serves that group; RBAC grants it anyway: of the shipped roles
+   only `code-intel-client` does (wildcard subjects such as cluster-admin also pass), bound to the reviewer's `pr-agent` ServiceAccount.
    Add `resourceNames` to the Role to limit it to some repositories.
 
 The service's own ServiceAccount is bound to `system:auth-delegator` (create TokenReviews and
@@ -87,11 +88,38 @@ For each request the worker:
    built from nothing (no variable is inherited), a deadline per run
    (`CODE_INTEL_INDEX_TIMEOUT_SECONDS`, 900) and per commit (`CODE_INTEL_REQUEST_TIMEOUT_SECONDS`,
    3600). At the deadline the whole group is killed. Memory is capped by the worker container's
-   limit (4 GiB), with Node and the JVM given a smaller heap (`CODE_INTEL_MEMORY_MB`, 3072). An
-   index over 1 GiB is refused.
+   limit (4 GiB), with Node and the JVM given half of it (`CODE_INTEL_MEMORY_MB`, 2048).
+   rust-analyzer and scip-go have no heap flag: one that outgrows the limit gets the container
+   killed, and on restart the worker marks that head failed instead of running it again. It
+   also removes job directories a killed worker left in scratch. An index over 256 MiB is
+   refused; the api container never loads more for one head. Indexer output goes to the
+   worker's log only: a status shows callers the exit status, never the indexer's messages.
 4. Checks each index decodes and has documents, then publishes it under
    `indexes/<repo>/<sha>/<toolset>/`, where the toolset id hashes every indexer's name and
    version: an index is stored by (repository, commit, indexer versions).
+
+Files whose names hold a control character are left out of the snapshot (a newline could
+split a name into extra javac arguments in the `@argfile`).
+
+### Known gaps
+
+- **Indexers are the trust boundary.** Indexer processes run in the worker container, which can
+  read every checkout on the repos volume and write the index volume. Nothing here runs
+  repository code, but a bug in Pyright, TypeScript, javac, `go list` or rust-analyzer that a
+  crafted repository could exploit would reach other repositories' code and indexes. A
+  repository's own configuration (a tsconfig `include`, a Pyright `extraPaths`, a go.mod
+  `replace`) can already point an indexer at another checkout; the API drops documents outside
+  the repository, but the indexer has read them. Before production: run each index job in its
+  own pod (a Job with only that checkout, no index volume, its output copied back), or at least
+  in a user namespace.
+- **Plain HTTP.** Tokens cross the pod network unencrypted. They are short-lived and valid only
+  for this audience, but a mesh with mTLS or TLS on the service would be needed in production.
+- **Wildcard RBAC.** A subject with `*` rights in the namespace or cluster (cluster-admin, some
+  GitOps controllers) also passes the SubjectAccessReview. Add `resourceNames` to the Role to
+  limit even the reviewer to some repositories.
+- **No eviction.** Old heads are never deleted from the index volume.
+- **Rust.** Only the outermost Cargo.toml of a tree is indexed, so crates below a root crate that
+  are not workspace members (`fuzz/`, `benches/`) are not.
 
 The NetworkPolicy allows the pod no egress but the API server's address (for the reviews), and
 ingress only from the reviewer's pods. The image has no Python interpreter, no package manager

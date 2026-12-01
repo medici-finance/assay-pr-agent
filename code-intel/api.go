@@ -24,11 +24,20 @@ type APIConfig struct {
 	MaxLoadBytes int64 // total .scip bytes of one head that may be loaded
 }
 
+// authTimeout bounds the TokenReview and SubjectAccessReview of one request together.
+const authTimeout = 3 * time.Second
+
 // failedRetry is how long a failed head's status stands before a new request queues it again.
 const failedRetry = 10 * time.Minute
 
 var DefaultAPIConfig = APIConfig{QueryTimeout: 2 * time.Second, LoadTimeout: 60 * time.Second, MaxResults: 100,
-	MaxQueue: 64, MaxLoaded: 4, MaxLoadBytes: 512 << 20}
+	MaxQueue: 64, MaxLoaded: 3, MaxLoadBytes: MaxIndexBytes}
+
+// MaxIndexBytes bounds the .scip bytes of one head: the worker refuses a larger index and the
+// API never loads more. Loading takes about 3.4 times the file size at its peak (a 147 MB Go
+// index: 496 MB resident, 0.9 s), so MaxLoaded heads plus one load at this bound fit the api
+// container's 3Gi limit; typical heads are a few MB.
+const MaxIndexBytes = 256 << 20
 
 type API struct {
 	cfg      APIConfig
@@ -40,19 +49,24 @@ type API struct {
 	// loader decodes a head's indexes; tests replace it.
 	loader func(ctx context.Context, dir string, st Status) (*Head, error)
 
+	slots chan struct{} // one load at a time
+	queue sync.Mutex    // serializes the queue's count and write
+
 	mu     sync.Mutex
 	loaded map[string]*loading // by head directory
 	order  []string            // least recently used first
 }
 
 type loading struct {
-	done chan struct{}
-	head *Head
-	err  error
+	done     chan struct{}
+	head     *Head
+	err      error
+	finished time.Time
 }
 
 func NewAPI(cfg APIConfig, store *Store, repos Repos, auth Authorizer) *API {
-	a := &API{cfg: cfg, store: store, repos: repos, auth: auth, logf: log.Printf, loaded: map[string]*loading{}}
+	a := &API{cfg: cfg, store: store, repos: repos, auth: auth, logf: log.Printf, loaded: map[string]*loading{},
+		slots: make(chan struct{}, 1)}
 	a.loader = a.load
 	return a
 }
@@ -88,7 +102,10 @@ func errorJSON(w http.ResponseWriter, code int, msg string) {
 
 // authorize answers the request itself when the caller may not go on.
 func (a *API) authorize(w http.ResponseWriter, r *http.Request, verb, repo string) bool {
-	d, reason := a.auth.Authorize(r.Context(), bearer(r), verb, repo)
+	// The reviews have their own budget, outside the query deadline.
+	ctx, cancel := context.WithTimeout(r.Context(), authTimeout)
+	defer cancel()
+	d, reason := a.auth.Authorize(ctx, bearer(r), verb, repo)
 	switch d {
 	case Allowed:
 		return true
@@ -156,7 +173,10 @@ func (a *API) postIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// not indexed, or failed long enough ago: (re)queue.
-	if err := a.store.Enqueue(body.Repo, body.SHA, a.cfg.MaxQueue, time.Now()); err != nil {
+	a.queue.Lock()
+	err = a.store.Enqueue(body.Repo, body.SHA, a.cfg.MaxQueue, time.Now())
+	a.queue.Unlock()
+	if err != nil {
 		if errors.Is(err, errQueueFull) {
 			errorJSON(w, http.StatusTooManyRequests, err.Error())
 			return
@@ -246,11 +266,42 @@ func (a *API) answer(ctx context.Context, kind string, q queryRequest, limit int
 		// Only the deadline stops a query part way; a partial answer is never returned.
 		return Result{Status: StatusTimeout}
 	}
+	if res.Status == StatusNotFound && q.Path != "" && a.unindexed(q.Repo, q.SHA, q.Path) {
+		// The head is ready, but the indexer for this file's language failed: say so rather
+		// than "nothing there".
+		return Result{Status: StatusNotIndexed}
+	}
 	return res
 }
 
+var languageOf = map[string]string{".py": "python", ".pyi": "python", ".ts": "typescript", ".tsx": "typescript",
+	".js": "typescript", ".jsx": "typescript", ".mjs": "typescript", ".cjs": "typescript", ".mts": "typescript",
+	".cts": "typescript", ".go": "go", ".java": "java", ".rs": "rust"}
+
+// unindexed reports whether a run that failed covers path: same language, and for a Go module
+// or Cargo workspace, path inside its directory.
+func (a *API) unindexed(repo, sha, file string) bool {
+	lang := languageOf[path.Ext(file)]
+	st, err := a.store.Status(repo, sha)
+	if lang == "" || err != nil {
+		return false
+	}
+	for _, run := range st.Indexers {
+		l, dir, _ := strings.Cut(run.Language, ":")
+		if run.State != "ok" && l == lang && (dir == "" || strings.HasPrefix(file, dir+"/")) {
+			return true
+		}
+	}
+	return false
+}
+
+// failedLoad is how long a head whose load failed answers not_indexed before it is tried again.
+const failedLoad = time.Minute
+
 // head returns the decoded indexes of a ready head, loading them once. A load that outlives
-// the request goes on in the background, so the next query finds it.
+// the request goes on in the background, so the next query finds it. Loads run one at a time,
+// and a head still loading is never evicted, so at most MaxLoaded heads plus one load are in
+// memory.
 func (a *API) head(ctx context.Context, repo, sha string) (*Head, string, error) {
 	st, err := a.store.Status(repo, sha)
 	if err != nil || st.State != StateReady {
@@ -260,26 +311,25 @@ func (a *API) head(ctx context.Context, repo, sha string) (*Head, string, error)
 	key := dir + "\x00" + st.Updated.String()
 	a.mu.Lock()
 	l, ok := a.loaded[key]
+	if ok && l.failed() && time.Since(l.finished) >= failedLoad {
+		a.drop(key)
+		ok = false
+	}
 	if !ok {
 		l = &loading{done: make(chan struct{})}
 		a.loaded[key] = l
 		a.order = append(a.order, key)
-		for len(a.order) > a.cfg.MaxLoaded {
-			delete(a.loaded, a.order[0])
-			a.order = a.order[1:]
-		}
+		a.evict()
 		go func() {
+			a.slots <- struct{}{}
+			defer func() { <-a.slots }()
 			lctx, cancel := context.WithTimeout(context.Background(), a.cfg.LoadTimeout)
 			defer cancel()
-			l.head, l.err = a.loader(lctx, dir, st)
+			head, err := a.loader(lctx, dir, st)
+			a.mu.Lock()
+			l.head, l.err, l.finished = head, err, time.Now()
+			a.mu.Unlock()
 			close(l.done)
-			if l.err != nil {
-				a.mu.Lock()
-				if a.loaded[key] == l {
-					delete(a.loaded, key)
-				}
-				a.mu.Unlock()
-			}
 		}()
 	} else {
 		a.touch(key)
@@ -290,6 +340,38 @@ func (a *API) head(ctx context.Context, repo, sha string) (*Head, string, error)
 		return l.head, "", l.err
 	case <-ctx.Done():
 		return nil, "", ctx.Err()
+	}
+}
+
+func (l *loading) failed() bool {
+	select {
+	case <-l.done:
+		return l.err != nil
+	default:
+		return false
+	}
+}
+
+// evict drops the least recently used finished heads beyond MaxLoaded. Called with mu held.
+func (a *API) evict() {
+	for i := 0; len(a.order) > a.cfg.MaxLoaded && i < len(a.order); {
+		select {
+		case <-a.loaded[a.order[i]].done:
+			a.drop(a.order[i])
+		default:
+			i++ // still loading: its memory is in use either way
+		}
+	}
+}
+
+// drop removes key. Called with mu held.
+func (a *API) drop(key string) {
+	delete(a.loaded, key)
+	for i, k := range a.order {
+		if k == key {
+			a.order = append(a.order[:i:i], a.order[i+1:]...)
+			return
+		}
 	}
 }
 
@@ -309,13 +391,22 @@ func (a *API) load(ctx context.Context, dir string, st Status) (*Head, error) {
 		if run.State != "ok" || run.File == "" || filepath.Base(run.File) != run.File {
 			continue
 		}
-		b, err := os.ReadFile(filepath.Join(dir, run.File))
+		file := filepath.Join(dir, run.File)
+		info, err := os.Stat(file)
 		if err != nil {
 			return nil, err
 		}
-		total += int64(len(b))
+		// Checked before reading: a file over the limit is never allocated.
+		total += info.Size()
 		if total > a.cfg.MaxLoadBytes {
 			return nil, errors.New("indexes over the load limit")
+		}
+		b, err := os.ReadFile(file)
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(b)) != info.Size() {
+			return nil, errors.New("index changed while loading")
 		}
 		ix, err := DecodeIndex(ctx, b)
 		if err != nil {

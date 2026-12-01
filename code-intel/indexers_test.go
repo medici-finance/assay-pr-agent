@@ -39,8 +39,15 @@ func TestDetect(t *testing.T) {
 	if len(units) != 2 {
 		t.Fatalf("filter: %v", units)
 	}
-	if (Unit{"go", "tools/desk"}).OutputName() != "go-tools_desk.scip" || (Unit{"python", "."}).OutputName() != "python.scip" {
+	if !strings.HasPrefix((Unit{"go", "tools/desk"}).OutputName(), "go-tools_desk-") || (Unit{"python", "."}).OutputName() != "python.scip" {
 		t.Fatal("output names")
+	}
+	names := map[string]bool{}
+	for _, d := range []string{"a/b", "a_b", "a.b"} {
+		names[(Unit{"go", d}).OutputName()] = true
+	}
+	if len(names) != 3 {
+		t.Fatalf("output names collide: %v", names)
 	}
 }
 
@@ -151,8 +158,9 @@ func TestJavaPlanRunsNoProcessorOrBuildTool(t *testing.T) {
 
 func TestRustPlanDisablesRepositoryCode(t *testing.T) {
 	steps, src := planFor(t, "rust", ".", "Cargo.toml", "build.rs", ".cargo/config.toml", "sub/.cargo/config",
-		"rust-toolchain.toml", "sub/rust-toolchain", "src/lib.rs")
-	for _, gone := range []string{".cargo", "sub/.cargo", "rust-toolchain.toml", "sub/rust-toolchain"} {
+		"rust-toolchain.toml", "sub/rust-toolchain", "src/lib.rs", "rust-analyzer.toml", "sub/.rust-analyzer.toml")
+	for _, gone := range []string{".cargo", "sub/.cargo", "rust-toolchain.toml", "sub/rust-toolchain", "rust-analyzer.toml",
+		"sub/.rust-analyzer.toml"} {
 		if _, err := os.Stat(filepath.Join(src, gone)); err == nil {
 			t.Errorf("%s left in the snapshot", gone)
 		}

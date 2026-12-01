@@ -38,7 +38,9 @@ CALL = re.compile(r"(?<![\w.$])(?:[A-Za-z_][\w]*\.)*([A-Za-z_]\w{2,80})\s*\(")
 SKIP = set(keyword.kwlist) | {"print", "len", "str", "int", "dict", "list", "set", "tuple", "range", "isinstance",
                               "func", "make", "append", "return", "function", "require", "super", "this", "new",
                               "sorted", "min", "max", "any", "all", "open", "bool", "float", "type", "format",
-                              "Sprintf", "Errorf", "Printf", "Println", "println", "panic", "string", "byte", "error"}
+                              "Sprintf", "Errorf", "Printf", "Println", "println", "panic", "string", "byte", "error",
+                              "Some", "Ok", "Err", "None", "pub", "let", "match", "switch", "catch", "synchronized",
+                              "assert", "assert_eq", "assert_ne"}
 MAX_DEFINITIONS = 8
 MAX_CALLERS = 3
 
@@ -229,6 +231,55 @@ def compare_merge(args, ci, merge):
     return rows, timing
 
 
+def compare_calls(args, ci, sha, count):
+    """Definition questions for call sites sampled (seeded) across one commit's source files."""
+    import random
+    checkout = Path(args.checkout)
+    sha = git(checkout, "rev-parse", sha + "^{commit}").strip()
+    timing = {"sample": sha}
+    start = time.monotonic()
+    repo_index.build(checkout, sha, args.cache_dir)
+    timing["repo_index_build_s"] = time.monotonic() - start
+    status = ci.index(checkout, sha)
+    timing["scip"] = {"state": status["state"], "wall_s": status["wall_seconds"],
+                      "indexers": [{k: r.get(k) for k in ("language", "state", "seconds", "bytes", "documents", "peak_rss")}
+                                   for r in status.get("indexers", [])]}
+    if status["state"] != "ready":
+        return [], timing
+    paths = [p for p in git(checkout, "ls-tree", "-r", "--name-only", sha).splitlines()
+             if Path(p).suffix in SOURCE and not any(part in ("vendor", "node_modules", "testdata") for part in p.split("/"))]
+    # One call site from each of `count` files, so one large file cannot dominate the sample.
+    rng = random.Random(235)
+    chosen = []
+    for path in rng.sample(paths, len(paths)):
+        if len(chosen) >= count:
+            break
+        candidates = []
+        text = git(checkout, "show", f"{sha}:{path}").splitlines()
+        for number, line in enumerate(text, 1):
+            if line.lstrip().startswith(("#", "//", "*", "/*")):
+                continue
+            for match in CALL.finditer(line):
+                if match[1] not in SKIP and not re.match(r"\s*(?:def|func|function|fn|class|pub fn)\b", line[:match.start(1)]):
+                    candidates.append((path, number, match[1], match.start(1) + 1, line.strip()[:160]))
+        if candidates:
+            chosen.append(rng.choice(candidates))
+    rows, queries = [], []
+    for path, number, name, col, text in chosen:
+        rows.append({"type": "definition", "path": path, "line": number, "term": name, "text": text, "head": sha})
+        queries.append({"kind": "definition", "path": path, "line": number, "column": col})
+    load, answers = ci.query(sha, queries)
+    timing["scip_load_ms"] = load["load_ms"]
+    for row, answer in zip(rows, answers):
+        res = answer["result"]
+        row["scip"] = {"status": res["status"], "symbol": res.get("symbol"), "external": res.get("external"),
+                       "locations": locations(res), "ms": answer["ms"]}
+        start = time.monotonic()
+        hits = repo_index.lookup(args.cache_dir, sha, [row["term"]], kinds=("definition",))
+        row["current"] = {"locations": sorted({(p, n) for p, n, _ in hits}), "ms": (time.monotonic() - start) * 1000}
+    return rows, timing
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     cli.add_argument("--repo", required=True, help="repository name for the index")
@@ -239,13 +290,18 @@ def main():
     cli.add_argument("--cache-dir", required=True, type=Path, help="repository index cache")
     cli.add_argument("--languages", default="", help="index only these languages")
     cli.add_argument("--out", required=True, type=Path)
-    cli.add_argument("merges", nargs="+")
+    cli.add_argument("--sample-calls", type=int, default=0,
+                     help="instead of merges: ask this many definition questions at call sites of each commit given")
+    cli.add_argument("merges", nargs="+", help="merge commits (or, with --sample-calls, commits)")
     args = cli.parse_args()
     ci = CodeIntel(args.code_intel, args.data, args.repo, args.scratch, args.languages)
     with args.out.open("a") as out:
         for merge in args.merges:
             try:
-                rows, timing = compare_merge(args, ci, merge)
+                if args.sample_calls:
+                    rows, timing = compare_calls(args, ci, merge, args.sample_calls)
+                else:
+                    rows, timing = compare_merge(args, ci, merge)
             except (subprocess.CalledProcessError, source.ReviewError, OSError) as error:
                 rows, timing = [], {"merge": merge, "error": str(error)[:300]}
             for row in rows:

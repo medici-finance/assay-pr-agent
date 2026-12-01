@@ -91,7 +91,28 @@ func NewHead(ctx context.Context, indexes []*Index, size int64) (*Head, error) {
 			}
 		}
 	}
+	// Sorted once here, so a truncated answer is the first `limit` locations in path order.
+	for _, m := range []map[string][]occRef{h.defs, h.refs} {
+		for _, refs := range m {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			sort.Slice(refs, func(i, j int) bool { return h.before(refs[i], refs[j]) })
+		}
+	}
 	return h, nil
+}
+
+func (h *Head) before(a, b occRef) bool {
+	pa, pb := h.docs[a.doc].Path, h.docs[b.doc].Path
+	if pa != pb {
+		return pa < pb
+	}
+	ra, rb := h.docs[a.doc].Occurrences[a.occ].Range, h.docs[b.doc].Occurrences[b.occ].Range
+	if ra[0] != rb[0] {
+		return ra[0] < rb[0]
+	}
+	return ra[1] < rb[1]
 }
 
 // Status values a query answers with besides ok.
@@ -202,15 +223,6 @@ func (h *Head) collect(ctx context.Context, refs []occRef, limit int, enclose bo
 		}
 		out = append(out, loc)
 	}
-	sort.SliceStable(out, func(i, j int) bool {
-		if out[i].Path != out[j].Path {
-			return out[i].Path < out[j].Path
-		}
-		if out[i].Line != out[j].Line {
-			return out[i].Line < out[j].Line
-		}
-		return out[i].Column < out[j].Column
-	})
 	return out, false, nil
 }
 

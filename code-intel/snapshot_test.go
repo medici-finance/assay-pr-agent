@@ -47,11 +47,12 @@ func TestExtractWritesOnlyFilesInside(t *testing.T) {
 		entry{name: "../outside-" + filepath.Base(dir), body: "no", kind: tar.TypeReg},
 		entry{name: "/abs", body: "no", kind: tar.TypeReg},
 		entry{name: "fifo", kind: tar.TypeFifo},
+		entry{name: "a.java\n-Xplugin:evil\nb.java", body: "x", kind: tar.TypeReg},
 	), dir, DefaultSnapshotLimits)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if snap.Files != 1 || snap.Skipped != 5 {
+	if snap.Files != 1 || snap.Skipped != 6 {
 		t.Fatalf("%+v", snap)
 	}
 	if b, _ := os.ReadFile(filepath.Join(dir, "pkg/a.py")); string(b) != "x = 1\n" {

@@ -29,8 +29,9 @@ automountServiceAccountToken: false
 ---
 # The service asks SubjectAccessReview whether the caller may "get" (status, queries) or
 # "create" (index requests) the "indexes" resource of this API group, named after the
-# repository. The group is not served by the API server; RBAC grants it all the same, and only
-# this Role grants it. List resourceNames to limit the reviewer to some repositories.
+# repository. The group is not served by the API server; RBAC grants it all the same. Of the
+# roles shipped here only this one grants it, but any subject with wildcard rights (cluster-admin)
+# passes too. List resourceNames to limit the reviewer to some repositories.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:

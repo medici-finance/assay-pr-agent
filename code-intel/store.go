@@ -215,6 +215,12 @@ func (s *Store) Status(repo, sha string) (Status, error) {
 		if err := json.Unmarshal(b, &st); err != nil {
 			return Status{}, err
 		}
+		// A failed head queued again reads as queued until the worker takes it.
+		if st.State == StateFailed {
+			if _, err := os.Stat(s.queuePath(repo, sha)); err == nil {
+				st.State = StateQueued
+			}
+		}
 		return st, nil
 	}
 	if !errors.Is(err, fs.ErrNotExist) {

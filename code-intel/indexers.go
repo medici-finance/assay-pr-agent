@@ -19,6 +19,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -50,7 +52,7 @@ type Tools struct {
 	ScipJava       string // the scip-java jar
 	ScipJavaPlugin string // the scip javac plugin jar
 	RustAnalyzer   string
-	Cargo          string // directory holding cargo and rustc
+	Cargo          string // directory holding cargo (no rustc: cargo metadata falls back to --no-deps)
 	RustSysroot    string // empty: no standard library sources
 }
 
@@ -142,7 +144,9 @@ func (u Unit) OutputName() string {
 	if u.Dir == "." {
 		return u.Language + ".scip"
 	}
-	return u.Language + "-" + strings.NewReplacer("/", "_", ".", "_").Replace(u.Dir) + ".scip"
+	// The hash keeps a/b, a_b and a.b apart; the readable part is only for people.
+	sum := sha256.Sum256([]byte(u.Dir))
+	return u.Language + "-" + strings.NewReplacer("/", "_", ".", "_").Replace(u.Dir) + "-" + hex.EncodeToString(sum[:4]) + ".scip"
 }
 
 // step is one child process.
@@ -171,7 +175,10 @@ func removeRustConfig(src string) error {
 			}
 			return filepath.SkipDir
 		}
-		if !d.IsDir() && (name == "rust-toolchain" || name == "rust-toolchain.toml") {
+		// rust-analyzer.toml can set build-script and proc-macro commands. rust-analyzer 2026-11-16
+		// does not read it in `scip` (checked), but a later version might.
+		if !d.IsDir() && (name == "rust-toolchain" || name == "rust-toolchain.toml" || name == "rust-analyzer.toml" ||
+			name == ".rust-analyzer.toml") {
 			return os.Remove(p)
 		}
 		return nil
@@ -187,7 +194,7 @@ func javaSources(root string, max int) ([]string, error) {
 		if d.IsDir() && p != root && skipDirs[d.Name()] {
 			return filepath.SkipDir
 		}
-		if !d.IsDir() && strings.HasSuffix(d.Name(), ".java") {
+		if !d.IsDir() && strings.HasSuffix(d.Name(), ".java") && !strings.ContainsAny(p, "\n\r") {
 			if len(files) >= max {
 				return fmt.Errorf("%w: more than %d Java files", errSnapshotLimit, max)
 			}
@@ -326,6 +333,9 @@ func run(ctx context.Context, s step, log *limitedWriter) (int64, error) {
 	cmd.Env, cmd.Dir = s.env, s.dir
 	cmd.Stdout, cmd.Stderr = log, log
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// A descendant that left the group could hold the output pipe open past the kill; Wait
+	// gives up on the pipe after this long.
+	cmd.WaitDelay = 5 * time.Second
 	if err := cmd.Start(); err != nil {
 		return 0, err
 	}
