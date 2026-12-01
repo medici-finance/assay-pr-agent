@@ -40,7 +40,7 @@ from .engine import (MAX_FINDINGS, ModelFailure, fit_verification, merge_finding
 from .source import (AutomaticIneligible, ForgeCommentError, ReviewError, automatic_git_change, automatic_snapshot,
                      ci_refs, classify_absent, commit, forge_change, local_change, open_change, post_comment,
                      receipt_state, replacement_receipt, valid_sha, withheld_identifiers)
-from . import auto_delta, buildinfo, failures, guidance_target, native_rerun, security, visual, walkthrough
+from . import auto_delta, buildinfo, failures, guidance_target, native_rerun, security, visual, walkthrough, f1
 
 
 MAX_DEGRADED_ROWS = 50
@@ -1123,7 +1123,13 @@ def publish(address, head, report, *, project=None, state=None, recovery=None):
     if explain_dropped:
         request = report.get("diagnostic_request")
         intro.append(f"Rejection details for request {request}." if request is not None else "Rejection details.")
-    if tier != "regular" and report.get("delivered") is None:
+    if tier == "f1":
+        body.append("Assay F1: General and Contracts, with no input-token budget. "
+                    "Static scanners and CI reports are not part of Assay F1.")
+        for row in report.get("passes", ()):
+            missing = f" Unopened diffs: {row['unopened']}." if row.get("unopened") else ""
+            body.append(f"{row['name'].capitalize()} pass: {row['state']}.{missing}")
+    elif tier != "regular" and report.get("delivered") is None:
         # Nothing reached the model: the state line below says why, and no tier or context was delivered.
         body.append(f"Tier {tier}: budget {report['max_input_tokens']} tokens ({TIERS[tier]}× the configured "
                     f"{report['base_input_tokens']}).")
@@ -1184,7 +1190,7 @@ def publish(address, head, report, *, project=None, state=None, recovery=None):
         body.append(f"{label} could not complete the review." + failures.cause(report))
     elif report["state"] == "findings-dropped":
         body.append("No model finding passed the checks.")
-        if not explain_dropped and report.get("comment_request"):
+        if not explain_dropped and tier in DROPPED_COMMANDS and report.get("comment_request"):
             header.append(f"Post `{DROPPED_COMMANDS[tier]}` to rerun this tier and see the rejection details.")
     elif not report["findings"]:
         body.append("No model findings remained after verification."
@@ -1628,6 +1634,8 @@ def parser():
     p.add_argument("--repo", type=Path, default=Path.cwd(), help="Checkout for local Git and scanners")
     p.add_argument("--path", action="append", default=[], help="Limit review to an exact changed path; repeatable")
     review_mode = p.add_mutually_exclusive_group()
+    review_mode.add_argument("--f1", action="store_true",
+                             help="Run opt-in Assay F1 General and Contracts passes with the frozen Git navigator")
     review_mode.add_argument("--visual", action="store_true",
                              help="Map where the diff is worth reading and explain the change, instead of hunting for issues")
     review_mode.add_argument("--security", action="store_true",
@@ -1814,9 +1822,11 @@ def execute_review(args, verification_resources):
                               or args.request or args.post or args.sarif or args.visual or args.security
                               or args.help_comment or args.forge_status or args.inline_comments):
         raise ReviewError("--shepherd-evidence requires an unpublished, head-pinned private poller review")
+    if getattr(args, "f1", False):
+        f1.check_options(args)
     if args.help_comment:
         return help_answer(args)
-    if args.max_input_tokens < 1 or (args.head and not args.base) or (args.post and (not args.change or args.estimate)):
+    if (args.max_input_tokens is not None and args.max_input_tokens < 1) or (args.head and not args.base) or (args.post and (not args.change or args.estimate)):
         raise ReviewError("Invalid budget or incompatible --head/--post options")
     if bool(args.queue) != bool(args.request) or (args.request and not args.change):
         raise ReviewError("--queue and --request go together and require --change")
@@ -1904,6 +1914,18 @@ def execute_review(args, verification_resources):
             # prepared before they were recorded: this process called no model for it.
             args.prepared_replay = True
             return report, code
+
+    if getattr(args, "f1", False):
+        project = getattr(args, "forge_project", None)
+        checkout = target = root
+        if project and project.managed:
+            number = args.change.rsplit("#", 1)[1]
+            checkout = verification_resources.enter_context(scan_checkout(root, project, number, change.head,
+                                                                         full_history=True))
+            target = verification_resources.enter_context(target_checkout(root, checkout, project, change.base_ref,
+                                                                         change.base))
+        return f1.run(args, change, checkout, target, before_call=lambda: confirm_queued_writer(args),
+                      note_models=note_models)
 
     # A visual review reports no findings, so a cap that is set wrongly is not its problem.
     caps = {} if args.visual or args.security else max_findings(state_dir().resolve(), tier=args.tier, override=args.max_findings)
@@ -2978,7 +3000,7 @@ def main():
                 stack.enter_context(locked(login_directory(state), fcntl.LOCK_SH))
             if not args.estimate and not args.help_comment and os.getenv("CURSOR_REVIEW_POLLER_CHILD") != "1":
                 stack.enter_context(providers.cursor_account())
-            if args.max_input_tokens is None and not args.help_comment:
+            if args.max_input_tokens is None and not args.help_comment and not args.f1:
                 args.max_input_tokens = (visual_max_input_tokens(state) if args.visual else
                                          security_max_input_tokens(state) if args.security else max_input_tokens(state))
             if args.model is None:
@@ -3000,7 +3022,7 @@ def main():
                 if args.expected_change_url and args.expected_change_url != project.change_url(number):
                     raise ReviewError("Configured project and expected change URL differ")
                 args.expected_change_url = project.change_url(number)
-                if args.scanner_ci is None:
+                if args.scanner_ci is None and not args.f1:
                     args.scanner_ci = project.scanner_ci
                 if args.request:
                     # The row is this review's own only if it is for this change. Until that is

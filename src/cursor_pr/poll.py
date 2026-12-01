@@ -25,6 +25,7 @@ from .shepherd_recheck import policy as recheck_policy, review_parameters
 from .source import valid_sha
 from .shepherd_queue import ShepherdQueue
 from .shepherd_settings import SettingsUnavailable, locked_settings
+from .f1 import deadline as f1_deadline
 from .credentials import SETUP_INPUTS, forge_credentials
 from .discovery import (auto_preference_commands, discover_automatic, poll_project, refresh_auto_preferences,
                         refresh_shepherd_commands, retry_command, writer_reads)
@@ -757,6 +758,8 @@ def check_security_budget(state, projects):
 
 
 def review_options(project, state, tier, private_budget=None):
+    if tier == "f1":
+        return ["--f1"]
     argv = []
     if history.interval():
         argv.extend(["--qualgen-store", str(history.store_for(state, project))])
@@ -847,11 +850,12 @@ def run_review(project, number, state, tier="regular", comment=None, *, private_
     for key in list(env):
         if key.startswith("REVIEW_SECRET_"):
             del env[key]
-    stdout = supervised(argv, cwd=project.checkout, env=env)
+    deadline = f1_deadline() if tier == "f1" else REVIEW_SECONDS
+    stdout = supervised(argv, cwd=project.checkout, env=env, **({"seconds": deadline} if tier == "f1" else {}))
     if private_head is not None:
         return private_result(stdout, private_head)
     if stdout is None:
-        log.warning("Review %s did not end within %d seconds and was stopped", address, REVIEW_SECONDS + STOP_SECONDS)
+        log.warning("Review %s did not end within %d seconds and was stopped", address, deadline + STOP_SECONDS)
     try:
         report = json.loads(stdout or b"{}")
     except ValueError:
@@ -1003,7 +1007,7 @@ def shepherd_reviews(queue, projects, state, pending):
         return
 
 
-def supervised(argv, **options):
+def supervised(argv, *, seconds=None, **options):
     """Run a review under its supervisor and return what it printed, or None if it had to be given up on.
 
     The supervisor ends the review, and whatever the review started, when this process is gone, when
@@ -1014,6 +1018,7 @@ def supervised(argv, **options):
     The supervisor, the review and all the review starts are one process group, which has the
     supervisor's number. If the supervisor is stuck or was killed, this process ends that group.
     """
+    seconds = REVIEW_SECONDS if seconds is None else seconds
     lifeline, hold = os.pipe()
     # The supervisor holds the other end of this one for as long as it runs, and gives it to nobody.
     # It says that the supervisor has ended without the poller having to wait for it, which would
@@ -1025,12 +1030,12 @@ def supervised(argv, **options):
         # Without the poller's input: the group is not the terminal's foreground one, and a command
         # that read from the terminal there would be stopped by it and hang.
         process = subprocess.Popen(
-            [sys.executable, "-I", str(SUPERVISOR), str(lifeline), str(REVIEW_SECONDS),
+            [sys.executable, "-I", str(SUPERVISOR), str(lifeline), str(seconds),
              ",".join(map(str, keep)), *argv], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             pass_fds=(lifeline, running, *keep), process_group=0, **options)
         os.close(running)
         running = None
-        return read_report(process.stdout.fileno(), over, REVIEW_SECONDS + STOP_SECONDS)
+        return read_report(process.stdout.fileno(), over, seconds + STOP_SECONDS)
     finally:
         # Closing the poller's end is what tells the supervisor to end the review: on a timeout,
         # on an interrupt, and on any other way out of here.
