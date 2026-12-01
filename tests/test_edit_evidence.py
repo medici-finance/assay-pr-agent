@@ -1,3 +1,4 @@
+import io
 from pathlib import Path
 import subprocess
 import tempfile
@@ -393,6 +394,37 @@ class EditEvidenceTest(unittest.TestCase):
         head = self.commit({"app.py": "def first(other):\n    if not other:\n        raise ValueError\n\n\n"
                             "def second(data):\n    a(data)\n    b(data)\n    c(data)\n    use(data)\n"})
         self.assertNotIn("Nearby guard", str(self.evidence(base, head)))
+
+    def test_regular_review_goes_on_without_evidence_when_selection_or_attachment_fails(self):
+        base = self.commit({"app.py": "import previous\n", "lib.py": "def calculate(): return 9\n"})
+        head = self.commit({"app.py": "from lib import calculate\n"})
+
+        def run():
+            args = cli.parser().parse_args(["--repo", str(self.repo), "--base", base, "--head", head,
+                                            "--cache-dir", str(self.repo/"cache"), "--max-input-tokens", "6000"])
+            with patch.object(cli, "review", return_value=({"findings": [], "dropped": []}, False)) as model, \
+                    patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                report, code = cli.execute(args)
+            return report, code, model, stderr.getvalue()
+        with patch.object(edit_evidence, "select", return_value=[]):
+            plain, _, plain_model, _ = run()
+        for name in ("select", "attach"):
+            with self.subTest(name), patch.object(edit_evidence, name, side_effect=ValueError("secret lib.py text")):
+                report, code, model, stderr = run()
+                self.assertEqual((code, report["state"]), (0, "reviewed"))
+                self.assertNotIn("regular_evidence_excerpts", report)
+                model.assert_called_once()
+                prompt = model.call_args.args[0]
+                self.assertEqual(prompt, plain_model.call_args.args[0])
+                self.assertNotIn("Import target", prompt)
+                self.assertEqual(report["estimated_input_tokens"], plain["estimated_input_tokens"])
+                self.assertIn("cursor-review: code evidence skipped: ValueError", stderr)
+                self.assertNotIn("secret", stderr)
+            with self.subTest(name, interrupt=True), patch.object(edit_evidence, name, side_effect=KeyboardInterrupt), \
+                    patch.object(cli, "review") as model, self.assertRaises(KeyboardInterrupt):
+                cli.execute(cli.parser().parse_args(["--repo", str(self.repo), "--base", base, "--head", head,
+                                                     "--cache-dir", str(self.repo/"cache"), "--max-input-tokens", "6000"]))
+            model.assert_not_called()
 
     def test_explicit_path_scope_limits_evidence_reads(self):
         base = self.commit({"app.py": "import os\n", "internal.py": "def secret(): return 1\n",
