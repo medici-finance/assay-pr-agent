@@ -407,26 +407,36 @@ def _end_group(group):
     os._exit(1)
 
 
+def _hand_over(scratch, group):
+    """Fork a helper outside the group that removes the scratch directory once the group is gone, and
+    wait for it to be out of the group, 1 s at most."""
+    with contextlib.suppress(OSError):
+        ready, told = os.pipe()
+        if os.fork() == 0:
+            try:
+                os.setsid()
+                os.write(told, b"x")  # Out of the group: a kill of the group cannot reach it now.
+                _remove_after_group(scratch, group)
+            finally:
+                os._exit(0)
+        os.close(told)
+        select.select([ready], [], [], 1)
+        os.close(ready)
+
+
 def _abandoned(scratch, group):
     """The reviewer is gone, or the limit passed while scanners may still run: a helper outside the group
     removes the scratch directory once the group is gone, then the group is ended."""
     if _ending:
         # Told again while it reaps a group it has already ended, as by SIGTERM from a reviewer that
-        # exits: nobody is kept waiting for the reaping.
-        os._exit(1)
+        # exits: nobody is kept waiting for the reaping. The directory is still handed over, since the
+        # reviewer that would remove it may be gone.
+        try:
+            _hand_over(scratch, group)
+        finally:
+            os._exit(1)
     try:
-        with contextlib.suppress(OSError):
-            ready, told = os.pipe()
-            if os.fork() == 0:
-                try:
-                    os.setsid()
-                    os.write(told, b"x")  # Out of the group: the kill below cannot reach it now.
-                    _remove_after_group(scratch, group)
-                finally:
-                    os._exit(0)
-            os.close(told)
-            select.select([ready], [], [], 1)
-            os.close(ready)
+        _hand_over(scratch, group)
     finally:
         _end_group(group)
 
@@ -485,7 +495,9 @@ def _bounded_child(send, work, args, limit, scratch, parent):
         _watch(parent, scratch, group)
         os.waitpid(worker, 0)
     finally:
-        # The worker is done, failed or was killed: end whatever a scanner left behind, and reap.
+        # The worker is done, failed or was killed: end whatever a scanner left behind, and reap. The
+        # limit no longer applies: the reaping has its own bound, GROUP_SECONDS, and is not cut short.
+        signal.setitimer(signal.ITIMER_REAL, 0)
         _end_group(group)
 
 

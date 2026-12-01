@@ -1297,6 +1297,55 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         self.assertEqual(process.wait(30), 1)
         self.assertLess(time.monotonic() - told, 3)
 
+    def test_a_recovery_process_told_to_end_while_it_reaps_still_has_its_directory_removed(self):
+        # Fails when the early exit skips the removal helper: once the reviewer is gone, nothing else
+        # removes a directory its worker could not.
+        marker = self.root / "handed"
+        scratch = self.root / "handed.scratch"
+        script = ("import os, sys, time; sys.path.insert(0, sys.argv[1])\n"
+                  "from cursor_pr import scanners\n"
+                  "marker, scratch = sys.argv[2], sys.argv[3]\n"
+                  "def stuck(group, deadline):\n"
+                  "    os.mkdir(scratch)  # As a killed worker leaves it.\n"
+                  "    open(marker, 'w').close()\n"
+                  "    time.sleep(8)\n"
+                  "scanners._reap_group = stuck\n"
+                  "scanners._subreaper = lambda: None\n"
+                  "read, write = os.pipe()\n"
+                  "class Send:\n"
+                  "    fileno = staticmethod(lambda: write)\n"
+                  "    close = staticmethod(lambda: os.close(write))\n"
+                  "scanners._bounded_child(Send(), int, (), time.monotonic() + 60, scratch, os.getppid())\n")
+        process = subprocess.Popen([sys.executable, "-c", script, str(Path(__file__).resolve().parent.parent / "src"),
+                                    str(marker), str(scratch)], stderr=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: (process.poll() is None and process.kill(), process.wait(), process.stderr.close()))
+        self.assertTrue(eventually(marker.exists, 60), "the recovery's process never reaped")
+        process.terminate()
+        self.assertEqual(process.wait(30), 1)
+        self.assertTrue(eventually(lambda: not scratch.exists()), "the directory was left behind")
+
+    def test_a_recovery_process_reaps_for_its_own_bound_past_its_limit(self):
+        # Fails when the limit's timer still runs while the process reaps: it would cut the reaping short
+        # at the limit, leaving a member that dies slowly unreaped.
+        marker = self.root / "bound"
+        script = ("import os, sys, time; sys.path.insert(0, sys.argv[1])\n"
+                  "from cursor_pr import scanners\n"
+                  "marker = sys.argv[2]\n"
+                  "def slow(group, deadline):\n"
+                  "    time.sleep(2)  # A member that dies slowly, past the limit below.\n"
+                  "    open(marker, 'w').close()\n"
+                  "scanners._reap_group = slow\n"
+                  "scanners._subreaper = lambda: None\n"
+                  "read, write = os.pipe()\n"
+                  "class Send:\n"
+                  "    fileno = staticmethod(lambda: write)\n"
+                  "    close = staticmethod(lambda: os.close(write))\n"
+                  "scanners._bounded_child(Send(), int, (), time.monotonic() + 1, marker + '.scratch', os.getppid())\n")
+        done = subprocess.run([sys.executable, "-c", script, str(Path(__file__).resolve().parent.parent / "src"),
+                               str(marker)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertTrue(marker.exists(), "the reaping was cut short at the limit")
+
     def test_a_recovery_ends_itself_when_the_reviewers_whole_group_is_killed(self):
         # The recovery's own process is in the reviewer's group and dies with it here, as when the poller
         # ends a supervisor's group at once: the worker sees it gone, ends the recovery's group and has
