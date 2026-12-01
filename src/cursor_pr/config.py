@@ -69,7 +69,8 @@ def shepherd_input_tokens(base):
 @dataclass(frozen=True)
 class AutoReview:
     mode: str = "manual"
-    contributors: frozenset[int] = frozenset()
+    # None when the project lists no contributors: it then takes the trusted list (trusted.py).
+    contributors: frozenset[int] | None = None
     target_branches: frozenset[str] = frozenset()
     # "delta" reviews only what changed since the last complete automatic review of the change.
     scope: str = "full"
@@ -84,16 +85,18 @@ def auto_review_config(value):
     mode = value.get("mode", "manual")
     if mode not in ("manual", "once-when-ready", "on-push"):
         raise ValueError("auto_review mode must be manual, once-when-ready or on-push")
-    contributors = value.get("contributors", [])
+    contributors = value.get("contributors")
     branches = value.get("target_branches", [])
-    if not isinstance(contributors, list) or any(type(i) is not int or not 0 < i < 2**63 for i in contributors):
+    if "contributors" in value and (not isinstance(contributors, list)
+                                    or any(type(i) is not int or not 0 < i < 2**63 for i in contributors)):
         raise ValueError("auto_review contributors must list positive numeric account IDs")
     if not isinstance(branches, list) or any(not isinstance(b, str) or not b or len(b) > 255
                                              or any(c.isspace() or not c.isprintable() for c in b) for b in branches):
         raise ValueError("auto_review target_branches must list exact branch names")
-    if mode != "manual" and not (contributors and branches):
-        raise ValueError("automatic modes require contributors and target_branches")
-    return AutoReview(mode, frozenset(contributors), frozenset(branches), scope)
+    # Without a contributors list, automatic reviews take the trusted list (REVIEW_TRUSTED_SUBMITTERS).
+    if mode != "manual" and not (branches and contributors != []):
+        raise ValueError("automatic modes require target_branches and, when listed, contributors")
+    return AutoReview(mode, None if contributors is None else frozenset(contributors), frozenset(branches), scope)
 
 
 @dataclass(frozen=True)

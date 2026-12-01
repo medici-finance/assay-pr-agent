@@ -1,4 +1,6 @@
 *
+# The operator's local settings, the trusted list among them, never reach the image.
+.env
 !Dockerfile
 !pyproject.toml
 !uv.lock
