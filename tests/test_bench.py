@@ -763,6 +763,17 @@ class NativeScanEvidenceTests(unittest.TestCase):
         self.assertEqual(off["native_scan_evidence"]["first_prompt_hints"], 0)
         self.assertEqual(on["native_scan_evidence"]["first_prompt_hints"], 1)
 
+    def test_the_arm_without_hints_packs_as_before_and_every_enabled_run_has_one_bucket(self):
+        with patch.object(bench.NativeRows, "pack") as wrapped, patch.object(bench.NativeRows, "model_checks") as rows:
+            off, _ = self.replay("FROM ubuntu:22.04\n", "FROM ubuntu:latest\n")
+        self.assertFalse(wrapped.called or rows.called)
+        quiet, _ = self.replay("FROM ubuntu:22.04\n", "FROM ubuntu:22.04\nRUN true\n", native_scan_evidence=True)
+        hinted, _ = self.replay("FROM ubuntu:22.04\n", "FROM ubuntu:latest\n", native_scan_evidence=True)
+        card = bench.scorecard([off, quiet, hinted])["regular"]["scanner_hints"]
+        # A delivered first prompt without a hint is still a delivered run.
+        self.assertEqual(card, {"enabled_runs": 2, "delivered_runs": 2, "delivered_with_hints": 1, "hints": 1,
+                                "delivery_unknown": 0, "not_delivered": 0})
+
     def test_native_rows_on_a_line_the_prompt_does_not_show_are_not_counted(self):
         rows = bench.NativeRows()
         check = dict(scanners.completed("hadolint", "Dockerfile", "local",
@@ -792,17 +803,17 @@ class NativeScanEvidenceTests(unittest.TestCase):
             on = json.loads((Path(tmp) / "on" / "results.json").read_text())
         self.assertEqual((off["options"]["native_scan_evidence"], on["options"]["native_scan_evidence"]), (False, True))
         self.assertEqual(off["scorecard"]["regular"]["scanner_hints"],
-                         {"enabled_runs": 0, "delivered_runs": 0, "hints": 0, "delivery_unknown": 0,
-                          "not_delivered": 0})
+                         {"enabled_runs": 0, "delivered_runs": 0, "delivered_with_hints": 0, "hints": 0,
+                          "delivery_unknown": 0, "not_delivered": 0})
         self.assertEqual(on["scorecard"]["regular"]["scanner_hints"],
-                         {"enabled_runs": 1, "delivered_runs": 1, "hints": 1, "delivery_unknown": 0,
-                          "not_delivered": 0})
+                         {"enabled_runs": 1, "delivered_runs": 1, "delivered_with_hints": 1, "hints": 1,
+                          "delivery_unknown": 0, "not_delivered": 0})
         # Mid takes no hints, so the option leaves it as it was.
         self.assertNotIn("scanner_hints", on["scorecard"]["mid"])
         mid = next(r for r in on["runs"] if r["command"] == "mid")
         self.assertFalse(mid["requested"]["native_scan_evidence"])
-        self.assertIn("scanner hints on in 1 runs, delivered in the first prompt of 1 (1 hints), delivery unknown in 0, "
-                      "first prompt not delivered in 0", out)
+        self.assertIn("scanner hints on in 1 runs: first prompt delivered in 1 (1 hints, in 1 of them), "
+                      "delivery unknown in 0, not delivered in 0", out)
         changes = bench.compare(off, on)
         self.assertEqual(changes["candidate"]["options"]["native_scan_evidence"], True)
         self.assertEqual(changes["changes"]["regular"]["scanner_hints.hints"], {"baseline": 0, "candidate": 1})
@@ -887,8 +898,8 @@ class NativeScanEvidenceTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(results["runs"][0]["native_scan_evidence"], {"setting": True, "first_prompt_hints": None, "first_prompt_delivery": None})
         self.assertEqual(results["scorecard"]["regular"]["scanner_hints"],
-                         {"enabled_runs": 1, "delivered_runs": 0, "hints": 0, "delivery_unknown": 0,
-                          "not_delivered": 1})
+                         {"enabled_runs": 1, "delivered_runs": 0, "delivered_with_hints": 0, "hints": 0,
+                          "delivery_unknown": 0, "not_delivered": 1})
 
     def test_the_option_sets_only_the_hints_and_an_offline_advisory_database(self):
         operator = {"PATH": "/usr/bin", "HOME": "/home/x", "REVIEW_NATIVE_SCAN_EVIDENCE": "1",

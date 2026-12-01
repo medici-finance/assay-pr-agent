@@ -627,8 +627,9 @@ def run_case(case, label, stub, command, options, workdir, allowance):
             for name in ("publish", "forge_change", "open_change", "post_comment"):
                 stack.enter_context(patch.object(cli, name, side_effect=refuse_forge))
             stack.enter_context(patch.object(engine, "invoke", side_effect=invoke))
-            if command == "regular":
-                # Read-only: both return what they always return.
+            if native_requested(options, command):
+                # Read-only, and only in the arm with hints: both return what they always return, and the arm
+                # without them runs exactly as before.
                 stack.enter_context(patch.object(scanners, "model_checks",
                                                  side_effect=native.model_checks(scanners.model_checks)))
                 stack.enter_context(patch.object(cli, "pack", side_effect=native.pack(cli.pack)))
@@ -981,8 +982,9 @@ def scorecard(runs, price=None):
             enabled = [entry for entry in hinted if entry.get("setting") is True]
             delivered = [count(entry.get("first_prompt_hints")) or 0 for entry in enabled
                          if entry.get("first_prompt_delivery") == "delivered"]
-            row["scanner_hints"] = {"enabled_runs": len(enabled),
-                                    "delivered_runs": sum(1 for n in delivered if n),
+            # Enabled runs split into delivered, delivery unknown and not delivered first prompts.
+            row["scanner_hints"] = {"enabled_runs": len(enabled), "delivered_runs": len(delivered),
+                                    "delivered_with_hints": sum(1 for n in delivered if n),
                                     "hints": sum(delivered),
                                     "delivery_unknown": sum(1 for entry in enabled
                                                             if entry.get("first_prompt_delivery") == "unknown"),
@@ -1093,9 +1095,10 @@ def markdown(results):
                              f"policy {row['security_policy']['agreed']}/{row['security_policy']['labelled']}")
             hints = row.get("scanner_hints")
             if hints and hints["enabled_runs"]:
-                extra.append(f"scanner hints on in {hints['enabled_runs']} runs, delivered in the first prompt of "
-                             f"{hints['delivered_runs']} ({hints['hints']} hints), delivery unknown in "
-                             f"{hints['delivery_unknown']}, first prompt not delivered in {hints['not_delivered']}")
+                extra.append(f"scanner hints on in {hints['enabled_runs']} runs: first prompt delivered in "
+                             f"{hints['delivered_runs']} ({hints['hints']} hints, in {hints['delivered_with_hints']} "
+                             f"of them), delivery unknown in {hints['delivery_unknown']}, not delivered in "
+                             f"{hints['not_delivered']}")
             if "estimated_usd_per_review" in row:
                 extra.append(f"USD/review estimated {show(row['estimated_usd_per_review'])}, "
                              f"reported {show(row['reported_usd_per_metered_review'])}")
