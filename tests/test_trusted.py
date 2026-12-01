@@ -374,14 +374,18 @@ class RecipeTests(unittest.TestCase):
         self.assertNotIn("must never edit an item's title or body", section)
         self.assertIn("A loop must not edit the title or body of an issue, or of a pull request whose author is "
                       "not on the trusted list", section)
-        self.assertIn("`REVIEW_TRUSTED_FILE=<path> python3 <your main checkout>/ci/trusted.py ...`", section)
         # A description edit re-reads first, comes last, and any write after it reads and checks afresh.
         self.assertIn("--expect-digest <digest> --author-trusted", section)
         self.assertIn("Edit a description last in a loop's sequence of writes", section)
         self.assertIn("any write after your own push or description edit needs a fresh read and a fresh `item` check",
                       section)
         self.assertIn("GitHub has no conditional write for a body, so that race remains", section)
-        self.assertIn("python3 <your main checkout>/ci/trusted.py", section)
+        self.assertIn("`REVIEW_TRUSTED_FILE=<path> python3 <trusted copy>/ci/trusted.py ...`", section)
+        self.assertIn("Run the copy from the default branch as fetched, never the copy of the branch you are checking",
+                      section)
+        self.assertIn("`git fetch origin && git worktree add --detach <dir> origin/main`", section)
+        self.assertNotIn("your own checkout of `main`", section)
+        self.assertNotIn("main checkout>/ci/trusted.py", section)
         self.assertIn("Act further only if your fresh read after the edit has that same digest", section)
         self.assertIn("Never copy in text from comments", section)
         # A description edit by an account off the list would make the pull request need an admission.
