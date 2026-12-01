@@ -94,7 +94,7 @@ For each request the worker:
    index. Only regular files and directories are written: symbolic links are left out, so no
    indexer can be pointed outside the snapshot, and so are names holding a control character.
    Limits: 100,000 files (the listing stops there), 2 GiB, 32 MiB per file (larger files are
-   skipped unread, and then answer `not_found`, not `not_indexed`). A partial clone is refused:
+   skipped unread, and then answer `not_indexed`). A partial clone is refused:
    the pinned git 2.39 cannot be told not to fetch missing objects. The id must name a commit
    (not a tree or tag), and a checkout that borrows objects from other repositories
    (`objects/info/alternates`) is refused, since a commit found there may be another
