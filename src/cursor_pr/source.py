@@ -640,7 +640,10 @@ def local_change(root, base, head):
     head = commit(root, head)
     tip = commit(root, base)
     base = git(root, "merge-base", tip, head).decode().strip()
-    files = read_local_patches(lambda *args: git(root, *args), base, head)
+    # Without --literal-pathspecs, which would turn off the magic the exact pathspecs carry. They keep
+    # each path literal themselves, and the patch reads pass Git no other path.
+    files = read_local_patches(lambda *args: run(["git", "-C", str(root), *args]), base, head,
+                               pathspecs=exact_file_pathspecs)
     return Change(head, files, str(root.resolve()), base=tip, description=local_description(root, base, head),
                   patch_base=base)
 
