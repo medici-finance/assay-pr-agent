@@ -481,6 +481,14 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(walkthrough.plan([gone, user], HEAD, OTHER, head_only({}))["steps"][-1]["after"], [])
         # The deleted file is never asked for; nothing asks for a base.
         self.assertEqual(asked, [["src/old.py", "src/use.py"], ["src/old.py", "src/use.py"], ["src/use.py"]])
+        # A deleted file needs no reader at all, and one too large for a read is read from its hunks.
+        self.assertEqual(walkthrough.plan([gone, user], HEAD, OTHER)["steps"][-1]["after"], [])
+        with patch.object(walkthrough, "MAX_READ", 10):
+            self.assertEqual(walkthrough.plan([gone, user], HEAD, OTHER)["steps"][-1]["after"], ["src/old.py"])
+        # A head that is not what the patch shows gives no base either: the hunk is read on its own.
+        f = File("src/old.py", "@@ -1,4 +1,2 @@\n \"\"\"Notes.\n-class Gone:\n-    pass\n \"\"\"\n", "modified")
+        plan = walkthrough.plan([f, user], HEAD, OTHER, head_only({"src/old.py": ["x = 1", '"""']}))
+        self.assertEqual(plan["steps"][-1]["after"], ["src/old.py"])
         self.assertEqual(walkthrough.preimage("a\nB\nc\n", list(source.hunks(File(
             "x.py", "@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n@@ -9,0 +10,1 @@\n+late\n", "modified")))), "a\nb\nc\n")
 
@@ -519,26 +527,30 @@ class PlanTests(unittest.TestCase):
                 walkthrough.reader(tmp, head)(["a.py"])
 
     def test_reader_raises_when_git_refuses_or_fails_in_a_repository(self):
-        for reason in ("fatal: detected dubious ownership in repository at '/r'",
-                       "fatal: bad config line 1 in file .git/config"):
-            def git(args, *, data=None, timeout=None, env=None, reason=reason):
-                raise source.ReviewError(f"git rev-parse exited 128: {reason}")
-            with self.subTest(reason=reason), patch.object(walkthrough, "run", side_effect=git), \
-                    self.assertRaises(source.ReviewError):
-                walkthrough.reader("/r", "c" * 40)(["a.py"])
-
-        def bad_pack(args, *, data=None, timeout=None, env=None):
-            if args[3] == "rev-parse":
-                return b".git\n"
-            raise source.ReviewError("git cat-file exited 128: bad pack")
-        with patch.object(walkthrough, "run", side_effect=bad_pack), self.assertRaises(source.ReviewError):
-            walkthrough.reader("/r", "c" * 40)(["a.py"])
-        clock = iter([0, 0, 0, 31])
-        ok = lambda args, *, data=None, timeout=None, env=None: b"1111111111111111111111111111111111111111 blob 1\n"
-        with patch.object(walkthrough, "run", side_effect=ok), \
-                patch.object(walkthrough.time, "monotonic", side_effect=lambda: next(clock)), \
-                self.assertRaises(subprocess.TimeoutExpired):
-            walkthrough.reader("/r", "c" * 40)(["a.py"])
+        with tempfile.TemporaryDirectory() as repo:
+            Path(repo, ".git").mkdir()
+            for reason in ("fatal: detected dubious ownership in repository at '/r'",
+                           "fatal: bad config line 1 in file .git/config",
+                           "fatal: not a git repository: /r/.git/worktrees/gone"):
+                def git(args, *, data=None, timeout=None, env=None, reason=reason):
+                    raise source.ReviewError(f"git cat-file exited 128: {reason}")
+                with self.subTest(reason=reason), patch.object(walkthrough, "run", side_effect=git), \
+                        self.assertRaises(source.ReviewError):
+                    walkthrough.reader(repo, "c" * 40)(["a.py"])
+            # No git on the host gives nothing, as no repository does.
+            with patch.object(walkthrough, "run", side_effect=FileNotFoundError("git")):
+                self.assertEqual(walkthrough.reader(repo, "c" * 40)(["a.py"]), {})
+            clock = iter([0, 0, 31])
+            ok = lambda args, *, data=None, timeout=None, env=None: b"1111111111111111111111111111111111111111 blob 1\n"
+            with patch.object(walkthrough, "run", side_effect=ok), \
+                    patch.object(walkthrough.time, "monotonic", side_effect=lambda: next(clock)), \
+                    self.assertRaises(subprocess.TimeoutExpired):
+                walkthrough.reader(repo, "c" * 40)(["a.py"])
+        # Through the real git, in any locale: a `.git` file pointing nowhere is a broken repository.
+        with tempfile.TemporaryDirectory() as broken:
+            Path(broken, ".git").write_text("gitdir: /nonexistent/.git/worktrees/gone\n")
+            with self.assertRaises(source.ReviewError):
+                walkthrough.reader(broken, "c" * 40)(["a.py"])
 
     def test_a_last_line_without_a_newline_is_read_with_the_whole_file(self):
         f = File("src/a.py", "@@ -1,2 +1,2 @@\n x = 1\n-y = 2\n\\ No newline at end of file\n+class Ledger: pass\n"
@@ -549,14 +561,13 @@ class PlanTests(unittest.TestCase):
 
     def test_reader_skips_a_blob_gone_between_its_two_reads(self):
         def git(args, *, data=None, timeout=None, env=None):
-            if args[3] == "rev-parse":
-                return b".git\n"
             if args[4].startswith("--batch-check"):
                 return b"1111111111111111111111111111111111111111 blob 6\n2222222222222222222222222222222222222222 blob 6\n"
             return (b"1111111111111111111111111111111111111111 missing\n"
                     b"2222222222222222222222222222222222222222 blob 6\ny = 2\n\n")
-        with patch.object(walkthrough, "run", side_effect=git):
-            self.assertEqual(walkthrough.reader("/r", "c" * 40)(["a.py", "b.py"]), {"b.py": "y = 2\n"})
+        with tempfile.TemporaryDirectory() as repo, patch.object(walkthrough, "run", side_effect=git):
+            Path(repo, ".git").mkdir()
+            self.assertEqual(walkthrough.reader(repo, "c" * 40)(["a.py", "b.py"]), {"b.py": "y = 2\n"})
 
     def test_only_files_to_order_are_read_and_none_past_the_file_limit(self):
         asked = []
@@ -899,6 +910,17 @@ class RequestTests(unittest.TestCase):
         later, _, later_posts, _ = self.review("always", OTHER)
         self.assertIn("walkthrough", later)
         self.assertIn("Suggested reading order", later_posts[0])
+
+    def test_a_git_failure_reading_the_files_ends_the_offer_like_any_failure(self):
+        def reader(*args):
+            def read(paths):
+                raise source.ReviewError("git cat-file exited 128: fatal: detected dubious ownership")
+            return read
+        with patch.object(walkthrough, "reader", side_effect=reader):
+            failed, _, _, _ = self.review("always")
+        self.assertNotIn("walkthrough", failed)
+        later, _, _, _ = self.review("always", OTHER)
+        self.assertNotIn("walkthrough", later)
 
     def test_a_routine_first_review_in_auto_mode_ends_the_offer(self):
         result, _, posts, _ = self.review("auto", HEAD, [STORE])
