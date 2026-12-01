@@ -126,10 +126,10 @@ def imports(parsed):
             scope = tuple(item.name for item in chain)
             if isinstance(node, ast.ImportFrom):
                 module = "." * node.level + (node.module or "")
-                rows.extend((node.lineno, node.end_lineno, module, alias.name, scope)
+                rows.extend((node.lineno, node.end_lineno, module, alias.name, scope, alias.lineno)
                             for alias in node.names if alias.name != "*")
             elif isinstance(node, ast.Import):
-                rows.extend((node.lineno, node.end_lineno, alias.name, "", scope) for alias in node.names)
+                rows.extend((node.lineno, node.end_lineno, alias.name, "", scope, alias.lineno) for alias in node.names)
         return sorted(rows, key=lambda row: (row[0], row[1]))  # sorted() is stable: names keep their order
     if parsed.go:
         return rows
@@ -140,31 +140,33 @@ def imports(parsed):
             if clause is not None:  # import x = require("./x") binds the whole module.
                 spec = js_specifier(parsed, clause.child_by_field_name("source"))
                 if spec is not None:
-                    rows.append((first_line(node), last_line(node), spec, "", js_scope(parsed, node)))
+                    rows.append((first_line(node), last_line(node), spec, "", js_scope(parsed, node), first_line(node)))
                 continue
             spec = js_specifier(parsed, source)
             if spec is None:
                 continue
-            names, whole = [], False
+            names, whole = {}, None  # name -> the line it is written on
             for child in node.named_children:
                 if child.type == "import_clause":
                     for part in child.named_children:
                         if part.type == "identifier":
-                            names.append("default")
+                            names.setdefault("default", first_line(part))
                         elif part.type == "namespace_import":
-                            whole = True
+                            whole = first_line(part)
                         elif part.type == "named_imports":
-                            names.extend(parsed.node_text(item.child_by_field_name("name"))
-                                         for item in part.named_children if item.type == "import_specifier")
+                            for item in part.named_children:
+                                if item.type == "import_specifier":
+                                    names.setdefault(parsed.node_text(item.child_by_field_name("name")), first_line(item))
                 elif child.type == "export_clause":
-                    names.extend(parsed.node_text(item.child_by_field_name("name"))
-                                 for item in child.named_children if item.type == "export_specifier")
+                    for item in child.named_children:
+                        if item.type == "export_specifier":
+                            names.setdefault(parsed.node_text(item.child_by_field_name("name")), first_line(item))
                 elif child.type == "namespace_export":
-                    whole = True
-            if whole or not names:
-                names.append("")
-            rows.extend((first_line(node), last_line(node), spec, name, js_scope(parsed, node))
-                        for name in dict.fromkeys(names))
+                    whole = first_line(child)
+            if whole is not None or not names:
+                names.setdefault("", whole if whole is not None else first_line(node))
+            scope = js_scope(parsed, node)
+            rows.extend((first_line(node), last_line(node), spec, name, scope, line) for name, line in names.items())
         elif node.type == "call_expression":
             function, arguments = node.child_by_field_name("function"), node.child_by_field_name("arguments")
             if function is None or function.type != "identifier" or parsed.node_text(function) != "require":
@@ -174,17 +176,19 @@ def imports(parsed):
             if spec is None:
                 continue
             # const { a, b: c } = require("./x") binds a and b; const api = require("./x") the whole module.
-            names, holder = [""], node
+            names, holder = {"": first_line(node)}, node
             parent = node.parent
             if parent is not None and parent.type == "variable_declarator" and parent.child_by_field_name("value") == node:
                 holder, pattern = parent, parent.child_by_field_name("name")
                 if pattern is not None and pattern.type == "object_pattern":
-                    names = [parsed.node_text(item if item.type == "shorthand_property_identifier_pattern"
-                                              else item.child_by_field_name("key"))
-                             for item in pattern.named_children
-                             if item.type in ("shorthand_property_identifier_pattern", "pair_pattern")] or [""]
+                    found = {}
+                    for item in pattern.named_children:
+                        if item.type in ("shorthand_property_identifier_pattern", "pair_pattern"):
+                            key = item if item.type == "shorthand_property_identifier_pattern" else item.child_by_field_name("key")
+                            found.setdefault(parsed.node_text(key), first_line(item))
+                    names = found or names
             scope = js_scope(parsed, holder)
-            rows.extend((first_line(holder), last_line(holder), spec, name, scope) for name in dict.fromkeys(names))
+            rows.extend((first_line(holder), last_line(holder), spec, name, scope, line) for name, line in names.items())
     return rows
 
 
@@ -217,7 +221,7 @@ def js_specifier(parsed, node):
 def import_signals(path, text):
     """Import signals for every import in a piece of source, read with the parser."""
     parsed = parse(path, text)
-    return [("import", path, module, name) for _, _, module, name, _ in imports(parsed)] if parsed else []
+    return [("import", path, module, name) for _, _, module, name, *_ in imports(parsed)] if parsed else []
 
 
 def import_paths(path, spec, hint=""):
@@ -411,7 +415,17 @@ def owner(chain, base, head):
 
 
 def head_scope(chain, head):
-    """The head node matching a base def/class chain by name, or None when it is missing or repeated."""
+    """The head node matching a base def/class chain by name, or None when it is missing or repeated.
+
+    Cached per chain on the head, so many guard-removing hunks in one file walk it once each."""
+    key = tuple((isinstance(scope, FUNCTIONS), scope.name) for scope in chain)
+    cache = head.__dict__.setdefault("scopes", {})
+    if key not in cache:
+        cache[key] = find_scope(chain, head)
+    return cache[key]
+
+
+def find_scope(chain, head):
     node = head.tree
     for scope in chain:
         kind = FUNCTIONS if isinstance(scope, FUNCTIONS) else ast.ClassDef
@@ -434,9 +448,12 @@ def nearby_guard(guard, chain, block, base, head, start, end, at, shown):
     if block is (chain[-1].body if chain else base.tree.body):
         target = scope.body
     else:
-        blocks = {id(holder): holder for item, inner, holder in statements(scope)
-                  if not inner and item.col_offset == guard.col_offset}
-        around = [holder for holder in blocks.values() if holder[0].lineno - 1 <= at <= holder[-1].end_lineno]
+        cache = head.__dict__.setdefault("blocks", {})
+        if (id(scope), guard.col_offset) not in cache:
+            cache[id(scope), guard.col_offset] = list({id(holder): holder for item, inner, holder in statements(scope)
+                                                       if not inner and item.col_offset == guard.col_offset}.values())
+        blocks = cache[id(scope), guard.col_offset]
+        around = [holder for holder in blocks if holder[0].lineno - 1 <= at <= holder[-1].end_lineno]
         if not around:
             return None
         target = min(around, key=lambda holder: holder[-1].end_lineno - holder[0].lineno)
@@ -467,11 +484,19 @@ def call_lines(parsed, name, source):
     if parsed is None or not parsed.python:
         return set()
     stem = module_stem(source)
+    # A file that defines the name, or imports it from another module (from json import load), calls
+    # its own: only a qualified call can be ours there.
+    bare = parsed.path == source or not any(
+        (isinstance(node, SCOPES) and node.name == name)
+        or (isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[-1] != stem
+            and any((alias.asname or alias.name) == name for alias in node.names))
+        or (isinstance(node, ast.Import) and any((alias.asname or alias.name.split(".")[0]) == name for alias in node.names))
+        for node in ast.walk(parsed.tree))
     found = set()
     for node in ast.walk(parsed.tree):
         if isinstance(node, ast.Call):
             function = node.func
-            if isinstance(function, ast.Name) and function.id == name:
+            if isinstance(function, ast.Name) and function.id == name and bare:
                 found.add(function.lineno)
             elif (isinstance(function, ast.Attribute) and function.attr == name and stem.isidentifier()
                   and dotted_tail(function.value) == stem):
@@ -485,13 +510,17 @@ def route_receivers(parsed):
     """Names this file binds to an app or router factory call (express(), express.Router(), Flask())."""
     bound = set()
     if parsed.python:
-        for node in ast.walk(parsed.tree):
+        for node in parsed.tree.body:  # Module level only: a function's own `api` may be a client.
             if isinstance(node, (ast.Assign, ast.AnnAssign)) and isinstance(node.value, ast.Call):
                 if dotted_tail(node.value.func) in ROUTER_FACTORIES:
                     targets = node.targets if isinstance(node, ast.Assign) else [node.target]
                     bound.update(target.id for target in targets if isinstance(target, ast.Name))
         return bound
-    for node in preorder(parsed.tree.root_node):
+    top = [child for statement in parsed.tree.root_node.named_children
+           for child in ([statement] + ([statement.child_by_field_name("declaration")]
+                                         if statement.type == "export_statement" else []))
+           if child is not None and child.type in ("lexical_declaration", "variable_declaration")]
+    for node in (item for statement in top for item in statement.named_children):
         if node.type != "variable_declarator":
             continue
         name, value = node.child_by_field_name("name"), node.child_by_field_name("value")
@@ -523,7 +552,9 @@ def routes(parsed):
                 named = function.id in BARE_ROUTES or (function.id in ROUTE_CALLS and id(node) in decorators)
             else:
                 named = (isinstance(function, ast.Attribute) and function.attr in ROUTE_CALLS
-                         and (id(node) in decorators or router(receiver(function.value))))
+                         # A bare name: self.app.get("/x") in a test case is a client.
+                         and (id(node) in decorators or (isinstance(function.value, ast.Name)
+                                                         and router(function.value.id))))
             if named:
                 rows.append((node.args[0].lineno, node.args[0].value))
         return sorted(rows)
@@ -660,8 +691,10 @@ def shown_hunks(parsed, shown):
     return [hunk for hunk, group in zip(parsed, numbers) if group and all(number in shown for number in group)]
 
 
-def signals(files, anchors, blobs, deadline=None):
-    """Signals from the hunks the prompt shows, read from the parsed head and base of each file."""
+def signals(files, anchors, blobs, deadline=None, allowed=None):
+    """Signals from the hunks the prompt shows, read from the parsed head and base of each file.
+
+    Under an explicit --path (`allowed`), a file outside it is not read at all."""
     result = []
 
     def found(signal):
@@ -673,7 +706,7 @@ def signals(files, anchors, blobs, deadline=None):
         if deadline is not None and time.monotonic() >= deadline:
             return result
         shown = anchors.get(file.path)
-        if not shown or not file.path.endswith((".py", ".go", *JS)):
+        if not shown or not file.path.endswith((".py", ".go", *JS)) or (allowed is not None and file.path not in allowed):
             continue
         try:
             # Streamed: a file with hundreds of removed guards stops at the cap, not after all of them.
@@ -701,23 +734,27 @@ def signals_of(file, parsed, shown, blobs, deadline):
     # An added file has no base to read, which also spares a lookup in a base the checkout may lack.
     added_file = file.status in ("added", "A")
     base_exists, base = blobs.parsed(previous, "base") if blobs.roots["base"] and not added_file else (False, None)
-    if base_exists and base is None:
-        return
+    if (base_exists and base is None) or (blobs.roots["base"] and not added_file and not base_exists):
+        return  # Unparsed, or missing although the file is not new: the base is not this patch's preimage.
+    if any(head.lines[line.target_line_no - 1:line.target_line_no] != [line.value.removesuffix("\n")]
+           for hunk in parsed for line in hunk if line.target_line_no is not None):
+        return  # The head blob is not this patch's postimage.
     if base is not None and any(base.lines[line.source_line_no - 1:line.source_line_no] != [line.value.removesuffix("\n")]
                                 for hunk in parsed for line in hunk if line.source_line_no is not None):
         return  # The base blob is not this patch's preimage: its line numbers would point elsewhere.
     # Names the base already imported in the same scope are not new, wherever they were: a moved
     # import is not looked up, but the same import added to another function is.
-    known = {(scope, module, name) for _, _, module, name, scope in imports(base)} if base else set()
+    known = {(scope, module, name) for _, _, module, name, scope, _ in imports(base)} if base else set()
     # Each new import statement, keyed by its first added line: one bisect per statement, so a hunk of
     # thousands of imports is read in n log n, and the deadline is checked as it goes.
     added = sorted(line.target_line_no for hunk in parsed for line in hunk if line.is_added)
     pending = {}
-    for count, (first, last, module, name, scope) in enumerate(imports(head)):
+    for count, (first, last, module, name, scope, line) in enumerate(imports(head)):
         if count % 256 == 0 and deadline is not None and time.monotonic() >= deadline:
             yield None
             return
-        if (scope, module, name) in known:
+        # A name written on a line the prompt does not show (another hunk of a long import) is not used.
+        if (scope, module, name) in known or line not in shown:
             continue
         index = bisect_left(added, first)
         if index < len(added) and added[index] <= last:
@@ -730,6 +767,9 @@ def signals_of(file, parsed, shown, blobs, deadline):
         base_routes.setdefault(line, []).append(route)
     base_guards = guards(base) if base and head.python else {}
     counts = (function_counts(base), function_counts(head)) if base_guards else None
+    if deadline is not None and time.monotonic() >= deadline:
+        yield None
+        return
     for hunk in parsed:
         previous_line = hunk.target_start - 1  # Last head line seen, which a removed line follows.
         first_guard = None
@@ -759,6 +799,9 @@ def signals_of(file, parsed, shown, blobs, deadline):
             guard, chain, block, at = first_guard
             start = max(1, hunk.target_start)
             end = max(start, hunk.target_start + hunk.target_length - 1)
+            if deadline is not None and time.monotonic() >= deadline:
+                yield None
+                return
             number = nearby_guard(guard, chain, block, base, head, start, end, at, shown)
             if number is not None:
                 yield ("nearby guard", path, str(number), "")
@@ -786,6 +829,7 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
         return allowed is None or path in allowed
 
     def add(label, path, number, text):
+        text = text.lstrip("\ufeff")  # A byte-order mark is not part of the code the model reads.
         if text.strip() and not any(ord(char) < 32 for char in path):
             item = f"{label} {one_line(path)}:{number}: {one_line(text.strip()[:MAX_LINE])}"
             if item not in output:
@@ -838,7 +882,8 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
                     # Checked as it would be shown, so lines that only mention the name take no candidate slot.
                     if (number in getattr(locations, "added", ()) and number not in anchors.get(path, ())
                             and (reference_pattern(term).search(text) if is_route
-                                 else readable(path) and number in calls(path, term, source)[0])
+                                 else readable(path) and time.monotonic() < deadline
+                                 and number in calls(path, term, source)[0])
                             and fresh(path, number)):
                         yield path, number
         terms = [max(words, key=len)]
@@ -856,7 +901,7 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
                         yield path, number
 
     try:
-        found_signals = signals(files, anchors, blobs, deadline)
+        found_signals = signals(files, anchors, blobs, deadline, allowed)
     except (ReviewError, UnicodeError, ValueError):
         return output
     for kind, path, term, hint in found_signals:

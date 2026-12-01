@@ -65,7 +65,7 @@ class InlineTests(unittest.TestCase):
                    "findings": [{"path": "demo.py", "rule": "SC2086", "line": 1, "message": "Quote it."}]}
         self.start(patch.object(cli, "scan_files", return_value=[scanner]))
         # Regular's code evidence reads pinned blobs with git, which the guard below forbids; it has its own tests.
-        self.start(patch.object(edit_evidence, "select", return_value=[]))
+        self.evidence = self.start(patch.object(edit_evidence, "select", autospec=True, return_value=[]))
         self.requests, self.events, self.calls = [], [], []
         self.head, self.comments, self.status, self.error = HEAD, [summary()], 200, None
         # What the library does with each comment, by path; posted unless named here.
