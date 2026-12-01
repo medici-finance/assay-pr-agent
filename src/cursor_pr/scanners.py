@@ -281,10 +281,21 @@ def local(root, head, tool, path, cache, *, timeout=90, offline=False):
         return result
 
 
+# Seconds one recovery of an unprofiled head scan (rescan and base scan) may spend.
+RECOVERY_SECONDS = 30
+
+
 def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, head=""):
-    """Compare diagnostic inventories from identical scanner profiles, preserving all head evidence."""
+    """Compare diagnostic inventories from identical scanner profiles, preserving all head evidence.
+
+    Local head scans without a profile need a rescan to be compared. They come last, each capped at
+    RECOVERY_SECONDS, so a slow recovery never costs a profiled file its comparison.
+    """
     files = {file.path: file for file in files}
-    for (tool, path), check in sorted(checks.items()):
+    def recovery(item):
+        return item[1]["source"] == "local" and not item[1].get("profile")
+
+    for (tool, path), check in sorted(checks.items(), key=lambda item: (recovery(item), item[0])):
         if check["state"] != "complete" or not check["findings"]:
             continue
         check["comparison"] = "unavailable"
@@ -320,11 +331,12 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, 
               and check["source"] == "local"):
             # The head as compared. It replaces the check only once a baseline is in hand.
             current = {"findings": check["findings"], "profile": check.get("profile")}
+            limit = deadline if current["profile"] else min(deadline, time.monotonic() + RECOVERY_SECONDS)
 
             def rescan_head(expected=None):
                 # Scan the head again offline within the static-check budget. The rescan only aligns the
                 # snapshots: it is used only if it keeps every finding the head scan reported.
-                remaining = deadline - time.monotonic()
+                remaining = limit - time.monotonic()
                 # Without a profile now (no scanner or advisory archive), a rescan could not help.
                 if not head or remaining <= 0 or not scan_cache.profile(tool, cache):
                     return False
@@ -340,7 +352,7 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, 
             # A head scan without a profile: its refresh retry ran out of time, or another refresh raced it.
             if not current["profile"] and not rescan_head():
                 continue
-            remaining = deadline - time.monotonic()
+            remaining = limit - time.monotonic()
             if remaining <= 0:
                 continue
             before = local(root, base, tool, old_path, cache, timeout=min(90, remaining), offline=True)

@@ -900,6 +900,33 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         self.assertNotIn("profile", head)
         self.assertEqual(head["comparison"], "unavailable")
 
+    def test_a_slow_recovery_does_not_cost_a_profiled_file_its_comparison(self):
+        def advisory(name):
+            return dict(rule=name, line=None, message="fixturelib 1.0.0")
+        early, later = "a/requirements.txt", LOCK
+        # The unprofiled lockfile sorts first; its recovery is slow.
+        unprofiled = scanners.completed("osv-scanner", early, "local", [advisory("PYSEC-1")])
+        profiled = dict(scanners.completed("osv-scanner", later, "local", [advisory("PYSEC-2")]), profile="snapshot")
+        files = [source.File(path, "@@ -1 +1 @@\n-a\n+b\n", "modified") for path in (early, later)]
+        timeouts = {}
+
+        def scan(root, revision, tool, path, cache, *, timeout, offline):
+            timeouts.setdefault(path, []).append(timeout)
+            if path == early:
+                time.sleep(1.1)
+                return scanners.completed("osv-scanner", path, "local", [])
+            return dict(scanners.completed("osv-scanner", path, "local", []), profile="snapshot")
+
+        with patch.object(scanners.scan_cache, "profile", return_value="snapshot"), \
+                patch.object(scanners, "git", return_value=b"100644 blob 0000000000000000000000000000000000000000\tx"), \
+                patch.object(scanners, "local", side_effect=scan), \
+                patch.object(scanners, "RECOVERY_SECONDS", 0.5, create=True):
+            scanners.compare_base({("osv-scanner", early): unprofiled, ("osv-scanner", later): profiled}, files,
+                                  self.root, self.root, self.head, self.root, time.monotonic() + 1.0, head=self.head)
+        self.assertEqual(profiled["comparison"], "complete")
+        self.assertEqual(unprofiled["comparison"], "unavailable")
+        self.assertLessEqual(max(timeouts[early]), 0.5)
+
     def test_native_hints_keep_an_interrupted_regular_review_retryable(self):
         base = subprocess.check_output(["git", "-C", str(self.root), "mktree"], input=b"").decode().strip()
         empty = subprocess.check_output(["git", "-C", str(self.root), "-c", "user.name=Test", "-c",
