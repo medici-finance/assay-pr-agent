@@ -1094,11 +1094,11 @@ def run_suite(args):
         hidden = {name: answers for name in repositories}
     operator_state = state_dir().resolve()
     monthly = None
-    if mode == "real" and monthly_budget.ENV in os.environ:
+    if mode == "real":
         try:
-            monthly = int(os.environ[monthly_budget.ENV])
-        except ValueError:
-            raise BenchError(f"{monthly_budget.ENV} must be an integer") from None
+            monthly = monthly_budget.installation_cap()
+        except ValueError as err:
+            raise BenchError(str(err)) from None
     try:
         provider = providers.provider() if mode == "real" else "cursor"
     except ValueError as err:

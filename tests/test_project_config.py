@@ -89,6 +89,17 @@ class ConfigurationSourceTest(unittest.TestCase):
             self.assertIn(words, err.getvalue())
             self.assertEqual(err.getvalue().count("\n"), 1)
 
+    def test_handoff_service_refuses_a_token_ceiling_beyond_sqlite(self):
+        row = {k: v for k, v in ROW.items() if k != "managed"}
+        for name in ("REVIEW_MAX_INPUT_TOKENS", "SHEPHERD_MAX_INPUT_TOKENS"):
+            with self.subTest(name=name), patch.dict(os.environ, {"REVIEW_PROJECTS": json.dumps([row]),
+                                                                  "SHEPHERD_STATE_DIR": "unused", name: str(2**63)}), \
+                 patch("cursor_pr.shepherd_handoff.Service") as service, \
+                 patch("sys.stderr", new_callable=io.StringIO) as err:
+                self.assertEqual(shepherd_handoff.main(), 2)
+            service.assert_not_called()
+            self.assertEqual(err.getvalue(), f"Handoff configuration: {name} must be an integer from 1 to {2**63 - 1}\n")
+
     def test_handoff_service_needs_no_checkout(self):
         row = {k: v for k, v in ROW.items() if k != "managed"}
         with patch.dict(os.environ, {"REVIEW_PROJECTS": json.dumps([row]), "SHEPHERD_STATE_DIR": "unused"}), \

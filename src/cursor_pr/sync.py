@@ -11,7 +11,7 @@ import time
 from . import failures
 from .manager import ConfigurationWatch
 from .gitlab_tls import local_url
-from .config import load_config
+from .config import MAX_INTERVAL_SECONDS, load_config
 from .credentials import forge_credentials
 from .setup import apply_saved_setup, saved_integer, state_dir
 from .source import complete_history, git, reviewer_token_file, ReviewError
@@ -124,7 +124,7 @@ def main():
     # The watch starts before any setting is read, so a save made meanwhile is either read or seen as a change.
     watch = ConfigurationWatch(state)
     try:
-        seconds = saved_integer(state, "REVIEW_SYNC_SECONDS", 120)
+        seconds = saved_integer(state, "REVIEW_SYNC_SECONDS", 120, MAX_INTERVAL_SECONDS)
     except ValueError as err:
         print(f"Sync configuration: {err}", file=sys.stderr)
         return 2

@@ -339,7 +339,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         self.assertEqual(request("POST", "/setting", {k: v for k, v in headers.items() if k != "Cookie"}, change)[0], 401)
         self.assertEqual(request("POST", "/setting", headers, stale)[0], 409)
         rejected = json.dumps({"id": view["id"], "name": "REVIEW_MAX_INPUT_TOKENS", "value": "0"})
-        self.assertEqual(request("POST", "/setting", headers, rejected), (400, b'{"error": "Enter a positive integer"}', None))
+        self.assertEqual(request("POST", "/setting", headers, rejected), (400, f'{{"error": "Enter an integer from 1 to {2**63 - 1}"}}'.encode(), None))
         bundle = (state / "setup").readlink()
         status, body, _ = request("POST", "/setting", headers, change)
         self.assertEqual(status, 200)

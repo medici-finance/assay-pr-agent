@@ -7,6 +7,7 @@ import os
 import random
 from pathlib import Path
 import shutil
+import stat
 import tempfile
 import time
 
@@ -52,7 +53,18 @@ def hadolint_config():
     configured = os.getenv("REVIEW_HADOLINT_CONFIG", "")
     if not configured:
         return b"{}"
-    with Path(configured).open("rb") as stream:
+    # Nonblocking, so a FIFO cannot stall the review before any scanner timeout applies.
+    descriptor = os.open(configured, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        regular = stat.S_ISREG(os.fstat(descriptor).st_mode)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    if not regular:
+        os.close(descriptor)
+        raise OSError("Hadolint configuration is not a regular file")
+    # fdopen owns the descriptor from here, and closes it itself if it fails.
+    with os.fdopen(descriptor, "rb") as stream:
         data = stream.read(CONFIG_LIMIT + 1)
     if len(data) > CONFIG_LIMIT:
         raise OSError("Hadolint configuration exceeds size limit")
@@ -68,10 +80,20 @@ def hadolint_discovery(home, cwd):
             + [home / ".hadolint" / name for name in visible + more] + [home / name for name in hidden])
 
 
-def profile(tool, db):
+def executable(tool):
+    """The absolute path of the scanner the reviewer runs, used for both the fingerprint and the command.
+
+    Only absolute PATH entries are searched: a relative or empty entry would resolve against whatever
+    directory the reviewer runs in, which can be a checkout of the change under review.
+    """
+    search = os.pathsep.join(entry for entry in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(entry))
+    return shutil.which(tool, path=search) or None
+
+
+def profile(tool, db, *, program=None):
     """The local runner supplies one file and built-in rules. CI profiles are unknown."""
-    executable = shutil.which(tool)
-    if not executable:
+    program = program or executable(tool)
+    if not program:
         return None
     try:
         archives = []
@@ -82,7 +104,7 @@ def profile(tool, db):
                 return None
         elif tool == "hadolint" and os.getenv("REVIEW_HADOLINT_CONFIG"):
             archives.append(("hadolint-config", hashlib.sha256(hadolint_config()).hexdigest()))
-        return digest(["isolated-scan-v1", _code_version(SOURCES), tool, file_digest(Path(executable)), archives,
+        return digest(["isolated-scan-v1", _code_version(SOURCES), tool, file_digest(Path(program)), archives,
                        os.getenv("REVIEW_WITHHELD_IDENTIFIERS", ""),
                        os.getenv("REVIEW_PRIVATE_REPOSITORIES", "")])
     except OSError:
