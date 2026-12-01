@@ -34,8 +34,8 @@ from .manager import ConfigurationWatch
 from .source import receipt_state, replacement_receipt, valid_sha
 from .login import auth_mode, ensure_session, login_directory
 from .source import open_change, post_comment
-from . import (acknowledge, auto_preferences, buildinfo, failures, history, native_rerun, requester_access, setting_references,
-               setup, providers)
+from . import (acknowledge, auto_preferences, buildinfo, failures, history, monthly_budget, native_rerun,
+               requester_access, setting_references, setup, providers)
 
 log = logging.getLogger(__name__)
 
@@ -1463,6 +1463,7 @@ def main():
                 shepherd_directory = ShepherdQueue.directory(directory)
             setup.visual_max_input_tokens(state)
             setup.max_findings(state)
+            monthly_budget.installation_cap()
             mine_seconds = history.interval()
             projects = load_config(state)
             stack.enter_context(providers.cursor_account())

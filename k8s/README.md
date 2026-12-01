@@ -714,7 +714,8 @@ The index stores identifier locations and paths, keyed by exact commit and Git b
 Tree-sitter extracts syntax-level definitions, imports and references for Python,
 Go, Java, JavaScript and TypeScript (including TSX). A text index covers common
 configuration and other source formats. A Python compiler symbol-table pass also marks
-direct unshadowed calls to supported same-file module-level functions. Other references are candidate locations; an
+direct unshadowed calls to supported same-file module-level functions
+whose names are not Python builtins. Other references are candidate locations; an
 identifier match alone cannot establish which implementation is called. A new
 snapshot reuses parsing of unchanged blobs, with a separate parse per language.
 Each local repository retains its two most recently indexed revisions. The lookup can
@@ -723,6 +724,6 @@ commits), restricted to the same Git common directory. Run the command for
 a PR's base commit explicitly if it needs a different revision.
 
 The index skips symlinks, submodules, generated directories, unsupported file types,
-and files larger than 128 KiB. It records up to 8,192 locations per blob and limits
+and files larger than 128 KiB. It records up to 8,192 locations per blob, definitions and imports first, and limits
 a snapshot to 25,000 eligible paths, 256 MiB of source and one million locations.
 If a snapshot cannot be completed, the last published snapshots remain available.

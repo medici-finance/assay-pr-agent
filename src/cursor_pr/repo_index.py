@@ -18,7 +18,7 @@ from .source import ReviewError, child_env, command_prefix, valid_sha
 # Bump the cache namespace when changing grammars, extraction rules or limits.
 DATABASE = Path("repository-index/v1.sqlite3")
 GRAMMARS = {".py": "python", ".js": "javascript", ".jsx": "javascript", ".mjs": "javascript",
-            ".cjs": "javascript", ".ts": "typescript", ".tsx": "tsx", ".go": "go", ".java": "java"}
+            ".cjs": "javascript", ".ts": "typescript", ".mts": "typescript", ".cts": "typescript", ".tsx": "tsx", ".go": "go", ".java": "java"}
 TEXT = {".conf", ".cfg", ".ini", ".json", ".yaml", ".yml", ".toml", ".properties", ".xml", ".tf",
         ".sh", ".md", ".txt", ".rs", ".rb", ".cs", ".kt", ".c", ".cpp", ".h", ".php"}
 IGNORE_DIRS = {".git", "node_modules", "vendor", "dist", "build", "__pycache__", ".venv", "target"}
@@ -37,7 +37,9 @@ DECLARATIONS = {"function_definition", "class_definition", "function_declaration
 VARIABLES = {"variable_declarator", "const_spec", "var_spec"}
 FUNCTION_BODIES = {"function_definition", "lambda", "function_declaration", "function_expression", "function",
                    "arrow_function", "method_definition", "generator_function_declaration", "generator_function",
-                   "method_declaration", "constructor_declaration", "lambda_expression", "func_literal"}
+                   "method_declaration", "constructor_declaration", "lambda_expression", "func_literal",
+                   # Blocks: Java initializers and statement blocks, JS static blocks, loops and braces.
+                   "static_initializer", "block", "class_static_block", "for_statement", "for_in_statement"}
 # Python assignments at module or class level declare their plain names.
 BINDING_TARGETS = {"identifier", "pattern_list", "tuple_pattern"}
 # `shorthand_property_identifier_pattern` is the name bound by `const {payout} = ...`.
@@ -66,28 +68,33 @@ def postings(language, data):
     if b"\x00" in data:
         return result
     if language == "text":
+        data = data.removeprefix(b"\xef\xbb\xbf")  # the BOM's bytes would hide the first word
         for number, line in enumerate(data.split(b"\n"), 1):
             for word in WORD.finditer(line):
                 result.add((word[0].decode(), number, "text"))
                 if len(result) == MAX_RECORDS:
                     return result
         return result
-    syntax(language, data, result)
+    rows = syntax(language, data)
     if language == "python":
-        # Calls fill what the syntax walk left, so a call-heavy file keeps its definitions.
         # A caller row replaces the plain reference at the same place.
-        for term, line, kind in sorted(local_calls(data)):
-            result.discard((term, line, "reference"))
-            if len(result) >= MAX_RECORDS:
-                break
-            result.add((term, line, kind))
+        for term, line, kind in sorted(local_calls(data), key=lambda row: (row[1], row[0])):
+            rows.pop((term, line, "reference"), None)
+            rows[term, line, kind] = None
+    # When a large file has more rows than fit, keep definitions and imports, then callers,
+    # then references, each in file order, so a late definition is not lost behind them.
+    rank = {"definition": 0, "import": 0, "caller": 1}
+    ordered = sorted(enumerate(rows), key=lambda item: (rank.get(item[1][2], 2), item[0]))
+    result.update(row for _, row in ordered[:MAX_RECORDS])
     return result
 
 
-def syntax(language, data, result):
+def syntax(language, data):
+    """Every identifier location in the file, in file order. The file size bounds the walk."""
+    result = {}
     tree = parser(language).parse(data)
     stack = [(tree.root_node, False, False, False)]
-    while stack and len(result) < MAX_RECORDS:
+    while stack:
         node, in_import, definition, local = stack.pop()
         name = node.type
         # An inline exported declaration still has ordinary definition/reference children.
@@ -99,21 +106,22 @@ def syntax(language, data, result):
             if name.endswith(IDENTIFIERS):
                 # `$total`, `total$net` and `#total` are other names than `total`.
                 if TERM.fullmatch(token):
-                    result.add((token.decode(), node.start_point.row + 1, kind))
+                    result[token.decode(), node.start_point.row + 1, kind] = None
                 continue
             for offset, line in enumerate(data[node.start_byte:node.end_byte].split(b"\n"), node.start_point.row + 1):
                 for word in WORD.finditer(line):
-                    result.add((word[0].decode(), offset, kind))
-                    if len(result) == MAX_RECORDS:
-                        return
+                    result[word[0].decode(), offset, kind] = None
         else:
             declared = () if local and name in VARIABLES else declared_names(language, node)
-            local = local or name in FUNCTION_BODIES
+            # A namespace body holds exported declarations, not block locals.
+            local = local or name in FUNCTION_BODIES or name == "statement_block" and \
+                node.parent is not None and node.parent.type not in {"internal_module", "module"}
             # A declared name may be a pattern (`const {payout} = ...`) or dotted (`namespace A.B`):
             # its parts are definitions too, except a pattern's property keys and default values.
             stack.extend((child, in_import, child in declared or definition and
                           node.field_name_for_named_child(position) not in {"key", "right"}, local)
                          for position, child in reversed(list(enumerate(node.named_children))))
+    return result
 
 
 def declared_names(language, node):
@@ -122,6 +130,8 @@ def declared_names(language, node):
         return node.children_by_field_name("name") or node.children_by_field_name("property")
     if language == "python" and node.type == "assignment":
         left, statement = node.child_by_field_name("left"), node.parent
+        while statement is not None and statement.type == "assignment":  # `A = B = None`
+            statement = statement.parent
         scope = statement.parent if statement is not None and statement.type == "expression_statement" else None
         if scope is not None and (scope.type == "module" or scope.type == "block" and
                                   scope.parent is not None and scope.parent.type == "class_definition") and \
@@ -163,7 +173,7 @@ def inventory(commit, args, env):
             continue
         meta, _, path_bytes = entry.partition(b"\t")
         mode, kind, oid, size = meta.split()
-        if mode not in (b"100644", b"100755") or kind != b"blob" or int(size) > MAX_FILE:
+        if mode not in (b"100644", b"100755") or kind != b"blob" or size.isdigit() and int(size) > MAX_FILE:
             continue
         try:
             path = path_bytes.decode()
@@ -180,6 +190,10 @@ def inventory(commit, args, env):
             lang = "text"
         if not path.isprintable():
             continue
+        if not size.isdigit():
+            # A partial clone reports an unfetched blob's size as `BAD`. Publish no snapshot of
+            # this commit rather than one that later builds would reuse with this file missing.
+            raise ReviewError("Repository blobs are not available locally")
         blob = oid.decode("ascii")
         files.append((commit, path, lang, blob))
         objects[blob][lang] = int(size)
@@ -370,7 +384,7 @@ def main():
         try:
             commit, files, parsed = build(repo, options.revision, options.cache_dir)
             print(f"{shown}: {commit} ({files} files, {parsed} new blobs)")
-        except (OSError, ReviewError, sqlite3.Error, subprocess.SubprocessError, UnicodeError) as error:
+        except Exception as error:  # one repository must never stop the others
             print(f"{shown}: index unavailable ({type(error).__name__})")
             failed = True
     return int(failed)

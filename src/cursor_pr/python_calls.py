@@ -1,5 +1,6 @@
 """Locate direct calls to module-level Python functions using the compiler's scope tables."""
 import ast
+import builtins
 import re
 from collections import Counter
 import symtable
@@ -7,6 +8,8 @@ import warnings
 
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 SCOPES = (*FUNCTIONS, ast.ClassDef)
+# The spellings the repository index can look up; other names would only take up room.
+LOOKUP_NAME = re.compile(r"[A-Za-z_][A-Za-z_0-9]{2,95}")
 EXPRESSIONS_WITH_SCOPES = (ast.Lambda, ast.GeneratorExp, ast.ListComp, ast.SetComp, ast.DictComp)
 
 
@@ -36,10 +39,11 @@ def module_bindings(tree):
 def enclosing_parts(node):
     """The parts of a nested scope that the enclosing scope evaluates, as it reaches the node."""
     parts = list(getattr(node, "decorator_list", ()))
-    if getattr(node, "type_params", None):
-        return parts  # defaults and bases are then evaluated in an annotation scope
     if isinstance(node, (*FUNCTIONS, ast.Lambda)):
+        # Defaults are evaluated here even for a generic function.
         parts += [*node.args.defaults, *filter(None, node.args.kw_defaults)]
+    elif getattr(node, "type_params", None):
+        pass  # a generic class's bases are evaluated in its annotation scope
     elif isinstance(node, ast.ClassDef):
         parts += [*node.bases, *(k.value for k in node.keywords)]
     elif hasattr(node, "generators"):
@@ -56,13 +60,13 @@ def local_calls(data):
             warnings.simplefilter("ignore")
             tree = ast.parse(text)
             table = symtable.symtable(text, "<index>", "exec")
-    except (SyntaxError, UnicodeError, ValueError, RecursionError):
-        return set()
-    # Where each definition ends. Module and class bodies run as the module loads, so a call
-    # there before the definition reaches a builtin or another binding, not this function.
-    defined = {node.name: (node.end_lineno, node.end_col_offset)
-               for node in tree.body if isinstance(node, FUNCTIONS) and not node.decorator_list}
-    targets = set(defined)
+    except (SyntaxError, UnicodeError, ValueError, RecursionError, MemoryError):
+        return set()  # 3.12's parser raises MemoryError for source nested too deeply
+    # A function named like a builtin is left out: any call that runs before its definition,
+    # directly or through a helper, reaches the builtin. For any other name such a call
+    # fails with NameError, so a call that runs at all reaches this function.
+    targets = {node.name for node in tree.body if isinstance(node, FUNCTIONS) and not node.decorator_list
+               and LOOKUP_NAME.fullmatch(node.name) and not hasattr(builtins, node.name)}
     if not targets:
         return set()
     bindings = module_bindings(tree)
@@ -78,9 +82,11 @@ def local_calls(data):
             return set()
 
     found = set()
-    scopes = [(tree, table, True)]
+    # The compiler folds identifiers to NFKC (`ｃｈｅｃｋ` is `check`); Git and lookup see the source spelling.
+    source = re.split(r"\r\n|\r|\n", text)
+    scopes = [(tree, table)]
     while scopes and targets:
-        scope, symbols, eager = scopes.pop()
+        scope, symbols = scopes.pop()
         children = {(s.get_name(), s.get_lineno()): s for s in symbols.get_children()}
         names = set(symbols.get_identifiers())
         pending = list(scope.body)
@@ -91,15 +97,17 @@ def local_calls(data):
             if isinstance(node, SCOPES):
                 child = children.get((node.name, node.lineno))
                 if child is not None and not node.type_params:
-                    scopes.append((node, child, eager and isinstance(node, ast.ClassDef)))
+                    scopes.append((node, child))
                 continue
             if isinstance(node, (*EXPRESSIONS_WITH_SCOPES, ast.TypeAlias)):
                 continue
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in targets:
                 name = node.func.id
-                if name in names and symbols.lookup(name).is_global() and \
-                        (not eager or (node.lineno, node.col_offset) >= defined[name]):
-                    found.add((name, node.func.lineno, "caller"))
+                func = node.func
+                spelled = source[func.lineno - 1].encode()[func.col_offset:func.end_col_offset] \
+                    if func.lineno == func.end_lineno else b""
+                if name in names and symbols.lookup(name).is_global() and spelled == name.encode():
+                    found.add((name, func.lineno, "caller"))
             pending.extend(ast.iter_child_nodes(node))
     if "\r" not in text:
         return found

@@ -22,24 +22,48 @@ RELATED_LOCATION = re.compile(r"(at line:)([0-9]+)(?=,col:[0-9]+)")
 
 
 def go_report(path, head):
-    return import_go_report(json.loads(Path(path).read_bytes()), head)
+    data = Path(path).read_bytes()  # A missing file is a usage error and still stops the review.
+    try:
+        value = json.loads(data)
+    except (ValueError, RecursionError):
+        value = None  # Not JSON: unreadable, as on the CI path.
+    return import_go_report(value, head)
+
+
+GO_REPORT_INVALID = "Could not read a valid Go analysis report"
 
 
 def import_go_report(value, head, *, repository=None):
+    # A report of the wrong shape says nothing about the head: it is unchecked, with a fixed reason.
+    unreadable = {"tool": "go-analysis", "state": "could-not-check", "findings": [], "reason": GO_REPORT_INVALID}
+    if not isinstance(value, dict):
+        return unreadable
     if repository is not None and value.get("repository") != repository:
         raise ReviewError("Go analysis report repository does not match")
     if value.get("schema") != "go-analysis/v1" or value.get("source_sha") != head:
         raise ReviewError("Go analysis report schema or source SHA does not match")
     incomplete = {"tool": "go-analysis", "state": "could-not-check", "findings": []}
-    coverage = value.get("coverage")
-    if (value.get("state") != "complete" or value.get("errors") != []
-            or type(value.get("expected_scans")) is not int
-            or not isinstance(coverage, list) or len(coverage) != value["expected_scans"]
-            or any(scan.get("state") != "complete" for scan in coverage)):
+    # A failed or partial run is incomplete, whatever it left in its findings.
+    if value.get("state") != "complete" or value.get("errors") != []:
         return incomplete
+    coverage, rows = value.get("coverage"), value.get("findings")
+    if (type(value.get("expected_scans")) is not int
+            or not isinstance(coverage, list) or not all(isinstance(scan, dict) for scan in coverage)):
+        return unreadable
+    if len(coverage) != value["expected_scans"] or any(scan.get("state") != "complete" for scan in coverage):
+        return incomplete
+    if (not isinstance(rows, list)
+            or not all(isinstance(row, dict) and isinstance(row.get("disposition"), str) for row in rows)):
+        return unreadable
+    findings = [{key: row.get(key) for key in ("path", "line", "rule", "analyzer", "disposition")}
+                for row in rows if row["disposition"] in ("new", "worsened")]
+    if any(type(f["line"]) is not int or f["line"] < 1
+           or any(not isinstance(f[k], str) or not f[k] for k in ("path", "rule", "analyzer"))
+           for f in findings):
+        return unreadable
     dispositions = ("existing", "new", "worsened", "resolved")
     counts = dict.fromkeys(dispositions, 0)
-    for item in value["findings"]:
+    for item in rows:
         disposition = item.get("disposition")
         if disposition not in counts:
             return incomplete
@@ -47,13 +71,6 @@ def import_go_report(value, head, *, repository=None):
     failed = bool(counts["new"] or counts["worsened"])
     if (value.get("totals") != counts or value.get("exit_code") != int(failed)
             or value.get("gate") != ("fail" if failed else "pass")):
-        return incomplete
-    findings = [{"path": f["path"], "line": f["line"], "rule": f["rule"],
-                 "analyzer": f["analyzer"], "disposition": f["disposition"]}
-                for f in value["findings"] if f["disposition"] in ("new", "worsened")]
-    if any(type(f["line"]) is not int or f["line"] < 1
-           or any(not isinstance(f[k], str) or not f[k] for k in ("path", "rule", "analyzer"))
-           for f in findings):
         return incomplete
     return {"tool": "go-analysis", "state": "complete", "findings": findings}
 

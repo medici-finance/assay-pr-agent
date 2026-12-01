@@ -2,12 +2,14 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
+import os
 import sqlite3
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from cursor_pr import monthly_budget
+from cursor_pr import failures, monthly_budget
 
 
 class MonthlyBudgetTests(unittest.TestCase):
@@ -48,3 +50,42 @@ class MonthlyBudgetTests(unittest.TestCase):
         with closing(sqlite3.connect(self.state / monthly_budget.NAME)) as db:
             self.assertEqual(db.execute("SELECT month,SUM(reserved) FROM allowances GROUP BY month ORDER BY month").fetchall(),
                              [("2026-11", 100), ("2026-12", 120)])
+
+    def test_an_estimate_larger_than_what_is_left_is_exhaustion(self):
+        # The limit is what stops the call, whether it is nearly spent or smaller than one prompt.
+        monthly_budget.reserve(self.state, [(self.installation, 100)], 90)
+        with self.assertRaises(monthly_budget.Exhausted):
+            monthly_budget.reserve(self.state, [(self.installation, 100)], 20)
+        with self.assertRaises(monthly_budget.Exhausted):
+            monthly_budget.reserve(self.state, [(self.repo, 100)], 101)
+        self.assertEqual(failures.classify(monthly_budget.Exhausted("x"))[0], failures.MONTHLY_ALLOWANCE)
+
+    def test_refusals_that_are_not_a_reached_limit_are_reported_as_internal(self):
+        project = SimpleNamespace(monthly_input_tokens=None, provider="github", key="github/acme/service")
+        broken = self.state / "not-a-directory"
+        broken.write_text("")
+        cases = [
+            (lambda: monthly_budget.reserve_project(self.state, project, 10), {monthly_budget.ENV: "1e6"},
+             monthly_budget.INVALID),
+            (lambda: monthly_budget.reserve(broken, [(self.installation, 100)], 10), {}, monthly_budget.UNCHECKED),
+            (lambda: monthly_budget.reserve(self.state, [(self.installation, 100)], 0), {},
+             monthly_budget.UNRESERVABLE),
+        ]
+        for call, env, detail in cases:
+            with self.subTest(detail=detail), patch.dict(os.environ, env):
+                with self.assertRaises(monthly_budget.Denied) as refused:
+                    call()
+                self.assertNotIsInstance(refused.exception, monthly_budget.Exhausted)
+                self.assertEqual(failures.classify(refused.exception), (failures.INTERNAL, detail))
+
+    def test_installation_cap(self):
+        for value, cap in ((None, None), ("1", 1), ("1000000", 1000000), (str(2**63 - 1), 2**63 - 1)):
+            with self.subTest(value=value), patch.dict(os.environ):
+                os.environ.pop(monthly_budget.ENV, None)
+                if value is not None:
+                    os.environ[monthly_budget.ENV] = value
+                self.assertEqual(monthly_budget.installation_cap(), cap)
+        for value in ("1e6", "", " ", "0", "-1", str(2**63), "1.5"):
+            with self.subTest(value=value), patch.dict(os.environ, {monthly_budget.ENV: value}), \
+                 self.assertRaisesRegex(ValueError, f"^{monthly_budget.ENV} must be a positive SQLite-sized integer$"):
+                monthly_budget.installation_cap()

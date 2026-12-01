@@ -219,6 +219,62 @@ class RepositoryIndexTest(unittest.TestCase):
         index.build(self.repo, base, self.cache)
         self.assertEqual(index.lookup(self.cache, base, ["bad\udcff", "payable"]), [("a.py", 1, "definition")])
 
+    def test_late_definitions_survive_a_file_over_the_row_limit(self):
+        body = b"".join(b"    other_%05d(value_%05d)\n" % (n, n) for n in range(index.MAX_RECORDS))
+        values = index.postings("python", b"def run():\n" + body + b"def payable(): pass\n")
+        self.assertEqual(len(values), index.MAX_RECORDS)
+        self.assertIn(("run", 1, "definition"), values)
+        self.assertIn(("payable", index.MAX_RECORDS + 2, "definition"), values)
+
+    def test_blobless_clone_publishes_no_incomplete_snapshot(self):
+        self.commit(**{"a.py": "def payable(): pass\n"})
+        self.git("config", "uploadpack.allowFilter", "true")
+        clone = self.repo.parent / "blobless"
+        subprocess.run(["git", "clone", "-q", "--filter=blob:none", "--no-checkout", self.repo.as_uri(), str(clone)],
+                       check=True, stderr=subprocess.DEVNULL)
+        with self.assertRaises(index.ReviewError):
+            index.build(clone, "HEAD", self.cache)
+        if (self.cache / index.DATABASE).exists():
+            with closing(sqlite3.connect(self.cache / index.DATABASE)) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM owners").fetchone()[0], 0)
+        # An unfetched blob at a path the index would skip anyway (an unsupported type) does not matter.
+        head = self.commit(**{"image.png": "x" * (index.MAX_FILE + 1)})
+        limited = self.repo.parent / "limited"
+        subprocess.run(["git", "clone", "-q", f"--filter=blob:limit={index.MAX_FILE}", "--no-checkout",
+                        self.repo.as_uri(), str(limited)], check=True, stderr=subprocess.DEVNULL)
+        self.assertEqual(index.build(limited, "HEAD", self.cache)[:2], (head, 1))
+
+    def test_cli_continues_after_any_error_in_one_repository(self):
+        argv = ["cursor-review-index", "--repo", str(self.repo), "--cache-dir", str(self.cache)]
+        with patch.object(sys, "argv", argv), patch.object(index, "build", side_effect=ValueError("bad")), \
+                patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(index.main(), 1)
+        self.assertIn("index unavailable (ValueError)", out.getvalue())
+
+    def test_block_locals_bom_chained_assignment_and_typescript_module_files(self):
+        java = index.postings("java", b"class Box { int payout = 1; static { int count = 0; } { int other = 1; } }\n")
+        script = index.postings("javascript", b"class Box { static { const res = 1; } }\nfor (let idx = 0;;) {}\n"
+                                              b"if (flag) { const tmp = 1; }\nconst payout = 1;\n")
+        space = index.postings("typescript", b"namespace Api { export const payout = 1; }\n")
+        for values in (java, script, space):
+            definitions = {term for term, _, kind in values if kind == "definition"}
+            self.assertIn("payout", definitions)
+            self.assertFalse({"count", "other", "res", "idx", "tmp"} & definitions)
+        self.assertEqual(index.postings("text", b"\xef\xbb\xbfroute: dispatch\n"),
+                         {("route", 1, "text"), ("dispatch", 1, "text")})
+        self.assertTrue({("FIRST", 1, "definition"), ("SECOND", 1, "definition")} <=
+                        index.postings("python", b"FIRST = SECOND = None\n"))
+        head = self.commit(**{"api.mts": "export function payable() {}\n", "cjs.cts": "export function settle() {}\n"})
+        index.build(self.repo, head, self.cache)
+        self.assertEqual(index.lookup(self.cache, head, ["payable", "settle"], kinds=["definition"]),
+                         [("api.mts", 1, "definition"), ("cjs.cts", 1, "definition")])
+
+    def test_callers_over_the_row_limit_are_kept_in_file_order(self):
+        data = b"def check(): pass\n" + b"check()\n" * (index.MAX_RECORDS + 500)
+        values = index.postings("python", data)
+        callers = sorted(line for _, line, kind in values if kind == "caller")
+        self.assertEqual(callers, list(range(2, index.MAX_RECORDS + 1)))
+
     def test_destructured_and_dotted_names_are_definitions(self):
         values = index.postings("javascript", b"const { payout, rename: alias_name, deflt = fallback_value } = load();\n")
         self.assertTrue({("payout", 1, "definition"), ("alias_name", 1, "definition"),

@@ -330,6 +330,10 @@ class ForgeAndRepositoryClassificationTests(unittest.TestCase):
             (ReviewError("git remote exited 3: error: could not lock config file"), failures.INTERNAL),
             (ValueError("bad"), failures.INTERNAL),
             (monthly_budget.Exhausted("Monthly input-token allowance is exhausted"), failures.MONTHLY_ALLOWANCE),
+            # Only a reached limit is "used up": a refusal for any other reason is the operator's to fix.
+            (monthly_budget.Denied(monthly_budget.INVALID), failures.INTERNAL),
+            (monthly_budget.Denied(monthly_budget.UNCHECKED), failures.INTERNAL),
+            (monthly_budget.Denied(monthly_budget.UNRESERVABLE), failures.INTERNAL),
         ]
         for err, category in cases:
             with self.subTest(err=str(err)[:80]):
@@ -350,6 +354,10 @@ class ForgeAndRepositoryClassificationTests(unittest.TestCase):
             (subprocess.CalledProcessError(1, ["/usr/bin/git-sync", "--password-file", "/x"]), "git-sync exited 1"),
             (subprocess.TimeoutExpired(["pr-agent-forge", "change"], 45), "pr-agent-forge exceeded its 45-second limit"),
             (monthly_budget.Exhausted("Monthly allowance exhausted for acme"), "the monthly allowance refused the call"),
+            (monthly_budget.Denied(monthly_budget.INVALID), monthly_budget.INVALID),
+            (monthly_budget.Denied(monthly_budget.UNCHECKED), monthly_budget.UNCHECKED),
+            (monthly_budget.Denied(monthly_budget.UNRESERVABLE), monthly_budget.UNRESERVABLE),
+            (monthly_budget.Denied(f"/state/{TOKEN}"), "the monthly allowance could not be used"),
             (ValueError("anything at all"), "ValueError"),
             (OSError(28, "No space left on device", "/state/secret-path"), "OSError (ENOSPC)"),
             (engine.ModelFailure(f"raw {TOKEN}"), "ModelFailure"),  # No detail given: only its class.
@@ -800,6 +808,63 @@ class PollerLogTests(unittest.TestCase):
             sync.main()
         self.assertEqual(said.output, [f"WARNING:cursor_pr.sync:Repository sync failed for {project.key}: "
                                        "repository-unavailable (git-sync exited 1); retrying"])
+
+    def test_sync_interval_is_checked_at_startup(self):
+        for value in ("2m", "0", "-5", ""):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as tmp, \
+                 patch.dict(os.environ, {"REVIEW_STATE_DIR": tmp, "REVIEW_SYNC_SECONDS": value}), \
+                 patch.object(sync, "ConfigurationWatch"), patch.object(sync, "apply_saved_setup") as saved, \
+                 patch.object(sync, "Path", side_effect=lambda *a: Path(tmp, "ready")):
+                Path(tmp, "ready").touch()
+                with patch("sys.stderr", new_callable=io.StringIO) as err:
+                    self.assertEqual(sync.main(), 2)
+                self.assertEqual(err.getvalue(), "Sync configuration: REVIEW_SYNC_SECONDS must be a positive integer\n")
+                saved.assert_not_called()
+                # A stopped sync must not leave an earlier ready marker behind.
+                self.assertFalse(Path(tmp, "ready").exists())
+
+    def test_sync_waits_the_configured_interval(self):
+        waited = []
+
+        class Watch:
+            def __init__(self, state):
+                pass
+
+            def changed(self):
+                return bool(waited)
+
+            def wait(self, seconds):
+                waited.append(seconds)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.dict(os.environ, {"REVIEW_STATE_DIR": tmp, "REVIEW_SYNC_SECONDS": "300"}), \
+             patch.object(sync, "ConfigurationWatch", Watch), patch.object(sync, "apply_saved_setup"), \
+             patch.object(sync, "load_config", return_value={}), patch.object(sync, "forge_credentials"), \
+             patch.object(sync, "Path", side_effect=lambda *a: Path(tmp, "ready")):
+            sync.main()
+        self.assertEqual(waited, [300])
+
+    def test_sync_reads_its_interval_after_the_watch_starts(self):
+        waited = []
+
+        class Watch:
+            def __init__(self, state):
+                # A save that lands as the watch takes its starting state must be the interval used.
+                os.environ["REVIEW_SYNC_SECONDS"] = "300"
+
+            def changed(self):
+                return bool(waited)
+
+            def wait(self, seconds):
+                waited.append(seconds)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.dict(os.environ, {"REVIEW_STATE_DIR": tmp, "REVIEW_SYNC_SECONDS": "120"}), \
+             patch.object(sync, "ConfigurationWatch", Watch), patch.object(sync, "apply_saved_setup"), \
+             patch.object(sync, "load_config", return_value={}), patch.object(sync, "forge_credentials"), \
+             patch.object(sync, "Path", side_effect=lambda *a: Path(tmp, "ready")):
+            sync.main()
+        self.assertEqual(waited, [300])
 
 
 if __name__ == "__main__":
