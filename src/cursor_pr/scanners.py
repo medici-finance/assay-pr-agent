@@ -305,7 +305,7 @@ def local(root, head, tool, path, cache, *, timeout=90, offline=False):
         return result
 
 
-# Seconds a recovery without a base scan (see compare_base) may take, within the deadline.
+# Seconds any one recovery (see _recovered) may take at most, within the deadline.
 RECOVERY_SECONDS = 30
 # Seconds a recovery may have even when the fair share is smaller: less cannot start a child.
 RECOVERY_FLOOR = 3
@@ -606,8 +606,8 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, 
             if check["state"] != "complete" or not check["findings"]:
                 continue
             check["comparison"] = "unavailable"
-            # Local checks still to compare, this one included: a recovery gets at most an even share of the
-            # time left among them, so it cannot starve the files after it.
+            # Local checks still to compare, this one included: a recovery gets an even share of the time
+            # left among them (or the RECOVERY_FLOOR minimum), so it does not starve the files after it.
             # An added or copied file needs no base scan, so it takes no share.
             left = sum(c["state"] == "complete" and bool(c["findings"]) and c["source"] == "local"
                        and files[p].status not in ("added", "A", "copied", "C") for (_, p), c in pending[index:])

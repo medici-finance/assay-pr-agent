@@ -1147,7 +1147,6 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
                 base = dict(scanners.completed("hadolint", DOCKER, "local", []), profile="snapshot")
                 deadline = time.monotonic() + 8
                 with patch.dict(os.environ, {"RECOVERY_PID_FILE": str(marker)}), \
-                        patch.object(scanners.scan_cache, "reachable", return_value=True), \
                         patch.object(scanners, "recover", work), \
                         patch.object(scanners, "local", return_value=base):
                     scanners.compare_base({("osv-scanner", LOCK): unprofiled, ("hadolint", DOCKER): profiled},
@@ -1259,8 +1258,7 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
             return real_start(process)
 
         many = [dict(rule="PYSEC-%d" % n, line=None, message="x" * 200) for n in range(2000)]
-        with patch.object(scanners.scan_cache, "reachable", return_value=True), \
-                patch.object(scanners, "recover", recover_quickly), \
+        with patch.object(scanners, "recover", recover_quickly), \
                 patch.object(scanners.multiprocessing.context.SpawnProcess, "start", start):
             check = scanners.completed("osv-scanner", LOCK, "local", many)
             scanners.compare_base({("osv-scanner", LOCK): check}, [self._lockfile()], self.root, self.root,
@@ -1460,10 +1458,28 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
                                   time.monotonic() + 5)
         self.assertFalse(scratch.exists())
 
+    def test_each_recovery_gets_an_even_share_of_what_is_left(self):
+        advisory = dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0")
+        checks = {("osv-scanner", "p%d/requirements.txt" % n): scanners.completed(
+            "osv-scanner", "p%d/requirements.txt" % n, "local", [dict(advisory)]) for n in range(4)}
+        files = [source.File(path, "@@ -1 +1 @@\n-a\n+b\n", "modified") for _, path in checks]
+        limits = []
+
+        def run(work, args, limit):
+            limits.append(limit - time.monotonic())
+            time.sleep(1)  # Each recovery spends some of the budget.
+
+        with patch.object(scanners, "git", return_value=b"100644 blob 0000000000000000000000000000000000000000\tx"), \
+                patch.object(scanners, "bounded", side_effect=run):
+            scanners.compare_base(checks, files, self.root, self.root, self.head, self.root, time.monotonic() + 40,
+                                  head=self.head)
+        # 40 s among four: 10 s for the first; then 39 s among three, about 13 s for the second.
+        self.assertAlmostEqual(limits[0], 10, delta=0.3)
+        self.assertAlmostEqual(limits[1], 13, delta=0.3)
+
     def test_a_fast_recovery_restores_the_comparison(self):
         advisory, unprofiled = self._unprofiled()
-        with patch.object(scanners.scan_cache, "reachable", return_value=True), \
-                patch.object(scanners, "recover", recover_quickly), \
+        with patch.object(scanners, "recover", recover_quickly), \
                 patch.object(scanners, "local", side_effect=AssertionError("the reviewer never scans")):
             scanners.compare_base({("osv-scanner", LOCK): unprofiled}, [self._lockfile()], self.root, self.root,
                                   self.head, self.root, time.monotonic() + 30, head=self.head)
