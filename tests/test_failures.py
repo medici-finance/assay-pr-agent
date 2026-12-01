@@ -330,6 +330,10 @@ class ForgeAndRepositoryClassificationTests(unittest.TestCase):
             (ReviewError("git remote exited 3: error: could not lock config file"), failures.INTERNAL),
             (ValueError("bad"), failures.INTERNAL),
             (monthly_budget.Exhausted("Monthly input-token allowance is exhausted"), failures.MONTHLY_ALLOWANCE),
+            # Only a reached limit is "used up": a refusal for any other reason is the operator's to fix.
+            (monthly_budget.Denied(monthly_budget.INVALID), failures.INTERNAL),
+            (monthly_budget.Denied(monthly_budget.UNCHECKED), failures.INTERNAL),
+            (monthly_budget.Denied(monthly_budget.UNRESERVABLE), failures.INTERNAL),
         ]
         for err, category in cases:
             with self.subTest(err=str(err)[:80]):
@@ -350,6 +354,10 @@ class ForgeAndRepositoryClassificationTests(unittest.TestCase):
             (subprocess.CalledProcessError(1, ["/usr/bin/git-sync", "--password-file", "/x"]), "git-sync exited 1"),
             (subprocess.TimeoutExpired(["pr-agent-forge", "change"], 45), "pr-agent-forge exceeded its 45-second limit"),
             (monthly_budget.Exhausted("Monthly allowance exhausted for acme"), "the monthly allowance refused the call"),
+            (monthly_budget.Denied(monthly_budget.INVALID), monthly_budget.INVALID),
+            (monthly_budget.Denied(monthly_budget.UNCHECKED), monthly_budget.UNCHECKED),
+            (monthly_budget.Denied(monthly_budget.UNRESERVABLE), monthly_budget.UNRESERVABLE),
+            (monthly_budget.Denied(f"/state/{TOKEN}"), "the monthly allowance could not be used"),
             (ValueError("anything at all"), "ValueError"),
             (OSError(28, "No space left on device", "/state/secret-path"), "OSError (ENOSPC)"),
             (engine.ModelFailure(f"raw {TOKEN}"), "ModelFailure"),  # No detail given: only its class.
