@@ -141,6 +141,22 @@ class ArtifactTests(unittest.TestCase):
                 self.assertEqual(artifacts.forge_go_report(url, "assay-go", HEAD, self.root), expected)
                 self.assertEqual(cli.go_report(local, HEAD), expected)
 
+    def test_gitlab_job_reason_says_whether_waiting_can_help(self):
+        # GitLab's documented job statuses: an in-progress job may still produce a report, a job
+        # that was cancelled, skipped or left for a manual start will not.
+        url = "https://gitlab.example/" + SLUG + "/-/merge_requests/7"
+        waiting = "The analysis job has not finished"
+        stopped = "The analysis job did not run to completion"
+        for status, reason in [
+                ("created", waiting), ("pending", waiting), ("running", waiting),
+                ("waiting_for_resource", waiting), ("preparing", waiting), ("scheduled", waiting),
+                ("canceled", stopped), ("canceling", stopped), ("skipped", stopped),
+                ("manual", stopped), ("unknown", stopped)]:
+            with self.subTest(status=status), patch.object(self, "job_status", status):
+                self.assertEqual(artifacts.forge_go_report(url, "assay-go", HEAD, self.root),
+                                 {"tool": "go-analysis", "state": "could-not-check", "findings": [],
+                                  "reason": reason})
+
     def test_unavailable_evidence_is_partial_and_other_review_still_posts(self):
         for provider, attr, value in [
                 ("github", "expired", True), ("github", "invalid_zip", True),
